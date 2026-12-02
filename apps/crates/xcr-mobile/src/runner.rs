@@ -80,12 +80,6 @@ pub trait Platform: 'static {
         None
     }
 
-    /// Charging, network, battery and heat readings, for phone mining. Without them the Earn
-    /// screen says mining isn't available on this device.
-    fn device_sensors(&self) -> Option<Arc<dyn crate::core::mining::DeviceSensors>> {
-        None
-    }
-
     fn window_attributes(&self) -> WindowAttributes {
         Window::default_attributes().with_title("Credits")
     }
@@ -206,7 +200,6 @@ impl<P: Platform> Runner<P> {
                     self.platform.secure_store(),
                 )
             };
-            ctrl.set_device_sensors(self.platform.device_sensors());
             let mut app = MobileApp::new(&self.ctx, ctrl);
             app.set_camera(self.platform.camera());
             self.app = Some(app);

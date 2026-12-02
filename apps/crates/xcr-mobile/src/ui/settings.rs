@@ -47,6 +47,15 @@ enum LicenceRow {
 }
 
 impl State {
+    pub(super) fn scrub_secrets(&mut self) {
+        if let Some(mut w) = self.words.take() {
+            super::backup::scrub_string(&mut w);
+        }
+        super::backup::scrub_string(&mut self.passcode);
+        self.show_words = false;
+        self.enabling_biometric = false;
+    }
+
     pub(super) fn open_licences(&mut self) {
         self.open_licence = None;
     }

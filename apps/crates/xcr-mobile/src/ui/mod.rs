@@ -11,7 +11,6 @@ mod backup;
 mod bundle;
 mod cancellable;
 mod convert;
-mod earn;
 mod family;
 mod grow;
 mod home;
@@ -320,12 +319,6 @@ impl MobileApp {
         self.safety.section = section;
     }
 
-    /// Opens Grow on phone mining.
-    pub fn open_mining(&mut self) {
-        self.set_tab(Tab::Grow);
-        self.grow.open_mining();
-    }
-
     /// Opens a section of Together, e.g. for screenshots or deep links.
     pub fn open_together(&mut self, section: TogetherSection) {
         self.open(Route::Together);
@@ -473,12 +466,14 @@ impl MobileApp {
         }
         let pal = theme::palette(ctx);
 
-        // Leaving the unlocked area drops any half-finished review and pushed screens.
+        // Leaving the unlocked area drops any half-finished review, pushed screens, and cached words.
         if !snap.ready() {
             self.review = None;
             self.scan.close();
             self.stack.clear();
             self.tab = Tab::Home;
+            self.settings.scrub_secrets();
+            self.backup.scrub_secrets();
         }
 
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -487,8 +482,6 @@ impl MobileApp {
         }
 
         self.send.can_scan = self.camera.is_some();
-        // The phone miner pauses while the camera is open.
-        self.ctrl.set_busy_screen(self.scan.is_open());
         if snap.ready() {
             self.main_shell(ctx, &snap, &pal, insets);
         } else {
@@ -1081,7 +1074,6 @@ mod tests {
             include_str!("you.rs"),
             include_str!("cancellable.rs"),
             include_str!("../core/controller/cancellable.rs"),
-            include_str!("earn.rs"),
             include_str!("family.rs"),
             include_str!("offline.rs"),
             include_str!("../core/controller/offline.rs"),

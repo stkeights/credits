@@ -9,7 +9,6 @@ use winit::event_loop::EventLoop;
 use winit::window::{Window, WindowAttributes};
 
 use crate::Platform;
-use crate::core::mining::{DeviceSensors, FixedSensors};
 use crate::core::{Biometric, Camera, MemoryStore, SecureStore, StillCamera};
 use crate::runner::Wake;
 
@@ -71,11 +70,6 @@ impl Platform for DesktopPreview {
 
     fn reduce_motion(&self) -> bool {
         std::env::var("XCR_MOBILE_REDUCE_MOTION").is_ok_and(|v| v == "1")
-    }
-
-    fn device_sensors(&self) -> Option<Arc<dyn DeviceSensors>> {
-        let spec = std::env::var("XCR_MOBILE_DEVICE").unwrap_or_default();
-        Some(Arc::new(FixedSensors::from_spec(&spec)))
     }
 
     fn window_attributes(&self) -> WindowAttributes {

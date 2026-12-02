@@ -15,12 +15,12 @@ default = []
 desktop-preview = ["dep:arboard", "winit/default"]
 
 [dependencies]
-xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
-xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
-xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.0" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.0" }
+xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.0" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.0" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.0" }
+xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.0" }
 xcr-ui = { path = "../xcr-ui" }
 
 egui = "0.31"

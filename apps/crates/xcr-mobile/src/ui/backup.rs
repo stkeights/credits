@@ -27,8 +27,31 @@ pub struct State {
 
 impl State {
     fn reset(&mut self) {
+        self.scrub_secrets();
         *self = Self::default();
     }
+
+    pub(super) fn scrub_secrets(&mut self) {
+        if let Some(mut w) = self.words.take() {
+            scrub_string(&mut w);
+        }
+        for (_, choices) in &mut self.quiz {
+            for choice in choices {
+                scrub_string(choice);
+            }
+        }
+        self.quiz.clear();
+        self.picked.clear();
+        self.reveal = false;
+        self.checking = false;
+    }
+}
+
+/// Overwrites a `String`'s heap buffer with zeros in 100% safe Rust (`#![forbid(unsafe_code)]`).
+pub(super) fn scrub_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
 }
 
 /// Draws the backup. Returns true once the phrase is confirmed.

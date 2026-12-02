@@ -47,7 +47,6 @@ use super::{AUTO_LOCK_AFTER_SECS, MIN_PASSCODE_LEN};
 
 /// Deeds, endorsements and the deposit filter.
 mod family;
-mod mining;
 mod ownership;
 use xcr_sdk::{PocketBook, Recipient};
 
@@ -95,8 +94,6 @@ pub enum Command {
     /// Deeds, endorsements and the deposit filter (`xcr_cli::ownership_panel`).
     Ownership(xcr_cli::ownership_panel::OwnershipCommand),
     SetAppearance(Appearance),
-    /// Phone mining choices: on or off, network, battery and temperature limits, intensity.
-    SetMiningPrefs(crate::core::mining::MiningPrefs),
     SetHideFigures(bool),
     SetNetwork(Network),
     Refresh,
@@ -250,19 +247,9 @@ pub struct Controller {
     dir: Option<std::path::PathBuf>,
     cmd_tx: mpsc::Sender<Command>,
     poke_tx: mpsc::Sender<()>,
-    mining_poke_tx: mpsc::Sender<()>,
-    mining_poke_rx: Mutex<Option<mpsc::Receiver<()>>>,
     seed: SeedSlot,
     foreground: Arc<AtomicBool>,
-    backgrounded_at: Mutex<Option<Instant>>,
-    /// The node the poller last reached, for the phone miner.
-    nodes: Nodes,
-    /// A heavy screen (the camera) is open, so the phone miner pauses.
-    busy_screen: Arc<AtomicBool>,
-    /// Redraws the UI; `None` for an offline controller.
-    repaint: Option<Repaint>,
-    /// The phone mining loop has been started.
-    mining_started: AtomicBool,
+    backgrounded_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Controller {
@@ -287,10 +274,6 @@ impl Controller {
             device_bound: settings.device_bound,
             biometric,
             biometric_unlock: settings.biometric_unlock && biometric.is_some(),
-            mining: crate::core::mining::MiningView {
-                prefs: settings.mining.clamped(),
-                ..Default::default()
-            },
             ..Snapshot::default()
         };
         load_vault_for_network(&paths, init.network, &mut init.vault);
@@ -317,8 +300,8 @@ impl Controller {
         let state: Shared = Arc::new(Mutex::new(Arc::new(init)));
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let (poke_tx, poke_rx) = mpsc::channel::<()>();
-        let (mining_poke_tx, mining_poke_rx) = mpsc::channel::<()>();
         let foreground = Arc::new(AtomicBool::new(true));
+        let backgrounded_at = Arc::new(Mutex::new(None));
         // The wallet's own lists of nodes, kept beside the wallet (never in a decoy's folder).
         let nodes = Nodes::open(Some(&paths.dir));
         let books = Books::default();
@@ -331,7 +314,6 @@ impl Controller {
                 seed: Arc::clone(&seed),
                 nodes: nodes.clone(),
                 poke: poke_tx.clone(),
-                mining_poke: mining_poke_tx.clone(),
                 repaint: Arc::clone(&repaint),
                 store,
             };
@@ -351,9 +333,11 @@ impl Controller {
                 books: books.clone(),
                 state: Arc::clone(&state),
                 seed: Arc::clone(&seed),
-                nodes: nodes.clone(),
+                nodes,
                 foreground: Arc::clone(&foreground),
-                repaint: Arc::clone(&repaint),
+                backgrounded_at: Arc::clone(&backgrounded_at),
+                cmd_tx: cmd_tx.clone(),
+                repaint,
             };
             thread::Builder::new()
                 .name("xcr-poller".into())
@@ -367,49 +351,9 @@ impl Controller {
             dir: Some(paths.dir.clone()),
             cmd_tx,
             poke_tx,
-            mining_poke_tx,
-            mining_poke_rx: Mutex::new(Some(mining_poke_rx)),
             seed,
             foreground,
-            backgrounded_at: Mutex::new(None),
-            nodes,
-            busy_screen: Arc::new(AtomicBool::new(false)),
-            repaint: Some(repaint),
-            mining_started: AtomicBool::new(false),
-        }
-    }
-
-    /// Gives the controller the platform's device readings and starts the phone mining loop.
-    /// Without readings (or on an offline controller) the Earn screen says mining isn't
-    /// available here. Called once, after `start`.
-    pub fn set_device_sensors(&self, sensors: Option<Arc<dyn crate::core::mining::DeviceSensors>>) {
-        let (Some(sensors), Some(_), Some(repaint)) = (sensors, &self.dir, &self.repaint) else {
-            return;
-        };
-        if self.mining_started.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let Some(poke_rx) = self.mining_poke_rx.lock().unwrap().take() else {
-            return;
-        };
-        mutate(&self.state, |st| st.mining.supported = true);
-        mining::MiningLoop {
-            state: Arc::clone(&self.state),
-            seed: Arc::clone(&self.seed),
-            nodes: self.nodes.clone(),
-            sensors,
-            busy_screen: Arc::clone(&self.busy_screen),
-            foreground: Arc::clone(&self.foreground),
-            repaint: Arc::clone(repaint),
-        }
-        .spawn(poke_rx);
-    }
-
-    /// Tells the phone miner a heavy screen (the camera) is open or closed; it pauses while
-    /// one is open.
-    pub fn set_busy_screen(&self, busy: bool) {
-        if self.busy_screen.swap(busy, Ordering::Relaxed) != busy {
-            let _ = self.mining_poke_tx.send(());
+            backgrounded_at,
         }
     }
 
@@ -418,22 +362,15 @@ impl Controller {
     pub fn offline(snapshot: Snapshot) -> Self {
         let (cmd_tx, _) = mpsc::channel();
         let (poke_tx, _) = mpsc::channel();
-        let (mining_poke_tx, _) = mpsc::channel();
         Self {
             state: Arc::new(Mutex::new(Arc::new(snapshot))),
             books: Books::default(),
             dir: None,
             cmd_tx,
             poke_tx,
-            mining_poke_tx,
-            mining_poke_rx: Mutex::new(None),
             seed: Arc::new(Mutex::new(None)),
             foreground: Arc::new(AtomicBool::new(true)),
-            backgrounded_at: Mutex::new(None),
-            nodes: Nodes::default(),
-            busy_screen: Arc::new(AtomicBool::new(false)),
-            repaint: None,
-            mining_started: AtomicBool::new(false),
+            backgrounded_at: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -480,12 +417,10 @@ impl Controller {
         ))
     }
 
-    /// Called by the runner on `Suspended` / `Resumed`. Polling and PoNC phone mining stop in the
-    /// background, and an encrypted wallet locks itself if the app was away for longer than
-    /// [`AUTO_LOCK_AFTER_SECS`].
+    /// Called by the runner on `Suspended` / `Resumed`. Polling stops in the background, and an
+    /// encrypted wallet locks itself once away for [`AUTO_LOCK_AFTER_SECS`].
     pub fn set_foreground(&self, fg: bool) {
         self.foreground.store(fg, Ordering::Relaxed);
-        let _ = self.mining_poke_tx.send(());
         let mut at = self.backgrounded_at.lock().unwrap();
         if !fg {
             at.get_or_insert_with(Instant::now);
@@ -668,7 +603,6 @@ struct Worker {
     seed: SeedSlot,
     nodes: Nodes,
     poke: mpsc::Sender<()>,
-    mining_poke: mpsc::Sender<()>,
     repaint: Repaint,
     store: Option<Arc<dyn SecureStore>>,
 }
@@ -721,7 +655,6 @@ impl Worker {
             backup_confirmed: st.backup_confirmed,
             device_bound: st.device_bound,
             biometric_unlock: st.biometric_unlock,
-            mining: st.mining.prefs,
         }
         .save(&self.paths);
     }
@@ -748,7 +681,6 @@ impl Worker {
         self.load_notebook(s.as_bytes(), role);
         self.publish_stealth_address(*s.as_bytes());
         *self.seed.lock().unwrap() = Some(s);
-        let _ = self.mining_poke.send(());
         let _ = self.poke.send(());
     }
 
@@ -1067,11 +999,13 @@ impl Worker {
 
             Command::Lock => {
                 *self.seed.lock().unwrap() = None;
-                let _ = self.mining_poke.send(());
+                *PENDING_MOVE.lock().unwrap() = None;
                 self.end_session();
                 mutate(&self.state, |st| {
                     st.locked = true;
                     st.busy = None;
+                    st.wallet_move = WalletMove::Idle;
+                    st.shamir = Default::default();
                 });
             }
 
@@ -1089,11 +1023,6 @@ impl Worker {
             Command::SetAppearance(v) => {
                 mutate(&self.state, |st| st.appearance = v);
                 self.save_settings();
-            }
-            Command::SetMiningPrefs(p) => {
-                mutate(&self.state, |st| st.mining.prefs = p.clamped());
-                self.save_settings();
-                let _ = self.mining_poke.send(());
             }
             Command::SetHideFigures(v) => {
                 mutate(&self.state, |st| st.hide_figures = v);
@@ -1118,7 +1047,6 @@ impl Worker {
                     self.publish_stealth_address(*s.as_bytes());
                 }
                 self.save_settings();
-                let _ = self.mining_poke.send(());
                 let _ = self.poke.send(());
             }
             Command::AddNode { address } => self.add_node(&address),
@@ -1604,7 +1532,6 @@ impl Worker {
         self.load_notebook(&keys, xcr_sdk::SlotRole::Alone);
         *self.seed.lock().unwrap() = Some(unlocked);
         self.save_settings();
-        let _ = self.mining_poke.send(());
 
         // On the practice network, register the pocket so new users get starter coins to try
         // sending and trading with, as the desktop onboarding does.
@@ -1767,6 +1694,8 @@ struct Poller {
     seed: SeedSlot,
     nodes: Nodes,
     foreground: Arc<AtomicBool>,
+    backgrounded_at: Arc<Mutex<Option<Instant>>>,
+    cmd_tx: mpsc::Sender<Command>,
     repaint: Repaint,
 }
 
@@ -1796,6 +1725,16 @@ impl Poller {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             if !self.foreground.load(Ordering::Relaxed) {
+                // Proactively scrub the unlocked seed while in the background once the auto-lock
+                // deadline passes, without waiting for the app to be brought back to foreground.
+                let mut at = self.backgrounded_at.lock().unwrap();
+                if at.is_some_and(|t| t.elapsed().as_secs() >= AUTO_LOCK_AFTER_SECS) {
+                    at.take();
+                    drop(at);
+                    if read(&self.state).ready() {
+                        let _ = self.cmd_tx.send(Command::Lock);
+                    }
+                }
                 continue;
             }
             let st = read(&self.state);

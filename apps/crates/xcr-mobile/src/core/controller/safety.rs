@@ -224,9 +224,6 @@ pub(super) fn reset_network_scoped_state(
     st.family = Default::default();
     st.guardian = Default::default();
     st.cancellable = Default::default();
-    st.mining.epoch = None;
-    st.mining.hashes_per_sec = 0.0;
-    st.mining.last_message.clear();
     st.safety.alerts.clear();
     st.safety.unseen = 0;
     st.safety.send_envelope = None;
@@ -1074,8 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_lifecycle_pauses_and_resumes_mining_and_shamir_legacy_roundtrip() {
-        use crate::core::mining::{Decision, FixedSensors, MiningPrefs, PauseReason};
+    fn foreground_lifecycle_and_shamir_legacy_roundtrip() {
         use crate::core::{Command, Controller, MemoryStore, SecureStore};
         use std::sync::Arc;
         use std::time::{Duration, Instant};
@@ -1084,7 +1080,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store: Arc<dyn SecureStore> = Arc::new(MemoryStore::new(None));
         let ctrl = Controller::start(dir.clone(), Arc::new(|| {}), Some(store));
-        ctrl.set_device_sensors(Some(Arc::new(FixedSensors::from_spec(""))));
         // Mainnet keeps the test strictly offline (no practice faucet call).
         ctrl.send(Command::SetNetwork(Network::Mainnet));
         ctrl.send(Command::AddNode {
@@ -1110,28 +1105,12 @@ mod tests {
         let unlocked_snap = wait(&|s| s.ready() && s.network == Network::Mainnet);
         let words = ctrl.recovery_words().unwrap();
 
-        // 1. Enable phone mining in foreground -> Decision::Run:
-        ctrl.send(Command::SetMiningPrefs(MiningPrefs {
-            enabled: true,
-            ..MiningPrefs::default()
-        }));
-        wait(&|s| s.mining.decision == Some(Decision::Run));
-
-        // 2. Background the app -> immediately pauses PoNC mining with PauseReason::Backgrounded:
+        // Background and foreground transitions preserve the unlocked session within timeout:
         ctrl.set_foreground(false);
-        let bg_snap =
-            wait(&|s| s.mining.decision == Some(Decision::Pause(PauseReason::Backgrounded)));
-        assert_eq!(bg_snap.mining.hashes_per_sec, 0.0);
-
-        // 3. Return to foreground -> cleanly resumes to Decision::Run:
         ctrl.set_foreground(true);
-        wait(&|s| s.mining.decision == Some(Decision::Run));
+        assert!(ctrl.snapshot().ready());
 
-        // Turn mining off so background threads stop cleanly:
-        ctrl.send(Command::SetMiningPrefs(MiningPrefs::default()));
-        wait(&|s| s.mining.decision == Some(Decision::Pause(PauseReason::TurnedOff)));
-
-        // 4. Shamir 2-of-3 split & combine roundtrip + Executor Card export:
+        // Shamir 2-of-3 split & combine roundtrip + Executor Card export:
         ctrl.send(Command::Safety(SafetyCommand::SplitShamirShares {
             threshold: 2,
             total_shares: 3,

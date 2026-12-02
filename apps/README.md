@@ -5,7 +5,7 @@ Shared `#![forbid(unsafe_code)]` client and user-interface bridge crates connect
 | Crate | Consumed By | Purpose |
 | :--- | :--- | :--- |
 | **`crates/xcr-ui`** | [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop), [`xcr-ios`](https://github.com/xcr-org/xcr-ios), [`xcr-android`](https://github.com/xcr-org/xcr-android) | Shared `egui` design system: typography (`Inter`, `JetBrains Mono`), `Phosphor` icons, brand marks, WCAG-checked light/dark palettes, `Desktop` & `Phone` density scales, and reusable wallet components |
-| **`crates/xcr-mobile`** | [`xcr-ios`](https://github.com/xcr-org/xcr-ios), [`xcr-android`](https://github.com/xcr-org/xcr-android) | Platform-independent mobile wallet engine (`core` light client, background controller, `rqrr` QR scanner, hardware-unlock & phone-mining rules), touch-first screens (`ui`), `winit` + `wgpu` lifecycle (`runner`), open-source licence auditor (`licences::audit`), and optional `desktop-preview` runner (`preview`) |
+| **`crates/xcr-mobile`** | [`xcr-ios`](https://github.com/xcr-org/xcr-ios), [`xcr-android`](https://github.com/xcr-org/xcr-android) | Platform-independent mobile wallet engine (`core` light client, background controller, `rqrr` QR scanner, hardware-unlock rules), touch-first screens (`ui`), `winit` + `wgpu` lifecycle (`runner`), open-source licence auditor (`licences::audit`), and optional `desktop-preview` runner (`preview`) |
 
 Platform-specific OS integration (macOS/Windows/Linux background node & self-updater; iOS UIKit, Keychain/Face ID, AVFoundation camera & `Info.plist`; Android `NativeActivity`, Keystore JNI, NDK Camera2 & APK packaging) lives exclusively in the three downstream repositories:
 

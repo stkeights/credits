@@ -45,7 +45,6 @@ const TOP: &[(&str, Setup)] = &[
     ("trade_orders", |a| a.open_trade(TradeScreen::Orders)),
     ("grow", |a| a.set_tab(Tab::Grow)),
     ("grow_vault", |a| a.open_vault()),
-    ("grow_mining", |a| a.open_mining()),
     ("you", |a| a.set_tab(Tab::You)),
     ("review", |a| {
         a.open_send();
