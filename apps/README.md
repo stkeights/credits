@@ -4,7 +4,7 @@ Official native **Credits Desktop** (Windows, macOS, Linux with embedded 1-click
 
 ## Related Repositories
 
-- **Core Protocol, Node, CLI & SDK:** [xcr-org/xcr-credits](https://github.com/xcr-org/xcr-credits)
+- **Core Protocol, Node, CLI & SDK:** [xcr-org/xcr-core](https://github.com/xcr-org/xcr-core)
 - **Merchant Gateway & Atomic Swaps:** [xcr-org/xcr-gateway](https://github.com/xcr-org/xcr-gateway)
 - **Websites & Brand (`xcr-credits.com`, `.org`, `.dev`, `.net`):** [xcr-org/xcr-web](https://github.com/xcr-org/xcr-web)
 

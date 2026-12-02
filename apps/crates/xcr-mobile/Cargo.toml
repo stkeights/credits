@@ -10,12 +10,12 @@ description = "Shared core, egui UI and winit + wgpu runner for the Credits (XCR
 workspace = true
 
 [dependencies]
-xcr-types = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.121" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.121" }
-xcr-net = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.121" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.121" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.121" }
-xcr-cli = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.121" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
+xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
+xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
 xcr-ui = { path = "../xcr-ui" }
 
 # Same versions as `xcr-desktop` so the workspace resolves one egui / wgpu / winit stack.

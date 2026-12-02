@@ -74,7 +74,11 @@ $DownloadUrl = if ($SignGitHubRelease) {
     "https://raw.githubusercontent.com/xcr-org/xcr-apps/$BinaryDistBranch/$PublishedExeName"
 }
 
-$SiblingCore = Join-Path (Split-Path -Parent $RepoRoot) "credit"
+$SiblingCore = if (Test-Path (Join-Path (Split-Path -Parent $RepoRoot) "xcr-core\Cargo.toml")) {
+    Join-Path (Split-Path -Parent $RepoRoot) "xcr-core"
+} else {
+    Join-Path (Split-Path -Parent $RepoRoot) "credit"
+}
 $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     & cargo build --release --manifest-path (Join-Path $SiblingCore "Cargo.toml") -p xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-cli in sibling core repo failed" }
@@ -83,7 +87,7 @@ $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     (Get-Command xcr-cli.exe).Source
 } else {
     $ToolsDir = Join-Path $RepoRoot "target\release\core-cli"
-    & cargo install --root $ToolsDir --git https://github.com/xcr-org/xcr-credits.git xcr-cli
+    & cargo install --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli failed" }
     Join-Path $ToolsDir "bin\xcr-cli.exe"
 }
@@ -165,8 +169,8 @@ if (-not $SignGitHubRelease) {
         # The staging repo has none of this repo's settings, so lend it gh's GitHub login when there is one.
         $CredArgs = if (Get-Command gh.exe -ErrorAction SilentlyContinue) { @("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential") } else { @() }
         & git @CredArgs --git-dir=$StageGitDir push -f $RemoteUrl "HEAD:refs/heads/$BinaryDistBranch"
-        # Mirror manifest & binary to xcr-org/xcr-credits desktop-binaries so pre-split Desktop installs auto-update seamlessly:
-        & git @CredArgs --git-dir=$StageGitDir push -f "https://github.com/xcr-org/xcr-credits.git" "HEAD:refs/heads/$BinaryDistBranch"
+        # Mirror manifest & binary to xcr-org/xcr-core desktop-binaries so pre-split Desktop installs auto-update seamlessly via GitHub redirect:
+        & git @CredArgs --git-dir=$StageGitDir push -f "https://github.com/xcr-org/xcr-core.git" "HEAD:refs/heads/$BinaryDistBranch"
         Remove-Item -Recurse -Force $StageGitDir
     }
 }

@@ -42,8 +42,8 @@ pub const OFFICIAL_HYBRID_RELEASE_COMMITMENT_HEX: Option<&str> = None;
 pub const UPDATE_MANIFEST_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/xcr-org/xcr-apps/desktop-binaries/desktop-update.manifest",
     "https://github.com/xcr-org/xcr-apps/releases/latest/download/desktop-update.manifest",
-    "https://raw.githubusercontent.com/xcr-org/xcr-credits/desktop-binaries/desktop-update.manifest",
-    "https://github.com/xcr-org/xcr-credits/releases/latest/download/desktop-update.manifest",
+    "https://raw.githubusercontent.com/xcr-org/xcr-core/desktop-binaries/desktop-update.manifest",
+    "https://github.com/xcr-org/xcr-core/releases/latest/download/desktop-update.manifest",
 ];
 
 /// Alias for [`UPDATE_MANIFEST_URLS`].
