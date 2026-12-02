@@ -13,7 +13,7 @@ Platform-specific OS integration (macOS/Windows/Linux background node & self-upd
 - **[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios)** — Credits for iPhone & iPad (iOS)
 - **[`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android)** — Credits for Android
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the shared visual and accessibility specification.
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the shared visual and accessibility specification, and [`docs/MOBILE.md`](docs/MOBILE.md) for the shared mobile wallet capabilities and snapshot suite.
 
 ## Building & Testing
 
