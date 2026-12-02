@@ -10,7 +10,7 @@ description = "The Credits design system for egui: tokens, fonts, icons and comp
 workspace = true
 
 [dependencies]
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.121" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
 egui = "0.31"
 # Phosphor icons (MIT), regular and fill. 0.9 is the release built for egui 0.31.
 egui-phosphor = { version = "0.9", default-features = false, features = ["regular", "fill"] }

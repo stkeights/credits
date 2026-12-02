@@ -9,7 +9,7 @@
 use std::sync::OnceLock;
 
 /// Where the source code is published.
-pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-credits";
+pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-apps";
 
 /// The licence of the official app-store builds (see `LICENSING.md`).
 pub const APP_STORE_LICENCE: &str = include_str!("../assets/APACHE-2.0.txt");
