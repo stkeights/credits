@@ -623,10 +623,8 @@ pub fn licences(ui: &mut Ui, pal: &Palette, st: &mut State) {
             pal,
             "Official app-store builds of Credits Mobile are licensed to you by Sam Keightley under the Apache License 2.0. The source code is published under the GNU AGPL, version 3 or later:",
         );
-        ui.hyperlink_to(
-            TextRole::Subhead.text(crate::licences::SOURCE_URL),
-            crate::licences::SOURCE_URL,
-        );
+        let src_url = crate::licences::source_url();
+        ui.hyperlink_to(TextRole::Subhead.text(src_url), src_url);
     });
     let toggle = |st: &mut State, row: LicenceRow| {
         st.open_licence = if st.open_licence == Some(row) {

@@ -1,0 +1,27 @@
+# Credits Shared UI & Mobile Engine (`xcr-ui`)
+
+Shared `#![forbid(unsafe_code)]` client and user-interface bridge crates connecting [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) to the three dedicated platform applications (**Desktop**, **iOS**, and **Android**) with **zero duplicated wallet or design-system code**:
+
+| Crate | Consumed By | Purpose |
+| :--- | :--- | :--- |
+| **`crates/xcr-ui`** | [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop), [`xcr-ios`](https://github.com/xcr-org/xcr-ios), [`xcr-android`](https://github.com/xcr-org/xcr-android) | Shared `egui` design system: typography (`Inter`, `JetBrains Mono`), `Phosphor` icons, brand marks, WCAG-checked light/dark palettes, `Desktop` & `Phone` density scales, and reusable wallet components |
+| **`crates/xcr-mobile`** | [`xcr-ios`](https://github.com/xcr-org/xcr-ios), [`xcr-android`](https://github.com/xcr-org/xcr-android) | Platform-independent mobile wallet engine (`core` light client, background controller, `rqrr` QR scanner, hardware-unlock & phone-mining rules), touch-first screens (`ui`), `winit` + `wgpu` lifecycle (`runner`), open-source licence auditor (`licences::audit`), and optional `desktop-preview` runner (`preview`) |
+
+Platform-specific OS integration (macOS/Windows/Linux background node & self-updater; iOS UIKit, Keychain/Face ID, AVFoundation camera & `Info.plist`; Android `NativeActivity`, Keystore JNI, NDK Camera2 & APK packaging) lives exclusively in the three downstream repositories:
+
+- **[`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop)** — Credits Desktop (Windows, macOS, Linux)
+- **[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios)** — Credits for iPhone & iPad (iOS)
+- **[`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android)** — Credits for Android
+
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the shared visual and accessibility specification.
+
+## Building & Testing
+
+```bash
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
+
+## License
+
+Licensed under **GNU AGPLv3-or-later** ([`LICENSE`](LICENSE)), with official App Store builds licensed under Apache-2.0 as detailed in [`LICENSING.md`](LICENSING.md).

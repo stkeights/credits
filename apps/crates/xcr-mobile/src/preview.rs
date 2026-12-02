@@ -1,0 +1,106 @@
+//! Shared phone-sized preview window for developing and testing `xcr-ios` and `xcr-android`
+//! on Windows, macOS, and Linux without duplicating preview platform code across repositories.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use winit::dpi::LogicalSize;
+use winit::event_loop::EventLoop;
+use winit::window::{Window, WindowAttributes};
+
+use crate::Platform;
+use crate::core::mining::{DeviceSensors, FixedSensors};
+use crate::core::{Biometric, Camera, MemoryStore, SecureStore, StillCamera};
+use crate::runner::Wake;
+
+struct DesktopPreview {
+    window_title: &'static str,
+    data_subdir: &'static str,
+    fake_biometric: Biometric,
+}
+
+impl Platform for DesktopPreview {
+    fn data_dir(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("XCR_MOBILE_DATA_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("Credits").join(self.data_subdir)
+    }
+
+    fn demo(&self) -> bool {
+        std::env::var("XCR_MOBILE_DEMO").is_ok_and(|v| v == "1")
+    }
+
+    fn get_clipboard(&self) -> Option<String> {
+        arboard::Clipboard::new().ok()?.get_text().ok()
+    }
+
+    /// With `XCR_MOBILE_FAKE_FACE_ID=1` or `XCR_MOBILE_FAKE_BIOMETRIC=1`, uses an in-memory store
+    /// with the target platform's biometric kind (`FaceId` for iOS, `Fingerprint` for Android).
+    fn secure_store(&self) -> Option<Arc<dyn SecureStore>> {
+        let enabled = std::env::var("XCR_MOBILE_FAKE_FACE_ID").is_ok_and(|v| v == "1")
+            || std::env::var("XCR_MOBILE_FAKE_BIOMETRIC").is_ok_and(|v| v == "1");
+        enabled
+            .then(|| Arc::new(MemoryStore::new(Some(self.fake_biometric))) as Arc<dyn SecureStore>)
+    }
+
+    /// `XCR_MOBILE_FAKE_CAMERA=<text>` shows a QR code of `<text>` to the scanner.
+    fn camera(&self) -> Option<Arc<dyn Camera>> {
+        let text = std::env::var("XCR_MOBILE_FAKE_CAMERA")
+            .ok()
+            .filter(|t| !t.is_empty())?;
+        let cam = StillCamera::showing_qr(&text)?;
+        Some(Arc::new(cam))
+    }
+
+    fn text_scale(&self) -> f32 {
+        std::env::var("XCR_MOBILE_TEXT_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|s| s.is_finite())
+            .unwrap_or(1.0)
+    }
+
+    fn reduce_motion(&self) -> bool {
+        std::env::var("XCR_MOBILE_REDUCE_MOTION").is_ok_and(|v| v == "1")
+    }
+
+    fn device_sensors(&self) -> Option<Arc<dyn DeviceSensors>> {
+        let spec = std::env::var("XCR_MOBILE_DEVICE").unwrap_or_default();
+        Some(Arc::new(FixedSensors::from_spec(&spec)))
+    }
+
+    fn window_attributes(&self) -> WindowAttributes {
+        Window::default_attributes()
+            .with_title(self.window_title)
+            .with_inner_size(LogicalSize::new(400.0, 860.0))
+            .with_min_inner_size(LogicalSize::new(320.0, 560.0))
+    }
+}
+
+/// Runs the phone-sized desktop preview window for an app repository (`xcr-ios` or `xcr-android`).
+pub fn run_desktop_preview(
+    window_title: &'static str,
+    data_subdir: &'static str,
+    fake_biometric: Biometric,
+) {
+    let event_loop = EventLoop::<Wake>::with_user_event()
+        .build()
+        .expect("create event loop");
+    crate::run(
+        event_loop,
+        DesktopPreview {
+            window_title,
+            data_subdir,
+            fake_biometric,
+        },
+    );
+}
