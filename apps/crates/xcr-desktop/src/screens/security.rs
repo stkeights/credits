@@ -180,19 +180,14 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
                     if kit::secondary(ui, &th, Icon::Copy, "Copy words").clicked() {
                         ui.ctx().copy_text(words.clone());
                     }
-                    if kit::secondary(ui, &th, Icon::Download, "Save backup card").clicked() {
-                        // In a decoy session this goes to its throwaway folder, so the real wallet's card
-                        // is never overwritten.
-                        let out = crate::safety_tab::data_dir(cx.host.app_dir)
-                            .join("Credits-Recovery-Card.txt");
-                        let _ = std::fs::write(&out, &card);
-                        ui.ctx().copy_text(out.display().to_string());
+                    if kit::secondary(ui, &th, Icon::Copy, "Copy printable card").clicked() {
+                        ui.ctx().copy_text(card);
                     }
                 });
                 kit::note(
                     ui,
                     &th,
-                    "The backup card is saved in the data folder; its path is copied for you.",
+                    "Never keep an unencrypted recovery file next to your wallet on this computer; store it offline.",
                 );
             }
             None => {

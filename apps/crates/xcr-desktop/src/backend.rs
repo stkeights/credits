@@ -4443,6 +4443,8 @@ fn poll_network_and_wallet(
         write_settings_body(app_dir, &settings_body);
     }
     if go_mainnet {
+        // Stop the practice testnet node so 100% of CPU/GPU PoNC capacity goes to Mainnet.
+        stop_node_if_running(t_port);
         // Mainnet's keys and address, not just its view ([`UnlockedSeed`]).
         switch_network(
             real_app_dir,

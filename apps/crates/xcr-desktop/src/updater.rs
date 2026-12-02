@@ -80,10 +80,55 @@ pub fn pinned_hybrid_release_commitment() -> Option<[u8; 32]> {
         .map(|h| decode_hex_32(h).expect("valid 64-hex pinned hybrid release commitment"))
 }
 
-/// `true` strictly on 64-bit x86 Windows, the only platform `windows_x86_64_url` targets.
+/// `true` on 64-bit desktop targets (`windows-x86_64`, `macos-aarch64`, `macos-x86_64`, `linux-x86_64`).
+#[inline]
+pub const fn is_supported_self_update_target() -> bool {
+    cfg!(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+    ))
+}
+
+/// Kept as an alias for compatibility with existing tests.
+#[cfg(test)]
 #[inline]
 pub const fn is_supported_windows_self_update_target() -> bool {
     cfg!(all(target_os = "windows", target_arch = "x86_64"))
+}
+
+fn has_valid_native_executable_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 500_000 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        bytes.starts_with(b"MZ")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // 64-bit Mach-O (`MH_MAGIC_64` / `MH_CIGAM_64`) or Universal fat binary (`FAT_MAGIC`).
+        bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+    }
+    #[cfg(target_os = "linux")]
+    {
+        bytes.starts_with(b"\x7fELF")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+fn staged_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "staged-xcr-desktop.exe"
+    } else {
+        "staged-xcr-desktop"
+    }
 }
 
 /// Verifies a manifest against `classical_pk` (V1/V2, plus any present V3 signature) and, when
@@ -98,24 +143,6 @@ pub fn verify_manifest_signatures(
     }
     if let Some(hc) = hybrid_commitment
         && !manifest.verify_v3_hybrid(hc)
-    {
-        return false;
-    }
-    true
-}
-
-/// Verifies both the manifest signatures and the downloaded binary SHA-256 hash.
-pub fn verify_manifest_binary(
-    manifest: &DesktopUpdateManifest,
-    classical_pk: &[u8; 32],
-    hybrid_commitment: Option<&[u8; 32]>,
-    downloaded_bytes: &[u8],
-) -> bool {
-    if !manifest.verify_downloaded_binary(classical_pk, downloaded_bytes) {
-        return false;
-    }
-    if let Some(hc) = hybrid_commitment
-        && !manifest.verify_downloaded_binary_v3_hybrid(hc, downloaded_bytes)
     {
         return false;
     }
@@ -150,9 +177,10 @@ where
             continue;
         };
         if !verify_manifest_signatures(&manifest, classical_pk, hybrid_commitment) {
-            return Err(String::from(
+            last_err = String::from(
                 "SECURITY ALERT: rejected update manifest with invalid release signature",
-            ));
+            );
+            continue;
         }
         any_valid_seen = true;
         if manifest.build_number > current_build
@@ -213,6 +241,9 @@ fn canonical_target_exe(current_exe: &Path) -> PathBuf {
 fn silent_curl_download(url: &str, dest: &Path, max_secs: u32) -> io::Result<()> {
     let mut cmd = Command::new("curl");
     cmd.args([
+        "--proto",
+        "=https",
+        "--tlsv1.2",
         "-fsSL",
         "--max-time",
         &max_secs.to_string(),
@@ -246,7 +277,7 @@ fn silent_curl_download(url: &str, dest: &Path, max_secs: u32) -> io::Result<()>
 pub fn fetch_verified_newer_manifest(
     app_dir: &Path,
 ) -> Result<Option<DesktopUpdateManifest>, String> {
-    if !is_supported_windows_self_update_target() {
+    if !is_supported_self_update_target() {
         return Ok(None);
     }
     let pk = pinned_release_pubkey();
@@ -264,18 +295,22 @@ pub fn fetch_verified_newer_manifest(
         }
         let _ = fs::remove_file(&tmp_manifest);
     }
-    select_best_newer_manifest(results, APP_BUILD_NUMBER, &pk, hybrid_comm.as_ref())
+    let chosen = select_best_newer_manifest(results, APP_BUILD_NUMBER, &pk, hybrid_comm.as_ref())?;
+    Ok(chosen.filter(|m| {
+        m.artifact_for_os_arch(env::consts::OS, env::consts::ARCH)
+            .is_some()
+    }))
 }
 
-/// Downloads the signed executable into `app_dir/staged-xcr-desktop.exe` and verifies
-/// both its manifest signature(s) and full SHA-256 binary hash.
+/// Downloads the signed executable into `app_dir` and verifies both its manifest signature(s)
+/// and full SHA-256 binary hash for the running OS + architecture.
 pub fn download_and_verify_staged_binary(
     app_dir: &Path,
     manifest: &DesktopUpdateManifest,
 ) -> Result<PathBuf, String> {
-    if !is_supported_windows_self_update_target() {
+    if !is_supported_self_update_target() {
         return Err(String::from(
-            "Windows x86_64 binary updates cannot be staged on this OS/architecture",
+            "binary self-updates are not supported on this OS/architecture",
         ));
     }
     let pk = pinned_release_pubkey();
@@ -283,25 +318,44 @@ pub fn download_and_verify_staged_binary(
     if !verify_manifest_signatures(manifest, &pk, hybrid_comm.as_ref()) {
         return Err(String::from("invalid manifest signature"));
     }
-    let dl_tmp = app_dir.join("staged-xcr-desktop.exe.part");
-    let staged_final = app_dir.join("staged-xcr-desktop.exe");
+    let Some((download_url, _)) = manifest.artifact_for_os_arch(env::consts::OS, env::consts::ARCH)
+    else {
+        return Err(String::from(
+            "manifest has no artifact for this OS/architecture",
+        ));
+    };
+    let staged_name = staged_binary_name();
+    let dl_tmp = app_dir.join(format!("{staged_name}.part"));
+    let staged_final = app_dir.join(staged_name);
     let _ = fs::remove_file(&dl_tmp);
 
-    silent_curl_download(&manifest.windows_x86_64_url, &dl_tmp, 120)
+    silent_curl_download(download_url, &dl_tmp, 120)
         .map_err(|e| format!("download failed: {e}"))?;
 
     let bytes = fs::read(&dl_tmp).map_err(|e| format!("read staged file failed: {e}"))?;
-    if bytes.len() < 500_000 || !bytes.starts_with(b"MZ") {
+    if !has_valid_native_executable_header(&bytes) {
         let _ = fs::remove_file(&dl_tmp);
         return Err(String::from(
-            "downloaded file is not a valid Windows executable",
+            "downloaded file is not a valid native executable for this OS",
         ));
     }
-    if !verify_manifest_binary(manifest, &pk, hybrid_comm.as_ref(), &bytes) {
+    if !manifest.verify_downloaded_binary_for_os_arch(
+        env::consts::OS,
+        env::consts::ARCH,
+        &pk,
+        hybrid_comm.as_ref(),
+        &bytes,
+    ) {
         let _ = fs::remove_file(&dl_tmp);
         return Err(String::from(
             "SECURITY ALERT: SHA-256 mismatch against signed manifest — update aborted",
         ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dl_tmp, fs::Permissions::from_mode(0o755));
     }
 
     let _ = fs::remove_file(&staged_final);
@@ -309,13 +363,12 @@ pub fn download_and_verify_staged_binary(
     Ok(staged_final)
 }
 
-/// Checks all manifest candidate URLs and stages a verified silent update on `windows-x86_64`
-/// (returning `Ok(None)` safely on macOS/Linux).
+/// Checks all manifest candidate URLs and stages a verified silent update on supported 64-bit desktop OSes.
 #[allow(dead_code)]
 pub fn check_and_stage_silent_update(
     app_dir: &Path,
 ) -> Result<Option<(DesktopUpdateManifest, PathBuf)>, String> {
-    if !is_supported_windows_self_update_target() {
+    if !is_supported_self_update_target() {
         return Ok(None);
     }
     let Some(manifest) = fetch_verified_newer_manifest(app_dir)? else {
@@ -332,18 +385,23 @@ pub fn apply_staged_update_and_relaunch(
     app_dir: &Path,
     manifest: &DesktopUpdateManifest,
 ) -> Result<(), String> {
-    if !is_supported_windows_self_update_target() {
+    if !is_supported_self_update_target() {
         return Err(String::from(
-            "in-place Windows .exe self-update is only supported on windows-x86_64",
+            "in-place self-update is not supported on this OS/architecture",
         ));
     }
     let pk = pinned_release_pubkey();
     let hybrid_comm = pinned_hybrid_release_commitment();
-    let staged_path = app_dir.join("staged-xcr-desktop.exe");
+    let staged_path = app_dir.join(staged_binary_name());
     let bytes = fs::read(&staged_path).map_err(|e| format!("missing staged update: {e}"))?;
-    if bytes.len() < 500_000
-        || !bytes.starts_with(b"MZ")
-        || !verify_manifest_binary(manifest, &pk, hybrid_comm.as_ref(), &bytes)
+    if !has_valid_native_executable_header(&bytes)
+        || !manifest.verify_downloaded_binary_for_os_arch(
+            env::consts::OS,
+            env::consts::ARCH,
+            &pk,
+            hybrid_comm.as_ref(),
+            &bytes,
+        )
     {
         let _ = fs::remove_file(&staged_path);
         return Err(String::from(
@@ -376,6 +434,11 @@ pub fn apply_staged_update_and_relaunch(
     };
 
     if direct_ok {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target_exe, fs::Permissions::from_mode(0o755));
+        }
         let _ = fs::remove_file(&staged_path);
         let _ = Command::new(&target_exe).spawn();
         std::process::exit(0);
@@ -526,19 +589,35 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("SECURITY ALERT"), "{err}");
+        // Stale mirror with invalid/old-key signature does NOT block a valid newer mirror:
+        let chosen_after_bad = select_best_newer_manifest(
+            [
+                Ok(m_classical_only.to_manifest_text()),
+                Ok(m_newest.to_manifest_text()),
+            ],
+            118,
+            &pk,
+            Some(&hc),
+        )
+        .unwrap()
+        .expect("valid mirror must succeed even if an earlier mirror had an old signature");
+        assert_eq!(chosen_after_bad.build_number, 125);
     }
 
     #[test]
-    fn windows_target_guard_matches_compile_target() {
+    fn target_guard_matches_compile_target() {
         assert_eq!(
             is_supported_windows_self_update_target(),
             cfg!(all(target_os = "windows", target_arch = "x86_64"))
         );
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
-        {
-            let tmp = std::env::temp_dir();
-            assert_eq!(fetch_verified_newer_manifest(&tmp), Ok(None));
-            assert_eq!(check_and_stage_silent_update(&tmp), Ok(None));
-        }
+        assert!(
+            is_supported_self_update_target()
+                || !cfg!(any(
+                    all(target_os = "windows", target_arch = "x86_64"),
+                    all(target_os = "macos", target_arch = "aarch64"),
+                    all(target_os = "macos", target_arch = "x86_64"),
+                    all(target_os = "linux", target_arch = "x86_64"),
+                ))
+        );
     }
 }

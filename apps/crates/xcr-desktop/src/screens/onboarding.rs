@@ -1,8 +1,6 @@
 //! First run (create or restore, save the phrase, start earning) and the unlock screen. Both
 //! sit centred on the canvas without the sidebar: there's nothing to navigate to yet.
 
-use std::fs;
-
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 use xcr_ui::{Banner, Button, Icon, TextField, TextRole, Theme, Tone, space};
 
@@ -19,7 +17,7 @@ pub struct OnboardingUi {
     enable_earning: bool,
     arm_mainnet: bool,
     gift_code: String,
-    saved_card: Option<Result<String, String>>,
+    copied_card: bool,
     unlock_password: String,
 }
 
@@ -33,7 +31,7 @@ impl Default for OnboardingUi {
             enable_earning: true,
             arm_mainnet: true,
             gift_code: String::new(),
-            saved_card: None,
+            copied_card: false,
             unlock_password: String::new(),
         }
     }
@@ -181,9 +179,11 @@ fn create(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         .show(ui, &th)
         .clicked();
     if (clicked || enter) && blocked.is_none() {
+        let pw = std::mem::take(&mut st.password);
+        let rw = std::mem::take(&mut st.words);
         cx.send(UserCommand::CreateOrSetupWallet {
-            password: (!st.password.is_empty()).then(|| st.password.clone()),
-            recovery_words: restoring.then(|| st.words.clone()),
+            password: (!pw.is_empty()).then_some(pw),
+            recovery_words: restoring.then_some(rw),
         });
         st.step = 2;
     }
@@ -200,7 +200,7 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
     kit::para(
         ui,
         &th,
-        "These 24 words are your wallet. Write them down or save the backup card somewhere safe. Anyone who has them can spend your money; nobody, including Credits, can restore them for you.",
+        "These 24 words are your wallet. Write them down on paper or store them in an offline password manager. Anyone who has them can spend your money; nobody, including Credits, can restore them for you.",
     );
     ui.add_space(space::MD);
     match cx.host.secrets.recovery_words() {
@@ -211,38 +211,19 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
                 if kit::secondary(ui, &th, Icon::Copy, "Copy words").clicked() {
                     ui.ctx().copy_text(words.clone());
                 }
-                if kit::secondary(ui, &th, Icon::Download, "Save backup card").clicked() {
-                    // In a decoy session this goes to its throwaway folder, so the real wallet's card
-                    // is never overwritten.
-                    let out = crate::safety_tab::data_dir(cx.host.app_dir)
-                        .join("Credits-Recovery-Card.txt");
-                    st.saved_card = Some(
-                        fs::write(&out, &card)
-                            .map(|()| out.display().to_string())
-                            .map_err(|e| e.to_string()),
-                    );
+                if kit::secondary(ui, &th, Icon::Copy, "Copy printable card").clicked() {
+                    ui.ctx().copy_text(card);
+                    st.copied_card = true;
                 }
             });
-            match &st.saved_card {
-                Some(Ok(path)) => {
-                    kit::status_line(
-                        ui,
-                        &th,
-                        Tone::Success,
-                        Icon::Check,
-                        &format!("Saved to {path}"),
-                    );
-                }
-                Some(Err(e)) => {
-                    kit::status_line(
-                        ui,
-                        &th,
-                        Tone::Danger,
-                        Icon::Failed,
-                        &format!("Couldn't save it: {e}"),
-                    );
-                }
-                None => {}
+            if st.copied_card {
+                kit::status_line(
+                    ui,
+                    &th,
+                    Tone::Success,
+                    Icon::Check,
+                    "Copied recovery card — paste onto offline storage or print, then clear your clipboard.",
+                );
             }
         }
         None => {
@@ -330,7 +311,7 @@ fn earning(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         });
         if !st.gift_code.trim().is_empty() {
             cx.send(UserCommand::RedeemGiftOrHeldPayment {
-                code_or_id: st.gift_code.clone(),
+                code_or_id: std::mem::take(&mut st.gift_code),
             });
         }
     }
