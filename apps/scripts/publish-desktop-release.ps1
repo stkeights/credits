@@ -69,27 +69,37 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 $PublishedExeName = "xcr-desktop-windows-x86_64.exe"
 $PublishedExePath = Join-Path $StageDir $PublishedExeName
 $DownloadUrl = if ($SignGitHubRelease) {
-    "https://github.com/xcr-org/xcr-credits/releases/download/$ReleaseTag/$PublishedExeName"
+    "https://github.com/xcr-org/xcr-apps/releases/download/$ReleaseTag/$PublishedExeName"
 } else {
-    "https://raw.githubusercontent.com/xcr-org/xcr-credits/$BinaryDistBranch/$PublishedExeName"
+    "https://raw.githubusercontent.com/xcr-org/xcr-apps/$BinaryDistBranch/$PublishedExeName"
+}
+
+$SiblingCore = Join-Path (Split-Path -Parent $RepoRoot) "credit"
+$CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
+    & cargo build --release --manifest-path (Join-Path $SiblingCore "Cargo.toml") -p xcr-cli
+    if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-cli in sibling core repo failed" }
+    Join-Path $SiblingCore "target\release\xcr-cli.exe"
+} elseif (Get-Command xcr-cli.exe -ErrorAction SilentlyContinue) {
+    (Get-Command xcr-cli.exe).Source
+} else {
+    $ToolsDir = Join-Path $RepoRoot "target\release\core-cli"
+    & cargo install --root $ToolsDir --git https://github.com/xcr-org/xcr-credits.git xcr-cli
+    if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli failed" }
+    Join-Path $ToolsDir "bin\xcr-cli.exe"
 }
 
 if ($SignGitHubRelease) {
-    Write-Host "Building xcr-cli release signer ($FullVersion)..." -ForegroundColor Cyan
-    & cargo build --release -p xcr-cli
-    if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-cli failed" }
     Write-Host "Downloading CI-built release binary from $DownloadUrl ..." -ForegroundColor Cyan
     & curl.exe -fsSL --max-time 120 $DownloadUrl -o $PublishedExePath
     if ($LASTEXITCODE -ne 0) { throw "Failed to download $DownloadUrl (wait for GitHub Actions release workflow to finish)" }
 } else {
-    Write-Host "Building release binaries ($FullVersion)..." -ForegroundColor Cyan
-    & cargo build --release -p xcr-desktop -p xcr-cli
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    Write-Host "Building release binary xcr-desktop ($FullVersion)..." -ForegroundColor Cyan
+    & cargo build --release -p xcr-desktop
+    if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-desktop failed" }
     $BuiltDesktop = Join-Path $RepoRoot "target\release\xcr-desktop.exe"
     Copy-Item -Force $BuiltDesktop $PublishedExePath
 }
 
-$CliExe = Join-Path $RepoRoot "target\release\xcr-cli.exe"
 $ManifestPath = Join-Path $StageDir "desktop-update.manifest"
 
 # The release being shipped must pin the current key, or it could never be updated again.
@@ -155,6 +165,8 @@ if (-not $SignGitHubRelease) {
         # The staging repo has none of this repo's settings, so lend it gh's GitHub login when there is one.
         $CredArgs = if (Get-Command gh.exe -ErrorAction SilentlyContinue) { @("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential") } else { @() }
         & git @CredArgs --git-dir=$StageGitDir push -f $RemoteUrl "HEAD:refs/heads/$BinaryDistBranch"
+        # Mirror manifest & binary to xcr-org/xcr-credits desktop-binaries so pre-split Desktop installs auto-update seamlessly:
+        & git @CredArgs --git-dir=$StageGitDir push -f "https://github.com/xcr-org/xcr-credits.git" "HEAD:refs/heads/$BinaryDistBranch"
         Remove-Item -Recurse -Force $StageGitDir
     }
 }
