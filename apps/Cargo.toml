@@ -1,22 +1,23 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/xcr-ui",
     "crates/xcr-desktop",
-    "crates/xcr-mobile",
-    "crates/xcr-mobile-platform",
+]
+default-members = [
+    "crates/xcr-desktop",
 ]
 
 [workspace.package]
 version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-apps"
+repository = "https://github.com/xcr-org/xcr-desktop"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# Optimize post-quantum ML-DSA/ML-KEM, Curve25519, Bulletproof, PoNC, and STARK math in dev/test builds.
+# Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds
+# so cryptographic stack frames stay compact inside 1 MiB Windows test threads.
 [profile.dev.package.xcr-crypto]
 opt-level = 2
 

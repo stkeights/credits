@@ -10,15 +10,15 @@ description = "Native egui Desktop Wallet & 1-Click Automatic Background Node fo
 workspace = true
 
 [dependencies]
-xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.122" }
-xcr-ui = { path = "../xcr-ui" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.4.123" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.4.0" }
 eframe = "0.31"
 wgpu = "24"
 pollster = "0.4"

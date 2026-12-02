@@ -1,4 +1,4 @@
-name: Credits Apps (Desktop, Mobile & UI) CI
+name: Credits Desktop CI
 
 on:
   push:
@@ -10,7 +10,7 @@ env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: apps-ci-${{ github.ref }}
+  group: desktop-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
