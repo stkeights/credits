@@ -23,3 +23,5 @@ serde_json = "1"
 # HTTPS to public chain APIs and the user's own nodes. rustls with the ring provider and the
 # Mozilla root list: this is the transport only and never sees a wallet key.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# ChaCha20-Poly1305 and domain-separated hashing for the encrypted history file.
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }

@@ -4459,6 +4459,7 @@ dependencies = [
  "sha2",
  "sha3",
  "ureq",
+ "xcr-crypto",
  "zeroize",
 ]
 
