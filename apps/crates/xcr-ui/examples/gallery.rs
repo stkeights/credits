@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Every Credits component in a window, with switches for theme and density.
 //!
 //! ```text

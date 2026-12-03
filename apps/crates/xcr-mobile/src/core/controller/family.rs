@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Family Pockets and the vault guardian key on the command thread. The wallet logic is shared
 //! with Credits Desktop in `xcr_cli::family` and `xcr_cli::guardian`; anything that signs
 //! arrives here only after the review sheet.

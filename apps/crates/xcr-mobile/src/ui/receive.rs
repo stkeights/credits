@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Receive: a QR code for the private or public address with the address in groups under it,
 //! an optional requested amount, and (on its own screen) your `@handle`.
 

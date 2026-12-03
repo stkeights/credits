@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Offline: pay and get paid in person with no internet, and send a payment with a poor
 //! connection through someone who has one (`docs/OFFLINE.md`).
 //!

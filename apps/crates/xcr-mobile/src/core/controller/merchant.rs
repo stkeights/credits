@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Receipts, travel-rule details, private refunds and reserves checks. The logic is in
 //! `xcr_cli::merchant`, shared with Credits Desktop, `xcr-cli` and `xcr-gateway`.
 

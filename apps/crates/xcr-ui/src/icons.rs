@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Icons (`docs/DESIGN.md` §5): Phosphor, outline by default and filled for the selected tab.
 //!
 //! [`Icon`] is the set the apps use, named for what it means in Credits. Each has an accessible

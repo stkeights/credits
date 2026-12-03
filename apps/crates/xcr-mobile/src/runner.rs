@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The `winit` + `wgpu` + `egui` event loop shared by Android, iOS and the desktop preview.
 //!
 //! Mobile lifecycle rules this follows:

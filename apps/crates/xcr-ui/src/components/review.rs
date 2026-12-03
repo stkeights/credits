@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The review sheet's content: what a person reads before anything is signed.
 
 use egui::{CornerRadius, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Thin phone helpers over the `xcr-ui` components (`docs/DESIGN.md` §6), so every screen
 //! draws the same kit widgets with one call. Only the few controls the kit doesn't have yet
 //! (a switch, a selectable chip, a hold-to-confirm button) are drawn here, from kit tokens.

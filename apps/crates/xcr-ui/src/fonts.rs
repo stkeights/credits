@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The embedded fonts: Credits Inter (Inter with tabular digits, three weights) for text,
 //! JetBrains Mono for addresses and Phosphor for icons. See `assets/fonts/README.md` for where they come from.
 

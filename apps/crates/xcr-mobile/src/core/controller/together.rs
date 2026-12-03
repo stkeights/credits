@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Together screen's commands: held payments, group pledges, burn receipts and polls.
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Buttons: primary, secondary, tertiary and destructive.
 
 use egui::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Status chips and inline banners. Status is always colour, an icon and a word.
 
 use std::sync::Arc;

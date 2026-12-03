@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Trade (`docs/DESIGN.md` §7): Swap (the best of the pool and the order book), Orders (limit
 //! orders, the live book and your open orders), Other coins and Cash ([`super::p2p`]), plus
 //! bundles of several steps that all happen or none do ([`super::bundle`]).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! "Move to a new wallet", at the top of Home while the wallet's seed was made by an
 //! earlier, guessable build (`xcr_sdk::is_current_seed`). Three steps: make the new wallet, write
 //! down its words, move the money. The controller does the work.

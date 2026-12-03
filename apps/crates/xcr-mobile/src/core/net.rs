@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Light-client networking: the wallet's own lists of nodes and an RPC pool that moves between
 //! them.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Every screen of the demo wallet at iPhone size, in light and dark.
 //!
 //! `every_screen_draws` runs on every `cargo test`: it drives each screen through the harness

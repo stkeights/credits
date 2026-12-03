@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Deeds and endorsements, on the Ownership screen under You. Anything that signs opens the
 //! review sheet.
 

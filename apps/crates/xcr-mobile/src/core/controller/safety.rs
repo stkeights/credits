@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Safeguards screen's commands, On-Chain Safety Vaults (`VaultState` + WOTS+ Guardian
 //! Cancel), Heartbeat Legacy Splits + 1-Tap Live Veto, Shamir `k`-of-`n` Guardian Share backups,
 //! and the duress PIN's decoy session.

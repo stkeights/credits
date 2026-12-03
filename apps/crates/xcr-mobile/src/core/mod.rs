@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Platform-independent wallet core: no UI, no windowing, no GPU.
 
 pub mod controller;

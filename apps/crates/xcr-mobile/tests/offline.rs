@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Offline screen: what a receiver is told before accepting a payment offline, the codes a
 //! payer shows, and the lists of payments waiting to settle.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Inputs and small controls: segmented control, amount input, text field, icon and link
 //! buttons. Inputs have their label above and their helper or error below, never a
 //! placeholder alone.

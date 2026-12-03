@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Family Pockets (a screen opened from the Wallet screen) and the vault guardian key (in
 //! Settings).
 //!

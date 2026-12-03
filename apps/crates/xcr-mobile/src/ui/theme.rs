@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Credits design system (`xcr-ui`) at phone density. See `docs/DESIGN.md` for the rules.
 //!
 //! Both themes are installed once with [`install`]; [`set_appearance`] then picks Light, Dark

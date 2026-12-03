@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Together screen: polls only where the network's rules allow them, and nothing that
 //! signs happens without the review sheet.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Command handlers for converting payments and bundles.
 //!
 //! The review sheets quote everything first (`ui/convert.rs`, `ui/bundle.rs`); by the time a command arrives

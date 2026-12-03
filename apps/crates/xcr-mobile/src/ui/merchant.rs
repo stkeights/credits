@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! "Receipts, refunds and reserves", under the Send tab: pay a shop or exchange with an
 //! encrypted receipt (travel-rule details and a one-time return address when wanted), take
 //! customers' receipts and refund them privately, and check an exchange's proof of reserves.

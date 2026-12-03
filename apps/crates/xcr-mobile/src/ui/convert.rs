@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Converting payments: pay with one token while the recipient gets exact XCR, or another
 //! token, converted through the order book in the same step.
 //!

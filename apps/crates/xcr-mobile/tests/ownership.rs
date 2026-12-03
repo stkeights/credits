@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Deeds, endorsements and the deposit filter in Credits Mobile: commands reach the shared
 //! panel logic (`xcr_cli::ownership_panel`, tested against a real daemon in `xcr-cli`), and the
 //! Ownership screen under You draws them. Offline.

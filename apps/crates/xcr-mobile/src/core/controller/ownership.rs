@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Deeds, endorsements and the deposit filter on the command thread. The commands themselves
 //! are shared with Credits Desktop (`xcr_cli::ownership_panel`).
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! QR scanning: camera frames in, text out.
 //!
 //! Each platform implements [`Camera`] and hands over plain greyscale frames (the Y plane of

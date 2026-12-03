@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Paying with no internet and sending with poor internet (`docs/OFFLINE.md`).
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers.

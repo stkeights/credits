@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! On-device persistence: settings and the Safety Vault ledger.
 //!
 //! The wallet file itself uses the same `XCRENC01` keystore format as `xcr-desktop`.

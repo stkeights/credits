@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The duress PIN end to end through the wallet controller: set it, unlock with it and see only
 //! the decoy, lock, and find the real wallet and its files untouched.
 

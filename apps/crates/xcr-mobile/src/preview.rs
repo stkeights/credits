@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Shared phone-sized preview window for developing and testing `xcr-ios` and `xcr-android`
 //! on Windows, macOS, and Linux without duplicating preview platform code across repositories.
 

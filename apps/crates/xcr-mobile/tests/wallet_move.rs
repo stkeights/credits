@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! A wallet whose seed an earlier build made guessable is flagged, and the move to a new wallet
 //! saves and shows the replacement before any money moves. Offline: nothing here is confirmed,
 //! so nothing is sent.

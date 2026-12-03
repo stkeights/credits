@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Family Pockets and the vault guardian key on the phone: the parent sees a child's spending,
 //! and nothing that signs happens without the review sheet.
 

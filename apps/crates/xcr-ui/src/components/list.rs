@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! List rows, activity rows, avatars and section headers.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2, WidgetInfo, WidgetType};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The read-only snapshot the UI renders every frame.
 
 use std::collections::VecDeque;

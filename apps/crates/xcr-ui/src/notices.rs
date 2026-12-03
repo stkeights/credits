@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Licences of the assets `xcr-ui` embeds that aren't Rust crates: the fonts. Apps list these
 //! next to their crate licences (Settings → Open-source licences).
 

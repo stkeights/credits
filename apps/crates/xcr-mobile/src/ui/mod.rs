@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Touch-first egui UI shared by Android and iOS, built from the `xcr-ui` kit. Design rules:
 //! `docs/DESIGN.md` (§7 information architecture, §8 phones).
 //!

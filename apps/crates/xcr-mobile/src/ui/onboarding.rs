@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! First run and unlock (`docs/DESIGN.md` §8): three short screens (what Credits is, private
 //! by default, your phrase is your account), then create or restore. Backing up the phrase is
 //! nudged from Home afterwards, not forced before the first look.

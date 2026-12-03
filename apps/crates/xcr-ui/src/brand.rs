@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Brand drawing: the gradient, the Credits mark, QR codes, token colours and address groups.
 
 use egui::{

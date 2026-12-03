@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Grow (`docs/DESIGN.md` §7): earn swap fees by adding to a pool and park savings in the
 //! 24-hour Safety Vault. (Network PoNC mining stays in Credits Desktop and `xcr-node`.)
 

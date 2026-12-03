@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Together: hold a payment for someone, pool money towards a goal, burn with a public
 //! receipt, and (on networks whose rules allow them, never mainnet) advisory polls.
 //!

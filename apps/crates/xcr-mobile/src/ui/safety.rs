@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Safeguards screen (from Security): On-Chain Safety Vaults (`VaultState` + WOTS+ Guardian
 //! Cancel), Heartbeat Legacy Splits + 1-Tap Live Veto + Finalized-Only Legacy Gift Scanner,
 //! Shamir `k`-of-`n` Guardian Share Backup, alerts, contacts and check words, envelopes, and the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! A believable, fully offline wallet for UI screenshots and the preview's demo mode
 //! (`XCR_MOBILE_DEMO=1`). Nothing here touches the network or a real key.
 

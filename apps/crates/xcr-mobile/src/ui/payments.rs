@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! "More ways to pay", under the Send tab: limited keys, covered fees, pre-signed transfers,
 //! pay buttons and local-currency invoices.
 //!

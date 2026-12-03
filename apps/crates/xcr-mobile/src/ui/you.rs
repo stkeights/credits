@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! You (`docs/DESIGN.md` §7): Together, Ownership, Family and recovery, the Security checkup,
 //! Offline and connectivity, Settings and Advanced, each one tap from here.
 

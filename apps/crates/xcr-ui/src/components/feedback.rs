@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Empty states, loading skeletons, the stepper for multi-step flows, and the toast.
 
 use egui::{

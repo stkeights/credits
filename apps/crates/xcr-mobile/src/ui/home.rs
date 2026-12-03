@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Home (`docs/DESIGN.md` §7): the balance card and quick actions, the things that need you,
 //! holdings, and recent activity grouped by day.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The licences shown in Settings → Open-source licences: the app's own, those of every
 //! third-party crate compiled into the platform build (`xcr-ios` or `xcr-android`), and those of
 //! the fonts and icons `xcr-ui` embeds.
@@ -11,7 +13,7 @@ use std::sync::OnceLock;
 /// Default source URL when running shared `xcr-mobile` unit tests standalone.
 pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-ui";
 
-/// The licence of the official app-store builds (see `LICENSING.md`).
+/// The project's Apache-2.0 licence text (see `LICENSE` and `LICENSING.md`).
 pub const APP_STORE_LICENCE: &str = include_str!("../assets/APACHE-2.0.txt");
 
 const BUNDLED: &str = include_str!("../assets/licences.txt");

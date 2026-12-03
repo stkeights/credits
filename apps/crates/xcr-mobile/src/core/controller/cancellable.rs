@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cancellable sends in Credits Mobile: sending with a cancel window, cancelling, the pending
 //! payments both ways, and the new-recipient threshold.
 //!

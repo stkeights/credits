@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The screens under You: Security (the checkup, biometric unlock, lock, recovery phrase),
 //! Settings (appearance, hide balances, network), Advanced (prove ownership, tax records, the
 //! public address) and Open-source licences.
@@ -630,7 +632,7 @@ pub fn licences(ui: &mut Ui, pal: &Palette, st: &mut State) {
         widgets::note(
             ui,
             pal,
-            "Official app-store builds of Credits Mobile are licensed to you by Sam Keightley under the Apache License 2.0. The source code is published under the GNU AGPL, version 3 or later:",
+            "Credits Mobile is free and open-source software, licensed under the Apache License, Version 2.0:",
         );
         let src_url = crate::licences::source_url();
         ui.hyperlink_to(TextRole::Subhead.text(src_url), src_url);

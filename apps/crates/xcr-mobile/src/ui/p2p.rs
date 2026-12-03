@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Trading with people instead of pools: swaps with other chains (Bitcoin, Ethereum, …) and
 //! cash trades over bank rails. The logic is shared with the desktop in `xcr_cli::swaps`.
 //!

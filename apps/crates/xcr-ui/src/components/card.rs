@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cards and stat tiles.
 
 use egui::{CornerRadius, Pos2, Response, Sense, Shape, Stroke, Ui, Vec2};

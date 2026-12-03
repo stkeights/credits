@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The full-screen QR scanner: live camera preview, a viewfinder, and Cancel.
 //!
 //! Frames come from the platform [`Camera`]; decoding happens off the UI thread in

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Background controller: owns the seed, runs commands, and polls the network.
 //!
 //! The UI thread never blocks. It reads an `Arc<Snapshot>` and sends [`Command`]s. Two worker

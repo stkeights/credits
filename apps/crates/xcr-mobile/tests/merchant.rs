@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Receipts, refunds and reserves under the Send tab: a shop sees a customer's travel-rule
 //! details and refunds only through the review sheet, and a reserves check shows its verdict.
 

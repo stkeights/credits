@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Pay (`docs/DESIGN.md` §7): Send and Receive, then every other way to pay one tap deeper:
 //! requests in dollars or euros, pay buttons, pre-signed sends, covered fees, limited keys and
 //! your `@handle`, offline payments and the merchant tools. Send also shows saved contacts and

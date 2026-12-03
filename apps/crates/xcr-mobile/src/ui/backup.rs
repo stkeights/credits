@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Backing up the recovery phrase, nudged from Home until it's done (`docs/DESIGN.md` §8).
 //! Two steps: write the 24 words down, then check three of them by choosing each from four
 //! words, so it never relies on memory alone (WCAG 3.3.8).

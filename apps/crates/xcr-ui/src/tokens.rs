@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Design tokens from `docs/DESIGN.md` §2 and §4: colours, spacing, corner radii, elevation,
 //! motion and the phone / desktop [`Density`].
 //!

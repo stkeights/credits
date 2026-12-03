@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Send XCR or a token: the recipient (typed, pasted or scanned, checked as you go), the amount,
 //! then the review sheet with the full address in groups before anything is signed.
 

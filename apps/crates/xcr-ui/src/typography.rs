@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The type scale (`docs/DESIGN.md` §3) and the font families behind it.
 //!
 //! egui draws one weight per font file, so each weight is its own [`FontFamily`]:

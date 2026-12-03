@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The component gallery (`xcr_ui::gallery`) in phone and desktop density, light and dark.
 //!
 //! `every_component_draws` runs on every `cargo test`: it drives the whole gallery through the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cancellable sends on the phone: the cancel-window choice on the send review, the pending
 //! payments both ways (Wallet and Send tabs), and the new-recipient threshold (Settings).
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Device binding and biometric unlock, end to end through the wallet controller, against the
 //! in-memory secure store. The platform stores (Keychain, Keystore) implement the same trait.
 

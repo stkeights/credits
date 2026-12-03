@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Device-bound key storage and biometric unlock.
 //!
 //! Each platform implements [`SecureStore`] over its hardware-backed store: the iOS Keychain

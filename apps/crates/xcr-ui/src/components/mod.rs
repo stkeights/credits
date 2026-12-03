@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Components from `docs/DESIGN.md` §6, built once here so screens don't hand-draw them.
 //!
 //! Every component takes a [`Theme`]: the [`Palette`], the [`Density`] (phone or desktop

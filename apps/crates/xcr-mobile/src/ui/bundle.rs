@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Bundles (Trade, "Bundle"): up to 16 steps that all happen or none do. Pay several people
 //! and swap in one go, or chain a multi-step trade.
 //!

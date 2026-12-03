@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The review sheet (`docs/DESIGN.md` §1.1, §6): every action that signs something opens it
 //! first. A bottom sheet over a scrim, with the drag handle, a plain-language summary, the full
 //! address in groups, the fee and the total, and a hold-to-confirm button. Cancel, a tap on the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Market data for the mobile UI: tokens, liquidity pools and the order book.
 //!
 //! This module only fetches and caches. The pricing maths (swap quote, mid price, pool

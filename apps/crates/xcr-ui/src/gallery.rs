@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Every component on one page, in either density and theme: the source of the snapshot
 //! images in `tests/snapshots/`, and a reference for screen authors to copy from.
 //!
