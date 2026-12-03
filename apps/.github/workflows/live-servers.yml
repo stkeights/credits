@@ -1,0 +1,30 @@
+name: Live servers
+
+# Asks every default chain server and price source a real question with the wallet's own code.
+# It depends on other people's servers, so it is kept apart from the build checks: it runs when
+# the defaults change, once a week, and on request.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - crates/xcr-multichain/src/net/endpoints.rs
+      - crates/xcr-multichain/src/rates.rs
+      - crates/xcr-multichain/tests/live.rs
+      - .github/workflows/live-servers.yml
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: Default servers and price sources answer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p xcr-multichain --test live -- --ignored --nocapture --test-threads=1
