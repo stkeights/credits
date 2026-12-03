@@ -143,7 +143,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 71] = [
+    const SOURCES: [(&str, &str); 81] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -192,7 +192,35 @@ mod glyph_tests {
             include_str!("backend/trade_plans.rs"),
         ),
         ("backend/together.rs", include_str!("backend/together.rs")),
-        ("exchange.rs", include_str!("exchange.rs")),
+        ("exchange/mod.rs", include_str!("exchange/mod.rs")),
+        (
+            "exchange/launch_card.rs",
+            include_str!("exchange/launch_card.rs"),
+        ),
+        ("exchange/model.rs", include_str!("exchange/model.rs")),
+        ("exchange/network.rs", include_str!("exchange/network.rs")),
+        (
+            "exchange/orderbook_cards.rs",
+            include_str!("exchange/orderbook_cards.rs"),
+        ),
+        (
+            "exchange/pool_cards.rs",
+            include_str!("exchange/pool_cards.rs"),
+        ),
+        (
+            "exchange/spread_bot_card.rs",
+            include_str!("exchange/spread_bot_card.rs"),
+        ),
+        (
+            "exchange/swap_cards.rs",
+            include_str!("exchange/swap_cards.rs"),
+        ),
+        ("exchange/tests.rs", include_str!("exchange/tests.rs")),
+        (
+            "exchange/trade_key.rs",
+            include_str!("exchange/trade_key.rs"),
+        ),
+        ("exchange/view.rs", include_str!("exchange/view.rs")),
         ("wallet_tab.rs", include_str!("wallet_tab.rs")),
         ("atomic_swap.rs", include_str!("atomic_swap.rs")),
         ("p2p_fiat.rs", include_str!("p2p_fiat.rs")),
