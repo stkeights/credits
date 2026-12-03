@@ -98,11 +98,16 @@ impl Eip1559Tx {
         ]
     }
 
-    /// The hash that is signed: `keccak256(0x02 || rlp(fields))`.
-    pub fn signing_hash(&self) -> [u8; 32] {
+    /// The transaction without a signature: `0x02 || rlp(fields)`.
+    pub fn unsigned_bytes(&self) -> Vec<u8> {
         let mut payload = vec![0x02];
         payload.extend(rlp::list(&self.fields()));
-        keccak256(&payload)
+        payload
+    }
+
+    /// The hash that is signed: `keccak256(0x02 || rlp(fields))`.
+    pub fn signing_hash(&self) -> [u8; 32] {
+        keccak256(&self.unsigned_bytes())
     }
 
     pub fn sign(&self, private_key: &[u8; 32]) -> Result<SignedTx, SignError> {

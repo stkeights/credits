@@ -121,6 +121,19 @@ pub(crate) mod testing {
         }
     }
 
+    /// A transport that answers each request from a function of its URL and body.
+    pub struct Router<F>(pub F);
+
+    impl<F: Fn(&str, &str) -> Result<String, NetError> + Send + Sync> Transport for Router<F> {
+        fn get(&self, url: &str) -> Result<Body, NetError> {
+            (self.0)(url, "").map(String::into_bytes)
+        }
+
+        fn post(&self, url: &str, _content_type: &str, body: &[u8]) -> Result<Body, NetError> {
+            (self.0)(url, &String::from_utf8_lossy(body)).map(String::into_bytes)
+        }
+    }
+
     impl Transport for Script {
         fn get(&self, url: &str) -> Result<Body, NetError> {
             self.next(url, b"")

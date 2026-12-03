@@ -122,10 +122,15 @@ impl SolanaClient<'_> {
     /// Lamports a new token account must hold to exist: the one-off cost of paying someone
     /// who has never held the token.
     pub fn token_account_rent(&self) -> Result<u64, NetError> {
-        whole(Some(&self.rpc(
-            "getMinimumBalanceForRentExemption",
-            json!([TOKEN_ACCOUNT_BYTES]),
-        )?))
+        self.rent(TOKEN_ACCOUNT_BYTES)
+    }
+
+    /// Lamports an account holding `bytes` of data must keep to exist. With zero bytes this is
+    /// the least a plain wallet address can hold.
+    pub fn rent(&self, bytes: u64) -> Result<u64, NetError> {
+        whole(Some(
+            &self.rpc("getMinimumBalanceForRentExemption", json!([bytes]))?,
+        ))
     }
 
     /// A priority fee, in micro-lamports per compute unit, that recent transactions touching

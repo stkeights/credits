@@ -25,3 +25,4 @@ pub mod net;
 pub mod rates;
 pub mod scan;
 pub mod tax;
+pub mod wallet;

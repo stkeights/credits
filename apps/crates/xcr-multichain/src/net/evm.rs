@@ -78,7 +78,8 @@ impl EvmClient<'_> {
         self.eth_call(token, &DOMAIN_SEPARATOR)
     }
 
-    fn eth_call(&self, to: &Address, data: &[u8]) -> Result<[u8; 32], NetError> {
+    /// A read-only contract call that returns one 32-byte word.
+    pub fn eth_call(&self, to: &Address, data: &[u8]) -> Result<[u8; 32], NetError> {
         let reply = self.rpc(
             "eth_call",
             json!([{ "to": to_checksum(to), "data": format!("0x{}", hex::encode(data)) }, "latest"]),
