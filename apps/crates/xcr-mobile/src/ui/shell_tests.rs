@@ -161,3 +161,63 @@ fn a_tap_on_confirm_does_not_sign_but_holding_does() {
         std::thread::sleep(Duration::from_millis(30));
     }
 }
+
+/// A Bitcoin address for whichever network the demo wallet is on.
+fn bitcoin_address(app: &MobileApp) -> String {
+    let network = crate::core::controller::external_network(app.ctrl.snapshot().network);
+    xcr_multichain::keys::ExternalKeys::derive(&[1; 32], network)
+        .unwrap()
+        .address(xcr_multichain::ChainId::Bitcoin)
+}
+
+#[test]
+fn scanning_a_bitcoin_request_opens_other_assets_with_the_form_filled() {
+    let mut app = demo_app();
+    let address = bitcoin_address(&app);
+    let link = format!("bitcoin:{address}?amount=0.0015");
+    app.set_camera(Some(Arc::new(StillCamera::showing_qr(&link).unwrap())));
+    let mut h = harness(app);
+    h.state_mut().open_send();
+    h.run_steps(2);
+    h.get_by_label("Scan QR code").click();
+    let start = Instant::now();
+    while h.state().route() != Some(Route::OtherAssets) {
+        assert!(start.elapsed() < Duration::from_secs(10), "nothing scanned");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (asset, to, amount) = h.state().external.form();
+    assert_eq!(asset, Some(xcr_multichain::ExternalAsset::Btc));
+    assert_eq!(to, address);
+    assert_eq!(amount, "0.0015");
+    // Nothing of it leaked into the Credits send form.
+    assert!(h.state().send.to.is_empty());
+}
+
+#[test]
+fn pasting_decides_between_credits_and_other_chains() {
+    let mut app = demo_app();
+    let address = bitcoin_address(&app);
+    // A Credits link pasted into Send stays in Send.
+    app.open_send();
+    app.send.paste_requested = true;
+    assert!(app.take_paste_request());
+    app.deliver_paste(LINK);
+    assert_eq!(app.send.to, LINK);
+    assert_eq!(app.route(), None);
+    // A Bitcoin address pasted there opens Other assets instead.
+    app.send.to.clear();
+    app.send.paste_requested = true;
+    assert!(app.take_paste_request());
+    app.deliver_paste(&address);
+    assert!(app.send.to.is_empty());
+    assert_eq!(app.route(), Some(Route::OtherAssets));
+    assert_eq!(app.external.form().1, address);
+    // Back goes to the list of assets first, then leaves the screen.
+    let snap = app.ctrl.snapshot();
+    app.go_back(&snap);
+    assert_eq!(app.route(), Some(Route::OtherAssets));
+    assert_eq!(app.external.form().0, None);
+    app.go_back(&snap);
+    assert_eq!(app.route(), None);
+}

@@ -74,6 +74,27 @@ pub fn show(
         }
     });
 
+    // Assets on other chains, one tap away. Nothing is asked of any server until it is on.
+    if !snap.seed_outdated {
+        let view = ctrl.external().view();
+        let (sub, value) = super::external::home_summary(snap, &view);
+        let _ = Card::new().show(ui, &theme, |ui| {
+            if widgets::list_row(
+                ui,
+                pal,
+                Leading::Icon(Icon::Coins, xcr_ui::Tone::Info),
+                "Other assets",
+                &sub,
+                &value,
+                None,
+            )
+            .clicked()
+            {
+                *nav = Some(Go::Push(Route::OtherAssets));
+            }
+        });
+    }
+
     activity(ui, pal, snap, HOME_ACTIVITY, nav);
 }
 

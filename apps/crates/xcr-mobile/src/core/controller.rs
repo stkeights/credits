@@ -25,6 +25,9 @@ use super::secure::SecureStore;
 use super::state::Snapshot;
 use super::storage::{Paths, Settings, load_network_handle, load_vault_for_network};
 
+/// Other chains (Bitcoin, Ethereum, stablecoins...): keeping `xcr_multichain`'s engine in step
+/// with the wallet.
+mod external;
 /// Deeds, endorsements and the deposit filter.
 mod family;
 mod ownership;
@@ -66,6 +69,7 @@ mod trade;
 mod wallet_move;
 
 pub use command::Command;
+pub use external::external_network;
 use poller::Poller;
 use shared::{Books, apply_identity, fee, mutate, network_error, now_secs, read, receipt, toast};
 
@@ -85,6 +89,8 @@ pub struct Controller {
     seed: SeedSlot,
     foreground: Arc<AtomicBool>,
     backgrounded_at: Arc<Mutex<Option<Instant>>>,
+    /// The wallet's assets on other chains (`xcr_multichain::app`).
+    external: Arc<xcr_multichain::app::Engine>,
 }
 
 impl Controller {
@@ -140,6 +146,13 @@ impl Controller {
         // The wallet's own lists of nodes, kept beside the wallet (never in a decoy's folder).
         let nodes = Nodes::open(Some(&paths.dir));
         let books = Books::default();
+        let external = {
+            let repaint = Arc::clone(&repaint);
+            Arc::new(xcr_multichain::app::Engine::start(
+                Arc::new(xcr_multichain::net::HttpsTransport::new()),
+                repaint,
+            ))
+        };
 
         {
             let w = Worker {
@@ -151,12 +164,17 @@ impl Controller {
                 poke: poke_tx.clone(),
                 repaint: Arc::clone(&repaint),
                 store,
+                external: external::Link::new(Arc::clone(&external)),
             };
             thread::Builder::new()
                 .name("xcr-commands".into())
                 .spawn(move || {
+                    w.sync_external();
                     while let Ok(cmd) = cmd_rx.recv() {
                         w.run(cmd);
+                        // Unlocking, locking, switching network and the decoy wallet all
+                        // change which keys the other-chain engine may hold.
+                        w.sync_external();
                         w.repaint();
                     }
                 })
@@ -189,12 +207,18 @@ impl Controller {
             seed,
             foreground,
             backgrounded_at,
+            external,
         }
     }
 
     /// A controller that only shows `snapshot`: no threads, no network, no wallet file.
     /// Commands are dropped. Used for UI screenshots and the demo mode of the preview.
     pub fn offline(snapshot: Snapshot) -> Self {
+        Self::offline_with_external(snapshot, xcr_multichain::app::View::default())
+    }
+
+    /// [`Self::offline`], also showing `external` as the wallet's assets on other chains.
+    pub fn offline_with_external(snapshot: Snapshot, external: xcr_multichain::app::View) -> Self {
         let (cmd_tx, _) = mpsc::channel();
         let (poke_tx, _) = mpsc::channel();
         Self {
@@ -206,7 +230,14 @@ impl Controller {
             seed: Arc::new(Mutex::new(None)),
             foreground: Arc::new(AtomicBool::new(true)),
             backgrounded_at: Arc::new(Mutex::new(None)),
+            external: Arc::new(xcr_multichain::app::Engine::showing(external)),
         }
+    }
+
+    /// The wallet's assets on other chains: what to draw, and where to send what the user
+    /// asks for.
+    pub fn external(&self) -> &xcr_multichain::app::Engine {
+        &self.external
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -256,6 +287,7 @@ impl Controller {
     /// encrypted wallet locks itself once away for [`AUTO_LOCK_AFTER_SECS`].
     pub fn set_foreground(&self, fg: bool) {
         self.foreground.store(fg, Ordering::Relaxed);
+        self.external.set_foreground(fg);
         let mut at = self.backgrounded_at.lock().unwrap();
         if !fg {
             at.get_or_insert_with(Instant::now);
@@ -282,6 +314,7 @@ struct Worker {
     poke: mpsc::Sender<()>,
     repaint: Repaint,
     store: Option<Arc<dyn SecureStore>>,
+    external: external::Link,
 }
 
 impl Worker {

@@ -153,6 +153,9 @@ pub mod audit {
         "MPL-2.0",
         "OFL-1.1",
         "Ubuntu-font-1.0",
+        // The Mozilla root certificate list (`webpki-roots`), which HTTPS to other chains'
+        // servers is checked against. A permissive data licence.
+        "CDLA-Permissive-2.0",
     ];
 
     const MIT_BODY: &str =
@@ -286,6 +289,7 @@ SOFTWARE.";
             ("ofl", &["OFL-1.1"]),
             ("ufl", &["Ubuntu-font-1.0"]),
             ("cc0", &["CC0-1.0"]),
+            ("cdla", &["CDLA-Permissive-2.0"]),
         ];
         let named: BTreeSet<_> = by_name
             .iter()
@@ -316,6 +320,7 @@ SOFTWARE.";
             ("cc0", &["CC0-1.0"]),
             ("sil open font license", &["OFL-1.1"]),
             ("ubuntu font licence", &["Ubuntu-font-1.0"]),
+            ("community data license agreement", &["CDLA-Permissive-2.0"]),
         ];
         by_text
             .iter()

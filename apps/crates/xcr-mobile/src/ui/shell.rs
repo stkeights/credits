@@ -13,8 +13,8 @@ use super::nav::{Go, Route, Tab, TradeScreen};
 use super::sheet::Review;
 use super::theme::Palette;
 use super::{
-    MobileApp, backup, cancellable, family, grow, home, merchant, offline, onboarding, ownership,
-    pay, payments, receive, safety, settings, theme, together, trade, you,
+    MobileApp, backup, cancellable, external, family, grow, home, merchant, offline, onboarding,
+    ownership, pay, payments, receive, safety, settings, theme, together, trade, you,
 };
 use crate::core::Snapshot;
 use crate::runner::{Haptic, Insets};
@@ -45,7 +45,9 @@ impl MobileApp {
             self.tab = Tab::Home;
             self.settings.scrub_secrets();
             self.backup.scrub_secrets();
+            self.external.scrub_secrets();
         }
+        self.external.forward_notice(&self.ctrl);
 
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if back || escape {
@@ -53,12 +55,15 @@ impl MobileApp {
         }
 
         self.send.can_scan = self.camera.is_some();
+        self.external.can_scan = self.camera.is_some();
         if snap.ready() {
             self.main_shell(ctx, &snap, &pal, insets);
         } else {
             self.onboarding_shell(ctx, &snap, &pal, insets);
         }
-        if std::mem::take(&mut self.send.scan_requested) {
+        if std::mem::take(&mut self.send.scan_requested)
+            || std::mem::take(&mut self.external.scan_requested)
+        {
             self.open_scanner(ctx);
         }
         if let Some(f) = self.offline.scan_requested.take()
@@ -81,6 +86,9 @@ impl MobileApp {
                 self.open(Route::Family);
             } else if self.merchant.accept_code(&text) {
                 self.open(Route::Merchant);
+            } else if self.external.accept_code(&text, &snap) {
+                // An address or payment request on another chain (Bitcoin, Ethereum, Solana...).
+                self.open(Route::OtherAssets);
             } else {
                 if !self.payments.accept_code(&text) {
                     self.send.to = text.trim().to_owned();
@@ -127,6 +135,8 @@ impl MobileApp {
             self.review = None;
         } else if !snap.ready() {
             self.onboarding.back();
+        } else if self.route() == Some(Route::OtherAssets) && self.external.back() {
+            // From one asset or its settings back to the list of assets.
         } else if let Some(r) = self.stack.pop() {
             if r == Route::Payments {
                 self.payments.section = payments::Section::Closed;
@@ -313,6 +323,10 @@ impl MobileApp {
             }
             Some(Route::Offline) => offline::show(ui, pal, snap, ctrl, &mut self.offline),
             Some(Route::Merchant) => merchant::show(ui, pal, snap, ctrl, &mut self.merchant),
+            Some(Route::OtherAssets) => {
+                external::show(ui, pal, snap, ctrl, &mut self.external);
+                None
+            }
             Some(Route::Connectivity) => {
                 you::connectivity(ui, pal, snap, ctrl);
                 None
@@ -349,6 +363,7 @@ impl MobileApp {
             Route::Advanced => "Advanced",
             Route::Offline => "Offline",
             Route::Merchant => "Merchant tools",
+            Route::OtherAssets => "Other assets",
         }
     }
 }

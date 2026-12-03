@@ -35,6 +35,18 @@ impl MobileApp {
         self.stack.push(route);
     }
 
+    /// Opens Other assets: the list, or one asset on Receive or Send.
+    pub fn open_other_assets(&mut self, asset: Option<xcr_multichain::ExternalAsset>, send: bool) {
+        self.open(Route::OtherAssets);
+        self.external.open_at(asset, send);
+    }
+
+    /// Opens the settings of Other assets.
+    pub fn open_other_assets_settings(&mut self) {
+        self.open(Route::OtherAssets);
+        self.external.open_settings();
+    }
+
     /// Opens Grow on the Safety Vault.
     pub fn open_vault(&mut self) {
         self.set_tab(Tab::Grow);

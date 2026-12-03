@@ -20,7 +20,7 @@
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use xcr_mobile::Insets;
-use xcr_mobile::core::demo::demo_snapshot;
+use xcr_mobile::core::demo::{demo_external, demo_snapshot};
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{
     FamilySection, MerchantScreen, MobileApp, OfflineSection, PaymentsScreen, Route,
@@ -137,7 +137,22 @@ const DEEPER: &[(&str, Setup)] = &[
     ("pay-local", |a| {
         a.open_payments(PaymentsScreen::LocalCurrency)
     }),
+    ("other-assets", |a| a.open_other_assets(None, false)),
+    ("other-assets-receive", |a| {
+        a.open_other_assets(Some(xcr_multichain::ExternalAsset::Btc), false)
+    }),
+    ("other-assets-send", |a| {
+        a.open_other_assets(Some(USDC_ON_BASE), true)
+    }),
+    ("other-assets-send-xrp", |a| {
+        a.open_other_assets(Some(xcr_multichain::ExternalAsset::Xrp), true)
+    }),
+    ("other-assets-settings", |a| a.open_other_assets_settings()),
 ];
+
+const USDC_ON_BASE: xcr_multichain::ExternalAsset = xcr_multichain::ExternalAsset::Usdc {
+    chain: xcr_multichain::ChainId::Base,
+};
 
 fn mode(appearance: Appearance) -> &'static str {
     match appearance {
@@ -153,7 +168,10 @@ fn harness(
     gpu: bool,
 ) -> Harness<'static, MobileApp> {
     let ctx = egui::Context::default();
-    let mut app = MobileApp::new(&ctx, Controller::offline(snap));
+    let mut app = MobileApp::new(
+        &ctx,
+        Controller::offline_with_external(snap, demo_external()),
+    );
     setup(&mut app);
     let mut b = Harness::builder()
         .with_size(egui::vec2(SIZE.x, height))

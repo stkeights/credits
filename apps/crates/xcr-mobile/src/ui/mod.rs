@@ -14,6 +14,7 @@ mod bundle;
 mod cancellable;
 mod chrome;
 mod convert;
+mod external;
 mod family;
 mod grow;
 mod home;
@@ -87,6 +88,7 @@ pub struct MobileApp {
     family: family::State,
     safety: safety::State,
     cancellable: cancellable::State,
+    external: external::State,
     /// The last toast seen, so each one gives one haptic.
     toast_seen: Option<Instant>,
     haptic: Option<Haptic>,
@@ -121,6 +123,7 @@ impl MobileApp {
             family: Default::default(),
             safety: Default::default(),
             cancellable: Default::default(),
+            external: Default::default(),
             toast_seen: None,
             haptic: None,
         }

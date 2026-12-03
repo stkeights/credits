@@ -22,6 +22,7 @@ xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0
 xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
 xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
 xcr-ui = { path = "../xcr-ui" }
+xcr-multichain = { path = "../xcr-multichain" }
 
 egui = "0.31"
 egui-winit = { version = "0.31", default-features = false, features = ["links"] }

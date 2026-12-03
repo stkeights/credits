@@ -58,6 +58,10 @@ impl MobileApp {
             self.paste_into = PasteTo::Safety(f);
             return true;
         }
+        if std::mem::take(&mut self.external.paste_requested) {
+            self.paste_into = PasteTo::External;
+            return true;
+        }
         false
     }
 
@@ -73,7 +77,19 @@ impl MobileApp {
             PasteTo::Offline(f) => self.offline.deliver_paste(f, text),
             PasteTo::Family(f) => self.family.deliver_paste(f, text),
             PasteTo::Safety(f) => self.safety.deliver_paste(f, text),
-            PasteTo::Send => self.send.to = text.trim().to_owned(),
+            PasteTo::External => {
+                let snap = self.ctrl.snapshot();
+                self.external.deliver_paste(text, &snap);
+            }
+            // An address or payment request on another chain pasted into Send opens there.
+            PasteTo::Send => {
+                let snap = self.ctrl.snapshot();
+                if self.external.accept_code(text, &snap) {
+                    self.open(super::nav::Route::OtherAssets);
+                } else {
+                    self.send.to = text.trim().to_owned();
+                }
+            }
         }
     }
 

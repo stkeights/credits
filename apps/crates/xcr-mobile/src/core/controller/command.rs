@@ -48,6 +48,12 @@ pub enum Command {
         address: String,
     },
     DismissToast,
+    /// Shows a message from a part of the wallet that runs beside the controller (the
+    /// other-chain engine), in the same place as every other message.
+    Notify {
+        text: String,
+        ok: bool,
+    },
     Send {
         to: Recipient,
         amount: Amount,

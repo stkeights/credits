@@ -18,6 +18,10 @@ fn every_ui_glyph_is_in_the_bundled_fonts() {
         include_str!("backup.rs"),
         include_str!("bundle.rs"),
         include_str!("convert.rs"),
+        include_str!("external.rs"),
+        include_str!("external/asset.rs"),
+        include_str!("external/settings.rs"),
+        include_str!("../core/controller/external.rs"),
         include_str!("grow.rs"),
         include_str!("home.rs"),
         include_str!("onboarding.rs"),
@@ -97,6 +101,7 @@ fn every_ui_glyph_is_in_the_bundled_fonts() {
         .copied()
         .chain(xcr_sdk::SDK_UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
         .chain(xcr_cli::CLI_UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
+        .chain(xcr_multichain::UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
         .flat_map(|s| {
             s.lines()
                 // Doc comments never reach the screen.

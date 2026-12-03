@@ -4441,6 +4441,7 @@ dependencies = [
  "xcr-cli",
  "xcr-consensus",
  "xcr-crypto",
+ "xcr-multichain",
  "xcr-net",
  "xcr-sdk",
  "xcr-types",

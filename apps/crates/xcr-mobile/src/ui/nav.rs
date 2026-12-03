@@ -89,12 +89,14 @@ pub enum Route {
     Offline,
     /// Receipts, refunds and exchange reserves: the merchant tools.
     Merchant,
+    /// Bitcoin, Ether, stablecoins and the other assets held on their own chains.
+    OtherAssets,
 }
 
 impl Route {
     pub(super) fn tab(self) -> Tab {
         match self {
-            Route::Activity | Route::Backup => Tab::Home,
+            Route::Activity | Route::Backup | Route::OtherAssets => Tab::Home,
             Route::Payments | Route::Handle | Route::Offline | Route::Merchant => Tab::Pay,
             _ => Tab::You,
         }
@@ -128,4 +130,6 @@ pub(super) enum PasteTo {
     Offline(offline::PasteField),
     Family(family::PasteField),
     Safety(safety::PasteField),
+    /// The recipient box of a send on another chain.
+    External,
 }

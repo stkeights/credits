@@ -8,7 +8,7 @@ use xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS;
 
 use super::Worker;
 use super::command::Command;
-use super::shared::mutate;
+use super::shared::{mutate, toast};
 
 impl Worker {
     pub(super) fn run(&self, cmd: Command) {
@@ -83,6 +83,7 @@ impl Worker {
             Command::ClaimHandle(h) => self.claim_handle(&h),
             Command::Refresh => self.refresh(),
             Command::DismissToast => self.dismiss_toast(),
+            Command::Notify { text, ok } => mutate(&self.state, |st| toast(st, text, ok)),
 
             // Sending (`send.rs`).
             Command::Send { to, amount, memo } => self.send_xcr(&to, amount, &memo),
