@@ -1,3 +1,5 @@
+<p align="center"><img src="../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+
 # Credits Mobile Engine (`xcr-mobile`)
 
 `crates/xcr-mobile` is the shared `#![forbid(unsafe_code)]` phone wallet engine and touch UI consumed by **[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios)** and **[`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android)**. It holds, sends, receives, trades, and invests XCR and native tokens as a multi-node post-quantum light client, signing everything locally on the phone.

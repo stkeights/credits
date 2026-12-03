@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+
 # Credits Shared UI & Mobile Engine (`xcr-ui`)
 
 Shared `#![forbid(unsafe_code)]` client and user-interface bridge crates connecting [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) to the three dedicated platform applications (**Desktop**, **iOS**, and **Android**) with **zero duplicated wallet or design-system code**:

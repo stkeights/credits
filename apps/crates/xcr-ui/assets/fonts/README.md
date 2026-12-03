@@ -1,3 +1,5 @@
+<p align="center"><img src="../../../../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+
 # Fonts embedded in the Credits apps
 
 `xcr-ui` compiles these into Credits Mobile and Credits Desktop (see `src/fonts.rs`). Both are under the SIL Open Font License 1.1; the licence texts sit next to the fonts, and `xcr_ui::BUNDLED_ASSETS` puts them in the apps' open-source notices.
