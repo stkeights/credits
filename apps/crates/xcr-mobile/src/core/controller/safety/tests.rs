@@ -2,6 +2,9 @@
 
 //! Tests for the decoy session, network isolation and the Shamir / Legacy round trip.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use xcr_cli::vault_and_legacy_cli::parse_legacy_recipient_specs;
 use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, UnlockedSeed, ZeroizingSeed, split_secret_shamir};
 use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
@@ -12,6 +15,7 @@ use crate::core::controller::{apply_identity, toast};
 use crate::core::net::Network;
 use crate::core::state::{LegacyView, ShamirView, Snapshot};
 use crate::core::storage::{Paths, Settings, save_vault_for_network};
+use crate::core::{Command, Controller, MemoryStore, SecureStore};
 
 #[test]
 fn a_decoy_session_hides_the_real_wallet_and_cleans_up() {
@@ -160,10 +164,6 @@ fn switching_networks_isolates_account_vault_legacy_and_handle_state() {
 
 #[test]
 fn foreground_lifecycle_and_shamir_legacy_roundtrip() {
-    use crate::core::{Command, Controller, MemoryStore, SecureStore};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
     let dir = std::env::temp_dir().join(format!("xcr-mobile-fg-shamir-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store: Arc<dyn SecureStore> = Arc::new(MemoryStore::new(None));

@@ -2,22 +2,19 @@
 
 //! Tests of the shell: scanning, the tab bar, Back, and hold-to-confirm.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use egui::{Id, Pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 
 use super::MobileApp;
 use super::chrome::TAB_BAR_HEIGHT;
 use super::nav::{Route, Tab};
-use crate::core::{Appearance, Controller};
-use crate::runner::Insets;
-
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
-
-use crate::core::StillCamera;
 use crate::core::demo::demo_snapshot;
+use crate::core::{Appearance, Controller, StillCamera};
+use crate::runner::Insets;
 
 const LINK: &str = "xcr:@maya.xcr?chips=2500&memo=Lunch";
 const SIZE: egui::Vec2 = egui::vec2(393.0, 852.0);

@@ -2,12 +2,16 @@
 
 //! Tests for the look-alike warning and the Live Veto banner.
 
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use xcr_types::Amount;
 
 use super::Section;
 use super::send::annotate;
-use crate::core::{Command, Controller, Snapshot};
-use crate::ui::Review;
+use crate::Insets;
+use crate::core::demo::demo_snapshot;
+use crate::core::{Appearance, Command, Controller, Snapshot};
+use crate::ui::{MobileApp, Review};
 
 #[test]
 fn a_look_alike_review_warns_first_and_renames_the_button() {
@@ -42,13 +46,6 @@ fn a_look_alike_review_warns_first_and_renames_the_button() {
 
 #[test]
 fn live_veto_banner_shows_on_active_claim_and_unfinalized_gifts_never_surface() {
-    use crate::Insets;
-    use crate::core::Appearance;
-    use crate::core::demo::demo_snapshot;
-    use crate::ui::MobileApp;
-    use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
-
     let mut snap = demo_snapshot(Appearance::Light);
     snap.legacy.synced = true;
     snap.legacy.status = xcr_net::LegacyOwnerStatusWire {

@@ -2,21 +2,17 @@
 
 //! Tests: every payment here opens a review before anything is signed.
 
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use xcr_cli::payments::{IssuedKey, PaymentsAction};
 use xcr_sdk::Recipient;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use super::Section;
 use super::covered_fees::CoverMode;
 use super::presigned::PreMode;
-use crate::core::{Command, Controller, Snapshot, now_secs};
-
-use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
-use xcr_types::Hash32;
-
-use crate::core::Appearance;
 use crate::core::demo::demo_snapshot;
+use crate::core::{Appearance, Command, Controller, Snapshot, now_secs};
 use crate::runner::Insets;
 use crate::ui::{MobileApp, Tab};
 
