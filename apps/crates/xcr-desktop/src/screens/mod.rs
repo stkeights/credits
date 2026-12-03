@@ -6,6 +6,7 @@
 
 pub mod activity;
 pub mod advanced;
+pub mod external;
 pub mod grow;
 pub mod home;
 pub mod mining;

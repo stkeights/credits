@@ -158,6 +158,12 @@ impl DesktopController {
             });
         }
 
+        // The wallet's assets on other chains, on a thread of their own.
+        {
+            let ctx_x = egui_ctx.clone();
+            super::external::start(Arc::new(move || ctx_x.request_repaint()));
+        }
+
         // Spawn command processor thread:
         {
             let app_dir_c = app_dir.clone();
@@ -169,6 +175,7 @@ impl DesktopController {
             let ctx_c = egui_ctx.clone();
 
             thread::spawn(move || {
+                super::external::sync(&app_dir_c, &state_c, &seed_c);
                 if initial_earning {
                     let snap = read_state(&state_c);
                     if let (Some(practice), Some(mainnet)) =

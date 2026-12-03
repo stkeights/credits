@@ -14,6 +14,7 @@ pub enum Screen {
     Pay,
     Trade,
     Grow,
+    OtherAssets,
     Together,
     Ownership,
     Mining,
@@ -25,12 +26,13 @@ pub enum Screen {
 
 impl Screen {
     /// Every screen, in sidebar order.
-    pub const ALL: [Screen; 12] = [
+    pub const ALL: [Screen; 13] = [
         Screen::Home,
         Screen::Activity,
         Screen::Pay,
         Screen::Trade,
         Screen::Grow,
+        Screen::OtherAssets,
         Screen::Together,
         Screen::Ownership,
         Screen::Mining,
@@ -47,6 +49,7 @@ impl Screen {
             Screen::Pay => "Pay",
             Screen::Trade => "Trade",
             Screen::Grow => "Grow",
+            Screen::OtherAssets => "Other assets",
             Screen::Together => "Together",
             Screen::Ownership => "Ownership",
             Screen::Mining => "Mining and proving",
@@ -64,6 +67,7 @@ impl Screen {
             Screen::Pay => Icon::Pay,
             Screen::Trade => Icon::Trade,
             Screen::Grow => Icon::Grow,
+            Screen::OtherAssets => Icon::Coins,
             Screen::Together => Icon::Together,
             Screen::Ownership => Icon::Ownership,
             Screen::Mining => Icon::Earn,
@@ -84,6 +88,9 @@ impl Screen {
                 "Swap tokens at the best price, place orders, trade other coins or buy for cash."
             }
             Screen::Grow => "Savings that take 24 hours to leave, and pools that earn from trades.",
+            Screen::OtherAssets => {
+                "Bitcoin, Ether, stablecoins, Solana, XRP and Litecoin, held by the same recovery phrase."
+            }
             Screen::Together => {
                 "Hold a payment for someone, pool money towards a goal, vote, or burn with a receipt."
             }
@@ -112,6 +119,7 @@ impl Screen {
             Screen::Pay => "pay",
             Screen::Trade => "trade",
             Screen::Grow => "grow",
+            Screen::OtherAssets => "other-assets",
             Screen::Together => "together",
             Screen::Ownership => "ownership",
             Screen::Mining => "mining",
@@ -137,7 +145,12 @@ pub const GROUPS: [Group; 5] = [
     },
     Group {
         title: "Money",
-        screens: &[Screen::Pay, Screen::Trade, Screen::Grow],
+        screens: &[
+            Screen::Pay,
+            Screen::Trade,
+            Screen::Grow,
+            Screen::OtherAssets,
+        ],
     },
     Group {
         title: "Community",

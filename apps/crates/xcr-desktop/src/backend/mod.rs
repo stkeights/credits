@@ -41,6 +41,8 @@ mod wallet_move_ops;
 
 /// Group pledges, polls, burn receipts and held payments (the Together tab).
 pub mod cancellable;
+/// Other chains: the `xcr_multichain` engine and keeping it in step with the wallet.
+pub mod external;
 /// Deeds, endorsements and the deposit filter (`ownership::OwnershipCommand`).
 pub mod ownership;
 pub mod together;

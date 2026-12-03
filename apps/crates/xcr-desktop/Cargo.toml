@@ -19,6 +19,9 @@ xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" 
 xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
 xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
 xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.5.3" }
+# Other chains (Bitcoin, Ether, stablecoins, Solana, XRP, Litecoin). Pinned to a commit of
+# xcr-ui 0.5.4 until that version has a tag; move to the tag then.
+xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "89a7ea1651f410d0879b2d880b7330cf6545be66" }
 eframe = "0.31"
 wgpu = "24"
 pollster = "0.4"

@@ -267,6 +267,20 @@ fn holdings_card(ui: &mut egui::Ui, cx: &mut Cx) {
                 go = Some(Target::segment(Screen::Trade, 0));
             }
         }
+        if !snap.seed_outdated {
+            let (sub, value) = super::external::home_summary(snap.hide_figures);
+            if row(
+                ui,
+                Avatar::Icon(Icon::Coins, Tone::Neutral),
+                "Other assets",
+                &sub,
+                value,
+            )
+            .clicked()
+            {
+                go = Some(Target::screen(Screen::OtherAssets));
+            }
+        }
     });
     if go.is_some() {
         cx.go = go;

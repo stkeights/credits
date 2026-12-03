@@ -12,7 +12,7 @@ use xcr_sdk::ZeroizingSeed;
 use super::command::UserCommand;
 use super::snapshot::{ActiveNetworkMode, SharedUiState};
 use super::{
-    UnlockedSeed, cancellable, dex_ops, fiat_ops, history, keystore_ops, node_supervisor,
+    UnlockedSeed, cancellable, dex_ops, external, fiat_ops, history, keystore_ops, node_supervisor,
     ownership, pay_ops, settings_ops, spread_bot, swap_ops, tab_ops, together, trade_plans,
     updates, vault_ops, wallet_move_ops, wallet_rpc_endpoint,
 };
@@ -69,6 +69,9 @@ pub(super) fn handle_command(
     };
     let closing = matches!(cmd, UserCommand::ShutdownAll);
     route(cmd, ctx);
+    // Unlocking, locking, switching network and the decoy wallet all change which keys the
+    // other-chain engine may hold.
+    external::sync(real_app_dir, state, unlocked_seed);
     !closing
 }
 
@@ -91,6 +94,8 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         // Settings, updates, networks and nodes.
         C::SetDarkMode(dark) => settings_ops::set_dark_mode(dark, ctx),
         C::SetHideFigures(hide) => settings_ops::set_hide_figures(hide, ctx),
+        C::External(action) => external::handle_action(action, ctx),
+        C::Notify { text, ok } => external::handle_notify(text, ok, ctx),
         C::SetCpuPowerMode(mode) => settings_ops::set_cpu_power_mode(mode, ctx),
         C::SetGpuBoostEnabled(enabled) => settings_ops::set_gpu_boost_enabled(enabled, ctx),
         C::SetAutoUpdateEnabled(enabled) => settings_ops::set_auto_update_enabled(enabled, ctx),

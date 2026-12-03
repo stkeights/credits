@@ -276,6 +276,12 @@ fn expect(screen: Screen) -> &'static [&'static str] {
             "Send a drop",
             "Pending payments",
         ],
+        Screen::OtherAssets => &[
+            "Test coins",
+            "Assets",
+            "On the way",
+            "Local currency and prices",
+        ],
         Screen::Trade => &["Swap", "Orders", "Other coins", "Cash"],
         Screen::Grow => &[
             "Safety Vault",

@@ -22,6 +22,13 @@ pub enum UserCommand {
     },
     SetEarningEnabled(bool),
     SetDarkMode(bool),
+    /// Something asked of the wallet's assets on other chains (`xcr_multichain::app`).
+    External(xcr_multichain::app::Action),
+    /// Shows a message from the other-chain engine where every other message shows.
+    Notify {
+        text: String,
+        ok: bool,
+    },
     SetHideFigures(bool),
     SetCpuPowerMode(CpuPowerMode),
     SetGpuBoostEnabled(bool),

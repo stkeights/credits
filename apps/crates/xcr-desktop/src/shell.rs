@@ -111,6 +111,7 @@ pub struct DesktopUi {
     palette: CommandPalette,
     pub onboarding: screens::onboarding::OnboardingUi,
     pub home: screens::home::HomeUi,
+    pub external: screens::external::ExternalUi,
     pub pay: screens::pay::PayUi,
     pub trade: crate::exchange::ExchangeUiState,
     pub trade_segment: usize,
@@ -132,6 +133,7 @@ impl DesktopUi {
             palette: CommandPalette::default(),
             onboarding: Default::default(),
             home: Default::default(),
+            external: Default::default(),
             pay: Default::default(),
             trade: Default::default(),
             trade_segment: 0,
@@ -172,7 +174,9 @@ impl DesktopUi {
             go: None,
         };
 
+        self.external.forward_notice(&cx);
         if !ready {
+            self.external.scrub_secrets();
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(pal.bg))
                 .show(ctx, |ui| {
@@ -235,6 +239,7 @@ impl DesktopUi {
             Screen::Mining => mining::show(ui, cx),
             Screen::Node => node::show(ui, cx, &mut self.pay.offline),
             Screen::Security => security::show(ui, cx, &mut self.security, &mut self.family),
+            Screen::OtherAssets => external::show(ui, cx, &mut self.external),
             Screen::Settings => settings::show(ui, cx, &mut self.settings),
             Screen::Advanced => advanced::show(ui, cx, &mut self.advanced),
         }
