@@ -29,8 +29,11 @@ mod dex_ops;
 mod fiat_ops;
 mod keystore_ops;
 mod pay_ops;
+mod settings_ops;
 mod spread_bot;
 mod swap_ops;
+// Commands the tabs carry out themselves (`payments_tab`, `safety_tab`, ...).
+mod tab_ops;
 // Converting payments and bundles: their command handlers (`backend/trade_plans.rs`).
 mod trade_plans;
 mod vault_ops;

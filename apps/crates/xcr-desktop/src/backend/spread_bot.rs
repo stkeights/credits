@@ -15,7 +15,7 @@ use super::command::UserCommand;
 use super::dispatch::CommandCtx;
 use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
 
-pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -46,7 +46,7 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
                     false,
                 );
             });
-            return true;
+            return;
         };
         let max_budget =
             parse_decimal_xcr(&max_xcr_str).unwrap_or_else(|| Amount::from_credits(20).unwrap());
@@ -102,7 +102,6 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
             _ => {}
         }
     }
-    true
 }
 
 pub(super) fn run_spread_bot_tick(

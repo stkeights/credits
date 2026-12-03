@@ -12,6 +12,7 @@ use xcr_consensus::NetworkProfile;
 use xcr_crypto::PublicKey;
 use xcr_node::{MeshPeerConfig, run_mesh_peer_with_reward_pubkey};
 
+use super::dispatch::CommandCtx;
 use super::wallet_move_ops::seed_checked_current;
 use super::{MAINNET_SEEDS, TESTNET_SEEDS, wallet_route};
 
@@ -93,4 +94,10 @@ pub(super) fn stop_node_if_running(port_slot: &Arc<Mutex<Option<u16>>>) {
         let _ = xcr_cli::cli_shutdown_daemon(local_ep);
         *port_slot.lock().unwrap() = None;
     }
+}
+
+/// Stops both nodes as the app closes.
+pub(super) fn handle_shutdown_all(ctx: &CommandCtx<'_>) {
+    stop_node_if_running(ctx.t_port);
+    stop_node_if_running(ctx.m_port);
 }

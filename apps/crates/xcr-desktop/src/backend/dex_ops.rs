@@ -10,7 +10,7 @@ use xcr_cli::{
 };
 use xcr_net::NodeRpcResponse;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::exchange::{fetch_exchange_network_data_pooled, random_salt16};
 
@@ -20,7 +20,7 @@ use super::fallback_rpc_endpoint;
 use super::rpc_pool::PollerRpcPool;
 use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
 
-pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -44,7 +44,7 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let snap = read_state(state);
         if is_buy_asset {
@@ -57,7 +57,7 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
                         false,
                     );
                 });
-                return true;
+                return;
             }
         }
         let addr = snap.pocket_address;
@@ -91,10 +91,9 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -119,13 +118,13 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) -
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         if units == 0 || price_bits_per_unit == 0 {
             mutate_state(state, |st| {
                 set_toast(st, "Enter positive units and limit price.", false);
             });
-            return true;
+            return;
         }
         let snap = read_state(state);
         if !is_sell_asset {
@@ -142,7 +141,7 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) -
                         false,
                     );
                 });
-                return true;
+                return;
             }
         }
         let addr = snap.pocket_address;
@@ -177,10 +176,9 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) -
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -197,7 +195,7 @@ pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) 
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let snap = read_state(state);
         let addr = snap.pocket_address;
@@ -220,10 +218,9 @@ pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) 
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -247,7 +244,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let snap = read_state(state);
         let xcr_amt = if is_remove {
@@ -255,7 +252,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
         } else {
             let Some(a) = parse_decimal_xcr(&xcr_amount_str) else {
                 mutate_state(state, |st| set_toast(st, "Invalid XCR amount.", false));
-                return true;
+                return;
             };
             if a.saturating_add(Amount::from_bits(MIN_BASE_FEE_BITS))
                 > snap.available_wallet_balance()
@@ -267,7 +264,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
                         false,
                     );
                 });
-                return true;
+                return;
             }
             a
         };
@@ -275,7 +272,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
             mutate_state(state, |st| {
                 set_toast(st, "Enter whole units/LP shares.", false);
             });
-            return true;
+            return;
         };
         let addr = snap.pocket_address;
         let mode = snap.active_mode;
@@ -308,13 +305,9 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_launch_asset_and_optional_pool(
-    cmd: UserCommand,
-    ctx: &CommandCtx<'_>,
-) -> bool {
+pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -337,7 +330,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let pool_xcr = parse_decimal_xcr(&pool_xcr_str).unwrap_or(Amount::ZERO);
         let snap = read_state(state);
@@ -350,7 +343,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(
                     false,
                 );
             });
-            return true;
+            return;
         }
         let addr = snap.pocket_address;
         let mode = snap.active_mode;
@@ -398,7 +391,6 @@ pub(super) fn handle_launch_asset_and_optional_pool(
             _ => {}
         }
     }
-    true
 }
 
 pub(super) fn refresh_exchange_snapshot(
@@ -424,4 +416,15 @@ pub(super) fn refresh_exchange_snapshot(
             st.exchange.rebuild_derived_caches();
         });
     }
+}
+
+pub(super) fn handle_select_exchange_asset(asset_id: Hash32, ctx: &CommandCtx<'_>) {
+    mutate_state(ctx.state, |st| st.exchange.selected_asset = Some(asset_id));
+}
+
+pub(super) fn handle_refresh_exchange_now(ctx: &CommandCtx<'_>) {
+    let snap = read_state(ctx.state);
+    let primary = ctx.wallet_rpc_endpoint(snap.active_mode);
+    let fallback = fallback_rpc_endpoint(snap.active_mode);
+    refresh_exchange_snapshot(snap.pocket_address, primary, fallback, ctx.state, None);
 }

@@ -64,7 +64,7 @@ fn downloads_dir() -> Option<PathBuf> {
     d.is_dir().then_some(d)
 }
 
-pub(super) fn handle_export_tax_records(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_export_tax_records(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -82,7 +82,7 @@ pub(super) fn handle_export_tax_records(cmd: UserCommand, ctx: &CommandCtx<'_>) 
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let snap = read_state(state);
         let entries = with_book(app_dir, snap.pocket_address, snap.active_mode, |b| {
@@ -117,5 +117,4 @@ pub(super) fn handle_export_tax_records(cmd: UserCommand, ctx: &CommandCtx<'_>) 
             }),
         }
     }
-    true
 }

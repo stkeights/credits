@@ -143,7 +143,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 88] = [
+    const SOURCES: [(&str, &str); 90] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -173,6 +173,11 @@ mod glyph_tests {
             include_str!("backend/keystore_ops.rs"),
         ),
         ("backend/pay_ops.rs", include_str!("backend/pay_ops.rs")),
+        (
+            "backend/settings_ops.rs",
+            include_str!("backend/settings_ops.rs"),
+        ),
+        ("backend/tab_ops.rs", include_str!("backend/tab_ops.rs")),
         (
             "backend/spread_bot.rs",
             include_str!("backend/spread_bot.rs"),
@@ -323,7 +328,7 @@ mod glyph_tests {
 
     /// Files whose text is backend messages rather than screens: they may still start lines
     /// with an emoji, which the activity feed and toasts strip (`kit::clean`).
-    const MESSAGES_ONLY: [&str; 24] = [
+    const MESSAGES_ONLY: [&str; 26] = [
         "backend/mod.rs",
         "backend/command.rs",
         "backend/display.rs",
@@ -341,6 +346,8 @@ mod glyph_tests {
         "backend/fiat_ops.rs",
         "backend/keystore_ops.rs",
         "backend/pay_ops.rs",
+        "backend/settings_ops.rs",
+        "backend/tab_ops.rs",
         "backend/spread_bot.rs",
         "backend/swap_ops.rs",
         "backend/vault_ops.rs",

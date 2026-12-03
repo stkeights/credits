@@ -15,8 +15,8 @@ use super::{ActiveNetworkMode, CommandCtx, mutate_state, read_state, set_toast};
 /// What the panels show, for one wallet on one network.
 pub type OwnershipSnapshot = ownership_panel::OwnershipSnapshot<(Address, ActiveNetworkMode)>;
 
-/// Runs one command on the backend thread. Always returns `true` (the backend keeps running).
-pub(super) fn handle(cmd: OwnershipCommand, ctx: &CommandCtx<'_>) -> bool {
+/// Runs one command on the backend thread.
+pub(super) fn handle(cmd: OwnershipCommand, ctx: &CommandCtx<'_>) {
     let state = ctx.state;
     let Some(seed) = ctx
         .unlocked_seed
@@ -28,7 +28,7 @@ pub(super) fn handle(cmd: OwnershipCommand, ctx: &CommandCtx<'_>) -> bool {
         mutate_state(state, |st| {
             set_toast(st, "Unlock your wallet first.", false)
         });
-        return true;
+        return;
     };
     let snap = read_state(state);
     let key = (snap.pocket_address, snap.active_mode);
@@ -61,5 +61,4 @@ pub(super) fn handle(cmd: OwnershipCommand, ctx: &CommandCtx<'_>) -> bool {
         st.ownership.apply(update, key);
         st.ownership.busy = false;
     });
-    true
 }

@@ -16,7 +16,7 @@ use super::fallback_rpc_endpoint;
 use super::snapshot::{mutate_state, read_state, set_toast};
 use super::swap_ops::refresh_swaps_and_fiat_snapshot;
 
-pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -38,11 +38,11 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let Some(xcr_amt) = parse_decimal_xcr(&xcr_amount_str) else {
             mutate_state(state, |st| set_toast(st, "Invalid XCR amount.", false));
-            return true;
+            return;
         };
         let snap = read_state(state);
         let cap_xcr =
@@ -58,7 +58,7 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
                     false,
                 );
             });
-            return true;
+            return;
         }
         let addr = snap.pocket_address;
         let mode = snap.active_mode;
@@ -86,10 +86,9 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
             Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
         }
     }
-    true
 }
 
-pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -113,19 +112,19 @@ pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let Some(buyer_pk) = decode_pubkey_hex66(&buyer_pubkey_hex66) else {
             mutate_state(state, |st| {
                 set_toast(st, "Enter a valid 66-hex Buyer PublicKey.", false);
             });
-            return true;
+            return;
         };
         let Some(trade_xcr) = parse_decimal_xcr(&trade_xcr_str) else {
             mutate_state(state, |st| {
                 set_toast(st, "Invalid Trade XCR amount.", false)
             });
-            return true;
+            return;
         };
         let bond_xcr = seller_bond(trade_xcr, bond_pct);
         let total_need = fiat_lock_total(trade_xcr, bond_xcr);
@@ -139,7 +138,7 @@ pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>
                     false,
                 );
             });
-            return true;
+            return;
         }
         let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
         match lock_fiat_escrow(&seed, buyer_pk, trade_xcr, bond_xcr, &fiat_label, ep) {
@@ -172,10 +171,9 @@ pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx { app_dir, state, .. } = *ctx;
     let UserCommand::ImportP2pFiatTicket { ticket } = cmd else {
         unreachable!("dispatched by command")
@@ -189,7 +187,7 @@ pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'
                     false,
                 );
             });
-            return true;
+            return;
         };
         let maybe_escrows = mutate_state(state, |st| {
             if !st
@@ -214,10 +212,9 @@ pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'
             save_fiat_escrows(app_dir, &escrows);
         }
     }
-    true
 }
 
-pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -235,7 +232,7 @@ pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let Some(esc) = read_state(state)
             .p2p_fiat
@@ -244,7 +241,7 @@ pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>
             .find(|e| e.vault_id == vault_id)
             .cloned()
         else {
-            return true;
+            return;
         };
         match buyer_sign_fiat_sent(&seed, &esc) {
             Ok(sig_hex) => {
@@ -270,10 +267,9 @@ pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>
             Err(e) => mutate_state(state, |st| set_toast(st, e, false)),
         }
     }
-    true
 }
 
-pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -295,7 +291,7 @@ pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandC
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let snap = read_state(state);
         let Some(esc) = snap
@@ -305,7 +301,7 @@ pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandC
             .find(|e| e.vault_id == vault_id)
             .cloned()
         else {
-            return true;
+            return;
         };
         let addr = snap.pocket_address;
         let mode = snap.active_mode;
@@ -345,5 +341,4 @@ pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandC
             _ => {}
         }
     }
-    true
 }

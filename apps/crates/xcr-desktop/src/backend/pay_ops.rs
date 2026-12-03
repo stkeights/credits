@@ -24,7 +24,7 @@ use super::persist::{format_settings_body, write_settings_body};
 use super::snapshot::{ActiveNetworkMode, mutate_state, read_state, set_toast};
 use super::{cancellable, fallback_rpc_endpoint};
 
-pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -49,7 +49,7 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             mutate_state(state, |st| {
                 set_toast(st, "Unlock your wallet first to send.", false);
             });
-            return true;
+            return;
         };
         // Parse strictly before anything is signed: unrecognised text used to be hashed
         // into a stealth address nobody holds, silently burning the payment.
@@ -57,7 +57,7 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             Ok(p) => p,
             Err(e) => {
                 mutate_state(state, |st| set_toast(st, e.to_string(), false));
-                return true;
+                return;
             }
         };
         // A payment request's amount and note win, as they always did for private sends.
@@ -69,7 +69,7 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             mutate_state(state, |st| {
                 set_toast(st, "Enter a valid amount (e.g. 5.00).", false);
             });
-            return true;
+            return;
         };
         let memo = if memo.trim().is_empty() {
             parsed.memo.unwrap_or_default()
@@ -85,7 +85,7 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
                     false,
                 );
             });
-            return true;
+            return;
         }
         let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
         let now_unix = SystemTime::now()
@@ -130,10 +130,9 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             Err(m) => set_toast(st, m, false),
         });
     }
-    true
 }
 
-pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -151,7 +150,7 @@ pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) -> boo
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
         let res = cli_register_handle_with_seed(&seed, &handle, ep);
@@ -180,10 +179,9 @@ pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) -> boo
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -205,11 +203,11 @@ pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let Some(each) = parse_decimal_xcr(&each_amount_str) else {
             mutate_state(state, |st| set_toast(st, "Invalid gift amount.", false));
-            return true;
+            return;
         };
         let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
         let os_ent = xcr_crypto::os_random_32();
@@ -250,10 +248,9 @@ pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_redeem_gift_or_held_payment(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_redeem_gift_or_held_payment(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -270,7 +267,7 @@ pub(super) fn handle_redeem_gift_or_held_payment(cmd: UserCommand, ctx: &Command
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
         let clean = code_or_id.trim();
@@ -301,10 +298,9 @@ pub(super) fn handle_redeem_gift_or_held_payment(cmd: UserCommand, ctx: &Command
             _ => {}
         }
     }
-    true
 }
 
-pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -328,7 +324,7 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         if units == 0 || recipient.trim().is_empty() {
             mutate_state(state, |st| {
@@ -338,7 +334,7 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
                     false,
                 );
             });
-            return true;
+            return;
         }
         let snap = read_state(state);
         if !fee_in_token && Amount::from_bits(MIN_BASE_FEE_BITS) > snap.available_wallet_balance() {
@@ -349,7 +345,7 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
                     false,
                 );
             });
-            return true;
+            return;
         }
         let addr = snap.pocket_address;
         let mode = snap.active_mode;
@@ -386,5 +382,4 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
             _ => {}
         }
     }
-    true
 }

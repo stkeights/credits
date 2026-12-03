@@ -1,21 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cross-chain swaps: offers, HTLC locks and the swaps snapshot.
+//! Cross-chain swaps: offers, HTLC locks, claims and refunds, and the swaps snapshot.
 
+use std::fmt::Display;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::thread;
 
-use xcr_cli::swaps::{SwapBoard, claim_htlc, claimable_htlcs, lock_htlc, post_cross_chain_offer};
+use xcr_cli::cli_htlc_claim;
+use xcr_cli::swaps::{
+    SwapBoard, claim_htlc, claimable_htlcs, lock_htlc, post_cross_chain_offer, refund_htlc,
+};
 use xcr_net::NodeRpcResponse;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+
+use crate::atomic_swap::probe_bitcoin_p2wsh_utxo;
 
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;
 use super::fallback_rpc_endpoint;
 use super::rpc_pool::{PollerRpcPool, rpc_call_prefer_primary_pooled};
-use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
+use super::snapshot::{SharedUiState, UiSnapshot, mutate_state, read_state, set_toast};
 
-pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -39,11 +47,11 @@ pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let Some(xcr_amt) = parse_decimal_xcr(&xcr_amount_str) else {
             mutate_state(state, |st| set_toast(st, "Invalid XCR amount.", false));
-            return true;
+            return;
         };
         let mode = read_state(state).active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
@@ -82,10 +90,9 @@ pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'
             Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
         }
     }
-    true
 }
 
-pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
         unlocked_seed,
@@ -108,11 +115,11 @@ pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_
             .map(|z| *z.as_bytes())
         else {
             mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
-            return true;
+            return;
         };
         let Some(xcr_amt) = parse_decimal_xcr(&xcr_amount_str) else {
             mutate_state(state, |st| set_toast(st, "Invalid XCR amount.", false));
-            return true;
+            return;
         };
         let snap = read_state(state);
         if xcr_amt.saturating_add(Amount::from_bits(MIN_BASE_FEE_BITS))
@@ -125,7 +132,7 @@ pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_
                     false,
                 );
             });
-            return true;
+            return;
         }
         let addr = snap.pocket_address;
         let mode = snap.active_mode;
@@ -147,7 +154,70 @@ pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_
             _ => {}
         }
     }
-    true
+}
+
+pub(super) fn handle_claim_cross_chain_htlc(
+    escrow_hex: &str,
+    preimage_hex: &str,
+    ctx: &CommandCtx<'_>,
+) {
+    let snap = read_state(ctx.state);
+    let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
+    let res = cli_htlc_claim(escrow_hex.trim(), preimage_hex.trim(), ep);
+    show_htlc_receipt(res, "🔓", &snap, ep, ctx.state);
+}
+
+pub(super) fn handle_refund_cross_chain_htlc(escrow_id: Hash32, ctx: &CommandCtx<'_>) {
+    let snap = read_state(ctx.state);
+    let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
+    let res = refund_htlc(escrow_id, ep);
+    show_htlc_receipt(res, "↩", &snap, ep, ctx.state);
+}
+
+/// Toasts the node's answer to a claim or refund sent to `ep`, and refreshes the swaps board
+/// when it was accepted. `snap` is the wallet as it was when the request went out.
+fn show_htlc_receipt<E: Display>(
+    res: Result<NodeRpcResponse, E>,
+    mark: &str,
+    snap: &UiSnapshot,
+    ep: SocketAddr,
+    state: &SharedUiState,
+) {
+    match res {
+        Ok(NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        }) => {
+            mutate_state(state, |st| set_toast(st, format!("{mark} {message}"), true));
+            refresh_swaps_and_fiat_snapshot(
+                snap.pocket_address,
+                ep,
+                fallback_rpc_endpoint(snap.active_mode),
+                state,
+                None,
+            );
+        }
+        Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+            mutate_state(state, |st| set_toast(st, message, false));
+        }
+        Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+        _ => {}
+    }
+}
+
+/// Looks up a Bitcoin P2WSH address off the command thread and shows what it found.
+pub(super) fn handle_probe_bitcoin_p2wsh_address(address: String, ctx: &CommandCtx<'_>) {
+    let state_c = Arc::clone(ctx.state);
+    thread::spawn(move || {
+        let msg = match probe_bitcoin_p2wsh_utxo(&address) {
+            Ok(s) => s,
+            Err(e) => e,
+        };
+        mutate_state(&state_c, |st| {
+            st.atomic_swaps.btc_address_probe_status = msg;
+        });
+    });
 }
 
 pub(super) fn refresh_swaps_and_fiat_snapshot(

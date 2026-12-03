@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Wallet creation, unlocking, onboarding and the earning switch.
+//! Wallet creation, unlocking, locking, onboarding and the earning switch.
 
 use std::fs;
 use std::time::Duration;
@@ -14,11 +14,13 @@ use super::command::UserCommand;
 use super::dispatch::CommandCtx;
 use super::node_supervisor::{ensure_node_running, stop_node_if_running};
 use super::persist::{format_settings_body, write_settings_body};
-use super::session::{apply_derived_identity, clear_wallet_view, derive_identity_from_seed};
+use super::session::{
+    apply_derived_identity, clear_wallet_view, derive_identity_from_seed, restore_real_wallet_view,
+};
 use super::snapshot::{ActiveNetworkMode, mutate_state, read_state, set_toast};
 use super::wallet_move_ops::note_seed_check;
 
-pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -42,7 +44,7 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
                     mutate_state(state, |st| {
                         set_toast(st, format!("Recovery error: {e}"), false)
                     });
-                    return true;
+                    return;
                 }
             }
         } else {
@@ -61,7 +63,7 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
                     mutate_state(state, |st| {
                         set_toast(st, format!("Encryption failed: {e}"), false);
                     });
-                    return true;
+                    return;
                 }
             }
         } else {
@@ -101,10 +103,9 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
             );
         });
     }
-    true
 }
 
-pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -119,7 +120,7 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bo
     };
     {
         if !wallet_file.exists() {
-            return true;
+            return;
         }
         // Opens whichever wallet the password opens; an older one-slot file becomes two-slot.
         match xcr_cli::duress_pin::unlock_and_pair(wallet_file, &password) {
@@ -164,10 +165,9 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bo
             }
         }
     }
-    true
 }
 
-pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -221,10 +221,9 @@ pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>)
             );
         });
     }
-    true
 }
 
-pub(super) fn handle_set_earning_enabled(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_set_earning_enabled(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -263,5 +262,32 @@ pub(super) fn handle_set_earning_enabled(cmd: UserCommand, ctx: &CommandCtx<'_>)
             });
         }
     }
-    true
+}
+
+pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
+    let CommandCtx {
+        real_app_dir,
+        state,
+        unlocked_seed,
+        bot_proxy_seed,
+        pubkey_cache_file,
+        ..
+    } = *ctx;
+    *unlocked_seed.lock().unwrap() = None;
+    *bot_proxy_seed.lock().unwrap() = None;
+    mutate_state(state, |st| {
+        st.shamir = Default::default();
+        st.legacy.executor_card = None;
+        st.exchange.spread_bot.enabled = false;
+        if crate::safety_tab::end_session(st) {
+            // The decoy closed: show the real wallet's locked screen and data again.
+            restore_real_wallet_view(real_app_dir, pubkey_cache_file, st);
+        }
+        st.locked = true;
+        set_toast(
+            st,
+            "Wallet locked (background earning continues safely!).",
+            true,
+        );
+    });
 }

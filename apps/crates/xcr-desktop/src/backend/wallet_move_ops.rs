@@ -59,7 +59,7 @@ pub fn wallet_move_blocker(snap: &UiSnapshot) -> Option<&'static str> {
     }
 }
 
-pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -76,12 +76,12 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             mutate_state(state, |st| {
                 set_toast(st, "Unlock your wallet first.", false)
             });
-            return true;
+            return;
         };
         let snap = read_state(state);
         if let Some(why) = wallet_move_blocker(&snap) {
             mutate_state(state, |st| set_toast(st, why, false));
-            return true;
+            return;
         }
         let pw = snap.encrypted_on_disk.then_some(password.as_str());
         // The new wallet is sealed with this wallet's password, so check it opens this wallet.
@@ -93,7 +93,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             mutate_state(state, |st| {
                 set_toast(st, "That password doesn't open this wallet.", false);
             });
-            return true;
+            return;
         }
         let pending_file = app_dir.join(PENDING_MOVE_FILE);
         // A wallet prepared earlier is reused: its words were shown, and money may already be
@@ -114,7 +114,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
                         mutate_state(state, |st| {
                             set_toast(st, format!("Couldn't encrypt the new wallet: {e}"), false);
                         });
-                        return true;
+                        return;
                     }
                 },
                 None => [PLAIN_WALLET_MAGIC.as_slice(), s.as_slice()].concat(),
@@ -123,7 +123,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
                 mutate_state(state, |st| {
                     set_toast(st, format!("Couldn't save the new wallet: {e}"), false);
                 });
-                return true;
+                return;
             }
             s
         };
@@ -139,10 +139,9 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             st.wallet_move = WalletMove::Ready { words, new_short };
         });
     }
-    true
 }
 
-pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -166,7 +165,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             mutate_state(state, |st| {
                 set_toast(st, "Unlock your wallet first.", false)
             });
-            return true;
+            return;
         };
         let pending = PENDING_MOVE.lock().unwrap().as_ref().map(|z| *z.as_bytes());
         let snap = read_state(state);
@@ -174,11 +173,11 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             (pending, snap.wallet_move.clone())
         else {
             mutate_state(state, |st| st.wallet_move = WalletMove::Idle);
-            return true;
+            return;
         };
         if let Some(why) = wallet_move_blocker(&snap) {
             mutate_state(state, |st| set_toast(st, why, false));
-            return true;
+            return;
         }
         mutate_state(state, |st| st.wallet_move = WalletMove::Moving);
         let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
@@ -201,7 +200,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
                         false,
                     );
                 });
-                return true;
+                return;
             }
         };
         if !moved.is_zero() {
@@ -234,7 +233,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
                     false,
                 );
             });
-            return true;
+            return;
         }
         *PENDING_MOVE.lock().unwrap() = None;
         let derived = derive_identity_from_seed(&new_seed, snap.active_mode);
@@ -277,5 +276,8 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             }
         }
     }
-    true
+}
+
+pub(super) fn handle_dismiss_wallet_move(ctx: &CommandCtx<'_>) {
+    mutate_state(ctx.state, |st| st.wallet_move = WalletMove::Idle);
 }

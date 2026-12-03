@@ -94,7 +94,7 @@ pub(crate) fn probe_device_wots_guardian<'a>(
     (ctx, ready)
 }
 
-pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -113,13 +113,13 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bo
         mutate_state(state, |st| {
             set_toast(st, "Unlock your wallet first.", false)
         });
-        return true;
+        return;
     };
     let Some(amt) = parse_decimal_xcr(&amount_str).filter(|a| !a.is_zero()) else {
         mutate_state(state, |st| {
             set_toast(st, "Enter a valid amount (e.g. 10.00).", false);
         });
-        return true;
+        return;
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let snap = read_state(state);
@@ -131,7 +131,7 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bo
                 false,
             );
         });
-        return true;
+        return;
     }
     let mode = snap.active_mode;
     let owner = snap.pocket_address;
@@ -208,7 +208,6 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bo
             });
         }
     }
-    true
 }
 
 pub(crate) fn submit_vault_queue_withdraw(
@@ -310,7 +309,7 @@ pub(crate) fn submit_vault_queue_withdraw(
     }
 }
 
-pub(super) fn handle_vault_queue_withdraw(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+pub(super) fn handle_vault_queue_withdraw(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         app_dir,
         state,
@@ -332,7 +331,6 @@ pub(super) fn handle_vault_queue_withdraw(cmd: UserCommand, ctx: &CommandCtx<'_>
         primary,
         fallback,
     );
-    true
 }
 
 pub(super) fn handle_vault_emergency_undo(id: u64, ctx: &CommandCtx<'_>) {

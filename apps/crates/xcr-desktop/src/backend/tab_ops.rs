@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Commands the tabs carry out themselves: each goes to its tab's own handler with the wallet's
+//! data folder and the node its requests go to.
+
+use std::net::SocketAddr;
+
+use xcr_cli::family::FamilyAction;
+use xcr_cli::guardian::GuardianAction;
+use xcr_cli::merchant::MerchantAction;
+use xcr_cli::offline::OfflineAction;
+use xcr_cli::payments::PaymentsAction;
+
+use crate::safety_tab::SafetyCommand;
+
+use super::dispatch::CommandCtx;
+use super::fallback_rpc_endpoint;
+use super::snapshot::read_state;
+
+/// The node the active network's wallet requests go to.
+fn wallet_node(ctx: &CommandCtx<'_>) -> SocketAddr {
+    ctx.wallet_rpc_endpoint(read_state(ctx.state).active_mode)
+}
+
+pub(super) fn payments(action: PaymentsAction, ctx: &CommandCtx<'_>) {
+    let node = wallet_node(ctx);
+    crate::payments_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+}
+
+pub(super) fn family(action: FamilyAction, ctx: &CommandCtx<'_>) {
+    let node = wallet_node(ctx);
+    crate::family_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+}
+
+pub(super) fn guardian(action: GuardianAction, ctx: &CommandCtx<'_>) {
+    let node = wallet_node(ctx);
+    crate::family_tab::handle_guardian(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+}
+
+pub(super) fn offline(action: OfflineAction, ctx: &CommandCtx<'_>) {
+    let node = wallet_node(ctx);
+    crate::offline_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+}
+
+pub(super) fn merchant(action: MerchantAction, ctx: &CommandCtx<'_>) {
+    let node = wallet_node(ctx);
+    crate::merchant_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+}
+
+/// Safeguards gets the app's own folder and works out the decoy session's folder itself.
+pub(super) fn safety(cmd: SafetyCommand, ctx: &CommandCtx<'_>) {
+    let mode = read_state(ctx.state).active_mode;
+    let primary = ctx.wallet_rpc_endpoint(mode);
+    let fallback = fallback_rpc_endpoint(mode);
+    crate::safety_tab::handle(
+        cmd,
+        ctx.real_app_dir,
+        ctx.wallet_file,
+        ctx.state,
+        ctx.unlocked_seed,
+        primary,
+        fallback,
+    );
+}
