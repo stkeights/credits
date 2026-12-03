@@ -143,7 +143,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 60] = [
+    const SOURCES: [(&str, &str); 71] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -223,7 +223,45 @@ mod glyph_tests {
         ("family_tab.rs", include_str!("family_tab.rs")),
         ("merchant_tab.rs", include_str!("merchant_tab.rs")),
         ("offline_tab.rs", include_str!("offline_tab.rs")),
-        ("safety_tab.rs", include_str!("safety_tab.rs")),
+        ("safety_tab/mod.rs", include_str!("safety_tab/mod.rs")),
+        (
+            "safety_tab/command.rs",
+            include_str!("safety_tab/command.rs"),
+        ),
+        (
+            "safety_tab/duress_card.rs",
+            include_str!("safety_tab/duress_card.rs"),
+        ),
+        (
+            "safety_tab/handler.rs",
+            include_str!("safety_tab/handler.rs"),
+        ),
+        (
+            "safety_tab/legacy_card.rs",
+            include_str!("safety_tab/legacy_card.rs"),
+        ),
+        (
+            "safety_tab/notebook_cards.rs",
+            include_str!("safety_tab/notebook_cards.rs"),
+        ),
+        (
+            "safety_tab/send_review.rs",
+            include_str!("safety_tab/send_review.rs"),
+        ),
+        (
+            "safety_tab/session.rs",
+            include_str!("safety_tab/session.rs"),
+        ),
+        (
+            "safety_tab/shamir_card.rs",
+            include_str!("safety_tab/shamir_card.rs"),
+        ),
+        ("safety_tab/tests.rs", include_str!("safety_tab/tests.rs")),
+        (
+            "safety_tab/vault_card.rs",
+            include_str!("safety_tab/vault_card.rs"),
+        ),
+        ("safety_tab/view.rs", include_str!("safety_tab/view.rs")),
         (
             "screens/onboarding.rs",
             include_str!("screens/onboarding.rs"),

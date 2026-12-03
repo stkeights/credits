@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Safeguards tab: 1-tap Legacy live-veto banner, payment alerts, contacts with check words
+//! (look-alike address protection), envelopes with monthly limits, duress PIN, on-chain Safety
+//! Vault (`VaultState` + WOTS+ Guardian emergency cancel), multi-recipient Heartbeat Legacy Split
+//! plans ("Never Inform While Alive"), and Shamir `k`-of-`n` Guardian Share backups.
+//!
+//! The wallet logic is shared with Credits CLI and Credits Mobile (`xcr_cli::wallet_safety`,
+//! `xcr_cli::duress_pin`, `xcr_cli::vault_and_legacy_cli`, `xcr_sdk::shamir`). While the duress
+//! PIN's decoy wallet is open, everything the app would write to its data folder goes to a
+//! throwaway folder instead ([`data_dir`]), so the folder never shows a second wallet.
+
+// What the tab asks for, and how the backend thread carries it out.
+mod command;
+mod handler;
+mod session;
+
+// The tab and its cards.
+mod duress_card;
+mod legacy_card;
+mod notebook_cards;
+mod send_review;
+mod shamir_card;
+mod vault_card;
+mod view;
+
+#[cfg(test)]
+mod tests;
+
+pub use command::SafetyCommand;
+pub(crate) use handler::handle;
+pub use send_review::{annotate_review, send_extras};
+pub(crate) use session::{
+    after_balance_change, after_send, begin_session, data_dir, end_session, real_dir,
+    reload_notebook,
+};
+pub use view::{SafetyUi, render};
