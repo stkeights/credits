@@ -14,7 +14,7 @@ use crate::ui::theme::{Palette, SPACE_S};
 use crate::ui::widgets::{self, Tone};
 
 /// Currencies offered when making an invoice.
-const INVOICE_CURRENCIES: [&str; 2] = ["USD", "EUR"];
+const INVOICE_CURRENCIES: [&str; 6] = ["USD", "EUR", "AUD", "GBP", "NZD", "CAD"];
 
 /// Pay someone's invoice, or make your own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
