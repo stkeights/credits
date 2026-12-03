@@ -696,12 +696,12 @@ impl DesktopController {
                         seed.as_bytes(),
                         derived.mainnet_pubkey.to_address(),
                     );
-                    let keys = derived.keys_seed;
+                    let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
                     apply_derived_identity(&mut init_st, derived);
                     crate::safety_tab::begin_session(
                         &app_dir,
                         &mut init_st,
-                        &keys,
+                        keys.as_bytes(),
                         xcr_sdk::SlotRole::Alone,
                     );
                     *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
@@ -725,7 +725,7 @@ impl DesktopController {
 
         let testnet_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
         let mainnet_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
-        let bot_proxy_seed: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+        let bot_proxy_seed: Arc<Mutex<Option<ZeroizingSeed>>> = Arc::new(Mutex::new(None));
 
         // Probe cross-platform `wgpu` (`DX12` / `Metal` / `Vulkan`) hardware adapter asynchronously:
         {
@@ -863,13 +863,13 @@ impl DesktopController {
         let seed_bytes = {
             let guard = self.unlocked_seed.lock().unwrap();
             // The recovery words are the master seed's: they restore the wallet on every network.
-            *guard.as_ref()?.master()
+            ZeroizingSeed::new(*guard.as_ref()?.master())
         };
         let addr = read_state(&self.state).short_address.clone();
-        let words = encode_mnemonic_24(&seed_bytes);
+        let words = encode_mnemonic_24(seed_bytes.as_bytes());
         let card = format!(
             "=== CREDITS (XCR) 24-WORD RECOVERY BACKUP CARD ===\nWallet Address: {addr}\n\n{}\nKeep these 24 words strictly private and offline.\n",
-            format_backup_card_24(&seed_bytes)
+            format_backup_card_24(seed_bytes.as_bytes())
         );
         Some((words, card))
     }
@@ -885,17 +885,19 @@ struct DerivedIdentity {
     full_address_hex: String,
     stealth_uri: String,
     pubkey_cache_hex: String,
-    /// The seed for the network in use ([`UnlockedSeed::as_bytes`]).
-    keys_seed: [u8; 32],
+    /// The seed for the network in use ([`UnlockedSeed::as_bytes`]), zeroized on drop.
+    keys_seed: ZeroizingSeed,
 }
 
 /// The wallet with master seed `master` as seen on `mode`'s network.
 fn derive_identity_from_seed(master: &[u8; 32], mode: ActiveNetworkMode) -> DerivedIdentity {
-    let keys_seed = xcr_sdk::network_seed(master, mode.network());
-    let kp = xcr_sdk::pocket_keypair(&keys_seed);
+    let keys_seed = ZeroizingSeed::new(xcr_sdk::network_seed(master, mode.network()));
+    let kp = xcr_sdk::pocket_keypair(keys_seed.as_bytes());
     let pk = kp.public_key();
     let addr = kp.address();
-    let stealth_uri = xcr_sdk::stealth_keypair(&keys_seed).meta_address().to_uri();
+    let stealth_uri = xcr_sdk::stealth_keypair(keys_seed.as_bytes())
+        .meta_address()
+        .to_uri();
     let earning_key = |m: ActiveNetworkMode| {
         xcr_sdk::pocket_keypair(&xcr_sdk::network_seed(master, m.network())).public_key()
     };
@@ -959,7 +961,7 @@ pub(crate) fn switch_network(
     app_dir: &Path,
     state: &SharedUiState,
     unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
-    bot_proxy_seed: &Arc<Mutex<Option<[u8; 32]>>>,
+    bot_proxy_seed: &Arc<Mutex<Option<ZeroizingSeed>>>,
     mode: ActiveNetworkMode,
 ) {
     // Pause and clear any active trade-only proxy seed so Testnet bot keys never cross networks.
@@ -1013,9 +1015,9 @@ pub(crate) fn switch_network(
 
         match derived {
             Some(d) => {
-                let keys = d.keys_seed;
+                let keys = ZeroizingSeed::new(*d.keys_seed.as_bytes());
                 apply_derived_identity(st, d);
-                crate::safety_tab::reload_notebook(app_dir, st, &keys);
+                crate::safety_tab::reload_notebook(app_dir, st, keys.as_bytes());
             }
             None => {
                 if let (Some(p), Some(m)) = (st.practice_pubkey, st.mainnet_pubkey) {
@@ -1168,11 +1170,7 @@ fn stop_node_if_running(port_slot: &Arc<Mutex<Option<u16>>>) {
     if let Some(port) = maybe_port {
         wallet_route::forget_port(port);
         let local_ep = SocketAddr::from(([127, 0, 0, 1], port));
-        let _ = rpc_call(
-            local_ep,
-            &NodeRpcRequest::ShutdownDaemon,
-            Duration::from_millis(600),
-        );
+        let _ = xcr_cli::cli_shutdown_daemon(local_ep);
         *port_slot.lock().unwrap() = None;
     }
 }
@@ -1466,7 +1464,7 @@ struct CommandCtx<'a> {
     app_dir: &'a Path,
     state: &'a SharedUiState,
     unlocked_seed: &'a Arc<Mutex<Option<UnlockedSeed>>>,
-    bot_proxy_seed: &'a Arc<Mutex<Option<[u8; 32]>>>,
+    bot_proxy_seed: &'a Arc<Mutex<Option<ZeroizingSeed>>>,
     t_port: &'a Arc<Mutex<Option<u16>>>,
     m_port: &'a Arc<Mutex<Option<u16>>>,
     wallet_file: &'a Path,
@@ -1485,7 +1483,7 @@ fn handle_command(
     app_dir: &Path,
     state: &SharedUiState,
     unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
-    bot_proxy_seed: &Arc<Mutex<Option<[u8; 32]>>>,
+    bot_proxy_seed: &Arc<Mutex<Option<ZeroizingSeed>>>,
     t_port: &Arc<Mutex<Option<u16>>>,
     m_port: &Arc<Mutex<Option<u16>>>,
 ) -> bool {
@@ -2038,7 +2036,9 @@ fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool
             let mut plain = Vec::with_capacity(40);
             plain.extend_from_slice(&PLAIN_WALLET_MAGIC);
             plain.extend_from_slice(&seed_bytes);
-            let _ = fs::write(wallet_file, plain);
+            let _ = fs::write(wallet_file, &plain);
+            plain.fill(0);
+            std::hint::black_box(&mut plain);
             false
         };
 
@@ -2046,7 +2046,7 @@ fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool
         let derived = derive_identity_from_seed(&seed_bytes, mode);
         let _ = fs::write(pubkey_cache_file, &derived.pubkey_cache_hex);
         let outdated = note_seed_check(app_dir, &seed_bytes, derived.mainnet_pubkey.to_address());
-        let keys = derived.keys_seed;
+        let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
         *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(
             ZeroizingSeed::new(seed_bytes),
             mode.network(),
@@ -2056,7 +2056,12 @@ fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool
             st.initialized = true;
             st.encrypted_on_disk = encrypted;
             apply_derived_identity(st, derived);
-            crate::safety_tab::begin_session(app_dir, st, &keys, xcr_sdk::SlotRole::Alone);
+            crate::safety_tab::begin_session(
+                app_dir,
+                st,
+                keys.as_bytes(),
+                xcr_sdk::SlotRole::Alone,
+            );
             set_toast(
                 st,
                 "Wallet created! Save your 24 recovery words safely.",
@@ -2098,7 +2103,7 @@ fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
                     let _ = fs::write(pubkey_cache_file, &derived.pubkey_cache_hex);
                     note_seed_check(app_dir, seed.as_bytes(), pk.to_address())
                 };
-                let keys = derived.keys_seed;
+                let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
                 *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
                 mutate_state(state, |st| {
                     if role.is_decoy() {
@@ -2106,7 +2111,7 @@ fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
                     }
                     apply_derived_identity(st, derived);
                     st.seed_outdated = outdated;
-                    crate::safety_tab::begin_session(app_dir, st, &keys, role);
+                    crate::safety_tab::begin_session(app_dir, st, keys.as_bytes(), role);
                     set_toast(st, "Wallet unlocked.", true);
                 });
                 let snap = read_state(state);
@@ -3290,7 +3295,7 @@ fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|z| *z.as_bytes())
+            .map(|z| ZeroizingSeed::new(*z.as_bytes()))
         else {
             mutate_state(state, |st| {
                 set_toast(
@@ -3305,7 +3310,7 @@ fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
             parse_decimal_xcr(&max_xcr_str).unwrap_or_else(|| Amount::from_credits(20).unwrap());
         let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
 
-        match bind_or_revoke_trade_key(&seed, enable, ep) {
+        match bind_or_revoke_trade_key(seed.as_bytes(), enable, ep) {
             Ok((
                 proxy_pk,
                 NodeRpcResponse::ContractReceipt {
@@ -3315,7 +3320,7 @@ fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
                 },
             )) => {
                 if enable {
-                    let p_seed = derive_trade_key_seed(&seed);
+                    let p_seed = ZeroizingSeed::new(derive_trade_key_seed(seed.as_bytes()));
                     *bot_proxy_seed.lock().unwrap() = Some(p_seed);
                     let short_proxy = proxy_pk.to_address().short_hex();
                     mutate_state(state, |st| {
@@ -4179,7 +4184,7 @@ fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
         let _ = fs::write(pubkey_cache_file, &derived.pubkey_cache_hex);
         note_seed_check(app_dir, &new_seed, derived.mainnet_pubkey.to_address());
         let (new_practice, new_mainnet) = (derived.practice_pubkey, derived.mainnet_pubkey);
-        let keys = derived.keys_seed;
+        let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
         *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(
             ZeroizingSeed::new(new_seed),
             snap.active_mode.network(),
@@ -4191,7 +4196,12 @@ fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
             st.session_start_balance = None;
             st.balance_history.clear();
             st.wallet_move = WalletMove::Done { moved };
-            crate::safety_tab::begin_session(app_dir, st, &keys, xcr_sdk::SlotRole::Alone);
+            crate::safety_tab::begin_session(
+                app_dir,
+                st,
+                keys.as_bytes(),
+                xcr_sdk::SlotRole::Alone,
+            );
             set_toast(st, "✔ You're now using your new wallet.", true);
             (
                 st.onboarding_done,
@@ -4241,9 +4251,14 @@ fn refresh_exchange_snapshot(
 fn run_spread_bot_tick(
     node_addr: SocketAddr,
     state: &SharedUiState,
-    bot_proxy_seed: &Arc<Mutex<Option<[u8; 32]>>>,
+    bot_proxy_seed: &Arc<Mutex<Option<ZeroizingSeed>>>,
 ) {
-    let Some(proxy_seed) = *bot_proxy_seed.lock().unwrap() else {
+    let Some(proxy_seed) = bot_proxy_seed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|z| ZeroizingSeed::new(*z.as_bytes()))
+    else {
         return;
     };
     let snap = read_state(state);
@@ -4299,7 +4314,7 @@ fn run_spread_bot_tick(
             && cost <= max_budget
             && let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
                 submit_proxy_dex_quote(
-                    &proxy_seed,
+                    proxy_seed.as_bytes(),
                     owner,
                     asset_id,
                     false,
@@ -4316,7 +4331,7 @@ fn run_spread_bot_tick(
         && owned_units >= units
         && avail_xcr >= Amount::from_bits(MIN_BASE_FEE_BITS)
         && let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) = submit_proxy_dex_quote(
-            &proxy_seed,
+            proxy_seed.as_bytes(),
             owner,
             asset_id,
             true,
@@ -4368,7 +4383,7 @@ fn poll_network_and_wallet(
     app_dir: &Path,
     state: &SharedUiState,
     unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
-    bot_proxy_seed: &Arc<Mutex<Option<[u8; 32]>>>,
+    bot_proxy_seed: &Arc<Mutex<Option<ZeroizingSeed>>>,
     t_port: &Arc<Mutex<Option<u16>>>,
     m_port: &Arc<Mutex<Option<u16>>>,
     rpc_pool: &mut PollerRpcPool,
@@ -4804,7 +4819,7 @@ mod mask_tests {
             ZeroizingSeed::new(master),
             ActiveNetworkMode::PracticeTestnet.network(),
         ))));
-        let bot_seed = Arc::new(Mutex::new(Some([0xAA; 32])));
+        let bot_seed = Arc::new(Mutex::new(Some(ZeroizingSeed::new([0xAA; 32]))));
 
         let mut init = UiSnapshot {
             initialized: true,

@@ -111,6 +111,11 @@ pub fn validate_btc_compressed_pubkey_hex(hex_str: &str) -> Result<[u8; 33], &'s
 /// SegWit `P2WSH` HTLC address (`CREATE_NO_WINDOW` — zero background daemon bloat).
 pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
     let clean = address.trim();
+    if clean.len() > 96 || !clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(String::from(
+            "Enter a valid bc1q... or tb1q... SegWit P2WSH address",
+        ));
+    }
     let api_url = if clean.starts_with("tb1q") {
         format!("https://mempool.space/testnet/api/address/{clean}/utxo")
     } else if clean.starts_with("bc1q") {
@@ -122,7 +127,15 @@ pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
     };
 
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "8", &api_url]);
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "8",
+        &api_url,
+    ]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
