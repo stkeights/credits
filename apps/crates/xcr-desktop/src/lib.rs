@@ -143,7 +143,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 81] = [
+    const SOURCES: [(&str, &str); 88] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -228,7 +228,32 @@ mod glyph_tests {
         ("converting_pay.rs", include_str!("converting_pay.rs")),
         ("bundles.rs", include_str!("bundles.rs")),
         ("together_tab.rs", include_str!("together_tab.rs")),
-        ("payments_tab.rs", include_str!("payments_tab.rs")),
+        ("payments_tab/mod.rs", include_str!("payments_tab/mod.rs")),
+        (
+            "payments_tab/covered_fees.rs",
+            include_str!("payments_tab/covered_fees.rs"),
+        ),
+        (
+            "payments_tab/limited_keys.rs",
+            include_str!("payments_tab/limited_keys.rs"),
+        ),
+        (
+            "payments_tab/local_invoices.rs",
+            include_str!("payments_tab/local_invoices.rs"),
+        ),
+        (
+            "payments_tab/pay_buttons.rs",
+            include_str!("payments_tab/pay_buttons.rs"),
+        ),
+        (
+            "payments_tab/presigned.rs",
+            include_str!("payments_tab/presigned.rs"),
+        ),
+        (
+            "payments_tab/tests.rs",
+            include_str!("payments_tab/tests.rs"),
+        ),
+        ("payments_tab/view.rs", include_str!("payments_tab/view.rs")),
         ("ownership_ui.rs", include_str!("ownership_ui.rs")),
         ("cancellable_ui.rs", include_str!("cancellable_ui.rs")),
         ("wallet_move.rs", include_str!("wallet_move.rs")),
