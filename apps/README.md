@@ -15,9 +15,14 @@ Platform-specific OS integration (macOS/Windows/Linux background node & self-upd
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the shared visual and accessibility specification, and [`docs/MOBILE.md`](docs/MOBILE.md) for the shared mobile wallet capabilities and snapshot suite.
 
-## Building & Testing
+## Building, Testing & Release Tagging (`ui-X.Y.Z`)
+
+- **Upstream Pin:** Both `crates/xcr-ui/Cargo.toml` and `crates/xcr-mobile/Cargo.toml` pin [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) by git tag (`core-X.Y.Z`).
+- **Licence Manifest Invariant (`cargo fetch`):** `crates/xcr-mobile/tests/licence_notices.rs` audits `assets/licences.txt` against `Cargo.lock` on every test run. When bumping `core-X.Y.Z`, run **`cargo fetch`** (not `cargo update`) so third-party crate versions stay pinned; after pushing `main`, tag **`ui-X.Y.Z`** for `xcr-desktop`, `xcr-ios`, and `xcr-android`.
+- **Independent Updates (Tier 1):** UI and mobile-engine releases never affect validator consensus or require node upgrades.
 
 ```bash
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
