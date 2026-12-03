@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Hierarchical key derivation: BIP-32 for secp256k1 (Bitcoin, Litecoin, Ethereum) and
+//! SLIP-0010 for Ed25519 (Solana, XRP Ledger).
+//!
+//! A Credits recovery phrase encodes the wallet's 32-byte master seed directly. It is not a
+//! BIP-39 phrase, so there is no PBKDF2 step: the master seed is the seed both schemes start
+//! from. Other wallets therefore cannot restore these keys from the words alone, which is why
+//! the app can export every external key in the format each chain's own wallets import.
+
+use k256::elliptic_curve::PrimeField;
+use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::{NonZeroScalar, PublicKey, Scalar};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::base58;
+use crate::hash::{hash160, hmac_sha512};
+
+/// Marks a path step as hardened.
+pub const HARDENED: u32 = 0x8000_0000;
+
+/// A hardened path step, written `n'`.
+pub const fn h(n: u32) -> u32 {
+    n | HARDENED
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdError {
+    /// The derived key is not a valid secp256k1 scalar. BIP-32 says to move to the next index;
+    /// the chance is below one in 2^127.
+    InvalidKey,
+    /// SLIP-0010 Ed25519 has hardened children only.
+    NotHardened,
+    /// More than 255 steps.
+    TooDeep,
+}
+
+/// A BIP-32 extended private key. Wiped when dropped.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct ExtendedKey {
+    key: [u8; 32],
+    chain_code: [u8; 32],
+    depth: u8,
+    parent_fingerprint: [u8; 4],
+    child_number: u32,
+}
+
+impl ExtendedKey {
+    /// The root key for `seed` (BIP-32 "master key generation").
+    pub fn master(seed: &[u8]) -> Result<Self, HdError> {
+        let mut i = hmac_sha512(b"Bitcoin seed", seed);
+        let mut key = [0u8; 32];
+        let mut chain_code = [0u8; 32];
+        key.copy_from_slice(&i[..32]);
+        chain_code.copy_from_slice(&i[32..]);
+        i.zeroize();
+        let ok = scalar(&key).is_some();
+        let out = Self {
+            key,
+            chain_code,
+            depth: 0,
+            parent_fingerprint: [0; 4],
+            child_number: 0,
+        };
+        if ok {
+            Ok(out)
+        } else {
+            Err(HdError::InvalidKey)
+        }
+    }
+
+    /// The child at `index`; hardened when [`HARDENED`] is set.
+    pub fn child(&self, index: u32) -> Result<Self, HdError> {
+        let parent = scalar(&self.key).ok_or(HdError::InvalidKey)?;
+        let public = compressed_public(&parent);
+        let mut data = Vec::with_capacity(37);
+        if index & HARDENED != 0 {
+            data.push(0);
+            data.extend_from_slice(&self.key);
+        } else {
+            data.extend_from_slice(&public);
+        }
+        data.extend_from_slice(&index.to_be_bytes());
+        let mut i = hmac_sha512(&self.chain_code, &data);
+        data.zeroize();
+
+        let mut il = [0u8; 32];
+        il.copy_from_slice(&i[..32]);
+        let mut chain_code = [0u8; 32];
+        chain_code.copy_from_slice(&i[32..]);
+        i.zeroize();
+
+        // A tweak at or above the curve order, or a zero child key, is invalid.
+        let tweak: Option<Scalar> = Scalar::from_repr(il.into()).into();
+        il.zeroize();
+        let tweak = tweak.ok_or(HdError::InvalidKey)?;
+        let child = tweak + *parent;
+        let child: Option<NonZeroScalar> = NonZeroScalar::new(child).into();
+        let child = child.ok_or(HdError::InvalidKey)?;
+
+        let mut fingerprint = [0u8; 4];
+        fingerprint.copy_from_slice(&hash160(&public)[..4]);
+        Ok(Self {
+            key: child.to_bytes().into(),
+            chain_code,
+            depth: self.depth.checked_add(1).ok_or(HdError::TooDeep)?,
+            parent_fingerprint: fingerprint,
+            child_number: index,
+        })
+    }
+
+    /// Follows `path` from this key.
+    pub fn derive(&self, path: &[u32]) -> Result<Self, HdError> {
+        let mut key = self.clone();
+        for &index in path {
+            key = key.child(index)?;
+        }
+        Ok(key)
+    }
+
+    pub fn private_key(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    /// The 33-byte compressed public key.
+    pub fn public_key(&self) -> [u8; 33] {
+        compressed_public(&scalar(&self.key).expect("checked when derived"))
+    }
+
+    /// The 65-byte uncompressed public key (`0x04 || X || Y`).
+    pub fn public_key_uncompressed(&self) -> [u8; 65] {
+        let nz = scalar(&self.key).expect("checked when derived");
+        let point = PublicKey::from_secret_scalar(&nz).to_encoded_point(false);
+        point.as_bytes().try_into().expect("65 bytes")
+    }
+
+    /// Serialises the private key under four `version` bytes: `xprv`, or SLIP-132's `zprv` for
+    /// a native-SegWit account. This string spends every address below this key.
+    pub fn to_extended_private(&self, version: [u8; 4]) -> String {
+        let mut raw = Vec::with_capacity(78);
+        raw.extend_from_slice(&version);
+        raw.push(self.depth);
+        raw.extend_from_slice(&self.parent_fingerprint);
+        raw.extend_from_slice(&self.child_number.to_be_bytes());
+        raw.extend_from_slice(&self.chain_code);
+        raw.push(0);
+        raw.extend_from_slice(&self.key);
+        let out = base58::encode_check(base58::BITCOIN, &raw);
+        raw.zeroize();
+        out
+    }
+}
+
+/// `xprv`: a mainnet BIP-32 private key.
+pub const VERSION_XPRV: [u8; 4] = [0x04, 0x88, 0xad, 0xe4];
+/// `zprv`: a mainnet BIP-84 (native SegWit) account private key, as wallets import it.
+pub const VERSION_ZPRV: [u8; 4] = [0x04, 0xb2, 0x43, 0x0c];
+/// `vprv`: the test-network BIP-84 account private key.
+pub const VERSION_VPRV: [u8; 4] = [0x04, 0x5f, 0x18, 0xbc];
+
+fn scalar(key: &[u8; 32]) -> Option<NonZeroScalar> {
+    NonZeroScalar::from_repr((*key).into()).into()
+}
+
+fn compressed_public(key: &NonZeroScalar) -> [u8; 33] {
+    let point = PublicKey::from_secret_scalar(key).to_encoded_point(true);
+    point.as_bytes().try_into().expect("33 bytes")
+}
+
+/// A SLIP-0010 Ed25519 node: a 32-byte secret (the Ed25519 seed) and its chain code. Wiped
+/// when dropped.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Ed25519Node {
+    key: [u8; 32],
+    chain_code: [u8; 32],
+}
+
+impl Ed25519Node {
+    pub fn master(seed: &[u8]) -> Self {
+        Self::split(hmac_sha512(b"ed25519 seed", seed))
+    }
+
+    /// The hardened child at `index`. Ed25519 has no other kind.
+    pub fn child(&self, index: u32) -> Result<Self, HdError> {
+        if index & HARDENED == 0 {
+            return Err(HdError::NotHardened);
+        }
+        let mut data = Vec::with_capacity(37);
+        data.push(0);
+        data.extend_from_slice(&self.key);
+        data.extend_from_slice(&index.to_be_bytes());
+        let node = Self::split(hmac_sha512(&self.chain_code, &data));
+        data.zeroize();
+        Ok(node)
+    }
+
+    pub fn derive(&self, path: &[u32]) -> Result<Self, HdError> {
+        let mut node = self.clone();
+        for &index in path {
+            node = node.child(index)?;
+        }
+        Ok(node)
+    }
+
+    /// The Ed25519 secret seed (RFC 8032's 32-byte private key).
+    pub fn secret(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    pub fn signing_key(&self) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&self.key)
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.signing_key().verifying_key().to_bytes()
+    }
+
+    fn split(mut i: [u8; 64]) -> Self {
+        let mut key = [0u8; 32];
+        let mut chain_code = [0u8; 32];
+        key.copy_from_slice(&i[..32]);
+        chain_code.copy_from_slice(&i[32..]);
+        i.zeroize();
+        Self { key, chain_code }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hex;
+
+    /// BIP-32 test vector 1.
+    #[test]
+    fn bip32_vector_1() {
+        let seed = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap();
+        let m = ExtendedKey::master(&seed).unwrap();
+        let steps: [(&[u32], &str); 4] = [
+            (
+                &[],
+                "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi",
+            ),
+            (
+                &[h(0)],
+                "xprv9uHRZZhk6KAJC1avXpDAp4MDc3sQKNxDiPvvkX8Br5ngLNv1TxvUxt4cV1rGL5hj6KCesnDYUhd7oWgT11eZG7XnxHrnYeSvkzY7d2bhkJ7",
+            ),
+            (
+                &[h(0), 1],
+                "xprv9wTYmMFdV23N2TdNG573QoEsfRrWKQgWeibmLntzniatZvR9BmLnvSxqu53Kw1UmYPxLgboyZQaXwTCg8MSY3H2EU4pWcQDnRnrVA1xe8fs",
+            ),
+            (
+                &[h(0), 1, h(2), 2, 1_000_000_000],
+                "xprvA41z7zogVVwxVSgdKUHDy1SKmdb533PjDz7J6N6mV6uS3ze1ai8FHa8kmHScGpWmj4WggLyQjgPie1rFSruoUihUZREPSL39UNdE3BBDu76",
+            ),
+        ];
+        for (path, xprv) in steps {
+            assert_eq!(
+                m.derive(path).unwrap().to_extended_private(VERSION_XPRV),
+                xprv
+            );
+        }
+    }
+
+    /// BIP-32 test vector 2: a 64-byte seed and the largest indexes.
+    #[test]
+    fn bip32_vector_2() {
+        let seed = hex::decode(
+            "fffcf9f6f3f0edeae7e4e1dedbd8d5d2cfccc9c6c3c0bdbab7b4b1aeaba8a5a29f9c999693908d8a8784817e7b7875726f6c696663605d5a5754514e4b484542",
+        )
+        .unwrap();
+        let m = ExtendedKey::master(&seed).unwrap();
+        assert_eq!(
+            m.to_extended_private(VERSION_XPRV),
+            "xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U"
+        );
+        assert_eq!(
+            m.derive(&[0, h(2_147_483_647), 1, h(2_147_483_646), 2])
+                .unwrap()
+                .to_extended_private(VERSION_XPRV),
+            "xprvA2nrNbFZABcdryreWet9Ea4LvTJcGsqrMzxHx98MMrotbir7yrKCEXw7nadnHM8Dq38EGfSh6dqA9QWTyefMLEcBYJUuekgW4BYPJcr9E7j"
+        );
+    }
+
+    /// SLIP-0010 test vector 1 for Ed25519.
+    #[test]
+    fn slip10_ed25519_vector_1() {
+        let seed = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap();
+        let m = Ed25519Node::master(&seed);
+        assert_eq!(
+            hex::encode(m.secret()),
+            "2b4be7f19ee27bbf30c667b642d5f4aa69fd169872f8fc3059c08ebae2eb19e7"
+        );
+        assert_eq!(
+            hex::encode(&m.public_key()),
+            "a4b2856bfec510abab89753fac1ac0e1112364e7d250545963f135f2a33188ed"
+        );
+        let c = m.child(h(0)).unwrap();
+        assert_eq!(
+            hex::encode(c.secret()),
+            "68e0fe46dfb67e368c75379acec591dad19df3cde26e63b93a8e704f1dade7a3"
+        );
+        assert_eq!(
+            hex::encode(&c.public_key()),
+            "8c8a13df77a28f3445213a0f432fde644acaa215fc72dcdf300d5efaa85d350c"
+        );
+        let last = m
+            .derive(&[h(0), h(1), h(2), h(2), h(1_000_000_000)])
+            .unwrap();
+        assert_eq!(
+            hex::encode(last.secret()),
+            "8f94d394a8e8fd6b1bc2f3f49f5c47e385281d5c17e65324b0f62483e37e8793"
+        );
+        assert_eq!(
+            hex::encode(&last.public_key()),
+            "3c24da049451555d51a7014a37337aa4e12d41e485abccfa46b47dfb2af54b7a"
+        );
+        assert_eq!(m.child(0).err(), Some(HdError::NotHardened));
+    }
+}

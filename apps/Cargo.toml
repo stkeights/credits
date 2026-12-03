@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/xcr-ui",
     "crates/xcr-mobile",
+    "crates/xcr-multichain",
 ]
 default-members = [
     "crates/xcr-ui",
