@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The one place the wallet talks HTTP. Chain clients are written against [`Transport`], so
+//! tests drive them with canned replies and the apps supply [`HttpsTransport`].
+
+use std::time::Duration;
+
+/// Replies larger than this are refused: nothing the wallet asks for comes close.
+pub const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetError {
+    /// The address is not `https://`, or is plain `http://` to somewhere other than this
+    /// device or the local network.
+    InsecureUrl,
+    /// Could not connect, the connection failed, or it timed out.
+    Unreachable(String),
+    /// The server said to slow down. `retry_after` is how many seconds it asked for.
+    RateLimited { retry_after: Option<u64> },
+    /// Any other HTTP status that is not a success.
+    Status(u16),
+    /// The reply was not what this kind of server sends.
+    BadReply(String),
+    /// The server understood and refused, with its own code and message.
+    Rpc { code: i64, message: String },
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NetError::InsecureUrl => f.write_str("the server address must start with https://"),
+            NetError::Unreachable(why) => write!(f, "could not reach the server ({why})"),
+            NetError::RateLimited { .. } => f.write_str("the server is busy, try again shortly"),
+            NetError::Status(code) => write!(f, "the server answered with HTTP {code}"),
+            NetError::BadReply(why) => write!(f, "unexpected reply from the server ({why})"),
+            NetError::Rpc { message, .. } => write!(f, "the server refused: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+/// A successful (2xx) reply body.
+pub type Body = Vec<u8>;
+
+pub trait Transport: Send + Sync {
+    fn get(&self, url: &str) -> Result<Body, NetError>;
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Body, NetError>;
+}
+
+/// Whether the wallet may send a request to `url`. HTTPS always; plain HTTP only to this
+/// device or a private network address, for people running their own node at home.
+pub fn url_is_allowed(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return url.len() > "https://".len();
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Credentials in a URL are never needed here and make the host ambiguous.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 // unique local
+        }
+        Err(_) => false,
+    }
+}
+
+/// HTTPS through rustls, trusting the Mozilla root certificates.
+pub struct HttpsTransport {
+    agent: ureq::Agent,
+}
+
+impl HttpsTransport {
+    pub fn new() -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_connect(Some(Duration::from_secs(8)))
+            // Statuses are handled here, so a 429 can carry its Retry-After.
+            .http_status_as_error(false)
+            // A redirect could move a request to a host the user did not choose.
+            .max_redirects(0)
+            .user_agent("credits-wallet")
+            .build();
+        Self {
+            agent: ureq::Agent::new_with_config(config),
+        }
+    }
+
+    fn finish(
+        result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Body, NetError> {
+        let mut response = result.map_err(|e| NetError::Unreachable(e.to_string()))?;
+        let status = response.status().as_u16();
+        if status == 429 {
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse().ok());
+            return Err(NetError::RateLimited { retry_after });
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|e| NetError::BadReply(e.to_string()))?;
+        if (200..300).contains(&status) {
+            return Ok(body);
+        }
+        // Esplora explains a refused broadcast in the body of a 400.
+        if status == 400
+            && !body.is_empty()
+            && body.len() < 512
+            && let Ok(text) = String::from_utf8(body)
+        {
+            return Err(NetError::Rpc {
+                code: 400,
+                message: text.trim().to_owned(),
+            });
+        }
+        Err(NetError::Status(status))
+    }
+}
+
+impl Default for HttpsTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Transport for HttpsTransport {
+    fn get(&self, url: &str) -> Result<Body, NetError> {
+        if !url_is_allowed(url) {
+            return Err(NetError::InsecureUrl);
+        }
+        Self::finish(self.agent.get(url).call())
+    }
+
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Body, NetError> {
+        if !url_is_allowed(url) {
+            return Err(NetError::InsecureUrl);
+        }
+        Self::finish(
+            self.agent
+                .post(url)
+                .header("content-type", content_type)
+                .send(body),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_https_or_local_http() {
+        for ok in [
+            "https://mempool.space/api",
+            "http://localhost:8332",
+            "http://127.0.0.1:3000/api",
+            "http://192.168.1.20:50001",
+            "http://10.0.0.5",
+            "http://[::1]:8545",
+            "http://[fd12:3456::1]:8545/",
+        ] {
+            assert!(url_is_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://mempool.space/api",
+            "http://8.8.8.8/",
+            "http://localhost@evil.example/",
+            "http://127.0.0.1.evil.example/",
+            "ftp://127.0.0.1/",
+            "https://",
+            "mempool.space",
+            "",
+        ] {
+            assert!(!url_is_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn insecure_urls_are_refused_before_any_request() {
+        let t = HttpsTransport::new();
+        assert_eq!(t.get("http://example.com/"), Err(NetError::InsecureUrl));
+        assert_eq!(
+            t.post("http://example.com/", "text/plain", b"x"),
+            Err(NetError::InsecureUrl)
+        );
+    }
+}

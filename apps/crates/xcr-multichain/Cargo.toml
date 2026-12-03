@@ -19,3 +19,7 @@ sha3 = "0.10"
 ripemd = "0.1"
 hmac = "0.12"
 zeroize = { version = "1", features = ["derive"] }
+serde_json = "1"
+# HTTPS to public chain APIs and the user's own nodes. rustls with the ring provider and the
+# Mozilla root list: this is the transport only and never sees a wallet key.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
