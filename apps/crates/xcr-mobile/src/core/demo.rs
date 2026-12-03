@@ -243,7 +243,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         vault,
         market: MarketSnapshot::new(assets, pools, orders),
         online: true,
-        endpoint: "162.243.166.102:9501".into(),
+        endpoint: "167.172.203.11:9501".into(),
         epoch: 48_211,
         last_sync: Some(Instant::now()),
         activity,
