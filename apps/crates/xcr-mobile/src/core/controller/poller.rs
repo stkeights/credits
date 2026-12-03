@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The poller thread: refreshes balance and market data, checks the node in use against
+//! others, and sweeps incoming private payments.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use xcr_cli::cli_scan_and_claim_stealth_v2_with_seed;
+use xcr_cli::swaps::{SwapBoard, claim_htlc, claimable_htlcs};
+use xcr_net::{NodeRpcRequest, NodeRpcResponse};
+use xcr_types::{Address, Amount};
+
+use super::command::Command;
+use super::shared::{Books, mutate, now_secs, read, toast};
+use super::{Repaint, SeedSlot, Shared, cancellable, safety};
+use crate::core::AUTO_LOCK_AFTER_SECS;
+use crate::core::market::fetch_market;
+use crate::core::net::{Network, Nodes, RpcPool};
+use crate::core::state::Activity;
+use crate::core::storage::{Paths, save_vault_for_network};
+
+/// The node in use answered `req` with `mine`; checks it against a node introduced by someone
+/// else. If they disagree, both are asked again (a payment may have landed in between); if they
+/// still disagree, a third node decides and the odd one out is set aside, so one wrong or hostile
+/// node can't show the wallet a false balance for long. Returns the answer to show.
+fn checked_against_others(
+    p: &mut RpcPool,
+    req: &NodeRpcRequest,
+    mine: NodeRpcResponse,
+) -> NodeRpcResponse {
+    let key = |r: &NodeRpcResponse| match r {
+        NodeRpcResponse::PocketInfo {
+            found,
+            balance,
+            nonce,
+            ..
+        } => Some((*found, *balance, *nonce)),
+        _ => None,
+    };
+    let Some((other, theirs)) = p.second_opinion(req, &[]) else {
+        return mine;
+    };
+    if key(&theirs) == key(&mine) {
+        return mine;
+    }
+    let mine = p.call(req).unwrap_or(mine);
+    let theirs = p.ask(other, req).unwrap_or(theirs);
+    if key(&theirs) == key(&mine) {
+        return mine;
+    }
+    let Some((_, deciding)) = p.second_opinion(req, &[other]) else {
+        return mine;
+    };
+    if key(&deciding) == key(&theirs) {
+        log::warn!("the node in use disagreed with two others; moving off it");
+        p.move_off_current();
+        theirs
+    } else {
+        if key(&deciding) == key(&mine) {
+            p.report_wrong(other);
+        }
+        mine
+    }
+}
+
+pub(super) struct Poller {
+    pub(super) paths: Arc<Paths>,
+    pub(super) books: Books,
+    pub(super) state: Shared,
+    pub(super) seed: SeedSlot,
+    pub(super) nodes: Nodes,
+    pub(super) foreground: Arc<AtomicBool>,
+    pub(super) backgrounded_at: Arc<Mutex<Option<Instant>>>,
+    pub(super) cmd_tx: mpsc::Sender<Command>,
+    pub(super) repaint: Repaint,
+}
+
+const TICK: Duration = Duration::from_secs(4);
+
+/// Every ten minutes or so, a short list of nodes asks for introductions.
+const INTRODUCE_EVERY_TICKS: u64 = 150;
+
+/// About every half minute, the balance is checked against a second node.
+const CHECK_EVERY_TICKS: u64 = 8;
+
+impl Poller {
+    pub(super) fn run(self, poke: mpsc::Receiver<()>) {
+        let mut pool: Option<RpcPool> = None;
+        let mut tick: u64 = 0;
+        let mut not_mine: HashSet<Address> = HashSet::new();
+        let mut scope: Option<(Address, Network)> = None;
+
+        loop {
+            match poke.recv_timeout(TICK) {
+                Ok(()) => {
+                    // A poke after resume or a network switch: start from a fresh socket.
+                    if let Some(p) = pool.as_mut() {
+                        p.reset();
+                    }
+                    tick = 0;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => tick += 1,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            if !self.foreground.load(Ordering::Relaxed) {
+                // Proactively scrub the unlocked seed while in the background once the auto-lock
+                // deadline passes, without waiting for the app to be brought back to foreground.
+                let mut at = self.backgrounded_at.lock().unwrap();
+                if at.is_some_and(|t| t.elapsed().as_secs() >= AUTO_LOCK_AFTER_SECS) {
+                    at.take();
+                    drop(at);
+                    if read(&self.state).ready() {
+                        let _ = self.cmd_tx.send(Command::Lock);
+                    }
+                }
+                continue;
+            }
+            let st = read(&self.state);
+            if !st.ready() {
+                continue;
+            }
+            // A short list asks for introductions now and then (built-in seeds only introduce).
+            if tick.is_multiple_of(INTRODUCE_EVERY_TICKS) {
+                self.nodes.introduce_if_short(st.network);
+            }
+            if pool.as_ref().is_none_or(|p| p.network() != st.network) {
+                pool = Some(RpcPool::new(st.network, self.nodes.clone()));
+            }
+            let p = pool.as_mut().expect("pool set above");
+            if scope != Some((st.address, st.network)) {
+                not_mine.clear();
+                scope = Some((st.address, st.network));
+            }
+
+            self.poll_balance(p, st.address, tick.is_multiple_of(CHECK_EVERY_TICKS));
+            if tick.is_multiple_of(2) {
+                self.poll_market(p, st.address);
+                self.poll_swaps(p, st.address);
+                safety::poll_legacy_status(&self.state, st.address, p.endpoint());
+                let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
+                cancellable::refresh(
+                    &self.state,
+                    &self.paths.dir,
+                    st.address,
+                    seed.as_ref(),
+                    p.endpoint(),
+                );
+            }
+            if tick.is_multiple_of(4) {
+                self.sweep_incoming(p, &mut not_mine);
+            }
+            (self.repaint)();
+        }
+    }
+
+    fn poll_balance(&self, p: &mut RpcPool, addr: Address, check: bool) {
+        let telem = p.call(&NodeRpcRequest::GetNetworkTelemetry);
+        let req = NodeRpcRequest::GetPocket { address: addr };
+        let mut pocket = p.call(&req);
+        if check && let Ok(mine) = pocket {
+            pocket = Ok(checked_against_others(p, &req, mine));
+        }
+        let vault_wire = xcr_cli::vault_and_legacy_cli::fetch_vault_state(p.endpoint(), &addr);
+        let endpoint = p.endpoint().to_string();
+        let synced_vault = vault_wire.ok().map(|w| safety::vault_state_from_wire(&w));
+        let vault_total = synced_vault
+            .as_ref()
+            .map(|v| {
+                let pending = v
+                    .pending
+                    .iter()
+                    .fold(Amount::ZERO, |s, w| s.saturating_add(w.amount));
+                v.balance.saturating_add(pending)
+            })
+            .unwrap_or_else(|| read(&self.state).total_in_vault());
+        // Keep the tax history in step with the total XCR balance (Pocket + Safety Vault) so
+        // moving funds into or out of your own Safety Vault isn't misread as an incoming payment.
+        if let Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) = &pocket
+            && let Some(seed) = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes())
+        {
+            let seen = if *found { *balance } else { Amount::ZERO }.saturating_add(vault_total);
+            if let Some((kind, amount)) = self
+                .books
+                .current(&self.paths.data(), &self.state, |b| b.observe(&seed, seen))
+            {
+                safety::alert(&self.state, kind, amount);
+            }
+        }
+        let saved_vault = mutate(&self.state, |st| {
+            if st.address != addr {
+                return None;
+            }
+            st.endpoint = endpoint;
+            st.online = telem.is_ok() || pocket.is_ok();
+            if let Ok(NodeRpcResponse::NetworkTelemetry { epoch, .. }) = telem {
+                st.epoch = epoch.0;
+            }
+            let mut to_save = None;
+            if let Some(v) = synced_vault {
+                if st.vault != v {
+                    to_save = Some((st.network, v.clone()));
+                }
+                st.vault = v;
+            }
+            let cur_vault_total = st.total_in_vault();
+            if let Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) = pocket {
+                let pocket_bal = if found { balance } else { Amount::ZERO };
+                let new = pocket_bal.saturating_add(cur_vault_total);
+                if st.last_sync.is_some() && new > st.balance {
+                    let delta = new.checked_sub(st.balance).unwrap_or(Amount::ZERO);
+                    let shown = st.show(delta);
+                    st.activity.push_front(Activity {
+                        text: format!("Received +{shown}"),
+                        ok: true,
+                        at_unix: now_secs(),
+                    });
+                    st.activity.truncate(40);
+                }
+                st.balance = new;
+                st.last_sync = Some(Instant::now());
+            } else if to_save.is_some() {
+                st.balance = st.available().saturating_add(cur_vault_total);
+            }
+            to_save
+        });
+        if let Some((net, v)) = saved_vault {
+            save_vault_for_network(&self.paths, net, &v);
+        }
+    }
+
+    fn poll_market(&self, p: &mut RpcPool, addr: Address) {
+        if let Some(m) = fetch_market(p, addr) {
+            mutate(&self.state, |st| st.market = m);
+        }
+    }
+
+    /// Swap and fiat boards, and claims any incoming swap one of our secrets unlocks.
+    fn poll_swaps(&self, p: &mut RpcPool, addr: Address) {
+        let board = SwapBoard::fetch(addr, &mut |req| p.call(req));
+        if let Some(htlcs) = &board.htlcs {
+            let secrets = read(&self.state).swaps.local_secrets.clone();
+            for (h, preimage) in claimable_htlcs(htlcs, &addr, &secrets) {
+                if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
+                    claim_htlc(h.escrow_id, preimage, p.endpoint())
+                {
+                    mutate(&self.state, |st| {
+                        let shown = st.show(h.amount);
+                        toast(st, format!("Swap complete: received {shown}"), true);
+                    });
+                }
+            }
+        }
+        if !board.is_empty() {
+            mutate(&self.state, |st| {
+                let st = &mut *st;
+                board.apply(&mut st.swaps, &mut st.fiat);
+            });
+        }
+    }
+
+    /// Finds and claims incoming private (stealth) payments.
+    fn sweep_incoming(&self, p: &mut RpcPool, not_mine: &mut HashSet<Address>) {
+        let Some(seed) = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes()) else {
+            return;
+        };
+        if let Ok((_, matches)) =
+            cli_scan_and_claim_stealth_v2_with_seed(&seed, p.endpoint(), true, Some(not_mine))
+        {
+            for (_, amount, _, _, memo) in matches.iter().filter(|m| m.2) {
+                self.books.current(&self.paths.data(), &self.state, |b| {
+                    b.record(
+                        &seed,
+                        xcr_sdk::kind_for_private_payment(memo.as_deref()),
+                        *amount,
+                        "Private payment",
+                        memo.as_deref().unwrap_or(""),
+                    );
+                });
+                let kind = xcr_sdk::kind_for_private_payment(memo.as_deref());
+                safety::alert(&self.state, kind, *amount);
+            }
+            let total = matches
+                .iter()
+                .filter(|m| m.2)
+                .fold(Amount::ZERO, |s, m| s.saturating_add(m.1));
+            if !total.is_zero() {
+                mutate(&self.state, |st| {
+                    let shown = st.show(total);
+                    toast(st, format!("Received a private payment of {shown}"), true);
+                });
+            }
+        }
+    }
+}

@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! [`Command`]: everything the UI can ask the wallet to do.
+
+use xcr_sdk::Recipient;
+use xcr_types::{Amount, Hash32};
+
+use super::{cancellable, safety, together};
+use crate::core::net::Network;
+use crate::core::state::Appearance;
+
+/// Everything the UI can ask the wallet to do. Amounts are parsed and range-checked by the UI;
+/// the controller re-checks balances before signing.
+#[derive(Debug)]
+pub enum Command {
+    CreateWallet {
+        passcode: String,
+        recovery_words: Option<String>,
+    },
+    Unlock {
+        passcode: String,
+    },
+    /// Shows the system Face ID / fingerprint prompt and unlocks on success.
+    UnlockWithBiometric,
+    /// Checks the passcode, then keeps a copy of the seed behind biometrics.
+    EnableBiometric {
+        passcode: String,
+    },
+    DisableBiometric,
+    Lock,
+    ConfirmBackup,
+    /// Makes (or reloads) the wallet that replaces one an earlier build made guessable, and
+    /// shows its words. `passcode` must open the current wallet.
+    PrepareWalletMove {
+        passcode: String,
+    },
+    /// Moves the money to the prepared wallet and switches to it.
+    ConfirmWalletMove,
+    DismissWalletMove,
+    /// Deeds, endorsements and the deposit filter (`xcr_cli::ownership_panel`).
+    Ownership(xcr_cli::ownership_panel::OwnershipCommand),
+    SetAppearance(Appearance),
+    SetHideFigures(bool),
+    SetNetwork(Network),
+    Refresh,
+    /// Adds a node the user typed to the current network's list of nodes.
+    AddNode {
+        address: String,
+    },
+    DismissToast,
+    Send {
+        to: Recipient,
+        amount: Amount,
+        memo: String,
+    },
+    SendAsset {
+        asset_id: Hash32,
+        ticker: String,
+        to: String,
+        units: u64,
+        fee_in_asset: bool,
+    },
+    /// Pay `to` with up to `max_in_units` of one token, converted through the order book so
+    /// they get exactly `min_out` XCR bits (`out_asset_id` = `None`) or at least `min_out`
+    /// units of another token. See `controller/trade_plans.rs`.
+    PayConverting {
+        to: String,
+        in_asset_id: Hash32,
+        in_ticker: String,
+        max_in_units: u64,
+        out_asset_id: Option<Hash32>,
+        min_out: u64,
+    },
+    /// Run up to 16 steps all-or-nothing, signed with `max_xcr_debit` from
+    /// `xcr_sdk::check_bundle`. See `controller/trade_plans.rs`.
+    RunBundle {
+        steps: Vec<xcr_sdk::BundleStep>,
+        max_xcr_debit: Amount,
+    },
+    Swap {
+        asset_id: Hash32,
+        ticker: String,
+        buy_asset: bool,
+        amount_in: u64,
+        min_out: u64,
+    },
+    PlaceOrder {
+        asset_id: Hash32,
+        ticker: String,
+        sell_asset: bool,
+        units: u64,
+        price_bits: u64,
+        immediate_or_cancel: bool,
+    },
+    CancelOrder {
+        order_id: Hash32,
+    },
+    AddLiquidity {
+        asset_id: Hash32,
+        ticker: String,
+        xcr: Amount,
+        units: u64,
+    },
+    RemoveLiquidity {
+        asset_id: Hash32,
+        ticker: String,
+        lp_shares: u64,
+    },
+    VaultDeposit(Amount),
+    VaultWithdraw(Amount),
+    VaultUndo(u64),
+    ClaimHandle(String),
+    /// Asks the practice network for its 25 starter XCR again.
+    GetPracticeCoins,
+
+    // Cross-chain swaps (see `xcr_cli::swaps`).
+    /// Offer `xcr` for `counter_amount` of another chain's coin. Makes and saves the secret.
+    PostSwapOffer {
+        counter_asset: String,
+        counter_amount: String,
+        xcr: Amount,
+        timelock_secs: u64,
+    },
+    /// Take an offer: lock `xcr` to its maker under the offer's hashlock.
+    LockHtlc {
+        recipient: String,
+        xcr: Amount,
+        hashlock: Hash32,
+        timelock_secs: u64,
+    },
+    RefundHtlc(Hash32),
+
+    // P2P fiat.
+    PostFiatOffer {
+        rail: String,
+        fiat_amount: String,
+        xcr: Amount,
+    },
+    /// Seller: lock the trade and bond with the buyer whose key is `buyer_key_hex`.
+    LockFiatEscrow {
+        buyer_key_hex: String,
+        trade: Amount,
+        bond_pct: u64,
+        label: String,
+    },
+    /// Buyer: add the ticket the seller sent.
+    ImportFiatTicket(String),
+    /// Buyer: "I've paid". Signs the release; the signature is copied to send to the seller.
+    FiatPaid(Hash32),
+    /// Seller: the money arrived. Adds our signature and releases the XCR.
+    FiatRelease {
+        vault_id: Hash32,
+        buyer_cosig_hex: String,
+    },
+    /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency
+    /// invoices (`xcr_cli::payments`). Money-moving actions come here only after a review.
+    Payments(xcr_cli::payments::PaymentsAction),
+    /// Receipts, travel-rule details, refunds and reserves checks (`xcr_cli::merchant`).
+    /// Money-moving actions come here only after a review.
+    Merchant(xcr_cli::merchant::MerchantAction),
+
+    /// Held payments, group pledges, burn receipts and polls.
+    Together(together::TogetherCommand),
+    /// Family Pockets (`xcr_cli::family`). Actions that sign come here only after a review.
+    Family(xcr_cli::family::FamilyAction),
+    /// The vault guardian key (`xcr_cli::guardian`).
+    Guardian(xcr_cli::guardian::GuardianAction),
+
+    /// Offline allowances and payments, and payments passed on by someone else
+    /// (`xcr_cli::offline`). Money-moving actions come here only after a review.
+    Offline(xcr_cli::offline::OfflineAction),
+    /// Alerts, contacts, check words, envelopes and the duress PIN.
+    Safety(safety::SafetyCommand),
+    /// Sending with a cancel window, cancelling, and the new-recipient threshold.
+    Cancellable(cancellable::CancellableCommand),
+}
