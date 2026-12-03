@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+
 # Credits Desktop (`xcr-desktop`)
 
 Native `#![forbid(unsafe_code)]` desktop wallet, built-in exchange, 24-hour Safety Vault, `wgpu` zero-knowledge prover, and one-click embedded background node for **Credits (`XCR`)** on Windows, macOS, and Linux.
