@@ -7,22 +7,20 @@
 
 use xcr_cli::{cli_converting_payment_with_seed, cli_run_bundle_steps_with_seed};
 use xcr_sdk::{check_bundle, random_salt16};
+use xcr_types::{Amount, Hash32};
 
-use super::{Command, Worker, fee, read, receipt};
+use super::{Worker, fee, read, receipt};
 
 impl Worker {
-    pub(super) fn pay_converting(&self, cmd: Command) {
-        let Command::PayConverting {
-            to,
-            in_asset_id,
-            in_ticker,
-            max_in_units,
-            out_asset_id,
-            min_out,
-        } = cmd
-        else {
-            unreachable!("dispatched by command")
-        };
+    pub(super) fn pay_converting(
+        &self,
+        to: &str,
+        in_asset_id: Hash32,
+        in_ticker: &str,
+        max_in_units: u64,
+        out_asset_id: Option<Hash32>,
+        min_out: u64,
+    ) {
         let Some(seed) = self.seed() else { return };
         // The network fee is paid in XCR.
         if !self.spendable_check(fee()) {
@@ -53,14 +51,7 @@ impl Worker {
         }
     }
 
-    pub(super) fn run_bundle(&self, cmd: Command) {
-        let Command::RunBundle {
-            steps,
-            max_xcr_debit,
-        } = cmd
-        else {
-            unreachable!("dispatched by command")
-        };
+    pub(super) fn run_bundle(&self, steps: &[xcr_sdk::BundleStep], max_xcr_debit: Amount) {
         let Some(seed) = self.seed() else { return };
         // Re-check against the latest balances: the review may have been open a while.
         let st = read(&self.state);
@@ -70,13 +61,13 @@ impl Worker {
             .iter()
             .map(|a| (a.asset_id, a.owner_balance))
             .collect();
-        if let Err(p) = check_bundle(&steps, fee(), st.available(), &held) {
+        if let Err(p) = check_bundle(steps, fee(), st.available(), &held) {
             return self.fail(format!("Bundle not sent: {p}."));
         }
         let n = steps.len();
         let res = cli_run_bundle_steps_with_seed(
             &seed,
-            &steps,
+            steps,
             max_xcr_debit,
             random_salt16("XCR.MOBILE.BUNDLE.V1"),
             self.endpoint(),

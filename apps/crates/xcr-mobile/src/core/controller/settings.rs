@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the Settings screen changes: appearance, hidden figures, the network in use, the
+//! backup reminder and the wallet's handle. Also the two commands that only nudge the app.
+
+use xcr_cli::cli_register_handle_with_seed;
+use xcr_net::NodeRpcResponse;
+use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
+
+use super::shared::{mutate, network_error, read};
+use super::{Worker, safety};
+use crate::core::net::Network;
+use crate::core::state::Appearance;
+use crate::core::storage::save_network_handle;
+
+impl Worker {
+    pub(super) fn confirm_backup(&self) {
+        mutate(&self.state, |st| st.backup_confirmed = true);
+        self.save_settings();
+    }
+
+    pub(super) fn set_appearance(&self, v: Appearance) {
+        mutate(&self.state, |st| st.appearance = v);
+        self.save_settings();
+    }
+
+    pub(super) fn set_hide_figures(&self, v: bool) {
+        mutate(&self.state, |st| st.hide_figures = v);
+        self.save_settings();
+    }
+
+    pub(super) fn set_network(&self, n: Network) {
+        if n == Network::Mainnet && read(&self.state).seed_outdated {
+            return self.fail(
+                "Move to a new wallet before using mainnet: this wallet's key can be guessed.",
+            );
+        }
+        // Each network has its own keys and address; the seed's lock is released before
+        // the state's is taken.
+        let switched = self.seed.lock().unwrap().as_mut().map(|s| {
+            s.set_network(n.profile());
+            UnlockedSeed::new(ZeroizingSeed::new(*s.master()), n.profile())
+        });
+        mutate(&self.state, |st| {
+            safety::reset_network_scoped_state(&self.paths, st, n, switched.as_ref());
+        });
+        if let Some(s) = switched {
+            self.publish_stealth_address(*s.as_bytes());
+        }
+        self.save_settings();
+        let _ = self.poke.send(());
+    }
+
+    /// Registers `handle` for this wallet and remembers it for the network in use.
+    pub(super) fn claim_handle(&self, handle: &str) {
+        let Some(seed) = self.seed() else { return };
+        match cli_register_handle_with_seed(&seed, handle, self.endpoint()) {
+            Ok((shown, NodeRpcResponse::ContractReceipt { accepted: true, .. })) => {
+                let net = mutate(&self.state, |st| {
+                    st.handle = shown.clone();
+                    st.network
+                });
+                save_network_handle(&self.paths, net, &shown);
+                self.save_settings();
+                self.ok(format!("{shown} is yours"));
+            }
+            Ok((_, NodeRpcResponse::ContractReceipt { message, .. })) => self.fail(message),
+            Ok(_) => self.fail("Unexpected reply from node."),
+            Err(e) => self.fail(network_error(&e)),
+        }
+    }
+
+    /// Wakes the poller, which fetches balances and the market now.
+    pub(super) fn refresh(&self) {
+        let _ = self.poke.send(());
+    }
+
+    pub(super) fn dismiss_toast(&self) {
+        mutate(&self.state, |st| st.toast = None);
+    }
+}

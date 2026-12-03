@@ -13,15 +13,95 @@ use xcr_types::Amount;
 
 use super::Worker;
 use super::shared::{apply_identity, mutate, network_error, read, toast};
+use super::wallet_move::PENDING_MOVE;
 use crate::core::MIN_PASSCODE_LEN;
 use crate::core::net::Network;
-use crate::core::secure::{BIOMETRIC_SEED, device_key, wallet_passphrase};
+use crate::core::secure::{BIOMETRIC_SEED, Protection, SecureError, device_key, wallet_passphrase};
+use crate::core::state::WalletMove;
 use crate::core::storage::write_atomic;
 
 impl Worker {
     /// Opens the wallet file with the passcode (see [`Worker::open_with_role`]).
     pub(super) fn open_with_passcode(&self, passcode: &str) -> Result<ZeroizingSeed, String> {
         self.open_with_role(passcode).map(|o| o.seed)
+    }
+
+    pub(super) fn unlock(&self, passcode: &str) {
+        match self.open_with_role(passcode) {
+            Ok(o) => self.unlocked_as(o.seed, o.role),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Shows the system Face ID / fingerprint prompt and unlocks with the stored copy of the seed.
+    pub(super) fn unlock_with_biometric(&self) {
+        let Some(store) = self.store() else { return };
+        match store.get(BIOMETRIC_SEED, "Unlock your Credits wallet") {
+            Ok(Some(b)) if b.len() == 32 => {
+                let mut s = [0u8; 32];
+                s.copy_from_slice(&b);
+                self.unlocked(ZeroizingSeed::new(s));
+            }
+            Ok(_) => {
+                // The OS drops the item when enrolled biometrics change.
+                self.set_biometric_unlock(false);
+                let kind = read(&self.state)
+                    .biometric
+                    .map_or("Biometrics", |b| b.label());
+                self.fail(format!(
+                    "{kind} changed on this phone. Unlock with your passcode, then turn it back on in Settings."
+                ));
+            }
+            Err(SecureError::Cancelled) => {}
+            Err(e) => self.fail(format!("Couldn't unlock: {e}")),
+        }
+    }
+
+    /// Checks the passcode, then keeps a copy of the seed behind biometrics.
+    pub(super) fn enable_biometric(&self, passcode: &str) {
+        let Some(store) = self.store() else { return };
+        let seed = match self.open_with_passcode(passcode) {
+            Ok(s) => s,
+            Err(e) => return self.fail(e),
+        };
+        // Inside the decoy, leave the stored biometric copy (the real wallet's) alone.
+        let put = if self.decoy_open() {
+            Ok(())
+        } else {
+            store.put(BIOMETRIC_SEED, seed.as_bytes(), Protection::Biometric)
+        };
+        match put {
+            Ok(()) => {
+                self.set_biometric_unlock(true);
+                let kind = read(&self.state)
+                    .biometric
+                    .map_or("Biometric", |b| b.label());
+                mutate(&self.state, |st| {
+                    toast(st, format!("{kind} unlock is on"), true)
+                });
+            }
+            Err(e) => self.fail(format!("Couldn't turn it on: {e}")),
+        }
+    }
+
+    pub(super) fn disable_biometric(&self) {
+        if let Some(store) = self.store() {
+            store.remove(BIOMETRIC_SEED);
+        }
+        self.set_biometric_unlock(false);
+    }
+
+    /// Forgets the seed and everything shown only while unlocked.
+    pub(super) fn lock(&self) {
+        *self.seed.lock().unwrap() = None;
+        *PENDING_MOVE.lock().unwrap() = None;
+        self.end_session();
+        mutate(&self.state, |st| {
+            st.locked = true;
+            st.busy = None;
+            st.wallet_move = WalletMove::Idle;
+            st.shamir = Default::default();
+        });
     }
 
     /// The real wallet, or a biometric copy of it, is open.
@@ -120,6 +200,14 @@ impl Worker {
             self.request_practice_coins(&keys, false);
         }
         let _ = self.poke.send(());
+    }
+
+    /// Asks the practice network for its starter XCR again; does nothing on mainnet.
+    pub(super) fn get_practice_coins(&self) {
+        let Some(seed) = self.seed() else { return };
+        if read(&self.state).network == Network::Testnet {
+            self.request_practice_coins(&seed, true);
+        }
     }
 
     /// Registers the pocket on the practice network, which grants 25 test XCR, as the desktop

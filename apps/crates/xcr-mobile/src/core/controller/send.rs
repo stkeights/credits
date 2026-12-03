@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sending XCR, and recording what was sent.
+//! Sending XCR and tokens, and recording what was sent.
 
-use xcr_cli::{SafeSendError, SafeSendOutcome, cli_send_to_recipient_with_seed};
-use xcr_sdk::Recipient;
-use xcr_types::Amount;
+use xcr_cli::{
+    SafeSendError, SafeSendOutcome, cli_send_to_recipient_with_seed, cli_send_token_with_seed,
+    cli_token_fee_transfer_with_seed,
+};
+use xcr_sdk::{Recipient, random_salt16};
+use xcr_types::{Amount, Hash32};
 
 use super::Worker;
-use super::shared::{fee, network_error, now_secs, read, short};
+use super::shared::{fee, network_error, now_secs, read, receipt, short};
 
 impl Worker {
     fn record_sent(&self, seed: &[u8; 32], to: &Recipient, amount: Amount, memo: &str) {
@@ -46,6 +49,41 @@ impl Worker {
             }
             Err(SafeSendError::Network(e)) => self.fail(network_error(&e)),
             Err(SafeSendError::Rejected(m)) => self.fail(m),
+        }
+    }
+
+    /// Sends `units` of a token. With `fee_in_asset` the fee is paid in the token, so the
+    /// wallet needs no XCR.
+    pub(super) fn send_asset(
+        &self,
+        asset_id: Hash32,
+        ticker: &str,
+        to: &str,
+        units: u64,
+        fee_in_asset: bool,
+    ) {
+        let Some(seed) = self.seed() else { return };
+        if !fee_in_asset && !self.spendable_check(fee()) {
+            return;
+        }
+        let ep = self.endpoint();
+        let salt = random_salt16("XCR.MOBILE.TOKEN_SEND.V1");
+        let res = if fee_in_asset {
+            cli_token_fee_transfer_with_seed(
+                &seed,
+                &asset_id.to_hex(),
+                to.trim(),
+                units,
+                1,
+                salt,
+                ep,
+            )
+        } else {
+            cli_send_token_with_seed(&seed, &asset_id.to_hex(), to.trim(), units, salt, ep)
+        };
+        match receipt(res) {
+            Ok(_) => self.ok(format!("Sent {units} {ticker}")),
+            Err(e) => self.fail(format!("{ticker} transfer failed: {e}")),
         }
     }
 }

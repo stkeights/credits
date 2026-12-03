@@ -165,4 +165,8 @@ impl Worker {
         self.unlocked(ZeroizingSeed::new(new_seed));
         self.ok("You're now using your new wallet.");
     }
+
+    pub(super) fn dismiss_wallet_move(&self) {
+        mutate(&self.state, |st| st.wallet_move = WalletMove::Idle);
+    }
 }

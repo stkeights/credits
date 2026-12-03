@@ -52,12 +52,16 @@ mod payments;
 mod poller;
 /// Sending XCR.
 mod send;
-/// Creating, restoring and unlocking the wallet.
+/// Creating, restoring, unlocking and locking the wallet.
 mod session;
+/// Appearance, the network in use, the backup reminder and the wallet's handle.
+mod settings;
 /// Helpers shared by the command thread, the poller and the modules here.
 mod shared;
 /// Cross-chain swaps and P2P fiat (`xcr_cli::swaps`).
 mod swaps;
+/// Token swaps, limit orders and pool liquidity.
+mod trade;
 /// Moving to a new wallet.
 mod wallet_move;
 
