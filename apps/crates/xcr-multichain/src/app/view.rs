@@ -146,7 +146,17 @@ impl View {
 
     /// Cents as `$12.34 AUD`.
     pub fn fiat(&self, cents: u64) -> String {
-        format!("{} {}", money(cents), self.currency)
+        // Whole units in groups of three: `$3,155.20 AUD`.
+        let plain = money(cents);
+        let (whole, rest) = plain[1..].split_once('.').unwrap_or((&plain[1..], "00"));
+        let mut grouped = String::new();
+        for (i, digit) in whole.chars().enumerate() {
+            if i > 0 && (whole.len() - i) % 3 == 0 {
+                grouped.push(',');
+            }
+            grouped.push(digit);
+        }
+        format!("${grouped}.{rest} {}", self.currency)
     }
 }
 
@@ -170,5 +180,19 @@ pub fn asset_label(asset: ExternalAsset, network: Network) -> String {
             asset.ticker(),
             asset.chain().display_name(network)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fiat_groups_thousands() {
+        let view = View::default();
+        assert_eq!(view.fiat(5), "$0.05 AUD");
+        assert_eq!(view.fiat(99_950), "$999.50 AUD");
+        assert_eq!(view.fiat(315_520), "$3,155.20 AUD");
+        assert_eq!(view.fiat(12_345_678_900), "$123,456,789.00 AUD");
     }
 }

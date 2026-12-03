@@ -97,7 +97,7 @@ impl TaxPeriod {
             TaxPeriod::CalendarYear(y) => format!("Calendar year {y}"),
             TaxPeriod::AustralianFinancialYear(y) => {
                 format!(
-                    "FY {}\u{2013}{:02} (1 Jul {} to 30 Jun {y})",
+                    "FY {}–{:02} (1 Jul {} to 30 Jun {y})",
                     y - 1,
                     y % 100,
                     y - 1

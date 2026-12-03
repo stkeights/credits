@@ -28,3 +28,17 @@ pub mod scan;
 mod sealed;
 pub mod tax;
 pub mod wallet;
+
+/// Every source file whose text can reach the screen, as `(name, source)`. The apps check that
+/// each character in them exists in the fonts they bundle.
+pub const UI_MESSAGE_SOURCES: &[(&str, &str)] = &[
+    ("app/core.rs", include_str!("app/core.rs")),
+    ("app/view.rs", include_str!("app/view.rs")),
+    ("asset.rs", include_str!("asset.rs")),
+    ("fee_check.rs", include_str!("fee_check.rs")),
+    ("keys.rs", include_str!("keys.rs")),
+    ("net/transport.rs", include_str!("net/transport.rs")),
+    ("scan.rs", include_str!("scan.rs")),
+    ("tax.rs", include_str!("tax.rs")),
+    ("wallet/mod.rs", include_str!("wallet/mod.rs")),
+];
