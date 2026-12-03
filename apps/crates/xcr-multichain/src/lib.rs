@@ -19,10 +19,12 @@ pub mod utxo;
 pub mod xrpl;
 
 pub use keys::{Branch, ExternalKeys, GAP_LIMIT, KeyExport};
+pub mod app;
 pub mod fee_check;
 pub mod ledger;
 pub mod net;
 pub mod rates;
 pub mod scan;
+mod sealed;
 pub mod tax;
 pub mod wallet;

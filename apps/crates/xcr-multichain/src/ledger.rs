@@ -16,11 +16,15 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::domain_hash;
 use zeroize::Zeroize;
 
-const MAGIC: [u8; 8] = *b"XCRXHST1";
+use crate::sealed::{self, Reader};
+
+const FILE: sealed::Kind = sealed::Kind {
+    magic: *b"XCRXHST1",
+    key_domain: "XCR.MULTICHAIN.HISTORY_KEY.V1",
+    nonce_domain: "XCR.MULTICHAIN.HISTORY_NONCE.V1",
+};
 
 /// Most entries kept. At twenty payments a day this is over thirteen years; entries are never
 /// dropped to make room, because they are tax records.
@@ -169,50 +173,47 @@ impl Ledger {
     /// Writes the history to `path`, replacing it in one step so a crash cannot leave half a
     /// file.
     pub fn save(&self, path: &Path, master_seed: &[u8; 32]) -> Result<(), LedgerError> {
-        let io_err = |e: io::Error| LedgerError::Io(e.to_string());
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(io_err)?;
-        }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        fs::write(&tmp, self.seal(master_seed)).map_err(io_err)?;
-        fs::rename(&tmp, path).map_err(io_err)
+        sealed::write_atomic(path, &self.seal(master_seed))
+            .map_err(|e| LedgerError::Io(e.to_string()))
     }
 
-    /// Encrypts the history. The nonce is derived from the key and the contents, so equal
-    /// contents give equal files and a nonce is never used for two different plaintexts.
+    /// Encrypts the history. Equal contents give equal files.
     pub fn seal(&self, master_seed: &[u8; 32]) -> Vec<u8> {
-        let mut data = self.encode();
-        let mut key = file_key(master_seed);
-        let nonce_hash = domain_hash("XCR.MULTICHAIN.HISTORY_NONCE.V1", &[&key, &data]).0;
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&nonce_hash[..12]);
-        let tag = seal_in_place(&key, &nonce, &MAGIC, &mut data);
-        key.zeroize();
-        let mut out = Vec::with_capacity(8 + 12 + data.len() + 16);
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&data);
-        out.extend_from_slice(&tag);
-        out
+        sealed::seal(&FILE, master_seed, self.encode())
     }
 
     pub fn open(raw: &[u8], master_seed: &[u8; 32]) -> Result<Self, LedgerError> {
-        if raw.len() < 8 + 12 + 16 || raw[..8] != MAGIC {
-            return Err(LedgerError::Unreadable);
-        }
-        let nonce: [u8; 12] = raw[8..20].try_into().expect("12 bytes");
-        let tag: [u8; 16] = raw[raw.len() - 16..].try_into().expect("16 bytes");
-        let mut data = raw[20..raw.len() - 16].to_vec();
-        let mut key = file_key(master_seed);
-        let ok = open_in_place(&key, &nonce, &MAGIC, &mut data, &tag);
-        key.zeroize();
-        if !ok {
-            return Err(LedgerError::Unreadable);
-        }
+        let mut data = sealed::open(&FILE, master_seed, raw).ok_or(LedgerError::Unreadable)?;
         let out = Self::decode(&data).ok_or(LedgerError::Unreadable);
         data.zeroize();
         out
+    }
+
+    /// Takes back the entry for a payment that turned out never to have left: it was not
+    /// accepted by the network and nothing was charged. `true` if there was one.
+    pub fn remove_sent(&mut self, chain: &str, tx_reference: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            !(e.kind == EntryKind::Sent && e.chain == chain && e.tx_reference == tx_reference)
+        });
+        self.entries.len() != before
+    }
+
+    /// Turns the entry for a payment that was included but failed into a fee-only entry: the
+    /// amount did not move, the fee was still charged. `true` if there was one.
+    pub fn mark_failed(&mut self, chain: &str, tx_reference: &str) -> bool {
+        let mut found = false;
+        for e in self.entries.iter_mut().filter(|e| {
+            e.kind == EntryKind::Sent && e.chain == chain && e.tx_reference == tx_reference
+        }) {
+            e.kind = EntryKind::FeeOnly;
+            e.raw_units = 0;
+            if let Some(v) = &mut e.valuation {
+                v.total_cents = 0;
+            }
+            found = true;
+        }
+        found
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -254,7 +255,7 @@ impl Ledger {
     }
 
     fn decode(data: &[u8]) -> Option<Self> {
-        let mut r = Reader { data, pos: 0 };
+        let mut r = Reader::new(data, MAX_TEXT);
         let count = r.u32()? as usize;
         if count > MAX_ENTRIES {
             return None;
@@ -310,56 +311,9 @@ impl Ledger {
     }
 }
 
-fn file_key(master_seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash("XCR.MULTICHAIN.HISTORY_KEY.V1", &[master_seed]).0
-}
-
 fn put_text(out: &mut Vec<u8>, text: &str) {
     // Cut over-long text at a character boundary rather than fail to record a payment.
-    let mut end = text.len().min(MAX_TEXT);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    out.extend_from_slice(&(end as u16).to_le_bytes());
-    out.extend_from_slice(&text.as_bytes()[..end]);
-}
-
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        let slice = self.data.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-
-    fn u128(&mut self) -> Option<u128> {
-        Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
-    }
-
-    fn text(&mut self) -> Option<String> {
-        let len = u16::from_le_bytes(self.take(2)?.try_into().ok()?) as usize;
-        if len > MAX_TEXT {
-            return None;
-        }
-        String::from_utf8(self.take(len)?.to_vec()).ok()
-    }
+    sealed::put_text(out, text, MAX_TEXT);
 }
 
 #[cfg(test)]

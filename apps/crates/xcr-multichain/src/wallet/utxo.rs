@@ -131,11 +131,12 @@ pub(crate) fn send(
         },
     )
     .map_err(|e| SendError::Signing(format!("{e:?}")))?;
-    client(ctx, chain).broadcast(&signed.raw_hex)?;
-    Ok(Sent {
+    let result = client(ctx, chain).broadcast(&signed.raw_hex);
+    let sent = Sent {
         tx_id: signed.txid,
         fee: signed.fee as u128,
-    })
+    };
+    super::broadcast_result(result, sent)
 }
 
 pub(crate) fn outcome(ctx: Ctx<'_>, chain: ChainId, tx_id: &str) -> Result<Outcome, SendError> {

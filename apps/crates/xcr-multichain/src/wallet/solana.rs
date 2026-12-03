@@ -233,11 +233,11 @@ pub(crate) fn send(
     let signed = Message::compile(&me, &plan.instructions, plan.blockhash)
         .and_then(|message| message.sign(&[&key]))
         .map_err(tx_error)?;
-    client(ctx).send(&signed.to_base64())?;
-    Ok(Sent {
+    let sent = Sent {
         tx_id: signed.id(),
         fee: quote.fee,
-    })
+    };
+    super::broadcast_result(client(ctx).send(&signed.to_base64()), sent)
 }
 
 pub(crate) fn outcome(ctx: Ctx<'_>, tx_id: &str) -> Result<Outcome, SendError> {

@@ -118,6 +118,13 @@ pub enum SendError {
     /// The memo or the transaction is too large for the chain.
     TooLarge,
     Network(NetError),
+    /// The payment was signed and handed to the network, but no server confirmed receiving
+    /// it. It may still go through: treat it as sent until its outcome is known, and never
+    /// sign the same payment again on the strength of this error.
+    Unconfirmed {
+        sent: Sent,
+        error: NetError,
+    },
     /// Signing failed. Not expected; reported rather than hidden.
     Signing(String),
 }
@@ -161,6 +168,10 @@ impl std::fmt::Display for SendError {
             ),
             SendError::TooLarge => f.write_str("The note is too long for this network."),
             SendError::Network(e) => write!(f, "{e}"),
+            SendError::Unconfirmed { .. } => f.write_str(
+                "The network did not confirm receiving this payment. It may still go through, \
+                 so do not send it again until its status is known.",
+            ),
             SendError::Signing(why) => write!(f, "Could not sign the payment ({why})."),
         }
     }
@@ -239,6 +250,21 @@ pub fn quote(
         }
         ChainId::Solana => solana::quote(ctx, keys, request, now_unix),
         ChainId::Xrpl => xrpl::quote(ctx, keys, request, now_unix),
+    }
+}
+
+/// The result of handing a signed payment to the network. A refusal is an error; silence or
+/// a garbled answer is [`SendError::Unconfirmed`], because the payment may have got through.
+pub(crate) fn broadcast_result<T>(
+    result: Result<T, NetError>,
+    sent: Sent,
+) -> Result<Sent, SendError> {
+    match result {
+        Ok(_) => Ok(sent),
+        Err(
+            error @ (NetError::Unreachable(_) | NetError::BadReply(_) | NetError::Status(500..)),
+        ) => Err(SendError::Unconfirmed { sent, error }),
+        Err(error) => Err(error.into()),
     }
 }
 

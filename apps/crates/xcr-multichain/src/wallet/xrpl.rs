@@ -156,11 +156,19 @@ pub(crate) fn send(
         .payment
         .sign(&keys.xrpl_signing_key())
         .map_err(payment_error)?;
-    client(ctx).submit(&signed.tx_blob_hex)?;
-    Ok(Sent {
+    let result = match client(ctx).submit(&signed.tx_blob_hex) {
+        // A `tec` result is not a refusal: the ledger includes the transaction, charges the
+        // fee and moves nothing. Follow it like any sent payment so that fee is recorded.
+        Err(NetError::Rpc { message, .. }) if message.starts_with("tec") => {
+            Err(NetError::BadReply(message))
+        }
+        other => other,
+    };
+    let sent = Sent {
         tx_id: signed.id,
         fee: quote.fee,
-    })
+    };
+    super::broadcast_result(result, sent)
 }
 
 pub(crate) fn outcome(ctx: Ctx<'_>, tx_id: &str) -> Result<Outcome, SendError> {

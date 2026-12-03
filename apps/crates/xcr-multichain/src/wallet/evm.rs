@@ -203,11 +203,11 @@ pub(crate) fn send(
         .tx
         .sign(keys.evm_key().private_key())
         .map_err(|e| SendError::Signing(format!("{e:?}")))?;
-    client.send_raw(&signed.raw)?;
-    Ok(Sent {
+    let sent = Sent {
         tx_id: format!("0x{}", hex::encode(&signed.hash)),
         fee: quote.fee,
-    })
+    };
+    super::broadcast_result(client.send_raw(&signed.raw), sent)
 }
 
 pub(crate) fn outcome(ctx: Ctx<'_>, chain: ChainId, tx_id: &str) -> Result<Outcome, SendError> {
