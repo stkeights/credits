@@ -46,6 +46,11 @@ pub type Body = Vec<u8>;
 pub trait Transport: Send + Sync {
     fn get(&self, url: &str) -> Result<Body, NetError>;
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Body, NetError>;
+
+    /// Waits before asking a busy server again. Tests replace it so they don't wait.
+    fn pause(&self, seconds: u64) {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+    }
 }
 
 /// Whether the wallet may send a request to `url`. HTTPS always; plain HTTP only to this

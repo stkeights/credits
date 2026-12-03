@@ -41,17 +41,39 @@ pub struct FeeRates {
     pub slow: u64,
 }
 
+/// How many times a read waits for busy servers before reporting them busy.
+const BUSY_RETRIES: u64 = 3;
+/// The longest single wait, whatever the server asks for.
+const BUSY_WAIT_MAX_SECS: u64 = 10;
+
 pub struct EsploraClient<'a> {
     pub transport: &'a dyn Transport,
     pub urls: Vec<String>,
 }
 
 impl EsploraClient<'_> {
+    /// A read. Looking through a wallet's addresses is many requests in a row, and public
+    /// servers answer "slow down" part-way through, so every server being busy means waiting
+    /// as long as asked (a few seconds at most) and going on, not giving up on the whole read.
     fn get_json(&self, path: &str) -> Result<Value, NetError> {
-        with_fallback(&self.urls, |base| {
-            let body = self.transport.get(&format!("{base}{path}"))?;
-            serde_json::from_slice(&body).map_err(|_| NetError::BadReply("not JSON".into()))
-        })
+        let mut waits = 0;
+        loop {
+            let result = with_fallback(&self.urls, |base| {
+                let body = self.transport.get(&format!("{base}{path}"))?;
+                serde_json::from_slice(&body).map_err(|_| NetError::BadReply("not JSON".into()))
+            });
+            match result {
+                Err(NetError::RateLimited { retry_after }) if waits < BUSY_RETRIES => {
+                    waits += 1;
+                    self.transport.pause(
+                        retry_after
+                            .unwrap_or(2 * waits)
+                            .clamp(1, BUSY_WAIT_MAX_SECS),
+                    );
+                }
+                other => return other,
+            }
+        }
     }
 
     pub fn address_stats(&self, address: &str) -> Result<AddressStats, NetError> {
@@ -199,6 +221,30 @@ mod tests {
                 "https://b.example/api".into(),
             ],
         }
+    }
+
+    #[test]
+    fn a_busy_server_is_waited_for_then_reported() {
+        let busy = |retry_after| Err(NetError::RateLimited { retry_after });
+        let stats = r#"{"chain_stats":{"funded_txo_sum":7,"spent_txo_sum":0,"tx_count":1},"mempool_stats":{"funded_txo_sum":0,"spent_txo_sum":0,"tx_count":0}}"#;
+        // Both servers busy twice, then the first answers.
+        let t = Script::new(vec![
+            busy(None),
+            busy(None),
+            busy(Some(1)),
+            busy(Some(600)),
+            Ok(stats),
+        ]);
+        let c = client(&t);
+        assert_eq!(c.address_stats("bc1qtest").unwrap().confirmed_balance, 7);
+        assert_eq!(*t.pauses.lock().unwrap(), vec![2, 10]);
+        // Still busy after three waits: the read says so and stops asking.
+        let t = Script::new((0..8).map(|_| busy(None)).collect());
+        assert_eq!(
+            client(&t).address_stats("bc1qtest"),
+            Err(NetError::RateLimited { retry_after: None })
+        );
+        assert_eq!(*t.pauses.lock().unwrap(), vec![2, 4, 6]);
     }
 
     #[test]

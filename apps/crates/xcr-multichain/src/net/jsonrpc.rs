@@ -85,6 +85,8 @@ pub(crate) mod testing {
     pub struct Script {
         replies: Mutex<VecDeque<Result<Body, NetError>>>,
         pub requests: Mutex<Vec<(String, String)>>,
+        /// How long each pause would have been.
+        pub pauses: Mutex<Vec<u64>>,
     }
 
     impl Script {
@@ -97,6 +99,7 @@ pub(crate) mod testing {
                         .collect(),
                 ),
                 requests: Mutex::default(),
+                pauses: Mutex::default(),
             }
         }
 
@@ -141,6 +144,10 @@ pub(crate) mod testing {
 
         fn post(&self, url: &str, _content_type: &str, body: &[u8]) -> Result<Body, NetError> {
             self.next(url, body)
+        }
+
+        fn pause(&self, seconds: u64) {
+            self.pauses.lock().unwrap().push(seconds);
         }
     }
 }
