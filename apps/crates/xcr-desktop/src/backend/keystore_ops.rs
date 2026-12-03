@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Wallet creation, unlocking, onboarding and the earning switch.
+
+use std::fs;
+use std::time::Duration;
+
+use xcr_net::{NodeRpcRequest, rpc_call};
+use xcr_sdk::{PLAIN_WALLET_MAGIC, ZeroizingSeed, decode_mnemonic_24};
+use xcr_types::Amount;
+
+use super::UnlockedSeed;
+use super::command::UserCommand;
+use super::dispatch::CommandCtx;
+use super::node_supervisor::{ensure_node_running, stop_node_if_running};
+use super::persist::{format_settings_body, write_settings_body};
+use super::session::{apply_derived_identity, clear_wallet_view, derive_identity_from_seed};
+use super::snapshot::{ActiveNetworkMode, mutate_state, read_state, set_toast};
+use super::wallet_move_ops::note_seed_check;
+
+pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        app_dir,
+        state,
+        unlocked_seed,
+        wallet_file,
+        pubkey_cache_file,
+        ..
+    } = *ctx;
+    let UserCommand::CreateOrSetupWallet {
+        password,
+        recovery_words,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let seed_bytes = if let Some(words) = recovery_words.filter(|w| !w.trim().is_empty()) {
+            match decode_mnemonic_24(&words) {
+                Ok(s) => s,
+                Err(e) => {
+                    mutate_state(state, |st| {
+                        set_toast(st, format!("Recovery error: {e}"), false)
+                    });
+                    return true;
+                }
+            }
+        } else {
+            xcr_sdk::new_master_seed()
+        };
+
+        let encrypted = if let Some(pw) = password.filter(|p| !p.is_empty()) {
+            // Independent random salt: the salt is stored in clear, so it must never be seed bytes.
+            // Two slots, the other one random, like every wallet file (`xcr_sdk::duress`).
+            match xcr_sdk::seal_paired_wallet(&seed_bytes, &pw) {
+                Ok(bytes) => {
+                    let _ = fs::write(wallet_file, bytes);
+                    true
+                }
+                Err(e) => {
+                    mutate_state(state, |st| {
+                        set_toast(st, format!("Encryption failed: {e}"), false);
+                    });
+                    return true;
+                }
+            }
+        } else {
+            let mut plain = Vec::with_capacity(40);
+            plain.extend_from_slice(&PLAIN_WALLET_MAGIC);
+            plain.extend_from_slice(&seed_bytes);
+            let _ = fs::write(wallet_file, &plain);
+            plain.fill(0);
+            std::hint::black_box(&mut plain);
+            false
+        };
+
+        let mode = read_state(state).active_mode;
+        let derived = derive_identity_from_seed(&seed_bytes, mode);
+        let _ = fs::write(pubkey_cache_file, &derived.pubkey_cache_hex);
+        let outdated = note_seed_check(app_dir, &seed_bytes, derived.mainnet_pubkey.to_address());
+        let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
+        *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(
+            ZeroizingSeed::new(seed_bytes),
+            mode.network(),
+        ));
+        mutate_state(state, |st| {
+            st.seed_outdated = outdated;
+            st.initialized = true;
+            st.encrypted_on_disk = encrypted;
+            apply_derived_identity(st, derived);
+            crate::safety_tab::begin_session(
+                app_dir,
+                st,
+                keys.as_bytes(),
+                xcr_sdk::SlotRole::Alone,
+            );
+            set_toast(
+                st,
+                "Wallet created! Save your 24 recovery words safely.",
+                true,
+            );
+        });
+    }
+    true
+}
+
+pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        app_dir,
+        state,
+        unlocked_seed,
+        m_port,
+        wallet_file,
+        pubkey_cache_file,
+        ..
+    } = *ctx;
+    let UserCommand::UnlockWallet { password } = cmd else {
+        unreachable!("dispatched by command")
+    };
+    {
+        if !wallet_file.exists() {
+            return true;
+        }
+        // Opens whichever wallet the password opens; an older one-slot file becomes two-slot.
+        match xcr_cli::duress_pin::unlock_and_pair(wallet_file, &password) {
+            Ok(opened) => {
+                let (seed, role) = (opened.seed, opened.role);
+                let mode = read_state(state).active_mode;
+                let derived = derive_identity_from_seed(seed.as_bytes(), mode);
+                let pk = derived.mainnet_pubkey;
+                let outdated = if role.is_decoy() {
+                    // The decoy leaves the real wallet's cached identity and notes alone.
+                    !xcr_sdk::is_current_seed(seed.as_bytes())
+                } else {
+                    let _ = fs::write(pubkey_cache_file, &derived.pubkey_cache_hex);
+                    note_seed_check(app_dir, seed.as_bytes(), pk.to_address())
+                };
+                let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
+                *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
+                mutate_state(state, |st| {
+                    if role.is_decoy() {
+                        clear_wallet_view(st);
+                    }
+                    apply_derived_identity(st, derived);
+                    st.seed_outdated = outdated;
+                    crate::safety_tab::begin_session(app_dir, st, keys.as_bytes(), role);
+                    set_toast(st, "Wallet unlocked.", true);
+                });
+                let snap = read_state(state);
+                if !role.is_decoy()
+                    && !outdated
+                    && snap.onboarding_done
+                    && snap.earning_enabled
+                    && (snap.auto_mainnet_armed
+                        || snap.active_mode == ActiveNetworkMode::MainnetLiveOrStandby)
+                {
+                    ensure_node_running(app_dir, true, pk, m_port);
+                }
+            }
+            Err(e) => {
+                mutate_state(state, |st| {
+                    set_toast(st, format!("Incorrect password: {e}"), false);
+                });
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        app_dir,
+        state,
+        t_port,
+        m_port,
+        ..
+    } = *ctx;
+    let UserCommand::CompleteOnboarding {
+        enable_earning,
+        arm_mainnet,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let (pk_opt, settings_body) = mutate_state(state, |st| {
+            st.onboarding_done = true;
+            st.earning_enabled = enable_earning;
+            st.auto_mainnet_armed = arm_mainnet;
+            (
+                st.practice_pubkey.zip(st.mainnet_pubkey),
+                format_settings_body(st),
+            )
+        });
+        write_settings_body(app_dir, &settings_body);
+        if let Some((practice, mainnet)) = pk_opt {
+            // Register Pocket on Testnet so new users immediately get starter practice coins!
+            let addr = practice.to_address();
+            let _ = rpc_call(
+                ctx.wallet_rpc_endpoint(ActiveNetworkMode::PracticeTestnet),
+                &NodeRpcRequest::RegisterPocket {
+                    address: addr,
+                    public_key: practice,
+                    grant_from_miner: Amount::from_credits(25).unwrap(),
+                    daily_limit: Amount::from_credits(250).unwrap(),
+                },
+                Duration::from_secs(3),
+            );
+            if enable_earning {
+                ensure_node_running(app_dir, false, practice, t_port);
+                if arm_mainnet {
+                    ensure_node_running(app_dir, true, mainnet, m_port);
+                }
+            }
+        }
+        mutate_state(state, |st| {
+            set_toast(
+                st,
+                "Welcome to Credits! Connected to global mesh & earning automatically.",
+                true,
+            );
+        });
+    }
+    true
+}
+
+pub(super) fn handle_set_earning_enabled(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        app_dir,
+        state,
+        t_port,
+        m_port,
+        ..
+    } = *ctx;
+    let UserCommand::SetEarningEnabled(enabled) = cmd else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let (pk_opt, run_main, settings_body) = mutate_state(state, |st| {
+            st.earning_enabled = enabled;
+            (
+                st.practice_pubkey.zip(st.mainnet_pubkey),
+                st.auto_mainnet_armed || st.active_mode == ActiveNetworkMode::MainnetLiveOrStandby,
+                format_settings_body(st),
+            )
+        });
+        write_settings_body(app_dir, &settings_body);
+        if enabled {
+            if let Some((practice, mainnet)) = pk_opt {
+                ensure_node_running(app_dir, false, practice, t_port);
+                if run_main {
+                    ensure_node_running(app_dir, true, mainnet, m_port);
+                }
+            }
+            mutate_state(state, |st| {
+                set_toast(st, "Automatic background earning resumed.", true);
+            });
+        } else {
+            stop_node_if_running(t_port);
+            stop_node_if_running(m_port);
+            mutate_state(state, |st| {
+                set_toast(st, "Background earning paused.", true);
+            });
+        }
+    }
+    true
+}

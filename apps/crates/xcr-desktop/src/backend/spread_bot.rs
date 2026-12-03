@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The spread bot: its settings and its periodic quotes.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use xcr_net::NodeRpcResponse;
+use xcr_sdk::{ZeroizingSeed, parse_decimal_xcr};
+use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+
+use crate::exchange::{bind_or_revoke_trade_key, derive_trade_key_seed, submit_proxy_dex_quote};
+
+use super::command::UserCommand;
+use super::dispatch::CommandCtx;
+use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
+
+pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        bot_proxy_seed,
+        ..
+    } = *ctx;
+    let UserCommand::ConfigureSpreadBot {
+        enable,
+        asset_id,
+        half_spread_bps,
+        units_per_side,
+        max_xcr_str,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| ZeroizingSeed::new(*z.as_bytes()))
+        else {
+            mutate_state(state, |st| {
+                set_toast(
+                    st,
+                    "Unlock wallet once to bind or revoke your on-chain trade-only key.",
+                    false,
+                );
+            });
+            return true;
+        };
+        let max_budget =
+            parse_decimal_xcr(&max_xcr_str).unwrap_or_else(|| Amount::from_credits(20).unwrap());
+        let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
+
+        match bind_or_revoke_trade_key(seed.as_bytes(), enable, ep) {
+            Ok((
+                proxy_pk,
+                NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    message,
+                    ..
+                },
+            )) => {
+                if enable {
+                    let p_seed = ZeroizingSeed::new(derive_trade_key_seed(seed.as_bytes()));
+                    *bot_proxy_seed.lock().unwrap() = Some(p_seed);
+                    let short_proxy = proxy_pk.to_address().short_hex();
+                    mutate_state(state, |st| {
+                        st.exchange.spread_bot.enabled = true;
+                        st.exchange.spread_bot.asset_id = Some(asset_id);
+                        st.exchange.spread_bot.half_spread_bps = half_spread_bps.clamp(10, 2_000);
+                        st.exchange.spread_bot.units_per_side = units_per_side.max(1);
+                        st.exchange.spread_bot.max_xcr_budget = max_budget;
+                        st.exchange.spread_bot.proxy_address_short = short_proxy;
+                        st.exchange.spread_bot.last_status = format!(
+                            "Active via {message} — quoting Bid & Ask around mid-price every ~12s."
+                        );
+                        set_toast(
+                            st,
+                            "🔄 Spread Bot started with a trade-only key that can never withdraw.",
+                            true,
+                        );
+                    });
+                } else {
+                    *bot_proxy_seed.lock().unwrap() = None;
+                    mutate_state(state, |st| {
+                        st.exchange.spread_bot.enabled = false;
+                        st.exchange.spread_bot.proxy_address_short.clear();
+                        st.exchange.spread_bot.last_status =
+                            String::from("Stopped — on-chain trade-only key revoked.");
+                        set_toast(st, "⏹ Spread Bot stopped & trade-only key revoked.", true);
+                    });
+                }
+                if enable {
+                    run_spread_bot_tick(ep, state, bot_proxy_seed);
+                }
+            }
+            Ok((_, NodeRpcResponse::ContractReceipt { message, .. })) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn run_spread_bot_tick(
+    node_addr: SocketAddr,
+    state: &SharedUiState,
+    bot_proxy_seed: &Arc<Mutex<Option<ZeroizingSeed>>>,
+) {
+    let Some(proxy_seed) = bot_proxy_seed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|z| ZeroizingSeed::new(*z.as_bytes()))
+    else {
+        return;
+    };
+    let snap = read_state(state);
+    if !snap.exchange.spread_bot.enabled {
+        return;
+    }
+    let Some(asset_id) = snap.exchange.spread_bot.asset_id else {
+        return;
+    };
+    let mid_opt = snap.exchange.mid_price_bits(&asset_id);
+    let owned_units = snap
+        .exchange
+        .assets
+        .iter()
+        .find(|a| a.asset_id == asset_id)
+        .map(|a| a.owner_balance)
+        .unwrap_or(0);
+    let has_bid = snap.exchange.orders.iter().any(|o| {
+        o.maker == snap.pocket_address
+            && o.asset_id == asset_id
+            && !o.is_sell_asset
+            && o.remaining_units > 0
+    });
+    let has_ask = snap.exchange.orders.iter().any(|o| {
+        o.maker == snap.pocket_address
+            && o.asset_id == asset_id
+            && o.is_sell_asset
+            && o.remaining_units > 0
+    });
+    let owner = snap.pocket_address;
+    let avail_xcr = snap.available_wallet_balance();
+    let half_bps = snap.exchange.spread_bot.half_spread_bps;
+    let units = snap.exchange.spread_bot.units_per_side;
+    let max_budget = snap.exchange.spread_bot.max_xcr_budget;
+    drop(snap);
+
+    let Some(mid_bits) = mid_opt.filter(|&m| m > 100) else {
+        return;
+    };
+    let bid_price =
+        ((mid_bits as u128 * (10_000u128.saturating_sub(half_bps as u128))) / 10_000).max(1) as u64;
+    let ask_price =
+        (((mid_bits as u128 * (10_000u128 + half_bps as u128)) / 10_000) as u64).max(bid_price + 1);
+
+    let mut placed_now = 0u64;
+    if !has_bid {
+        let cost = Amount::from_bits(
+            units
+                .saturating_mul(bid_price)
+                .saturating_add(MIN_BASE_FEE_BITS),
+        );
+        if cost <= avail_xcr
+            && cost <= max_budget
+            && let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
+                submit_proxy_dex_quote(
+                    proxy_seed.as_bytes(),
+                    owner,
+                    asset_id,
+                    false,
+                    units,
+                    bid_price,
+                    node_addr,
+                )
+        {
+            placed_now += 1;
+        }
+    }
+
+    if !has_ask
+        && owned_units >= units
+        && avail_xcr >= Amount::from_bits(MIN_BASE_FEE_BITS)
+        && let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) = submit_proxy_dex_quote(
+            proxy_seed.as_bytes(),
+            owner,
+            asset_id,
+            true,
+            units,
+            ask_price,
+            node_addr,
+        )
+    {
+        placed_now += 1;
+    }
+
+    if placed_now > 0 {
+        mutate_state(state, |st| {
+            st.exchange.spread_bot.quotes_placed = st
+                .exchange
+                .spread_bot
+                .quotes_placed
+                .saturating_add(placed_now);
+            st.exchange.spread_bot.last_status = format!(
+                "Quoted live spread around ∀ {:.4} XCR (Bid ∀ {:.4} / Ask ∀ {:.4})",
+                mid_bits as f64 / 1_000_000.0,
+                bid_price as f64 / 1_000_000.0,
+                ask_price as f64 / 1_000_000.0
+            );
+        });
+    }
+}

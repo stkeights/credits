@@ -10,9 +10,10 @@ use xcr_net::NodeRpcResponse;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 use super::{
-    CommandCtx, UserCommand, fallback_rpc_endpoint, mutate_state, random_salt16, read_state,
+    CommandCtx, UserCommand, fallback_rpc_endpoint, mutate_state, read_state,
     refresh_exchange_snapshot, set_toast,
 };
+use crate::exchange::random_salt16;
 
 pub(super) fn handle_pay_converting(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {

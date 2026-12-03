@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! [`UserCommand`]: everything the UI can ask the background worker to do.
+
+use xcr_types::{Amount, Hash32};
+
+use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
+use super::{cancellable, ownership, together};
+
+pub enum UserCommand {
+    CreateOrSetupWallet {
+        password: Option<String>,
+        recovery_words: Option<String>,
+    },
+    UnlockWallet {
+        password: String,
+    },
+    LockWallet,
+    CompleteOnboarding {
+        enable_earning: bool,
+        arm_mainnet: bool,
+    },
+    SetEarningEnabled(bool),
+    SetDarkMode(bool),
+    SetHideFigures(bool),
+    SetCpuPowerMode(CpuPowerMode),
+    SetGpuBoostEnabled(bool),
+    SetAutoUpdateEnabled(bool),
+    CheckForUpdatesNow,
+    ApplyUpdateAndRestart,
+    SetActiveNetwork(ActiveNetworkMode),
+    /// Adds a node the user typed (an IP address, port optional) to the active network's list.
+    AddNode(String),
+    SendSimplePayment {
+        to: String,
+        amount_str: String,
+        memo: String,
+    },
+    ClaimHandle {
+        handle: String,
+    },
+    CreateDrop {
+        each_amount_str: String,
+        claims: u16,
+    },
+    RedeemGiftOrHeldPayment {
+        code_or_id: String,
+    },
+    VaultDeposit {
+        amount_str: String,
+    },
+    VaultQueueWithdraw {
+        amount_str: String,
+    },
+    VaultEmergencyUndo {
+        id: u64,
+    },
+    /// Saves a tax CSV of this wallet's history on this network, for one UTC year or all.
+    ExportTaxRecords {
+        year: Option<i64>,
+    },
+    SelectExchangeAsset(Hash32),
+    RefreshExchangeNow,
+    ExecuteBestPriceSwap {
+        asset_id: Hash32,
+        ticker: String,
+        is_buy_asset: bool,
+        amount_in_bits_or_units: u64,
+        min_out_units_or_bits: u64,
+    },
+    /// Pays `to` with up to `max_in_units` of one token, converted through the order book so
+    /// they get exactly `min_out` XCR bits (`out_asset_id` = `None`) or at least `min_out` units
+    /// of another token. Quoted with `xcr_sdk::quote_converting_payment` on the review screen.
+    PayConverting {
+        to: String,
+        in_asset_id: Hash32,
+        in_ticker: String,
+        max_in_units: u64,
+        out_asset_id: Option<Hash32>,
+        min_out: u64,
+    },
+    /// Runs up to 16 steps all-or-nothing, signed with `max_xcr_debit` from
+    /// `xcr_sdk::check_bundle` (see `crate::bundles`).
+    RunBundle {
+        steps: Vec<xcr_sdk::BundleStep>,
+        max_xcr_debit: Amount,
+    },
+    PlaceLimitOrder {
+        asset_id: Hash32,
+        ticker: String,
+        is_sell_asset: bool,
+        units: u64,
+        price_bits_per_unit: u64,
+        immediate_or_cancel: bool,
+    },
+    CancelLimitOrder {
+        order_id: Hash32,
+    },
+    ModifyPoolLiquidity {
+        asset_id: Hash32,
+        ticker: String,
+        is_remove: bool,
+        xcr_amount_str: String,
+        units_or_lp_str: String,
+    },
+    ConfigureSpreadBot {
+        enable: bool,
+        asset_id: Hash32,
+        half_spread_bps: u64,
+        units_per_side: u64,
+        max_xcr_str: String,
+    },
+    LaunchAssetAndOptionalPool {
+        ticker: String,
+        total_supply: u64,
+        pool_xcr_str: String,
+        pool_units: u64,
+    },
+    PostCrossChainOffer {
+        counter_asset: String,
+        counter_amount: String,
+        xcr_amount_str: String,
+        timelock_secs: u64,
+    },
+    LockCrossChainHtlc {
+        recipient: String,
+        xcr_amount_str: String,
+        hashlock: Hash32,
+        timelock_secs: u64,
+    },
+    ClaimCrossChainHtlc {
+        escrow_hex: String,
+        preimage_hex: String,
+    },
+    RefundCrossChainHtlc {
+        escrow_id: Hash32,
+    },
+    ProbeBitcoinP2wshAddress {
+        address: String,
+    },
+    PostP2pFiatOffer {
+        fiat_rail_code: String,
+        fiat_amount_str: String,
+        xcr_amount_str: String,
+    },
+    LockP2pFiatEscrow {
+        buyer_pubkey_hex66: String,
+        trade_xcr_str: String,
+        bond_pct: u64,
+        fiat_label: String,
+    },
+    ImportP2pFiatTicket {
+        ticket: String,
+    },
+    BuyerSignFiatSent {
+        vault_id: Hash32,
+    },
+    SellerReleaseFiatEscrow {
+        vault_id: Hash32,
+        buyer_cosig_hex: String,
+    },
+    SendNativeCurrency {
+        asset_id: Hash32,
+        ticker: String,
+        recipient: String,
+        units: u64,
+        fee_in_token: bool,
+    },
+    /// Makes (or reloads) the replacement wallet and shows its words. `password` must open the
+    /// current wallet file; the new one is encrypted with it.
+    PrepareWalletMove {
+        password: String,
+    },
+    /// Moves the money to the prepared wallet and switches to it.
+    ConfirmWalletMove,
+    DismissWalletMove,
+    /// Deeds, endorsements and the deposit filter.
+    Ownership(ownership::OwnershipCommand),
+    /// Group pledges, polls, burn receipts and held payments.
+    Together(together::TogetherCommand),
+    /// Sending with a cancel window, cancelling, and the new-recipient threshold.
+    Cancellable(cancellable::CancellableCommand),
+    ShutdownAll,
+    /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices
+    /// (`payments_tab`). Money-moving actions arrive here only after the review dialog.
+    Payments(xcr_cli::payments::PaymentsAction),
+    /// Offline and relayed payments (`offline_tab`). Money-moving actions arrive here only
+    /// after the review dialog.
+    Offline(xcr_cli::offline::OfflineAction),
+    /// Family Pockets (`family_tab`). Actions that sign arrive only after the review dialog.
+    Family(xcr_cli::family::FamilyAction),
+    /// The vault guardian key (`family_tab`).
+    Guardian(xcr_cli::guardian::GuardianAction),
+    /// Alerts, contacts, check words, envelopes and the duress PIN (`safety_tab`).
+    Safety(crate::safety_tab::SafetyCommand),
+    /// Receipts, travel-rule details, refunds and reserves checks (`merchant_tab`).
+    /// Money-moving actions arrive here only after the review dialog.
+    Merchant(xcr_cli::merchant::MerchantAction),
+}

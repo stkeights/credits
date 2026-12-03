@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Non-blocking background node controller, `XCRENC01` keystore manager, and async RPC worker.
+//!
+//! [`DesktopController`] (`controller`) loads the wallet at startup and spawns the worker
+//! threads. The command worker (`dispatch`) hands each [`UserCommand`] to the module for its
+//! topic; the poller (`poller`) keeps the [`UiSnapshot`] (`snapshot`) in step with the network.
+
+// What the UI sees and sends.
+mod command;
+mod display;
+mod snapshot;
+
+// Startup and the worker threads.
+mod controller;
+mod dispatch;
+mod node_supervisor;
+mod poller;
+mod rpc_pool;
+mod updates;
+
+// The wallet itself: its identity per network and its files.
+mod history;
+mod persist;
+mod session;
+
+// Command handlers, by topic.
+mod dex_ops;
+mod fiat_ops;
+mod keystore_ops;
+mod pay_ops;
+mod spread_bot;
+mod swap_ops;
+// Converting payments and bundles: their command handlers (`backend/trade_plans.rs`).
+mod trade_plans;
+mod vault_ops;
+mod wallet_move_ops;
+
+/// Group pledges, polls, burn receipts and held payments (the Together tab).
+pub mod cancellable;
+/// Deeds, endorsements and the deposit filter (`ownership::OwnershipCommand`).
+pub mod ownership;
+pub mod together;
+/// Where wallet requests go: Desktop's own node once it has caught up, else the fallback.
+mod wallet_route;
+
+#[cfg(test)]
+mod mask_tests;
+
+// Seed nodes have one home: `xcr_consensus`.
+use xcr_consensus::{MAINNET_SEED_NODES as MAINNET_SEEDS, TESTNET_SEED_NODES as TESTNET_SEEDS};
+
+/// The unlocked wallet: its master seed and the seed for the network in use. Every key that
+/// signs, receives or shows an address comes from the network's seed, so a payment made on the
+/// practice network can't be replayed on mainnet.
+pub use xcr_sdk::UnlockedSeed;
+
+pub use command::UserCommand;
+pub use controller::DesktopController;
+pub use display::{
+    format_countdown, format_vault_remaining, mask_figures_in_line, vault_unlock_progress,
+};
+pub(crate) use history::record_in_book;
+pub use rpc_pool::{PollerRpcPool, rpc_call_prefer_primary_pooled};
+pub use snapshot::{ActiveNetworkMode, CpuPowerMode, SharedUiState, UiSnapshot, WalletMove};
+pub(crate) use snapshot::{mutate_state, read_state, set_toast};
+pub(crate) use vault_ops::{
+    probe_device_wots_guardian, refresh_vault_and_legacy_from_node, submit_vault_queue_withdraw,
+};
+pub use wallet_move_ops::wallet_move_blocker;
+pub(crate) use wallet_route::{fallback_rpc_endpoint, wallet_rpc_endpoint};
+
+// For the child modules that reach these through `super::`.
+use dex_ops::refresh_exchange_snapshot;
+use dispatch::CommandCtx;

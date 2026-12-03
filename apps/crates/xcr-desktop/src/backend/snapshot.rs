@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the UI reads: [`UiSnapshot`], the shared state that holds it, and the enums it is built from.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use xcr_cli::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
+use xcr_consensus::NetworkProfile;
+use xcr_crypto::PublicKey;
+use xcr_types::{Address, Amount, Hash32, VaultState};
+
+use crate::exchange::ExchangeSnapshot;
+use crate::updater::AutoUpdateStatus;
+
+use super::{cancellable, ownership};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveNetworkMode {
+    PracticeTestnet,
+    MainnetLiveOrStandby,
+}
+
+impl ActiveNetworkMode {
+    /// The network this mode uses.
+    pub fn network(self) -> NetworkProfile {
+        match self {
+            Self::PracticeTestnet => NetworkProfile::TestnetBeta,
+            Self::MainnetLiveOrStandby => NetworkProfile::Mainnet,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuPowerMode {
+    Eco,
+    Balanced,
+    Max,
+}
+
+impl CpuPowerMode {
+    pub fn total_system_cores() -> usize {
+        thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 32)
+    }
+
+    pub fn thread_count(self) -> usize {
+        let total = Self::total_system_cores();
+        match self {
+            Self::Eco => 1,
+            Self::Balanced => (total / 2).max(1),
+            Self::Max => total,
+        }
+    }
+
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Eco => "eco",
+            Self::Balanced => "balanced",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s.trim() {
+            "eco" => Self::Eco,
+            "max" => Self::Max,
+            _ => Self::Balanced,
+        }
+    }
+}
+
+/// Moving to a new wallet, for a wallet whose seed an earlier build made guessable
+/// (`xcr_sdk::is_current_seed`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WalletMove {
+    #[default]
+    Idle,
+    /// The new wallet is made and saved. The user writes down its words before any money moves.
+    Ready { words: String, new_short: String },
+    /// The move payment is on its way.
+    Moving,
+    /// Done: `moved` went to the new wallet, which is now the wallet in use.
+    Done { moved: Amount },
+}
+
+#[derive(Clone, Debug)]
+pub struct UiSnapshot {
+    pub initialized: bool,
+    pub onboarding_done: bool,
+    pub locked: bool,
+    pub encrypted_on_disk: bool,
+    pub dark_mode: bool,
+    pub hide_figures: bool,
+    pub earning_enabled: bool,
+    pub auto_mainnet_armed: bool,
+    pub cpu_power_mode: CpuPowerMode,
+    pub active_threads: usize,
+    pub hashrate_hps: u64,
+    pub local_epoch_weight: u64,
+    pub gpu_boost_enabled: bool,
+    pub gpu_device_name: String,
+    pub gpu_evals_per_sec: u64,
+    pub auto_update_enabled: bool,
+    pub update_status: AutoUpdateStatus,
+    pub active_mode: ActiveNetworkMode,
+    pub pocket_address: Address,
+    pub pocket_pubkey: Option<PublicKey>,
+    /// The wallet's earning key on the practice network and on mainnet (keys are per network).
+    pub practice_pubkey: Option<PublicKey>,
+    pub mainnet_pubkey: Option<PublicKey>,
+    pub short_address: String,
+    pub full_address_hex: String,
+    pub stealth_uri: String,
+    pub claimed_handle: String,
+    pub practice_claimed_handle: String,
+    pub mainnet_claimed_handle: String,
+    pub balance: Amount,
+    pub session_start_balance: Option<Amount>,
+    pub session_earned: Amount,
+    pub balance_history: Vec<f64>,
+    pub epoch: u64,
+    pub circulating_supply: Amount,
+    pub total_burned: Amount,
+    pub connected_peers: u32,
+    pub active_miners: u32,
+    pub node_online: bool,
+    pub seconds_to_mainnet: u64,
+    pub last_epoch_change: Instant,
+    pub vault: VaultState,
+    /// `true` once `vault` reflects live on-chain `GetVaultState` (separate from liquid `balance`).
+    pub vault_onchain: bool,
+    pub legacy: crate::state::LegacyUiState,
+    pub shamir: crate::state::ShamirUiState,
+    pub exchange: ExchangeSnapshot,
+    pub atomic_swaps: AtomicSwapSnapshot,
+    pub p2p_fiat: P2pFiatSnapshot,
+    pub recent_events: VecDeque<String>,
+    pub latest_drop: String,
+    /// Where the last tax CSV was saved.
+    pub last_tax_export: String,
+    /// The wallet's seed was made by an earlier build and can be guessed: move to a new wallet.
+    pub seed_outdated: bool,
+    pub wallet_move: WalletMove,
+    /// Deeds, endorsements and the deposit filter.
+    pub ownership: ownership::OwnershipSnapshot,
+    pub toast: Option<(String, bool, Instant)>,
+    /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices.
+    pub payments: xcr_cli::payments::PaymentsView,
+    /// Offline allowances and payments, and relayed payments (`offline_tab`).
+    pub offline: xcr_cli::offline::OfflineView,
+    /// The Together tab: group pledges, polls, burn receipts and held payments.
+    pub together: xcr_cli::community::CommunitySnapshot,
+    /// Family Pockets, as parent and as child (`family_tab`).
+    pub family: xcr_cli::family::FamilyView,
+    /// The vault guardian key (`family_tab`).
+    pub guardian: xcr_cli::guardian::GuardianView,
+    /// Alerts, contacts, envelopes and the duress PIN (the Safeguards tab).
+    pub safety: xcr_cli::wallet_safety::SafetyView,
+    /// Receipts, refunds and reserves checks (`merchant_tab`).
+    pub merchant: xcr_cli::merchant::MerchantView,
+    /// Cancellable sends: pending payments both ways, and the new-recipient threshold.
+    pub cancellable: cancellable::CancellableView,
+}
+
+impl Default for UiSnapshot {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            onboarding_done: false,
+            locked: false,
+            encrypted_on_disk: false,
+            dark_mode: false,
+            hide_figures: false,
+            earning_enabled: true,
+            auto_mainnet_armed: true,
+            cpu_power_mode: CpuPowerMode::Balanced,
+            active_threads: CpuPowerMode::Balanced.thread_count(),
+            hashrate_hps: 0,
+            local_epoch_weight: 0,
+            gpu_boost_enabled: true,
+            gpu_device_name: String::from("Detecting GPU..."),
+            gpu_evals_per_sec: 0,
+            auto_update_enabled: true,
+            update_status: AutoUpdateStatus::UpToDate,
+            active_mode: ActiveNetworkMode::PracticeTestnet,
+            pocket_address: Address::default(),
+            pocket_pubkey: None,
+            practice_pubkey: None,
+            mainnet_pubkey: None,
+            short_address: String::new(),
+            full_address_hex: String::new(),
+            stealth_uri: String::new(),
+            claimed_handle: String::new(),
+            practice_claimed_handle: String::new(),
+            mainnet_claimed_handle: String::new(),
+            balance: Amount::ZERO,
+            session_start_balance: None,
+            session_earned: Amount::ZERO,
+            balance_history: Vec::new(),
+            epoch: 0,
+            circulating_supply: Amount::ZERO,
+            total_burned: Amount::ZERO,
+            connected_peers: 0,
+            active_miners: 0,
+            node_online: false,
+            seconds_to_mainnet: 0,
+            last_epoch_change: Instant::now(),
+            vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
+            vault_onchain: false,
+            legacy: Default::default(),
+            shamir: Default::default(),
+            exchange: ExchangeSnapshot::default(),
+            atomic_swaps: AtomicSwapSnapshot::default(),
+            p2p_fiat: P2pFiatSnapshot::default(),
+            recent_events: VecDeque::new(),
+            latest_drop: String::new(),
+            last_tax_export: String::new(),
+            seed_outdated: false,
+            wallet_move: WalletMove::Idle,
+            ownership: ownership::OwnershipSnapshot::default(),
+            toast: None,
+            payments: Default::default(),
+            offline: Default::default(),
+            together: Default::default(),
+            family: Default::default(),
+            guardian: Default::default(),
+            safety: Default::default(),
+            merchant: Default::default(),
+            cancellable: Default::default(),
+        }
+    }
+}
+
+impl UiSnapshot {
+    /// Total funds currently held inside the Safety Vault (parked + pending 24h withdrawals).
+    pub fn total_in_vault(&self) -> Amount {
+        let pending_sum = self
+            .vault
+            .pending
+            .iter()
+            .fold(Amount::ZERO, |s, w| s.saturating_add(w.amount));
+        self.vault.balance.saturating_add(pending_sum)
+    }
+
+    /// Liquid wallet balance immediately spendable right now.
+    pub fn available_wallet_balance(&self) -> Amount {
+        if self.vault_onchain {
+            self.balance
+        } else {
+            self.balance
+                .checked_sub(self.total_in_vault())
+                .unwrap_or(Amount::ZERO)
+        }
+    }
+
+    /// Formats an `Amount` respecting the user's `hide_figures` privacy toggle.
+    pub fn display_amount(&self, amt: Amount) -> String {
+        if self.hide_figures {
+            String::from("•••• XCR")
+        } else {
+            amt.format_display()
+        }
+    }
+}
+
+pub type SharedUiState = Arc<Mutex<Arc<UiSnapshot>>>;
+
+#[inline]
+pub(crate) fn mutate_state<R>(state: &SharedUiState, f: impl FnOnce(&mut UiSnapshot) -> R) -> R {
+    let mut guard = state.lock().unwrap();
+    f(Arc::make_mut(&mut *guard))
+}
+
+#[inline]
+pub(crate) fn read_state(state: &SharedUiState) -> Arc<UiSnapshot> {
+    Arc::clone(&state.lock().unwrap())
+}
+
+pub(crate) fn mode_net_tag(mode: ActiveNetworkMode) -> &'static str {
+    match mode {
+        ActiveNetworkMode::PracticeTestnet => "practice",
+        ActiveNetworkMode::MainnetLiveOrStandby => "mainnet",
+    }
+}
+
+pub(crate) fn set_toast(st: &mut UiSnapshot, msg: impl Into<String>, ok: bool) {
+    let s = msg.into();
+    if ok {
+        st.recent_events.push_front(s.clone());
+        while st.recent_events.len() > 25 {
+            st.recent_events.pop_back();
+        }
+    }
+    st.toast = Some((s, ok, Instant::now()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tax records: the wallet's encrypted history, kept in step with its balance (xcr_sdk::PocketBook)
+// ---------------------------------------------------------------------------------------------

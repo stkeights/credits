@@ -143,11 +143,50 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 39] = [
+    const SOURCES: [(&str, &str); 60] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
-        ("backend.rs", include_str!("backend.rs")),
+        ("backend/mod.rs", include_str!("backend/mod.rs")),
+        ("backend/command.rs", include_str!("backend/command.rs")),
+        ("backend/display.rs", include_str!("backend/display.rs")),
+        ("backend/snapshot.rs", include_str!("backend/snapshot.rs")),
+        (
+            "backend/controller.rs",
+            include_str!("backend/controller.rs"),
+        ),
+        ("backend/dispatch.rs", include_str!("backend/dispatch.rs")),
+        (
+            "backend/node_supervisor.rs",
+            include_str!("backend/node_supervisor.rs"),
+        ),
+        ("backend/poller.rs", include_str!("backend/poller.rs")),
+        ("backend/rpc_pool.rs", include_str!("backend/rpc_pool.rs")),
+        ("backend/updates.rs", include_str!("backend/updates.rs")),
+        ("backend/history.rs", include_str!("backend/history.rs")),
+        ("backend/persist.rs", include_str!("backend/persist.rs")),
+        ("backend/session.rs", include_str!("backend/session.rs")),
+        ("backend/dex_ops.rs", include_str!("backend/dex_ops.rs")),
+        ("backend/fiat_ops.rs", include_str!("backend/fiat_ops.rs")),
+        (
+            "backend/keystore_ops.rs",
+            include_str!("backend/keystore_ops.rs"),
+        ),
+        ("backend/pay_ops.rs", include_str!("backend/pay_ops.rs")),
+        (
+            "backend/spread_bot.rs",
+            include_str!("backend/spread_bot.rs"),
+        ),
+        ("backend/swap_ops.rs", include_str!("backend/swap_ops.rs")),
+        ("backend/vault_ops.rs", include_str!("backend/vault_ops.rs")),
+        (
+            "backend/wallet_move_ops.rs",
+            include_str!("backend/wallet_move_ops.rs"),
+        ),
+        (
+            "backend/mask_tests.rs",
+            include_str!("backend/mask_tests.rs"),
+        ),
         (
             "backend/trade_plans.rs",
             include_str!("backend/trade_plans.rs"),
@@ -193,8 +232,29 @@ mod glyph_tests {
 
     /// Files whose text is backend messages rather than screens: they may still start lines
     /// with an emoji, which the activity feed and toasts strip (`kit::clean`).
-    const MESSAGES_ONLY: [&str; 3] = [
-        "backend.rs",
+    const MESSAGES_ONLY: [&str; 24] = [
+        "backend/mod.rs",
+        "backend/command.rs",
+        "backend/display.rs",
+        "backend/snapshot.rs",
+        "backend/controller.rs",
+        "backend/dispatch.rs",
+        "backend/node_supervisor.rs",
+        "backend/poller.rs",
+        "backend/rpc_pool.rs",
+        "backend/updates.rs",
+        "backend/history.rs",
+        "backend/persist.rs",
+        "backend/session.rs",
+        "backend/dex_ops.rs",
+        "backend/fiat_ops.rs",
+        "backend/keystore_ops.rs",
+        "backend/pay_ops.rs",
+        "backend/spread_bot.rs",
+        "backend/swap_ops.rs",
+        "backend/vault_ops.rs",
+        "backend/wallet_move_ops.rs",
+        "backend/mask_tests.rs",
         "backend/trade_plans.rs",
         "backend/together.rs",
     ];

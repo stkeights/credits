@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Trading: swaps, limit orders, pool liquidity and launching an asset.
+
+use std::net::SocketAddr;
+
+use xcr_cli::{
+    cli_best_price_swap_with_seed, cli_cancel_order_with_seed, cli_issue_token_with_seed,
+    cli_place_order_with_seed, cli_pool_liquidity_with_seed,
+};
+use xcr_net::NodeRpcResponse;
+use xcr_sdk::parse_decimal_xcr;
+use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+
+use crate::exchange::{fetch_exchange_network_data_pooled, random_salt16};
+
+use super::command::UserCommand;
+use super::dispatch::CommandCtx;
+use super::fallback_rpc_endpoint;
+use super::rpc_pool::PollerRpcPool;
+use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
+
+pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::ExecuteBestPriceSwap {
+        asset_id,
+        ticker,
+        is_buy_asset,
+        amount_in_bits_or_units,
+        min_out_units_or_bits,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        let snap = read_state(state);
+        if is_buy_asset {
+            let need = Amount::from_bits(amount_in_bits_or_units.saturating_add(MIN_BASE_FEE_BITS));
+            if need > snap.available_wallet_balance() {
+                mutate_state(state, |st| {
+                    set_toast(
+                        st,
+                        "Exceeds Available Wallet Balance (Safety Vault funds are protected).",
+                        false,
+                    );
+                });
+                return true;
+            }
+        }
+        let addr = snap.pocket_address;
+        let mode = snap.active_mode;
+        let ep = ctx.wallet_rpc_endpoint(mode);
+        let salt = random_salt16("XCR.DESKTOP.SWAP.V1");
+        let res = cli_best_price_swap_with_seed(
+            &seed,
+            &asset_id.to_hex(),
+            is_buy_asset,
+            amount_in_bits_or_units,
+            min_out_units_or_bits,
+            salt,
+            ep,
+        );
+        match res {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                message,
+                ..
+            }) => {
+                mutate_state(state, |st| set_toast(st, format!("⚡ {message}"), true));
+                refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+            }
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                mutate_state(state, |st| {
+                    set_toast(st, format!("Swap {ticker}: {message}"), false);
+                });
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::PlaceLimitOrder {
+        asset_id,
+        ticker,
+        is_sell_asset,
+        units,
+        price_bits_per_unit,
+        immediate_or_cancel,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        if units == 0 || price_bits_per_unit == 0 {
+            mutate_state(state, |st| {
+                set_toast(st, "Enter positive units and limit price.", false);
+            });
+            return true;
+        }
+        let snap = read_state(state);
+        if !is_sell_asset {
+            let need = Amount::from_bits(
+                units
+                    .saturating_mul(price_bits_per_unit)
+                    .saturating_add(MIN_BASE_FEE_BITS),
+            );
+            if need > snap.available_wallet_balance() {
+                mutate_state(state, |st| {
+                    set_toast(
+                        st,
+                        "Limit BUY exceeds Available Wallet Balance (Safety Vault funds are protected).",
+                        false,
+                    );
+                });
+                return true;
+            }
+        }
+        let addr = snap.pocket_address;
+        let mode = snap.active_mode;
+        let ep = ctx.wallet_rpc_endpoint(mode);
+        let salt = random_salt16("XCR.DESKTOP.ORDER.V1");
+        let res = cli_place_order_with_seed(
+            &seed,
+            &asset_id.to_hex(),
+            is_sell_asset,
+            units,
+            price_bits_per_unit,
+            immediate_or_cancel,
+            salt,
+            ep,
+        );
+        match res {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                message,
+                ..
+            }) => {
+                mutate_state(state, |st| {
+                    set_toast(st, format!("📊 {ticker}: {message}"), true);
+                });
+                refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+            }
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::CancelLimitOrder { order_id } = cmd else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        let snap = read_state(state);
+        let addr = snap.pocket_address;
+        let mode = snap.active_mode;
+        let ep = ctx.wallet_rpc_endpoint(mode);
+        let res = cli_cancel_order_with_seed(&seed, &order_id.to_hex(), ep);
+        match res {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                message,
+                ..
+            }) => {
+                mutate_state(state, |st| set_toast(st, format!("✔ {message}"), true));
+                refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+            }
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::ModifyPoolLiquidity {
+        asset_id,
+        ticker,
+        is_remove,
+        xcr_amount_str,
+        units_or_lp_str,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        let snap = read_state(state);
+        let xcr_amt = if is_remove {
+            Amount::ZERO
+        } else {
+            let Some(a) = parse_decimal_xcr(&xcr_amount_str) else {
+                mutate_state(state, |st| set_toast(st, "Invalid XCR amount.", false));
+                return true;
+            };
+            if a.saturating_add(Amount::from_bits(MIN_BASE_FEE_BITS))
+                > snap.available_wallet_balance()
+            {
+                mutate_state(state, |st| {
+                    set_toast(
+                        st,
+                        "Exceeds Available Wallet Balance (Safety Vault funds are protected).",
+                        false,
+                    );
+                });
+                return true;
+            }
+            a
+        };
+        let Ok(units_or_lp) = units_or_lp_str.trim().parse::<u64>() else {
+            mutate_state(state, |st| {
+                set_toast(st, "Enter whole units/LP shares.", false);
+            });
+            return true;
+        };
+        let addr = snap.pocket_address;
+        let mode = snap.active_mode;
+        let ep = ctx.wallet_rpc_endpoint(mode);
+        let salt = random_salt16("XCR.DESKTOP.POOL_LP.V1");
+        let res = cli_pool_liquidity_with_seed(
+            &seed,
+            is_remove,
+            &asset_id.to_hex(),
+            xcr_amt,
+            units_or_lp,
+            salt,
+            ep,
+        );
+        match res {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                message,
+                ..
+            }) => {
+                mutate_state(state, |st| {
+                    set_toast(st, format!("💧 {ticker}: {message}"), true);
+                });
+                refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+            }
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn handle_launch_asset_and_optional_pool(
+    cmd: UserCommand,
+    ctx: &CommandCtx<'_>,
+) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::LaunchAssetAndOptionalPool {
+        ticker,
+        total_supply,
+        pool_xcr_str,
+        pool_units,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        let pool_xcr = parse_decimal_xcr(&pool_xcr_str).unwrap_or(Amount::ZERO);
+        let snap = read_state(state);
+        let need = pool_xcr.saturating_add(Amount::from_bits(MIN_BASE_FEE_BITS * 2));
+        if need > snap.available_wallet_balance() {
+            mutate_state(state, |st| {
+                set_toast(
+                    st,
+                    "Initial pool XCR exceeds Available Wallet Balance (earn a few more practice XCR or enter 0).",
+                    false,
+                );
+            });
+            return true;
+        }
+        let addr = snap.pocket_address;
+        let mode = snap.active_mode;
+        let ep = ctx.wallet_rpc_endpoint(mode);
+        let mint_salt = random_salt16("XCR.DESKTOP.TOKEN_ISSUE.V1");
+        let mint_res = cli_issue_token_with_seed(&seed, &ticker, total_supply, mint_salt, ep);
+        match mint_res {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id: minted_asset_id,
+                message,
+                ..
+            }) => {
+                let mut final_msg = format!("🚀 Minted `{ticker}`! ({message})");
+                if !pool_xcr.is_zero() && pool_units > 0 && pool_units <= total_supply {
+                    let lp_salt = random_salt16("XCR.DESKTOP.INIT_POOL.V1");
+                    if let Ok(NodeRpcResponse::ContractReceipt {
+                        accepted: true,
+                        message: lp_msg,
+                        ..
+                    }) = cli_pool_liquidity_with_seed(
+                        &seed,
+                        false,
+                        &minted_asset_id.to_hex(),
+                        pool_xcr,
+                        pool_units,
+                        lp_salt,
+                        ep,
+                    ) {
+                        final_msg = format!("🚀 `{ticker}` live with a liquidity pool! ({lp_msg})");
+                    }
+                }
+                mutate_state(state, |st| {
+                    st.exchange.selected_asset = Some(minted_asset_id);
+                    set_toast(st, final_msg, true);
+                });
+                refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+            }
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => {
+                mutate_state(state, |st| set_toast(st, format!("{e}"), false));
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn refresh_exchange_snapshot(
+    owner: Address,
+    primary: SocketAddr,
+    fallback: SocketAddr,
+    state: &SharedUiState,
+    pool: Option<&mut PollerRpcPool>,
+) {
+    if let Some((assets, pools, orders, price_feeds)) =
+        fetch_exchange_network_data_pooled(owner, primary, fallback, pool)
+    {
+        mutate_state(state, |st| {
+            if st.exchange.selected_asset.is_none()
+                && let Some(first) = assets.first()
+            {
+                st.exchange.selected_asset = Some(first.asset_id);
+            }
+            st.exchange.assets = assets;
+            st.exchange.pools = pools;
+            st.exchange.orders = orders;
+            st.exchange.price_feeds = price_feeds;
+            st.exchange.rebuild_derived_caches();
+        });
+    }
+}

@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Payments: sending, handles, gift links and held payments.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use xcr_cli::{
+    SafeSendOutcome, cli_drop_claim_with_seed, cli_drop_create_with_seed,
+    cli_held_payment_claim_with_seed, cli_register_handle_with_seed,
+    cli_send_to_recipient_with_seed, cli_send_token_with_seed, cli_token_fee_transfer_with_seed,
+};
+use xcr_crypto::domain_hash;
+use xcr_net::NodeRpcResponse;
+use xcr_sdk::{parse_decimal_xcr, parse_recipient};
+use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+
+use crate::exchange::random_salt16;
+
+use super::command::UserCommand;
+use super::dex_ops::refresh_exchange_snapshot;
+use super::dispatch::CommandCtx;
+use super::history::record_in_book;
+use super::persist::{format_settings_body, write_settings_body};
+use super::snapshot::{ActiveNetworkMode, mutate_state, read_state, set_toast};
+use super::{cancellable, fallback_rpc_endpoint};
+
+pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        app_dir,
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::SendSimplePayment {
+        to,
+        amount_str,
+        memo,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| {
+                set_toast(st, "Unlock your wallet first to send.", false);
+            });
+            return true;
+        };
+        // Parse strictly before anything is signed: unrecognised text used to be hashed
+        // into a stealth address nobody holds, silently burning the payment.
+        let parsed = match parse_recipient(&to) {
+            Ok(p) => p,
+            Err(e) => {
+                mutate_state(state, |st| set_toast(st, e.to_string(), false));
+                return true;
+            }
+        };
+        // A payment request's amount and note win, as they always did for private sends.
+        let Some(amount) = parsed
+            .amount
+            .or_else(|| parse_decimal_xcr(&amount_str))
+            .filter(|a| !a.is_zero())
+        else {
+            mutate_state(state, |st| {
+                set_toast(st, "Enter a valid amount (e.g. 5.00).", false);
+            });
+            return true;
+        };
+        let memo = if memo.trim().is_empty() {
+            parsed.memo.unwrap_or_default()
+        } else {
+            memo.trim().to_owned()
+        };
+        let snap = read_state(state);
+        if amount > snap.available_wallet_balance() {
+            mutate_state(state, |st| {
+                set_toast(
+                    st,
+                    "Exceeds Available Wallet Balance (funds in Safety Vault require a 24h withdrawal).",
+                    false,
+                );
+            });
+            return true;
+        }
+        let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let msg = match cli_send_to_recipient_with_seed(
+            &seed,
+            &parsed.recipient,
+            amount,
+            Amount::from_bits(MIN_BASE_FEE_BITS),
+            &memo,
+            now_unix,
+            ep,
+        ) {
+            Ok(SafeSendOutcome::FreeTransfer { message }) => Ok(format!(
+                "✔ Sent {} FREE! ({message})",
+                amount.format_display()
+            )),
+            Ok(SafeSendOutcome::Private { latency_ms }) => Ok(format!(
+                "✔ Sent {} privately in {latency_ms} ms!",
+                amount.format_display()
+            )),
+            Err(e) => Err(format!("Send failed: {e}")),
+        };
+        if msg.is_ok() {
+            record_in_book(
+                app_dir,
+                state,
+                &seed,
+                xcr_sdk::KIND_SENT,
+                amount,
+                to.trim(),
+                &memo,
+            );
+            crate::safety_tab::after_send(app_dir, state, &seed, to.trim(), amount);
+            cancellable::remember_paid(app_dir, state, &seed, to.trim());
+        }
+        mutate_state(state, |st| match msg {
+            Ok(m) => set_toast(st, m, true),
+            Err(m) => set_toast(st, m, false),
+        });
+    }
+    true
+}
+
+pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        app_dir,
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::ClaimHandle { handle } = cmd else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
+        let res = cli_register_handle_with_seed(&seed, &handle, ep);
+        match res {
+            Ok((disp, NodeRpcResponse::ContractReceipt { accepted: true, .. })) => {
+                let settings_body = mutate_state(state, |st| {
+                    st.claimed_handle = disp.clone();
+                    match st.active_mode {
+                        ActiveNetworkMode::PracticeTestnet => {
+                            st.practice_claimed_handle = disp.clone();
+                        }
+                        ActiveNetworkMode::MainnetLiveOrStandby => {
+                            st.mainnet_claimed_handle = disp.clone();
+                        }
+                    }
+                    let body = format_settings_body(st);
+                    set_toast(st, format!("✔ Username {disp} is now yours!"), true);
+                    body
+                });
+                write_settings_body(app_dir, &settings_body);
+            }
+            Ok((_, NodeRpcResponse::ContractReceipt { message, .. })) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        app_dir,
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::CreateDrop {
+        each_amount_str,
+        claims,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        let Some(each) = parse_decimal_xcr(&each_amount_str) else {
+            mutate_state(state, |st| set_toast(st, "Invalid gift amount.", false));
+            return true;
+        };
+        let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
+        let os_ent = xcr_crypto::os_random_32();
+        let sec = domain_hash("XCR.DESKTOP.GIFT.V1", &[&os_ent]).0;
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .saturating_add(86_400 * 7);
+        let res = cli_drop_create_with_seed(&seed, each, claims.max(1), sec, exp, ep);
+        match res {
+            Ok((
+                uri,
+                NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    message,
+                    ..
+                },
+            )) => {
+                record_in_book(
+                    app_dir,
+                    state,
+                    &seed,
+                    "voucher_out",
+                    Amount::from_bits(each.bits().saturating_mul(u64::from(claims.max(1)))),
+                    "Drop",
+                    "",
+                );
+                mutate_state(state, |st| {
+                    st.latest_drop = uri;
+                    set_toast(st, format!("✔ Drop ready to share! ({message})"), true);
+                });
+            }
+            Ok((_, NodeRpcResponse::ContractReceipt { message, .. })) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn handle_redeem_gift_or_held_payment(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::RedeemGiftOrHeldPayment { code_or_id } = cmd else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
+        let clean = code_or_id.trim();
+        let res = if clean.starts_with("xcrdrop1_") {
+            cli_drop_claim_with_seed(&seed, clean, ep)
+        } else {
+            cli_held_payment_claim_with_seed(&seed, clean, ep)
+        };
+        match res {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                amount,
+                message,
+                ..
+            }) => {
+                mutate_state(state, |st| {
+                    set_toast(
+                        st,
+                        format!("✔ Claimed +{}! ({message})", amount.format_display()),
+                        true,
+                    );
+                });
+            }
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>) -> bool {
+    let CommandCtx {
+        state,
+        unlocked_seed,
+        ..
+    } = *ctx;
+    let UserCommand::SendNativeCurrency {
+        asset_id,
+        ticker,
+        recipient,
+        units,
+        fee_in_token,
+    } = cmd
+    else {
+        unreachable!("dispatched by command")
+    };
+    {
+        let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+        else {
+            mutate_state(state, |st| set_toast(st, "Unlock wallet first.", false));
+            return true;
+        };
+        if units == 0 || recipient.trim().is_empty() {
+            mutate_state(state, |st| {
+                set_toast(
+                    st,
+                    "Please enter a recipient and positive unit amount.",
+                    false,
+                );
+            });
+            return true;
+        }
+        let snap = read_state(state);
+        if !fee_in_token && Amount::from_bits(MIN_BASE_FEE_BITS) > snap.available_wallet_balance() {
+            mutate_state(state, |st| {
+                set_toast(
+                    st,
+                    "Insufficient spendable XCR for fee — enable 'Pay network fee in token'.",
+                    false,
+                );
+            });
+            return true;
+        }
+        let addr = snap.pocket_address;
+        let mode = snap.active_mode;
+        let ep = ctx.wallet_rpc_endpoint(mode);
+        let salt = random_salt16("XCR.DESKTOP.TOKEN_SEND.V1");
+        let res = if fee_in_token {
+            cli_token_fee_transfer_with_seed(
+                &seed,
+                &asset_id.to_hex(),
+                recipient.trim(),
+                units,
+                1,
+                salt,
+                ep,
+            )
+        } else {
+            cli_send_token_with_seed(&seed, &asset_id.to_hex(), recipient.trim(), units, salt, ep)
+        };
+        match res {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                message,
+                ..
+            }) => {
+                mutate_state(state, |st| {
+                    set_toast(st, format!("✔ Sent {units} {ticker}! ({message})"), true);
+                });
+                refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+            }
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                mutate_state(state, |st| set_toast(st, message, false));
+            }
+            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            _ => {}
+        }
+    }
+    true
+}
