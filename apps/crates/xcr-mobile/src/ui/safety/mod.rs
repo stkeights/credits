@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Safeguards screen (from Security): On-Chain Safety Vaults (`VaultState` + WOTS+ Guardian
+//! Cancel), Heartbeat Legacy Splits + 1-Tap Live Veto + Finalized-Only Legacy Gift Scanner,
+//! Shamir `k`-of-`n` Guardian Share Backup, alerts, contacts and check words, envelopes, and the
+//! duress PIN. Also the send screen's contact and envelope chips, and the review sheet's
+//! recipient check.
+
+use std::time::{Duration, Instant};
+
+use egui::Ui;
+use xcr_cli::wallet_safety::SafetyAction;
+
+use super::theme::Palette;
+use super::widgets;
+use crate::core::controller::safety::SafetyCommand;
+use crate::core::{Command, Controller, Network, Snapshot};
+
+mod alerts;
+mod contacts;
+mod duress;
+mod envelopes;
+mod legacy;
+mod send;
+mod shamir;
+mod vault;
+
+use alerts::alerts;
+use contacts::contacts;
+use duress::duress;
+use envelopes::envelopes;
+use legacy::legacy_split;
+pub use legacy::live_veto_banner;
+pub(super) use send::annotate;
+pub use send::send_extras;
+use shamir::shamir_backup;
+use vault::safety_vault;
+
+const REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+/// Sections of the Safeguards screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Alerts,
+    Contacts,
+    Envelopes,
+    Duress,
+    Vault,
+    Legacy,
+    Shamir,
+}
+
+/// Which input a Paste button in Safeguards fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteField {
+    VaultDestination,
+    LegacySpecs,
+    ShamirShares,
+}
+
+pub struct State {
+    pub(super) section: Section,
+    pub(super) paste: Option<PasteField>,
+    last_refresh: Option<(Instant, Network)>,
+    contact_name: String,
+    contact_address: String,
+    check_their: String,
+    check_mine: usize,
+    check_typed: String,
+    env_name: String,
+    env_limit: String,
+    passcode: String,
+    pin: String,
+    pin_again: String,
+    decoy_words: String,
+    off_passcode: String,
+    // On-Chain Safety Vault:
+    vault_deposit: String,
+    vault_timelock_hours: u64,
+    vault_withdraw: String,
+    vault_destination: String,
+    // Heartbeat Legacy Split:
+    legacy_specs: String,
+    legacy_inactivity_days: u64,
+    legacy_grace_days: u64,
+    show_executor_qr: bool,
+    // Shamir k-of-n Guardian Share Backup:
+    shamir_threshold: u8,
+    shamir_total: u8,
+    shamir_qr_index: Option<u8>,
+    shamir_words_index: Option<u8>,
+    shamir_combine_input: String,
+    shamir_show_recovered_words: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            section: Section::Alerts,
+            paste: None,
+            last_refresh: None,
+            contact_name: String::new(),
+            contact_address: String::new(),
+            check_their: String::new(),
+            check_mine: 0,
+            check_typed: String::new(),
+            env_name: String::new(),
+            env_limit: String::new(),
+            passcode: String::new(),
+            pin: String::new(),
+            pin_again: String::new(),
+            decoy_words: String::new(),
+            off_passcode: String::new(),
+            vault_deposit: String::new(),
+            vault_timelock_hours: 24,
+            vault_withdraw: String::new(),
+            vault_destination: String::new(),
+            legacy_specs: String::new(),
+            legacy_inactivity_days: 365,
+            legacy_grace_days: 30,
+            show_executor_qr: false,
+            shamir_threshold: 2,
+            shamir_total: 3,
+            shamir_qr_index: None,
+            shamir_words_index: None,
+            shamir_combine_input: String::new(),
+            shamir_show_recovered_words: false,
+        }
+    }
+}
+
+impl State {
+    pub fn deliver_paste(&mut self, field: PasteField, text: &str) {
+        let trimmed = text.trim().to_owned();
+        match field {
+            PasteField::VaultDestination => self.vault_destination = trimmed,
+            PasteField::LegacySpecs => {
+                if self.legacy_specs.trim().is_empty() {
+                    self.legacy_specs = trimmed;
+                } else {
+                    self.legacy_specs.push('\n');
+                    self.legacy_specs.push_str(&trimmed);
+                }
+            }
+            PasteField::ShamirShares => {
+                if self.shamir_combine_input.trim().is_empty() {
+                    self.shamir_combine_input = trimmed;
+                } else {
+                    self.shamir_combine_input.push('\n');
+                    self.shamir_combine_input.push_str(&trimmed);
+                }
+            }
+        }
+    }
+}
+
+fn act(ctrl: &Controller, a: SafetyAction) {
+    ctrl.send(Command::Safety(SafetyCommand::Notebook(a)));
+}
+
+fn mainnet(snap: &Snapshot) -> bool {
+    snap.network == Network::Mainnet
+}
+
+/// The Safeguards screen.
+pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mut State) {
+    if !snap.ready() {
+        return;
+    }
+    if matches!(st.section, Section::Vault | Section::Legacy) {
+        let due = st
+            .last_refresh
+            .is_none_or(|(t, n)| t.elapsed() >= REFRESH_EVERY || n != snap.network);
+        if due {
+            st.last_refresh = Some((Instant::now(), snap.network));
+            ctrl.send(Command::Safety(SafetyCommand::RefreshVaultAndLegacy));
+        }
+        ui.ctx().request_repaint_after(REFRESH_EVERY);
+    }
+
+    // Prominent 1-Tap Live Veto Banner across all Safeguards sections whenever a claim is open:
+    live_veto_banner(ui, pal, snap, ctrl);
+
+    ui.horizontal_wrapped(|ui| {
+        for (sec, label) in [
+            (Section::Vault, "Vault"),
+            (Section::Legacy, "Legacy"),
+            (Section::Shamir, "Shamir"),
+            (Section::Alerts, "Alerts"),
+            (Section::Contacts, "Contacts"),
+            (Section::Envelopes, "Budget"),
+            (Section::Duress, "Duress"),
+        ] {
+            if widgets::chip(ui, pal, label, st.section == sec).clicked() {
+                st.section = sec;
+            }
+        }
+    });
+    match st.section {
+        Section::Alerts => alerts(ui, pal, snap, ctrl),
+        Section::Contacts => contacts(ui, pal, snap, ctrl, st),
+        Section::Envelopes => envelopes(ui, pal, snap, ctrl, st),
+        Section::Duress => duress(ui, pal, snap, ctrl, st),
+        Section::Vault => safety_vault(ui, pal, snap, ctrl, st),
+        Section::Legacy => legacy_split(ui, pal, snap, ctrl, st),
+        Section::Shamir => shamir_backup(ui, pal, snap, ctrl, st),
+    }
+}
+
+#[cfg(test)]
+mod tests;
