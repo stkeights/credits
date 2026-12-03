@@ -15,6 +15,12 @@ mod command;
 mod handler;
 mod session;
 
+// The command handlers, by topic.
+mod duress_ops;
+mod legacy_ops;
+mod shamir_ops;
+mod vault_ops;
+
 // The tab and its cards.
 mod duress_card;
 mod legacy_card;
