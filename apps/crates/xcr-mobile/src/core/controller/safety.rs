@@ -12,10 +12,14 @@ use xcr_cli::wallet_safety::SafetyAction;
 use xcr_sdk::{ShamirShare, ZeroizingSeed, combine_secret_shamir};
 use xcr_types::Amount;
 
-/// The handler for [`SafetyCommand`].
+/// The router for [`SafetyCommand`].
 mod commands;
 /// Opening the two-slot wallet file, device binding and the duress PIN.
 mod duress;
+/// Heartbeat Legacy Splits, the Live Veto and finalized gifts.
+mod legacy;
+/// Guardian Shares: splitting the seed and combining shares.
+mod shamir;
 /// Safety Vault transactions and the vault / Legacy sync.
 mod vault;
 /// The snapshot's view of the open wallet: network-scoped state, notebook, decoy session.

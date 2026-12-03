@@ -3,7 +3,7 @@
 //! Opening the two-slot wallet file: which wallet a passcode opens, binding it to this
 //! device, and setting the duress PIN.
 
-use xcr_cli::duress_pin::{set_duress_pin, unlock_and_pair};
+use xcr_cli::duress_pin::{self, unlock_and_pair};
 use xcr_sdk::{
     DuressError, MIN_DURESS_PIN_LEN, OpenedWallet, SlotRole, decode_mnemonic_24,
     is_paired_wallet_bytes, open_paired_wallet, reseal_slot, seal_paired_wallet,
@@ -72,6 +72,48 @@ impl Worker {
         }
     }
 
+    /// Turns the duress PIN on and shows the decoy wallet it opens. Empty `decoy_words` makes
+    /// a new decoy.
+    pub(super) fn set_duress_pin(&self, passcode: &str, pin: &str, decoy_words: &str) {
+        if self.seed().is_none() {
+            return;
+        }
+        let words = Some(decoy_words).filter(|w| !w.trim().is_empty());
+        let res = self.set_pin(passcode, pin, words);
+        match res {
+            Ok(decoy) => {
+                mutate(&self.state, |st| {
+                    st.safety.duress_on = true;
+                    st.safety.show_new_decoy(&decoy, st.network.profile());
+                });
+                self.ok("Duress PIN is on.");
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    pub(super) fn remove_duress_pin(&self, passcode: &str) {
+        if self.seed().is_none() {
+            return;
+        }
+        let res = if self.paths.decoy_open() {
+            self.check_passcode(passcode)
+        } else {
+            self.sealing_pass(passcode)
+                .and_then(|p| duress_pin::remove_duress_pin(&self.paths.wallet(), &p))
+        };
+        match res {
+            Ok(()) => {
+                mutate(&self.state, |st| {
+                    st.safety.duress_on = false;
+                    st.safety.new_decoy = None;
+                });
+                self.ok("Duress PIN is off.");
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
     /// The passphrase this wallet's file is sealed with for `passcode`.
     pub(super) fn sealing_pass(&self, passcode: &str) -> Result<String, String> {
         if !read(&self.state).device_bound {
@@ -82,18 +124,13 @@ impl Worker {
         Ok(wallet_passphrase(passcode, key.as_deref()))
     }
 
-    pub(super) fn check_passcode(&self, passcode: &str) -> Result<(), String> {
+    fn check_passcode(&self, passcode: &str) -> Result<(), String> {
         self.open_with_role(passcode)
             .map(|_| ())
             .map_err(|_| DuressError::WrongPassword.to_string())
     }
 
-    pub(super) fn set_pin(
-        &self,
-        passcode: &str,
-        pin: &str,
-        words: Option<&str>,
-    ) -> Result<[u8; 32], String> {
+    fn set_pin(&self, passcode: &str, pin: &str, words: Option<&str>) -> Result<[u8; 32], String> {
         if pin.chars().count() < MIN_DURESS_PIN_LEN {
             return Err(DuressError::PinTooShort.to_string());
         }
@@ -119,7 +156,7 @@ impl Worker {
         }
         let pass = self.sealing_pass(passcode)?;
         let pin_pass = self.sealing_pass(pin)?;
-        set_duress_pin(&self.paths.wallet(), &pass, &pin_pass, words)
+        duress_pin::set_duress_pin(&self.paths.wallet(), &pass, &pin_pass, words)
     }
 
     /// Turning on biometric unlock inside the decoy: the same steps on screen, but the stored

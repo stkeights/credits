@@ -64,6 +64,8 @@ fn every_ui_glyph_is_in_the_bundled_fonts() {
         include_str!("../core/controller/safety.rs"),
         include_str!("../core/controller/safety/commands.rs"),
         include_str!("../core/controller/safety/duress.rs"),
+        include_str!("../core/controller/safety/legacy.rs"),
+        include_str!("../core/controller/safety/shamir.rs"),
         include_str!("../core/controller/safety/tests.rs"),
         include_str!("../core/controller/safety/vault.rs"),
         include_str!("../core/controller/safety/view.rs"),

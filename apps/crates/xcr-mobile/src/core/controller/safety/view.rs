@@ -3,7 +3,7 @@
 //! What the snapshot shows for the wallet that is open: state scoped to a network, the
 //! notebook (alerts, contacts, envelopes), and the decoy session's view of it.
 
-use xcr_cli::wallet_safety::{self, SafetyView, notebook_path};
+use xcr_cli::wallet_safety::{self, SafetyAction, SafetyView, notebook_path};
 use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, SlotRole, UnlockedSeed, WalletNotebook};
 use xcr_types::{Address, Amount, Hash32, VaultState};
 
@@ -179,6 +179,19 @@ impl Worker {
                 restore_real_view(&self.paths, st);
             }
         });
+    }
+
+    /// Applies a change to alerts, contacts, check words or envelopes, and saves it.
+    pub(super) fn notebook(&self, action: SafetyAction) {
+        let Some(seed) = self.seed() else { return };
+        let mut view = read(&self.state).safety.clone();
+        let res = wallet_safety::apply(action, &mut view);
+        mutate(&self.state, |st| st.safety = view);
+        match res {
+            Ok(true) => self.save_notebook(&seed),
+            Ok(false) => {}
+            Err(e) => self.fail(e),
+        }
     }
 
     pub(super) fn save_notebook(&self, seed: &[u8; 32]) {

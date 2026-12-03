@@ -91,6 +91,11 @@ impl Worker {
         });
     }
 
+    pub(super) fn refresh_vault_and_legacy(&self) {
+        let Some(seed) = self.seed() else { return };
+        self.sync_vault_and_legacy(&seed, self.endpoint());
+    }
+
     pub(super) fn guardian_ready_on_device(&self, ctx: &PaymentsCtx<'_>) -> bool {
         let mut g_view = read(&self.state).guardian.clone();
         if xcr_cli::guardian::run(GuardianAction::Refresh, ctx, &mut g_view).is_ok() {
