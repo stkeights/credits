@@ -10,7 +10,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_multichain::net::endpoints::defaults;
-use xcr_multichain::net::{Endpoints, HttpsTransport};
+use xcr_multichain::net::{Endpoints, HttpsTransport, NetError, Transport};
 use xcr_multichain::rates::{self, FIAT_CURRENCIES, RateSource};
 use xcr_multichain::wallet::{Ctx, ScanDepth, refresh};
 use xcr_multichain::{ChainId, ExternalAsset, ExternalKeys, Network};
@@ -56,8 +56,21 @@ fn every_default_server_answers_a_balance_read() {
                         println!("ok    {network:?} {chain:?} {url} ({assets} assets read)");
                     }
                     Err(e) => {
-                        println!("FAIL  {network:?} {chain:?} {url}: {e:?}");
-                        failures.push(format!("{network:?} {chain:?} {url}: {e:?}"));
+                        // Tell a server that is down from one that tired of this machine.
+                        let alive = match chain {
+                            ChainId::Bitcoin | ChainId::Litecoin => {
+                                match transport.get(&format!("{url}/blocks/tip/height")) {
+                                    Ok(body) => format!(
+                                        " (answers a single request: block {})",
+                                        String::from_utf8_lossy(&body)
+                                    ),
+                                    Err(e) => format!(" (single request: {e:?})"),
+                                }
+                            }
+                            _ => String::new(),
+                        };
+                        println!("FAIL  {network:?} {chain:?} {url}: {e:?}{alive}");
+                        failures.push(format!("{network:?} {chain:?} {url}: {e:?}{alive}"));
                     }
                 }
             }
@@ -80,12 +93,20 @@ fn every_price_source_prices_every_asset() {
     }
     for source in [RateSource::Coinbase, RateSource::CoinGecko] {
         // Every asset in one currency, then one asset in every currency.
-        let pairs = assets
-            .iter()
-            .map(|a| (*a, "AUD"))
-            .chain(FIAT_CURRENCIES.into_iter().map(|c| (ExternalAsset::Btc, c)));
+        let pairs = assets.iter().map(|a| (*a, "AUD")).chain(
+            FIAT_CURRENCIES
+                .into_iter()
+                .filter(|c| *c != "AUD")
+                .map(|c| (ExternalAsset::Btc, c)),
+        );
         for (asset, currency) in pairs {
-            match rates::fetch(&transport, &source, asset, currency, now()) {
+            let mut result = rates::fetch(&transport, &source, asset, currency, now());
+            // A shared build machine is often told to slow down; that is not a broken source.
+            if let Err(NetError::RateLimited { retry_after }) = result {
+                std::thread::sleep(Duration::from_secs(retry_after.unwrap_or(60).min(90) + 5));
+                result = rates::fetch(&transport, &source, asset, currency, now());
+            }
+            match result {
                 Ok(Some(rate)) => println!(
                     "ok    {} {} = {}.{:06} {currency}",
                     source.name(),
@@ -108,7 +129,7 @@ fn every_price_source_prices_every_asset() {
             }
             // CoinGecko's public API allows only a few requests a minute.
             if source == RateSource::CoinGecko {
-                std::thread::sleep(Duration::from_secs(7));
+                std::thread::sleep(Duration::from_secs(15));
             }
         }
     }

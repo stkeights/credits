@@ -22,12 +22,18 @@ pub fn defaults(chain: ChainId, network: Network) -> &'static [&'static str] {
         // Ethereum JSON-RPC.
         (Ethereum, Mainnet) => &[
             "https://ethereum-rpc.publicnode.com",
-            "https://eth.llamarpc.com",
+            "https://eth.drpc.org",
         ],
         (Ethereum, Practice) => &["https://ethereum-sepolia-rpc.publicnode.com"],
-        (Base, Mainnet) => &["https://mainnet.base.org"],
+        (Base, Mainnet) => &[
+            "https://mainnet.base.org",
+            "https://base-rpc.publicnode.com",
+        ],
         (Base, Practice) => &["https://sepolia.base.org"],
-        (Arbitrum, Mainnet) => &["https://arb1.arbitrum.io/rpc"],
+        (Arbitrum, Mainnet) => &[
+            "https://arb1.arbitrum.io/rpc",
+            "https://arbitrum-one-rpc.publicnode.com",
+        ],
         (Arbitrum, Practice) => &["https://sepolia-rollup.arbitrum.io/rpc"],
         // Solana JSON-RPC.
         (Solana, Mainnet) => &["https://api.mainnet-beta.solana.com"],
