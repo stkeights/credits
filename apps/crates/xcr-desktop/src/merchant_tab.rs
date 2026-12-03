@@ -56,6 +56,10 @@ pub struct MerchantUi {
     refund_amounts: Vec<(Hash32, String)>,
     reserves_source: String,
     reserves_entry: String,
+    /// Typed by the customer, never filled in from the entry: the check is only worth
+    /// something if these come from the customer's own records.
+    reserves_customer_id: String,
+    reserves_balance: String,
 }
 
 fn now_unix() -> u64 {
@@ -678,6 +682,54 @@ fn receipt_row(
 // Reserves
 // ---------------------------------------------------------------------------------------------
 
+/// What "Check reserves" sends, or what the button says while something is missing.
+///
+/// With an entry, the customer's id and the balance they expect are both required and come
+/// from what they typed. A balance of zero would agree with any entry, so it counts as missing.
+/// Without an entry only the report is checked, and nothing about the customer is sent.
+fn reserves_request(st: &MerchantUi) -> Result<MerchantAction, &'static str> {
+    let report = st.reserves_source.trim();
+    if report.is_empty() {
+        return Err("Add the report");
+    }
+    let entry = st.reserves_entry.trim();
+    if entry.is_empty() {
+        return Ok(MerchantAction::CheckReserves {
+            report: report.to_owned(),
+            entry: String::new(),
+            customer_id: String::new(),
+            expected_balance: None,
+        });
+    }
+    let customer_id = st.reserves_customer_id.trim();
+    if customer_id.is_empty() {
+        return Err("Enter your customer id");
+    }
+    let Some(expected) = parse_decimal_xcr(st.reserves_balance.trim()).filter(|a| !a.is_zero())
+    else {
+        return Err("Enter the balance you expect");
+    };
+    Ok(MerchantAction::CheckReserves {
+        report: report.to_owned(),
+        entry: entry.to_owned(),
+        customer_id: customer_id.to_owned(),
+        expected_balance: Some(expected),
+    })
+}
+
+/// What is wrong with the typed balance, shown under the field. Nothing while it is empty.
+fn reserves_balance_problem(typed: &str) -> Option<&'static str> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    match parse_decimal_xcr(typed) {
+        None => Some("Enter an amount like 5 or 2.50"),
+        Some(amount) if amount.is_zero() => Some("Enter a balance above zero"),
+        Some(_) => None,
+    }
+}
+
 fn reserves_card(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
@@ -690,7 +742,8 @@ fn reserves_card(
             RichText::new(
                 "An exchange that holds XCR for you can prove it holds at least what it owes \
                  every customer, without showing anyone's balance. Check its report, and with \
-                 your entry, that your own balance is counted.",
+                 your entry, your customer id and the balance you expect, that your own \
+                 balance is counted.",
             )
             .small()
             .color(pal.muted),
@@ -711,26 +764,42 @@ fn reserves_card(
                     &mut st.reserves_entry,
                     "xcrreserve1_…",
                 );
-                let ok = !st.reserves_source.trim().is_empty();
-                if primary_button(
-                    ui,
-                    pal,
-                    if ok {
-                        "Check reserves"
-                    } else {
-                        "Add the report"
-                    },
-                    ok,
-                )
-                .clicked()
-                {
-                    send(
-                        cmd_tx,
-                        MerchantAction::CheckReserves {
-                            report: st.reserves_source.trim().to_owned(),
-                            entry: st.reserves_entry.trim().to_owned(),
-                        },
+                if !st.reserves_entry.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "An entry alone doesn't show it was made for you. Type your \
+                             customer id exactly as the exchange has it (your account email or \
+                             number), and the balance you expect from your own records.",
+                        )
+                        .small()
+                        .color(pal.muted),
                     );
+                    field(
+                        ui,
+                        "Your customer id",
+                        &mut st.reserves_customer_id,
+                        "alice@example.com",
+                    );
+                    field(
+                        ui,
+                        "Balance you expect (XCR)",
+                        &mut st.reserves_balance,
+                        "2.50",
+                    );
+                    if let Some(problem) = reserves_balance_problem(&st.reserves_balance) {
+                        ui.label(RichText::new(problem).small().color(pal.red));
+                    }
+                }
+                let request = reserves_request(st);
+                let label = match &request {
+                    Ok(_) => "Check reserves",
+                    Err(missing) => missing,
+                };
+                if primary_button(ui, pal, label, request.is_ok()).clicked() {
+                    if let Ok(action) = request {
+                        send(cmd_tx, action);
+                    }
                 }
                 if let Some(c) = &snap.merchant.reserves {
                     ui.add_space(4.0);
@@ -772,4 +841,110 @@ fn reserves_card(
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod reserves_tests {
+    use super::*;
+
+    fn ui(report: &str, entry: &str, id: &str, balance: &str) -> MerchantUi {
+        MerchantUi {
+            reserves_source: report.to_owned(),
+            reserves_entry: entry.to_owned(),
+            reserves_customer_id: id.to_owned(),
+            reserves_balance: balance.to_owned(),
+            ..MerchantUi::default()
+        }
+    }
+
+    #[test]
+    fn an_entry_is_only_checked_with_the_customers_own_id_and_balance() {
+        let report = "http://exchange.example/api/reserves";
+        assert_eq!(
+            reserves_request(&ui("", "", "", "")).err(),
+            Some("Add the report")
+        );
+        assert_eq!(
+            reserves_request(&ui(report, "xcrreserve1_abc", "", "2.50")).err(),
+            Some("Enter your customer id")
+        );
+        for balance in ["", "0", "0.00", "abc", "-1"] {
+            assert_eq!(
+                reserves_request(&ui(report, "xcrreserve1_abc", "alice@example.com", balance))
+                    .err(),
+                Some("Enter the balance you expect"),
+                "balance {balance:?}"
+            );
+        }
+        match reserves_request(&ui(
+            report,
+            " xcrreserve1_abc ",
+            " alice@example.com ",
+            "2.50",
+        )) {
+            Ok(MerchantAction::CheckReserves {
+                report: r,
+                entry,
+                customer_id,
+                expected_balance,
+            }) => {
+                assert_eq!(r, report);
+                assert_eq!(entry, "xcrreserve1_abc");
+                assert_eq!(customer_id, "alice@example.com");
+                assert_eq!(expected_balance, parse_decimal_xcr("2.50"));
+                assert!(expected_balance.is_some());
+            }
+            _ => panic!("expected a reserves check"),
+        }
+    }
+
+    #[test]
+    fn a_report_alone_is_checked_without_sending_anything_about_the_customer() {
+        // An id and balance left over from an earlier check are not sent.
+        match reserves_request(&ui("report.txt", "  ", "alice@example.com", "2.50")) {
+            Ok(MerchantAction::CheckReserves {
+                entry,
+                customer_id,
+                expected_balance,
+                ..
+            }) => {
+                assert!(entry.is_empty());
+                assert!(customer_id.is_empty());
+                assert_eq!(expected_balance, None);
+            }
+            _ => panic!("expected a reserves check"),
+        }
+    }
+
+    #[test]
+    fn a_pasted_entry_never_fills_in_the_id_or_balance() {
+        let mut st = MerchantUi::default();
+        let mut send_to = format!("{RESERVES_ENTRY_PREFIX}abc");
+        take_code_from_send_box(&mut st, &mut send_to);
+        assert_eq!(st.reserves_entry, format!("{RESERVES_ENTRY_PREFIX}abc"));
+        assert!(st.reserves_customer_id.is_empty());
+        assert!(st.reserves_balance.is_empty());
+        assert_eq!(
+            reserves_request(&MerchantUi {
+                reserves_source: "report.txt".to_owned(),
+                ..st
+            })
+            .err(),
+            Some("Enter your customer id")
+        );
+    }
+
+    #[test]
+    fn the_balance_field_explains_what_is_wrong() {
+        assert_eq!(reserves_balance_problem(""), None);
+        assert_eq!(reserves_balance_problem("2.50"), None);
+        assert_eq!(
+            reserves_balance_problem("abc"),
+            Some("Enter an amount like 5 or 2.50")
+        );
+        assert_eq!(
+            reserves_balance_problem("0"),
+            Some("Enter a balance above zero")
+        );
+    }
 }
