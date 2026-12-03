@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Together: hold a payment for someone, pool money towards a goal, burn with a public
+//! receipt, and (on networks whose rules allow them, never mainnet) advisory polls.
+//!
+//! Everything that signs goes through the review sheet (`docs/DESIGN.md`).
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use egui::{RichText, Ui};
+use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
+
+use super::Review;
+use super::theme::{CAPTION, Palette, SUBHEAD};
+use super::widgets;
+use crate::core::controller::together::TogetherCommand;
+use crate::core::{Command, Controller, Network, Snapshot};
+
+mod burn;
+mod held;
+mod pledges;
+mod polls;
+
+use burn::burn;
+use held::held;
+use pledges::pledges;
+use polls::polls;
+
+const REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Section {
+    #[default]
+    Held,
+    Pledges,
+    Burn,
+    Polls,
+}
+
+/// Which field a Paste button fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteField {
+    Claim,
+    HeldTo,
+    PledgeFor,
+    JoinId,
+    Lookup,
+    Delegate,
+}
+
+pub struct State {
+    section: Section,
+    held_to: String,
+    held_amount: String,
+    held_days: u32,
+    claim: String,
+    pledge_title: String,
+    pledge_for: String,
+    pledge_goal: String,
+    pledge_days: u32,
+    join_id: String,
+    join_amount: String,
+    burn_token: Option<(Hash32, String)>,
+    burn_amount: String,
+    burn_memo: String,
+    burn_understood: bool,
+    lookup: String,
+    poll_title: String,
+    poll_topic: usize,
+    poll_value: String,
+    poll_days: u32,
+    delegate: String,
+    last_refresh: Option<(Instant, Network)>,
+    /// A Paste button was tapped; the runner fetches the clipboard for this field.
+    pub paste: Option<PasteField>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            section: Section::Held,
+            held_to: String::new(),
+            held_amount: String::new(),
+            held_days: 7,
+            claim: String::new(),
+            pledge_title: String::new(),
+            pledge_for: String::new(),
+            pledge_goal: String::new(),
+            pledge_days: 30,
+            join_id: String::new(),
+            join_amount: String::new(),
+            burn_token: None,
+            burn_amount: String::new(),
+            burn_memo: String::new(),
+            burn_understood: false,
+            lookup: String::new(),
+            poll_title: String::new(),
+            poll_topic: 0,
+            poll_value: String::from("0"),
+            poll_days: 7,
+            delegate: String::new(),
+            last_refresh: None,
+            paste: None,
+        }
+    }
+}
+
+impl State {
+    pub fn open(&mut self, section: Section) {
+        self.section = section;
+    }
+
+    pub fn deliver_paste(&mut self, f: PasteField, text: &str) {
+        let t = text.trim().to_owned();
+        match f {
+            PasteField::Claim => self.claim = t,
+            PasteField::HeldTo => self.held_to = t,
+            PasteField::PledgeFor => self.pledge_for = t,
+            PasteField::JoinId => self.join_id = t,
+            PasteField::Lookup => self.lookup = t,
+            PasteField::Delegate => self.delegate = t,
+        }
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn fee() -> Amount {
+    Amount::from_bits(MIN_BASE_FEE_BITS)
+}
+
+/// "in 3 days", "in 5 hours", "2 days ago".
+fn when(unix: u64, now: u64) -> String {
+    let (d, future) = if unix >= now {
+        (unix - now, true)
+    } else {
+        (now - unix, false)
+    };
+    let span = match d {
+        0..=89 => String::from("a minute"),
+        90..=5_399 => format!("{} minutes", d.div_ceil(60)),
+        5_400..=129_599 => format!("{} hours", d.div_ceil(3_600)),
+        _ => format!("{} days", d.div_ceil(86_400)),
+    };
+    if future {
+        format!("in {span}")
+    } else {
+        format!("{span} ago")
+    }
+}
+
+/// A full address in groups of four; anything else (an @handle) on one line.
+fn who(r: Review, label: &str, text: &str) -> Review {
+    let t = text.trim();
+    let hex = t.strip_prefix("xcr1_").unwrap_or(t);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        r.address(label, format!("xcr1_{hex}"))
+    } else {
+        r.line(label, t)
+    }
+}
+
+fn days_chip(ui: &mut Ui, pal: &Palette, id: &str, days: &mut u32, choices: &[u32]) {
+    let labels: Vec<String> = choices.iter().map(|d| format!("{d} days")).collect();
+    if let Some(i) = widgets::chip_picker(ui, pal, id, &format!("{days} days"), &labels) {
+        *days = choices[i];
+    }
+}
+
+fn paste_field(
+    ui: &mut Ui,
+    pal: &Palette,
+    label: &str,
+    text: &mut String,
+    hint: &str,
+    field: PasteField,
+    paste: &mut Option<PasteField>,
+) {
+    if widgets::field_with_action(ui, pal, label, text, hint, Some("Paste")).1 {
+        *paste = Some(field);
+    }
+}
+
+fn copy_line(ui: &mut Ui, pal: &Palette, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(SUBHEAD).color(pal.text_muted));
+        if widgets::pill(ui, pal, "Copy").clicked() {
+            ui.ctx().copy_text(value.to_owned());
+        }
+    });
+    ui.label(
+        RichText::new(value)
+            .size(CAPTION)
+            .monospace()
+            .color(pal.warning),
+    );
+}
+
+pub fn show(
+    ui: &mut Ui,
+    pal: &Palette,
+    snap: &Snapshot,
+    ctrl: &Controller,
+    st: &mut State,
+) -> Option<Review> {
+    let due = st
+        .last_refresh
+        .is_none_or(|(t, n)| t.elapsed() >= REFRESH_EVERY || n != snap.network);
+    if due {
+        st.last_refresh = Some((Instant::now(), snap.network));
+        ctrl.send(Command::Together(TogetherCommand::Refresh));
+    }
+    ui.ctx().request_repaint_after(REFRESH_EVERY);
+    let t = &snap.together;
+    // Polls exist only where the network's rules accept them. Mainnet never does.
+    if !t.polls_allowed && st.section == Section::Polls {
+        st.section = Section::Held;
+    }
+    let mut sections = vec![
+        (Section::Held, "Held"),
+        (Section::Pledges, "Pledges"),
+        (Section::Burn, "Burn"),
+    ];
+    if t.polls_allowed {
+        sections.push((Section::Polls, "Polls"));
+    }
+    widgets::segmented(ui, pal, &mut st.section, &sections);
+    if let Some(e) = &t.error {
+        widgets::error(ui, pal, &format!("Couldn't refresh everything: {e}"));
+    }
+    let now = now();
+    match st.section {
+        Section::Held => held(ui, pal, snap, ctrl, st, now),
+        Section::Pledges => pledges(ui, pal, snap, st, now),
+        Section::Burn => burn(ui, pal, snap, ctrl, st),
+        Section::Polls => polls(ui, pal, snap, st, now),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn when_reads_naturally() {
+        assert_eq!(when(1_000 + 86_400 * 3, 1_000), "in 3 days");
+        assert_eq!(when(1_000, 1_000 + 7_200), "2 hours ago");
+    }
+
+    #[test]
+    fn paste_lands_in_the_field_that_asked() {
+        let mut st = State::default();
+        st.deliver_paste(PasteField::Claim, "  abc ");
+        st.deliver_paste(PasteField::JoinId, "def");
+        assert_eq!(st.claim, "abc");
+        assert_eq!(st.join_id, "def");
+    }
+}
