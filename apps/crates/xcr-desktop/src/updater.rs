@@ -2,9 +2,10 @@
 
 //! Cryptographically Verified **In-Place Self-Updater (`updater.rs`)** for Credits Desktop.
 //!
-//! - **Pinned Release Key (`OFFICIAL_RELEASE_PUBKEY_HEX` + optional V3 Hybrid Commitment):**
-//!   Refuses any update manifest or binary that is not signed by the offline release keypair and
-//!   verified end-to-end via SHA-256 (`docs/QUANTUM_READINESS.md` item 15).
+//! - **Pinned Release Authority (`xcr_sdk::ReleaseAuthority::official`):** Refuses any update
+//!   manifest that lacks a valid classical signature or a valid quantum-safe signature under the
+//!   pinned release keys, and any binary whose SHA-256 the manifest doesn't sign
+//!   (`docs/QUANTUM_READINESS.md` item 15). The quantum-safe signature is never optional.
 //! - **Cross-OS Safety Guard:** Only stages or applies `windows_x86_64_url` PE `.exe` binaries
 //!   when compiled for `windows` + `x86_64`, preventing cross-OS self-bricking on macOS/Linux.
 //! - **Zero-UAC Silent Staging:** Downloads updates silently in the background (`CREATE_NO_WINDOW`)
@@ -16,30 +17,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use xcr_sdk::{DesktopUpdateManifest, decode_hex_32};
+use xcr_sdk::{DesktopUpdateManifest, ReleaseAuthority};
 
 include!(concat!(env!("OUT_DIR"), "/desktop_version_meta.rs"));
 pub const APP_GIT_SHA: &str = env!("XCR_DESKTOP_COMPUTED_GIT_SHA");
 pub const APP_FULL_VERSION: &str = env!("XCR_DESKTOP_FULL_VERSION");
-
-/// Hardcoded official Curve25519 release-signing public key (`5209f3b37291...`).
-/// Corresponding private seed is kept strictly offline.
-///
-/// It replaced `7c597663533b...` on 2026-11-30: that key came from a build whose seeds could be
-/// guessed (`docs/QUANTUM_READINESS.md` §3.4). The first release that pins this key is signed
-/// with the old one, so installed apps accept it; every later release is signed with this one.
-pub const OFFICIAL_RELEASE_PUBKEY_HEX: &str =
-    "5209f3b372912a03d185bfa8c0523bd38dc09d5c7b62a73574ae380fa0f79902";
-
-/// Optional pinned 32-byte `HybridSchnorr25519MlDsa65` key-bundle commitment (`64` hex chars) for
-/// V3 post-quantum manifest verification (`docs/QUANTUM_READINESS.md` item 15).
-///
-/// While `None` (prior to the hybrid release-key handover), `verify_manifest_signatures` requires
-/// a valid V1/V2 signature under [`OFFICIAL_RELEASE_PUBKEY_HEX`] AND, whenever a manifest carries
-/// V3 hybrid fields, also verifies the V3 hybrid Schnorr + ML-DSA-65 signature. Once set to
-/// `Some("<64-hex>")` in the handover release, every subsequent update MUST carry a valid V3
-/// hybrid signature matching that pinned commitment.
-pub const OFFICIAL_HYBRID_RELEASE_COMMITMENT_HEX: Option<&str> = None;
 
 pub const UPDATE_MANIFEST_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/xcr-org/xcr-desktop/desktop-binaries/desktop-update.manifest",
@@ -73,13 +55,15 @@ pub fn required_epoch_notice(required_by_epoch: Option<u64>) -> Option<String> {
     required_by_epoch.map(|epoch| format!("Required before epoch {epoch}"))
 }
 
-pub fn pinned_release_pubkey() -> [u8; 32] {
-    decode_hex_32(OFFICIAL_RELEASE_PUBKEY_HEX).expect("valid 64-hex pinned release public key")
-}
-
-pub fn pinned_hybrid_release_commitment() -> Option<[u8; 32]> {
-    OFFICIAL_HYBRID_RELEASE_COMMITMENT_HEX
-        .map(|h| decode_hex_32(h).expect("valid 64-hex pinned hybrid release commitment"))
+/// The release keys compiled into this app: the classical key and the quantum-safe key, both of
+/// which every update must be signed with. They are pinned once, in `xcr-sdk`, and shared with
+/// the node updater and `xcr-cli release-verify`.
+///
+/// The classical key replaced `7c597663533b...` on 2026-11-30: that key came from a build whose
+/// seeds could be guessed (`docs/QUANTUM_READINESS.md` §3.4). The private keys are kept strictly
+/// offline.
+pub fn pinned_release_authority() -> ReleaseAuthority {
+    ReleaseAuthority::official()
 }
 
 /// `true` on 64-bit desktop targets (`windows-x86_64`, `macos-aarch64`, `macos-x86_64`, `linux-x86_64`).
@@ -133,31 +117,12 @@ fn staged_binary_name() -> &'static str {
     }
 }
 
-/// Verifies a manifest against `classical_pk` (V1/V2, plus any present V3 signature) and, when
-/// `hybrid_commitment` is pinned, requires a valid V3 `HybridSchnorr25519MlDsa65` signature.
-pub fn verify_manifest_signatures(
-    manifest: &DesktopUpdateManifest,
-    classical_pk: &[u8; 32],
-    hybrid_commitment: Option<&[u8; 32]>,
-) -> bool {
-    if !manifest.verify_signature(classical_pk) {
-        return false;
-    }
-    if let Some(hc) = hybrid_commitment
-        && !manifest.verify_v3_hybrid(hc)
-    {
-        return false;
-    }
-    true
-}
-
 /// Evaluates all candidate manifest fetch results and selects the cryptographically verified
 /// manifest with the **highest `build_number > current_build`**.
 pub fn select_best_newer_manifest<I>(
     candidate_texts: I,
     current_build: u64,
-    classical_pk: &[u8; 32],
-    hybrid_commitment: Option<&[u8; 32]>,
+    authority: &ReleaseAuthority,
 ) -> Result<Option<DesktopUpdateManifest>, String>
 where
     I: IntoIterator<Item = Result<String, String>>,
@@ -178,7 +143,7 @@ where
             last_err = String::from("malformed update manifest");
             continue;
         };
-        if !verify_manifest_signatures(&manifest, classical_pk, hybrid_commitment) {
+        if !manifest.verify(authority) {
             last_err = String::from(
                 "SECURITY ALERT: rejected update manifest with invalid release signature",
             );
@@ -282,8 +247,7 @@ pub fn fetch_verified_newer_manifest(
     if !is_supported_self_update_target() {
         return Ok(None);
     }
-    let pk = pinned_release_pubkey();
-    let hybrid_comm = pinned_hybrid_release_commitment();
+    let authority = pinned_release_authority();
     let tmp_manifest = app_dir.join(".update_check.manifest.tmp");
     let mut results = Vec::with_capacity(MANIFEST_CANDIDATE_URLS.len());
 
@@ -297,7 +261,7 @@ pub fn fetch_verified_newer_manifest(
         }
         let _ = fs::remove_file(&tmp_manifest);
     }
-    let chosen = select_best_newer_manifest(results, APP_BUILD_NUMBER, &pk, hybrid_comm.as_ref())?;
+    let chosen = select_best_newer_manifest(results, APP_BUILD_NUMBER, &authority)?;
     Ok(chosen.filter(|m| {
         m.artifact_for_os_arch(env::consts::OS, env::consts::ARCH)
             .is_some()
@@ -315,10 +279,12 @@ pub fn download_and_verify_staged_binary(
             "binary self-updates are not supported on this OS/architecture",
         ));
     }
-    let pk = pinned_release_pubkey();
-    let hybrid_comm = pinned_hybrid_release_commitment();
-    if !verify_manifest_signatures(manifest, &pk, hybrid_comm.as_ref()) {
+    let authority = pinned_release_authority();
+    if !manifest.verify(&authority) {
         return Err(String::from("invalid manifest signature"));
+    }
+    if manifest.build_number <= APP_BUILD_NUMBER {
+        return Err(String::from("manifest is not newer than this app"));
     }
     let Some((download_url, _)) = manifest.artifact_for_os_arch(env::consts::OS, env::consts::ARCH)
     else {
@@ -344,8 +310,7 @@ pub fn download_and_verify_staged_binary(
     if !manifest.verify_downloaded_binary_for_os_arch(
         env::consts::OS,
         env::consts::ARCH,
-        &pk,
-        hybrid_comm.as_ref(),
+        &authority,
         &bytes,
     ) {
         let _ = fs::remove_file(&dl_tmp);
@@ -392,16 +357,15 @@ pub fn apply_staged_update_and_relaunch(
             "in-place self-update is not supported on this OS/architecture",
         ));
     }
-    let pk = pinned_release_pubkey();
-    let hybrid_comm = pinned_hybrid_release_commitment();
+    let authority = pinned_release_authority();
     let staged_path = app_dir.join(staged_binary_name());
     let bytes = fs::read(&staged_path).map_err(|e| format!("missing staged update: {e}"))?;
-    if !has_valid_native_executable_header(&bytes)
+    if manifest.build_number <= APP_BUILD_NUMBER
+        || !has_valid_native_executable_header(&bytes)
         || !manifest.verify_downloaded_binary_for_os_arch(
             env::consts::OS,
             env::consts::ARCH,
-            &pk,
-            hybrid_comm.as_ref(),
+            &authority,
             &bytes,
         )
     {
@@ -499,9 +463,14 @@ mod tests {
     use xcr_sdk::desktop_update::ReleaseProtocol;
 
     #[test]
-    fn pinned_release_pubkey_is_valid_64_hex_and_stale_v0_3_0_url_removed() {
-        let pk = pinned_release_pubkey();
-        assert_ne!(pk, [0u8; 32]);
+    fn pinned_release_authority_is_set_and_stale_v0_3_0_url_removed() {
+        let authority = pinned_release_authority();
+        assert_ne!(authority.classical_pubkey(), &[0u8; 32]);
+        assert_ne!(
+            authority.commitment(),
+            &[0u8; 32],
+            "pin xcr_sdk::OFFICIAL_RELEASE_AUTHORITY_KEY_HEX before shipping: no update verifies against the placeholder"
+        );
         for url in UPDATE_MANIFEST_URLS {
             assert!(
                 !url.contains("v0.3.0-testnet"),
@@ -525,33 +494,20 @@ mod tests {
         let url = "https://github.com/xcr-org/xcr-credits/releases/latest/download/xcr-desktop.exe";
         let exe = b"MZ\x90\x00-desktop-payload";
 
-        let (m_old, pk, hc) = DesktopUpdateManifest::sign_v3_hybrid(
-            &seed,
-            "0.4.115.aaaaaaa",
-            115,
-            url,
-            "older branch copy",
-            exe,
-            ReleaseProtocol::default(),
-        );
-        let (m_mid, _, _) = DesktopUpdateManifest::sign_v3_hybrid(
-            &seed,
-            "0.4.120.bbbbbbb",
-            120,
-            url,
-            "newer release",
-            exe,
-            ReleaseProtocol::default(),
-        );
-        let (m_newest, _, _) = DesktopUpdateManifest::sign_v3_hybrid(
-            &seed,
-            "0.4.125.ccccccc",
-            125,
-            url,
-            "newest release",
-            exe,
-            ReleaseProtocol::default(),
-        );
+        let sign = |version: &str, build: u64, notes: &str| {
+            DesktopUpdateManifest::sign_for_binary_with_protocol(
+                &seed,
+                version,
+                build,
+                url,
+                notes,
+                exe,
+                ReleaseProtocol::default(),
+            )
+        };
+        let (m_old, authority) = sign("0.4.115.aaaaaaa", 115, "older branch copy");
+        let (m_mid, _) = sign("0.4.120.bbbbbbb", 120, "newer release");
+        let (m_newest, _) = sign("0.4.125.ccccccc", 125, "newest release");
 
         // Regression test: URL #1 serves build 115 (<= current 118), URL #2 serves build 125.
         // Must NOT stop early at URL #1 with Ok(None)!
@@ -563,8 +519,7 @@ mod tests {
                 Ok(m_mid.to_manifest_text()),
             ],
             118,
-            &pk,
-            Some(&hc),
+            &authority,
         )
         .unwrap()
         .expect("should find build 125 on later candidate URL");
@@ -574,35 +529,39 @@ mod tests {
         let up_to_date = select_best_newer_manifest(
             [Err("404".into()), Ok(m_old.to_manifest_text())],
             118,
-            &pk,
-            Some(&hc),
+            &authority,
         )
         .unwrap();
         assert_eq!(up_to_date, None);
 
-        // Classical-only manifest is rejected when hybrid commitment is pinned:
-        let (m_classical_only, _) =
-            DesktopUpdateManifest::sign_for_binary(&seed, "0.4.130.ddddddd", 130, url, "v2", exe);
-        let err = select_best_newer_manifest(
-            [Ok(m_classical_only.to_manifest_text())],
-            118,
-            &pk,
-            Some(&hc),
-        )
-        .unwrap_err();
+        // A manifest signed by the classical key alone is rejected: here a newer build whose
+        // quantum-safe lines were stripped, as someone who had broken the classical key would
+        // serve it.
+        let (m_130, _) = sign("0.4.130.ddddddd", 130, "v2");
+        let classical_only: String = m_130
+            .to_manifest_text()
+            .lines()
+            .filter(|l| !l.starts_with("hybrid_commitment_v3=") && !l.starts_with("hybrid_sig_v3="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(DesktopUpdateManifest::from_manifest_text(&classical_only).is_some());
+        let err =
+            select_best_newer_manifest([Ok(classical_only.clone())], 118, &authority).unwrap_err();
         assert!(err.contains("SECURITY ALERT"), "{err}");
-        // Stale mirror with invalid/old-key signature does NOT block a valid newer mirror:
+        // So is one signed by the right classical key and someone else's quantum-safe key.
+        let mut m_foreign = DesktopUpdateManifest::from_manifest_text(&classical_only).unwrap();
+        m_foreign.attach_v3_hybrid(&[0x45; 32]);
+        let err = select_best_newer_manifest([Ok(m_foreign.to_manifest_text())], 118, &authority)
+            .unwrap_err();
+        assert!(err.contains("SECURITY ALERT"), "{err}");
+        // A mirror serving a rejected manifest does NOT block a valid newer mirror:
         let chosen_after_bad = select_best_newer_manifest(
-            [
-                Ok(m_classical_only.to_manifest_text()),
-                Ok(m_newest.to_manifest_text()),
-            ],
+            [Ok(classical_only), Ok(m_newest.to_manifest_text())],
             118,
-            &pk,
-            Some(&hc),
+            &authority,
         )
         .unwrap()
-        .expect("valid mirror must succeed even if an earlier mirror had an old signature");
+        .expect("valid mirror must succeed even if an earlier mirror was rejected");
         assert_eq!(chosen_after_bad.build_number, 125);
     }
 

@@ -61,9 +61,19 @@ $SigningWallet = if ($HandoverFromOldKey) { $OldKeyWallet } else { $CurrentKeyWa
 foreach ($w in @($CurrentKeyWallet, $SigningWallet)) {
     if (-not (Test-Path $w)) { throw "Missing offline release signing key at $w" }
 }
-$UpdaterSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "crates\xcr-desktop\src\updater.rs"))
-$PinnedKeyHex = [regex]::Match($UpdaterSrc, 'OFFICIAL_RELEASE_PUBKEY_HEX: &str =\s*"([0-9a-f]{64})"').Groups[1].Value
-if ($PinnedKeyHex -eq "") { throw "Couldn't find OFFICIAL_RELEASE_PUBKEY_HEX in updater.rs" }
+
+# Reads the two release keys out of `xcr-cli release-keygen` / `xcr-cli release-authority`:
+# the classical key (64 hex) and the quantum-safe key (66 hex).
+function Read-ReleaseKeys([string[]]$Lines) {
+    $Classical = ""
+    $QuantumSafe = ""
+    foreach ($Line in $Lines) {
+        if ($Line -match '^Release Signing PubKey\s*:\s*([0-9a-f]{64})\s*$') { $Classical = $Matches[1] }
+        if ($Line -match '^Quantum-Safe Key\s*:\s*([0-9a-f]{66})\s*$') { $QuantumSafe = $Matches[1] }
+    }
+    if ($Classical -eq "" -or $QuantumSafe -eq "") { throw "Couldn't read both release keys (is this xcr-cli older than the quantum-safe release authority?)" }
+    return @{ Classical = $Classical; QuantumSafe = $QuantumSafe }
+}
 
 $StageDir = Join-Path $RepoRoot "target\release\desktop-publish"
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
@@ -108,14 +118,25 @@ if ($SignGitHubRelease) {
 
 $ManifestPath = Join-Path $StageDir "desktop-update.manifest"
 
-# The release being shipped must pin the current key, or it could never be updated again.
-$CurrentKeyHex = ((& $CliExe release-keygen --wallet $CurrentKeyWallet) -join "") -replace '^.*:\s*', ''
+# The release being shipped must pin the current keys, or it could never be updated again. Both
+# are pinned in xcr-core (`crates/xcr-sdk/src/release_authority.rs`), which the app and this
+# xcr-cli are built from: the classical key and the quantum-safe key. An update is refused unless
+# it is signed with both.
+$PinnedKeys = Read-ReleaseKeys (& $CliExe release-authority)
+if ($LASTEXITCODE -ne 0) { throw "Couldn't read the pinned release authority" }
+$CurrentKeys = Read-ReleaseKeys (& $CliExe release-keygen --wallet $CurrentKeyWallet)
 if ($LASTEXITCODE -ne 0) { throw "Couldn't read the current release key" }
-if ($CurrentKeyHex.Trim() -ne $PinnedKeyHex) {
-    throw "updater.rs pins $PinnedKeyHex but release-signing-v2.wallet is $($CurrentKeyHex.Trim()); refusing to ship a build that pins the wrong key"
+if ($CurrentKeys.Classical -ne $PinnedKeys.Classical) {
+    throw "xcr-core pins classical key $($PinnedKeys.Classical) but release-signing-v2.wallet is $($CurrentKeys.Classical); refusing to ship a build that pins the wrong key"
+}
+if ($PinnedKeys.QuantumSafe.StartsWith("04") -and $CurrentKeys.QuantumSafe -ne $PinnedKeys.QuantumSafe) {
+    throw "xcr-core pins quantum-safe key $($PinnedKeys.QuantumSafe) but release-signing-v2.wallet is $($CurrentKeys.QuantumSafe); refusing to ship a build that pins the wrong key"
+}
+if ($PinnedKeys.QuantumSafe.StartsWith("05")) {
+    throw "xcr-core pins a k-of-n release policy. Sign with `xcr-cli release-sign --policy`, then `release-cosign` by k members and `release-combine`, and publish that manifest; this script signs as a single signer."
 }
 if ($HandoverFromOldKey) {
-    Write-Host "Handover release: signed with the old key, pins the new key $PinnedKeyHex" -ForegroundColor Yellow
+    Write-Host "Handover release: signed with the old key, pins the new key $($PinnedKeys.Classical)" -ForegroundColor Yellow
 }
 
 # release-sign signs the V1 digest and the V2 digest (all fields, protocol lines included) with
@@ -144,7 +165,19 @@ if (($EpochLines -join ",") -ne ($ExpectedEpochLines -join ",")) {
 if (-not ($ManifestLines | Where-Object { $_ -match '^schnorr_sig_v2=[0-9a-f]{128}$' })) {
     throw "Signed manifest has no V2 signature"
 }
+if (-not ($ManifestLines | Where-Object { $_ -match '^hybrid_sig_v3=[0-9a-f]+$' })) {
+    throw "Signed manifest has no quantum-safe V3 signature; apps would refuse it"
+}
 [System.IO.File]::WriteAllText($ManifestPath, $FormattedManifest)
+
+# Check the manifest and binary exactly as an installed app will: against the pinned release
+# authority, classical and quantum-safe signatures both. A handover release is signed with the
+# retired wallet for apps that still pin the old classical key and check nothing else, so there
+# is no current authority to check it against.
+if (-not $HandoverFromOldKey) {
+    & $CliExe release-verify $ManifestPath $PublishedExePath
+}
+if ((-not $HandoverFromOldKey) -and $LASTEXITCODE -ne 0) { throw "The signed manifest doesn't verify against the release authority; refusing to publish it" }
 
 if (-not $SignGitHubRelease) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "install-desktop.ps1")

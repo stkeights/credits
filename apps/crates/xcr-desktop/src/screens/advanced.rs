@@ -9,7 +9,7 @@ use xcr_ui::space;
 use crate::kit;
 use crate::nav::Screen;
 use crate::shell::Cx;
-use crate::updater::OFFICIAL_RELEASE_PUBKEY_HEX;
+use crate::updater::pinned_release_authority;
 
 #[derive(Default)]
 pub struct AdvancedUi;
@@ -28,11 +28,20 @@ fn details(ui: &mut egui::Ui, cx: &mut Cx) {
             kit::copy_field(ui, &th, "Full wallet id", &snap.full_address_hex, true);
             ui.add_space(space::XS);
         }
+        let authority = pinned_release_authority();
         kit::copy_field(
             ui,
             &th,
             "Pinned release key",
-            OFFICIAL_RELEASE_PUBKEY_HEX,
+            &authority.classical_pubkey_hex(),
+            true,
+        );
+        ui.add_space(space::XS);
+        kit::copy_field(
+            ui,
+            &th,
+            "Pinned quantum-safe release key",
+            &authority.authority_key_hex(),
             true,
         );
         ui.add_space(space::XS);
