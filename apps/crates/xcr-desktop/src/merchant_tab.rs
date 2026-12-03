@@ -796,10 +796,10 @@ fn reserves_card(
                     Ok(_) => "Check reserves",
                     Err(missing) => missing,
                 };
-                if primary_button(ui, pal, label, request.is_ok()).clicked() {
-                    if let Ok(action) = request {
-                        send(cmd_tx, action);
-                    }
+                if primary_button(ui, pal, label, request.is_ok()).clicked()
+                    && let Ok(action) = request
+                {
+                    send(cmd_tx, action);
                 }
                 if let Some(c) = &snap.merchant.reserves {
                     ui.add_space(4.0);
