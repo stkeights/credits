@@ -24,3 +24,4 @@ pub mod ledger;
 pub mod fee_check;
 pub mod rates;
 pub mod tax;
+pub mod scan;
