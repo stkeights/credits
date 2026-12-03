@@ -2,7 +2,10 @@
 
 //! Receipts, refunds and reserves under the Send tab: a shop sees a customer's travel-rule
 //! details and refunds only through the review sheet, and a reserves check shows its verdict.
+//! A customer checking their own entry is asked for their customer id and the balance they
+//! expect before anything is checked.
 
+use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use xcr_cli::merchant::{ReceiptRow, ReservesCheck};
@@ -10,6 +13,7 @@ use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{MerchantScreen, MobileApp};
+use xcr_sdk::reserves::ReservesError;
 use xcr_types::{Amount, Hash32};
 
 fn harness(snap: Snapshot, section: MerchantScreen) -> Harness<'static, MobileApp> {
@@ -82,6 +86,125 @@ fn a_reserves_check_shows_its_verdict() {
     let h = harness(snap, MerchantScreen::Reserves);
     assert!(
         h.query_all_by_label("Example Exchange holds at least what it owes its customers.")
+            .next()
+            .is_some()
+    );
+}
+
+/// Taps the `nth` Paste button on the screen and hands it `text`, as the phone's clipboard
+/// would.
+fn paste(h: &mut Harness<'static, MobileApp>, nth: usize, text: &str) {
+    h.query_all_by_label("Paste")
+        .nth(nth)
+        .expect("a Paste button")
+        .click();
+    h.run();
+    assert!(
+        h.state_mut().take_paste_request(),
+        "Paste asked for nothing"
+    );
+    h.state_mut().deliver_paste(text);
+    h.run();
+}
+
+/// Types into the `nth` input on the screen.
+fn type_into(h: &mut Harness<'static, MobileApp>, nth: usize, text: &str) {
+    let input = h
+        .query_all_by_role(Role::TextInput)
+        .nth(nth)
+        .expect("an input");
+    input.focus();
+    h.run();
+    h.query_all_by_role(Role::TextInput)
+        .nth(nth)
+        .expect("an input")
+        .type_text(text);
+    h.run();
+}
+
+#[test]
+fn checking_your_own_entry_asks_for_your_id_and_the_balance_you_expect() {
+    let mut h = harness(demo_snapshot(Appearance::Light), MerchantScreen::Reserves);
+    assert!(h.query_by_label("Add the exchange's report").is_some());
+    paste(&mut h, 0, "http://exchange.example/api/reserves");
+    // The report alone can be checked, and nothing about the customer is asked for.
+    assert!(h.query_by_label("Check reserves").is_some());
+    assert!(h.query_by_label("Your customer id").is_none());
+    assert!(h.query_by_label("Balance you expect").is_none());
+
+    // With an entry, the check waits for the customer's own id and balance. Neither is
+    // filled in for them.
+    paste(&mut h, 1, "xcrreserve1_01");
+    assert!(h.query_by_label("Check your own balance").is_some());
+    assert!(h.query_by_label("Your customer id").is_some());
+    assert!(h.query_by_label("Balance you expect").is_some());
+    assert!(h.query_by_label("Check reserves").is_none());
+    assert!(h.query_by_label("Enter your customer id").is_some());
+
+    type_into(&mut h, 2, "alice@example");
+    assert!(h.query_by_label("Enter the balance you expect").is_some());
+
+    // Zero would agree with any entry, so it doesn't count as a balance.
+    type_into(&mut h, 3, "0");
+    assert!(h.query_by_label("Enter a balance above zero").is_some());
+    assert!(h.query_by_label("Enter the balance you expect").is_some());
+
+    type_into(&mut h, 3, ".5");
+    assert!(h.query_by_label("Enter a balance above zero").is_none());
+    assert!(h.query_by_label("Check reserves").is_some());
+}
+
+fn failed_check(why: &ReservesError) -> Snapshot {
+    let mut snap = demo_snapshot(Appearance::Light);
+    snap.merchant.reserves = Some(ReservesCheck {
+        ok: false,
+        label: "Example Exchange".into(),
+        as_of_unix: 1_800_000_000,
+        entries: 8,
+        asset_total: Amount::ZERO,
+        asset_total_now: Amount::ZERO,
+        addresses: Vec::new(),
+        your_balance: None,
+        message: why.to_string(),
+    });
+    snap
+}
+
+#[test]
+fn an_entry_made_for_someone_else_is_said_plainly() {
+    let h = harness(
+        failed_check(&ReservesError::EntryForAnotherCustomer),
+        MerchantScreen::Reserves,
+    );
+    assert!(
+        h.query_all_by_label(
+            "That entry was made for a different customer id, not yours. Contact the shop, \
+             and don't rely on this report."
+        )
+        .next()
+        .is_some()
+    );
+}
+
+#[test]
+fn a_report_that_counts_less_than_you_are_owed_is_said_plainly() {
+    let h = harness(
+        failed_check(&ReservesError::EntryBalanceTooLow {
+            counted: Amount::from_credits(12).unwrap(),
+            expected: Amount::from_credits(40).unwrap(),
+        }),
+        MerchantScreen::Reserves,
+    );
+    // A long verdict reads as a heading and its detail.
+    assert!(
+        h.query_all_by_label(
+            "The report counts 12.00 XCR for you but you expected at least 40.00 XCR."
+        )
+        .next()
+        .is_some()
+    );
+    assert!(
+        h.query_all_by_label("Contact the shop, and don't rely on this report.")
             .next()
             .is_some()
     );
