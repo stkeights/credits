@@ -7,8 +7,8 @@ use xcr_cli::payments::PaymentsAction;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
-use super::{PasteField, State, act, now_unix};
-use crate::core::{Command, Controller, Snapshot};
+use super::{PasteField, State, act};
+use crate::core::{Command, Controller, Snapshot, now_secs};
 use crate::ui::Review;
 use crate::ui::theme::{Palette, SPACE_S};
 use crate::ui::widgets::{self, Tone};
@@ -120,7 +120,7 @@ fn pay_local_invoice(
         }
         return None;
     };
-    let now = now_unix();
+    let now = now_secs();
     widgets::kv(
         ui,
         pal,

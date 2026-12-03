@@ -14,7 +14,8 @@ use super::theme::Palette;
 use super::widgets::{self, Leading};
 use super::{Go, Route, TradeScreen, wallet_move};
 use crate::core::{
-    Activity, Command, Controller, Network, Snapshot, format_units, format_xcr_bits, xcr_parts,
+    Activity, Command, Controller, Network, Snapshot, format_units, format_xcr_bits, now_secs,
+    xcr_parts,
 };
 
 /// Rows of activity on Home; "See all" opens the rest.
@@ -237,7 +238,7 @@ fn needs_you(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, nav
     }
 
     // Held payments nobody claimed in time.
-    let now = now_unix();
+    let now = now_secs();
     let take_back = snap
         .together
         .held
@@ -308,7 +309,7 @@ pub fn activity(ui: &mut Ui, pal: &Palette, snap: &Snapshot, limit: usize, nav: 
             }
             return;
         }
-        let now = now_unix();
+        let now = now_secs();
         let mut day = None;
         for a in snap.activity.iter().take(limit) {
             let d = a.at_unix / 86_400;
@@ -335,12 +336,6 @@ pub fn activity(ui: &mut Ui, pal: &Palette, snap: &Snapshot, limit: usize, nav: 
             "Days and times are in UTC. The list keeps your last 40 events on this phone.",
         );
     }
-}
-
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// An activity line as a direction, words and a signed amount: "Sent 3 XCR to @maya" becomes

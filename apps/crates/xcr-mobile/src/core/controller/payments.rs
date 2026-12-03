@@ -5,17 +5,13 @@
 
 use super::Worker;
 use super::shared::{mutate, now_secs, read};
-use crate::core::net::Network;
 
 impl Worker {
     pub(super) fn payments(&self, action: xcr_cli::payments::PaymentsAction) {
         use xcr_cli::payments::{PaymentsCtx, run};
         let snap = read(&self.state);
         let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
-        let network = match snap.network {
-            Network::Testnet => "practice",
-            Network::Mainnet => "mainnet",
-        };
+        let network = snap.network.tag();
         let ctx = PaymentsCtx {
             seed,
             node: self.endpoint(),

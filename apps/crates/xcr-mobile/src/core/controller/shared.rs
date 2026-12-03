@@ -4,16 +4,17 @@
 //! snapshot accessors, toasts, the tax history and the node-reply helpers.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use xcr_cli::swaps::my_trade_pubkey_hex;
 use xcr_net::NodeRpcResponse;
 use xcr_sdk::{PocketBook, UnlockedSeed};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_types::{Address, Hash32};
 
 use super::Shared;
 use crate::core::net::Network;
 use crate::core::state::{Activity, Snapshot};
+pub(super) use crate::core::{fee, now_secs};
 
 /// The wallet's tax history ([`xcr_sdk::PocketBook`]): one per wallet and network, so practice
 /// coins never mix with real ones. Shared by the UI, the command thread and the poller.
@@ -28,10 +29,7 @@ impl Books {
         net: Network,
         f: impl FnOnce(&mut PocketBook) -> R,
     ) -> R {
-        let label = match net {
-            Network::Testnet => "practice",
-            Network::Mainnet => "mainnet",
-        };
+        let label = net.tag();
         let path = dir.join(format!("history-{}-{label}.dat", addr.short_hex()));
         let mut guard = self.0.lock().unwrap();
         if guard
@@ -88,16 +86,6 @@ pub(super) fn apply_identity(st: &mut Snapshot, unlocked: &UnlockedSeed) {
     st.trade_key_hex = my_trade_pubkey_hex(seed);
     st.seed_outdated = !xcr_sdk::is_current_seed(unlocked.master());
     st.locked = false;
-}
-
-pub(super) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-pub(super) fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
 }
 
 /// Collapses the `ContractReceipt` pattern every order book call returns into `Ok(message)` / `Err(why)`.

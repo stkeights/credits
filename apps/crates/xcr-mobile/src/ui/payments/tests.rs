@@ -6,10 +6,10 @@ use xcr_cli::payments::{IssuedKey, PaymentsAction};
 use xcr_sdk::Recipient;
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
+use super::Section;
 use super::covered_fees::CoverMode;
 use super::presigned::PreMode;
-use super::{Section, now_unix};
-use crate::core::{Command, Controller, Snapshot};
+use crate::core::{Command, Controller, Snapshot, now_secs};
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -88,7 +88,7 @@ fn covering_a_fee_reviews_the_payment_first() {
         shop,
         Amount::from_credits(3).unwrap(),
         "",
-        now_unix(),
+        now_secs(),
         [5; 32],
     )
     .unwrap();
@@ -178,7 +178,7 @@ fn scanning_a_dollar_invoice_opens_it_and_reviews_the_xcr_limit() {
         link: link.clone(),
         price_micros: 2_500_000,
         reporters: 5,
-        updated_unix: now_unix(),
+        updated_unix: now_secs(),
         xcr_due: Amount::from_credits(6).unwrap(),
         max_xcr: max,
     });

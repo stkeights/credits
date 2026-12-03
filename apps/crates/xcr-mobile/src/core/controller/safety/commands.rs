@@ -20,7 +20,6 @@ use super::{
     parse_and_combine_shamir_uris,
 };
 use crate::core::controller::{Worker, fee, mutate, network_error, now_secs, read, receipt};
-use crate::core::net::Network;
 use crate::core::state::{ShamirCombineOutcome, ShamirView};
 
 impl Worker {
@@ -174,10 +173,7 @@ impl Worker {
                 let snap = read(&self.state);
                 let data_dir = self.paths.data();
                 let ep = self.endpoint();
-                let net_tag = match snap.network {
-                    Network::Testnet => "practice",
-                    Network::Mainnet => "mainnet",
-                };
+                let net_tag = snap.network.tag();
                 let ctx = PaymentsCtx {
                     seed: Some(seed),
                     node: ep,

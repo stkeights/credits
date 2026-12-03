@@ -5,12 +5,12 @@
 //! down its words, move the money. The controller does the work.
 
 use egui::Ui;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_types::Amount;
 
 use super::backup::word_grid;
 use super::theme::{Palette, SPACE_S};
 use super::widgets::{self, Tone};
-use crate::core::{Command, Controller, Snapshot, WalletMove};
+use crate::core::{Command, Controller, Snapshot, WalletMove, fee};
 
 /// What the card remembers between frames.
 #[derive(Default)]
@@ -61,10 +61,6 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: 
             }
         }
     });
-}
-
-fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
 }
 
 fn start(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mut State) {

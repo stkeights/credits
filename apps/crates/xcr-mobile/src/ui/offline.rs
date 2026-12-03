@@ -6,7 +6,7 @@
 //! Everything that signs goes through the review sheet (`docs/DESIGN.md`). The logic is shared
 //! with Credits Desktop in `xcr_cli::offline`.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
 use xcr_cli::offline::{
@@ -21,7 +21,7 @@ use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S, SUBHEAD};
 use super::widgets::{self, Leading, Tone};
-use crate::core::{Command, Controller, Network, Snapshot};
+use crate::core::{Command, Controller, Network, Snapshot, now_secs};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 /// How long each QR code of a sequence stays on screen.
@@ -144,12 +144,6 @@ impl State {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn full(a: &Address) -> String {
     format!("xcr1_{}", hex_encode(a.as_bytes()))
 }
@@ -262,7 +256,7 @@ fn pay(
 ) -> Option<Review> {
     let mut review = None;
     let v = &snap.offline;
-    let now = now();
+    let now = now_secs();
 
     if let Some(code) = &v.outgoing {
         widgets::group_header(ui, pal, "Show this to their phone");

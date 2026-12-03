@@ -6,8 +6,6 @@
 //! Each flow is a short list of plain steps, and every step that moves money goes through
 //! the review sheet first.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use egui::{RichText, Ui};
 use xcr_cli::swaps::{
     EXTERNAL_RAILS, FIAT_OFFER_PREFIX, FIAT_RAILS, FiatStep, HtlcView, LocalFiatEscrow,
@@ -19,7 +17,7 @@ use xcr_types::{Amount, Hash32};
 use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S, SUBHEAD};
 use super::widgets::{self, Leading, Tone};
-use crate::core::{Command, Controller, Snapshot};
+use crate::core::{Command, Controller, Snapshot, now_secs};
 
 /// A field the platform clipboard can paste into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,12 +127,6 @@ fn time_left(secs: u64) -> String {
         },
         _ => format!("{} days", mins / 1_440),
     }
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn short_hex(h: &Hash32) -> String {
@@ -357,7 +349,7 @@ fn make_coin_offer(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) 
 
 fn my_swaps(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller) {
     let me = snap.address;
-    let now = now_unix();
+    let now = now_secs();
     let mine: Vec<&AtomicSwapOffer> = snap
         .swaps
         .offers

@@ -7,9 +7,9 @@ use xcr_cli::community::MAX_TITLE_BYTES;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
 
-use super::{PasteField, State, copy_line, fee, paste_field};
+use super::{PasteField, State, copy_line, paste_field};
 use crate::core::controller::together::TogetherCommand;
-use crate::core::{Command, Controller, Snapshot};
+use crate::core::{Command, Controller, Snapshot, fee};
 use crate::ui::Review;
 use crate::ui::theme::{Palette, SUBHEAD};
 use crate::ui::widgets::{self, Leading, Tone};

@@ -6,9 +6,9 @@ use egui::{RichText, Ui};
 use xcr_cli::community::{GroupPledgeView, MAX_TITLE_BYTES, PledgeOutcome, parse_id};
 use xcr_sdk::parse_decimal_xcr;
 
-use super::{PasteField, State, copy_line, days_chip, fee, paste_field, when, who};
+use super::{PasteField, State, copy_line, days_chip, paste_field, when, who};
 use crate::core::controller::together::{MAX_DAYS, TogetherCommand};
-use crate::core::{Command, Snapshot};
+use crate::core::{Command, Snapshot, fee};
 use crate::ui::Review;
 use crate::ui::theme::{CAPTION, Palette, SUBHEAD};
 use crate::ui::widgets::{self, Tone};

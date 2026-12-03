@@ -7,9 +7,9 @@ use xcr_cli::community::HeldStatus;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
 
-use super::{PasteField, State, copy_line, days_chip, fee, paste_field, when, who};
+use super::{PasteField, State, copy_line, days_chip, paste_field, when, who};
 use crate::core::controller::together::{MAX_DAYS, TogetherCommand};
-use crate::core::{Command, Controller, Snapshot};
+use crate::core::{Command, Controller, Snapshot, fee};
 use crate::ui::Review;
 use crate::ui::theme::{Palette, SUBHEAD};
 use crate::ui::widgets::{self, Leading, Tone};

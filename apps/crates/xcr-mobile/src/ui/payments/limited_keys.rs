@@ -7,8 +7,8 @@ use xcr_cli::payments::{IssuedKey, KeyStatus, PaymentsAction};
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
-use super::{PasteField, State, act, now_unix};
-use crate::core::{Command, Controller, Snapshot};
+use super::{PasteField, State, act};
+use crate::core::{Command, Controller, Snapshot, now_secs};
 use crate::ui::Review;
 use crate::ui::theme::{BODY, Palette, SPACE_S, SUBHEAD};
 use crate::ui::widgets::{self, Tone};
@@ -120,7 +120,7 @@ pub(super) fn limited_keys(
         .hero(format!("Up to {}", snap.show(limit)))
         .line("Name", name)
         .line("Lasts", dur_label)
-        .line("Ends", format_utc_minute(now_unix().saturating_add(secs)))
+        .line("Ends", format_utc_minute(now_secs().saturating_add(secs)))
         .line("Fee per payment", snap.show(fee))
         .line("Network", snap.network.label());
         r = if recipient.is_empty() {
@@ -139,7 +139,7 @@ pub(super) fn limited_keys(
         ui.add_space(SPACE_S);
         widgets::group_header(ui, pal, "Keys you've issued");
     }
-    let now = now_unix();
+    let now = now_secs();
     for k in &snap.payments.limited_keys {
         if let Some(r) = key_row(ui, pal, snap, k, now) {
             review = Some(r);

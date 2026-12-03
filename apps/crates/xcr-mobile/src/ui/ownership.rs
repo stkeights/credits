@@ -13,7 +13,7 @@ use xcr_types::Address;
 use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S};
 use super::widgets::{self, Leading, Tone};
-use crate::core::{Command, Controller, Network, Snapshot};
+use crate::core::{Command, Controller, Network, Snapshot, now_secs};
 
 /// How long a new endorsement stays in force, in days (`0` for no end date).
 const VALIDITY: [(u32, &str); 4] = [
@@ -64,12 +64,6 @@ fn who(a: &Address, me: &Address) -> String {
     } else {
         a.short_hex()
     }
-}
-
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn status(e: &EndorsementView, now: u64) -> (String, bool) {
@@ -170,7 +164,7 @@ fn deeds_card(
                 deed_details(ui, pal, snap, st, deed, history, review);
             }
             Some(LookupResult::Endorsement(e)) => {
-                let (s, good) = status(e, now_unix());
+                let (s, good) = status(e, now_secs());
                 widgets::kv(ui, pal, "Endorsement", RichText::new(&e.schema).strong());
                 widgets::kv(ui, pal, "Status", RichText::new(s).color(if good { pal.success } else { pal.danger }));
                 widgets::kv(ui, pal, "By", who(&e.endorser, &me));
@@ -359,7 +353,7 @@ fn endorsements_card(
 ) {
     let me = snap.address;
     let own = &snap.ownership;
-    let now = now_unix();
+    let now = now_secs();
     pal.card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         widgets::card_title(ui, pal, "About you");

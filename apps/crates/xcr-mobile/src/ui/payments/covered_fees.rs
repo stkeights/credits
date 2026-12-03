@@ -8,8 +8,8 @@ use xcr_cli::payments::PaymentsAction;
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
-use super::{PasteField, State, act, now_unix};
-use crate::core::{Command, Controller, Snapshot};
+use super::{PasteField, State, act};
+use crate::core::{Command, Controller, Snapshot, now_secs};
 use crate::ui::Review;
 use crate::ui::theme::{Palette, SPACE_S};
 use crate::ui::widgets::{self, Tone};
@@ -222,7 +222,7 @@ fn cover_someones_fee(
         st.paste = Some(PasteField::CoverCode);
     }
     let code = st.cover_code.trim().to_owned();
-    let req = (!code.is_empty()).then(|| xcr_cli::payments::read_fee_cover_code(&code, now_unix()));
+    let req = (!code.is_empty()).then(|| xcr_cli::payments::read_fee_cover_code(&code, now_secs()));
     if let Some(Err(e)) = &req {
         widgets::error(ui, pal, e);
     }

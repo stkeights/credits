@@ -8,16 +8,12 @@
 use xcr_cli::offline::{OfflineAction, OfflineCtx, load_on_chain, run};
 
 use super::{Worker, mutate, now_secs, read};
-use crate::core::net::Network;
 
 impl Worker {
     pub(super) fn offline(&self, action: OfflineAction) {
         let snap = read(&self.state);
         let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
-        let network = match snap.network {
-            Network::Testnet => "practice",
-            Network::Mainnet => "mainnet",
-        };
+        let network = snap.network.tag();
         let node = self.endpoint();
         let ctx = OfflineCtx {
             seed,

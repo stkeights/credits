@@ -8,9 +8,9 @@ use xcr_cli::community::{
     poll_topic_label,
 };
 
-use super::{PasteField, State, days_chip, fee, paste_field, when, who};
+use super::{PasteField, State, days_chip, paste_field, when, who};
 use crate::core::controller::together::TogetherCommand;
-use crate::core::{Command, Snapshot};
+use crate::core::{Command, Snapshot, fee};
 use crate::ui::Review;
 use crate::ui::theme::{CAPTION, Palette, SPACE_S, SUBHEAD};
 use crate::ui::widgets::{self, Tone};

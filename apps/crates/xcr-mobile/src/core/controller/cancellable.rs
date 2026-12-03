@@ -17,7 +17,6 @@ use xcr_cli::cancellable::{
 use xcr_types::{Address, Amount, Hash32};
 
 use super::{Shared, Worker, fee, mutate, network_error, read, toast};
-use crate::core::net::Network;
 
 /// What the send review and the pending list ask for. Amounts are parsed by the UI.
 #[derive(Debug)]
@@ -46,17 +45,10 @@ impl CancellableCommand {
     }
 }
 
-fn net_code(n: Network) -> &'static str {
-    match n {
-        Network::Testnet => "practice",
-        Network::Mainnet => "mainnet",
-    }
-}
-
 /// The wallet's cancellable-send book for the wallet and network in `state`.
 pub(super) fn book_path(dir: &Path, state: &Shared) -> PathBuf {
     let st = read(state);
-    cancellable_book_path(dir, &st.address, net_code(st.network))
+    cancellable_book_path(dir, &st.address, st.network.tag())
 }
 
 /// Re-reads pending sends for `me`, and tells the user when one became final or was

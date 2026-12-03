@@ -16,7 +16,6 @@ use xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS;
 use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 
 use crate::core::controller::{Shared, Worker, fee, mutate, now_secs, read, receipt};
-use crate::core::net::Network;
 use crate::core::storage::save_vault_for_network;
 
 /// Converts an on-chain [`VaultInfoWire`] RPC snapshot into a [`VaultState`].
@@ -179,10 +178,7 @@ impl Worker {
         let snap = read(&self.state);
         let data_dir = self.paths.data();
         let ep = self.endpoint();
-        let net_tag = match snap.network {
-            Network::Testnet => "practice",
-            Network::Mainnet => "mainnet",
-        };
+        let net_tag = snap.network.tag();
         let ctx = PaymentsCtx {
             seed: Some(seed),
             node: ep,

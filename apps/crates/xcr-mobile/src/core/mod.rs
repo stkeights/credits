@@ -30,6 +30,18 @@ pub const AUTO_LOCK_AFTER_SECS: u64 = 120;
 
 pub use xcr_types::group_thousands;
 
+/// Seconds since the Unix epoch, by this device's clock.
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The network's minimum fee, which every transaction the app signs pays.
+pub(crate) fn fee() -> xcr_types::Amount {
+    xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+}
+
 /// An XCR amount split for display; the format lives in `xcr_types::Amount::display_parts`.
 pub fn xcr_parts(bits: u64) -> (String, String) {
     xcr_types::Amount::from_bits(bits).display_parts()

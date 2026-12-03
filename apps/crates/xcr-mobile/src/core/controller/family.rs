@@ -17,10 +17,7 @@ impl Worker {
             seed: self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes()),
             node: self.endpoint(),
             dir: &self.paths.dir,
-            network: match network {
-                Network::Testnet => "practice",
-                Network::Mainnet => "mainnet",
-            },
+            network: network.tag(),
             now_unix: now_secs(),
         }
     }

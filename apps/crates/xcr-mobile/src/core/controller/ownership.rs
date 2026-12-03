@@ -5,17 +5,14 @@
 
 use xcr_cli::ownership_panel::{self, OwnershipCommand, OwnershipCtx};
 
-use super::{Network, Worker, mutate, now_secs, read, toast};
+use super::{Worker, mutate, now_secs, read, toast};
 
 impl Worker {
     pub(super) fn handle_ownership(&self, cmd: OwnershipCommand) {
         let Some(seed) = self.seed() else { return };
         let snap = read(&self.state);
         let key = (snap.address, snap.network);
-        let net = match snap.network {
-            Network::Testnet => "practice",
-            Network::Mainnet => "mainnet",
-        };
+        let net = snap.network.tag();
         let journal = self
             .paths
             .data()

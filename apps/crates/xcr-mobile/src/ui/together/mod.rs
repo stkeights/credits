@@ -5,16 +5,16 @@
 //!
 //! Everything that signs goes through the review sheet (`docs/DESIGN.md`).
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_types::Hash32;
 
 use super::Review;
 use super::theme::{CAPTION, Palette, SUBHEAD};
 use super::widgets;
 use crate::core::controller::together::TogetherCommand;
-use crate::core::{Command, Controller, Network, Snapshot};
+use crate::core::{Command, Controller, Network, Snapshot, now_secs};
 
 mod burn;
 mod held;
@@ -123,16 +123,6 @@ impl State {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
-}
-
 /// "in 3 days", "in 5 hours", "2 days ago".
 fn when(unix: u64, now: u64) -> String {
     let (d, future) = if unix >= now {
@@ -232,7 +222,7 @@ pub fn show(
     if let Some(e) = &t.error {
         widgets::error(ui, pal, &format!("Couldn't refresh everything: {e}"));
     }
-    let now = now();
+    let now = now_secs();
     match st.section {
         Section::Held => held(ui, pal, snap, ctrl, st, now),
         Section::Pledges => pledges(ui, pal, snap, st, now),

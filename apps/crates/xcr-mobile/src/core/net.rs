@@ -39,6 +39,15 @@ impl Network {
         }
     }
 
+    /// The network's name in wallet file names and in the `network` field of the shared
+    /// `xcr_cli` contexts.
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::Testnet => "practice",
+            Self::Mainnet => "mainnet",
+        }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::Testnet => "testnet",

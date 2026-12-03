@@ -93,13 +93,6 @@ pub fn network_profile(n: Network) -> NetworkProfile {
     }
 }
 
-fn net_code(n: Network) -> &'static str {
-    match n {
-        Network::Testnet => "practice",
-        Network::Mainnet => "mainnet",
-    }
-}
-
 fn deadline(days: u32) -> Result<u64, String> {
     if !(1..=MAX_DAYS).contains(&days) {
         return Err(format!("Pick between 1 and {MAX_DAYS} days."));
@@ -110,7 +103,7 @@ fn deadline(days: u32) -> Result<u64, String> {
 impl Worker {
     fn together_book(&self) -> std::path::PathBuf {
         let st = read(&self.state);
-        community_book_path(&self.paths.data(), &st.address, net_code(st.network))
+        community_book_path(&self.paths.data(), &st.address, st.network.tag())
     }
 
     fn refresh_together(&self, seed: &[u8; 32]) {

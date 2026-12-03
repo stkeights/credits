@@ -7,7 +7,7 @@
 //! cap and until an end date; sees what they spend; approves anything bigger; and changes or
 //! ends the pocket. Everything that signs goes through the review sheet (`docs/DESIGN.md`).
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
 use xcr_cli::family::{FamilyAction, PocketView};
@@ -16,12 +16,12 @@ use xcr_cli::payments::KeyStatus;
 use xcr_sdk::family_pockets::{FamilyJoinCode, key_fingerprint};
 use xcr_sdk::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, GuardianRecord};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_types::{Amount, Hash32};
 
 use super::Review;
 use super::theme::{CAPTION, Palette, SUBHEAD};
 use super::widgets::{self, Tone};
-use crate::core::{Command, Controller, Network, Snapshot};
+use crate::core::{Command, Controller, Network, Snapshot, fee, now_secs};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 
@@ -123,16 +123,6 @@ impl State {
             false
         }
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
 }
 
 fn money(snap: &Snapshot, a: Amount) -> String {
@@ -348,7 +338,7 @@ fn children(
     if !f.children.is_empty() {
         widgets::group_header(ui, pal, "Your children's pockets");
     }
-    let now = now();
+    let now = now_secs();
     for p in &f.children {
         let status = p.status(now);
         pal.card().show(ui, |ui| {
@@ -551,7 +541,7 @@ fn mine(
         return None;
     };
     let mut review = None;
-    let status = p.status(now());
+    let status = p.status(now_secs());
     pal.card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -812,7 +802,7 @@ pub fn guardian(
 
 fn guardian_review(snap: &Snapshot, record: Option<&GuardianRecord>) -> Review {
     let generation = GuardianRecord::next_generation(record);
-    let starts = GuardianRecord::start_time_for(record, now());
+    let starts = GuardianRecord::start_time_for(record, now_secs());
     let mut r = Review::new(
         "You're registering a fresh guardian key",
         "Register key",
