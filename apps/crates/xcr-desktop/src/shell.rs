@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Credits Desktop shell (`docs/DESIGN.md` §9): a grouped left sidebar (240 px, or 72 px
 //! of icons when collapsed), a top bar with search and the command palette (Ctrl+K), the
 //! network and sync pill, hide balances and lock, and the screen in the middle.

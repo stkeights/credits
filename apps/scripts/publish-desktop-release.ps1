@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # 1-Command Signed Release Publisher for Credits Desktop
 # Uses dot-separated artifact versioning (`<major>.<minor>.<build>.<short_sha>`, e.g. `0.4.113.fe2b71f`),
 # builds `xcr-desktop.exe`, signs `desktop-update.manifest` (`XCR_UPDATE_V1`) using your

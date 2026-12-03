@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cross-platform `wgpu` (`DirectX 12` / `Metal` / `Vulkan`) WGSL Compute Accelerator for
 //! consumer desktops (`100%` `#![forbid(unsafe_code)]`).
 //!

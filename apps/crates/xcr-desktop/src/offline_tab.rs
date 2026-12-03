@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! "Without a connection" on the Send & Receive tab: take a payment someone made offline, pay
 //! offline from money set aside, sign a payment for someone else to send, and pass on someone
 //! else's (`docs/OFFLINE.md`).

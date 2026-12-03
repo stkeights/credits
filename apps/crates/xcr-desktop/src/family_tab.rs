@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Family Pockets (on the Wallet tab) and the vault guardian key (on the Savings Vault tab).
 //!
 //! The wallet logic is shared with Credits Mobile (`xcr_cli::family`, `xcr_cli::guardian`).

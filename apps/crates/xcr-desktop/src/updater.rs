@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cryptographically Verified **In-Place Self-Updater (`updater.rs`)** for Credits Desktop.
 //!
 //! - **Pinned Release Key (`OFFICIAL_RELEASE_PUBKEY_HEX` + optional V3 Hybrid Commitment):**

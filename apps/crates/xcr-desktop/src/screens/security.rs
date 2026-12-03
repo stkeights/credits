@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Security and recovery: a checkup of what's done and what's left (never nagging), the
 //! recovery phrase, locking, moving away from an outdated wallet, and the home for family
 //! and recovery contacts.

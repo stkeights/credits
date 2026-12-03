@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The "Pending payments" card on Pay, and the cancel-window choice the send review offers.
 //!
 //! - Money on its way **to** this wallet that the sender can still cancel is shown apart from

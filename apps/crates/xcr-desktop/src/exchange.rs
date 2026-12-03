@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! **Credits Desktop exchange (`exchange.rs`)**: order book, liquidity pools and the Spread Bot.
 //!
 //! Combines four zero-custody Layer-1 trading engines under a single `⇄ Exchange` tab:

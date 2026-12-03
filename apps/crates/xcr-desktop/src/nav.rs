@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where things live in Credits Desktop (`docs/DESIGN.md` §7 and §9): the sidebar's screens
 //! and groups, each screen's sections, the names deep links use, and every destination and
 //! action the command palette can jump to.

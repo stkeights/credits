@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The sidebar's destinations (`docs/DESIGN.md` §7 and §9), one module each, plus first-run
 //! setup and unlock. Screens draw with `xcr_ui` components and [`crate::kit`]; anything that
 //! signs goes through [`crate::review`].

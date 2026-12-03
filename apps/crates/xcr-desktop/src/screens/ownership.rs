@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Ownership (`docs/DESIGN.md` §7): deeds and endorsements, the deposit filter (who may pay
 //! you), and proving to an exchange that this wallet is yours.
 

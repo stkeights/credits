@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The cross-chain swap panel. The swap logic itself (secrets, HTLCs, offers) is shared with
 //! the mobile app in [`xcr_cli::swaps`]; this file draws it, plus the desktop-only Bitcoin
 //! P2WSH builder and funding check.

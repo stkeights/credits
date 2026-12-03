@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The P2P fiat panel. The escrow logic (2-of-3 vaults, tickets, co-signatures, reputation)
 //! is shared with the mobile app in [`xcr_cli::swaps`]; this file only draws it.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Grow (`docs/DESIGN.md` §7): the 24-hour Safety Vault, pool liquidity, and on desktop what
 //! this computer has earned.
 

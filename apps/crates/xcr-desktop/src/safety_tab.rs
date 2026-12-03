@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Safeguards tab: 1-tap Legacy live-veto banner, payment alerts, contacts with check words
 //! (look-alike address protection), envelopes with monthly limits, duress PIN, on-chain Safety
 //! Vault (`VaultState` + WOTS+ Guardian emergency cancel), multi-recipient Heartbeat Legacy Split

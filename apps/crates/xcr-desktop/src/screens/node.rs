@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Node: which network this app follows, how it's connected, and the network's own figures.
 
 use eframe::egui;

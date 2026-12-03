@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Desktop building blocks on top of the shared design kit (`xcr-ui`).
 //!
 //! Screens are built from `xcr_ui` components (cards, buttons, rows, chips, banners). This module

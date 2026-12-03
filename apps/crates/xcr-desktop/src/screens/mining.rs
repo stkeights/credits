@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Mining and proving: earning on or off, how hard the processor works, the GPU's proving
 //! boost, what this computer has earned and when the next payout lands.
 

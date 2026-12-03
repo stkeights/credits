@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! **Converting payments in Credits Desktop.** Pay someone with one token while they receive
 //! exact XCR, or another token, converted through the order book in the same step.
 //!

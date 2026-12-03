@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Shared Desktop state models for Credits 4.0 On-Chain Safety Vaults, Heartbeat Legacy Split
 //! Plans, and Shamir `k`-of-`n` Guardian Share Backups.
 

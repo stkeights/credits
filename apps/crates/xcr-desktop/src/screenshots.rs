@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Credits Desktop drawn whole, from a sample wallet: every sidebar destination and the send
 //! review, at 1440×900 and 1024×768, light and dark (`docs/DESIGN.md` §9).
 //!

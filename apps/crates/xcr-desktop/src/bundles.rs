@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! **Bundles in Credits Desktop** (Trade, Swap: "Several trades at once"): up to 16 steps that all happen or
 //! none do. Pay several people and swap in one go, or chain a multi-step trade ("sell this
 //! token, buy that one, send some on").

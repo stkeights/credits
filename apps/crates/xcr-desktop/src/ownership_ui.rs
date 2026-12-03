@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Deeds and endorsements and the deposit filter, on the Ownership screen.
 //! Everything that signs goes through the review step (`crate::review`, `docs/DESIGN.md`).
 

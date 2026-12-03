@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The one review step every signing action goes through (`docs/DESIGN.md` §1.1).
 //!
 //! Panels don't send money-moving commands directly. They build a [`Review`] describing

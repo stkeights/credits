@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where Desktop sends wallet requests.
 //!
 //! Every wallet request (balances, payments, contract operations, history, the exchange, the

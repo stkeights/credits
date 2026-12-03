@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Settings: appearance, privacy of figures, updates, keyboard shortcuts and licences.
 
 use eframe::egui;

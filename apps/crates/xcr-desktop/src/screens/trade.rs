@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Trade (`docs/DESIGN.md` §7): Swap (best of pool and order book, and several trades at
 //! once), Orders (limit orders, the book, the spread bot and listing a token), Other coins
 //! (cross-chain swaps and their status) and Cash (bank-transfer trades, step by step).

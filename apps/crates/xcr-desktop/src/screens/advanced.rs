@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Advanced: the details behind the wallet (its full id, the pinned release key, where data
 //! lives).
 

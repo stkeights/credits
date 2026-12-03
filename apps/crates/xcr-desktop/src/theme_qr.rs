@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Desktop density for the shared Credits look (`xcr-ui`): theme metrics, the window icon,
 //! QR tiles and the kit-backed primary button.
 

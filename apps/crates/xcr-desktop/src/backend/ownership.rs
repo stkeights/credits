@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Deeds, endorsements and the deposit filter: the backend half. The panels live in
 //! `crate::ownership_ui`; they build a review and send an [`OwnershipCommand`] on confirm. The
 //! commands themselves are shared with Credits Mobile (`xcr_cli::ownership_panel`).

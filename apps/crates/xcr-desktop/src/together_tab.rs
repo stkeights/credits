@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Together tab: things people do with their money together.
 //!
 //! - **Held payments**: pay someone who may not have a wallet yet. They collect it with a claim

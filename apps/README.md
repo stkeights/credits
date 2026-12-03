@@ -30,4 +30,4 @@ cargo test --workspace
 
 ## License
 
-Licensed under **GNU AGPLv3-or-later** ([`LICENSE`](LICENSE)); brand usage is governed by [`TRADEMARK.md`](TRADEMARK.md).
+Licensed under **Apache-2.0** ([`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md)); brand usage is governed by [`TRADEMARK.md`](TRADEMARK.md).

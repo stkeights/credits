@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # 1-Click Installer for Credits Desktop (Wallet & Automatic Background Miner)
 # Builds or copies `xcr-desktop.exe` into `%LOCALAPPDATA%\Programs\Credits`
 # and creates Desktop & Start Menu shortcuts (with optional Start-on-Login).

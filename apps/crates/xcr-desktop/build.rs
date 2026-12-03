@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Resolves `xcr-desktop`'s monotonic `APP_BUILD_NUMBER`, `APP_GIT_SHA`, and `APP_FULL_VERSION`
 //! directly from `xcr-desktop`'s own workspace root (`BUILD_NUMBER` + `.git/HEAD`), so Desktop's
 //! self-updater version remains independent when `xcr-types` is linked from a pinned Git tag.

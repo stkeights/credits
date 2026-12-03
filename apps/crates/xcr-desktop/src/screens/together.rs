@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Together (`docs/DESIGN.md` §7): held payments, group pledges, polls and burn receipts. The
 //! cards themselves live in [`crate::together_tab`].
 

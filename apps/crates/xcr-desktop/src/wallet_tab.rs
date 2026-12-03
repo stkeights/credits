@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the wallet holds, and sending tokens other than XCR.
 //!
 //! - Portfolio maths for Home's stat tiles and holdings: XCR available, in the Safety Vault, in

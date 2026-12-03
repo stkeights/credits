@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Activity: everything this session saw come in and go out, and the tax export of the full
 //! encrypted history.
 

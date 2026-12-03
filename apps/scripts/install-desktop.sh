@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+
 # Credits Desktop installer for macOS (Apple Silicon & Intel) and Linux (x86_64).
 # Verifies HTTPS TLS 1.2+ transport and SHA-256 digest against SHA256SUMS.txt before installing.
 set -euo pipefail

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Pay (`docs/DESIGN.md` §7): Send (XCR, other tokens, drops, pending payments), Receive (QR,
 //! address, @handle, claiming), Request (invoices priced in dollars or euros, pay buttons) and
 //! More (pre-signed transfers on their payment lanes, limited keys, covered fees).

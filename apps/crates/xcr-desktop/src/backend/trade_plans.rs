@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Command handlers for converting payments and bundles.
 //!
 //! The review screens quote everything first (`crate::converting_pay`); by the time a command

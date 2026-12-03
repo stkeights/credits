@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cancellable sends in Credits Desktop: sending with a cancel window, cancelling, the list of
 //! pending payments in both directions, and the new-recipient threshold.
 //!

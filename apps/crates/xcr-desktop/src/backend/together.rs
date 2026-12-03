@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Together tab's commands: group pledges, polls, burn receipts and held payments.
 //!
 //! A child of `backend`, so it uses the backend's own helpers (the unlocked seed, toasts, the

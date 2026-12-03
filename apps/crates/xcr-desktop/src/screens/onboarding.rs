@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! First run (create or restore, save the phrase, start earning) and the unlock screen. Both
 //! sit centred on the canvas without the sidebar: there's nothing to navigate to yet.
 

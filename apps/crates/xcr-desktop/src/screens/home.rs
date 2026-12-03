@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Home (`docs/DESIGN.md` §9): stat tiles across the top (portfolio, available, in vault,
 //! earned), then activity and holdings on the left and what needs you, the market and the
 //! earnings chart on the right. One column under 1100 px.

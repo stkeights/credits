@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Non-blocking background node controller, `XCRENC01` keystore manager, and async RPC worker.
 
 use std::collections::{HashSet, VecDeque};
