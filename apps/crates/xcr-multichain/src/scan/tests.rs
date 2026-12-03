@@ -168,9 +168,9 @@ fn eip681_links() {
     );
     unsupported(&format!("ethereum:{EVM_ADDR}?value=1.5"));
     unsupported(&format!("ethereum:{EVM_ADDR}?value=1&value=2"));
-    unsupported(&format!(
-        "ethereum:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913@8453/transfer?uint256=1000000"
-    ));
+    unsupported(
+        "ethereum:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913@8453/transfer?uint256=1000000",
+    );
     let practice = classify(
         &format!("ethereum:{EVM_ADDR}@84532?value=1"),
         Network::Practice,

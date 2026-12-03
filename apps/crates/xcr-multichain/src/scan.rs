@@ -180,12 +180,12 @@ fn evm_link(rest: &str, network: Network) -> Scanned {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     };
-    let amount = |key: &str| -> Result<Option<u128>, Scanned> {
+    let amount = |key: &str| -> Result<Option<u128>, String> {
         match get(key) {
             None => Ok(None),
-            Some(v) => parse_exact_integer(v).map(Some).ok_or_else(|| {
-                Scanned::Unsupported("The amount in this link is not a valid amount.".into())
-            }),
+            Some(v) => parse_exact_integer(v)
+                .map(Some)
+                .ok_or_else(|| "The amount in this link is not a valid amount.".to_owned()),
         }
     };
     match function {
@@ -197,7 +197,7 @@ fn evm_link(rest: &str, network: Network) -> Scanned {
                 amount,
                 ..Default::default()
             }),
-            Err(e) => e,
+            Err(why) => Scanned::Unsupported(why),
         },
         Some("transfer") => {
             let token = ExternalAsset::ALL.into_iter().find(|a| {
@@ -222,7 +222,7 @@ fn evm_link(rest: &str, network: Network) -> Scanned {
                     amount,
                     ..Default::default()
                 }),
-                Err(e) => e,
+                Err(why) => Scanned::Unsupported(why),
             }
         }
         Some(_) => Scanned::Unsupported(
