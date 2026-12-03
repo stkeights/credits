@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the runner exchanges with the app around each frame: clipboard text, haptics,
+//! foreground state, the background colour and reduce-motion.
+
+use std::sync::Arc;
+
+use super::nav::PasteTo;
+use super::{MobileApp, theme};
+use crate::runner::Haptic;
+
+impl MobileApp {
+    /// The platform camera, for Scan. Without one the Scan buttons are hidden.
+    pub fn set_camera(&mut self, camera: Option<Arc<dyn crate::core::Camera>>) {
+        self.camera = camera;
+    }
+
+    /// True once after a Paste button was tapped; the runner then reads the clipboard and
+    /// calls [`Self::deliver_paste`].
+    pub fn take_paste_request(&mut self) -> bool {
+        if std::mem::take(&mut self.send.paste_requested) {
+            self.paste_into = PasteTo::Send;
+            return true;
+        }
+        if let Some(f) = self.trade.p2p.paste.take() {
+            self.paste_into = PasteTo::P2p(f);
+            return true;
+        }
+        if std::mem::take(&mut self.settings.paste_requested) {
+            self.paste_into = PasteTo::Challenge;
+            return true;
+        }
+        if let Some(f) = self.payments.paste.take() {
+            self.paste_into = PasteTo::Payments(f);
+            return true;
+        }
+        if std::mem::take(&mut self.ownership.paste_requested) {
+            self.paste_into = PasteTo::EndorsementProof;
+            return true;
+        }
+        if let Some(f) = self.together.paste.take() {
+            self.paste_into = PasteTo::Together(f);
+            return true;
+        }
+        if let Some(f) = self.merchant.paste.take() {
+            self.paste_into = PasteTo::Merchant(f);
+            return true;
+        }
+        if let Some(f) = self.offline.paste.take() {
+            self.paste_into = PasteTo::Offline(f);
+            return true;
+        }
+        if let Some(f) = self.family.paste.take() {
+            self.paste_into = PasteTo::Family(f);
+            return true;
+        }
+        if let Some(f) = self.safety.paste.take() {
+            self.paste_into = PasteTo::Safety(f);
+            return true;
+        }
+        false
+    }
+
+    /// Delivers clipboard text to whichever Paste button asked for it.
+    pub fn deliver_paste(&mut self, text: &str) {
+        match std::mem::replace(&mut self.paste_into, PasteTo::Send) {
+            PasteTo::P2p(f) => self.trade.p2p.deliver_paste(f, text),
+            PasteTo::Payments(f) => self.payments.deliver_paste(f, text),
+            PasteTo::Challenge => self.settings.deliver_challenge(text),
+            PasteTo::EndorsementProof => self.ownership.proof_input = text.trim().to_owned(),
+            PasteTo::Together(f) => self.together.deliver_paste(f, text),
+            PasteTo::Merchant(f) => self.merchant.deliver_paste(f, text),
+            PasteTo::Offline(f) => self.offline.deliver_paste(f, text),
+            PasteTo::Family(f) => self.family.deliver_paste(f, text),
+            PasteTo::Safety(f) => self.safety.deliver_paste(f, text),
+            PasteTo::Send => self.send.to = text.trim().to_owned(),
+        }
+    }
+
+    /// The haptic the app asks for this frame, if any; the runner plays it.
+    pub fn take_haptic(&mut self) -> Option<Haptic> {
+        self.haptic.take()
+    }
+
+    pub fn set_foreground(&self, fg: bool) {
+        self.ctrl.set_foreground(fg);
+    }
+
+    /// The colour behind everything, used to clear the surface.
+    pub fn background(&self, ctx: &egui::Context) -> egui::Color32 {
+        theme::palette(ctx).bg
+    }
+
+    /// Passes the system's reduce-motion setting on (the runner asks the platform).
+    pub fn set_reduce_motion(&self, ctx: &egui::Context, reduce: bool) {
+        theme::set_reduce_motion(ctx, reduce);
+    }
+}

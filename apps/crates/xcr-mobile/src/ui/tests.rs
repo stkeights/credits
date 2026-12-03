@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Every non-ASCII character in the UI must exist in the bundled fonts.
+
+/// Every non-ASCII character in the UI must exist in the fonts the app embeds, or it
+/// renders as an empty box on the phone.
+#[test]
+fn every_ui_glyph_is_in_the_bundled_fonts() {
+    let sources = [
+        include_str!("mod.rs"),
+        include_str!("chrome.rs"),
+        include_str!("nav.rs"),
+        include_str!("open.rs"),
+        include_str!("platform.rs"),
+        include_str!("shell.rs"),
+        include_str!("shell_tests.rs"),
+        include_str!("tests.rs"),
+        include_str!("backup.rs"),
+        include_str!("bundle.rs"),
+        include_str!("convert.rs"),
+        include_str!("grow.rs"),
+        include_str!("home.rs"),
+        include_str!("onboarding.rs"),
+        include_str!("ownership.rs"),
+        include_str!("p2p.rs"),
+        include_str!("pay.rs"),
+        include_str!("payments/mod.rs"),
+        include_str!("payments/covered_fees.rs"),
+        include_str!("payments/limited_keys.rs"),
+        include_str!("payments/local_currency.rs"),
+        include_str!("payments/pay_buttons.rs"),
+        include_str!("payments/presigned.rs"),
+        include_str!("payments/tests.rs"),
+        include_str!("receive.rs"),
+        include_str!("scan.rs"),
+        include_str!("send.rs"),
+        include_str!("settings.rs"),
+        include_str!("sheet.rs"),
+        include_str!("together/mod.rs"),
+        include_str!("together/burn.rs"),
+        include_str!("together/held.rs"),
+        include_str!("together/pledges.rs"),
+        include_str!("together/polls.rs"),
+        include_str!("../core/controller/together.rs"),
+        include_str!("trade.rs"),
+        include_str!("wallet_move.rs"),
+        include_str!("widgets.rs"),
+        include_str!("you.rs"),
+        include_str!("cancellable.rs"),
+        include_str!("../core/controller/cancellable.rs"),
+        include_str!("family.rs"),
+        include_str!("offline.rs"),
+        include_str!("../core/controller/offline.rs"),
+        include_str!("safety/mod.rs"),
+        include_str!("safety/alerts.rs"),
+        include_str!("safety/contacts.rs"),
+        include_str!("safety/duress.rs"),
+        include_str!("safety/envelopes.rs"),
+        include_str!("safety/legacy.rs"),
+        include_str!("safety/send.rs"),
+        include_str!("safety/shamir.rs"),
+        include_str!("safety/tests.rs"),
+        include_str!("safety/vault.rs"),
+        include_str!("../core/controller/safety.rs"),
+        include_str!("../core/controller/safety/commands.rs"),
+        include_str!("../core/controller/safety/duress.rs"),
+        include_str!("../core/controller/safety/tests.rs"),
+        include_str!("../core/controller/safety/vault.rs"),
+        include_str!("../core/controller/safety/view.rs"),
+        include_str!("merchant.rs"),
+        include_str!("../core/controller.rs"),
+        include_str!("../core/controller/command.rs"),
+        include_str!("../core/controller/dispatch.rs"),
+        include_str!("../core/controller/payments.rs"),
+        include_str!("../core/controller/poller.rs"),
+        include_str!("../core/controller/send.rs"),
+        include_str!("../core/controller/session.rs"),
+        include_str!("../core/controller/shared.rs"),
+        include_str!("../core/controller/swaps.rs"),
+        include_str!("../core/controller/wallet_move.rs"),
+        include_str!("../core/demo.rs"),
+        include_str!("../core/mod.rs"),
+        // Licence texts shown in Settings.
+        include_str!("../../assets/licences.txt"),
+        include_str!("../../assets/APACHE-2.0.txt"),
+    ];
+    let ctx = egui::Context::default();
+    xcr_ui::install_fonts(&ctx);
+    let _ = ctx.run(Default::default(), |_| {});
+    let font = egui::FontId::proportional(16.0);
+    let mut missing: Vec<char> = sources
+        .iter()
+        .copied()
+        .chain(xcr_sdk::SDK_UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
+        .chain(xcr_cli::CLI_UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
+        .flat_map(|s| {
+            s.lines()
+                // Doc comments never reach the screen.
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(str::chars)
+                .collect::<Vec<_>>()
+        })
+        .filter(|c| !c.is_ascii() && *c != '\u{200d}')
+        .filter(|c| !ctx.fonts(|f| f.has_glyph(&font, *c)))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    assert!(
+        missing.is_empty(),
+        "glyphs missing from the embedded fonts: {missing:?}"
+    );
+}

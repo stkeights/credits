@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests of the shell: scanning, the tab bar, Back, and hold-to-confirm.
+
+use egui::{Id, Pos2};
+
+use super::MobileApp;
+use super::chrome::TAB_BAR_HEIGHT;
+use super::nav::{Route, Tab};
+use crate::core::{Appearance, Controller};
+use crate::runner::Insets;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+use crate::core::StillCamera;
+use crate::core::demo::demo_snapshot;
+
+const LINK: &str = "xcr:@maya.xcr?chips=2500&memo=Lunch";
+const SIZE: egui::Vec2 = egui::vec2(393.0, 852.0);
+
+/// A harness whose frames see the system Back gesture when the test asks for it.
+fn harness(app: MobileApp) -> Harness<'static, MobileApp> {
+    Harness::builder().with_size(SIZE).build_state(
+        |ctx, app: &mut MobileApp| {
+            let back = ctx.data_mut(|d| d.remove_temp::<bool>(Id::new("test-back")));
+            app.ui(ctx, Insets::default(), back.unwrap_or(false));
+        },
+        app,
+    )
+}
+
+fn back(h: &mut Harness<'static, MobileApp>) {
+    h.ctx
+        .data_mut(|d| d.insert_temp(Id::new("test-back"), true));
+    h.run_steps(2);
+}
+
+fn pointer(h: &mut Harness<'static, MobileApp>, pos: Pos2, pressed: bool) {
+    h.input_mut().events.push(egui::Event::PointerMoved(pos));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    });
+}
+
+fn demo_app() -> MobileApp {
+    let ctx = egui::Context::default();
+    MobileApp::new(&ctx, Controller::offline(demo_snapshot(Appearance::Light)))
+}
+
+#[test]
+fn scanning_a_payment_link_fills_in_the_send_screen() {
+    let mut app = demo_app();
+    app.set_camera(Some(Arc::new(StillCamera::showing_qr(LINK).unwrap())));
+    let mut h = harness(app);
+    h.state_mut().open_send();
+    h.run_steps(2);
+    h.get_by_label("Scan QR code").click();
+    let start = Instant::now();
+    while h.state().send.to.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "nothing scanned");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().send.to, LINK);
+    assert!(!h.state().scan.is_open(), "scanner stayed open");
+    assert_eq!(h.state().tab(), Tab::Pay);
+    // The link's amount and note are filled in too.
+    assert_eq!(h.state().send.amount, "25");
+    assert_eq!(h.state().send.memo, "Lunch");
+}
+
+#[test]
+fn scan_in_the_home_header_opens_the_scanner() {
+    let mut app = demo_app();
+    app.set_camera(Some(Arc::new(StillCamera::showing_qr(LINK).unwrap())));
+    let mut h = harness(app);
+    h.run_steps(2);
+    // The header's Scan comes first; the balance card's quick action is the second.
+    let scans: Vec<_> = h.query_all_by_label("Scan").collect();
+    assert_eq!(scans.len(), 2, "Scan in the header and on the balance card");
+    scans[0].click();
+    h.run_steps(2);
+    assert!(h.state().scan.is_open());
+    back(&mut h);
+    assert!(!h.state().scan.is_open(), "Back left the scanner open");
+}
+
+#[test]
+fn without_a_camera_there_is_no_scan_button() {
+    let mut app = demo_app();
+    app.open_send();
+    let mut h = harness(app);
+    h.run_steps(2);
+    assert!(h.query_by_label("Scan QR code").is_none());
+    h.state_mut().set_tab(Tab::Home);
+    h.run_steps(2);
+    assert!(h.query_by_label("Scan").is_none());
+}
+
+#[test]
+fn the_tab_bar_switches_destinations() {
+    let mut h = harness(demo_app());
+    h.run_steps(2);
+    let slot = SIZE.x / Tab::ALL.len() as f32;
+    for (i, tab) in Tab::ALL.iter().enumerate().rev() {
+        let pos = Pos2::new(slot * (i as f32 + 0.5), SIZE.y - TAB_BAR_HEIGHT / 2.0);
+        pointer(&mut h, pos, true);
+        h.step();
+        pointer(&mut h, pos, false);
+        h.run_steps(2);
+        assert_eq!(h.state().tab(), *tab);
+    }
+}
+
+#[test]
+fn back_closes_the_sheet_then_pops_the_screen_then_goes_home() {
+    let mut app = demo_app();
+    app.open(Route::Security);
+    app.show_sample_review();
+    let mut h = harness(app);
+    h.run_steps(2);
+    assert!(h.state().review.is_some());
+    back(&mut h);
+    assert!(h.state().review.is_none(), "sheet still open");
+    assert_eq!(h.state().route(), Some(Route::Security));
+    back(&mut h);
+    assert_eq!(h.state().route(), None);
+    assert_eq!(h.state().tab(), Tab::You);
+    back(&mut h);
+    assert_eq!(h.state().tab(), Tab::Home);
+}
+
+#[test]
+fn a_tap_on_confirm_does_not_sign_but_holding_does() {
+    let mut h = harness(demo_app());
+    h.state_mut().show_sample_review();
+    h.run_steps(4);
+    let label = h.state().review.as_ref().unwrap().confirm.clone();
+    let b = h.get_by_label(&label).raw_bounds().expect("bounds");
+    let c = Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+    // A quick tap: pressed and released at once.
+    pointer(&mut h, c, true);
+    h.step();
+    pointer(&mut h, c, false);
+    h.run_steps(2);
+    assert!(h.state().review.is_some(), "a tap signed");
+    // Held long enough: confirmed.
+    pointer(&mut h, c, true);
+    let start = Instant::now();
+    while h.state().review.is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "holding never confirmed"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}

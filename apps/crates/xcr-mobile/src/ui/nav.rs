@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where the app can be: the five tabs, the screens pushed over them, and what a screen can
+//! ask the shell to open.
+
+use xcr_ui::Icon;
+
+use super::{family, merchant, offline, p2p, payments, safety, together};
+
+/// A screen inside the Trade tab, for deep links and screenshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TradeScreen {
+    /// Best-price swap of tokens on Credits.
+    Swap,
+    /// Limit orders, the live book and your open orders.
+    Orders,
+    /// Several steps, all or nothing.
+    Bundle,
+    CoinOffers,
+    MakeCoinOffer,
+    MySwaps,
+    BuyForCash,
+    SellForCash,
+    CashTrades,
+}
+
+/// The five destinations in the bottom bar (`docs/DESIGN.md` §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Home,
+    Pay,
+    Trade,
+    Grow,
+    You,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 5] = [Tab::Home, Tab::Pay, Tab::Trade, Tab::Grow, Tab::You];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Home => "Home",
+            Tab::Pay => "Pay",
+            Tab::Trade => "Trade",
+            Tab::Grow => "Grow",
+            Tab::You => "You",
+        }
+    }
+
+    pub(super) fn icon(self) -> Icon {
+        match self {
+            Tab::Home => Icon::Home,
+            Tab::Pay => Icon::Pay,
+            Tab::Trade => Icon::Trade,
+            Tab::Grow => Icon::Grow,
+            Tab::You => Icon::You,
+        }
+    }
+}
+
+/// A screen pushed over a tab. Back pops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// All recent activity, grouped by day.
+    Activity,
+    /// Writing down the recovery phrase, then checking it by choosing words.
+    Backup,
+    /// One of the "More ways to pay" (which one is in the payments state).
+    Payments,
+    /// Your `@handle`.
+    Handle,
+    /// Held payments, group pledges, burn receipts and polls.
+    Together,
+    /// Deeds, endorsements and the deposit filter.
+    Ownership,
+    /// Family pockets and guardian keys: a home for them, not yet filled.
+    Family,
+    /// The security checkup, lock and recovery phrase.
+    Security,
+    /// Network, sync and connection status.
+    Connectivity,
+    /// Appearance, hide balances, network.
+    Settings,
+    /// Open-source licences.
+    Licences,
+    /// Proving ownership to an exchange, tax records, the public address.
+    Advanced,
+    /// Paying and getting paid with no internet, and sending through someone else's connection.
+    Offline,
+    /// Receipts, refunds and exchange reserves: the merchant tools.
+    Merchant,
+}
+
+impl Route {
+    pub(super) fn tab(self) -> Tab {
+        match self {
+            Route::Activity | Route::Backup => Tab::Home,
+            Route::Payments | Route::Handle | Route::Offline | Route::Merchant => Tab::Pay,
+            _ => Tab::You,
+        }
+    }
+}
+
+/// Where a screen asked to go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Go {
+    Tab(Tab),
+    Push(Route),
+    Send,
+    Receive,
+    Swap,
+    Scan,
+    Payments(payments::Section),
+    Trade(TradeScreen),
+    /// Grow, on the Safety Vault.
+    Vault,
+}
+
+/// Which Paste button asked for the clipboard.
+pub(super) enum PasteTo {
+    Send,
+    P2p(p2p::PasteField),
+    Challenge,
+    Payments(payments::PasteField),
+    EndorsementProof,
+    Together(together::PasteField),
+    Merchant(merchant::PasteField),
+    Offline(offline::PasteField),
+    Family(family::PasteField),
+    Safety(safety::PasteField),
+}

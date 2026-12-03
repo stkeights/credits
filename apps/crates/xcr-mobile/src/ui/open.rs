@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Opening a tab, screen or section from outside: deep links, the platform shells and
+//! screenshots.
+
+use super::family::Section as FamilySection;
+use super::merchant::Section as MerchantScreen;
+use super::nav::{Route, Tab, TradeScreen};
+use super::offline::Section as OfflineSection;
+use super::safety::Section as SafeguardsSection;
+use super::together::Section as TogetherSection;
+use super::{MobileApp, pay, payments, send};
+
+impl MobileApp {
+    /// The tab showing (under any pushed screens).
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// The pushed screen showing, if any.
+    pub fn route(&self) -> Option<Route> {
+        self.stack.last().copied()
+    }
+
+    /// Switches tab and clears pushed screens, e.g. for screenshots or deep links.
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.stack.clear();
+    }
+
+    /// Opens a screen over its tab, e.g. for screenshots or deep links.
+    pub fn open(&mut self, route: Route) {
+        self.tab = route.tab();
+        self.stack.clear();
+        self.stack.push(route);
+    }
+
+    /// Opens Grow on the Safety Vault.
+    pub fn open_vault(&mut self) {
+        self.set_tab(Tab::Grow);
+        self.grow.open_vault();
+    }
+
+    /// Opens Pay on Send.
+    pub fn open_send(&mut self) {
+        self.set_tab(Tab::Pay);
+        self.pay.mode = pay::Mode::Send;
+    }
+
+    /// Opens Pay on Receive.
+    pub fn open_receive(&mut self) {
+        self.set_tab(Tab::Pay);
+        self.pay.mode = pay::Mode::Receive;
+    }
+
+    /// Opens one of "More ways to pay" under Pay, e.g. for screenshots.
+    pub fn open_payments(&mut self, section: payments::Section) {
+        self.payments.section = section;
+        if section == payments::Section::Closed {
+            self.open_send();
+        } else {
+            self.open(Route::Payments);
+        }
+    }
+
+    /// Opens a section of Family and recovery, e.g. for screenshots or deep links.
+    pub fn open_family(&mut self, section: FamilySection) {
+        self.open(Route::Family);
+        self.family.section = section;
+    }
+
+    /// Opens a part of the merchant tools under Pay, e.g. for screenshots.
+    pub fn open_merchant(&mut self, section: MerchantScreen) {
+        self.open(Route::Merchant);
+        self.merchant.section = section;
+    }
+
+    /// Opens a section of Offline under Pay, e.g. for screenshots or deep links.
+    pub fn open_offline(&mut self, section: OfflineSection) {
+        self.open(Route::Offline);
+        self.offline.open(section);
+    }
+
+    /// Opens a section of the safeguards under Security, e.g. for screenshots.
+    pub fn open_safeguards(&mut self, section: SafeguardsSection) {
+        self.open(Route::Security);
+        self.safety.section = section;
+    }
+
+    /// Opens a section of Together, e.g. for screenshots or deep links.
+    pub fn open_together(&mut self, section: TogetherSection) {
+        self.open(Route::Together);
+        self.together.open(section);
+    }
+
+    /// Opens the QR scanner, as Scan does. What it reads goes to Send.
+    pub fn open_scanner(&mut self, ctx: &egui::Context) {
+        if let Some(cam) = &self.camera {
+            self.scan.open(ctx, cam);
+        }
+    }
+
+    /// Opens a screen in the Trade tab.
+    pub fn open_trade(&mut self, screen: TradeScreen) {
+        self.set_tab(Tab::Trade);
+        self.trade.open(screen);
+    }
+
+    /// Opens Advanced with "Prove you own this wallet" expanded and `challenge` filled in, e.g.
+    /// for screenshots or an exchange's deep link.
+    pub fn open_ownership_proof(&mut self, challenge: &str) {
+        self.open(Route::Advanced);
+        self.settings.open_proof(challenge);
+    }
+
+    /// Opens "Open-source licences", e.g. for screenshots.
+    pub fn open_licences(&mut self) {
+        self.open(Route::Licences);
+        self.settings.open_licences();
+    }
+
+    /// Opens a sample send review, for screenshots of the confirmation sheet.
+    pub fn show_sample_review(&mut self) {
+        let snap = self.ctrl.snapshot();
+        self.review = Some(send::sample_review(&snap));
+    }
+
+    /// A review of a first, large payment to a new @handle, with its cancel window on.
+    pub fn show_sample_cancellable_review(&mut self) {
+        let snap = self.ctrl.snapshot();
+        self.review = Some(send::sample_cancellable_review(&snap));
+    }
+}
