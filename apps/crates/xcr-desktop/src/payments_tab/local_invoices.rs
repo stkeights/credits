@@ -18,7 +18,7 @@ use crate::{kit, review};
 use super::view::{PaymentsUi, force_open, network_label, now_unix, send};
 
 /// Currencies offered when making an invoice.
-const INVOICE_CURRENCIES: [&str; 2] = ["USD", "EUR"];
+const INVOICE_CURRENCIES: [&str; 6] = ["USD", "EUR", "AUD", "GBP", "NZD", "CAD"];
 
 pub(super) fn local_currency_card(
     ui: &mut egui::Ui,
