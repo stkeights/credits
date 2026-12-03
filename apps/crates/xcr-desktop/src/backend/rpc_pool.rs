@@ -57,40 +57,60 @@ impl PollerRpcPool {
         fallback: SocketAddr,
         req: &NodeRpcRequest,
     ) -> io::Result<NodeRpcResponse> {
-        let p_timeout = if primary.ip().is_loopback() {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(850)
-        };
-        match Self::call_slot(&mut self.primary_chan, primary, req, p_timeout) {
-            Ok(resp) => Ok(resp),
-            Err(e) if primary == fallback => Err(e),
-            Err(_) => Self::call_slot(
-                &mut self.fallback_chan,
-                fallback,
-                req,
-                Duration::from_millis(900),
-            ),
-        }
+        prefer_primary(primary, fallback, |node, target, timeout| {
+            let slot = match node {
+                Node::Primary => &mut self.primary_chan,
+                Node::Fallback => &mut self.fallback_chan,
+            };
+            Self::call_slot(slot, target, req, timeout)
+        })
     }
 }
 
-/// Queries `primary` first (`200ms` timeout when loopback, `850ms` otherwise) before falling back to `fallback`.
+/// How long `primary` gets to answer when it is on this machine.
+const LOOPBACK_PRIMARY_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long `primary` gets to answer when it is somewhere else.
+const REMOTE_PRIMARY_TIMEOUT: Duration = Duration::from_millis(850);
+/// How long `fallback` gets to answer.
+const FALLBACK_TIMEOUT: Duration = Duration::from_millis(900);
+
+/// Which of the two nodes a call goes to.
+#[derive(Clone, Copy)]
+enum Node {
+    Primary,
+    Fallback,
+}
+
+/// The policy every "own node first" call follows: `call` is tried on `primary` (`200ms` timeout
+/// when loopback, `850ms` otherwise) and, if that fails, on `fallback` (`900ms`). When both are
+/// the same node it is asked once and its error is returned.
+fn prefer_primary(
+    primary: SocketAddr,
+    fallback: SocketAddr,
+    mut call: impl FnMut(Node, SocketAddr, Duration) -> io::Result<NodeRpcResponse>,
+) -> io::Result<NodeRpcResponse> {
+    let p_timeout = if primary.ip().is_loopback() {
+        LOOPBACK_PRIMARY_TIMEOUT
+    } else {
+        REMOTE_PRIMARY_TIMEOUT
+    };
+    match call(Node::Primary, primary, p_timeout) {
+        Ok(resp) => Ok(resp),
+        Err(e) if primary == fallback => Err(e),
+        Err(_) => call(Node::Fallback, fallback, FALLBACK_TIMEOUT),
+    }
+}
+
+/// Queries `primary` first before falling back to `fallback` ([`prefer_primary`]), opening a new
+/// connection for each call.
 pub fn rpc_call_prefer_primary(
     primary: SocketAddr,
     fallback: SocketAddr,
     req: &NodeRpcRequest,
 ) -> io::Result<NodeRpcResponse> {
-    let p_timeout = if primary.ip().is_loopback() {
-        Duration::from_millis(200)
-    } else {
-        Duration::from_millis(850)
-    };
-    match rpc_call(primary, req, p_timeout) {
-        Ok(resp) => Ok(resp),
-        Err(e) if primary == fallback => Err(e),
-        Err(_) => rpc_call(fallback, req, Duration::from_millis(900)),
-    }
+    prefer_primary(primary, fallback, |_, target, timeout| {
+        rpc_call(target, req, timeout)
+    })
 }
 
 pub fn rpc_call_prefer_primary_pooled(
