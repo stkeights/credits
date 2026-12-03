@@ -1157,7 +1157,7 @@ fn ensure_node_running(
     };
     let slot_clone = Arc::clone(port_slot);
     thread::spawn(move || {
-        let _ = run_mesh_peer_with_reward_pubkey(cfg, None, Some(reward_pubkey));
+        let _ = run_mesh_peer_with_reward_pubkey(cfg, Some(reward_pubkey));
         let mut slot = slot_clone.lock().unwrap();
         // A restart may already have put a new node in the slot: only clear our own.
         if *slot == Some(port) {
