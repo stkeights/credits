@@ -469,3 +469,56 @@ fn a_history_that_will_not_open_is_set_aside_not_overwritten() {
         b"not a history file at all, but maybe a tax record"
     );
 }
+
+#[test]
+fn test_coins_are_never_priced() {
+    let dir = std::env::temp_dir().join(format!("xcr-mc-app-practice-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // Chain requests, price requests.
+    let asked = Arc::new(Mutex::new((0u32, 0u32)));
+    let seen = Arc::clone(&asked);
+    let transport = Router(move |url: &str, body: &str| {
+        let mut n = seen.lock().unwrap();
+        if url.contains("coinbase") || url.contains("coingecko") {
+            n.1 += 1;
+            return Ok(r#"{"data":{"rates":{"AUD":"5000"}}}"#.into());
+        }
+        n.0 += 1;
+        if url.contains("sepolia.base.org") && body.contains("\"eth_getBalance\"") {
+            Ok(r#"{"jsonrpc":"2.0","id":1,"result":"0xde0b6b3a7640000"}"#.into())
+        } else if url.contains("sepolia.base.org") && body.contains("\"eth_chainId\"") {
+            Ok(r#"{"jsonrpc":"2.0","id":1,"result":"0x14a34"}"#.into())
+        } else if url.contains("sepolia.base.org") {
+            Ok(format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                0
+            ))
+        } else {
+            Err(NetError::Unreachable("not scripted".into()))
+        }
+    });
+    let shared = Arc::new(Shared::default());
+    let mut core = Core::new(Arc::new(transport), Arc::clone(&shared), Arc::new(|| {}));
+    core.handle(
+        Msg::Unlock {
+            master_seed: Zeroizing::new(SEED),
+            network: Network::Practice,
+            dir: dir.clone(),
+        },
+        0,
+    );
+    core.handle(Msg::Act(Action::SetEnabled(true)), 0);
+    for now in 1..600 {
+        core.tick(now);
+    }
+    let view = shared.view.lock().unwrap().clone();
+    let eth = view.holding(ETH).expect("Base Sepolia ETH is listed");
+    assert_eq!(eth.units, Some(1_000_000_000_000_000_000));
+    assert_eq!(eth.cents, None);
+    assert_eq!(view.total_cents(), None);
+    let (chain_requests, price_requests) = *asked.lock().unwrap();
+    assert!(chain_requests > 0);
+    assert_eq!(price_requests, 0);
+    let _ = fs::remove_dir_all(&dir);
+}

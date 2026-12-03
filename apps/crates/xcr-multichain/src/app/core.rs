@@ -401,7 +401,9 @@ impl Core {
             return;
         }
         let mut changed = false;
-        if s.rates_due_unix <= now {
+        // Test coins are worth nothing, so they are never priced: no value beside a balance
+        // and none in the history.
+        if s.network == Network::Mainnet && s.rates_due_unix <= now {
             s.rates_due_unix = now + RATE_REFRESH_SECS;
             let mut seen = BTreeSet::new();
             for snapshot in s.snapshots.values() {
