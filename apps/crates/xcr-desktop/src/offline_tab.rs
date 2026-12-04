@@ -134,6 +134,8 @@ pub(crate) fn handle(
             _ => {}
         }
     });
+    // This wallet's payments to send later are listed in the outbox too.
+    crate::backend::outbox::sync_after_offline(app_dir, state, unlocked_seed, node);
 }
 
 /// Moves an offline payment or a code to pass on, pasted into the Send box, to this card.
@@ -204,6 +206,9 @@ pub fn render(
         send(cmd_tx, OfflineAction::Refresh);
     }
     ui.add_space(4.0);
+    // The outbox first: everything still waiting to send, in one place.
+    crate::outbox_tab::render(ui, snap, pal, cmd_tx);
+    ui.add_space(4.0);
     ui.label(
         RichText::new("Without a connection")
             .size(17.0)
@@ -240,7 +245,7 @@ pub fn render(
         let pass_open = force_open(st, "pass_on");
         egui::CollapsingHeader::new("Pass on someone's payment")
             .open(pass_open)
-            .show(ui, |ui| pass_on(ui, pal, st, cmd_tx));
+            .show(ui, |ui| pass_on(ui, snap, pal, st, cmd_tx));
     });
 }
 
@@ -511,12 +516,24 @@ fn send_later(
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("Hand this over").strong());
             animated_qr(ui, pal, &mut st.qr, code);
+            ui.label(
+                RichText::new("A nearby Credits app can scan these codes and pass it on.")
+                    .small()
+                    .color(pal.text_muted),
+            );
+            // Say the cost of the text route up front, in numbers (no hidden costs): a signed
+            // payment is about 5.5 KB, which is dozens of messages.
+            ui.label(
+                RichText::new(sms_count_text(code.sms_parts.len()))
+                    .small()
+                    .color(pal.text_muted),
+            );
             ui.horizontal(|ui| {
                 if ui.button("Copy code").clicked() {
                     ui.ctx().copy_text(code.text.clone());
                 }
                 if ui
-                    .button(format!("Copy as {} text messages", code.sms_parts.len()))
+                    .button(format!("Copy {} text messages", code.sms_parts.len()))
                     .clicked()
                 {
                     ui.ctx().copy_text(code.sms_parts.join("\n"));
@@ -556,7 +573,7 @@ fn send_later(
             .hero(format!("−{}", amount.format_symbolic()))
             .address("To", full(to))
             .line("Network fee", Amount::from_bits(MIN_BASE_FEE_BITS).format_symbolic())
-            .warn("Whoever holds the code can send it, once, and only to this address. Until it settles you can cancel it while online."),
+            .warn("Whoever holds the code can send it, once, and only to this address. It waits in your outbox, and the app sends it by itself when it's back online. Until it settles you can cancel it while online."),
         );
         st.relay_amount.clear();
     }
@@ -615,16 +632,32 @@ fn send_later(
     }
 }
 
+/// How a code goes by text message to a Credits gateway, said with its real count: how many
+/// messages, that the gateway needs every one, and that the order doesn't matter. The same
+/// words as Credits Mobile.
+pub fn sms_count_text(parts: usize) -> String {
+    match parts {
+        0 => String::from("This code is too long to send by text message."),
+        1 => String::from("Or text it to a Credits gateway's number: it fits in 1 text message."),
+        n => format!(
+            "Or text it to a Credits gateway's number: it takes {n} text messages. The gateway \
+             needs all {n}, in any order; send them all to the same number."
+        ),
+    }
+}
+
 fn pass_on(
     ui: &mut egui::Ui,
+    snap: &UiSnapshot,
     pal: &ThemePalette,
     st: &mut OfflineUi,
     cmd_tx: &Sender<UserCommand>,
 ) {
     ui.label(
         RichText::new(
-            "Someone without a connection gave you a payment code? Pass it on for them. It pays \
-             only who it says, you can't change it, and it costs you nothing.",
+            "Someone without a connection gave you a payment code? Pass it on for them. You're \
+             only passing it on: it moves none of your money, it pays only who it says, nobody \
+             can change it, and it costs you nothing.",
         )
         .small()
         .color(pal.text_muted),
@@ -640,13 +673,30 @@ fn pass_on(
     match read_relay_code(&st.pass_on) {
         Ok(r) => {
             ui.label(RichText::new(r.summary.to_string()).color(pal.success));
-            if primary_button(ui, pal, "Pass it on", true).clicked() {
-                send(
-                    cmd_tx,
-                    OfflineAction::PassOn {
+            // It always goes through the outbox, so a code is never lost to a bad connection
+            // and the same payment is never kept or sent twice.
+            ui.label(
+                RichText::new(if snap.node_online {
+                    "If the network can't be reached, the app keeps it in your outbox and sends \
+                     it by itself later."
+                } else {
+                    "No connection now. The app keeps it in your outbox and sends it by itself \
+                     when it's back online."
+                })
+                .small()
+                .color(pal.text_muted),
+            );
+            let label = if snap.node_online {
+                "Pass it on"
+            } else {
+                "Keep to send later"
+            };
+            if primary_button(ui, pal, label, true).clicked() {
+                let _ = cmd_tx.send(UserCommand::Outbox(
+                    crate::backend::outbox::OutboxCommand::Keep {
                         code: st.pass_on.trim().to_owned(),
                     },
-                );
+                ));
                 st.pass_on.clear();
             }
         }
