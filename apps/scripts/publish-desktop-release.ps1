@@ -42,17 +42,24 @@
 #      Artifact Signing) and Linux, attests each file's build provenance, and
 #      stages a DRAFT GitHub Release with them, SHA256SUMS.txt and the installers. Nobody is
 #      offered a draft.
-#   3. This script, run with `-ReleaseTag desktop-X.Y.N` on the machine that holds the offline
-#      release keys (`.local-secrets\release-signing-v2.wallet`):
+#   3. This script, run with `-ReleaseTag desktop-X.Y.N -Policy <xcrmsig1_...>` by the holder of
+#      the classical release key (`-ClassicalWallet`, default
+#      `.local-secrets\release-signing-v2.wallet`), and later with `-Signed <manifest>`:
 #        a. downloads the draft's files and checks them against SHA256SUMS.txt and against
 #           their build-provenance attestations (built by this repository's release workflow,
 #           from this tag);
-#        b. signs ONE `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures and
-#           the quantum-safe V3 signature) with an entry per launch platform: Windows x86-64
+#        b. signs ONE `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures, and
+#           the quantum-safe V3 signature of the k-of-n release policy) with an entry per launch
+#           platform: Windows x86-64
 #           and Linux x86-64 (macOS is coming soon and not released yet), each with its download address inside
 #           the release and its SHA-256 (`xcr-cli release-sign --artifact`), and checks every
 #           file against it the way an installed app will (`xcr-cli release-verify --target`).
-#           Every platform's app reads this manifest and asks its user to update;
+#           Every platform's app reads this manifest and asks its user to update. The key
+#           ceremony (xcr-core docs/KEY_CEREMONY.md) made a k-of-n policy, so this takes two runs:
+#           `-Policy` adds the classical signatures, writes `desktop-update-<tag>.manifest` in
+#           the checkout and stops; k keyholders each run `xcr-cli release-cosign` on it on
+#           their own offline machine, someone runs `xcr-cli release-combine`, and
+#           `-Signed <that manifest>` checks it and carries on with c;
 #        c. attaches the manifest to the release and publishes it;
 #        d. only then commits the manifest to the `desktop-binaries` branch here and in
 #           xcr-org/xcr-core. Installed apps poll that file: builds since the repository split
@@ -83,6 +90,13 @@ param(
     [ValidatePattern('^\d*$')]
     [string]$RequiredByEpoch = "",
     [string]$Notes = "Latest Credits Desktop improvements & security updates",
+    # The k-of-n release policy (xcrmsig1_...) the key ceremony made: sign the classical part and
+    # stop, for the keyholders to co-sign.
+    [string]$Policy = "",
+    # The manifest the keyholders finished (release-cosign, release-combine): check and publish it.
+    [string]$Signed = "",
+    # The classical release wallet. Empty means .local-secrets\release-signing-v2.wallet.
+    [string]$ClassicalWallet = "",
     # The branch whose `desktop-update.manifest` installed apps poll. Empty skips step d.
     [string]$ManifestBranch = "desktop-binaries",
     # Repositories that carry that branch. xcr-core's copy is the one 0.4.x apps read; keep it
@@ -145,7 +159,7 @@ if ($LASTEXITCODE -ne 0 -or $TaggedBuild -ne "$BuildNum") {
 $FullVersion = "$SemVerSeries.$BuildNum.$($TagCommit.Substring(0, 7))"
 
 if ($SecretsDir -eq "") { $SecretsDir = Join-Path $RepoRoot ".local-secrets" }
-$CurrentKeyWallet = Join-Path $SecretsDir "release-signing-v2.wallet"
+$CurrentKeyWallet = if ($ClassicalWallet -ne "") { $ClassicalWallet } else { Join-Path $SecretsDir "release-signing-v2.wallet" }
 $OldKeyWallet = Join-Path $SecretsDir "release-signing.wallet"
 $SigningWallet = if ($HandoverFromOldKey) { $OldKeyWallet } else { $CurrentKeyWallet }
 foreach ($w in @($CurrentKeyWallet, $SigningWallet)) {
@@ -260,28 +274,43 @@ if ($CurrentKeys.Classical -ne $PinnedKeys.Classical) {
 if ($PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
     throw "xcr-core still pins the placeholder quantum-safe key. Pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to $($CurrentKeys.QuantumSafe), tag xcr-core, and build the release from that tag: an app built with the placeholder could never be updated again."
 }
-if ($PinnedKeys.QuantumSafe.StartsWith("04") -and $CurrentKeys.QuantumSafe -ne $PinnedKeys.QuantumSafe) {
-    throw "xcr-core pins quantum-safe key $($PinnedKeys.QuantumSafe) but release-signing-v2.wallet is $($CurrentKeys.QuantumSafe); refusing to ship a build that pins the wrong key"
+# Installed apps and the installers take an update only under a k-of-n policy (xcr-core
+# docs/KEY_CEREMONY.md), so a release is signed by one.
+if (-not $PinnedKeys.QuantumSafe.StartsWith("05")) {
+    throw "xcr-core pins a single quantum-safe key ($($PinnedKeys.QuantumSafe)). Credits Desktop takes updates only under a k-of-n release policy: pin the one the key ceremony made, tag xcr-core, and build the release from that tag."
 }
-if ($PinnedKeys.QuantumSafe.StartsWith("05")) {
-    throw "xcr-core pins a k-of-n release policy. Sign with `xcr-cli release-sign --policy`, then `release-cosign` by k members and `release-combine`, and publish that manifest; this script signs as a single signer."
+if (($Policy -eq "") -eq ($Signed -eq "")) {
+    throw "Run with -Policy <xcrmsig1_... from the key ceremony> to sign, then with -Signed <manifest> once k keyholders have co-signed it (give one of the two)."
 }
 if ($HandoverFromOldKey) {
     Write-Host "Handover release: signed with the old key, pins the new key $($PinnedKeys.Classical)" -ForegroundColor Yellow
 }
 
 # release-sign signs the V1 digest and the V2 digest (all fields, protocol lines included) with
-# the same wallet. The defaults need no flags; anything else is passed through.
+# the classical wallet; the policy's members then sign the digest that covers every platform.
 $ProtocolArgs = @()
 if ($ProtocolVersion -ne 1) { $ProtocolArgs += @("--protocol-version", "$ProtocolVersion") }
 if ($RequiredByEpoch -ne "") { $ProtocolArgs += @("--required-by-epoch", $RequiredByEpoch) }
 # Every platform other than Windows: `--artifact <target> <url> <file>`.
 $ArtifactArgs = @()
 foreach ($P in ($Platforms | Select-Object -Skip 1)) { $ArtifactArgs += @("--artifact", $P.Target, $P.Url, $P.Path) }
-$ManifestText = (& $CliExe release-sign --wallet $SigningWallet --bundle $PublishedExePath --param $FullVersion --value $BuildNum --query $DownloadUrl --memo $Notes @ProtocolArgs @ArtifactArgs) -join "`n"
-if ($LASTEXITCODE -ne 0) {
-    throw "release-sign failed (this script needs an xcr-cli from xcr-core main as of 2026-12-04 or later, which takes --artifact; update the sibling xcr-core checkout)"
+if ($Policy -ne "") {
+    $ManifestText = (& $CliExe release-sign --wallet $SigningWallet --policy $Policy --bundle $PublishedExePath --param $FullVersion --value $BuildNum --query $DownloadUrl --memo $Notes @ProtocolArgs @ArtifactArgs) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "release-sign --policy failed" }
+    $ToCosign = Join-Path $RepoRoot "desktop-update-$ReleaseTag.manifest"
+    [System.IO.File]::WriteAllText($ToCosign, ($ManifestText.Trim() + "`n"))
+    Write-Host ""
+    Write-Host "Wrote $ToCosign with the classical signatures. Next:" -ForegroundColor Green
+    Write-Host "  each of k keyholders, on their own offline machine, only after the reproducible-build"
+    Write-Host "  hashes of this release agree:"
+    Write-Host "    xcr-cli release-cosign --wallet <their release wallet> --policy $Policy --pubkey $($PinnedKeys.Classical) --manifest desktop-update-$ReleaseTag.manifest"
+    Write-Host "  then, with the k replies:"
+    Write-Host "    xcr-cli release-combine --policy $Policy --pubkey $($PinnedKeys.Classical) --signatures <reply,reply,...> --manifest desktop-update-$ReleaseTag.manifest"
+    Write-Host "  then:"
+    Write-Host "    scripts\publish-desktop-release.ps1 -ReleaseTag $ReleaseTag -Signed desktop-update-$ReleaseTag.manifest"
+    return
 }
+$ManifestText = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Signed))
 $FormattedManifest = ($ManifestText.Trim() + "`n")
 
 # The manifest must say exactly what was asked for: this build, this binary, this address, and

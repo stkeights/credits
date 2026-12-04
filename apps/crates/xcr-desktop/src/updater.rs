@@ -175,6 +175,29 @@ pub fn pinned_release_authority() -> ReleaseAuthority {
     ReleaseAuthority::official()
 }
 
+/// `true` when `authority` is one this app installs updates under: a real key (not the all-zero
+/// placeholder that stands in until the key ceremony) and a `k`-of-`n` release policy, not a
+/// single key. Credits Desktop is one build for every network, Mainnet included, so it always
+/// takes the Mainnet rule (`docs/KEY_CEREMONY.md` in xcr-core).
+pub fn release_authority_is_ready(authority: &ReleaseAuthority) -> bool {
+    authority.commitment() != &[0u8; 32] && authority.is_threshold()
+}
+
+/// What the updater says when this build has no such authority: it checks nothing and installs
+/// nothing, with no fallback to an unsigned checksum.
+pub const NO_RELEASE_AUTHORITY: &str = "This version of Credits has no pinned release keys, so it can't check updates and installs none. Download the newest version from https://github.com/xcr-org/xcr-desktop/releases.";
+
+/// The authority every update is checked under, or [`NO_RELEASE_AUTHORITY`] when
+/// [`release_authority_is_ready`] refuses the pinned one.
+pub fn update_release_authority() -> Result<ReleaseAuthority, String> {
+    let authority = pinned_release_authority();
+    if release_authority_is_ready(&authority) {
+        Ok(authority)
+    } else {
+        Err(NO_RELEASE_AUTHORITY.to_owned())
+    }
+}
+
 /// `true` on the desktop targets a release manifest carries a build for (`windows-x86_64`,
 /// `macos-aarch64`, `macos-x86_64`, `linux-x86_64`).
 #[inline]
@@ -413,6 +436,9 @@ pub fn staged_update_path(app_dir: &Path) -> Option<PathBuf> {
 /// Whether a file is staged that passes [`check_update_bytes`] for `manifest`: one downloaded for
 /// an older release, or damaged since, doesn't count and is downloaded again.
 pub fn staged_update_matches(app_dir: &Path, manifest: &DesktopUpdateManifest) -> bool {
+    let Ok(authority) = update_release_authority() else {
+        return false;
+    };
     staged_update_path(app_dir)
         .and_then(|p| fs::read(p).ok())
         .is_some_and(|bytes| {
@@ -420,7 +446,7 @@ pub fn staged_update_matches(app_dir: &Path, manifest: &DesktopUpdateManifest) -
                 manifest,
                 env::consts::OS,
                 env::consts::ARCH,
-                &pinned_release_authority(),
+                &authority,
                 APP_BUILD_NUMBER,
                 &bytes,
             )
@@ -437,7 +463,7 @@ pub fn fetch_verified_newer_manifest(
     if !is_supported_self_update_target() {
         return Ok(None);
     }
-    let authority = pinned_release_authority();
+    let authority = update_release_authority()?;
     let tmp_manifest = app_dir.join(".update_check.manifest.tmp");
     let mut results = Vec::with_capacity(MANIFEST_CANDIDATE_URLS.len());
 
@@ -476,7 +502,7 @@ pub fn download_and_verify_staged_binary(
         ));
     }
     let (os, arch) = (env::consts::OS, env::consts::ARCH);
-    let authority = pinned_release_authority();
+    let authority = update_release_authority()?;
     if !manifest.verify(&authority) {
         return Err(UpdateRefusal::BadSignature.to_string());
     }
@@ -524,7 +550,7 @@ pub fn apply_staged_update_and_relaunch(
         ));
     }
     let (os, arch) = (env::consts::OS, env::consts::ARCH);
-    let authority = pinned_release_authority();
+    let authority = update_release_authority()?;
     let staged_path =
         staged_update_path(app_dir).ok_or_else(|| UpdateRefusal::NoBuildForPlatform.to_string())?;
     let bytes = fs::read(&staged_path).map_err(|_| {
@@ -622,6 +648,126 @@ mod tests {
             &[0u8; 32],
             "pin xcr_sdk::OFFICIAL_RELEASE_AUTHORITY_KEY_HEX before shipping: no update verifies against the placeholder"
         );
+        assert!(
+            authority.is_threshold(),
+            "the app takes updates only under a k-of-n release policy (a key starting 05): pin the one the key ceremony made"
+        );
+        assert!(update_release_authority().is_ok());
+        // The installers pin the verifier that checks a release for them.
+        for (script, tag, sha) in [
+            (INSTALL_SH, "VERIFIER_TAG=", "VERIFIER_SHA256="),
+            (INSTALL_PS1, "$VerifierTag = ", "$VerifierSha256 = "),
+        ] {
+            for name in [tag, sha] {
+                let value = pinned_value(script, name);
+                assert!(
+                    !value.is_empty(),
+                    "pin {name} in the desktop installers (docs/KEY_CEREMONY.md in xcr-core)"
+                );
+            }
+        }
+    }
+
+    const INSTALL_SH: &str = include_str!("../../../scripts/install-desktop.sh");
+    const INSTALL_PS1: &str = include_str!("../../../scripts/install-desktop.ps1");
+
+    /// The quoted value of the line `<name>"<value>"` in an installer.
+    fn pinned_value<'a>(script: &'a str, name: &str) -> &'a str {
+        let line = script
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no line starting {name}"));
+        line[name.len()..].trim().trim_matches('"')
+    }
+
+    /// The desktop installers pin the same release keys as the app they install.
+    #[test]
+    fn the_installers_pin_the_apps_release_keys() {
+        let authority = pinned_release_authority();
+        for (script, classical, quantum_safe) in [
+            (
+                INSTALL_SH,
+                "RELEASE_CLASSICAL_KEY=",
+                "RELEASE_AUTHORITY_KEY=",
+            ),
+            (
+                INSTALL_PS1,
+                "$ReleaseClassicalKey = ",
+                "$ReleaseAuthorityKey = ",
+            ),
+        ] {
+            assert_eq!(
+                pinned_value(script, classical),
+                authority.classical_pubkey_hex()
+            );
+            assert_eq!(
+                pinned_value(script, quantum_safe),
+                authority.authority_key_hex()
+            );
+        }
+    }
+
+    /// The app installs updates only under a pinned k-of-n release policy (CLAIM-REL-05 in
+    /// xcr-core's docs/CLAIMS.md), and refuses before it downloads anything otherwise.
+    #[test]
+    fn without_a_pinned_threshold_authority_the_app_checks_and_installs_no_update() {
+        use xcr_crypto::{Keypair, MultisigPolicy, SignatureScheme};
+        let r = multi_platform_release(301);
+        // A release that verifies under a single key is not enough.
+        assert!(r.manifest.verify(&r.authority));
+        assert!(!release_authority_is_ready(&r.authority));
+        // Nor is the all-zero placeholder.
+        let placeholder = ReleaseAuthority::new(*r.authority.classical_pubkey(), {
+            let mut key = *r.authority.quantum_safe_key();
+            key.merkle_root = xcr_types::Hash32([0; 32]);
+            key
+        })
+        .unwrap();
+        assert!(!release_authority_is_ready(&placeholder));
+        // A k-of-n policy is.
+        let member =
+            |seed: u8| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [seed; 32]);
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                member(1).public_key(),
+                member(2).public_key(),
+                member(3).public_key(),
+            ],
+        )
+        .unwrap();
+        let threshold =
+            ReleaseAuthority::threshold(*r.authority.classical_pubkey(), &policy).unwrap();
+        assert!(release_authority_is_ready(&threshold));
+
+        // This build: until its pinned authority is ready, every entry point refuses before it
+        // downloads anything, with no unsigned fallback.
+        if !release_authority_is_ready(&pinned_release_authority()) {
+            let dir =
+                env::temp_dir().join(format!("xcr-desktop-no-authority-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            assert_eq!(
+                update_release_authority(),
+                Err(NO_RELEASE_AUTHORITY.to_owned())
+            );
+            if is_supported_self_update_target() {
+                assert_eq!(
+                    fetch_verified_newer_manifest(&dir),
+                    Err(NO_RELEASE_AUTHORITY.to_owned())
+                );
+                assert_eq!(
+                    download_and_verify_staged_binary(&dir, &r.manifest),
+                    Err(NO_RELEASE_AUTHORITY.to_owned())
+                );
+                assert_eq!(
+                    apply_staged_update_and_relaunch(&dir, &r.manifest),
+                    Err(NO_RELEASE_AUTHORITY.to_owned())
+                );
+            }
+            assert!(!staged_update_matches(&dir, &r.manifest));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

@@ -83,6 +83,24 @@ jobs:
             echo "::warning title=Not ready to release::The release authority key is not pinned yet (xcr_sdk::OFFICIAL_RELEASE_AUTHORITY_KEY_HEX). release.yml refuses to stage a desktop release until it is."
           fi
 
+  # The installers, run the way a user runs them against a release made in the job: a build that
+  # a 2-of-3 release policy signed installs, anything else is refused. xcr-cli and
+  # xcr-release-verify come from xcr-core, which owns the release keys and the verifier.
+  installers:
+    name: Desktop installers check signed releases
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: stable
+      - name: Build xcr-cli and xcr-release-verify from xcr-core
+        run: cargo install --locked --git https://github.com/xcr-org/xcr-core.git --branch main --root "$RUNNER_TEMP/core" xcr-cli xcr-release
+      - name: install-desktop.sh installs only a signed release
+        run: bash scripts/test-install-desktop.sh "$RUNNER_TEMP/core/bin"
+
   # Known vulnerabilities, banned crates and where code may come from, against Cargo.lock
   # (rules in deny.toml). A job of its own, so a new advisory shows up as this job failing and
   # not as a build failure on three systems.

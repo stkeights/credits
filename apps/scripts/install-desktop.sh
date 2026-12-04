@@ -37,11 +37,17 @@
 # macOS is coming soon: until its releases are published, this installer says so on a Mac. The
 # macOS install steps below are kept for then.
 #
-# Installs one named release, never "the latest": the download and its checksum come from
-# https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/, over HTTPS (TLS 1.2+), and
-# it is installed only if its SHA-256 matches SHA256SUMS.txt from that release. Where the GitHub
-# CLI is signed in, its build-provenance attestation is checked too: proof that this
-# repository's release workflow built it from the tagged commit.
+# Installs one named release, never "the latest": the download and the release's signed update
+# manifest (desktop-update.manifest) come from
+# https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/, over HTTPS (TLS 1.2+). It is
+# installed only if that manifest is signed by the release authority this script pins, a k-of-n
+# release policy (Credits Desktop is one build for every network, so it takes the Mainnet rule),
+# is for this tag, and signs the download's SHA-256. The check is made by xcr-release-verify, a
+# small program from an xcr-core release that this script downloads and checks against the
+# SHA-256 it pins. There is no fallback to an unsigned checksum: an installer that doesn't pin a
+# k-of-n authority and a verifier installs nothing. Where the GitHub CLI is signed in, the
+# build-provenance attestation is checked too: proof that this repository's release workflow
+# built the file from the tagged commit.
 #
 # On macOS the release is the signed Credits.app (zipped). It is installed in ~/Applications (or
 # XCR_APP_DIR), its code signature is checked, and `xcr-desktop` in the install directory links
@@ -65,6 +71,9 @@
 #                             and, on Linux, xcr-cli
 #   XCR_APP_DIR               macOS: where to put Credits.app (default ~/Applications)
 #   XCR_REQUIRE_ATTESTATION   1 = refuse to install unless the attestation was checked
+#   XCR_DESKTOP_RELEASE_URL   where the release's files are (default: the tag's GitHub release;
+#                             file:// works too). The signed manifest is checked either way.
+#   XCR_VERIFIER_URL          where xcr-release-verify is (checked against the pinned SHA-256)
 #   XCR_OPEN_LINKS            0 = don't open xcr: payment links with Credits (Linux; by default
 #                             the installer adds a desktop entry that does, and puts Credits in
 #                             the applications menu)
@@ -72,6 +81,15 @@ set -euo pipefail
 
 # Set by .github/workflows/release.yml in the copy attached to a release. Leave empty here.
 PINNED_TAG=""
+
+# The release authority: the keys every Credits Desktop build pins (xcr-core,
+# crates/xcr-release/src/release_authority.rs, set by the key ceremony in its
+# docs/KEY_CEREMONY.md). A test keeps these equal to the keys the app is built with.
+RELEASE_CLASSICAL_KEY="5209f3b372912a03d185bfa8c0523bd38dc09d5c7b62a73574ae380fa0f79902"
+RELEASE_AUTHORITY_KEY="040000000000000000000000000000000000000000000000000000000000000000"
+# xcr-release-verify for Linux x86-64: the xcr-core release it is downloaded from and its SHA-256.
+VERIFIER_TAG=""
+VERIFIER_SHA256=""
 
 REPO="xcr-org/xcr-desktop"
 INSTALL_DIR="${XCR_INSTALL_DIR:-$HOME/.local/bin}"
@@ -108,35 +126,63 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+# Only a k-of-n release policy (a key starting 05, not the all-zero placeholder) and a pinned
+# verifier can check a release. Without them nothing is installed.
+case "${RELEASE_AUTHORITY_KEY}" in
+  05*[!0]*) ;;
+  *) fail "this installer doesn't pin the k-of-n release authority yet, so it can't check a signed release; nothing was installed. Use install-desktop.sh from a release (https://github.com/${REPO}/releases)." ;;
+esac
+if [ -z "${VERIFIER_TAG}" ] || [ -z "${VERIFIER_SHA256}" ]; then
+  fail "this installer pins the release authority but not the xcr-release-verify program, so it can't check a release; nothing was installed. Use install-desktop.sh from a later release (https://github.com/${REPO}/releases)."
+fi
+
+BASE_URL="${XCR_DESKTOP_RELEASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-echo "Downloading ${ARTIFACT} and SHA256SUMS.txt for ${TAG}..."
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ARTIFACT}" -o "${TMP_DIR}/${ARTIFACT}"
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+fetch() {
+  case "$1" in
+    file://*) cp "${1#file://}" "$2" ;;
+    *) curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$1" -o "$2" ;;
+  esac
+}
 
-EXPECTED="$(awk -v f="${ARTIFACT}" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-if ! printf '%s' "${EXPECTED}" | grep -Eq '^[0-9a-f]{64}$'; then
-  fail "${ARTIFACT} has no SHA-256 in SHA256SUMS.txt for ${TAG}"
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    fail "neither sha256sum nor shasum is available to check the download"
+  fi
+}
+
+echo "Downloading the release verifier (xcr-release-verify, xcr-core ${VERIFIER_TAG})..."
+VERIFIER="${TMP_DIR}/xcr-release-verify"
+fetch "${XCR_VERIFIER_URL:-https://github.com/xcr-org/xcr-core/releases/download/${VERIFIER_TAG}/xcr-release-verify-linux-x86_64}" "${VERIFIER}"
+if [ "$(sha256_of "${VERIFIER}")" != "${VERIFIER_SHA256}" ]; then
+  fail "SECURITY ALERT: the downloaded xcr-release-verify doesn't match the SHA-256 pinned in this installer; nothing was installed"
 fi
+chmod 0700 "${VERIFIER}"
 
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL="$(sha256sum "${TMP_DIR}/${ARTIFACT}" | awk '{print $1}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARTIFACT}" | awk '{print $1}')"
-else
-  fail "neither sha256sum nor shasum is available to check the download"
+echo "Downloading ${ARTIFACT} and the signed update manifest for ${TAG}..."
+fetch "${BASE_URL}/${ARTIFACT}" "${TMP_DIR}/${ARTIFACT}"
+fetch "${BASE_URL}/desktop-update.manifest" "${TMP_DIR}/desktop-update.manifest"
+
+case "${OS}:${ARCH}" in
+  Darwin:arm64) VERIFY_OS=macos VERIFY_ARCH=aarch64 ;;
+  Darwin:*) VERIFY_OS=macos VERIFY_ARCH=x86_64 ;;
+  *) VERIFY_OS=linux VERIFY_ARCH=x86_64 ;;
+esac
+if ! LISTING="$("${VERIFIER}" --desktop-update "${TMP_DIR}/desktop-update.manifest" \
+    --os "${VERIFY_OS}" --arch "${VERIFY_ARCH}" --tag "${TAG}" --file "${TMP_DIR}/${ARTIFACT}" --mainnet \
+    --pubkey "${RELEASE_CLASSICAL_KEY}" --authority "${RELEASE_AUTHORITY_KEY}")"; then
+  fail "SECURITY ALERT: ${ARTIFACT} isn't the build the release authority signed for ${TAG} (see above); nothing was installed"
 fi
+echo "Verified: signed by the release authority for ${TAG} (sha256 $(printf '%s\n' "${LISTING}" | sed -n 's/^sha256=//p'))."
 
-if [ "${ACTUAL}" != "${EXPECTED}" ]; then
-  fail "SECURITY ALERT: SHA-256 mismatch for ${ARTIFACT} (expected ${EXPECTED}, got ${ACTUAL}); nothing was installed"
-fi
-echo "SHA-256 matches SHA256SUMS.txt: ${ACTUAL}"
-
-# The checksum file comes from the same release as the binary, so it catches a damaged or
-# swapped download but not a release someone else uploaded. The attestation does: it is signed
-# for this repository's release workflow and recorded in a public transparency log.
+# The attestation adds where the file was built: it is signed for this repository's release
+# workflow and recorded in a public transparency log.
 ATTESTED=0
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
   if gh attestation verify "${TMP_DIR}/${ARTIFACT}" --repo "${REPO}" \

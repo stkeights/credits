@@ -44,11 +44,15 @@
 #
 # - A named release (`-ReleaseTag desktop-X.Y.N`, `$env:XCR_DESKTOP_TAG`, or the tag written into
 #   the copy of this script published with each release). Downloaded over HTTPS from
-#   https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/ and installed only if its
-#   SHA-256 matches both `SHA256SUMS.txt` and the signed `desktop-update.manifest` of that
-#   release. Where `xcr-cli` is installed, the manifest's release-authority signatures (classical
-#   and quantum-safe) are checked; where the GitHub CLI is signed in, so is the binary's
-#   build-provenance attestation. Never "the latest": the tag is always named.
+#   https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/ and installed only if the
+#   release's `desktop-update.manifest` is signed by the release authority this script pins (a
+#   k-of-n release policy: Credits Desktop is one build for every network, so it takes the
+#   Mainnet rule), is for this tag, and signs the download's SHA-256. `xcr-release-verify.exe`, a
+#   small program from an xcr-core release that this script downloads and checks against the
+#   SHA-256 it pins, makes that check. There is no fallback to an unsigned checksum: an
+#   installer that doesn't pin a k-of-n authority and a verifier installs nothing. Where the
+#   GitHub CLI is signed in, the binary's build-provenance attestation is checked too. Never
+#   "the latest": the tag is always named.
 #
 #       irm https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.ps1 | iex
 #
@@ -81,6 +85,15 @@ $ErrorActionPreference = "Stop"
 
 # Set by .github/workflows/release.yml in the copy attached to a release. Leave empty here.
 $PinnedTag = ""
+
+# The release authority: the keys every Credits Desktop build pins (xcr-core,
+# crates/xcr-release/src/release_authority.rs, set by the key ceremony in its
+# docs/KEY_CEREMONY.md). A test keeps these equal to the keys the app is built with.
+$ReleaseClassicalKey = "5209f3b372912a03d185bfa8c0523bd38dc09d5c7b62a73574ae380fa0f79902"
+$ReleaseAuthorityKey = "040000000000000000000000000000000000000000000000000000000000000000"
+# xcr-release-verify.exe: the xcr-core release it is downloaded from and its SHA-256.
+$VerifierTag = ""
+$VerifierSha256 = ""
 
 $Repo = "xcr-org/xcr-desktop"
 $ExeAsset = "xcr-desktop-windows-x86_64.exe"
@@ -181,56 +194,44 @@ if ($ReleaseTag -ne "") {
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
         throw "Release binaries are built for 64-bit x86 Windows. Build from source instead: cargo build --release --locked -p xcr-desktop"
     }
+    # Only a k-of-n release policy (a key starting 05, not the all-zero placeholder) and a pinned
+    # verifier can check a release. Without them nothing is installed.
+    if ($ReleaseAuthorityKey -notmatch '^05[0-9a-f]{64}$' -or $ReleaseAuthorityKey -match '^050{64}$') {
+        throw "This installer doesn't pin the k-of-n release authority yet, so it can't check a signed release; nothing was installed. Use install-desktop.ps1 from a release (https://github.com/$Repo/releases)."
+    }
+    if ($VerifierTag -eq "" -or $VerifierSha256 -eq "") {
+        throw "This installer pins the release authority but not the xcr-release-verify program, so it can't check a release; nothing was installed. Use install-desktop.ps1 from a later release (https://github.com/$Repo/releases)."
+    }
     $BaseUrl = "https://github.com/$Repo/releases/download/$ReleaseTag"
     $DownloadDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xcr-desktop-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $DownloadDir | Out-Null
     $BuiltExe = Join-Path $DownloadDir $ExeAsset
-    $SumsPath = Join-Path $DownloadDir "SHA256SUMS.txt"
     $ManifestPath = Join-Path $DownloadDir "desktop-update.manifest"
+    $Verifier = Join-Path $DownloadDir "xcr-release-verify.exe"
 
+    # 1. The verifier, checked against the SHA-256 pinned above.
+    Write-Host "Downloading the release verifier (xcr-release-verify, xcr-core $VerifierTag)..." -ForegroundColor Cyan
+    $VerifierUrl = "https://github.com/xcr-org/xcr-core/releases/download/$VerifierTag/xcr-release-verify-windows-x86_64.exe"
+    & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 $VerifierUrl -o $Verifier
+    if ($LASTEXITCODE -ne 0) { throw "Couldn't download xcr-release-verify from $VerifierUrl" }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Verifier).Hash.ToLowerInvariant() -ne $VerifierSha256) {
+        throw "SECURITY ALERT: the downloaded xcr-release-verify.exe doesn't match the SHA-256 pinned in this installer; nothing was installed"
+    }
+
+    # 2. The build and the release's signed update manifest.
     Write-Host "Downloading Credits Desktop $ReleaseTag..." -ForegroundColor Cyan
-    foreach ($Pair in @(@($ExeAsset, $BuiltExe), @("SHA256SUMS.txt", $SumsPath), @("desktop-update.manifest", $ManifestPath))) {
+    foreach ($Pair in @(@($ExeAsset, $BuiltExe), @("desktop-update.manifest", $ManifestPath))) {
         & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 "$BaseUrl/$($Pair[0])" -o $Pair[1]
         if ($LASTEXITCODE -ne 0) { throw "Couldn't download $($Pair[0]) for $ReleaseTag from $BaseUrl" }
     }
 
-    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $BuiltExe).Hash.ToLowerInvariant()
-
-    # 1. The release's checksum list.
-    $Expected = ""
-    foreach ($Line in [System.IO.File]::ReadAllLines($SumsPath)) {
-        if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq $ExeAsset) { $Expected = $Matches[1].ToLowerInvariant() }
-    }
-    if ($Expected -eq "") { throw "$ExeAsset has no SHA-256 in SHA256SUMS.txt for $ReleaseTag" }
-    if ($Actual -ne $Expected) { throw "SECURITY ALERT: SHA-256 mismatch for $ExeAsset (SHA256SUMS.txt says $Expected, got $Actual); nothing was installed" }
-
-    # 2. The signed manifest names the same binary: the same digest, and the same build as the tag.
-    $ManifestLines = [System.IO.File]::ReadAllLines($ManifestPath)
-    $ManifestSha = ""
-    $ManifestBuild = ""
-    foreach ($Line in $ManifestLines) {
-        if ($Line -match '^windows_x86_64_sha256=([0-9a-f]{64})\s*$') { $ManifestSha = $Matches[1] }
-        if ($Line -match '^build_number=(\d+)\s*$') { $ManifestBuild = $Matches[1] }
-    }
-    if ($ManifestSha -ne $Actual) { throw "SECURITY ALERT: desktop-update.manifest signs $ManifestSha but $ExeAsset is $Actual; nothing was installed" }
-    if ($ManifestBuild -ne ($ReleaseTag -split '\.')[-1]) { throw "SECURITY ALERT: desktop-update.manifest is for build $ManifestBuild, not $ReleaseTag; nothing was installed" }
-    Write-Host "SHA-256 matches SHA256SUMS.txt and the release manifest: $Actual"
-
-    # 3. The release authority's signatures on that manifest (classical and quantum-safe), against
-    #    the keys compiled into xcr-cli: the one an earlier install put beside the app, else one on
-    #    PATH. The installed app checks the same on every update.
-    $CliPath = Join-Path $InstallDir "xcr-cli.exe"
-    if (-not (Test-Path -LiteralPath $CliPath)) {
-        $CliPath = (Get-Command xcr-cli.exe -ErrorAction SilentlyContinue).Source
-    }
-    if ($CliPath) {
-        & $CliPath release-verify $ManifestPath $BuiltExe
-        if ($LASTEXITCODE -ne 0) { throw "SECURITY ALERT: desktop-update.manifest isn't signed by the release authority; nothing was installed" }
-        Write-Host "Release authority signatures verified."
-    } else {
-        Write-Host "Release authority signatures not checked (xcr-cli isn't installed). To check them yourself:"
-        Write-Host "  xcr-cli release-verify desktop-update.manifest $ExeAsset"
-    }
+    # 3. The release authority's signatures (classical and k-of-n quantum-safe), that the
+    #    manifest is this tag's, and that it signs this file. The installed app checks the same
+    #    on every update.
+    $Listing = & $Verifier --desktop-update $ManifestPath --os windows --arch x86_64 --tag $ReleaseTag --file $BuiltExe --mainnet --pubkey $ReleaseClassicalKey --authority $ReleaseAuthorityKey
+    if ($LASTEXITCODE -ne 0) { throw "SECURITY ALERT: $ExeAsset isn't the build the release authority signed for $ReleaseTag (see above); nothing was installed" }
+    $Signed = ($Listing | Where-Object { $_ -like "sha256=*" } | Select-Object -First 1)
+    Write-Host "Verified: signed by the release authority for $ReleaseTag ($Signed)."
 
     # 4. Build provenance: this repository's release workflow built this file from the tag.
     $Attested = $false

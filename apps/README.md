@@ -27,7 +27,7 @@ Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows and Lin
 - after each action, a message that says what happened and what happens next, with Undo (through the review) for a cancellable send or a metered cheque just written;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
 - Other assets, an optional wallet for Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP that is off until you turn it on;
-- an updater that asks before it installs anything, and installs only releases signed by the release authority;
+- an updater that asks before it installs anything, and installs only releases signed by the release authority, a `k`-of-`n` policy of keyholders (an app whose pinned keys are not such a policy checks and installs no update);
 - the command line tool `xcr-cli` (wallets, payments, cheques, cold signing, release checks and more), built from the same xcr-core as the app and kept up to date with it. See [Command line tool](#command-line-tool).
 
 The application forbids `unsafe` code. Its source is on the `main` branch. The `desktop-binaries` branch holds only the signed update manifest that installed apps read; if GitHub shows you that branch, switch to `main`.
@@ -41,20 +41,23 @@ Each release has its own installer, which installs that release and no other. Re
 **Windows (64-bit x86):**
 
 ```powershell
-irm https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.ps1 | iex
+curl.exe --proto =https --tlsv1.2 -fsSLo install-desktop.ps1 https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.ps1
+notepad install-desktop.ps1   # read it first
+powershell -ExecutionPolicy Bypass -File .\install-desktop.ps1
 ```
 
 **Linux (x86-64):**
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL \
-  https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSLo install-desktop.sh \
+  https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.sh
+less install-desktop.sh   # read it first
+bash install-desktop.sh
 ```
 
 What the installers check before they install anything:
 
-- The download's SHA-256 matches `SHA256SUMS.txt` from the same release.
-- On Windows, the SHA-256 and build number also match the signed `desktop-update.manifest`. If `xcr-cli` is installed (from an earlier install, or on your PATH), the installer verifies the release authority's signatures on that manifest.
+- The release's `desktop-update.manifest` is signed by the release authority the installer pins (the classical key and a `k`-of-`n` quantum-safe release policy, made at the key ceremony: xcr-core [`docs/KEY_CEREMONY.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/KEY_CEREMONY.md)), is for the tag you asked for, and signs the download's SHA-256. The check is made by `xcr-release-verify` from an xcr-core release, which the installer downloads and checks against the SHA-256 it pins. There is no fallback to an unsigned checksum: an installer that doesn't pin a `k`-of-`n` authority and a verifier installs nothing. `scripts/test-install-desktop.sh` (run by CI) shows a signed release installing and everything else refused.
 - If the GitHub CLI is installed and signed in, the installer verifies the binary's build-provenance attestation. To make this check mandatory, pass `-RequireAttestation` (PowerShell, when you run a downloaded copy of the script) or set `XCR_REQUIRE_ATTESTATION=1` (shell).
 
 The Windows installer puts `xcr-desktop.exe` and `xcr-cli.exe` in `%LOCALAPPDATA%\Programs\Credits`, adds that folder to your user PATH, adds Desktop and Start Menu shortcuts, and has `xcr:` payment links open in Credits (for you only, without administrator rights). On Linux the shell installer puts `xcr-desktop` and `xcr-cli` in `~/.local/bin`, and adds a desktop entry that puts Credits in the applications menu and opens `xcr:` payment links with it. Set `XCR_INSTALL_DIR` to use another folder than `~/.local/bin`. The shell installer tells you if that folder is not on your PATH. To leave payment links to whatever opens them now, pass `-NoLinks` (PowerShell) or set `XCR_OPEN_LINKS=0` (shell); see [Payment links](#payment-links).
@@ -166,9 +169,9 @@ Release binaries are built by CI, never on a developer machine. The signing keys
 
 1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
 2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows and Linux binaries and `xcr-cli` from the tagged commit with `--locked`, puts `xcr-cli` inside each executable (and checks that each one installs it), signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (xcr-core [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.
-3. On the machine that holds the offline release keys, run `scripts\publish-desktop-release.ps1 -ReleaseTag <tag>`. The script:
+3. The holder of the classical release key runs `scripts\publish-desktop-release.ps1 -ReleaseTag <tag> -Policy <xcrmsig1_...>`, then, once `k` keyholders have co-signed the manifest it wrote (`xcr-cli release-cosign` on their own offline machines, then `xcr-cli release-combine`), `scripts\publish-desktop-release.ps1 -ReleaseTag <tag> -Signed desktop-update-<tag>.manifest`. The script:
    1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations;
-   2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows and Linux (`xcr-cli release-sign --artifact`, from xcr-core `main`), and verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
+   2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows and Linux (`xcr-cli release-sign --policy --artifact`, from xcr-core `main`), and, once the keyholders have signed it, verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
    3. attaches the manifest to the release and publishes it;
    4. commits the manifest, and no binary, to the `desktop-binaries` branch of this repository and of `xcr-org/xcr-core`, which is where installed apps look for it.
 
