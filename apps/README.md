@@ -23,7 +23,8 @@ Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows, macOS 
 - after each action, a message that says what happened and what happens next, with Undo (through the review) for a cancellable send or a metered cheque just written;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
 - Other assets, an optional wallet for Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP that is off until you turn it on;
-- an updater for Windows, macOS and Linux that asks before it installs anything, and installs only releases signed by the release authority.
+- an updater for Windows, macOS and Linux that asks before it installs anything, and installs only releases signed by the release authority;
+- the command line tool `xcr-cli` (wallets, payments, cheques, cold signing, release checks and more), built from the same xcr-core as the app and kept up to date with it. See [Command line tool](#command-line-tool).
 
 The application forbids `unsafe` code. Its source is on the `main` branch. The `desktop-binaries` branch holds only the signed update manifest that installed apps read; if GitHub shows you that branch, switch to `main`.
 
@@ -47,12 +48,38 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 What the installers check before they install anything:
 
 - The download's SHA-256 matches `SHA256SUMS.txt` from the same release.
-- On Windows, the SHA-256 and build number also match the signed `desktop-update.manifest`. If `xcr-cli` is installed, the installer verifies the release authority's signatures on that manifest.
+- On Windows, the SHA-256 and build number also match the signed `desktop-update.manifest`. If `xcr-cli` is installed (from an earlier install, or on your PATH), the installer verifies the release authority's signatures on that manifest.
 - If the GitHub CLI is installed and signed in, the installer verifies the binary's build-provenance attestation. To make this check mandatory, pass `-RequireAttestation` (PowerShell, when you run a downloaded copy of the script) or set `XCR_REQUIRE_ATTESTATION=1` (shell).
 
-The Windows installer puts `xcr-desktop.exe` in `%LOCALAPPDATA%\Programs\Credits` and adds Desktop and Start Menu shortcuts. On macOS the shell installer puts `Credits.app` in `~/Applications` (or `XCR_APP_DIR`), checks its code signature, and links `xcr-desktop` to it in `~/.local/bin`. On Linux it puts `xcr-desktop` in `~/.local/bin`. Set `XCR_INSTALL_DIR` to use another folder than `~/.local/bin`.
+The Windows installer puts `xcr-desktop.exe` and `xcr-cli.exe` in `%LOCALAPPDATA%\Programs\Credits`, adds that folder to your user PATH, and adds Desktop and Start Menu shortcuts. On macOS the shell installer puts `Credits.app` in `~/Applications` (or `XCR_APP_DIR`), checks its code signature, and links `xcr-desktop` to it in `~/.local/bin`. On Linux it puts `xcr-desktop` and `xcr-cli` in `~/.local/bin`. Set `XCR_INSTALL_DIR` to use another folder than `~/.local/bin`. The shell installer tells you if that folder is not on your PATH.
 
 The copies of the installers in `scripts/` carry no release tag. They need one from you (`-ReleaseTag <tag>` or `XCR_DESKTOP_TAG=<tag>`). Without a tag, `scripts\install-desktop.ps1` run from a checkout installs your own build of the source.
+
+## Command line tool
+
+Every release includes `xcr-cli`, the Credits command line tool from [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core). It is built in the same release run, from the same `Cargo.lock`, so it is exactly the xcr-core that the app uses. Open a new terminal after installing and run `xcr-cli` to list its commands, for example:
+
+```bash
+xcr-cli --version
+xcr-cli balance --wallet my.wallet
+xcr-cli release-verify desktop-update.manifest <file>
+```
+
+Where it is and how it stays up to date:
+
+| | Where | Updates |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\Programs\Credits\xcr-cli.exe`, on your user PATH | The app carries the tool inside `xcr-desktop.exe`, and the installer has it write the tool beside itself (`xcr-desktop.exe --install-cli`). After an update, the new app replaces it when it starts. |
+| macOS | `Credits.app/Contents/MacOS/xcr-cli`. To run it by name: `ln -s ~/Applications/Credits.app/Contents/MacOS/xcr-cli ~/.local/bin/xcr-cli` | It is part of the signed `Credits.app`, so an update replaces it with the bundle, and the link keeps working. |
+| Linux | `~/.local/bin/xcr-cli`, beside `xcr-desktop` | As on Windows. |
+
+Because the tool is inside the file that the release manifest signs (the executable on Windows and Linux, the `Credits.app` zip on macOS), the release authority's signatures and the app's update checks cover it too. There is nothing extra to sign or verify.
+
+When it starts, the app only replaces the copy that it wrote last (it keeps that copy's SHA-256 in `bundled-cli.sha256` in its data folder); it never adds one by itself, so a copy of the app opened from your Downloads folder leaves nothing else there. If you installed `xcr-cli` another way into the same folder, for example with xcr-core's `install.sh`, the app and the installers leave it alone. To replace it with the app's copy, run `xcr-desktop --install-cli --replace`.
+
+If you updated in the app from a release before the tool was included, run the new release's installer once, or run `xcr-desktop --install-cli` (on Windows, also add `%LOCALAPPDATA%\Programs\Credits` to your PATH, which the installer does for you). From then on, updates keep the tool current.
+
+An everyday build from source carries no tool; build it with `cargo build --release --locked -p xcr-cli`. To build an app that carries it, as the release does, build `xcr-cli` first and set `XCR_DESKTOP_BUNDLED_CLI` to its path when you build `xcr-desktop`.
 
 ## Build from source
 
@@ -104,7 +131,7 @@ cargo deny check advisories bans sources
 Release binaries are built by CI, never on a developer machine. The signing keys are never in CI.
 
 1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
-2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows, macOS (Apple Silicon and Intel) and Linux binaries from the tagged commit with `--locked`, packs each macOS binary into a signed `Credits.app` (zipped), attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. The workflow's header says which Apple secrets turn on Developer ID signing and notarization; without them `Credits.app` is signed ad hoc, which in-app updates don't mind.
+2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows, macOS (Apple Silicon and Intel) and Linux binaries and `xcr-cli` from the tagged commit with `--locked`, puts `xcr-cli` inside the Windows and Linux executables (and checks that each one installs it), packs each macOS binary and its `xcr-cli` into a signed `Credits.app` (zipped), attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. The workflow's header says which Apple secrets turn on Developer ID signing and notarization; without them `Credits.app` is signed ad hoc, which in-app updates don't mind.
 3. On the machine that holds the offline release keys, run `scripts\publish-desktop-release.ps1 -ReleaseTag <tag>`. The script:
    1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations;
    2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows, macOS Apple Silicon, macOS Intel and Linux (`xcr-cli release-sign --artifact`, from xcr-core `main`), and verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
