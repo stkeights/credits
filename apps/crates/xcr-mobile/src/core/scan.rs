@@ -27,7 +27,16 @@ pub struct GrayFrame {
 }
 
 impl GrayFrame {
+    /// The longest side a camera frame may have. QR scanning asks for 640×480; this leaves
+    /// room for any real sensor while refusing sizes only a broken driver would report.
+    pub const MAX_SIDE: usize = 8192;
+
     /// Copies a frame out of a camera buffer whose rows are `stride` bytes apart.
+    ///
+    /// `plane` must be exactly the bytes the OS reported for the buffer. Every size here comes
+    /// from a camera driver, so nothing is trusted: a stride shorter than a row, a plane too
+    /// short for the last row, a frame larger than [`Self::MAX_SIDE`] or sizes whose product
+    /// overflows all give `None` instead of a panic or a read past the plane.
     pub fn from_plane(
         width: usize,
         height: usize,
@@ -37,14 +46,20 @@ impl GrayFrame {
     ) -> Option<Self> {
         if width == 0
             || height == 0
+            || width > Self::MAX_SIDE
+            || height > Self::MAX_SIDE
             || stride < width
-            || plane.len() < stride * (height - 1) + width
         {
             return None;
         }
+        // The last row may stop at `width`: drivers don't always pad it out to `stride`.
+        let needed = stride.checked_mul(height - 1)?.checked_add(width)?;
+        if plane.len() < needed {
+            return None;
+        }
         let mut data = Vec::with_capacity(width * height);
-        for row in 0..height {
-            data.extend_from_slice(&plane[row * stride..row * stride + width]);
+        for row in plane.chunks(stride).take(height) {
+            data.extend_from_slice(row.get(..width)?);
         }
         Some(Self {
             width,
@@ -314,6 +329,51 @@ mod tests {
         assert_eq!(f.upright_size(), (2, 2));
         assert!(GrayFrame::from_plane(2, 2, 1, &plane, 0).is_none());
         assert!(GrayFrame::from_plane(4, 2, 4, &plane, 0).is_none());
+    }
+
+    #[test]
+    fn the_last_row_may_stop_short_of_the_stride() {
+        // Two rows 4 apart, 3 wide: the plane ends after the last pixel, with no padding.
+        let plane = [1, 2, 3, 9, 4, 5, 6];
+        let f = GrayFrame::from_plane(3, 2, 4, &plane, 0).unwrap();
+        assert_eq!(*f.data, vec![1, 2, 3, 4, 5, 6]);
+        assert!(GrayFrame::from_plane(3, 2, 4, &plane[..6], 0).is_none());
+    }
+
+    #[test]
+    fn sizes_a_broken_camera_driver_might_report_are_refused_without_a_panic() {
+        let plane = [0u8; 64];
+        // A negative stride or size cast to `usize`, and products that overflow.
+        for (w, h, stride) in [
+            (4, 4, usize::MAX),
+            (4, usize::MAX, 4),
+            (usize::MAX, 4, usize::MAX),
+            (4, 4, usize::MAX / 2 + 2),
+            (1 << 40, 1 << 40, 1 << 40),
+            (GrayFrame::MAX_SIDE + 1, 1, GrayFrame::MAX_SIDE + 1),
+            (0, 4, 4),
+            (4, 0, 4),
+        ] {
+            assert!(
+                GrayFrame::from_plane(w, h, stride, &plane, 0).is_none(),
+                "{w}x{h} stride {stride}"
+            );
+        }
+        // Every size against every plane length: no panic, and a frame only when it fits.
+        for w in 0..6 {
+            for h in 0..6 {
+                for stride in 0..8 {
+                    for len in 0..40 {
+                        let got = GrayFrame::from_plane(w, h, stride, &plane[..len], 0);
+                        let fits = w > 0 && h > 0 && stride >= w && len >= stride * (h - 1) + w;
+                        assert_eq!(got.is_some(), fits, "{w}x{h} stride {stride} len {len}");
+                        if let Some(f) = got {
+                            assert_eq!(f.data.len(), w * h);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
