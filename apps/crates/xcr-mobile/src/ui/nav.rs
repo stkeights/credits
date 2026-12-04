@@ -37,7 +37,7 @@
 
 use xcr_ui::Icon;
 
-use super::{family, merchant, offline, p2p, payments, safety, together};
+use super::{family, lightning, merchant, offline, p2p, payments, safety, together};
 
 /// A screen inside the Trade tab, for deep links and screenshots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +130,9 @@ pub enum Route {
     HomeNode,
     /// Receipts, refunds and exchange reserves: the merchant tools.
     Merchant,
+    /// Paying a Lightning invoice with XCR through someone who has Lightning, and paying
+    /// someone's for XCR (from Pay, or a scanned invoice or code).
+    Lightning,
     /// Bitcoin, Ether, stablecoins and the other assets held on their own chains.
     OtherAssets,
     /// Everything on Home that needs the person, most urgent first ("See all").
@@ -145,6 +148,7 @@ impl Route {
             Route::NeedsYou => Tab::Home,
             Route::Payments | Route::Handle | Route::Offline | Route::Merchant => Tab::Pay,
             Route::Outbox => Tab::Pay,
+            Route::Lightning => Tab::Pay,
             _ => Tab::You,
         }
     }
@@ -199,4 +203,6 @@ pub(super) enum PasteTo {
     External,
     /// The code from your computer (Settings, Your computer).
     HomeNode,
+    /// An invoice, an address, a payer's code or a payment proof (Pay, Lightning invoices).
+    Lightning(lightning::PasteField),
 }

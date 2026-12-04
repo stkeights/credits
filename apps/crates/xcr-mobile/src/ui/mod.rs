@@ -52,6 +52,7 @@ mod family;
 mod grow;
 mod home;
 mod home_node;
+mod lightning;
 mod merchant;
 mod nav;
 mod needs_you;
@@ -135,6 +136,7 @@ pub struct MobileApp {
     external: external::State,
     tax: tax::State,
     home_node: home_node::State,
+    lightning: lightning::State,
     /// The last toast seen, so each one gives one haptic.
     toast_seen: Option<Instant>,
     haptic: Option<Haptic>,
@@ -173,6 +175,7 @@ impl MobileApp {
             external: Default::default(),
             tax: Default::default(),
             home_node: Default::default(),
+            lightning: Default::default(),
             toast_seen: None,
             haptic: None,
         }

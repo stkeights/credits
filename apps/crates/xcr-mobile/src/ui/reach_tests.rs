@@ -119,6 +119,15 @@ fn the_outbox_is_three_taps_from_pay_and_back_returns_to_offline() {
 }
 
 #[test]
+fn lightning_invoices_are_two_taps_from_pay() {
+    // Tap 1: Pay. Tap 2: Lightning invoices.
+    let mut h = harness(|a| a.set_tab(Tab::Pay));
+    tap(&mut h, "Lightning invoices");
+    assert_eq!(h.state().route(), Some(Route::Lightning));
+    assert_eq!(h.state().tab(), Tab::Pay);
+}
+
+#[test]
 fn your_computer_is_three_taps_from_you_and_back_returns_to_settings() {
     // Tap 1: You. Tap 2: Settings. Tap 3: Your computer.
     let mut h = harness(|a| a.set_tab(Tab::You));

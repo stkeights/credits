@@ -82,6 +82,7 @@ impl MobileApp {
             self.external.scrub_secrets();
             self.payments.scrub_secrets();
             self.safety.scrub_secrets();
+            self.lightning.scrub_secrets();
         }
         // The plate is shown only while its screen is open.
         if self.route() != Some(Route::Plate) && self.plate.holds_secrets() {
@@ -102,6 +103,7 @@ impl MobileApp {
         self.external.can_scan = self.camera.is_some();
         self.payments.can_scan = self.camera.is_some();
         self.home_node.can_scan = self.camera.is_some();
+        self.lightning.can_scan = self.camera.is_some();
         if snap.ready() {
             self.main_shell(ctx, &snap, &pal, insets);
         } else {
@@ -112,6 +114,7 @@ impl MobileApp {
             || std::mem::take(&mut self.together.scan_requested)
             || std::mem::take(&mut self.payments.scan_requested)
             || std::mem::take(&mut self.home_node.scan_requested)
+            || std::mem::take(&mut self.lightning.scan_requested)
         {
             self.open_scanner(ctx);
         }
@@ -147,6 +150,9 @@ impl MobileApp {
             } else if self.external.accept_code(&text, &snap) {
                 // An address or payment request on another chain (Bitcoin, Ethereum, Solana...).
                 self.open(Route::OtherAssets);
+            } else if self.lightning.accept_code(&text) {
+                // A code from someone paying a Lightning invoice through you: Pay, Lightning.
+                self.open(Route::Lightning);
             } else {
                 if !self.payments.accept_code(&text) {
                     self.send.to = text.trim().to_owned();
@@ -181,6 +187,15 @@ impl MobileApp {
         if self.home_node.accept_code(&self.send.to) {
             self.send.to.clear();
             self.open_home_node();
+        }
+        if self.lightning.accept_code(&self.send.to) {
+            self.send.to.clear();
+            self.open(Route::Lightning);
+        }
+        // A Lightning invoice scanned or pasted in Other assets opens Pay, Lightning invoices.
+        if let Some(invoice) = self.external.take_lightning() {
+            self.lightning.open_invoice(&invoice);
+            self.open(Route::Lightning);
         }
         if self.payments.section != payments::Section::Closed
             && self.route() != Some(Route::Payments)
@@ -424,6 +439,9 @@ impl MobileApp {
                 None
             }
             Some(Route::Merchant) => merchant::show(ui, pal, snap, ctrl, &mut self.merchant),
+            Some(Route::Lightning) => {
+                super::lightning::show(ui, pal, snap, ctrl, &mut self.lightning)
+            }
             Some(Route::OtherAssets) => {
                 external::show(ui, pal, snap, ctrl, &mut self.external);
                 None
@@ -473,6 +491,7 @@ impl MobileApp {
             Route::Outbox => "Outbox",
             Route::HomeNode => "Your computer",
             Route::Merchant => "Merchant tools",
+            Route::Lightning => "Lightning invoices",
             Route::OtherAssets => "Other assets",
             Route::TaxReport => "Tax report",
         }

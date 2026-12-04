@@ -169,6 +169,17 @@ const DEEPER: &[(&str, Setup)] = &[
     ("connectivity", |a| a.open(Route::Connectivity)),
     ("settings", |a| a.open(Route::Settings)),
     ("settings-your-computer", |a| a.open_home_node()),
+    ("pay-lightning", |a| a.open_lightning_invoice("")),
+    ("pay-lightning-invoice", |a| {
+        let (invoice, _, _) =
+            xcr_mobile::core::demo::lightning::invoice(0x31, 42_000, "Coffee", 60, 3_600);
+        a.open_lightning_invoice(&invoice)
+    }),
+    ("pay-lightning-for-someone", |a| {
+        let snap = demo_snapshot(Appearance::Light);
+        let item = &snap.lightning.items[0];
+        a.open_lightning_code(&item.code())
+    }),
     ("advanced", |a| {
         a.open_ownership_proof("ExampleX withdrawal 4f1c")
     }),

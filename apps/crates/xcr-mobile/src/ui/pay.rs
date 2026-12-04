@@ -169,6 +169,12 @@ pub fn show(
                     "Merchant tools",
                     "Tills, receipts, refunds and exchange reserves",
                 ),
+                (
+                    Route::Lightning,
+                    Icon::Fast,
+                    super::lightning::ENTRY.0,
+                    super::lightning::ENTRY.1,
+                ),
             ] {
                 if widgets::list_row(
                     ui,

@@ -167,6 +167,20 @@ impl MobileApp {
         self.stack.push(Route::Outbox);
     }
 
+    /// Opens Pay, Lightning invoices, on paying `invoice` (empty for the screen as it is).
+    pub fn open_lightning_invoice(&mut self, invoice: &str) {
+        self.open(Route::Lightning);
+        if !invoice.is_empty() {
+            self.lightning.open_invoice(invoice);
+        }
+    }
+
+    /// Opens Pay, Lightning invoices, on paying someone's invoice from their `code`.
+    pub fn open_lightning_code(&mut self, code: &str) {
+        self.open(Route::Lightning);
+        self.lightning.open_code(code);
+    }
+
     /// Opens Your computer over Settings, so Back returns to Settings (as after tapping it
     /// there).
     pub fn open_home_node(&mut self) {

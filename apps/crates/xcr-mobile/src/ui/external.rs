@@ -90,6 +90,9 @@ pub struct State {
     choosing: Option<PaymentRequest>,
     /// Why a scanned code can't be paid from here.
     message: Option<String>,
+    /// A Lightning invoice scanned or pasted here, handed to Pay, Lightning invoices, where
+    /// it's paid with XCR through someone who has Lightning (`ui::lightning`).
+    lightning: Option<String>,
     qr: Option<(String, xcr_sdk::QrCode)>,
     copied_at: Option<Instant>,
     notice_seen: u64,
@@ -142,14 +145,19 @@ impl State {
                 self.message = Some(why);
                 true
             }
-            Scanned::Lightning(_) => {
+            Scanned::Lightning(invoice) => {
                 self.page = Page::List;
-                self.message =
-                    Some("Lightning invoices can't be paid from this wallet yet.".to_owned());
+                self.message = None;
+                self.lightning = Some(invoice);
                 true
             }
             Scanned::Credits(_) | Scanned::Unknown => false,
         }
+    }
+
+    /// The Lightning invoice last scanned or pasted here, once.
+    pub(super) fn take_lightning(&mut self) -> Option<String> {
+        self.lightning.take()
     }
 
     pub(super) fn deliver_paste(&mut self, text: &str, snap: &Snapshot) {
