@@ -8,6 +8,7 @@ pub mod controller;
 pub mod demo;
 pub mod market;
 pub mod net;
+pub mod recovery;
 pub mod scan;
 pub mod secure;
 pub mod state;

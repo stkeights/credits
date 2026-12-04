@@ -560,6 +560,14 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         ("decode_mnemonic_24", reader(xcr_sdk::decode_mnemonic_24)),
         (
+            "recover_century_backup",
+            reader(xcr_sdk::recover_century_backup),
+        ),
+        (
+            "recovery::plate::parse_code",
+            reader(xcr_mobile::core::recovery::plate::parse_code),
+        ),
+        (
             "StealthMetaAddress::from_uri",
             reader(xcr_crypto::StealthMetaAddress::from_uri),
         ),
