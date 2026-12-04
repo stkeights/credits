@@ -92,7 +92,8 @@ pub(super) fn save_plan(cmd: SafetyCommand, ctx: &SafetyCtx<'_>) {
         );
     }
     let target = (snap.active_mode, snap.pocket_address);
-    let wallet_opt = (!decoy_open() && ctx.wallet_file.exists()).then_some(ctx.wallet_file);
+    let wallet_opt =
+        (!decoy_open(ctx.app_dir) && ctx.wallet_file.exists()).then_some(ctx.wallet_file);
     let policy = match ctx.ask_either_node(|node| {
         build_legacy_policy_from_specs(
             seed,

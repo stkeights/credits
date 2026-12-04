@@ -258,7 +258,7 @@ fn a_decoy_session_looks_like_a_wallet_without_sos_and_leaves_the_app_folder_alo
     app.run(UserCommand::LockWallet);
     assert!(!in_decoy(&app));
     assert!(!scratch.exists());
-    assert!(crate::safety_tab::session_decoy("731905").is_none());
+    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_none());
     let after = contents(&app.dir);
     assert_eq!(
         before.keys().collect::<Vec<_>>(),

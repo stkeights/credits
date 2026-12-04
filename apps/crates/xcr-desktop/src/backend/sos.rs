@@ -227,7 +227,7 @@ impl Worker<'_> {
         }
         let mine = xcr_sdk::open_paired_wallet(&raw, password).map_err(|_| refused())?;
         let _ = xcr_sdk::open_paired_wallet(&raw, pin);
-        match crate::safety_tab::session_decoy(pin) {
+        match crate::safety_tab::session_decoy(self.ctx.real_app_dir, pin) {
             Some(decoy) if *mine.seed.as_bytes() == session => Ok(xcr_cli::cli_keys_seed(&decoy)),
             _ => Err(refused()),
         }

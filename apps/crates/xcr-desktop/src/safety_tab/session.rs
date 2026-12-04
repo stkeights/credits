@@ -9,48 +9,82 @@ use xcr_cli::duress_pin::DecoyScratch;
 use xcr_cli::wallet_safety;
 use xcr_cli::wallet_safety::{SafetyView, notebook_path};
 use xcr_sdk::{
-    ShamirShare, SlotRole, WalletNotebook, combine_secret_shamir, encode_mnemonic_24, network_seed,
-    pocket_keypair,
+    ShamirShare, SlotRole, WalletNotebook, ZeroizingSeed, combine_secret_shamir,
+    encode_mnemonic_24, network_seed, pocket_keypair,
 };
 use xcr_types::Amount;
 
 use crate::backend::{ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, set_toast};
 
-/// The open decoy session: its throwaway folder and the real data folder it stands in for.
-static DECOY: Mutex<Option<(DecoyScratch, PathBuf)>> = Mutex::new(None);
+/// A duress PIN "set" inside a decoy session: the decoy can't hold a second decoy, so the PIN
+/// and the wallet it would open live in that session's memory until it locks. Kept so that
+/// what a real wallet does with its duress PIN (open the Silent SOS setup for it) the decoy
+/// does with this one (`backend/sos.rs`, `session_decoy_seed`). The PIN is kept only as a hash.
+pub(super) struct SessionPin {
+    pub(super) pin: [u8; 32],
+    pub(super) master: ZeroizingSeed,
+}
 
-/// Where wallet data goes: the app's folder, or the decoy session's throwaway folder.
+/// An open decoy session: the app folder it stands in for, its throwaway folder, and a duress
+/// PIN set inside it.
+struct DecoySession {
+    real: PathBuf,
+    scratch: DecoyScratch,
+    pin: Option<SessionPin>,
+}
+
+/// The open decoy sessions, one at most per app folder. Everything a session holds belongs to
+/// its app folder alone: another folder (another app's data, or a test's) never sees it, and
+/// it goes when that folder's wallet locks or another wallet opens there.
+static DECOYS: Mutex<Vec<DecoySession>> = Mutex::new(Vec::new());
+
+/// Runs `f` on the decoy session open for `app_dir`, if there is one.
+fn with_decoy<R>(app_dir: &Path, f: impl FnOnce(&mut DecoySession) -> R) -> Option<R> {
+    let mut all = DECOYS.lock().unwrap();
+    all.iter_mut().find(|d| d.real == app_dir).map(f)
+}
+
+/// Where wallet data goes: the app's folder, or its decoy session's throwaway folder.
 pub(crate) fn data_dir(app_dir: &Path) -> PathBuf {
-    match DECOY.lock().unwrap().as_ref() {
-        Some((scratch, real)) if real == app_dir => scratch.path().to_path_buf(),
-        _ => app_dir.to_path_buf(),
-    }
+    with_decoy(app_dir, |d| d.scratch.path().to_path_buf()).unwrap_or_else(|| app_dir.to_path_buf())
 }
 
 /// The app's own folder, even when `dir` is a decoy session's throwaway folder. For things that
 /// aren't wallet data: the background node and updates.
 pub(crate) fn real_dir(dir: &Path) -> PathBuf {
-    match DECOY.lock().unwrap().as_ref() {
-        Some((scratch, real)) if scratch.path() == dir => real.clone(),
-        _ => dir.to_path_buf(),
-    }
+    let all = DECOYS.lock().unwrap();
+    all.iter()
+        .find(|d| d.scratch.path() == dir)
+        .map_or_else(|| dir.to_path_buf(), |d| d.real.clone())
 }
 
-/// `true` while the duress PIN's wallet is open.
-pub(crate) fn decoy_open() -> bool {
-    DECOY.lock().unwrap().is_some()
+/// `true` while the duress PIN's wallet is open in the app whose folder is `app_dir`.
+pub(crate) fn decoy_open(app_dir: &Path) -> bool {
+    with_decoy(app_dir, |_| ()).is_some()
+}
+
+/// The duress PIN set in `app_dir`'s decoy session: read or replace it. `None` without a
+/// decoy session.
+pub(super) fn with_session_pin<R>(
+    app_dir: &Path,
+    f: impl FnOnce(&mut Option<SessionPin>) -> R,
+) -> Option<R> {
+    with_decoy(app_dir, |d| f(&mut d.pin))
 }
 
 /// Called after an unlock with what opened. Starts a decoy session for the decoy, and loads the
-/// wallet's notebook into the snapshot either way.
+/// wallet's notebook into the snapshot either way. `app_dir` is the app's own folder.
 pub(crate) fn begin_session(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32], role: SlotRole) {
-    super::duress_ops::forget_session_decoy();
-    if role.is_decoy() {
-        if let Ok(scratch) = DecoyScratch::create() {
-            *DECOY.lock().unwrap() = Some((scratch, app_dir.to_path_buf()));
-        }
-    } else {
-        *DECOY.lock().unwrap() = None;
+    // Whatever was open in this folder before is over: its throwaway folder and PIN go.
+    DECOYS.lock().unwrap().retain(|d| d.real != app_dir);
+    if role.is_decoy()
+        && let Ok(scratch) = DecoyScratch::create()
+    {
+        DECOYS.lock().unwrap().push(DecoySession {
+            real: app_dir.to_path_buf(),
+            scratch,
+            pin: None,
+        });
     }
     let path = notebook_path(&data_dir(app_dir), st.pocket_address);
     st.safety = SafetyView {
@@ -67,12 +101,15 @@ pub(crate) fn reload_notebook(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 3
     st.safety.notebook = WalletNotebook::load(&path, seed);
 }
 
-/// Called on lock. Ends a decoy session (deleting its folder) and returns `true` if one was
-/// open, so the backend can put the real wallet's view back.
-pub(crate) fn end_session(st: &mut UiSnapshot) -> bool {
-    super::duress_ops::forget_session_decoy();
+/// Called on lock with the app's own folder. Ends its decoy session (deleting its folder and
+/// forgetting a PIN set in it) and returns `true` if one was open, so the backend can put the
+/// real wallet's view back.
+pub(crate) fn end_session(app_dir: &Path, st: &mut UiSnapshot) -> bool {
     st.safety = SafetyView::default();
-    DECOY.lock().unwrap().take().is_some()
+    let mut all = DECOYS.lock().unwrap();
+    let before = all.len();
+    all.retain(|d| d.real != app_dir);
+    all.len() != before
 }
 
 pub(super) fn save_notebook(app_dir: &Path, st: &UiSnapshot, seed: &[u8; 32]) {

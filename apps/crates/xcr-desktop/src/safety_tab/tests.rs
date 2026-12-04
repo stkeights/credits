@@ -30,21 +30,60 @@ fn a_decoy_session_writes_to_its_own_folder_and_cleans_up() {
     let _ = std::fs::create_dir_all(&app);
     let mut st = UiSnapshot::default();
     begin_session(&app, &mut st, &[5; 32], SlotRole::Decoy);
-    assert!(decoy_open());
+    assert!(decoy_open(&app));
     let scratch = data_dir(&app);
     assert_ne!(scratch, app);
     assert!(scratch.exists());
     assert_eq!(real_dir(&scratch), app);
     assert!(!st.safety.duress_on, "the decoy shows the PIN as off");
-    assert!(end_session(&mut st));
+    assert!(end_session(&app, &mut st));
     assert!(!scratch.exists());
     assert_eq!(data_dir(&app), app);
 
     begin_session(&app, &mut st, &[5; 32], SlotRole::Guarded);
-    assert!(!decoy_open());
+    assert!(!decoy_open(&app));
     assert!(st.safety.duress_on);
-    assert!(!end_session(&mut st));
+    assert!(!end_session(&app, &mut st));
     let _ = std::fs::remove_dir_all(&app);
+}
+
+#[test]
+fn a_decoy_session_belongs_to_its_own_app_folder() {
+    let _guards = crate::backend::guards_test_lock();
+    let base = std::env::temp_dir().join(format!("xcr-desk-two-apps-{}", std::process::id()));
+    let (a, b) = (base.join("a"), base.join("b"));
+    let _ = std::fs::create_dir_all(&a);
+    let _ = std::fs::create_dir_all(&b);
+    let (mut sa, mut sb) = (UiSnapshot::default(), UiSnapshot::default());
+    begin_session(&a, &mut sa, &[5; 32], SlotRole::Decoy);
+    begin_session(&b, &mut sb, &[6; 32], SlotRole::Guarded);
+
+    // The decoy in `a` is not seen from `b`: its data stays in its own folder.
+    assert!(decoy_open(&a));
+    assert!(!decoy_open(&b));
+    assert_eq!(data_dir(&b), b);
+    let scratch = data_dir(&a);
+    assert_ne!(scratch, a);
+    assert_eq!(real_dir(&scratch), a);
+    assert_eq!(real_dir(&b), b);
+
+    // A duress PIN set in `a`'s session belongs to it alone.
+    super::session::with_session_pin(&a, |p| {
+        *p = Some(super::session::SessionPin {
+            pin: super::duress_ops::pin_hash("731905"),
+            master: ZeroizingSeed::new([9; 32]),
+        });
+    });
+    assert_eq!(super::session_decoy(&a, "731905"), Some([9; 32]));
+    assert_eq!(super::session_decoy(&b, "731905"), None);
+
+    // Locking `b` leaves `a`'s session as it is; locking `a` ends it.
+    assert!(!end_session(&b, &mut sb));
+    assert!(decoy_open(&a) && scratch.exists());
+    assert!(end_session(&a, &mut sa));
+    assert!(!scratch.exists());
+    assert_eq!(super::session_decoy(&a, "731905"), None);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
