@@ -1,13 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# 1-Command Signed Release Publisher for Credits Desktop
-# Uses dot-separated artifact versioning (`<major>.<minor>.<build>.<short_sha>`, e.g. `0.4.113.fe2b71f`),
-# builds `xcr-desktop.exe`, signs `desktop-update.manifest` (`XCR_UPDATE_V1`) using your
-# private offline `.local-secrets\release-signing-v2.wallet`, updates your local install, and
-# publishes both assets to the HTTPS distribution branch (`desktop-binaries`) and GitHub Releases.
+# Signs and publishes a Credits Desktop release that CI has built.
+#
+# The binaries are never built on this machine. The steps of a release:
+#
+#   1. Bump BUILD_NUMBER (`-BumpBuild` does it), commit, and push the tag
+#      `desktop-<major>.<minor>.<BUILD_NUMBER>` (e.g. `desktop-0.5.204`).
+#   2. `.github/workflows/release.yml` builds the tag for Windows, macOS and Linux, attests each
+#      binary's build provenance, and stages a DRAFT GitHub Release with the binaries,
+#      SHA256SUMS.txt and the installers. Nobody is offered a draft.
+#   3. This script, run with `-ReleaseTag desktop-X.Y.N` on the machine that holds the offline
+#      release keys (`.local-secrets\release-signing-v2.wallet`):
+#        a. downloads the draft's files and checks them against SHA256SUMS.txt and against
+#           their build-provenance attestations (built by this repository's release workflow,
+#           from this tag);
+#        b. signs `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures and the
+#           quantum-safe V3 signature) for the Windows binary, with its download address inside
+#           the release, and checks it the way an installed app will (`xcr-cli release-verify`);
+#        c. attaches the manifest to the release and publishes it;
+#        d. only then commits the manifest to the `desktop-binaries` branch here and in
+#           xcr-org/xcr-core. Installed apps poll that file: builds since the repository split
+#           read it from xcr-desktop, and 0.4.x builds read
+#           raw.githubusercontent.com/OctoKeights/credits/desktop-binaries/desktop-update.manifest,
+#           which GitHub serves from xcr-org/xcr-core. The branch gets a new commit with the
+#           manifest only; no binary is pushed to a branch any more, and history is not rewritten.
 #
 # -HandoverFromOldKey signs with the retired `.local-secrets\release-signing.wallet` instead. Use
-# it exactly once: for the first release that pins the new key, so apps that still trust the old
+# it exactly once: for the first release that pins a new key, so apps that still trust the old
 # key accept it. After that, every release is signed with the new key.
 #
 # -ProtocolVersion and -RequiredByEpoch go into the manifest's protocol lines, signed under
@@ -16,8 +35,11 @@
 # an ordinary release: protocol version 1, no required epoch.
 
 param(
+    # The release to sign and publish, as tagged: desktop-<major>.<minor>.<BUILD_NUMBER>.
+    [ValidatePattern('^(desktop-\d+\.\d+\.\d+)?$')]
+    [string]$ReleaseTag = "",
+    # Adds one to BUILD_NUMBER and stops, so the bump can be committed and tagged.
     [switch]$BumpBuild,
-    [switch]$SignGitHubRelease,
     [switch]$HandoverFromOldKey,
     [ValidateRange(1, 65535)]
     [int]$ProtocolVersion = 1,
@@ -25,8 +47,11 @@ param(
     [ValidatePattern('^\d*$')]
     [string]$RequiredByEpoch = "",
     [string]$Notes = "Latest Credits Desktop improvements & security updates",
-    [string]$ReleaseTag = "v0.4.0-testnet",
-    [string]$BinaryDistBranch = "desktop-binaries",
+    # The branch whose `desktop-update.manifest` installed apps poll. Empty skips step d.
+    [string]$ManifestBranch = "desktop-binaries",
+    # Repositories that carry that branch. xcr-core's copy is the one 0.4.x apps read; keep it
+    # until no 0.4.x installs remain.
+    [string[]]$ManifestRepos = @("xcr-org/xcr-desktop", "xcr-org/xcr-core"),
     # Where the release keys live; defaults to this checkout's .local-secrets.
     [string]$SecretsDir = ""
 )
@@ -34,25 +59,54 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
-
-$CargoToml = Join-Path $RepoRoot "Cargo.toml"
-$RawCargo = [System.IO.File]::ReadAllText($CargoToml)
-$VerMatch = [regex]::Match($RawCargo, 'version\s*=\s*"(\d+\.\d+)(?:\.\d+)?"')
-$SemVerSeries = if ($VerMatch.Success) { $VerMatch.Groups[1].Value } else { "0.4" }
+$Repo = "xcr-org/xcr-desktop"
+$ReleaseWorkflow = "$Repo/.github/workflows/release.yml"
 
 $BuildNumFile = Join-Path $RepoRoot "BUILD_NUMBER"
 if (-not (Test-Path $BuildNumFile)) {
     throw "Missing workspace BUILD_NUMBER file at $BuildNumFile"
 }
-$BuildNum = [uint64]([System.IO.File]::ReadAllText($BuildNumFile).Trim())
-if ($BumpBuild -and -not $SignGitHubRelease) {
-    $BuildNum = $BuildNum + 1
-    [System.IO.File]::WriteAllText($BuildNumFile, "$BuildNum`n")
-    Write-Host "Bumped BUILD_NUMBER -> $BuildNum (commit before releasing so HEAD SHA matches exact source)" -ForegroundColor Cyan
+
+if ($BumpBuild) {
+    $Next = [uint64]([System.IO.File]::ReadAllText($BuildNumFile).Trim()) + 1
+    [System.IO.File]::WriteAllText($BuildNumFile, "$Next`n")
+    $RawCargo = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "Cargo.toml"))
+    $VerMatch = [regex]::Match($RawCargo, 'version\s*=\s*"(\d+\.\d+)(?:\.\d+)?"')
+    if (-not $VerMatch.Success) { throw "Couldn't read the version from Cargo.toml" }
+    $NextTag = "desktop-$($VerMatch.Groups[1].Value).$Next"
+    Write-Host "Bumped BUILD_NUMBER -> $Next. Next:" -ForegroundColor Cyan
+    Write-Host "  git commit -am `"chore(release): build $Next`""
+    Write-Host "  git push origin main"
+    Write-Host "  git tag $NextTag; git push origin $NextTag"
+    Write-Host "  (wait for the Release Credits Desktop workflow to stage the draft)"
+    Write-Host "  scripts\publish-desktop-release.ps1 -ReleaseTag $NextTag"
+    return
 }
 
-$ShortSha = (& git rev-parse --short=7 HEAD).Trim().ToLowerInvariant()
-$FullVersion = "$SemVerSeries.$BuildNum.$ShortSha"
+if ($ReleaseTag -eq "") { throw "Name the release to sign: -ReleaseTag desktop-X.Y.N (or -BumpBuild to start one)" }
+if (-not (Get-Command gh.exe -ErrorAction SilentlyContinue)) {
+    throw "The GitHub CLI (gh) is needed to fetch the draft release, check its attestations and publish it: https://cli.github.com"
+}
+
+# Runs a native command and stops the script if it fails.
+function Invoke-Checked([string]$What, [scriptblock]$Command) {
+    & $Command
+    if ($LASTEXITCODE -ne 0) { throw "$What failed (exit code $LASTEXITCODE)" }
+}
+
+# ---- The tag: which commit, which build, which version string the app reports.
+Invoke-Checked "git fetch of tag $ReleaseTag" { & git fetch --quiet origin "refs/tags/${ReleaseTag}:refs/tags/${ReleaseTag}" }
+$TagCommit = (& git rev-parse --verify "refs/tags/$ReleaseTag^{commit}").Trim().ToLowerInvariant()
+if ($LASTEXITCODE -ne 0 -or $TagCommit -notmatch '^[0-9a-f]{40}$') { throw "Tag $ReleaseTag doesn't exist on origin" }
+$TagParts = $ReleaseTag.Substring("desktop-".Length) -split '\.'
+$SemVerSeries = "$($TagParts[0]).$($TagParts[1])"
+$BuildNum = [uint64]$TagParts[2]
+$TaggedBuild = ((& git show "${TagCommit}:BUILD_NUMBER") -join "").Trim()
+if ($LASTEXITCODE -ne 0 -or $TaggedBuild -ne "$BuildNum") {
+    throw "Tag $ReleaseTag names build $BuildNum but BUILD_NUMBER at that commit is '$TaggedBuild'"
+}
+# The same string build.rs compiles into the app: <major>.<minor>.<build>.<first 7 of the commit>.
+$FullVersion = "$SemVerSeries.$BuildNum.$($TagCommit.Substring(0, 7))"
 
 if ($SecretsDir -eq "") { $SecretsDir = Join-Path $RepoRoot ".local-secrets" }
 $CurrentKeyWallet = Join-Path $SecretsDir "release-signing-v2.wallet"
@@ -75,51 +129,67 @@ function Read-ReleaseKeys([string[]]$Lines) {
     return @{ Classical = $Classical; QuantumSafe = $QuantumSafe }
 }
 
-$StageDir = Join-Path $RepoRoot "target\release\desktop-publish"
+# ---- a. Fetch what CI built, and check it is what CI built.
+$StageDir = Join-Path $RepoRoot "target\release\desktop-publish\$ReleaseTag"
+if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-$PublishedExeName = "xcr-desktop-windows-x86_64.exe"
+$Binaries = @(
+    "xcr-desktop-windows-x86_64.exe",
+    "xcr-desktop-macos-aarch64",
+    "xcr-desktop-macos-x86_64",
+    "xcr-desktop-linux-x86_64"
+)
+$PublishedExeName = $Binaries[0]
 $PublishedExePath = Join-Path $StageDir $PublishedExeName
-$DownloadUrl = if ($SignGitHubRelease) {
-    "https://github.com/xcr-org/xcr-desktop/releases/download/$ReleaseTag/$PublishedExeName"
-} else {
-    "https://raw.githubusercontent.com/xcr-org/xcr-desktop/$BinaryDistBranch/$PublishedExeName"
+$DownloadUrl = "https://github.com/$Repo/releases/download/$ReleaseTag/$PublishedExeName"
+
+Write-Host "Downloading the CI-built files of $ReleaseTag..." -ForegroundColor Cyan
+Invoke-Checked "gh release download (has the release workflow finished staging $ReleaseTag?)" {
+    & gh.exe release download $ReleaseTag --repo $Repo --dir $StageDir --clobber
 }
 
+$Sums = @{}
+foreach ($Line in [System.IO.File]::ReadAllLines((Join-Path $StageDir "SHA256SUMS.txt"))) {
+    if ($Line -match '^([0-9a-f]{64})\s+\*?(\S+)\s*$') { $Sums[$Matches[2]] = $Matches[1] }
+}
+foreach ($Name in ($Binaries + @("install-desktop.sh", "install-desktop.ps1"))) {
+    $Path = Join-Path $StageDir $Name
+    if (-not (Test-Path $Path)) { throw "The release has no $Name" }
+    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+    if (-not $Sums.ContainsKey($Name) -or $Sums[$Name] -ne $Actual) {
+        throw "SHA-256 of $Name ($Actual) isn't the one in SHA256SUMS.txt ($($Sums[$Name])); refusing to sign"
+    }
+    # Signed for this repository's release workflow, run for this tag, at the tagged commit.
+    Invoke-Checked "Build-provenance check of $Name" {
+        & gh.exe attestation verify $Path --repo $Repo --signer-workflow $ReleaseWorkflow --source-ref "refs/tags/$ReleaseTag" --source-digest $TagCommit
+    }
+}
+Write-Host "All release files match SHA256SUMS.txt and their build-provenance attestations." -ForegroundColor Green
+
+# ---- b. Sign the manifest.
 $SiblingCore = if (Test-Path (Join-Path (Split-Path -Parent $RepoRoot) "xcr-core\Cargo.toml")) {
     Join-Path (Split-Path -Parent $RepoRoot) "xcr-core"
 } else {
     Join-Path (Split-Path -Parent $RepoRoot) "credit"
 }
 $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
-    & cargo build --release --manifest-path (Join-Path $SiblingCore "Cargo.toml") -p xcr-cli
+    & cargo build --release --locked --manifest-path (Join-Path $SiblingCore "Cargo.toml") -p xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-cli in sibling core repo failed" }
     Join-Path $SiblingCore "target\release\xcr-cli.exe"
 } elseif (Get-Command xcr-cli.exe -ErrorAction SilentlyContinue) {
     (Get-Command xcr-cli.exe).Source
 } else {
     $ToolsDir = Join-Path $RepoRoot "target\release\core-cli"
-    & cargo install --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git xcr-cli
+    & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli failed" }
     Join-Path $ToolsDir "bin\xcr-cli.exe"
-}
-
-if ($SignGitHubRelease) {
-    Write-Host "Downloading CI-built release binary from $DownloadUrl ..." -ForegroundColor Cyan
-    & curl.exe -fsSL --max-time 120 $DownloadUrl -o $PublishedExePath
-    if ($LASTEXITCODE -ne 0) { throw "Failed to download $DownloadUrl (wait for GitHub Actions release workflow to finish)" }
-} else {
-    Write-Host "Building release binary xcr-desktop ($FullVersion)..." -ForegroundColor Cyan
-    & cargo build --release -p xcr-desktop
-    if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-desktop failed" }
-    $BuiltDesktop = Join-Path $RepoRoot "target\release\xcr-desktop.exe"
-    Copy-Item -Force $BuiltDesktop $PublishedExePath
 }
 
 $ManifestPath = Join-Path $StageDir "desktop-update.manifest"
 
 # The release being shipped must pin the current keys, or it could never be updated again. Both
-# are pinned in xcr-core (`crates/xcr-sdk/src/release_authority.rs`), which the app and this
+# are pinned in xcr-core (`crates/xcr-release/src/release_authority.rs`), which the app and this
 # xcr-cli are built from: the classical key and the quantum-safe key. An update is refused unless
 # it is signed with both.
 $PinnedKeys = Read-ReleaseKeys (& $CliExe release-authority)
@@ -128,6 +198,9 @@ $CurrentKeys = Read-ReleaseKeys (& $CliExe release-keygen --wallet $CurrentKeyWa
 if ($LASTEXITCODE -ne 0) { throw "Couldn't read the current release key" }
 if ($CurrentKeys.Classical -ne $PinnedKeys.Classical) {
     throw "xcr-core pins classical key $($PinnedKeys.Classical) but release-signing-v2.wallet is $($CurrentKeys.Classical); refusing to ship a build that pins the wrong key"
+}
+if ($PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
+    throw "xcr-core still pins the placeholder quantum-safe key. Pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to $($CurrentKeys.QuantumSafe), tag xcr-core, and build the release from that tag: an app built with the placeholder could never be updated again."
 }
 if ($PinnedKeys.QuantumSafe.StartsWith("04") -and $CurrentKeys.QuantumSafe -ne $PinnedKeys.QuantumSafe) {
     throw "xcr-core pins quantum-safe key $($PinnedKeys.QuantumSafe) but release-signing-v2.wallet is $($CurrentKeys.QuantumSafe); refusing to ship a build that pins the wrong key"
@@ -151,11 +224,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 $FormattedManifest = ($ManifestText.Trim() + "`n")
 
-# Every release must carry signed protocol lines matching what was asked for, or the app
-# couldn't warn anyone before an activation.
+# The manifest must say exactly what was asked for: this build, this binary, this address, and
+# signed protocol lines, or the app couldn't warn anyone before an activation.
 $ManifestLines = $FormattedManifest -split "`n"
-if ($ManifestLines -notcontains "protocol_version=$ProtocolVersion") {
-    throw "Signed manifest doesn't say protocol_version=$ProtocolVersion"
+foreach ($Need in @("version=$FullVersion", "build_number=$BuildNum", "windows_x86_64_url=$DownloadUrl", "windows_x86_64_sha256=$($Sums[$PublishedExeName])", "protocol_version=$ProtocolVersion")) {
+    if ($ManifestLines -notcontains $Need) { throw "Signed manifest doesn't say $Need" }
 }
 $EpochLines = @($ManifestLines | Where-Object { $_ -like "required_by_epoch=*" })
 $ExpectedEpochLines = if ($RequiredByEpoch -ne "") { @("required_by_epoch=$([uint64]$RequiredByEpoch)") } else { @() }
@@ -176,63 +249,65 @@ if (-not ($ManifestLines | Where-Object { $_ -match '^hybrid_sig_v3=[0-9a-f]+$' 
 # is no current authority to check it against.
 if (-not $HandoverFromOldKey) {
     & $CliExe release-verify $ManifestPath $PublishedExePath
+    if ($LASTEXITCODE -ne 0) { throw "The signed manifest doesn't verify against the release authority; refusing to publish it" }
 }
-if ((-not $HandoverFromOldKey) -and $LASTEXITCODE -ne 0) { throw "The signed manifest doesn't verify against the release authority; refusing to publish it" }
 
-if (-not $SignGitHubRelease) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "install-desktop.ps1")
-    if ($BinaryDistBranch -ne "") {
-        Write-Host "Publishing signed binary & manifest ($FullVersion) to HTTPS distribution branch ($BinaryDistBranch)..." -ForegroundColor Cyan
-        $RemoteUrl = (& git remote get-url origin).Trim()
-        $RepoSshCmd = (& git config --get core.sshCommand)
-        $StageGitDir = Join-Path $StageDir ".git"
-        if (Test-Path $StageGitDir) { Remove-Item -Recurse -Force $StageGitDir }
-        $env:GIT_AUTHOR_NAME = "Sam Keightley"
-        $env:GIT_AUTHOR_EMAIL = "288668458+OctoKeights@users.noreply.github.com"
-        $env:GIT_COMMITTER_NAME = "Sam Keightley"
-        $env:GIT_COMMITTER_EMAIL = "288668458+OctoKeights@users.noreply.github.com"
-        $env:TZ = "UTC0"
-        $ts = [DateTimeOffset]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss+00:00")
-        $env:GIT_AUTHOR_DATE = $ts
-        $env:GIT_COMMITTER_DATE = $ts
-        $LegacyAlias = "credit-desktop-windows-x86_64.exe"
-        Copy-Item -Force $PublishedExePath (Join-Path $StageDir $LegacyAlias)
-        & git -C $StageDir init -b $BinaryDistBranch | Out-Null
-        if ($RepoSshCmd) { & git -C $StageDir config core.sshCommand $RepoSshCmd }
-        & git -C $StageDir add $PublishedExeName $LegacyAlias "desktop-update.manifest"
-        & git -C $StageDir commit -m "release(desktop): signed Credits Desktop $FullVersion" | Out-Null
-        # The staging repo has none of this repo's settings, so lend it gh's GitHub login when there is one.
-        $CredArgs = if (Get-Command gh.exe -ErrorAction SilentlyContinue) { @("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential") } else { @() }
-        & git @CredArgs --git-dir=$StageGitDir push -f $RemoteUrl "HEAD:refs/heads/$BinaryDistBranch"
-        # Mirror manifest & binary to xcr-org/xcr-core desktop-binaries so pre-split Desktop installs auto-update seamlessly via GitHub redirect:
-        & git @CredArgs --git-dir=$StageGitDir push -f "https://github.com/xcr-org/xcr-core.git" "HEAD:refs/heads/$BinaryDistBranch"
-        Remove-Item -Recurse -Force $StageGitDir
+# ---- c. Attach the manifest and publish the release. From here on the release is public and
+# is what releases/latest points at.
+Write-Host "Publishing GitHub Release $ReleaseTag..." -ForegroundColor Cyan
+Invoke-Checked "Upload of desktop-update.manifest" { & gh.exe release upload $ReleaseTag $ManifestPath --repo $Repo --clobber }
+Invoke-Checked "Publishing the release" { & gh.exe release edit $ReleaseTag --repo $Repo --draft=false --latest }
+
+# An app that reads the manifest next will fetch this address, so it has to answer first.
+$Probe = Join-Path $StageDir "published-check.exe"
+Invoke-Checked "Download of the published binary from $DownloadUrl" {
+    & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --retry 5 --retry-delay 3 --max-time 300 $DownloadUrl -o $Probe
+}
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Probe).Hash.ToLowerInvariant() -ne $Sums[$PublishedExeName]) {
+    throw "The published binary at $DownloadUrl isn't the one that was signed; not updating the manifest branch"
+}
+Remove-Item -Force $Probe
+
+# ---- d. Point installed apps at it: commit the manifest, and only the manifest, on top of the
+# manifest branch. An ordinary commit and an ordinary push: nothing already on the branch is
+# removed or rewritten, so an app that read the previous manifest a moment ago still finds the
+# file that manifest names.
+function Publish-ManifestToBranch([string]$TargetRepo) {
+    $Work = Join-Path $StageDir ("branch-" + ($TargetRepo -replace '[^A-Za-z0-9]', '-'))
+    if (Test-Path $Work) { Remove-Item -Recurse -Force $Work }
+    # The staging clone has none of this repo's settings, so lend it gh's GitHub login. Skip
+    # the binaries already on the branch: only the manifest is needed.
+    $Cred = @("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
+    Invoke-Checked "Clone of $TargetRepo $ManifestBranch" {
+        & git @Cred clone --quiet --depth 1 --filter=blob:none --no-checkout --single-branch --branch $ManifestBranch "https://github.com/$TargetRepo.git" $Work
     }
-}
-
-if ((-not $SignGitHubRelease) -and (Get-Command gh.exe -ErrorAction SilentlyContinue)) {
-    Write-Host "Uploading signed Desktop binary & manifest to GitHub Release $ReleaseTag..." -ForegroundColor Cyan
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    & gh.exe release view $ReleaseTag *>$null
-    $relExists = ($LASTEXITCODE -eq 0)
-    if (-not $relExists) {
-        & gh.exe release create $ReleaseTag --title "Credits (XCR) $ReleaseTag" --notes $Notes $PublishedExePath $ManifestPath
+    Invoke-Checked "Sparse checkout in $TargetRepo" { & git -C $Work sparse-checkout set --no-cone "/desktop-update.manifest" }
+    Invoke-Checked "Checkout of $ManifestBranch in $TargetRepo" { & git @Cred -C $Work checkout --quiet $ManifestBranch }
+    Copy-Item -Force $ManifestPath (Join-Path $Work "desktop-update.manifest")
+    Invoke-Checked "git add in $TargetRepo" { & git -C $Work add --sparse "desktop-update.manifest" }
+    & git -C $Work diff --cached --quiet
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "  $TargetRepo $ManifestBranch already has this manifest"
     } else {
-        & gh.exe release upload $ReleaseTag $PublishedExePath $ManifestPath --clobber
+        Invoke-Checked "Commit in $TargetRepo" {
+            & git -C $Work -c user.name="Sam Keightley" -c user.email="288668458+OctoKeights@users.noreply.github.com" commit --quiet -m "release(desktop): signed manifest for Credits Desktop $FullVersion"
+        }
+        Invoke-Checked "Push to $TargetRepo $ManifestBranch" { & git @Cred -C $Work push --quiet origin "HEAD:refs/heads/$ManifestBranch" }
+        Write-Host "  $TargetRepo $ManifestBranch now serves $FullVersion"
     }
-    $ghCode = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
-    if ($ghCode -ne 0) {
-        Write-Warning "gh release upload skipped ($ghCode) - HTTPS CDN branch ($BinaryDistBranch) is live"
-    }
+    Remove-Item -Recurse -Force $Work
+}
+
+if ($ManifestBranch -ne "") {
+    Write-Host "Publishing the signed manifest to the $ManifestBranch branch..." -ForegroundColor Cyan
+    foreach ($TargetRepo in $ManifestRepos) { Publish-ManifestToBranch $TargetRepo }
 }
 
 Write-Host ""
 Write-Host "================================================================" -ForegroundColor Green
-Write-Host "  Signed Credits Desktop Release Ready ($FullVersion)!" -ForegroundColor Green
+Write-Host "  Signed Credits Desktop Release Published ($FullVersion)!" -ForegroundColor Green
+Write-Host "  Release      : https://github.com/$Repo/releases/tag/$ReleaseTag"
 Write-Host "  Manifest     : $ManifestPath"
-Write-Host "  Staged Binary: $PublishedExePath"
 Write-Host "  Download URL : $DownloadUrl"
 Write-Host "  Protocol     : $ProtocolVersion$(if ($RequiredByEpoch -ne '') { ", required before epoch $RequiredByEpoch" } else { '' })"
 Write-Host "================================================================" -ForegroundColor Green

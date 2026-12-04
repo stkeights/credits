@@ -1,27 +1,142 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # 1-Click Installer for Credits Desktop (Wallet & Automatic Background Miner)
-# Builds or copies `xcr-desktop.exe` into `%LOCALAPPDATA%\Programs\Credits`
-# and creates Desktop & Start Menu shortcuts (with optional Start-on-Login).
+# Puts `xcr-desktop.exe` into `%LOCALAPPDATA%\Programs\Credits` and creates Desktop & Start Menu
+# shortcuts (with optional Start-on-Login).
+#
+# Where the binary comes from:
+#
+# - A named release (`-ReleaseTag desktop-X.Y.N`, `$env:XCR_DESKTOP_TAG`, or the tag written into
+#   the copy of this script published with each release). Downloaded over HTTPS from
+#   https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/ and installed only if its
+#   SHA-256 matches both `SHA256SUMS.txt` and the signed `desktop-update.manifest` of that
+#   release. Where `xcr-cli` is installed, the manifest's release-authority signatures (classical
+#   and quantum-safe) are checked; where the GitHub CLI is signed in, so is the binary's
+#   build-provenance attestation. Never "the latest": the tag is always named.
+#
+#       irm https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.ps1 | iex
+#
+# - Or, with no tag and run from a checkout of this repository, your own build of the sources
+#   (`cargo build --release --locked -p xcr-desktop`).
 
 param(
-    [switch]$AutoStartOnLogin
+    [switch]$AutoStartOnLogin,
+    [ValidatePattern('^(desktop-\d+\.\d+\.\d+)?$')]
+    [string]$ReleaseTag = "",
+    # Refuse to install unless the build-provenance attestation was checked.
+    [switch]$RequireAttestation
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+
+# Set by .github/workflows/release.yml in the copy attached to a release. Leave empty here.
+$PinnedTag = ""
+
+$Repo = "xcr-org/xcr-desktop"
+$ExeAsset = "xcr-desktop-windows-x86_64.exe"
+
+if ($ReleaseTag -eq "" -and $env:XCR_DESKTOP_TAG) { $ReleaseTag = $env:XCR_DESKTOP_TAG }
+if ($ReleaseTag -eq "") { $ReleaseTag = $PinnedTag }
+if ($ReleaseTag -ne "" -and $ReleaseTag -notmatch '^desktop-\d+\.\d+\.\d+$') {
+    throw "'$ReleaseTag' is not a Credits Desktop release tag (desktop-X.Y.N)"
+}
+
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Credits"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-$BuiltExe = Join-Path $RepoRoot "target\release\xcr-desktop.exe"
-if (-not (Test-Path $BuiltExe)) {
-    Write-Host "Building Credits Desktop native application..." -ForegroundColor Cyan
-    Push-Location $RepoRoot
-    try {
-        & cargo build --release -p xcr-desktop
-        if ($LASTEXITCODE -ne 0) { throw "cargo build -p xcr-desktop failed" }
-    } finally {
-        Pop-Location
+$DownloadDir = $null
+if ($ReleaseTag -ne "") {
+    if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+        throw "Release binaries are built for 64-bit x86 Windows. Build from source instead: cargo build --release --locked -p xcr-desktop"
+    }
+    $BaseUrl = "https://github.com/$Repo/releases/download/$ReleaseTag"
+    $DownloadDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xcr-desktop-install-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $DownloadDir | Out-Null
+    $BuiltExe = Join-Path $DownloadDir $ExeAsset
+    $SumsPath = Join-Path $DownloadDir "SHA256SUMS.txt"
+    $ManifestPath = Join-Path $DownloadDir "desktop-update.manifest"
+
+    Write-Host "Downloading Credits Desktop $ReleaseTag..." -ForegroundColor Cyan
+    foreach ($Pair in @(@($ExeAsset, $BuiltExe), @("SHA256SUMS.txt", $SumsPath), @("desktop-update.manifest", $ManifestPath))) {
+        & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 "$BaseUrl/$($Pair[0])" -o $Pair[1]
+        if ($LASTEXITCODE -ne 0) { throw "Couldn't download $($Pair[0]) for $ReleaseTag from $BaseUrl" }
+    }
+
+    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $BuiltExe).Hash.ToLowerInvariant()
+
+    # 1. The release's checksum list.
+    $Expected = ""
+    foreach ($Line in [System.IO.File]::ReadAllLines($SumsPath)) {
+        if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq $ExeAsset) { $Expected = $Matches[1].ToLowerInvariant() }
+    }
+    if ($Expected -eq "") { throw "$ExeAsset has no SHA-256 in SHA256SUMS.txt for $ReleaseTag" }
+    if ($Actual -ne $Expected) { throw "SECURITY ALERT: SHA-256 mismatch for $ExeAsset (SHA256SUMS.txt says $Expected, got $Actual); nothing was installed" }
+
+    # 2. The signed manifest names the same binary: the same digest, and the same build as the tag.
+    $ManifestLines = [System.IO.File]::ReadAllLines($ManifestPath)
+    $ManifestSha = ""
+    $ManifestBuild = ""
+    foreach ($Line in $ManifestLines) {
+        if ($Line -match '^windows_x86_64_sha256=([0-9a-f]{64})\s*$') { $ManifestSha = $Matches[1] }
+        if ($Line -match '^build_number=(\d+)\s*$') { $ManifestBuild = $Matches[1] }
+    }
+    if ($ManifestSha -ne $Actual) { throw "SECURITY ALERT: desktop-update.manifest signs $ManifestSha but $ExeAsset is $Actual; nothing was installed" }
+    if ($ManifestBuild -ne ($ReleaseTag -split '\.')[-1]) { throw "SECURITY ALERT: desktop-update.manifest is for build $ManifestBuild, not $ReleaseTag; nothing was installed" }
+    Write-Host "SHA-256 matches SHA256SUMS.txt and the release manifest: $Actual"
+
+    # 3. The release authority's signatures on that manifest (classical and quantum-safe), against
+    #    the keys compiled into xcr-cli. The installed app checks the same on every update.
+    $Cli = Get-Command xcr-cli.exe -ErrorAction SilentlyContinue
+    if ($Cli) {
+        & $Cli.Source release-verify $ManifestPath $BuiltExe
+        if ($LASTEXITCODE -ne 0) { throw "SECURITY ALERT: desktop-update.manifest isn't signed by the release authority; nothing was installed" }
+        Write-Host "Release authority signatures verified."
+    } else {
+        Write-Host "Release authority signatures not checked (xcr-cli isn't installed). To check them yourself:"
+        Write-Host "  xcr-cli release-verify desktop-update.manifest $ExeAsset"
+    }
+
+    # 4. Build provenance: this repository's release workflow built this file from the tag.
+    $Attested = $false
+    if (Get-Command gh.exe -ErrorAction SilentlyContinue) {
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & gh.exe auth status *> $null
+        $SignedIn = ($LASTEXITCODE -eq 0)
+        if ($SignedIn) {
+            & gh.exe attestation verify $BuiltExe --repo $Repo --signer-workflow "$Repo/.github/workflows/release.yml" *> $null
+            $AttestCode = $LASTEXITCODE
+        }
+        $ErrorActionPreference = $PrevEap
+        if ($SignedIn) {
+            if ($AttestCode -ne 0) { throw "SECURITY ALERT: $ExeAsset has no valid build-provenance attestation from $Repo; nothing was installed" }
+            $Attested = $true
+            Write-Host "Build provenance verified: built by $Repo's release workflow."
+        }
+    }
+    if (-not $Attested) {
+        if ($RequireAttestation) { throw "-RequireAttestation was given but the attestation couldn't be checked: install the GitHub CLI (https://cli.github.com) and run 'gh auth login'" }
+        Write-Host "Build provenance not checked (needs the GitHub CLI, signed in). To check it yourself:"
+        Write-Host "  gh attestation verify $ExeAsset --repo $Repo"
+    }
+} else {
+    if (-not $PSScriptRoot) {
+        throw "No release named. Run the installer published with a release (https://github.com/$Repo/releases), or set `$env:XCR_DESKTOP_TAG = 'desktop-X.Y.N' first."
+    }
+    $RepoRoot = Split-Path -Parent $PSScriptRoot
+    if (-not (Test-Path (Join-Path $RepoRoot "Cargo.toml"))) {
+        throw "No release named and $RepoRoot isn't a checkout of xcr-desktop. Pass -ReleaseTag desktop-X.Y.N."
+    }
+    $BuiltExe = Join-Path $RepoRoot "target\release\xcr-desktop.exe"
+    if (-not (Test-Path $BuiltExe)) {
+        Write-Host "Building Credits Desktop native application..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            & cargo build --release --locked -p xcr-desktop
+            if ($LASTEXITCODE -ne 0) { throw "cargo build -p xcr-desktop failed" }
+        } finally {
+            Pop-Location
+        }
     }
 }
 
@@ -41,6 +156,7 @@ if (Test-Path $TargetExe) {
 } else {
     Copy-Item -Force $BuiltExe $TargetExe
 }
+if ($DownloadDir) { Remove-Item -Recurse -Force $DownloadDir -ErrorAction SilentlyContinue }
 
 $WshShell = New-Object -ComObject WScript.Shell
 
@@ -73,5 +189,6 @@ Write-Host ""
 Write-Host "================================================================" -ForegroundColor Green
 Write-Host "  Credits Desktop Installed Successfully!" -ForegroundColor Green
 Write-Host "  App Binary : $TargetExe"
+if ($ReleaseTag -ne "") { Write-Host "  Release    : $ReleaseTag" }
 Write-Host "  Shortcut   : Desktop -> 'Credits Wallet & Miner'"
 Write-Host "================================================================" -ForegroundColor Green

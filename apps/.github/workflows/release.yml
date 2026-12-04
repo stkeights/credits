@@ -1,22 +1,95 @@
+# Builds Credits Desktop for a release tag and stages a draft GitHub Release:
+#
+#   xcr-desktop-<platform>[.exe]   the binaries, built from the tagged commit with --locked
+#   SHA256SUMS.txt                 their SHA-256 digests
+#   install-desktop.sh / .ps1      the installers, fixed to this tag
+#
+# Each binary also gets a GitHub build-provenance attestation, which says which commit and
+# which run of this workflow produced it (`gh attestation verify <file> --repo xcr-org/xcr-desktop`).
+#
+# The release stays a draft, invisible to users and to `releases/latest`, until the owner
+# signs `desktop-update.manifest` offline with the release authority keys and publishes it:
+# `scripts/publish-desktop-release.ps1 -ReleaseTag desktop-X.Y.N`. No signing key is ever in CI.
+#
+# The tag is `desktop-<major>.<minor>.<BUILD_NUMBER>`, e.g. `desktop-0.5.204`.
 name: Release Credits Desktop
 
 on:
   push:
     tags:
       - "desktop-*"
-      - "v*"
+  # A manual run builds and checks everything but publishes nothing.
   workflow_dispatch:
 
-permissions:
-  contents: write
+# Nothing by default; each job states what it needs.
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  preflight:
+    name: Check the release can be cut
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      # Apps only install an update whose build number is higher than their own, so a release
+      # must carry the build number its tag names, and a higher one than the last release.
+      - name: Tag names this build, and it is newer than the last release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^version *= *"([0-9]+\.[0-9]+)(\.[0-9]+)?"$/\1/p' Cargo.toml | head -n 1)"
+          build="$(tr -d '[:space:]' < BUILD_NUMBER)"
+          case "$version:$build" in
+            *[!0-9.:]*|:*|*:) echo "::error::couldn't read the version ($version) or BUILD_NUMBER ($build)"; exit 1 ;;
+          esac
+          expected="desktop-$version.$build"
+          echo "This commit is $expected"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match Cargo.toml and BUILD_NUMBER, which say $expected"
+            exit 1
+          fi
+          # The highest build number among published desktop releases (0 when there are none).
+          # Drafts don't count: a draft is this workflow's own unsigned staging.
+          newest="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.draft | not) | .tag_name | select(test("^desktop-[0-9]+\\.[0-9]+\\.[0-9]+$")) | split(".") | last | tonumber] | max // 0')"
+          case "$newest" in
+            ''|*[!0-9]*) echo "::error::couldn't read the published releases (got '$newest')"; exit 1 ;;
+          esac
+          if [ "$build" -le "$newest" ]; then
+            echo "::error::BUILD_NUMBER $build is not higher than the newest published release (build $newest); installed apps would ignore this release"
+            exit 1
+          fi
+          echo "Newest published build is $newest; $build is newer"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux GUI headers
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      # An app accepts only updates signed with the release keys compiled into it. A build that
+      # carries a placeholder key could never be updated again, so it must not be released.
+      - name: The app pins the real release authority and verifies signed updates
+        run: cargo test --locked -p xcr-desktop --lib updater::tests
+
   build:
     name: Build (${{ matrix.artifact }})
+    needs: preflight
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -38,45 +111,93 @@ jobs:
             bin: xcr-desktop
             artifact: xcr-desktop-linux-x86_64
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      # No build cache here: a release binary is built from the tagged sources and Cargo.lock
+      # alone, not from anything an earlier run left behind.
       - name: Install Linux GUI headers
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-desktop
-      - name: Stage artifact & SHA-256
+      - name: Stage the binary under its release name
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
-          if [ "${{ matrix.artifact }}" = "xcr-desktop-windows-x86_64.exe" ]; then
-            cp "dist/${{ matrix.artifact }}" "dist/xcr-desktop.exe"
-          fi
-          (cd dist && shasum -a 256 * > "SHA256SUMS-${{ matrix.target }}.txt")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.target }}
-          path: dist/*
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
-    name: Publish GitHub Release
+    name: Attest and stage the draft release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft release and upload its files
+      id-token: write # sign the build-provenance attestation as this workflow run
+      attestations: write # store the attestation
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          path: artifacts
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release
           merge-multiple: true
-      - name: Combine SHA256SUMS
+
+      - name: Checksums and installers fixed to this tag
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          cat artifacts/SHA256SUMS-*.txt | sort -u > artifacts/SHA256SUMS.txt
-          rm -f artifacts/SHA256SUMS-*.txt
-      - uses: softprops/action-gh-release@v2
+          set -euo pipefail
+          cd release
+          for f in xcr-desktop-windows-x86_64.exe xcr-desktop-macos-aarch64 xcr-desktop-macos-x86_64 xcr-desktop-linux-x86_64; do
+            [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
+          done
+          # The installers in the repository refuse to run without a release tag. The copies
+          # published with a release carry that release's tag, so a command that fetches the
+          # installer from this release installs this release and nothing newer or older.
+          sed -E "s|^PINNED_TAG=\"\"\$|PINNED_TAG=\"$TAG\"|" ../scripts/install-desktop.sh > install-desktop.sh
+          sed -E "s|^\\\$PinnedTag = \"\"\$|\$PinnedTag = \"$TAG\"|" ../scripts/install-desktop.ps1 > install-desktop.ps1
+          grep -qxF "PINNED_TAG=\"$TAG\"" install-desktop.sh
+          grep -qxF "\$PinnedTag = \"$TAG\"" install-desktop.ps1
+          sha256sum xcr-desktop-windows-x86_64.exe xcr-desktop-macos-aarch64 xcr-desktop-macos-x86_64 xcr-desktop-linux-x86_64 install-desktop.sh install-desktop.ps1 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          files: artifacts/*
-          generate_release_notes: true
+          subject-checksums: release/SHA256SUMS.txt
+
+      - name: Stage the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Credits Desktop \`$TAG\`, built from commit \`$GITHUB_SHA\`.
+
+          Verify a download before you run it:
+
+          - \`sha256sum -c SHA256SUMS.txt --ignore-missing\` (Windows: \`Get-FileHash <file>\` and compare with \`SHA256SUMS.txt\`);
+          - \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\` shows it was built by this repository's release workflow from the commit above;
+          - \`xcr-cli release-verify desktop-update.manifest xcr-desktop-windows-x86_64.exe\` checks the release authority's classical and quantum-safe signatures. The app's own updater does this for every update.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Credits Desktop ${TAG#desktop-}" --notes-file notes.md \
+            release/xcr-desktop-windows-x86_64.exe release/xcr-desktop-macos-aarch64 \
+            release/xcr-desktop-macos-x86_64 release/xcr-desktop-linux-x86_64 \
+            release/SHA256SUMS.txt release/install-desktop.sh release/install-desktop.ps1
+          echo "::notice::Draft release $TAG is staged. Sign and publish it with scripts/publish-desktop-release.ps1 -ReleaseTag $TAG"
