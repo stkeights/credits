@@ -174,21 +174,31 @@ pub(crate) fn cancel_refused(reason: &str) -> String {
     }
 }
 
+/// What the spread bot asked the network to do with its trading key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BotKeyStep {
+    /// Bind it with limits to start the bot.
+    Start,
+    /// Bind it again with new limits while the bot is on.
+    NewLimits,
+    /// Revoke it to stop the bot.
+    Stop,
+}
+
 /// Why the network turned down the spread bot's trading key, from the reasons
-/// `restricted_keys.rs` gives for a bind or a revoke. `starting` says which was asked; either
-/// way nothing was spent and the bot stays as it was.
-pub(crate) fn bot_key_refused(reason: &str, starting: bool) -> String {
+/// `restricted_keys.rs` gives for a bind with limits or a revoke. Either way nothing was spent
+/// and the bot stays as it was.
+pub(crate) fn bot_key_refused(reason: &str, step: BotKeyStep) -> String {
     let r = reason.to_ascii_lowercase();
-    let stays = if starting {
-        "The bot is still off"
-    } else {
-        "The bot is still on"
+    let stays = match step {
+        BotKeyStep::Start => "The bot is still off",
+        BotKeyStep::NewLimits => "The bot keeps its old limits",
+        BotKeyStep::Stop => "The bot is still on",
     };
-    if r.contains("bound with its limits") || r.contains("no limits on record") {
-        format!(
-            "The network only accepts a bot's trading key with price and daily limits, and the \
-             spread bot doesn't set them. {stays} and nothing was spent."
-        )
+    if r.contains("key limits") {
+        format!("The network didn't accept these limits. {stays} and nothing was spent.")
+    } else if r.contains("may trade does not exist") {
+        format!("The network doesn't list this token. {stays} and nothing was spent.")
     } else if r.contains("pocket not found") {
         String::from(
             "This wallet isn't on the network yet. Receive some XCR first, then start the bot.",
@@ -201,6 +211,40 @@ pub(crate) fn bot_key_refused(reason: &str, starting: bool) -> String {
         )
     } else {
         format!("The network turned this down. {stays} and nothing was spent.")
+    }
+}
+
+/// Why the network turned down one of the spread bot's orders, from the reasons
+/// `restricted_keys.rs` gives for an order from a trading key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BotOrderRefused {
+    /// The key is gone: revoked (from Limited keys, or another device) or never bound here.
+    KeyGone,
+    /// The order is outside the key's prices or token.
+    OutsideLimits,
+    /// Today's units or fees are used up.
+    DayUsed,
+    /// Anything else, such as not enough to sell or to pay for a buy.
+    Other,
+}
+
+pub(crate) fn bot_order_refused(reason: &str) -> BotOrderRefused {
+    let r = reason.to_ascii_lowercase();
+    if r.contains("no active restrictedkey")
+        || r.contains("role mismatch")
+        || r.contains("no limits on record")
+    {
+        BotOrderRefused::KeyGone
+    } else if r.contains("may not sell below")
+        || r.contains("may not buy above")
+        || r.contains("may not trade that token")
+        || r.contains("in one order")
+    {
+        BotOrderRefused::OutsideLimits
+    } else if r.contains(" a day:") {
+        BotOrderRefused::DayUsed
+    } else {
+        BotOrderRefused::Other
     }
 }
 
@@ -313,18 +357,19 @@ mod tests {
         );
         said.extend(
             [
-                "rejected: a trade-only key must be bound with its limits: the token it may \
-                 trade, its lowest sell price, its highest buy price and its daily caps \
-                 (`restricted-key-bind --role trade` with `--asset`)",
-                "rejected: this trade-only key has no limits on record: its owner must bind it \
-                 again with limits",
+                "rejected: invalid trade-only key limits: the highest buy price can't be above \
+                 the lowest sell price",
+                "rejected: the token this key may trade does not exist",
                 "rejected: invalid RestrictedKey bind signature",
                 "rejected: owner Pocket not found",
                 "rejected: insufficient owner XCR for fee",
                 "something new",
             ]
             .iter()
-            .flat_map(|r| [bot_key_refused(r, true), bot_key_refused(r, false)]),
+            .flat_map(|r| {
+                [BotKeyStep::Start, BotKeyStep::NewLimits, BotKeyStep::Stop]
+                    .map(|step| bot_key_refused(r, step))
+            }),
         );
         said.push(order_cancelled(
             "resting order cancelled and escrow refunded in 1-RTT",
@@ -366,8 +411,16 @@ mod tests {
             "Not enough USDX to sell. Nothing was placed."
         );
         assert!(
-            bot_key_refused("rejected: owner Pocket not found", false)
+            bot_key_refused("rejected: owner Pocket not found", BotKeyStep::Stop)
                 .starts_with("This wallet isn't on the network yet.")
+        );
+        assert_eq!(
+            bot_key_refused(
+                "rejected: invalid trade-only key limits: the lowest sell price must be above 0",
+                BotKeyStep::NewLimits
+            ),
+            "The network didn't accept these limits. The bot keeps its old limits and nothing \
+             was spent."
         );
         assert_eq!(
             order_cancelled("resting order cancelled and escrow refunded in 1-RTT"),
@@ -378,5 +431,53 @@ mod tests {
             "Order placed: sell 1,000 USDX at 0.50 XCR each. It waits on the book until it fills \
              or you cancel it."
         );
+    }
+
+    /// The reasons `restricted_keys.rs` gives for an order from a trading key, at core-0.5.5.
+    #[test]
+    fn the_bots_refused_orders_are_told_apart() {
+        use BotOrderRefused::*;
+        for (reason, kind) in [
+            (
+                "rejected: no active RestrictedKey bound for delegate",
+                KeyGone,
+            ),
+            (
+                "rejected: RestrictedKey role mismatch or invalid signature",
+                KeyGone,
+            ),
+            (
+                "rejected: this trade-only key has no limits on record: its owner must bind it \
+                 again with limits",
+                KeyGone,
+            ),
+            (
+                "rejected: this trade-only key may not sell below 750000 bits a unit (order: 1)",
+                OutsideLimits,
+            ),
+            (
+                "rejected: this trade-only key may not buy above 750000 bits a unit (order: 9)",
+                OutsideLimits,
+            ),
+            (
+                "rejected: this trade-only key may not trade that token",
+                OutsideLimits,
+            ),
+            (
+                "rejected: this trade-only key may place at most 5 units in one order (order: 6)",
+                OutsideLimits,
+            ),
+            (
+                "rejected: this trade-only key may trade 100 units a day: 100 used, 5 asked",
+                DayUsed,
+            ),
+            (
+                "rejected: this trade-only key may pay 200 bits in fees a day: 200 used, 10 asked",
+                DayUsed,
+            ),
+            ("rejected: insufficient owner asset", Other),
+        ] {
+            assert_eq!(bot_order_refused(reason), kind, "{reason}");
+        }
     }
 }

@@ -32,7 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The scoped `TradeOnly` key the Spread Bot signs with.
+//! The scoped `TradeOnly` key the Spread Bot signs with. It is bound and revoked like any
+//! trading key (`backend::trade_keys`), with the limits the person confirms when the bot starts.
 
 use std::io;
 use std::net::SocketAddr;
@@ -40,10 +41,8 @@ use std::time::Duration;
 
 use xcr_crypto::{Keypair, PublicKey, domain_hash};
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_sdk::{
-    KEY_ROLE_REVOKE, KEY_ROLE_TRADE_ONLY, sign_restricted_key_bind, sign_restricted_key_use,
-};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::{KEY_ROLE_TRADE_ONLY, sign_restricted_key_use};
+use xcr_types::{Address, Amount, Hash32};
 
 use super::random_salt16;
 
@@ -54,46 +53,6 @@ pub fn derive_trade_key_seed(master_seed: &[u8; 32]) -> [u8; 32] {
 pub fn trade_key_pubkey(proxy_seed: &[u8; 32]) -> PublicKey {
     let sk = xcr_sdk::pocket_secret(proxy_seed);
     Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, sk).public_key()
-}
-
-/// Binds (`enable = true`) or revokes (`enable = false`) the local `TradeOnly` RestrictedKey on Layer-1.
-pub fn bind_or_revoke_trade_key(
-    master_seed: &[u8; 32],
-    enable: bool,
-    node_addr: SocketAddr,
-) -> io::Result<(PublicKey, NodeRpcResponse)> {
-    let proxy_seed = derive_trade_key_seed(master_seed);
-    let proxy_pubkey = trade_key_pubkey(&proxy_seed);
-    let role = if enable {
-        KEY_ROLE_TRADE_ONLY
-    } else {
-        KEY_ROLE_REVOKE
-    };
-    let salt = random_salt16("XCR.DESKTOP.ROLE_BIND_SALT.V1");
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (owner, actor_pubkey, tx_id, sig65) =
-        sign_restricted_key_bind(master_seed, &proxy_pubkey, role, salt)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let resp = rpc_call(
-        node_addr,
-        &NodeRpcRequest::BindOrUseRestrictedKey {
-            is_execute: false,
-            tx_id,
-            owner,
-            actor_pubkey,
-            proxy_pubkey,
-            role,
-            target_id: Hash32::ZERO,
-            vote_choice_or_side: 0,
-            units: 0,
-            price_bits: 0,
-            fee,
-            salt,
-            sig65,
-        },
-        Duration::from_secs(3),
-    )?;
-    Ok((proxy_pubkey, resp))
 }
 
 /// Places a limit order strictly via the non-withdrawal `KEY_ROLE_TRADE_ONLY` delegate key.
@@ -132,7 +91,7 @@ pub fn submit_proxy_dex_quote(
             vote_choice_or_side: side_u8,
             units,
             price_bits,
-            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+            fee: Amount::from_bits(super::bot_limits::BOT_FEE_BITS),
             salt,
             sig65,
         },

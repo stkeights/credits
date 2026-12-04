@@ -32,18 +32,31 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The Spread Bot card.
+//! The Spread Bot card: its settings, the limits its key is bound with, and starting,
+//! changing and stopping it, each through the review.
+//!
+//! The limits are what the network requires of any trading key (GETTING_STARTED, "Trade-only
+//! keys have limits you set"). They start from today's market price and the bot's own order
+//! size, so most people only confirm them (recognition over recall, Nielsen 6), and the card
+//! says, before anything is signed, the prices between which the bot can work (error
+//! prevention, Nielsen 5).
 
 use eframe::egui;
 use eframe::egui::RichText;
+use xcr_sdk::TradeKeyBand;
+use xcr_ui::{Icon, Tone};
 
 use crate::backend::{UiSnapshot, UserCommand};
+use crate::kit;
+use crate::payments_tab::{band_lines, price};
 use crate::review;
 use crate::review::Review;
-use crate::theme_qr::ThemePalette;
+use crate::theme_qr::{ThemePalette, secondary_button};
 
 use super::launch_card::render_empty_market_prompt;
+use super::model::MarketAssetInfo;
 use super::view::ExchangeUiState;
+use super::working_range;
 
 pub(super) fn render_spread_bot(
     ui: &mut egui::Ui,
@@ -52,10 +65,18 @@ pub(super) fn render_spread_bot(
     pal: &ThemePalette,
 ) {
     let ex = &snap.exchange;
-    let Some(asset) = ex.active_asset() else {
+    let bot = &ex.spread_bot;
+    // A running bot keeps to its own token whichever market is open.
+    let running = bot
+        .band
+        .filter(|_| bot.enabled)
+        .and_then(|b| ex.assets.iter().find(|a| a.asset_id == b.asset_id));
+    let Some(asset) = running.or_else(|| ex.active_asset()) else {
         render_empty_market_prompt(ui, pal);
         return;
     };
+    let th = kit::theme(pal);
+    let stopped = bot.enabled && bot.stopped_at_price.is_some();
 
     pal.card_frame(18, 8).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -64,7 +85,9 @@ pub(super) fn render_spread_bot(
                     .size(17.0)
                     .strong(),
             );
-            let badge = if ex.spread_bot.enabled {
+            let badge = if stopped {
+                RichText::new("Stopped").strong().color(pal.warning)
+            } else if bot.enabled {
                 RichText::new("On").strong().color(pal.success)
             } else {
                 RichText::new("Off").color(pal.text_muted)
@@ -73,7 +96,7 @@ pub(super) fn render_spread_bot(
         });
         ui.label(
             RichText::new(
-                "It keeps an order to buy a little below the price and one to sell a little above, so others can trade with you and you earn the gap. It uses a key that can trade but never withdraw, and it never touches your Safety Vault.",
+                "It keeps an order to buy a little below the price and one to sell a little above, so others can trade with you and you earn the gap. Its key can trade only inside limits you set and can never withdraw, and it never touches your Safety Vault.",
             )
             .small()
             .color(pal.text_muted),
@@ -83,9 +106,13 @@ pub(super) fn render_spread_bot(
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "It trades with a restricted key the network lets trade but never send or \
-                         withdraw. The gap is the same on both sides of the price: 0.50% means it \
-                         buys 0.50% below and sells 0.50% above.",
+                        "The gap is the same on both sides of the price: 0.50% means it buys \
+                         0.50% below and sells 0.50% above. The network lets its key sell no \
+                         lower and buy no higher than the limits you set, and a key may never \
+                         buy higher than it sells. So the bot works while the price stays within \
+                         about its gap of those limits. Nothing moves them for you: when the \
+                         price leaves, the bot stops and tells you, and you change the limits or \
+                         stop it.",
                     )
                     .small()
                     .color(pal.text_muted),
@@ -93,109 +120,48 @@ pub(super) fn render_spread_bot(
             });
         ui.add_space(10.0);
 
-        if ui.available_width() >= 640.0 {
-            ui.columns(3, |cols| {
-                cols[0].label("Gap from the price, each side");
-                cols[0].add(
-                    gap_field(&mut ex_ui.bot_half_spread_bps),
-                );
-                cols[0].label(
-                    RichText::new(format!(
-                        "Both sides together: {:.2}%",
-                        (ex_ui.bot_half_spread_bps * 2) as f64 / 100.0
-                    ))
-                    .small()
-                    .color(pal.text_muted),
-                );
+        settings(ui, asset, ex_ui);
+        ui.add_space(8.0);
+        let mid = ex.mid_price_bits(&asset.asset_id);
+        let band = limits(ui, &th, pal, asset, ex_ui, mid);
 
-                cols[1].label(format!("{} in each order", asset.ticker));
-                cols[1].add(egui::DragValue::new(&mut ex_ui.bot_units_per_side).range(1..=10_000));
-
-                cols[2].label("Most XCR it can use");
-                cols[2].add(
-                    crate::kit::input(&mut ex_ui.bot_max_xcr_str)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.label("Gap from the price");
-                ui.add(
-                    gap_field(&mut ex_ui.bot_half_spread_bps),
-                );
-                ui.label(format!("{} in each order", asset.ticker));
-                ui.add(egui::DragValue::new(&mut ex_ui.bot_units_per_side).range(1..=10_000));
-            });
-            ui.label("Most XCR it can use");
-            ui.add(
-                crate::kit::input(&mut ex_ui.bot_max_xcr_str)
-                    .desired_width(ui.available_width() - 16.0),
-            );
+        if stopped {
+            kit::status_line(ui, &th, Tone::Warning, Icon::Warning, &bot.last_status);
         }
-
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            if !ex.spread_bot.enabled {
-                if xcr_ui::Button::secondary(format!(
-                    "Start the bot for {}",
-                    asset.ticker
-                ))
-                    .show(ui, &crate::kit::theme(pal))
+            let (label, can) = match &band {
+                Err(why) => (why.clone(), false),
+                Ok(_) if !bot.enabled => (format!("Start the bot for {}", asset.ticker), true),
+                Ok(_) => (String::from("Change limits"), true),
+            };
+            if secondary_button(ui, pal, &label, can).clicked()
+                && let Ok(band) = band
+            {
+                review::request(ui.ctx(), start_review(snap, ex_ui, asset, band, mid));
+            }
+            if bot.enabled
+                && xcr_ui::Button::destructive("Stop the bot")
+                    .show(ui, &th)
                     .clicked()
-                {
-                    review::request(
-                            ui.ctx(),
-                            Review::new(
-                                "You're starting the spread bot",
-                                "Start bot",
-                                UserCommand::ConfigureSpreadBot {
-                                    enable: true,
-                                    asset_id: asset.asset_id,
-                                    half_spread_bps: ex_ui.bot_half_spread_bps,
-                                    units_per_side: ex_ui.bot_units_per_side,
-                                    max_xcr_str: ex_ui.bot_max_xcr_str.clone(),
-                                },
-                            )
-                            .hero(format!("XCR / {}", asset.ticker))
-                            .line(
-                                "Spread each side",
-                                format!("{}.{:02}%", ex_ui.bot_half_spread_bps / 100, ex_ui.bot_half_spread_bps % 100),
-                            )
-                            .line("Order size", format!("{} {}", xcr_types::group_thousands(ex_ui.bot_units_per_side), asset.ticker))
-                            .line("Most XCR it can use", crate::kit::typed_xcr(&ex_ui.bot_max_xcr_str))
-                            .warn("The bot trades on its own with a key that can trade but never withdraw. Stop it any time."),
-                        );
-                }
-            } else if xcr_ui::Button::destructive("Stop the bot")
-                .show(ui, &crate::kit::theme(pal))
-                .clicked()
             {
                 review::request(
                     ui.ctx(),
-                    Review::new(
-                        "You're stopping the spread bot",
-                        "Stop bot",
-                        UserCommand::ConfigureSpreadBot {
-                            enable: false,
-                            asset_id: asset.asset_id,
-                            half_spread_bps: ex_ui.bot_half_spread_bps,
-                            units_per_side: ex_ui.bot_units_per_side,
-                            max_xcr_str: ex_ui.bot_max_xcr_str.clone(),
-                        },
-                    )
-                    .summary("You stop the bot and take away its trading key.")
-                    .detail("Its open quotes are cancelled; anything they held comes back to you."),
+                    Review::new("You're stopping the spread bot", "Stop bot", UserCommand::StopSpreadBot)
+                        .summary("You stop the bot and take away its trading key.")
+                        .line("Network fee", snap.display_amount(xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)))
+                        .detail("Orders it already placed stay on the book until they fill or you cancel them."),
                 );
             }
 
             ui.label(
                 RichText::new(format!(
                     "Orders placed: {} · Trading key: {}",
-                    ex.spread_bot.quotes_placed,
-                    if ex.spread_bot.proxy_address_short.is_empty() {
+                    bot.quotes_placed,
+                    if bot.proxy_address_short.is_empty() {
                         "none yet"
                     } else {
-                        &ex.spread_bot.proxy_address_short
+                        &bot.proxy_address_short
                     }
                 ))
                 .small()
@@ -203,13 +169,157 @@ pub(super) fn render_spread_bot(
             );
         });
 
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(&ex.spread_bot.last_status)
-                .small()
-                .color(pal.text_muted),
-        );
+        if !stopped {
+            ui.add_space(6.0);
+            ui.label(RichText::new(&bot.last_status).small().color(pal.text_muted));
+        }
     });
+}
+
+fn settings(ui: &mut egui::Ui, asset: &MarketAssetInfo, ex_ui: &mut ExchangeUiState) {
+    if ui.available_width() >= 640.0 {
+        ui.columns(3, |cols| {
+            cols[0].label("Gap from the price, each side");
+            cols[0].add(gap_field(&mut ex_ui.bot_half_spread_bps));
+            cols[0].label(
+                RichText::new(format!(
+                    "Both sides together: {:.2}%",
+                    (ex_ui.bot_half_spread_bps * 2) as f64 / 100.0
+                ))
+                .small(),
+            );
+            cols[1].label(format!("{} in each order", asset.ticker));
+            cols[1].add(egui::DragValue::new(&mut ex_ui.bot_units_per_side).range(1..=10_000));
+            cols[2].label("Most XCR it can use");
+            cols[2].add(kit::input(&mut ex_ui.bot_max_xcr_str).desired_width(f32::INFINITY));
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Gap from the price");
+            ui.add(gap_field(&mut ex_ui.bot_half_spread_bps));
+            ui.label(format!("{} in each order", asset.ticker));
+            ui.add(egui::DragValue::new(&mut ex_ui.bot_units_per_side).range(1..=10_000));
+        });
+        ui.label("Most XCR it can use");
+        ui.add(kit::input(&mut ex_ui.bot_max_xcr_str).desired_width(ui.available_width() - 16.0));
+    }
+}
+
+/// The limits its key is bound with: the fields, the market price beside them and the range
+/// of prices the bot can work in. Returns the band, or what is missing.
+fn limits(
+    ui: &mut egui::Ui,
+    th: &xcr_ui::Theme,
+    pal: &ThemePalette,
+    asset: &MarketAssetInfo,
+    ex_ui: &mut ExchangeUiState,
+    mid: Option<u64>,
+) -> Result<TradeKeyBand, String> {
+    let per = &asset.ticker;
+    let units = ex_ui.bot_units_per_side;
+    let form = &mut ex_ui.bot_limits;
+    form.follow_suggestion(asset.asset_id, mid, units);
+    kit::subheading(ui, th, "Limits for its key");
+    match mid {
+        Some(mid) => kit::kv(ui, th, "Market price now", &price(mid)),
+        None => {
+            kit::note(
+                ui,
+                th,
+                "There's no market price yet, so enter the limits yourself.",
+            );
+        }
+    }
+    let mut changed = false;
+    ui.columns(3, |c| {
+        c[0].label(format!("Sell no lower than, per {per} (XCR)"));
+        changed |= c[0].add(kit::input(&mut form.sell)).changed();
+        c[1].label(format!("Buy no higher than, per {per} (XCR)"));
+        changed |= c[1].add(kit::input(&mut form.buy)).changed();
+        c[2].label(format!("Most {per} a day, bought and sold"));
+        changed |= c[2].add(kit::input(&mut form.units_day)).changed();
+    });
+    form.edited |= changed;
+    if form.edited && mid.is_some() && kit::tertiary(ui, th, "Use suggested limits").clicked() {
+        form.edited = false;
+        form.follow_suggestion(asset.asset_id, mid, units);
+    }
+    let band = form.band(asset.asset_id, units);
+    if let Ok(b) = &band {
+        let words = match working_range(b, ex_ui.bot_half_spread_bps) {
+            Some((low, high)) => format!(
+                "With this gap, its orders fit these limits while the price is between {} and \
+                 {}. If it leaves that range, the bot stops and tells you.",
+                price(low),
+                price(high)
+            ),
+            None => String::from(
+                "With this gap, its orders never fit these limits. Bring the two prices closer \
+                 or widen the gap.",
+            ),
+        };
+        ui.label(RichText::new(words).small().color(pal.text_muted));
+    }
+    band.and_then(|b| {
+        working_range(&b, ex_ui.bot_half_spread_bps)
+            .map(|_| b)
+            .ok_or_else(|| String::from("Its orders don't fit these limits"))
+    })
+}
+
+/// The review before the bot's key is bound: the bot's settings, then its key's limits as any
+/// trading key's review shows them, and where it works.
+fn start_review(
+    snap: &UiSnapshot,
+    ex_ui: &ExchangeUiState,
+    asset: &MarketAssetInfo,
+    band: TradeKeyBand,
+    mid: Option<u64>,
+) -> Review {
+    let per = asset.ticker.as_str();
+    let changing = snap.exchange.spread_bot.enabled;
+    let bps = ex_ui.bot_half_spread_bps;
+    let mut r = Review::new(
+        if changing {
+            "You're changing the spread bot's limits"
+        } else {
+            "You're starting the spread bot"
+        },
+        if changing { "Set limits" } else { "Start bot" },
+        UserCommand::StartSpreadBot {
+            half_spread_bps: bps,
+            units_per_side: ex_ui.bot_units_per_side,
+            max_xcr_str: ex_ui.bot_max_xcr_str.clone(),
+            band,
+        },
+    )
+    .hero(format!("XCR / {per}"))
+    .line("Gap each side", format!("{}.{:02}%", bps / 100, bps % 100))
+    .line(
+        "Order size",
+        format!(
+            "{} {per}",
+            xcr_types::group_thousands(ex_ui.bot_units_per_side)
+        ),
+    )
+    .line(
+        "Most XCR it can use",
+        kit::typed_xcr(&ex_ui.bot_max_xcr_str),
+    );
+    r = band_lines(r, snap, &band, per, mid);
+    if let Some((low, high)) = working_range(&band, bps) {
+        r = r.line(
+            "Works while the price is",
+            format!("{} to {}", price(low), price(high)),
+        );
+    }
+    r.warn(
+        "If the price leaves that range, the bot stops placing orders and tells you. Nothing \
+         moves these limits for you: change them or stop the bot.",
+    )
+    .warn(
+        "The bot trades on its own with a key that can trade but never withdraw. Stop it any time.",
+    )
 }
 
 /// The gap from the price, shown and typed as a percentage ("0.50%") though it is kept in

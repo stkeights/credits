@@ -34,7 +34,7 @@
 
 //! The exchange snapshot: assets, pools, the order book and the best-price quote.
 
-use xcr_sdk::{BookLevel, reference_mid_price};
+use xcr_sdk::{BookLevel, TradeKeyBand, TradeKeyUsage, reference_mid_price};
 use xcr_types::{Address, Amount, Hash32};
 
 use super::BestPricePreview;
@@ -88,6 +88,14 @@ pub struct SpreadBotConfig {
     pub proxy_address_short: String,
     pub quotes_placed: u64,
     pub last_status: String,
+    /// The limits its key is bound with, once it has started.
+    pub band: Option<TradeKeyBand>,
+    /// What its key has used of today's caps, counted as the network counts it.
+    pub usage: TradeKeyUsage,
+    /// The market price at which the bot stopped because its orders no longer fit its limits.
+    /// It places no order until the person changes the limits or stops it: no price feed moves
+    /// them (GETTING_STARTED, "Trade-only keys have limits you set").
+    pub stopped_at_price: Option<u64>,
 }
 
 impl Default for SpreadBotConfig {
@@ -103,6 +111,9 @@ impl Default for SpreadBotConfig {
             last_status: String::from(
                 "Off. Start it to keep a buy and a sell order around the price for you.",
             ),
+            band: None,
+            usage: TradeKeyUsage::NONE,
+            stopped_at_price: None,
         }
     }
 }

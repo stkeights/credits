@@ -48,6 +48,7 @@
 //!    respecting the user's 24-Hour Safety Vault boundary.
 
 // The snapshot, the trade key and the node fetch (used by the backend).
+mod bot_limits;
 mod model;
 mod network;
 mod trade_key;
@@ -60,6 +61,8 @@ mod spread_bot_card;
 mod swap_cards;
 mod view;
 
+#[cfg(test)]
+mod bot_tests;
 #[cfg(test)]
 mod tests;
 
@@ -74,6 +77,7 @@ pub const PRICE_ROOM: [(u64, &str); 3] = [(50, "0.5%"), (100, "1%"), (300, "3%")
 pub use xcr_sdk::{BestPriceQuote as BestPricePreview, SwapVenue as BestPriceVenue};
 
 // Named only by tests elsewhere in the crate.
+pub use bot_limits::{BotLimitsForm, check_order, fits_band, working_range};
 #[cfg(test)]
 pub use model::LiquidityPoolView;
 /// Reference prices as the tests build them (`lightning_tab`'s rate warning).
@@ -81,5 +85,5 @@ pub use model::LiquidityPoolView;
 pub use model::PriceFeedView;
 pub use model::{ExchangeSnapshot, MarketAssetInfo, OrderbookRow};
 pub use network::fetch_exchange_network_data_pooled;
-pub use trade_key::{bind_or_revoke_trade_key, derive_trade_key_seed, submit_proxy_dex_quote};
+pub use trade_key::{derive_trade_key_seed, submit_proxy_dex_quote, trade_key_pubkey};
 pub use view::{ExchangeUiState, market_bar, orders_segment, pools_segment, swap_segment};

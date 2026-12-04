@@ -80,14 +80,14 @@ pub(super) struct TradeKeyState {
 }
 
 /// An amount of bits without its unit, as typed into a form ("0.000004").
-fn plain(bits: u64) -> String {
+pub(crate) fn plain(bits: u64) -> String {
     let (w, f) = Amount::from_bits(bits).display_parts();
     let f = f.trim_end_matches('0').trim_end_matches('.');
     format!("{}{f}", w.replace(',', ""))
 }
 
 /// A price per unit, in XCR.
-fn price(bits: u64) -> String {
+pub(crate) fn price(bits: u64) -> String {
     Amount::from_bits(bits).format_display()
 }
 
@@ -138,18 +138,22 @@ pub(super) fn band_from(st: &TradeKeyState) -> Result<TradeKeyBand, String> {
         max_fee_bits_per_order,
         max_fee_bits_per_day,
     };
-    band.validate().map_err(|e| {
-        String::from(match e {
-            TradeKeyBandError::NoSellFloor => "Enter the lowest sell price",
-            TradeKeyBandError::BuyAboveSell => "Buy price can't be above sell price",
-            TradeKeyBandError::ZeroUnitsPerOrder => "One order needs at least 1 unit",
-            TradeKeyBandError::ZeroUnitsPerDay => "Enter the most a day",
-            TradeKeyBandError::OrderAboveDay => "One order can't be above the day's most",
-            TradeKeyBandError::ZeroFeePerOrder => "The fee per order must be above 0",
-            TradeKeyBandError::FeeDayBelowOrder => "Fees a day can't be below one order's",
-        })
-    })?;
+    band.validate().map_err(|e| String::from(band_problem(e)))?;
     Ok(band)
+}
+
+/// What a band core refuses is missing, as a button's label. The spread bot's limits say the
+/// same (one word per action, DESIGN.md §1.4).
+pub(crate) fn band_problem(e: TradeKeyBandError) -> &'static str {
+    match e {
+        TradeKeyBandError::NoSellFloor => "Enter the lowest sell price",
+        TradeKeyBandError::BuyAboveSell => "Buy price can't be above sell price",
+        TradeKeyBandError::ZeroUnitsPerOrder => "One order needs at least 1 unit",
+        TradeKeyBandError::ZeroUnitsPerDay => "Enter the most a day",
+        TradeKeyBandError::OrderAboveDay => "One order can't be above the day's most",
+        TradeKeyBandError::ZeroFeePerOrder => "The fee per order must be above 0",
+        TradeKeyBandError::FeeDayBelowOrder => "Fees a day can't be below one order's",
+    }
 }
 
 fn ticker(snap: &UiSnapshot, id: &Hash32) -> String {
@@ -295,12 +299,7 @@ pub(super) fn bind_review(
     per: &str,
     mid: Option<u64>,
 ) -> Review {
-    let buys = if band.max_buy_price_bits == 0 {
-        String::from("Never")
-    } else {
-        format!("Up to {} per {per}", price(band.max_buy_price_bits))
-    };
-    let mut r = Review::new(
+    let r = Review::new(
         "You're setting up a trading key",
         "Set up key",
         UserCommand::TradeKeys(TradeKeyCommand::Bind {
@@ -310,20 +309,40 @@ pub(super) fn bind_review(
         }),
     )
     .hero(format!("Trades {per} only"))
-    .line("Name", crate::untrusted::shown(&name, 40))
-    .line(
-        "Sells",
-        format!("From {} per {per}", price(band.min_sell_price_bits)),
-    )
-    .line("Buys", buys)
-    .line("Most a day", format!("{} {per}", band.max_units_per_day));
+    .line("Name", crate::untrusted::shown(&name, 40));
+    band_lines(r, snap, &band, per, mid)
+        .address("Key", delegate)
+        .warn("It can't withdraw or send anything. Revoke it here any time.")
+}
+
+/// The limits of a trading key as its review shows them, with what they still let the key do
+/// and the mistakes against today's market price. The spread bot's review shows its key's
+/// limits with these same lines, so a band reads the same wherever it is signed.
+pub(crate) fn band_lines(
+    mut r: Review,
+    snap: &UiSnapshot,
+    band: &TradeKeyBand,
+    per: &str,
+    mid: Option<u64>,
+) -> Review {
+    let buys = if band.max_buy_price_bits == 0 {
+        String::from("Never")
+    } else {
+        format!("Up to {} per {per}", price(band.max_buy_price_bits))
+    };
+    r = r
+        .line(
+            "Sells",
+            format!("From {} per {per}", price(band.min_sell_price_bits)),
+        )
+        .line("Buys", buys)
+        .line("Most a day", format!("{} {per}", band.max_units_per_day));
     if let Some(n) = band.max_units_per_order {
         r = r.line("Most in one order", format!("{n} {per}"));
     }
     r = r
         .line("Fees it may spend a day", price(band.max_fee_bits_per_day))
         .line("Network fee now", snap.display_amount(fee()))
-        .address("Key", delegate)
         .warn(format!(
             "If {per} is worth more than {}, this key can still sell up to {} a day at that \
              price. Move the band or revoke the key when the market moves.",
@@ -348,7 +367,7 @@ pub(super) fn bind_review(
             ));
         }
     }
-    r.warn("It can't withdraw or send anything. Revoke it here any time.")
+    r
 }
 
 fn key_row(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, k: &BoundTradeKey) {

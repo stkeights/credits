@@ -186,8 +186,6 @@ impl Worker<'_> {
             return;
         }
         let Some(seed) = self.seed() else { return };
-        let ep = self.endpoint();
-        let salt = xcr_crypto::os_random_16();
         match cmd {
             TradeKeyCommand::Bind {
                 name,
@@ -197,93 +195,159 @@ impl Worker<'_> {
                 let Some(pk) = decode_pubkey_hex66(&delegate) else {
                     return self.fail("That isn't a key code. Copy it from the trading app again.");
                 };
-                if !self.spendable_check(fee()) {
-                    return;
-                }
-                let (owner, owner_pubkey, tx_id, sig65) =
-                    match sign_trade_key_bind(&seed, &pk, &band, fee(), salt) {
-                        Ok(x) => x,
-                        Err(e) => return self.fail(sentence(&e.to_string())),
-                    };
-                if pk.to_address() == owner {
-                    return self.fail("That is this wallet's own key. Use the trading app's key.");
-                }
-                let res = rpc_call(
-                    ep,
-                    &NodeRpcRequest::BindTradeKey {
-                        tx_id,
-                        owner,
-                        owner_pubkey,
-                        proxy_pubkey: pk,
-                        band_bytes: band.encode().to_vec(),
-                        fee: fee(),
-                        salt,
-                        sig65,
-                    },
-                    RPC_TIMEOUT,
-                );
-                match receipt_result(res.map_err(|e| std::io::Error::other(network_error(&e)))) {
-                    Ok(_) => {
-                        let code = key_code(&pk);
-                        let reference = format!("{code}:{}", hex_encode(&band.encode()));
-                        append(&self.trade_key_book(), &seed, KIND_BOUND, reference, &name);
-                        self.ok(format!(
-                            "\"{name}\" can now trade inside the limits you set. Revoke it here \
-                             any time."
-                        ));
-                    }
-                    Err(e) => self.fail(sentence(&e)),
+                match self.bind_trade_key(&seed, &name, &pk, &band) {
+                    Ok(()) => self.ok(format!(
+                        "\"{name}\" can now trade inside the limits you set. Revoke it here any \
+                         time."
+                    )),
+                    Err(e) => self.say(e, sentence),
                 }
             }
             TradeKeyCommand::Revoke { delegate } => {
                 let Some(pk) = decode_pubkey_hex66(&delegate) else {
                     return self.fail("That isn't a key code.");
                 };
-                if !self.spendable_check(fee()) {
-                    return;
-                }
-                let (owner, actor_pubkey, tx_id, sig65) =
-                    match sign_restricted_key_bind(&seed, &pk, KEY_ROLE_REVOKE, salt) {
-                        Ok(x) => x,
-                        Err(e) => return self.fail(sentence(e)),
-                    };
-                let res = rpc_call(
-                    ep,
-                    &NodeRpcRequest::BindOrUseRestrictedKey {
-                        is_execute: false,
-                        tx_id,
-                        owner,
-                        actor_pubkey,
-                        proxy_pubkey: pk,
-                        role: KEY_ROLE_REVOKE,
-                        target_id: xcr_types::Hash32::ZERO,
-                        vote_choice_or_side: 0,
-                        units: 0,
-                        price_bits: 0,
-                        fee: fee(),
-                        salt,
-                        sig65,
-                    },
-                    RPC_TIMEOUT,
-                );
-                match receipt_result(res.map_err(|e| std::io::Error::other(network_error(&e)))) {
-                    Ok(_) => {
-                        append(
-                            &self.trade_key_book(),
-                            &seed,
-                            KIND_REVOKED,
-                            key_code(&pk),
-                            "",
-                        );
-                        self.ok("Revoked. That key can't place any more orders for you.");
-                    }
-                    Err(e) => self.fail(sentence(&e)),
+                match self.revoke_trade_key(&seed, &pk) {
+                    Ok(()) => self.ok("Revoked. That key can't place any more orders for you."),
+                    Err(e) => self.say(e, sentence),
                 }
             }
             TradeKeyCommand::Refresh => {}
         }
-        self.refresh_trade_keys(&seed);
     }
+
+    /// Binds `pk` as a trading key under `band`, paying the fee, and keeps it in this
+    /// computer's book as `name`. The Limited keys card and the spread bot both bind here.
+    pub(super) fn bind_trade_key(
+        &self,
+        seed: &[u8; 32],
+        name: &str,
+        pk: &PublicKey,
+        band: &TradeKeyBand,
+    ) -> Result<(), KeyFailed> {
+        if !self.spendable_check(fee()) {
+            return Err(KeyFailed::Toasted);
+        }
+        let req = bind_request(seed, pk, band, xcr_crypto::os_random_16())?;
+        self.send_key_request(&req)?;
+        let reference = format!("{}:{}", key_code(pk), hex_encode(&band.encode()));
+        append(&self.trade_key_book(), seed, KIND_BOUND, reference, name);
+        self.refresh_trade_keys(seed);
+        Ok(())
+    }
+
+    /// Takes a trading key's power and its limits away, paying the fee, and marks it revoked in
+    /// the book. The Limited keys card and the spread bot both revoke here.
+    pub(super) fn revoke_trade_key(
+        &self,
+        seed: &[u8; 32],
+        pk: &PublicKey,
+    ) -> Result<(), KeyFailed> {
+        if !self.spendable_check(fee()) {
+            return Err(KeyFailed::Toasted);
+        }
+        let req = revoke_request(seed, pk, xcr_crypto::os_random_16())?;
+        self.send_key_request(&req)?;
+        append(&self.trade_key_book(), seed, KIND_REVOKED, key_code(pk), "");
+        self.refresh_trade_keys(seed);
+        Ok(())
+    }
+
+    /// Toasts why a bind or a revoke didn't happen, unless a toast said it already.
+    fn say(&self, e: KeyFailed, words: impl FnOnce(&str) -> String) {
+        if let Some(said) = e.said(words) {
+            self.fail(said);
+        }
+    }
+
+    fn send_key_request(&self, req: &NodeRpcRequest) -> Result<(), KeyFailed> {
+        match rpc_call(self.endpoint(), req, RPC_TIMEOUT) {
+            Err(e) => Err(KeyFailed::Said(network_error(&e))),
+            Ok(resp) => receipt_result(Ok(resp))
+                .map(|_| ())
+                .map_err(KeyFailed::Refused),
+        }
+    }
+}
+
+/// Why binding or revoking a trading key didn't happen.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum KeyFailed {
+    /// Already said in a toast (not enough XCR for the fee).
+    Toasted,
+    /// In plain words already: a check on this computer, or the network couldn't be reached.
+    Said(String),
+    /// The network's own reason, for the caller to put in its words.
+    Refused(String),
+}
+
+impl KeyFailed {
+    /// What to tell the person, with `words` turning the network's reason into the caller's;
+    /// nothing when a toast has said it already.
+    pub(super) fn said(self, words: impl FnOnce(&str) -> String) -> Option<String> {
+        match self {
+            Self::Toasted => None,
+            Self::Said(s) => Some(s),
+            Self::Refused(r) => Some(words(&r)),
+        }
+    }
+}
+
+/// The signed request binding `pk` as a trading key under `band` (core's
+/// `NodeRpcRequest::BindTradeKey`, as `xcr_cli::cli_bind_trade_key` builds it). A band core
+/// refuses, or the wallet's own key, is said in plain words and nothing is signed for the
+/// network.
+pub(super) fn bind_request(
+    seed: &[u8; 32],
+    pk: &PublicKey,
+    band: &TradeKeyBand,
+    salt: [u8; 16],
+) -> Result<NodeRpcRequest, KeyFailed> {
+    let (owner, owner_pubkey, tx_id, sig65) = sign_trade_key_bind(seed, pk, band, fee(), salt)
+        .map_err(|e| KeyFailed::Said(sentence(&e.to_string())))?;
+    if pk.to_address() == owner {
+        return Err(KeyFailed::Said(String::from(
+            "That is this wallet's own key. Use the trading app's key.",
+        )));
+    }
+    Ok(NodeRpcRequest::BindTradeKey {
+        tx_id,
+        owner,
+        owner_pubkey,
+        proxy_pubkey: *pk,
+        band_bytes: band.encode().to_vec(),
+        fee: fee(),
+        salt,
+        sig65,
+    })
+}
+
+/// The signed request revoking trading key `pk`: core's one way to take a restricted key away
+/// (`KEY_ROLE_REVOKE` through `NodeRpcRequest::BindOrUseRestrictedKey`), which ends its limits
+/// too.
+pub(super) fn revoke_request(
+    seed: &[u8; 32],
+    pk: &PublicKey,
+    salt: [u8; 16],
+) -> Result<NodeRpcRequest, KeyFailed> {
+    let (owner, actor_pubkey, tx_id, sig65) =
+        sign_restricted_key_bind(seed, pk, KEY_ROLE_REVOKE, salt)
+            .map_err(|e| KeyFailed::Said(sentence(e)))?;
+    Ok(NodeRpcRequest::BindOrUseRestrictedKey {
+        is_execute: false,
+        tx_id,
+        owner,
+        actor_pubkey,
+        proxy_pubkey: *pk,
+        role: KEY_ROLE_REVOKE,
+        target_id: xcr_types::Hash32::ZERO,
+        vote_choice_or_side: 0,
+        units: 0,
+        price_bits: 0,
+        fee: fee(),
+        salt,
+        sig65,
+    })
 }
 
 #[cfg(test)]
@@ -340,5 +404,83 @@ mod tests {
     fn a_key_code_reads_back_as_the_same_key() {
         let pk = xcr_sdk::pocket_keypair(&[0x55; 32]).public_key();
         assert_eq!(decode_pubkey_hex66(&key_code(&pk)), Some(pk));
+    }
+
+    /// The spread bot's key, bound with the limits its card suggests, goes out as core's bind
+    /// with limits, which the network checks exactly as here (`verify_trade_key_bind`); the
+    /// first form of bind, which core always refuses for a trading key, is never sent.
+    #[test]
+    fn the_bots_key_is_bound_with_its_limits_and_revoked_by_the_revoke_path() {
+        let seed = [0x61; 32];
+        let bot = crate::exchange::trade_key_pubkey(&crate::exchange::derive_trade_key_seed(&seed));
+        let band = TradeKeyBand {
+            max_units_per_order: Some(5),
+            max_buy_price_bits: 2_000,
+            ..band(7)
+        };
+        let salt = [0x0f; 16];
+        let Ok(NodeRpcRequest::BindTradeKey {
+            tx_id,
+            owner,
+            owner_pubkey,
+            proxy_pubkey,
+            band_bytes,
+            fee: paid,
+            salt: sent_salt,
+            sig65,
+        }) = bind_request(&seed, &bot, &band, salt)
+        else {
+            panic!("a bind with limits");
+        };
+        assert_eq!(owner, xcr_sdk::pocket_keypair(&seed).address());
+        assert_eq!(proxy_pubkey, bot);
+        assert_eq!(TradeKeyBand::decode(&band_bytes), Some(band));
+        assert_eq!((paid, sent_salt), (fee(), salt));
+        assert_eq!(
+            xcr_sdk::verify_trade_key_bind(
+                &owner,
+                &owner_pubkey,
+                &proxy_pubkey,
+                &band,
+                paid,
+                &salt,
+                &tx_id,
+                &sig65
+            ),
+            Ok(())
+        );
+
+        // Limits core refuses are said before anything is signed for the network.
+        let bad = TradeKeyBand {
+            max_buy_price_bits: 3_000,
+            ..band
+        };
+        assert_eq!(
+            bind_request(&seed, &bot, &bad, salt),
+            Err(KeyFailed::Said(String::from(
+                "The highest buy price can't be above the lowest sell price."
+            )))
+        );
+        // So is the wallet's own key.
+        let own = xcr_sdk::pocket_keypair(&seed).public_key();
+        assert!(matches!(
+            bind_request(&seed, &own, &band, salt),
+            Err(KeyFailed::Said(_))
+        ));
+
+        let Ok(NodeRpcRequest::BindOrUseRestrictedKey {
+            is_execute,
+            role,
+            proxy_pubkey,
+            owner,
+            ..
+        }) = revoke_request(&seed, &bot, salt)
+        else {
+            panic!("a revoke");
+        };
+        assert!(!is_execute);
+        assert_eq!(role, KEY_ROLE_REVOKE);
+        assert_eq!(proxy_pubkey, bot);
+        assert_eq!(owner, xcr_sdk::pocket_keypair(&seed).address());
     }
 }

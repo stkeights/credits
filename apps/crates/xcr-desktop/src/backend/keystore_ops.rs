@@ -330,6 +330,11 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         st.shamir = Default::default();
         st.legacy.executor_card = None;
         st.exchange.spread_bot.enabled = false;
+        st.exchange.spread_bot.stopped_at_price = None;
+        st.exchange.spread_bot.last_status = String::from(
+            "Paused when the wallet locked. Its key stays set up with your limits: start the bot \
+             again after unlocking, or revoke the key under Limited keys.",
+        );
         // A new cash link's PIN and a cheque being shown go with the session.
         st.cash_links.latest = None;
         st.metered.shown = None;

@@ -236,7 +236,8 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         cmd @ C::LaunchAssetAndOptionalPool { .. } => {
             dex_ops::handle_launch_asset_and_optional_pool(cmd, ctx)
         }
-        cmd @ C::ConfigureSpreadBot { .. } => spread_bot::handle_configure_spread_bot(cmd, ctx),
+        cmd @ C::StartSpreadBot { .. } => spread_bot::handle_start_spread_bot(cmd, ctx),
+        C::StopSpreadBot => spread_bot::handle_stop_spread_bot(ctx),
         cmd @ C::PayConverting { .. } => trade_plans::handle_pay_converting(cmd, ctx),
         cmd @ C::RunBundle { .. } => trade_plans::handle_run_bundle(cmd, ctx),
 

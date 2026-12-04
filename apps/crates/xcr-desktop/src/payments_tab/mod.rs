@@ -63,5 +63,6 @@ mod links_and_cheques_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use trade_keys::{band_lines, band_problem, plain as plain_price, price};
 pub(crate) use view::handle;
 pub use view::{PaymentsUi, render_more, render_requests, take_code_from_send_box};

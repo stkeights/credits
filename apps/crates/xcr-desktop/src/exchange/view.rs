@@ -65,6 +65,8 @@ pub struct ExchangeUiState {
     pub bot_half_spread_bps: u64,
     pub bot_units_per_side: u64,
     pub bot_max_xcr_str: String,
+    /// The limits the bot's key is bound with, as typed.
+    pub bot_limits: super::BotLimitsForm,
     pub launch_ticker: String,
     pub launch_supply_str: String,
     pub launch_pool_xcr_str: String,
@@ -90,6 +92,7 @@ impl Default for ExchangeUiState {
             bot_half_spread_bps: 75,
             bot_units_per_side: 5,
             bot_max_xcr_str: String::from("20.00"),
+            bot_limits: Default::default(),
             launch_ticker: String::from("USDX"),
             launch_supply_str: String::from("1000000"),
             launch_pool_xcr_str: String::from("10.00"),

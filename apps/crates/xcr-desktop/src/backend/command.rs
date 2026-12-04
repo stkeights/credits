@@ -146,13 +146,16 @@ pub enum UserCommand {
         xcr_amount_str: String,
         units_or_lp_str: String,
     },
-    ConfigureSpreadBot {
-        enable: bool,
-        asset_id: Hash32,
+    /// Starts the spread bot, or gives a running one new limits: binds its trading key under
+    /// `band`, which names the token.
+    StartSpreadBot {
         half_spread_bps: u64,
         units_per_side: u64,
         max_xcr_str: String,
+        band: xcr_sdk::TradeKeyBand,
     },
+    /// Stops the spread bot and revokes its trading key.
+    StopSpreadBot,
     LaunchAssetAndOptionalPool {
         ticker: String,
         total_supply: u64,
