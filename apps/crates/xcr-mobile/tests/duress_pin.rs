@@ -203,3 +203,86 @@ fn the_duress_pin_opens_only_the_decoy() {
 fn wrong(s: &Snapshot) -> bool {
     s.locked && s.toast.as_ref().is_some_and(|t| t.0 == "Wrong passcode.")
 }
+
+/// Sends `cmd` and returns the toast it ends with: its words, and whether it was a success.
+fn answer(ctrl: &Controller, cmd: Command) -> (String, bool) {
+    let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
+    ctrl.send(cmd);
+    let s = wait(ctrl, "an answer", |s| {
+        s.toast.as_ref().is_some_and(|t| Some(t.2) != last)
+    });
+    let t = s.toast.as_ref().unwrap();
+    (t.0.clone(), t.1)
+}
+
+#[test]
+fn a_decoy_takes_only_its_own_passcode_for_the_duress_pin_as_a_real_wallet_does() {
+    let dir = temp_dir("own-passcode");
+    let store = Arc::new(MemoryStore::new(None));
+    let ctrl = start(&dir, &store);
+    ctrl.send(Command::CreateWallet {
+        passcode: PASSCODE.into(),
+        recovery_words: None,
+    });
+    wait(&ctrl, "wallet", |s| s.ready());
+    let set = |passcode: &str, pin: &str| {
+        answer(
+            &ctrl,
+            Command::Safety(SafetyCommand::SetDuressPin {
+                passcode: passcode.into(),
+                pin: pin.into(),
+                decoy_words: String::new(),
+            }),
+        )
+    };
+    let remove = |passcode: &str| {
+        answer(
+            &ctrl,
+            Command::Safety(SafetyCommand::RemoveDuressPin {
+                passcode: passcode.into(),
+            }),
+        )
+    };
+    assert_eq!(set(PASSCODE, PIN), ("Duress PIN is on.".into(), true));
+
+    // The real wallet refuses the other wallet's passcode (its duress PIN), and a wrong one,
+    // in the same words.
+    let refused = (String::from("That isn't this wallet's password."), false);
+    assert_eq!(set(PIN, "731905"), refused);
+    assert_eq!(set("not a passcode", "731905"), refused);
+    assert_eq!(remove(PIN), refused);
+    ctrl.send(Command::Lock);
+    wait(&ctrl, "lock", |s| s.locked);
+
+    // The decoy refuses the other wallet's passcode (the real one) in those words too, and
+    // takes its own: the duress PIN that opened it. The file is never written.
+    ctrl.send(Command::Unlock {
+        passcode: PIN.into(),
+    });
+    wait(&ctrl, "decoy", |s| s.ready());
+    let file = std::fs::read(dir.join("wallet.dat")).unwrap();
+    assert_eq!(set(PASSCODE, "731905"), refused);
+    assert_eq!(remove(PASSCODE), refused);
+    assert_eq!(set("not a passcode", "731905"), refused);
+    assert!(!ctrl.snapshot().safety.duress_on);
+    assert_eq!(set(PIN, "731905"), ("Duress PIN is on.".into(), true));
+    // A second PIN is refused as a real wallet refuses one, but only for its own passcode.
+    let (second, ok) = set(PIN, "246802");
+    assert!(!ok && second.contains("already set"), "{second}");
+    assert_eq!(set(PASSCODE, "246802"), refused);
+    assert_eq!(remove(PASSCODE), refused);
+    assert!(ctrl.snapshot().safety.duress_on);
+    assert_eq!(remove(PIN), ("Duress PIN is off.".into(), true));
+    assert!(!ctrl.snapshot().safety.duress_on);
+    assert_eq!(std::fs::read(dir.join("wallet.dat")).unwrap(), file);
+
+    // The real wallet and its duress PIN are as they were.
+    ctrl.send(Command::Lock);
+    wait(&ctrl, "lock", |s| s.locked);
+    ctrl.send(Command::Unlock {
+        passcode: PASSCODE.into(),
+    });
+    let s = wait(&ctrl, "real", |s| s.ready());
+    assert!(s.safety.duress_on);
+    let _ = std::fs::remove_dir_all(&dir);
+}

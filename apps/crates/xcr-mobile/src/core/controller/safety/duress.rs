@@ -10,6 +10,7 @@ use xcr_sdk::{
 };
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use xcr_sdk::ZeroizingSeed;
 
@@ -29,6 +30,10 @@ struct SessionDecoy {
 }
 
 static SESSION_DECOY: Mutex<Option<SessionDecoy>> = Mutex::new(None);
+
+/// The decoy open now was sealed with its PIN alone (it was added before the wallet was bound
+/// to this phone), so its own passcode is the PIN, not the PIN with this phone's key.
+static DECOY_SEALED_ALONE: AtomicBool = AtomicBool::new(false);
 
 fn pin_hash(pin: &str) -> [u8; 32] {
     xcr_crypto::domain_hash("XCR.MOBILE.SESSION_DURESS_PIN.V1", &[pin.as_bytes()]).0
@@ -53,16 +58,27 @@ impl Worker {
     /// which wallet opened. An older one-slot file becomes two-slot on the way, and an older
     /// wallet that isn't bound yet gets bound.
     pub(crate) fn open_with_role(&self, passcode: &str) -> Result<OpenedWallet, String> {
+        let (o, alone) = self.open_file(passcode)?;
+        if o.role.is_decoy() {
+            DECOY_SEALED_ALONE.store(alone, Ordering::Relaxed);
+        } else if !read(&self.state).device_bound {
+            self.bind_to_device(&o, passcode);
+        }
+        Ok(o)
+    }
+
+    /// Opens the wallet file with the passcode as [`Self::open_with_role`] does, trying both
+    /// slots whatever the passcode, without binding anything to this device. Also says whether
+    /// the passcode alone opened it although the wallet is bound to this phone.
+    fn open_file(&self, passcode: &str) -> Result<(OpenedWallet, bool), String> {
         let path = self.paths.wallet();
         if !path.exists() {
             return Err("No wallet on this device.".into());
         }
         if !read(&self.state).device_bound {
-            let o = unlock_and_pair(&path, passcode).map_err(|_| "Wrong passcode.")?;
-            if !o.role.is_decoy() {
-                self.bind_to_device(&o, passcode);
-            }
-            return Ok(o);
+            return unlock_and_pair(&path, passcode)
+                .map(|o| (o, false))
+                .map_err(|_| "Wrong passcode.".into());
         }
         let store = self.store().ok_or(
             "This wallet is tied to secure storage this app can't reach. \
@@ -77,7 +93,8 @@ impl Worker {
             )?;
         // A decoy added before the wallet was bound to this phone opens with the PIN alone.
         unlock_and_pair(&path, &wallet_passphrase(passcode, Some(&key)))
-            .or_else(|_| unlock_and_pair(&path, passcode))
+            .map(|o| (o, false))
+            .or_else(|_| unlock_and_pair(&path, passcode).map(|o| (o, true)))
             .map_err(|_| "Wrong passcode.".into())
     }
 
@@ -132,7 +149,7 @@ impl Worker {
             return;
         }
         let res = if self.paths.decoy_open() {
-            self.check_passcode(passcode)
+            self.pretend_remove(passcode)
         } else {
             self.sealing_pass(passcode)
                 .and_then(|p| duress_pin::remove_duress_pin(&self.paths.wallet(), &p))
@@ -160,10 +177,79 @@ impl Worker {
         Ok(wallet_passphrase(passcode, key.as_deref()))
     }
 
-    fn check_passcode(&self, passcode: &str) -> Result<(), String> {
-        self.open_with_role(passcode)
-            .map(|_| ())
-            .map_err(|_| DuressError::WrongPassword.to_string())
+    /// The master seed of the wallet open now.
+    fn session_master(&self) -> Option<[u8; 32]> {
+        self.seed.lock().unwrap().as_ref().map(|s| *s.master())
+    }
+
+    /// Inside a decoy: `opened` if it is the decoy's own slot. The decoy's passcode is the
+    /// duress PIN that opened it. The real wallet's passcode is refused as a real wallet
+    /// refuses its duress PIN ([`DuressError::NotTheWallet`], in the words of a wrong
+    /// passcode).
+    fn own<E>(&self, opened: Result<OpenedWallet, E>) -> Result<OpenedWallet, String> {
+        let opened = opened.map_err(|_| DuressError::WrongPassword.to_string())?;
+        if Some(*opened.seed.as_bytes()) != self.session_master() {
+            return Err(DuressError::NotTheWallet.to_string());
+        }
+        Ok(opened)
+    }
+
+    /// Inside a decoy: what its file slot is sealed with for `passcode`, as
+    /// [`Self::sealing_pass`] says for a real wallet. A decoy added before the wallet was bound
+    /// to this phone is sealed with the PIN alone.
+    fn decoy_sealing_pass(&self, passcode: &str) -> Result<String, String> {
+        if DECOY_SEALED_ALONE.load(Ordering::Relaxed) {
+            Ok(passcode.to_owned())
+        } else {
+            self.sealing_pass(passcode)
+        }
+    }
+
+    /// What setting a duress PIN does inside the decoy, after the PIN checks they share: a real
+    /// wallet's checks (`set_pin` below, then core's `set_duress_pin` and `set_decoy`) in their
+    /// order and with their words, against the decoy's own slot, and the same opening and
+    /// sealing work, so a refusal takes as long as a real wallet's. Nothing is written, so the
+    /// real wallet's slot is never touched.
+    fn pretend_duress(
+        &self,
+        passcode: &str,
+        pin: &str,
+        words: Option<&str>,
+    ) -> Result<[u8; 32], String> {
+        // A real wallet first opens the file to see whether a duress PIN is set already.
+        let first = self.own(self.open_file(passcode).map(|(o, _)| o));
+        if first.is_ok() && SESSION_DECOY.lock().unwrap().is_some() {
+            return Err(ALREADY_SET.into());
+        }
+        let pass = self.decoy_sealing_pass(passcode)?;
+        let pin_pass = self.sealing_pass(pin)?;
+        let raw = std::fs::read(self.paths.wallet())
+            .map_err(|_| "No wallet on this device.".to_owned())?;
+        let decoy = match words.map(str::trim).filter(|w| !w.is_empty()) {
+            Some(w) => decode_mnemonic_24(w).map_err(|e| format!("Decoy recovery words: {e}"))?,
+            None => xcr_sdk::new_master_seed(),
+        };
+        // Then core opens it once more with the sealing passphrase, and seals both slots.
+        let opened = self.own(open_paired_wallet(&raw, &pass))?;
+        if opened.seed.as_bytes() == &decoy {
+            return Err(DuressError::SameWallet.to_string());
+        }
+        let mine = opened.slot.unwrap_or(0);
+        let _ = reseal_slot(&raw, mine, opened.seed.as_bytes(), &pass, SlotRole::Guarded);
+        let _ = reseal_slot(&raw, 1 - mine, &decoy, &pin_pass, SlotRole::Decoy);
+        Ok(decoy)
+    }
+
+    /// What removing the duress PIN does inside the decoy: core's `clear_decoy` check against
+    /// the decoy's own slot, with one opening as core's, and its sealing work, writing nothing.
+    fn pretend_remove(&self, passcode: &str) -> Result<(), String> {
+        let pass = self.decoy_sealing_pass(passcode)?;
+        let raw = std::fs::read(self.paths.wallet())
+            .map_err(|_| "No wallet on this device.".to_owned())?;
+        let opened = self.own(open_paired_wallet(&raw, &pass))?;
+        let mine = opened.slot.unwrap_or(0);
+        let _ = reseal_slot(&raw, mine, opened.seed.as_bytes(), &pass, SlotRole::Alone);
+        Ok(())
     }
 
     fn set_pin(&self, passcode: &str, pin: &str, words: Option<&str>) -> Result<[u8; 32], String> {
@@ -175,18 +261,9 @@ impl Worker {
         }
         if self.paths.decoy_open() {
             // The decoy can't hold a second decoy: it looks the same, but lasts only until it
-            // locks (docs/GETTING_STARTED.md, "Duress PIN"). Like a real wallet, it refuses a
-            // second PIN while one is set.
-            self.check_passcode(passcode)?;
-            if SESSION_DECOY.lock().unwrap().is_some() {
-                return Err(ALREADY_SET.into());
-            }
-            let master = match words {
-                Some(w) => {
-                    decode_mnemonic_24(w).map_err(|e| format!("Decoy recovery words: {e}"))?
-                }
-                None => xcr_sdk::new_master_seed(),
-            };
+            // locks (docs/GETTING_STARTED.md, "Duress PIN"). Like a real wallet, it takes only
+            // its own passcode, and refuses a second PIN while one is set.
+            let master = self.pretend_duress(passcode, pin, words)?;
             *SESSION_DECOY.lock().unwrap() = Some(SessionDecoy {
                 pin: pin_hash(pin),
                 master: ZeroizingSeed::new(master),
