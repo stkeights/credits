@@ -43,7 +43,7 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use xcr_multichain::app::{Action, QuoteState, QuoteView, View, amount_text, asset_label};
+use xcr_multichain::app::{Action, QuoteState, QuoteView, View, asset_label};
 use xcr_multichain::keys::KeyExport;
 use xcr_multichain::net::endpoints::defaults;
 use xcr_multichain::rates::{FIAT_CURRENCIES, RateSource};
@@ -55,6 +55,7 @@ use xcr_ui::{
     AmountInput, Avatar, Banner, Button, Icon, ListRow, TextField, TextRole, Tone, space,
 };
 
+use super::external_amounts::amount_text;
 use crate::backend::UserCommand;
 use crate::backend::external::{engine, external_network};
 use crate::kit;

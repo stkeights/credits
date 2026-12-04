@@ -40,6 +40,8 @@ pub mod activity;
 pub mod advanced;
 pub mod checkup;
 pub mod external;
+/// How Other assets writes an amount, until the pinned xcr-multichain does it itself.
+mod external_amounts;
 pub mod grow;
 pub mod home;
 pub mod mining;
