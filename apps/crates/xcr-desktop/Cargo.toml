@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Native egui Desktop Wallet & 1-Click Automatic Background Node for Credits (XCR)"
+# An application, distributed as signed release binaries; never a crates.io package.
+publish = false
 
 [lints]
 workspace = true

@@ -28,6 +28,9 @@ cargo run --release -p xcr-desktop
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Check dependencies for known vulnerabilities, banned crates and unknown sources (deny.toml)
+cargo deny check advisories bans sources
 ```
 
 ## License
