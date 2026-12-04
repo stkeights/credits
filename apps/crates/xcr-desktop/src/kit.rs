@@ -418,6 +418,99 @@ pub fn icon_action(ui: &mut Ui, th: &Theme, icon: Icon, tooltip: &str) -> Respon
     resp.on_hover_text(tooltip)
 }
 
+/// A whole number between `min` and `max` with − and + beside it. Each is a tinted square
+/// as big as a desktop pointer target (32 px, `docs/DESIGN.md` §4), with 8 px between it and
+/// the number (§4 spacing), so a slip lands on nothing rather than on the other step (Fitts's
+/// law). At the end of its range a step stays where it is and its tooltip says why, instead
+/// of greying out without a word (§1.2). `fewer` and `more` name the steps for screen readers
+/// and tooltips ("Fewer cards"). Returns whether the number changed.
+pub fn stepper(
+    ui: &mut Ui,
+    th: &Theme,
+    value: &mut u8,
+    (min, max): (u8, u8),
+    fewer: &str,
+    more: &str,
+) -> bool {
+    let before = *value;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::XS;
+        // Right to left, as the steppers sit at the end of their row: + first.
+        if step(
+            ui,
+            th,
+            Icon::Add,
+            more,
+            *value < max,
+            &format!("{max} at most"),
+        )
+        .clicked()
+        {
+            *value = value.saturating_add(1).min(max);
+        }
+        let side = Density::Desktop.min_target();
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            value.to_string(),
+            TextRole::Headline.font_weighted(Weight::Semibold),
+            th.pal.text,
+        );
+        if step(
+            ui,
+            th,
+            Icon::Remove,
+            fewer,
+            *value > min,
+            &format!("{min} at least"),
+        )
+        .clicked()
+        {
+            *value = value.saturating_sub(1).max(min);
+        }
+    });
+    *value != before
+}
+
+/// One square step of a [`stepper`].
+fn step(ui: &mut Ui, th: &Theme, icon: Icon, name: &str, can: bool, limit: &str) -> Response {
+    let pal = &th.pal;
+    let side = Density::Desktop.min_target();
+    let sense = if can { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), sense);
+    let p = ui.painter();
+    let cr = CornerRadius::same(radius::CONTROL);
+    let (fill, fg) = match (can, resp.hovered() || resp.is_pointer_button_down_on()) {
+        (false, _) => (pal.surface_sunken, pal.text_muted),
+        (true, false) => (pal.primary_soft, pal.primary),
+        (true, true) => (
+            pal.primary_soft.lerp_to_gamma(pal.primary, 0.12),
+            pal.primary,
+        ),
+    };
+    p.rect_filled(rect, cr, fill);
+    icon.paint(p, rect.center(), 18.0, fg, IconStyle::Regular);
+    if can && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.shrink(1.0),
+            cr,
+            Stroke::new(2.0_f32, pal.primary),
+            StrokeKind::Inside,
+        );
+    }
+    let label = name.to_owned();
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can, &label));
+    if can {
+        resp.on_hover_text(name)
+    } else {
+        resp.on_hover_text(format!("{name}: {limit}"))
+    }
+}
+
 /// "Copy": copies `value` and says so in the tooltip.
 pub fn copy_button(ui: &mut Ui, th: &Theme, value: &str) -> Response {
     let r = Button::tertiary("Copy")
@@ -1038,6 +1131,41 @@ pub fn typed_units(typed: &str, ticker: &str) -> String {
 mod tests {
     use eframe::egui;
     use xcr_types::Amount;
+
+    /// The estate card's − and + are full 32-pixel squares, step one at a time and stop at
+    /// the ends of their range.
+    #[test]
+    fn stepper_steps_are_desktop_targets_and_stop_at_the_ends() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let th = super::theme(&xcr_ui::Palette::light());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(400.0, 200.0))
+            .build_ui_state(
+                move |ui, n: &mut u8| {
+                    if super::fonts_ready(ui.ctx()) {
+                        super::stepper(ui, &th, n, (2, 4), "Fewer cards", "More cards");
+                    }
+                },
+                3u8,
+            );
+        h.run();
+        for name in ["Fewer cards", "More cards"] {
+            let b = h.get_by_label(name).bounding_box().expect("drawn");
+            assert!(b.width() >= 32.0 && b.height() >= 32.0, "{name}: {b:?}");
+        }
+        h.get_by_label("More cards").click();
+        h.run();
+        assert_eq!(*h.state(), 4);
+        h.get_by_label("More cards").click();
+        h.run();
+        assert_eq!(*h.state(), 4, "stops at the top");
+        for _ in 0..3 {
+            h.get_by_label("Fewer cards").click();
+            h.run();
+        }
+        assert_eq!(*h.state(), 2, "stops at the bottom");
+    }
 
     /// Every text box is a full desktop pointer target (`docs/DESIGN.md` §4: at least 32 px
     /// tall), whatever the font, one line or several, empty or not.

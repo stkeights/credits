@@ -173,9 +173,23 @@ fn make(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, f: &mut EstateForm) {
             }
         }
     });
-    stepper(ui, th, "Cards", &mut f.total, f.threshold, 16);
+    stepper(
+        ui,
+        th,
+        "Cards",
+        &mut f.total,
+        (f.threshold, 16),
+        ("Fewer cards", "More cards"),
+    );
     let total = f.total;
-    stepper(ui, th, "Needed to open", &mut f.threshold, 2, total);
+    stepper(
+        ui,
+        th,
+        "Needed to open",
+        &mut f.threshold,
+        (2, total),
+        ("Fewer needed to open", "More needed to open"),
+    );
     ui.label(
         xcr_ui::TextRole::Subhead
             .text("A letter to your heirs (optional)")
@@ -222,20 +236,20 @@ fn make(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, f: &mut EstateForm) {
     }
 }
 
-fn stepper(ui: &mut egui::Ui, th: &Theme, label: &str, value: &mut u8, min: u8, max: u8) {
+/// A label on the left and its number with − and + on the right, each step a full 32-pixel
+/// target (`kit::stepper`).
+fn stepper(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    label: &str,
+    value: &mut u8,
+    range: (u8, u8),
+    (fewer, more): (&str, &str),
+) {
     ui.horizontal(|ui| {
-        ui.label(
-            xcr_ui::TextRole::Subhead
-                .text(format!("{label}: {value}"))
-                .color(th.pal.text),
-        );
+        ui.label(xcr_ui::TextRole::Subhead.text(label).color(th.pal.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if Button::tertiary("+").compact().show(ui, th).clicked() && *value < max {
-                *value += 1;
-            }
-            if Button::tertiary("-").compact().show(ui, th).clicked() && *value > min {
-                *value -= 1;
-            }
+            kit::stepper(ui, th, value, range, fewer, more);
         });
     });
 }
