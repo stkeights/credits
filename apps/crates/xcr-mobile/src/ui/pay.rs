@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pay (`docs/DESIGN.md` §7): Send and Receive, then every other way to pay one tap deeper:
-//! requests in dollars or euros, pay buttons, pre-signed sends, covered fees, limited keys,
-//! cash links, metered cheques and your `@handle`, offline payments and the merchant tools.
+//! requests in dollars or euros, pay buttons, pre-signed sends (also dated ones), covered fees,
+//! limited and trading keys, cash links, metered cheques and your `@handle`, offline payments
+//! and the merchant tools. Each row's subtitle says when to use it in plain words, so the
+//! person recognises the one they need instead of recalling a name (Nielsen 6).
 //! Send also shows saved contacts and payments still in their cancel window.
 
 use egui::Ui;
@@ -41,7 +43,7 @@ const MORE: &[(Section, Icon, &str)] = &[
     (
         Section::Presigned,
         Icon::Edit,
-        "Sign on one device, send from another",
+        "Sign on one device, send from another, or not before a date",
     ),
     (
         Section::CoveredFees,
@@ -51,7 +53,7 @@ const MORE: &[(Section, Icon, &str)] = &[
     (
         Section::LimitedKeys,
         Icon::Key,
-        "Let an app spend up to a limit",
+        "Let an app spend up to a limit, or trade for you",
     ),
     (
         Section::CashLinks,

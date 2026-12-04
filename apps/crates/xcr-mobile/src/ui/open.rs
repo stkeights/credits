@@ -111,9 +111,10 @@ impl MobileApp {
         self.offline.open(section);
     }
 
-    /// Opens a section of the safeguards under Security, e.g. for screenshots.
+    /// Opens one safeguard over Security, so Back returns to the list of them.
     pub fn open_safeguards(&mut self, section: SafeguardsSection) {
         self.open(Route::Security);
+        self.stack.push(Route::Safeguards);
         self.safety.section = section;
     }
 

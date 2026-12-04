@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Every feature within three taps of a tab (`docs/DESIGN.md` §7), tapped through the real
+//! screens.
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+use super::MobileApp;
+use super::nav::{Route, Tab};
+use super::{PaymentsScreen, TogetherSection};
+use crate::core::demo::demo_snapshot;
+use crate::core::{Appearance, Controller};
+use crate::runner::Insets;
+
+fn harness(setup: impl FnOnce(&mut MobileApp)) -> Harness<'static, MobileApp> {
+    let ctx = egui::Context::default();
+    let mut app = MobileApp::new(&ctx, Controller::offline(demo_snapshot(Appearance::Light)));
+    setup(&mut app);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(393.0, 2400.0))
+        .build_state(
+            |ctx, app: &mut MobileApp| app.ui(ctx, Insets::default(), false),
+            app,
+        );
+    h.run_steps(2);
+    h
+}
+
+fn tap(h: &mut Harness<'static, MobileApp>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(2);
+}
+
+#[test]
+fn every_safeguard_is_three_taps_from_you_and_back_returns_to_security() {
+    for (_, rows) in super::safety::hub::GROUPS {
+        for &(section, ..) in rows {
+            // Tap 1: You. Tap 2: Security. Tap 3: the safeguard.
+            let mut h = harness(|a| a.set_tab(Tab::You));
+            tap(&mut h, "Security");
+            assert_eq!(h.state().route(), Some(Route::Security));
+            tap(&mut h, section.title());
+            assert_eq!(h.state().route(), Some(Route::Safeguards), "{section:?}");
+            assert_eq!(h.state().safety.section, section);
+            let snap = h.state().ctrl.snapshot();
+            h.state_mut().go_back(&snap);
+            assert_eq!(h.state().route(), Some(Route::Security));
+        }
+    }
+}
+
+#[test]
+fn every_way_to_pay_is_two_taps_from_pay() {
+    for s in [
+        PaymentsScreen::LocalCurrency,
+        PaymentsScreen::PayButtons,
+        PaymentsScreen::Presigned,
+        PaymentsScreen::CoveredFees,
+        PaymentsScreen::LimitedKeys,
+        PaymentsScreen::CashLinks,
+        PaymentsScreen::Metered,
+    ] {
+        let mut h = harness(|a| a.set_tab(Tab::Pay));
+        tap(&mut h, s.title());
+        assert_eq!(h.state().route(), Some(Route::Payments), "{s:?}");
+        assert_eq!(h.state().payments.section, s);
+    }
+}
+
+#[test]
+fn together_has_four_segments_and_still_shows_polls() {
+    let h = harness(|a| a.open_together(TogetherSection::Burn));
+    let polls = h.state().ctrl.snapshot().together.polls_allowed;
+    for label in ["Held", "Pledges", "Split"] {
+        assert!(h.query_by_label(label).is_some(), "no {label}");
+    }
+    let last = if polls { "Burn, polls" } else { "Burn" };
+    assert!(h.query_by_label(last).is_some(), "no {last}");
+    assert!(h.query_by_label("Polls").is_none() || polls);
+}

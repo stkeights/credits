@@ -51,8 +51,8 @@ impl MobileApp {
         }
         self.external.forward_notice(&self.ctrl);
         // Estate cards are kept only while their screen shows them.
-        let estate_shown =
-            self.route() == Some(Route::Security) && self.safety.section == safety::Section::Estate;
+        let estate_shown = self.route() == Some(Route::Safeguards)
+            && self.safety.section == safety::Section::Estate;
         safety::forget_estate_unless_shown(&snap, estate_shown, &self.ctrl, &mut self.safety);
 
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -100,7 +100,7 @@ impl MobileApp {
                 self.open(Route::Together);
             } else if self.safety.accept_code(&text) {
                 // An estate card, for an heir bringing the cards together.
-                self.open(Route::Security);
+                self.open_safeguards(self.safety.section);
             } else if self.external.accept_code(&text, &snap) {
                 // An address or payment request on another chain (Bitcoin, Ethereum, Solana...).
                 self.open(Route::OtherAssets);
@@ -192,6 +192,7 @@ impl MobileApp {
                 self.set_tab(Tab::Grow);
                 self.grow.open_vault();
             }
+            Go::Safeguards(s) => self.open_safeguards(s),
         }
     }
 
@@ -339,9 +340,11 @@ impl MobileApp {
                 f.or(w).or(g)
             }
             Some(Route::Security) => {
+                safety::live_veto_banner(ui, pal, snap, ctrl);
                 settings::security(ui, pal, snap, ctrl, &mut self.settings, nav);
-                safety::show(ui, pal, snap, ctrl, &mut self.safety)
+                None
             }
+            Some(Route::Safeguards) => safety::show(ui, pal, snap, ctrl, &mut self.safety),
             Some(Route::Offline) => offline::show(ui, pal, snap, ctrl, &mut self.offline),
             Some(Route::Merchant) => merchant::show(ui, pal, snap, ctrl, &mut self.merchant),
             Some(Route::OtherAssets) => {
@@ -378,6 +381,7 @@ impl MobileApp {
             Route::Ownership => "Ownership",
             Route::Family => "Family and recovery",
             Route::Security => "Security",
+            Route::Safeguards => self.safety.section.title(),
             Route::Connectivity => "Offline and connectivity",
             Route::Settings => "Settings",
             Route::Licences => "Open-source licences",

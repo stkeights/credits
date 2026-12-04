@@ -75,8 +75,11 @@ pub enum Route {
     Ownership,
     /// Family pockets and guardian keys: a home for them, not yet filled.
     Family,
-    /// The security checkup, lock and recovery phrase.
+    /// The security checkup, the safeguards grouped by what they are for, lock and recovery
+    /// phrase.
     Security,
+    /// One safeguard, opened from Security (which one is in the safety state).
+    Safeguards,
     /// Network, sync and connection status.
     Connectivity,
     /// Appearance, hide balances, network.
@@ -116,6 +119,8 @@ pub(crate) enum Go {
     Trade(TradeScreen),
     /// Grow, on the Safety Vault.
     Vault,
+    /// Security, on one safeguard (Back returns to Security).
+    Safeguards(safety::Section),
 }
 
 /// Which Paste button asked for the clipboard.

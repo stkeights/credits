@@ -270,16 +270,32 @@ pub fn show(
     if !t.polls_allowed && st.section == Section::Polls {
         st.section = Section::Held;
     }
-    let mut sections = vec![
-        (Section::Held, "Held"),
-        (Section::Pledges, "Pledges"),
-        (Section::Split, "Split"),
-        (Section::Burn, "Burn"),
-    ];
-    if t.polls_allowed {
-        sections.push((Section::Polls, "Polls"));
+    // At most four segments (DESIGN.md §6; Hick's law: each extra peer option slows the choice,
+    // and five labels no longer fit a phone's width at a readable size). Burn receipts and
+    // polls are both public acts on the network, so where polls exist they share the last
+    // segment, one under the other: nothing is hidden, and both stay three taps from You.
+    let last = if t.polls_allowed {
+        "Burn, polls"
+    } else {
+        "Burn"
+    };
+    let mut segment = match st.section {
+        Section::Polls => Section::Burn,
+        s => s,
+    };
+    if widgets::segmented(
+        ui,
+        pal,
+        &mut segment,
+        &[
+            (Section::Held, "Held"),
+            (Section::Pledges, "Pledges"),
+            (Section::Split, "Split"),
+            (Section::Burn, last),
+        ],
+    ) {
+        st.section = segment;
     }
-    widgets::segmented(ui, pal, &mut st.section, &sections);
     if let Some(e) = &t.error {
         widgets::error(ui, pal, &format!("Couldn't refresh everything: {e}"));
     }
@@ -299,8 +315,16 @@ pub fn show(
             }
             split(ui, pal, snap, ctrl, st)
         }
+        // Opened on Polls (a deep link): the polls first, then burn.
+        Section::Polls => {
+            let p = polls(ui, pal, snap, st, now);
+            burn(ui, pal, snap, ctrl, st).or(p)
+        }
+        Section::Burn if t.polls_allowed => {
+            let b = burn(ui, pal, snap, ctrl, st);
+            polls(ui, pal, snap, st, now).or(b)
+        }
         Section::Burn => burn(ui, pal, snap, ctrl, st),
-        Section::Polls => polls(ui, pal, snap, st, now),
     }
 }
 

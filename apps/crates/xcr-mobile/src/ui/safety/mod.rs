@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Safeguards screen (from Security): On-Chain Safety Vaults (`VaultState` + WOTS+ Guardian
+//! The safeguards (listed on Security, grouped in `hub.rs`, each opening on its own screen): On-Chain Safety Vaults (`VaultState` + WOTS+ Guardian
 //! Cancel), Heartbeat Legacy Splits + 1-Tap Live Veto + Finalized-Only Legacy Gift Scanner,
 //! Shamir `k`-of-`n` Guardian Share Backup, alerts, contacts and check words, envelopes, and the
 //! duress PIN. Also the send screen's contact and envelope chips, and the review sheet's
@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use egui::Ui;
 use xcr_cli::wallet_safety::SafetyAction;
 
+use super::Review;
 use super::theme::Palette;
-use super::{Review, widgets};
 use crate::core::controller::safety::SafetyCommand;
 use crate::core::{Command, Controller, Network, Snapshot};
 
@@ -24,6 +24,8 @@ mod duress;
 mod envelopes;
 /// The estate seal: inheritance cards and claiming them.
 mod estate;
+/// The safeguards grouped on the Security screen.
+pub(in crate::ui) mod hub;
 mod legacy;
 mod send;
 mod shamir;
@@ -41,6 +43,7 @@ use contacts::contacts;
 use duress::duress;
 use envelopes::envelopes;
 pub use estate::forget_unless_shown as forget_estate_unless_shown;
+pub use hub::hub;
 use legacy::legacy_split;
 pub use legacy::live_veto_banner;
 pub(super) use send::annotate;
@@ -228,7 +231,8 @@ fn mainnet(snap: &Snapshot) -> bool {
     snap.network == Network::Mainnet
 }
 
-/// The Safeguards screen, and the review of anything in it that signs.
+/// One safeguard's screen (which one is `st.section`), and the review of anything in it that
+/// signs. Security lists them all ([`hub`]).
 pub fn show(
     ui: &mut Ui,
     pal: &Palette,
@@ -256,24 +260,6 @@ pub fn show(
     // Prominent 1-Tap Live Veto Banner across all Safeguards sections whenever a claim is open:
     live_veto_banner(ui, pal, snap, ctrl);
 
-    ui.horizontal_wrapped(|ui| {
-        for (sec, label) in [
-            (Section::Shield, "Shield"),
-            (Section::Vault, "Vault"),
-            (Section::Legacy, "Legacy"),
-            (Section::Shamir, "Shamir"),
-            (Section::Estate, "Estate"),
-            (Section::Sos, "SOS"),
-            (Section::Alerts, "Alerts"),
-            (Section::Contacts, "Contacts"),
-            (Section::Envelopes, "Budget"),
-            (Section::Duress, "Duress"),
-        ] {
-            if widgets::chip(ui, pal, label, st.section == sec).clicked() {
-                st.section = sec;
-            }
-        }
-    });
     if st.section == Section::Shield {
         return shield::shield(ui, pal, snap, ctrl, st);
     }

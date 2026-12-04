@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! You (`docs/DESIGN.md` §7): Together, Ownership, Family and recovery, the Security checkup,
-//! Offline and connectivity, Settings and Advanced, each one tap from here.
+//! You (`docs/DESIGN.md` §7): Together, Ownership, Family and recovery, Security (the checkup
+//! and the safeguards), Offline and connectivity, Settings and Advanced, each one tap from here.
+//! Each row's subtitle names what is inside in plain words, so a feature is found by what it
+//! does (recognition over recall, Nielsen 6).
 
 use egui::Ui;
 use xcr_ui::{Avatar, Card, Icon, ListRow, Tone};
@@ -64,7 +66,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
                     Route::Together,
                     Icon::Together,
                     "Together",
-                    "Held payments, pledges, split costs, burn receipts",
+                    "Hold a payment, pledge together or in stages, split costs, burn",
                 ),
                 (
                     Route::Ownership,
@@ -76,7 +78,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
                     Route::Family,
                     Icon::Family,
                     "Family and recovery",
-                    "Family pockets and guardian keys",
+                    "Family pockets, people you look after, guardian key",
                 ),
             ],
         );

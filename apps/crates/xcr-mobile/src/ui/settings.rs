@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The screens under You: Security (the checkup, biometric unlock, lock, recovery phrase),
+//! The screens under You: Security (the checkup, the safeguards, biometric unlock, lock,
+//! recovery phrase),
 //! Settings (appearance, hide balances, network), Advanced (prove ownership, tax records, the
 //! public address) and Open-source licences.
 
@@ -185,6 +186,9 @@ pub fn security(
             }
         }
     });
+
+    // Every safeguard, grouped by what it's for, between the checkup and lock and the phrase.
+    super::safety::hub(ui, pal, nav);
 
     let _ = Card::new().title("Unlock and lock").show(ui, &theme, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
