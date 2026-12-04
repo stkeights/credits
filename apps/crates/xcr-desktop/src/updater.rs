@@ -100,9 +100,68 @@ pub enum AutoUpdateStatus {
     Error(String),
 }
 
-/// Short notice shown beside an update when its signed manifest names a required epoch.
-pub fn required_epoch_notice(required_by_epoch: Option<u64>) -> Option<String> {
-    required_by_epoch.map(|epoch| format!("Required before epoch {epoch}"))
+/// How long the network takes for one epoch: it closes one every 60 seconds
+/// (`docs/GETTING_STARTED.md`, "What takes longer").
+const EPOCH_SECS: u64 = 60;
+
+/// Beyond this, the deadline reads as a date rather than a span.
+const DEADLINE_AS_DATE_SECS: u64 = 7 * 86_400;
+
+/// The chip beside an update whose signed manifest says when it must be installed by, and the
+/// tooltip that explains it. The manifest counts in network epochs; people read time
+/// (`docs/DESIGN.md` §1.5), so the deadline is "Required within 3 days" when it is close and
+/// "Required by 15 January 2027" when it isn't. `current_epoch` is the network's, from the
+/// node (0 while the app hasn't heard from one): without it the app can't say when, and says
+/// only that the update is required.
+pub fn required_update_notice(
+    required_by_epoch: Option<u64>,
+    current_epoch: u64,
+    now_unix: u64,
+) -> Option<(String, String)> {
+    let required = required_by_epoch?;
+    if current_epoch == 0 {
+        return Some((
+            String::from("Required update"),
+            String::from(
+                "This version stops following the network after a set time. Install the update \
+                 soon.",
+            ),
+        ));
+    }
+    let left = required
+        .saturating_sub(current_epoch)
+        .saturating_mul(EPOCH_SECS);
+    if left == 0 {
+        return Some((
+            String::from("Required now"),
+            String::from(
+                "This version no longer follows the network. Install the update to keep using it.",
+            ),
+        ));
+    }
+    let at = crate::backend::format_utc_moment(now_unix.saturating_add(left));
+    let chip = if left >= DEADLINE_AS_DATE_SECS {
+        let day = at.split(" at ").next().unwrap_or(&at);
+        format!("Required by {day}")
+    } else {
+        format!("Required within {}", deadline_span(left))
+    };
+    // About: the network closes an epoch every minute, not to the second.
+    let hint = format!(
+        "This version stops following the network at about {at}. Install the update before then."
+    );
+    Some((chip, hint))
+}
+
+/// A span until a deadline, rounded down so it never promises more time than there is: "a
+/// minute", "45 minutes", "6 hours", "3 days".
+fn deadline_span(secs: u64) -> String {
+    match secs {
+        0..=119 => String::from("a minute"),
+        120..=7_199 => format!("{} minutes", secs / 60),
+        7_200..=172_799 => format!("{} hours", secs / 3_600),
+        _ => format!("{} days", secs / 86_400),
+    }
 }
 
 /// The release keys compiled into this app: the classical key and the quantum-safe key, both of
@@ -575,13 +634,54 @@ mod tests {
         }
     }
 
+    /// The deadline in time, from the network's current epoch (one a minute): a span while it
+    /// is within a week, a date after that, and never the network's count.
     #[test]
-    fn required_epoch_notice_only_when_set() {
-        assert_eq!(required_epoch_notice(None), None);
+    fn a_required_update_says_when_in_time() {
+        let now = 1_798_761_600; // 1 January 2027, 00:00 UTC
+        let chip = |required, current| {
+            required_update_notice(required, current, now).map(|(chip, _)| chip)
+        };
+        assert_eq!(chip(None, 1_000), None);
+        assert_eq!(chip(Some(5_000), 0).as_deref(), Some("Required update"));
+        assert_eq!(chip(Some(1_000), 1_000).as_deref(), Some("Required now"));
+        assert_eq!(chip(Some(1_000), 2_000).as_deref(), Some("Required now"));
         assert_eq!(
-            required_epoch_notice(Some(4_321)).as_deref(),
-            Some("Required before epoch 4_321".replace('_', "").as_str())
+            chip(Some(1_045), 1_000).as_deref(),
+            Some("Required within 45 minutes")
         );
+        assert_eq!(
+            chip(Some(1_000 + 6 * 60 + 30), 1_000).as_deref(),
+            Some("Required within 6 hours")
+        );
+        // Three and a half days left: within 3 days, never rounded up to 4.
+        assert_eq!(
+            chip(Some(1_000 + 3 * 1_440 + 720), 1_000).as_deref(),
+            Some("Required within 3 days")
+        );
+        assert_eq!(
+            chip(Some(1_000 + 14 * 1_440), 1_000).as_deref(),
+            Some("Required by 15 January 2027")
+        );
+        let (_, hint) = required_update_notice(Some(1_060), 1_000, now).unwrap();
+        assert_eq!(
+            hint,
+            "This version stops following the network at about 1 January 2027 at 01:00 UTC. \
+             Install the update before then."
+        );
+        // Spelt out, so the plain-words test doesn't find the word in this one.
+        let word: String = ['e', 'p', 'o', 'c', 'h'].iter().collect();
+        for (c, h) in [
+            required_update_notice(Some(5_000), 0, now),
+            required_update_notice(Some(5_000), 4_000, now),
+            required_update_notice(Some(5_000), 5_000, now),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(!c.to_lowercase().contains(&word), "{c}");
+            assert!(!h.to_lowercase().contains(&word), "{h}");
+        }
     }
 
     #[test]

@@ -814,7 +814,7 @@ mod glyph_tests {
             ("wgpu", true),
             ("escrow refunded", true),
         ];
-        let allowed: [(&str, &str, &str); 9] = [
+        let allowed: [(&str, &str, &str); 8] = [
             ("state.rs", "epoch", "its test checks the word is gone"),
             ("backend/mask_tests.rs", "epoch", "a test line"),
             (
@@ -843,11 +843,6 @@ mod glyph_tests {
                 "a device label for the graphics driver",
             ),
             ("screenshots.rs", "wgpu", "a test's ignore reason"),
-            (
-                "updater.rs",
-                "epoch",
-                "the signed manifest's deadline; still to be put in time",
-            ),
         ];
         let mut found = Vec::new();
         for (name, src) in SOURCES.iter().filter(|(name, _)| *name != "lib.rs") {
@@ -868,8 +863,6 @@ mod glyph_tests {
                 }
             }
         }
-        // shell.rs shows the update deadline from updater.rs; its tooltip says the same.
-        found.retain(|f| !(f.starts_with("shell.rs:") && f.contains("after that epoch")));
         assert!(found.is_empty(), "protocol words on screen: {found:#?}");
     }
 

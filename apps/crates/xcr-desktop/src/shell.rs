@@ -750,7 +750,7 @@ impl DesktopUi {
                         )
                         .color(pal.text_muted),
                 );
-                epoch_notice(ui, &th, manifest.required_by_epoch);
+                required_notice(ui, &th, manifest.required_by_epoch, cx.snap.epoch);
                 ui.add_space(space::MD);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::XS;
@@ -1128,7 +1128,7 @@ fn update_control(ui: &mut Ui, th: &Theme, snap: &UiSnapshot, cx: &Cx, prompt: &
             if r.clicked() {
                 cx.send(UserCommand::ApplyUpdateAndRestart);
             }
-            epoch_notice(ui, th, manifest.required_by_epoch);
+            required_notice(ui, th, manifest.required_by_epoch, snap.epoch);
         }
         AutoUpdateStatus::Available { manifest } => {
             let r = xcr_ui::Button::secondary(format!("Update to {}", manifest.display_version()))
@@ -1138,7 +1138,7 @@ fn update_control(ui: &mut Ui, th: &Theme, snap: &UiSnapshot, cx: &Cx, prompt: &
             if r.clicked() {
                 prompt.reopen();
             }
-            epoch_notice(ui, th, manifest.required_by_epoch);
+            required_notice(ui, th, manifest.required_by_epoch, snap.epoch);
         }
         AutoUpdateStatus::Downloading {
             display_version,
@@ -1150,21 +1150,24 @@ fn update_control(ui: &mut Ui, th: &Theme, snap: &UiSnapshot, cx: &Cx, prompt: &
                 format!("Downloading {display_version}"),
             )
             .show(ui, th);
-            epoch_notice(ui, th, *required_by_epoch);
+            required_notice(ui, th, *required_by_epoch, snap.epoch);
         }
         _ => {}
     }
 }
 
-/// "Required before epoch N" beside the update control, when the signed manifest names one.
-fn epoch_notice(ui: &mut Ui, th: &Theme, required_by_epoch: Option<u64>) {
-    if let Some(notice) = crate::updater::required_epoch_notice(required_by_epoch) {
-        StatusChip::new(Tone::Warning, Icon::Timer, notice)
+/// "Required within 3 days" beside the update control, when the signed manifest says the
+/// update must be installed by a set time; the tooltip gives the moment.
+fn required_notice(ui: &mut Ui, th: &Theme, required_by_epoch: Option<u64>, current_epoch: u64) {
+    let notice = crate::updater::required_update_notice(
+        required_by_epoch,
+        current_epoch,
+        crate::kit::now_unix(),
+    );
+    if let Some((chip, hint)) = notice {
+        StatusChip::new(Tone::Warning, Icon::Timer, chip)
             .show(ui, th)
-            .on_hover_text(
-                "This update is needed to keep following the network after that epoch. \
-                 Install it before then.",
-            );
+            .on_hover_text(hint);
     }
 }
 
