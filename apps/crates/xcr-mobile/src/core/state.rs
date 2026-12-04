@@ -144,6 +144,8 @@ pub struct Snapshot {
     pub milestones: super::controller::milestones::MilestonesView,
     /// Offline allowances and payments, and relayed payments.
     pub offline: xcr_cli::offline::OfflineView,
+    /// Payments waiting for a connection: this wallet's and codes passed on for others.
+    pub outbox: super::outbox::OutboxView,
     /// Family Pockets, as parent and as child.
     pub family: xcr_cli::family::FamilyView,
     /// The vault guardian key.
@@ -216,6 +218,7 @@ impl Default for Snapshot {
             group_tabs: Default::default(),
             milestones: Default::default(),
             offline: Default::default(),
+            outbox: Default::default(),
             family: Default::default(),
             guardian: Default::default(),
             safety: Default::default(),

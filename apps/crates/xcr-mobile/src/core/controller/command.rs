@@ -182,6 +182,8 @@ pub enum Command {
     /// Offline allowances and payments, and payments passed on by someone else
     /// (`xcr_cli::offline`). Money-moving actions come here only after a review.
     Offline(xcr_cli::offline::OfflineAction),
+    /// The outbox: keeping someone's code to pass on, sending what waits, Try again, Remove.
+    Outbox(super::outbox::OutboxCommand),
     /// Alerts, contacts, check words, envelopes and the duress PIN.
     Safety(safety::SafetyCommand),
     /// Sending with a cancel window, cancelling, and the new-recipient threshold.

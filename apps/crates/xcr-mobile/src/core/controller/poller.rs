@@ -95,6 +95,8 @@ impl Poller {
         let mut tick: u64 = 0;
         let mut not_mine: HashSet<Address> = HashSet::new();
         let mut scope: Option<(Address, Network)> = None;
+        // The outbox: loaded for each wallet, and sent once the phone is back online.
+        let mut outbox = super::outbox::Trigger::default();
 
         loop {
             match poke.recv_timeout(TICK) {
@@ -139,6 +141,9 @@ impl Poller {
             }
 
             self.poll_balance(p, st.address, tick.is_multiple_of(CHECK_EVERY_TICKS));
+            if let Some(c) = outbox.tick(&read(&self.state), now_secs()) {
+                let _ = self.cmd_tx.send(Command::Outbox(c));
+            }
             if tick.is_multiple_of(2) {
                 self.poll_market(p, st.address);
                 self.poll_swaps(p, st.address);

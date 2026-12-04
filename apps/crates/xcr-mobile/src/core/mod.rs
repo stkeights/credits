@@ -8,6 +8,8 @@ pub mod controller;
 pub mod demo;
 pub mod market;
 pub mod net;
+/// Payments waiting for a connection, sent by the phone itself when it reaches the network.
+pub mod outbox;
 pub mod recovery;
 pub mod scan;
 pub mod secure;

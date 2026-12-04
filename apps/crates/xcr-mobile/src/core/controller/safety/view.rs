@@ -120,6 +120,7 @@ pub(crate) fn clear_wallet_view(st: &mut Snapshot) {
     st.group_tabs = fresh.group_tabs;
     st.milestones = fresh.milestones;
     st.offline = fresh.offline;
+    st.outbox = fresh.outbox;
     st.family = fresh.family;
     st.guardian = fresh.guardian;
     st.safety = fresh.safety;

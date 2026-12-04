@@ -30,6 +30,10 @@ impl Worker {
             load_on_chain(node, &mut view);
         }
         mutate(&self.state, |st| st.offline = view);
+        // This wallet's payments to send later are listed in the outbox too.
+        if let Some(seed) = &seed {
+            self.sync_outbox(seed);
+        }
         match res {
             Ok(m) if !m.is_empty() => self.ok(m),
             Err(e) if !quiet => self.fail(e),

@@ -45,6 +45,8 @@ pub mod metered;
 pub mod milestones;
 /// Paying with no internet and sending with poor internet (`xcr_cli::offline`).
 mod offline;
+/// Payments waiting for a connection, sent once the phone reaches the network.
+pub mod outbox;
 /// Pre-signed sends with a date, and cancelling a lane's unsent ones up to a point.
 pub mod presigned_later;
 /// Alerts, contacts, envelopes and the duress PIN (the Safeguards screen).

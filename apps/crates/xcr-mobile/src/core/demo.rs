@@ -257,6 +257,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         group_tabs: together_more::demo_group_tabs(me),
         milestones: together_more::demo_milestones(me),
         offline: demo_offline(),
+        outbox: demo_outbox(me),
         family: demo_family(),
         guardian: xcr_cli::guardian::GuardianView {
             status: xcr_cli::guardian::GuardianStatus::Ready {
@@ -411,6 +412,76 @@ fn demo_offline() -> xcr_cli::offline::OfflineView {
         network_cap: xcr(100, 0),
         online: true,
         ..OfflineView::default()
+    }
+}
+
+/// The outbox: the payment signed to send later (handed over by text message), someone's
+/// payment passed on that waits for its next try, one this phone stopped trying, and one the
+/// network already had.
+fn demo_outbox(me: Address) -> super::outbox::OutboxView {
+    use super::outbox::{ItemState, OutboxItem, OutboxView, Whose};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let item = |whose, tx: u8, from: Address, to: u8, amount, tries, state| OutboxItem {
+        whose,
+        tx_id: Hash32([tx; 32]),
+        from,
+        to: Address::from_bytes([to; 32]),
+        amount,
+        offline_payment: false,
+        kept_unix: now - 3_600,
+        tries,
+        next_try_unix: now + 540,
+        state,
+        via: String::new(),
+        code: String::new(),
+    };
+    let friend = Address::from_bytes([0x4b; 32]);
+    let mut mine = item(
+        Whose::Mine,
+        0x31,
+        me,
+        0x5a,
+        xcr(6, 0),
+        0,
+        ItemState::Waiting,
+    );
+    mine.via = "text message".into();
+    let mut passed = item(
+        Whose::Theirs,
+        0x41,
+        friend,
+        0x62,
+        xcr(4, 0),
+        1,
+        ItemState::Waiting,
+    );
+    passed.offline_payment = true;
+    OutboxView {
+        items: vec![
+            item(
+                Whose::Theirs,
+                0x42,
+                friend,
+                0x63,
+                xcr(2, 500_000),
+                4,
+                ItemState::GaveUp,
+            ),
+            passed,
+            mine,
+            item(
+                Whose::Theirs,
+                0x43,
+                Address::from_bytes([0x2d; 32]),
+                0x64,
+                xcr(10, 0),
+                0,
+                ItemState::Accepted { already: true },
+            ),
+        ],
+        unreadable: false,
     }
 }
 
