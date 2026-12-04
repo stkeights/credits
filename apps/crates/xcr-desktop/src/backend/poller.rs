@@ -35,7 +35,7 @@ use super::snapshot::{
 use super::spread_bot::run_spread_bot_tick;
 use super::swap_ops::refresh_swaps_and_fiat_snapshot;
 use super::tick_wallet::TickWallet;
-use super::vault_ops::refresh_vault_and_legacy_from_node;
+use super::vault_ops::{observe_with_vault, refresh_vault_and_legacy_from_node};
 use super::wallet_route::{PortSlot, fallback_answered};
 use super::{UnlockedSeed, cancellable, fallback_rpc_endpoint, wallet_route, wallet_rpc_endpoint};
 use super::{shield, sos};
@@ -266,10 +266,18 @@ pub(super) fn poll_network_and_wallet(
     if let Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) = pocket_res {
         // Keep the tax history in step with the balance (only while unlocked: it's encrypted
         // with the seed). Changes while locked are picked up at the next unlocked reading.
-        if let Some(seed) = seed_here() {
-            let seen = if found { balance } else { Amount::ZERO };
+        // It counts Pocket plus Safety Vault, both read now, so moving XCR into the Safety
+        // Vault and back home is not taken for income (see `observe_with_vault`).
+        if let Some(seed) = seed_here()
+            && let Ok(NodeRpcResponse::VaultInfo(vault)) = rpc_pool.call_prefer_primary(
+                primary,
+                fallback,
+                &NodeRpcRequest::GetVaultState { owner: addr },
+            )
+        {
+            let pocket = if found { balance } else { Amount::ZERO };
             if let Some((kind, amount)) =
-                with_book(app_dir, addr, active_mode, |b| b.observe(&seed, seen))
+                observe_with_vault(app_dir, addr, active_mode, &seed, pocket, &vault, state)
             {
                 crate::safety_tab::after_balance_change(state, kind, amount);
             }

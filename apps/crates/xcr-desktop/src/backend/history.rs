@@ -36,9 +36,21 @@ pub(super) fn with_book<R>(
         .as_ref()
         .is_none_or(|b| b.history_path() != path.as_path())
     {
+        count_the_safety_vault_from_now(&path);
         *guard = Some(xcr_sdk::PocketBook::open(path));
     }
     f(guard.as_mut().expect("just opened"))
+}
+
+/// The history's last balance used to be the Pocket alone; it is now Pocket plus Safety Vault.
+/// Once per wallet, the old reading is set aside so the first new one starts the count again,
+/// instead of taking XCR already in the Safety Vault for a payment received.
+pub(super) fn count_the_safety_vault_from_now(history: &Path) {
+    let mark = history.with_extension("vault");
+    if !mark.exists() {
+        let _ = std::fs::remove_file(history.with_extension("balance"));
+        let _ = std::fs::write(mark, "The last balance counts Pocket plus Safety Vault.\n");
+    }
 }
 
 /// Writes down something the wallet did, in the current wallet's history.
