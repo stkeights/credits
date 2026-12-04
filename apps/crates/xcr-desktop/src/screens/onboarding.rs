@@ -23,6 +23,8 @@ pub struct OnboardingUi {
     unlock_password: String,
     /// The check of the written words, once the person says they saved them.
     check: super::phrase_check::PhraseCheck,
+    /// Restoring from a metal plate or a damaged phrase.
+    pub(crate) recover: super::recover::RecoverUi,
 }
 
 impl Default for OnboardingUi {
@@ -38,7 +40,27 @@ impl Default for OnboardingUi {
             copied_card: false,
             unlock_password: String::new(),
             check: Default::default(),
+            recover: Default::default(),
         }
+    }
+}
+
+impl OnboardingUi {
+    /// Opens Restore on typing in a metal plate, or on fixing a phrase from `typed` (tests).
+    #[cfg(test)]
+    pub(crate) fn open_recover(&mut self, plate: bool, typed: &str) {
+        self.restore = 1;
+        if plate {
+            self.recover.open_plate(None);
+        } else {
+            self.recover.open_phrase(typed);
+        }
+    }
+
+    /// The words in the restore box (tests).
+    #[cfg(test)]
+    pub(crate) fn words(&self) -> &str {
+        &self.words
     }
 }
 
@@ -68,6 +90,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
                                 _ => earning(ui, cx, st),
                             }
                         } else {
+                            // Nothing typed while restoring outlives a lock.
+                            if st.recover.is_open() || st.recover.holds_input() {
+                                st.recover.scrub();
+                            }
                             ui.label(TextRole::Title2.text("Unlock your wallet").color(th.pal.text));
                             kit::para(
                                 ui,
@@ -124,6 +150,26 @@ fn steps(ui: &mut egui::Ui, th: &Theme, step: u8) {
 fn create(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
     let th = cx.th;
     let pal = th.pal;
+    if st.restore == 1 && st.recover.is_open() {
+        let network = cx.snap.active_mode.network();
+        if let Some(words) = super::recover::show(ui, &th, network, &mut st.recover) {
+            crate::recovery::scrub(&mut st.words);
+            st.words = words;
+        }
+        return;
+    }
+    // A whole plate code pasted into the words box belongs to the plate.
+    if st.restore == 1
+        && st
+            .words
+            .trim_start()
+            .starts_with(xcr_sdk::CENTURY_BACKUP_URI_PREFIX)
+    {
+        let mut code = std::mem::take(&mut st.words);
+        st.recover.open_plate(Some(&code));
+        crate::recovery::scrub(&mut code);
+        return;
+    }
     ui.label(TextRole::Title2.text("Set up your wallet").color(pal.text));
     kit::para(
         ui,
@@ -161,6 +207,13 @@ fn create(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
             &th,
             &format!("{word_count} of 24 words. Separate them with spaces; pasting is fine."),
         );
+        if let Some(from) = st.recover.came_from {
+            kit::status_line(ui, &th, Tone::Success, Icon::Confirmed, from);
+        }
+        // Recognition over recall: the ways round a damaged backup are offered where the
+        // person gets stuck, not in a help page.
+        ui.add_space(space::XS);
+        super::recover::entry(ui, &th, &mut st.recover, &st.words);
         ui.add_space(space::SM);
     }
     let field = TextField::new("Password (optional)", &mut st.password)

@@ -19,6 +19,7 @@ pub mod password;
 pub mod pay;
 pub mod phrase_check;
 pub mod plate;
+pub mod recover;
 pub mod security;
 pub mod settings;
 pub mod together;
