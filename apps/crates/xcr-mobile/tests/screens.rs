@@ -124,6 +124,7 @@ const DEEPER: &[(&str, Setup)] = &[
     ("offline-pass-on", |a| {
         a.open_offline(OfflineSection::PassOn)
     }),
+    ("offline-outbox", |a| a.open_outbox()),
     ("merchant", |a| a.open_merchant(MerchantScreen::Pay)),
     ("merchant-receipts", |a| {
         a.open_merchant(MerchantScreen::Receipts)

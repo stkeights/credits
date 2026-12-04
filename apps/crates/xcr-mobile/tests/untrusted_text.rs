@@ -568,6 +568,23 @@ fn every_scannable_code_reader_survives_hostile_text() {
             reader(xcr_mobile::core::recovery::plate::parse_code),
         ),
         (
+            "outbox::keep",
+            reader(|t| {
+                let mut items = Vec::new();
+                let me = xcr_types::Address::from_bytes([1; 32]);
+                xcr_mobile::core::outbox::keep(&mut items, t, &me, 0)
+            }),
+        ),
+        ("outbox::decode", reader(xcr_mobile::core::outbox::decode)),
+        (
+            "outbox::plain_reason",
+            reader(|t| {
+                // The network's words are one plain line, never longer than the app allows.
+                let r = xcr_mobile::core::outbox::plain_reason(t);
+                assert!(!r.contains('\n') && r.chars().count() <= 160, "{r:?}");
+            }),
+        ),
+        (
             "StealthMetaAddress::from_uri",
             reader(xcr_crypto::StealthMetaAddress::from_uri),
         ),

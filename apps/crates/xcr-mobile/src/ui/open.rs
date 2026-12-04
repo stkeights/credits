@@ -122,6 +122,12 @@ impl MobileApp {
         self.offline.open(section);
     }
 
+    /// Opens the outbox over Offline, so Back returns to Offline (as after tapping it there).
+    pub fn open_outbox(&mut self) {
+        self.open(Route::Offline);
+        self.stack.push(Route::Outbox);
+    }
+
     /// Opens one safeguard over Security, so Back returns to the list of them.
     pub fn open_safeguards(&mut self, section: SafeguardsSection) {
         self.open(Route::Security);

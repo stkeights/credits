@@ -432,6 +432,25 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
         });
     }
 
+    // Payments in the outbox this phone stopped trying to send by itself.
+    let stuck = snap.outbox.gave_up();
+    if stuck > 0 {
+        out.push(Prompt {
+            urgency: Urgency::Whenever,
+            by_unix: 0,
+            title: match stuck {
+                1 => String::from("A payment in your outbox wasn't sent"),
+                n => format!("{n} payments in your outbox weren't sent"),
+            },
+            detail: String::from(
+                "This phone couldn't reach the network after several tries and stopped. Try again or remove it.",
+            ),
+            icon: Icon::Upload,
+            tone: Tone::Warning,
+            act: Act::Open(Go::Push(Route::Outbox)),
+        });
+    }
+
     // Money on its way that the sender can still cancel.
     let incoming = snap.cancellable.incoming_total();
     if !incoming.is_zero() {

@@ -25,6 +25,7 @@ mod needs_you;
 mod offline;
 mod onboarding;
 mod open;
+mod outbox;
 mod ownership;
 mod p2p;
 mod pay;

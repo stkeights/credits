@@ -92,6 +92,8 @@ pub enum Route {
     Advanced,
     /// Paying and getting paid with no internet, and sending through someone else's connection.
     Offline,
+    /// Payments waiting for a connection, sent by the phone itself (from Offline).
+    Outbox,
     /// Receipts, refunds and exchange reserves: the merchant tools.
     Merchant,
     /// Bitcoin, Ether, stablecoins and the other assets held on their own chains.
@@ -108,6 +110,7 @@ impl Route {
             Route::Activity | Route::Backup | Route::OtherAssets => Tab::Home,
             Route::NeedsYou => Tab::Home,
             Route::Payments | Route::Handle | Route::Offline | Route::Merchant => Tab::Pay,
+            Route::Outbox => Tab::Pay,
             _ => Tab::You,
         }
     }

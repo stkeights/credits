@@ -74,6 +74,19 @@ fn every_way_to_pay_is_two_taps_from_pay() {
 }
 
 #[test]
+fn the_outbox_is_three_taps_from_pay_and_back_returns_to_offline() {
+    // Tap 1: Pay. Tap 2: Offline payments. Tap 3: Outbox.
+    let mut h = harness(|a| a.set_tab(Tab::Pay));
+    tap(&mut h, "Offline payments");
+    assert_eq!(h.state().route(), Some(Route::Offline));
+    tap(&mut h, "Outbox");
+    assert_eq!(h.state().route(), Some(Route::Outbox));
+    let snap = h.state().ctrl.snapshot();
+    h.state_mut().go_back(&snap);
+    assert_eq!(h.state().route(), Some(Route::Offline));
+}
+
+#[test]
 fn together_has_four_segments_and_still_shows_polls() {
     let h = harness(|a| a.open_together(TogetherSection::Burn));
     let polls = h.state().ctrl.snapshot().together.polls_allowed;

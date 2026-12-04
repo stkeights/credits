@@ -372,7 +372,12 @@ impl MobileApp {
                 needs_you::all(ui, pal, snap, ctrl, nav);
                 None
             }
-            Some(Route::Offline) => offline::show(ui, pal, snap, ctrl, &mut self.offline),
+            Some(Route::Offline) => {
+                // The outbox first: one tap to everything still waiting to send.
+                super::outbox::entry(ui, pal, snap, nav);
+                offline::show(ui, pal, snap, ctrl, &mut self.offline)
+            }
+            Some(Route::Outbox) => super::outbox::show(ui, pal, snap, ctrl),
             Some(Route::Merchant) => merchant::show(ui, pal, snap, ctrl, &mut self.merchant),
             Some(Route::OtherAssets) => {
                 external::show(ui, pal, snap, ctrl, &mut self.external);
@@ -420,6 +425,7 @@ impl MobileApp {
             Route::Licences => "Open-source licences",
             Route::Advanced => "Advanced",
             Route::Offline => "Offline",
+            Route::Outbox => "Outbox",
             Route::Merchant => "Merchant tools",
             Route::OtherAssets => "Other assets",
             Route::TaxReport => "Tax report",

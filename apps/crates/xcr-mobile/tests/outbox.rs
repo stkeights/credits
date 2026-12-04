@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The outbox (`core::outbox`, Pay › Offline payments › Outbox): its file round trip, keeping
+//! a payment once by its transaction id, sending each due item once and backing off, giving up
+//! after a few tries, "Try again" and "Remove", and the duress PIN's decoy keeping an outbox of
+//! its own that never lands in the app's folder.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use xcr_cli::offline::{RelayStatus, RelayView, relay_code};
+use xcr_mobile::Insets;
+use xcr_mobile::core::controller::outbox::OutboxCommand;
+use xcr_mobile::core::controller::safety::SafetyCommand;
+use xcr_mobile::core::demo::demo_snapshot;
+use xcr_mobile::core::outbox::{
+    ItemState, Kept, MAX_TRIES, OutboxItem, Outcome, Unreadable, Whose, decode, encode, forward,
+    keep, load, outbox_path, plain_reason, remove, save, track_own, try_again,
+};
+use xcr_mobile::core::{
+    Appearance, Command, Controller, MemoryStore, Network, SecureStore, Snapshot,
+};
+use xcr_mobile::ui::MobileApp;
+use xcr_net::NodeRpcRequest;
+use xcr_types::{Address, Amount, Hash32};
+
+/// A real signed payment code (`xcrrelay1_…`) from `seed`, on payment lane `lane`.
+fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
+    let to = Address::from_bytes([0x5a; 32]);
+    let amount = Amount::from_credits(credits).unwrap();
+    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let (sender, sender_pubkey, tx_id, sig65) =
+        xcr_sdk::sign_parallel_lane_pay(&seed, &to, lane, 0, amount, fee).unwrap();
+    let req = NodeRpcRequest::ParallelLanePay {
+        tx_id,
+        sender,
+        sender_pubkey,
+        recipient: to,
+        lane_id: lane,
+        lane_seq: 0,
+        amount,
+        fee,
+        sig65,
+    };
+    (relay_code(&req), tx_id)
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("xcr-outbox-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn waiting(tx: u8) -> OutboxItem {
+    OutboxItem {
+        whose: Whose::Theirs,
+        tx_id: Hash32([tx; 32]),
+        from: Address::from_bytes([1; 32]),
+        to: Address::from_bytes([2; 32]),
+        amount: Amount::from_bits(1_000_000),
+        offline_payment: false,
+        kept_unix: 1_000,
+        tries: 0,
+        next_try_unix: 1_000,
+        state: ItemState::Waiting,
+        via: String::new(),
+        code: format!("xcrrelay1_{tx}"),
+    }
+}
+
+#[test]
+fn the_outbox_file_round_trips_and_only_opens_for_its_wallet() {
+    let dir = temp_dir("file");
+    let me = Address::from_bytes([9; 32]);
+    let path = outbox_path(&dir, &me, "practice");
+    assert!(path.starts_with(&dir));
+    let seed = [3u8; 32];
+    // No file yet: an empty outbox.
+    assert_eq!(load(&path, &seed), Ok(Vec::new()));
+
+    let mut items = vec![waiting(1), waiting(2), waiting(3)];
+    items[1].state = ItemState::Refused("Too late.".into());
+    items[1].whose = Whose::Mine;
+    items[1].code.clear();
+    items[1].via = "text message".into();
+    items[2].state = ItemState::Accepted { already: true };
+    items[2].offline_payment = true;
+    items[2].tries = 2;
+    save(&path, &seed, &items).unwrap();
+    assert_eq!(load(&path, &seed), Ok(items.clone()));
+    // Encrypted: the code isn't readable in the file, and another wallet's key can't open it.
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!raw.windows(10).any(|w| w == b"xcrrelay1_"));
+    assert_eq!(load(&path, &[4u8; 32]), Err(Unreadable));
+    // A damaged file is refused, not read as an empty outbox (which would overwrite it).
+    let mut bad = raw.clone();
+    bad[20] ^= 1;
+    std::fs::write(&path, bad).unwrap();
+    assert_eq!(load(&path, &seed), Err(Unreadable));
+    // A reason with tabs or new lines can't break the format.
+    let mut odd = waiting(4);
+    odd.state = ItemState::Refused("a\tb\nc".into());
+    let back = decode(&encode(&[odd])).unwrap();
+    assert_eq!(back[0].state, ItemState::Refused("a b c".into()));
+    assert!(decode("not an outbox").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_code_is_kept_once_by_its_transaction_id_and_says_whose_it_is() {
+    let their_seed = [0x11; 32];
+    let (code, tx) = signed_code(their_seed, 7, 3);
+    let me = Address::from_bytes([0x77; 32]);
+    let mut items = Vec::new();
+    assert_eq!(keep(&mut items, &code, &me, 500), Ok(Kept::New(0)));
+    assert_eq!(items[0].tx_id, tx);
+    assert_eq!(items[0].whose, Whose::Theirs);
+    assert_eq!(items[0].amount, Amount::from_credits(3).unwrap());
+    assert_eq!(items[0].state, ItemState::Waiting);
+    // The same payment again, even with spaces around it, is not kept twice.
+    assert_eq!(
+        keep(&mut items, &format!("  {code}\n"), &me, 600),
+        Ok(Kept::AlreadyHere(0))
+    );
+    assert_eq!(items.len(), 1);
+    // A changed code fails core's signature check and is never kept.
+    let mid = code.len() / 2;
+    let flip = if &code[mid..=mid] == "A" { "B" } else { "A" };
+    let changed = format!("{}{flip}{}", &code[..mid], &code[mid + 1..]);
+    assert!(keep(&mut items, &changed, &me, 700).is_err());
+    assert!(keep(&mut items, "hello", &me, 700).is_err());
+    assert_eq!(items.len(), 1);
+    // This wallet's own code is its own payment, not someone else's.
+    let mine = xcr_sdk::pocket_keypair(&their_seed).address();
+    let mut own = Vec::new();
+    keep(&mut own, &code, &mine, 500).unwrap();
+    assert_eq!(own[0].whose, Whose::Mine);
+}
+
+#[test]
+fn each_due_item_is_sent_once_and_one_the_network_has_is_not_sent_again() {
+    let mut items = vec![waiting(1), waiting(2), waiting(3)];
+    items[2].next_try_unix = 5_000; // not due yet
+    let mut sent = Vec::new();
+    let round = forward(&mut items, 1_000, |i| {
+        sent.push(i.tx_id);
+        if i.tx_id == Hash32([1; 32]) {
+            Outcome::AlreadyThere
+        } else {
+            Outcome::Accepted
+        }
+    });
+    assert_eq!(sent, vec![Hash32([1; 32]), Hash32([2; 32])]);
+    assert_eq!(round.accepted, vec![0, 1]);
+    assert_eq!(items[0].state, ItemState::Accepted { already: true });
+    assert_eq!(items[1].state, ItemState::Accepted { already: false });
+    assert_eq!(items[2].state, ItemState::Waiting);
+    // A second round sends nothing that is done.
+    let mut again = 0;
+    forward(&mut items, 1_000, |_| {
+        again += 1;
+        Outcome::Accepted
+    });
+    assert_eq!(again, 0);
+}
+
+#[test]
+fn failed_tries_back_off_then_stop_and_ask() {
+    let mut items = vec![waiting(1), waiting(2)];
+    let mut now = 1_000;
+    let mut waits = Vec::new();
+    for n in 1..=MAX_TRIES {
+        let mut tried = 0;
+        let round = forward(&mut items, now, |_| {
+            tried += 1;
+            Outcome::Unreachable
+        });
+        // Only the first is tried: the network is down, so the second doesn't count a failure.
+        assert_eq!(tried, 1, "try {n}");
+        assert!(round.unreachable);
+        assert_eq!(items[0].tries, n);
+        assert_eq!(items[1].tries, 0);
+        if n < MAX_TRIES {
+            assert_eq!(items[0].state, ItemState::Waiting);
+            assert!(round.gave_up.is_empty());
+            waits.push(items[0].next_try_unix - now);
+            // Not due again before its wait is over.
+            assert!(!items[0].is_due(items[0].next_try_unix - 1));
+            now = items[0].next_try_unix;
+        } else {
+            assert_eq!(items[0].state, ItemState::GaveUp);
+            assert_eq!(round.gave_up, vec![0]);
+        }
+    }
+    assert!(waits.windows(2).all(|w| w[0] < w[1]), "{waits:?}");
+    // Stopped: never sent by itself again.
+    let mut tried = 0;
+    forward(&mut items[..1], now + 1_000_000, |_| {
+        tried += 1;
+        Outcome::Accepted
+    });
+    assert_eq!(tried, 0);
+    // "Try again" starts over at once.
+    assert!(try_again(&mut items, &Hash32([1; 32]), now));
+    assert_eq!(items[0].state, ItemState::Waiting);
+    assert_eq!(items[0].tries, 0);
+    assert!(items[0].is_due(now));
+    // A refusal is final, in the app's words, until "Try again".
+    let round = forward(&mut items, now, |_| {
+        Outcome::Refused("rejected: too late: this allowance's claim window has ended".into())
+    });
+    assert!(round.refused.contains(&0));
+    assert!(matches!(&items[0].state, ItemState::Refused(m) if m.starts_with("Too late")));
+}
+
+#[test]
+fn remove_forgets_their_code_and_hides_my_own_payment() {
+    let me = Address::from_bytes([0x77; 32]);
+    let mut items = vec![waiting(1)];
+    let own = vec![RelayView {
+        tx_id: Hash32([9; 32]),
+        to: Address::from_bytes([3; 32]),
+        amount: Amount::from_bits(5),
+        made_unix: 900,
+        via: String::new(),
+        status: RelayStatus::Waiting,
+    }];
+    assert!(track_own(&mut items, &own, &me));
+    assert!(!track_own(&mut items, &own, &me), "listed twice");
+    assert_eq!(items[0].whose, Whose::Mine);
+    assert!(items[0].code.is_empty());
+    assert!(remove(&mut items, &Hash32([1; 32])));
+    assert_eq!(items.len(), 1);
+    assert!(remove(&mut items, &Hash32([9; 32])));
+    assert_eq!(items[0].state, ItemState::Removed);
+    assert!(!items[0].is_shown());
+    // Core's record still lists it; it stays removed, and settling later doesn't bring it back.
+    let mut settled = own.clone();
+    settled[0].status = RelayStatus::Settled;
+    track_own(&mut items, &settled, &me);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, ItemState::Removed);
+}
+
+#[test]
+fn network_reasons_are_shown_as_one_plain_sentence() {
+    assert_eq!(
+        plain_reason("rejected: \u{202e}bad\nthing\u{200b}"),
+        "Bad thing."
+    );
+    assert_eq!(plain_reason(""), "No reason given.");
+    assert!(plain_reason(&"x".repeat(5_000)).chars().count() <= 141);
+}
+
+fn wait(ctrl: &Controller, what: &str, done: impl Fn(&Snapshot) -> bool) -> Arc<Snapshot> {
+    let start = Instant::now();
+    loop {
+        let s = ctrl.snapshot();
+        if done(&s) && s.busy.is_none() {
+            return s;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "timed out waiting for {what}: {:?}",
+            s.toast
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Files whose name starts with `outbox-` directly in `dir`.
+fn outbox_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("outbox-"))
+        .collect()
+}
+
+#[test]
+fn the_decoy_keeps_its_own_outbox_and_never_writes_to_the_apps_folder() {
+    const PASSCODE: &str = "correct horse";
+    const PIN: &str = "135790";
+    let dir = temp_dir("decoy");
+    let store: Arc<dyn SecureStore> = Arc::new(MemoryStore::new(None));
+    let ctrl = Controller::start(dir.clone(), Arc::new(|| {}), Some(store));
+    ctrl.send(Command::SetNetwork(Network::Mainnet));
+    ctrl.send(Command::CreateWallet {
+        passcode: PASSCODE.into(),
+        recovery_words: None,
+    });
+    wait(&ctrl, "wallet", |s| s.ready());
+    let (first, first_tx) = signed_code([0x21; 32], 11, 2);
+    ctrl.send(Command::Outbox(OutboxCommand::Keep { code: first }));
+    let real = wait(&ctrl, "kept", |s| {
+        s.outbox.items.iter().any(|i| i.tx_id == first_tx)
+    });
+    assert_eq!(outbox_files(&dir).len(), 1);
+
+    ctrl.send(Command::Safety(SafetyCommand::SetDuressPin {
+        passcode: PASSCODE.into(),
+        pin: PIN.into(),
+        decoy_words: String::new(),
+    }));
+    wait(&ctrl, "duress on", |s| s.safety.duress_on);
+    ctrl.send(Command::Lock);
+    wait(&ctrl, "lock", |s| s.locked);
+    ctrl.send(Command::Unlock {
+        passcode: PIN.into(),
+    });
+    let decoy = wait(&ctrl, "decoy", |s| {
+        s.ready() && s.short_address != real.short_address
+    });
+    assert!(
+        decoy.outbox.items.is_empty(),
+        "the decoy shows the real outbox"
+    );
+    let (second, second_tx) = signed_code([0x22; 32], 12, 1);
+    ctrl.send(Command::Outbox(OutboxCommand::Keep { code: second }));
+    let decoy = wait(&ctrl, "kept in decoy", |s| {
+        s.outbox.items.iter().any(|i| i.tx_id == second_tx)
+    });
+    assert!(!decoy.outbox.items.iter().any(|i| i.tx_id == first_tx));
+    // The app's folder still holds only the real wallet's outbox.
+    assert_eq!(outbox_files(&dir).len(), 1);
+
+    ctrl.send(Command::Lock);
+    wait(&ctrl, "lock", |s| s.locked);
+    ctrl.send(Command::Unlock {
+        passcode: PASSCODE.into(),
+    });
+    ctrl.send(Command::Outbox(OutboxCommand::Load));
+    let back = wait(&ctrl, "real again", |s| {
+        s.ready() && s.short_address == real.short_address && !s.outbox.items.is_empty()
+    });
+    assert!(back.outbox.items.iter().any(|i| i.tx_id == first_tx));
+    assert!(!back.outbox.items.iter().any(|i| i.tx_id == second_tx));
+    ctrl.send(Command::Lock);
+    wait(&ctrl, "lock", |s| s.locked);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn screen(snap: Snapshot) -> Harness<'static, MobileApp> {
+    let ctx = egui::Context::default();
+    let mut app = MobileApp::new(&ctx, Controller::offline(snap));
+    app.open_outbox();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(393.0, 2600.0))
+        .build_state(
+            |ctx, app: &mut MobileApp| app.ui(ctx, Insets::default(), false),
+            app,
+        );
+    h.run_steps(2);
+    h
+}
+
+#[test]
+fn the_outbox_says_what_each_item_is_and_what_happens_next() {
+    let h = screen(demo_snapshot(Appearance::Light));
+    // Someone else's payment says it moves none of your money.
+    assert!(
+        h.query_all_by_label_contains("It moves none of your money")
+            .next()
+            .is_some()
+    );
+    // One this phone stopped trying offers the two choices, and says why.
+    assert!(h.query_by_label("Try again").is_some());
+    assert!(h.query_all_by_label("Remove").next().is_some());
+    assert!(
+        h.query_all_by_label_contains("so it stopped trying")
+            .next()
+            .is_some()
+    );
+    // One waiting after a failed try says when the next one is.
+    assert!(
+        h.query_all_by_label_contains("Next try about")
+            .next()
+            .is_some()
+    );
+    // One the network already had says nothing was sent twice.
+    assert!(
+        h.query_all_by_label_contains("nothing was sent twice")
+            .next()
+            .is_some()
+    );
+
+    // Offline, nothing waiting: it says when they'll go, and offers no "Send now".
+    let mut snap = demo_snapshot(Appearance::Dark);
+    snap.online = false;
+    snap.outbox.items.clear();
+    let h = screen(snap);
+    assert!(h.query_by_label("Send now").is_none());
+    assert!(h.query_by_label("Nothing waiting").is_some());
+    assert!(
+        h.query_all_by_label_contains("go out by themselves when this phone is back online")
+            .next()
+            .is_some()
+    );
+}
