@@ -59,7 +59,7 @@ pub(super) fn refund_form(ui: &mut egui::Ui, cx: &Cx, view: &TillsView, st: &mut
             ui,
             &th,
             &format!(
-                "Paying back {}{}, received {} UTC.",
+                "Paying back {}{}, received {}.",
                 snap.display_amount(p.amount),
                 if p.label.is_empty() {
                     String::new()

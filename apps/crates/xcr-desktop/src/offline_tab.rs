@@ -338,11 +338,7 @@ fn take_payment(
     if let Some(r) = &v.incoming {
         pal.well_frame(10, 8).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(r.amount.format_symbolic())
-                    .size(20.0)
-                    .strong(),
-            );
+            ui.label(RichText::new(r.amount.format_display()).size(20.0).strong());
             ui.label(
                 RichText::new(format!("From {}", full(&r.from)))
                     .small()
@@ -355,7 +351,7 @@ fn take_payment(
                         "Pays you".to_owned(),
                         format!(
                             "Fits what they set aside ({}), and your limit",
-                            r.allowance_amount.format_symbolic()
+                            r.allowance_amount.format_display()
                         ),
                         format!(
                             "Can be handed in until {}",
@@ -399,7 +395,7 @@ fn take_payment(
             };
             ui.label(format!(
                 "{} from {} · {}",
-                r.amount.format_symbolic(),
+                r.amount.format_display(),
                 r.from.short_hex(),
                 format_utc_minute(r.made_unix)
             ));
@@ -421,7 +417,7 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
             animated_qr(ui, pal, &mut st.qr, code);
             ui.label(format!(
                 "{} to {}",
-                code.amount.format_symbolic(),
+                code.amount.format_display(),
                 code.to.short_hex()
             ));
             ui.horizontal(|ui| {
@@ -434,7 +430,7 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
     ui.label(
         RichText::new(format!(
             "Ready to pay offline: {}. Pay only from the device that set the money aside.",
-            v.can_spend_offline(now).format_symbolic()
+            v.can_spend_offline(now).format_display()
         ))
         .strong(),
     );
@@ -442,15 +438,15 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
         let line = if a.known_here {
             format!(
                 "{} of {} left · pays until {} · the rest comes back from {}",
-                a.left().format_symbolic(),
-                a.amount.format_symbolic(),
+                a.left().format_display(),
+                a.amount.format_display(),
                 format_utc_minute(a.pay_until_unix),
                 format_utc_minute(a.returns_from_unix)
             )
         } else {
             format!(
                 "{} set aside on another device · comes back from {}",
-                a.amount.format_symbolic(),
+                a.amount.format_display(),
                 format_utc_minute(a.returns_from_unix)
             )
         };
@@ -479,13 +475,13 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
             ui.ctx(),
             Review::new(
                 "You're paying offline",
-                format!("Pay {}", amount.format_symbolic()),
+                format!("Pay {}", amount.format_display()),
                 UserCommand::Offline(OfflineAction::MakePayment {
                     to: st.pay_to.trim().to_owned(),
                     amount,
                 }),
             )
-            .hero(format!("−{}", amount.format_symbolic()))
+            .hero(format!("−{}", amount.format_display()))
             .address("To", full(to))
             .line("From", "Money set aside for offline payments")
             .warn("This can't be undone. They get the money when either side is next online."),
@@ -515,23 +511,23 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
             ui.ctx(),
             Review::new(
                 "You're setting money aside to pay offline",
-                format!("Set aside {}", amount.format_symbolic()),
+                format!("Set aside {}", amount.format_display()),
                 UserCommand::Offline(OfflineAction::SetAside { amount, days }),
             )
-            .hero(amount.format_symbolic())
+            .hero(amount.format_display())
             .line("Pay offline until", format_utc_minute(until))
             .line(
                 "Anything unspent comes back from",
                 format_utc_minute(until + OFFLINE_CLAIM_WINDOW_SECS + OFFLINE_CLOSE_DELAY_SECS),
             )
-            .line("Network fee", Amount::from_bits(MIN_BASE_FEE_BITS).format_symbolic())
+            .line("Network fee", Amount::from_bits(MIN_BASE_FEE_BITS).format_display())
             .warn("Until then it can only be spent by offline payments; nobody can take it back early, not even you."),
         );
         st.aside_amount.clear();
     }
     if !cap.is_zero() {
         ui.label(
-            RichText::new(format!("At most {} at a time.", cap.format_symbolic()))
+            RichText::new(format!("At most {} at a time.", cap.format_display()))
                 .small()
                 .color(pal.text_muted),
         );
@@ -632,15 +628,15 @@ fn send_later(
             ui.ctx(),
             Review::new(
                 "You're signing a payment to send later",
-                format!("Sign {}", amount.format_symbolic()),
+                format!("Sign {}", amount.format_display()),
                 UserCommand::Offline(OfflineAction::SignForRelay {
                     to: st.relay_to.trim().to_owned(),
                     amount,
                 }),
             )
-            .hero(format!("−{}", amount.format_symbolic()))
+            .hero(format!("−{}", amount.format_display()))
             .address("To", full(to))
-            .line("Network fee", Amount::from_bits(MIN_BASE_FEE_BITS).format_symbolic())
+            .line("Network fee", Amount::from_bits(MIN_BASE_FEE_BITS).format_display())
             .warn("Whoever holds the code can send it, once, and only to this address. It waits in your outbox, and the app sends it by itself when it's back online. Until it settles you can cancel it while online."),
         );
         st.relay_amount.clear();
@@ -655,7 +651,7 @@ fn send_later(
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "{} to {}",
-                o.amount.format_symbolic(),
+                o.amount.format_display(),
                 o.to.short_hex()
             ));
             ui.label(RichText::new(o.status.label()).color(color));
@@ -684,10 +680,10 @@ fn send_later(
                                     tx_id: o.tx_id,
                                 }),
                             )
-                            .line("Payment", o.amount.format_symbolic())
+                            .line("Payment", o.amount.format_display())
                             .line(
                                 "Network fee",
-                                Amount::from_bits(MIN_BASE_FEE_BITS).format_symbolic(),
+                                Amount::from_bits(MIN_BASE_FEE_BITS).format_display(),
                             )
                             .warn(
                                 "If someone passes it on first, it settles and can't be cancelled.",

@@ -218,7 +218,7 @@ fn new_link(ui: &mut egui::Ui, cx: &Cx, st: &mut CashState) {
         ui,
         th,
         "Claimable until",
-        &format!("{} UTC", format_utc_minute(new.expiry_unix)),
+        &format_utc_minute(new.expiry_unix),
     );
     kit::note(
         ui,

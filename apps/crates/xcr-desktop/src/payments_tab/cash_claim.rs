@@ -106,12 +106,7 @@ pub(super) fn claim(ui: &mut egui::Ui, cx: &Cx, st: &mut CashState) {
                     );
                 }
             }
-            kit::kv(
-                ui,
-                th,
-                "Claimable until",
-                &format!("{} UTC", format_utc_minute(l.expiry_unix)),
-            );
+            kit::kv(ui, th, "Claimable until", &format_utc_minute(l.expiry_unix));
             kit::note(
                 ui,
                 th,

@@ -227,7 +227,7 @@ fn settings_card(
     let current = v.policy_at(now);
     if !f.editing {
         f.on = current.enabled;
-        f.threshold = current.threshold.to_decimal_string();
+        f.threshold = crate::kit::input_amount(current.threshold);
         f.window_secs = current.window_secs;
     }
     kit::card(ui, th, "Scam shield settings", |ui| {

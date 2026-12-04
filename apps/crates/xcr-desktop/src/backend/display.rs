@@ -136,16 +136,19 @@ pub fn mainnet_opens_text(seconds_to_mainnet: u64) -> String {
     }
 }
 
-/// Formats remaining time until `unlock_at_ms` for pending 24-hour Safety Vault withdrawals.
+/// Formats remaining time until `unlock_at_ms` for pending 24-hour Safety Vault withdrawals,
+/// to the minute ("8 h 59 min left"): a ticking seconds counter on Home reads as pressure, and
+/// the cancel window is hours long (DESIGN.md §1.8, status chips say "Expires in 2 h").
 pub fn format_vault_remaining(unlock_at_ms: u64) -> String {
-    let rem_secs = unlock_at_ms.saturating_sub(now_unix_ms()) / 1_000;
-    if rem_secs == 0 {
-        return String::from("Releasing now...");
+    vault_remaining_words(unlock_at_ms.saturating_sub(now_unix_ms()) / 1_000)
+}
+
+pub(super) fn vault_remaining_words(rem_secs: u64) -> String {
+    match rem_secs {
+        0 => String::from("Arriving now"),
+        1..60 => String::from("Under a minute left"),
+        _ => format!("{} left", xcr_cli::cancellable::time_left_label(rem_secs)),
     }
-    let h = rem_secs / 3_600;
-    let m = (rem_secs % 3_600) / 60;
-    let s = rem_secs % 60;
-    format!("{h}h {m:02}m {s:02}s left")
 }
 
 /// Computes the 0.0..=1.0 completion fraction of a 24-hour (`86_400_000 ms`) Safety Vault timer.

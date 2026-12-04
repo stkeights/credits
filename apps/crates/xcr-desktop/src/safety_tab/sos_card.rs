@@ -424,7 +424,7 @@ fn threshold(
         return;
     }
     if !f.editing_threshold {
-        f.threshold = v.min_transfer.to_decimal_string();
+        f.threshold = crate::kit::input_amount(v.min_transfer);
     }
     kit::subheading(ui, th, "What raises the alarm");
     kit::note(

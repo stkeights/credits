@@ -224,7 +224,7 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             // A payment request's amount wins, as the send itself does.
             let requested = parsed.as_ref().ok().and_then(|p| p.amount);
             if let Some(a) = requested {
-                st.send_amount = a.to_decimal_string();
+                st.send_amount = kit::input_amount(a);
             }
             let amount = requested
                 .or_else(|| xcr_sdk::parse_decimal_xcr(st.send_amount.trim()))
@@ -241,10 +241,7 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
                 .error(too_much.then_some(over.as_str()))
                 .show(ui, &th);
             if amt.max_clicked {
-                st.send_amount = avail
-                    .checked_sub(fee)
-                    .unwrap_or(Amount::ZERO)
-                    .to_decimal_string();
+                st.send_amount = kit::input_amount(avail.checked_sub(fee).unwrap_or(Amount::ZERO));
             }
             ui.add_space(space::SM);
             let memo_resp = TextField::new("Note (optional)", &mut st.send_memo)

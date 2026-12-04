@@ -228,7 +228,7 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx, st: &mut CancellableUi) {
         }
         if st.show_settings {
             if !st.editing_threshold {
-                st.threshold = view.threshold.to_decimal_string();
+                st.threshold = crate::kit::input_amount(view.threshold);
             }
             kit::para(
                 ui,

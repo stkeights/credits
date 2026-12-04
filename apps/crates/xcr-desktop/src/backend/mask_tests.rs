@@ -280,3 +280,16 @@ fn switch_network_isolates_vault_legacy_handle_and_spread_bot() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A Safety Vault withdrawal's time left is told to the minute, never as ticking seconds.
+#[test]
+fn vault_time_left_is_told_to_the_minute() {
+    use super::display::vault_remaining_words;
+    assert_eq!(
+        vault_remaining_words(8 * 3_600 + 59 * 60),
+        "8 h 59 min left"
+    );
+    assert_eq!(vault_remaining_words(30), "Under a minute left");
+    assert_eq!(vault_remaining_words(0), "Arriving now");
+    assert!(!vault_remaining_words(3_725).contains('s'));
+}

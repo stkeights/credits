@@ -98,7 +98,7 @@ pub(super) fn when_picker(
         ui,
         th,
         &format!(
-            "Nobody can send it before {} UTC, even with the signed transfer.",
+            "Nobody can send it before {}, even with the signed transfer.",
             format_utc_minute(t)
         ),
     );
@@ -137,7 +137,7 @@ fn sign_review(snap: &UiSnapshot, code: String, t: &PresignedTransferV2) -> Revi
     .line("From", "This wallet")
     .line(
         "Can be sent from",
-        format!("{} UTC", format_utc_minute(t.not_before_unix)),
+        format_utc_minute(t.not_before_unix),
     )
     .line("Network fee", snap.display_amount(t.fee))
     .line("Total", snap.display_amount(t.amount.saturating_add(t.fee)))
@@ -167,7 +167,7 @@ pub(super) fn sign_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: 
             ui,
             th,
             "Can be sent from",
-            &format!("{} UTC", format_utc_minute(t.not_before_unix)),
+            &format_utc_minute(t.not_before_unix),
         ),
     }
     let (label, can) = match &t {
@@ -195,7 +195,7 @@ pub(super) fn send_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: 
         }
     };
     let t = &s.transfer;
-    let from = format!("{} UTC", format_utc_minute(t.not_before_unix));
+    let from = format_utc_minute(t.not_before_unix);
     kit::kv(ui, th, "Can be sent from", &from);
     // The network checks the date against its own clock; this computer's clock only decides
     // whether the button is worth pressing yet.

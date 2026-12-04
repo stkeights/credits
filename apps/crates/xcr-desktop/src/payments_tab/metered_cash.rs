@@ -158,12 +158,7 @@ pub(super) fn get_paid(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState) {
     ui.add_space(space::XS);
     kit::kv(ui, th, "From", &cheque.drawer.short_hex());
     kit::kv(ui, th, "Limit", &snap.display_amount(cheque.max_amount));
-    kit::kv(
-        ui,
-        th,
-        "Good until",
-        &format!("{} UTC", format_utc_minute(cheque.expiry_unix)),
-    );
+    kit::kv(ui, th, "Good until", &format_utc_minute(cheque.expiry_unix));
     let closed = snap
         .metered
         .looked

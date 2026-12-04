@@ -253,7 +253,7 @@ fn write_review(
     r.line("Good for", good_label)
         .line(
             "Good until",
-            format!("{} UTC", format_utc_minute(now_unix().saturating_add(secs))),
+            format_utc_minute(now_unix().saturating_add(secs)),
         )
         .line(
             "Network fee",
@@ -295,7 +295,7 @@ fn cheque_row(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState, c: &WrittenCheque,
         let until = if now > c.expiry_unix {
             format!("Expired {}", when(c.expiry_unix, now))
         } else {
-            format!("Good until {} UTC", format_utc_minute(c.expiry_unix))
+            format!("Good until {}", format_utc_minute(c.expiry_unix))
         };
         kit::note(
             ui,

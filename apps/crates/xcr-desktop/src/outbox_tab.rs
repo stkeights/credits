@@ -208,10 +208,10 @@ fn cancel_button(ui: &mut egui::Ui, th: &xcr_ui::Theme, snap: &UiSnapshot, it: &
                 "Cancel it",
                 UserCommand::Offline(OfflineAction::CancelRelayed { tx_id: it.tx_id }),
             )
-            .line("Payment", it.amount.format_symbolic())
+            .line("Payment", it.amount.format_display())
             .line(
                 "Network fee",
-                Amount::from_bits(MIN_BASE_FEE_BITS).format_symbolic(),
+                Amount::from_bits(MIN_BASE_FEE_BITS).format_display(),
             )
             .warn("If someone passes it on first, it settles and can't be cancelled."),
         );

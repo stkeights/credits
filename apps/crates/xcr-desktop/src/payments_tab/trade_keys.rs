@@ -373,7 +373,7 @@ fn key_row(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, k: &BoundTradeKey) 
             ui,
             th,
             &format!(
-                "{per} · sells from {} · {buys} · {} a day · since {} UTC",
+                "{per} · sells from {} · {buys} · {} a day · since {}",
                 price(k.band.min_sell_price_bits),
                 k.band.max_units_per_day,
                 format_utc_minute(k.bound_unix)

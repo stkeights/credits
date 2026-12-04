@@ -714,7 +714,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
     {
         st.filter_form_for = Some(key);
         st.filter_min = if f.active && !f.min_deposit.is_zero() {
-            f.min_deposit.to_decimal_string()
+            crate::kit::input_amount(f.min_deposit)
         } else {
             String::new()
         };

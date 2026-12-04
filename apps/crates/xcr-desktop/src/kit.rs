@@ -261,6 +261,21 @@ pub fn stat_columns(ui: &Ui) -> usize {
     }
 }
 
+/// An amount as an input box is filled with it: every significant digit and at least two
+/// decimals, no separators or unit, so it reads like the rest of the app ("100.00", not
+/// "100.000000") and still parses back exactly (`xcr_sdk::parse_decimal_xcr`).
+pub fn input_amount(a: xcr_types::Amount) -> String {
+    let full = a.to_decimal_string();
+    let (whole, frac) = full.split_once('.').unwrap_or((full.as_str(), ""));
+    let kept = frac.trim_end_matches('0');
+    let frac = if kept.len() < 2 {
+        &frac[..2.min(frac.len())]
+    } else {
+        kept
+    };
+    format!("{whole}.{frac}")
+}
+
 /// `n` equal columns with the card gap between them.
 pub fn columns<R>(ui: &mut Ui, n: usize, add: impl FnOnce(&mut [Ui]) -> R) -> R {
     ui.scope(|ui| {
@@ -979,3 +994,25 @@ pub fn count(n: u64) -> String {
     xcr_types::group_thousands(n)
 }
 
+#[cfg(test)]
+mod tests {
+    use xcr_types::Amount;
+
+    #[test]
+    fn input_amounts_keep_every_digit_and_at_least_two_decimals() {
+        assert_eq!(
+            super::input_amount(Amount::from_bits(100_000_000)),
+            "100.00"
+        );
+        assert_eq!(
+            super::input_amount(Amount::from_bits(1_284_520_000)),
+            "1284.52"
+        );
+        assert_eq!(
+            super::input_amount(Amount::from_bits(1_234_567)),
+            "1.234567"
+        );
+        assert_eq!(super::input_amount(Amount::from_bits(500_000)), "0.50");
+        assert_eq!(super::input_amount(Amount::ZERO), "0.00");
+    }
+}

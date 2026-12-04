@@ -359,7 +359,7 @@ fn render_p2p_fiat_right_card(
                             {
                                 f_ui.lock_buyer_pubkey_hex66 =
                                     encode_pubkey_hex66(&off.maker_pubkey);
-                                f_ui.lock_trade_xcr_str = off.xcr_amount.to_decimal_string();
+                                f_ui.lock_trade_xcr_str = crate::kit::input_amount(off.xcr_amount);
                             }
                         });
                     });

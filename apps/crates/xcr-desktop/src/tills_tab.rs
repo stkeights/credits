@@ -285,7 +285,7 @@ fn paid_in(ui: &mut egui::Ui, cx: &Cx, view: &TillsView, st: &mut TillsUi) {
                         .text(format!("{}  {label}", snap.display_amount(p.amount)))
                         .color(th.pal.text),
                 );
-                let mut when = format!("{} UTC", format_utc_minute(p.at_unix));
+                let mut when = format_utc_minute(p.at_unix);
                 if !p.refunded.is_zero() {
                     when.push_str(&format!(" · refunded {}", snap.display_amount(p.refunded)));
                 }
