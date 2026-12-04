@@ -64,7 +64,7 @@ pub(super) fn safety_vault(
         || snap.vault.guardian_threshold > 0;
 
     let _ = Card::new()
-        .title("On-Chain Safety Vault")
+        .title("Safety Vault")
         .show(ui, &theme, |ui| {
             ui.spacing_mut().item_spacing.y = xcr_ui::space::XS;
             widgets::kv(
@@ -102,7 +102,7 @@ pub(super) fn safety_vault(
             widgets::note(
                 ui,
                 pal,
-                "Enforced on-chain by every node. Withdrawals wait out the cooling window, and you can emergency-cancel any queued withdrawal with zero network fee.",
+                "Every node on the network enforces it. Withdrawals wait out the cooling window, and you can emergency-cancel any queued withdrawal with zero network fee.",
             );
         });
 

@@ -196,10 +196,13 @@ pub fn connectivity(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controll
             Some(t) => ago(t.elapsed().as_secs()),
             None => String::from("Not yet"),
         };
-        let epoch = crate::core::group_thousands(snap.epoch);
+        // The network settles shared changes once a minute (its "epoch"); the row counts
+        // those minutes in plain words, as desktop's Node screen does (DESIGN.md §1.5,
+        // GETTING_STARTED "What takes longer").
+        let minute = crate::core::group_thousands(snap.epoch);
         for (title, value, icon) in [
             ("Last update", synced.as_str(), Icon::Refresh),
-            ("Epoch", epoch.as_str(), Icon::Calendar),
+            ("Network minute", minute.as_str(), Icon::Timer),
         ] {
             let _ = ListRow::new(title)
                 .avatar(Avatar::Icon(icon, Tone::Neutral))

@@ -61,17 +61,16 @@ pub fn live_veto_banner(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Cont
     let theme = widgets::th(ui, pal);
     let end_epoch = started.saturating_add(st.grace_epochs);
     let epochs_left = end_epoch.saturating_sub(st.active_epoch);
-    let days_left = epochs_left / EPOCHS_PER_DAY;
-    let detail = if days_left > 0 {
+    // Time left to act, as time (DESIGN.md §1.5), and what cancelling costs: nothing.
+    let detail = if epochs_left > 0 {
         format!(
-            "A Legacy claim started at epoch {started} ({days_left}d / {epochs_left} epochs left in your grace window). Tap below to veto with zero fee."
+            "If you're here, cancel it: it stops at once and has no network fee. You have about {} left to cancel it.",
+            epochs_as_time(epochs_left)
         )
     } else {
-        format!(
-            "A Legacy claim started at epoch {started} ({epochs_left} epochs left in your grace window). Tap below to veto with zero fee."
-        )
+        String::from("If you're here, cancel it now: it stops at once and has no network fee.")
     };
-    let b = Banner::danger("Legacy claim in progress — tap to veto")
+    let b = Banner::danger("Someone started a Legacy claim on your wallet")
         .icon(Icon::Security)
         .message(&detail)
         .action("Cancel Legacy Claim")
@@ -104,8 +103,7 @@ pub(super) fn legacy_split(
         .show(ui, &theme, |ui| {
             ui.spacing_mut().item_spacing.y = xcr_ui::space::SM;
             if ls.has_policy {
-                let inact_d = ls.inactivity_epochs / EPOCHS_PER_DAY;
-                let grace_d = ls.grace_epochs / EPOCHS_PER_DAY;
+                let now = ls.active_epoch.max(snap.epoch);
                 widgets::ok_line(
                     ui,
                     pal,
@@ -118,27 +116,24 @@ pub(super) fn legacy_split(
                     ui,
                     pal,
                     "Inactivity window",
-                    format!("{inact_d} days ({} epochs)", ls.inactivity_epochs),
+                    epochs_as_time(ls.inactivity_epochs),
                 );
                 widgets::kv(
                     ui,
                     pal,
                     "Live-veto grace",
-                    format!("{grace_d} days ({} epochs)", ls.grace_epochs),
+                    epochs_as_time(ls.grace_epochs),
                 );
-                widgets::kv(
-                    ui,
-                    pal,
-                    "Last active epoch",
-                    ls.last_active_epoch.to_string(),
-                );
-                if let Some(fin) = ls.finalized_epoch {
-                    widgets::kv(ui, pal, "Finalized epoch", fin.to_string());
+                if let Some(when) = epochs_ago(ls.last_active_epoch, now) {
+                    widgets::kv(ui, pal, "Last active", when);
+                }
+                if let Some(when) = ls.finalized_epoch.and_then(|fin| epochs_ago(fin, now)) {
+                    widgets::kv(ui, pal, "Carried out", when);
                 }
             } else if snap.legacy.synced {
                 widgets::note(ui, pal, "No Heartbeat Legacy Split plan is set on this network.");
             } else {
-                widgets::note(ui, pal, "Connect to a node to check your on-chain Legacy status.");
+                widgets::note(ui, pal, "Connect to the network to see your plan.");
             }
 
             if ls.claim_started_epoch.is_some() && ls.finalized_epoch.is_none() {
@@ -276,7 +271,7 @@ pub(super) fn legacy_split(
             widgets::note(
                 ui,
                 pal,
-                "Exports an xcrlegacy1_… sweep key with zero spend power. After a Legacy Split finalizes, an executor can sweep private shielded-pool notes strictly into your on-chain beneficiary percentages.",
+                "Exports an xcrlegacy1_… key that can't spend anything: once your Legacy Split has been carried out, an executor uses it only to move this wallet's private balance into the plan's shares.",
             );
             match &snap.legacy.executor_card {
                 None => {
@@ -335,7 +330,7 @@ pub(super) fn legacy_split(
             widgets::note(
                 ui,
                 pal,
-                "Checks strictly finalized estates on-chain, decrypts any 512-byte personal note addressed to your stealth key, and claims unclaimed stealth shares into your Pocket.",
+                "Looks for Legacy plans that have been carried out and left you a share, shows any message left for you, and claims your share into your wallet.",
             );
             let scan_btn = Button::secondary("Check Finalized Legacy Gifts")
                 .icon(Icon::Refresh)
@@ -358,7 +353,10 @@ pub(super) fn legacy_split(
                     ui,
                     pal,
                     &format!("From {}", gift.deceased_owner.short_hex()),
-                    format!("{share_str} · epoch {}", gift.finalized_epoch),
+                    match epochs_ago(gift.finalized_epoch, snap.epoch) {
+                        Some(when) => format!("{share_str} · carried out {when}"),
+                        None => share_str,
+                    },
                 );
                 if gift.claimed && !gift.claimed_amount.is_zero() {
                     widgets::ok_line(
@@ -387,4 +385,62 @@ pub(super) fn legacy_split(
                 }
             }
         });
+}
+
+/// A span of network epochs as time: the network closes one a minute (`EPOCHS_PER_DAY`), so
+/// "365 days", "2.5 days", "6 hours" or "45 minutes". People think in time, not in the
+/// network's count (`docs/DESIGN.md` §1.5); the count is what the plan stores. Desktop says the
+/// same (`state::format_epochs_window`).
+fn epochs_as_time(epochs: u64) -> String {
+    const PER_HOUR: u64 = EPOCHS_PER_DAY / 24;
+    let plural = |n: u64, one: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{} {one}s", crate::core::group_thousands(n))
+        }
+    };
+    if epochs >= EPOCHS_PER_DAY && epochs.is_multiple_of(EPOCHS_PER_DAY) {
+        plural(epochs / EPOCHS_PER_DAY, "day")
+    } else if epochs >= EPOCHS_PER_DAY {
+        format!("{:.1} days", epochs as f64 / EPOCHS_PER_DAY as f64)
+    } else if epochs >= PER_HOUR && epochs.is_multiple_of(PER_HOUR) {
+        plural(epochs / PER_HOUR, "hour")
+    } else if epochs >= PER_HOUR {
+        format!("{:.1} hours", epochs as f64 / PER_HOUR as f64)
+    } else {
+        plural(epochs, "minute")
+    }
+}
+
+/// How long ago the network epoch `then` was, seen from epoch `now`: "3 days ago", "just now".
+/// `None` while the phone doesn't know the network's epoch yet, rather than a wrong answer.
+fn epochs_ago(then: u64, now: u64) -> Option<String> {
+    match now.checked_sub(then) {
+        _ if now == 0 || then == 0 => None,
+        Some(0) => Some(String::from("just now")),
+        Some(n) => Some(format!("{} ago", epochs_as_time(n))),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_times_read_as_time() {
+        assert_eq!(epochs_as_time(365 * EPOCHS_PER_DAY), "365 days");
+        assert_eq!(epochs_as_time(EPOCHS_PER_DAY * 5 / 2), "2.5 days");
+        assert_eq!(epochs_as_time(6 * 60), "6 hours");
+        assert_eq!(epochs_as_time(45), "45 minutes");
+        assert_eq!(epochs_as_time(1), "1 minute");
+        assert_eq!(
+            epochs_ago(1_000, 1_000 + 3 * EPOCHS_PER_DAY).as_deref(),
+            Some("3 days ago")
+        );
+        assert_eq!(epochs_ago(1_000, 1_000).as_deref(), Some("just now"));
+        assert_eq!(epochs_ago(1_000, 0), None);
+        assert_eq!(epochs_ago(2_000, 1_000), None);
+    }
 }

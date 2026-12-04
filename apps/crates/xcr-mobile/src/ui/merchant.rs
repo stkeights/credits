@@ -217,8 +217,8 @@ fn pay(
     widgets::note(
         ui,
         pal,
-        "Your wallet hands the shop or exchange an encrypted receipt, never on chain. It can \
-         carry a one-time return address for refunds, and the sender details exchanges must \
+        "Your wallet hands the shop or exchange an encrypted receipt, never on the network. It \
+         can carry a one-time return address for refunds, and the sender details exchanges must \
          record about who sends them money (the travel rule).",
     );
     if !snap.merchant.receipt_code.is_empty() {
@@ -365,7 +365,7 @@ fn pay(
         }
         if let Some(d) = &details {
             r = r.line("Your details", d.originator.display_name()).warn(
-                "Your details go only to this exchange, inside the encrypted receipt. Never on chain.",
+                "Your details go only to this exchange, inside the encrypted receipt. They're never put on the network.",
             );
         }
         review = Some(r.warn("Check the address. Payments can't be undone."));

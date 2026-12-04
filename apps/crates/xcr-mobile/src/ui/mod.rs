@@ -199,6 +199,10 @@ impl MobileApp {
 #[cfg(test)]
 mod tests;
 
+/// No network epochs or protocol names in what the phone shows.
+#[cfg(test)]
+mod plain_words_tests;
+
 #[cfg(test)]
 mod shell_tests;
 
