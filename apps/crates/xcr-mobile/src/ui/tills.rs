@@ -19,10 +19,9 @@ use super::theme::{BODY, Palette, SPACE_S};
 use super::widgets::{self, Tone};
 use crate::core::controller::tills::TillsCommand;
 use crate::core::tills::{
-    LABEL_CHARS, MAX_TILL, PaidIn, RefundRoute, TillSetup, clean_label, plan_refund, request_link,
-    route_words,
+    LABEL_CHARS, MAX_TILL, PaidIn, TillSetup, TillsView, clean_label, request_link,
 };
-use crate::core::{Command, Controller, Network, Recipient, Snapshot, fee};
+use crate::core::{Command, Controller, Network, Snapshot};
 
 /// A refund being written.
 #[derive(Clone, Debug, Default)]
@@ -109,12 +108,20 @@ pub fn show(
         }
         st.setup_loaded = true;
     }
+    // Only what was read for this wallet is shown: right after the duress PIN's decoy opens,
+    // the last wallet's till must not show while the decoy's is read.
+    let empty = TillsView::default();
+    let view = if snap.tills.loaded_for == Some(here) {
+        &snap.tills
+    } else {
+        &empty
+    };
     if st.refund.is_some() {
-        return refund_form(ui, pal, snap, st);
+        return refund::refund_form(ui, pal, snap, view, st);
     }
-    ask(ui, pal, snap, st);
-    paid_in(ui, pal, snap, st);
-    this_device(ui, pal, snap, ctrl, st);
+    ask(ui, pal, snap, view, st);
+    paid_in(ui, pal, snap, view, st);
+    this_device(ui, pal, snap, view, ctrl, st);
     None
 }
 
@@ -122,7 +129,7 @@ pub fn show(
 // Asking for a payment
 // ---------------------------------------------------------------------------------------------
 
-fn ask(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
+fn ask(ui: &mut Ui, pal: &Palette, snap: &Snapshot, view: &TillsView, st: &mut State) {
     ui.add_space(SPACE_S);
     widgets::group_header(ui, pal, "Ask for a payment");
     widgets::note(
@@ -148,7 +155,7 @@ fn ask(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
         );
     }
     // The till's own name is one tap away after an order label (recognition over recall).
-    let name = snap.tills.setup.name.clone();
+    let name = view.setup.name.clone();
     if !name.is_empty() && typed != name && widgets::chip(ui, pal, &name, false).clicked() {
         st.label = name;
     }
@@ -193,17 +200,17 @@ fn ask(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
 // Payments in, and refunds
 // ---------------------------------------------------------------------------------------------
 
-fn paid_in(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
+fn paid_in(ui: &mut Ui, pal: &Palette, snap: &Snapshot, view: &TillsView, st: &mut State) {
     ui.add_space(SPACE_S);
     widgets::group_header(ui, pal, "Payments in");
-    if snap.tills.paid_in.is_empty() {
+    if view.paid_in.is_empty() {
         widgets::note(
             ui,
             pal,
             "Payments that come in show here, with their label, so you can refund one.",
         );
     }
-    for p in &snap.tills.paid_in {
+    for p in &view.paid_in {
         pal.well().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let label = if p.label.is_empty() {
@@ -243,151 +250,21 @@ fn paid_in(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
     });
 }
 
-fn refund_form(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<Review> {
-    let lane = snap.tills.setup.lane();
-    let form = st.refund.as_mut()?;
-    ui.add_space(SPACE_S);
-    widgets::group_header(ui, pal, "Refund");
-    match &form.paid {
-        Some(p) => widgets::note(
-            ui,
-            pal,
-            &format!(
-                "Paying back {}{}, received {} UTC.",
-                snap.show(p.amount),
-                if p.label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" for {}", p.label)
-                },
-                format_utc_minute(p.at_unix)
-            ),
-        ),
-        None => widgets::note(ui, pal, "A refund that isn't for a payment listed here."),
-    }
-    // Error prevention (Nielsen 5): a private payment doesn't say who sent it, so the form
-    // asks instead of guessing, and points to the private way when there is a receipt.
-    widgets::note(
-        ui,
-        pal,
-        "Private payments don't say who sent them. Ask the customer for their address or \
-         @handle. If they gave you a receipt, refund it under Receipts instead: it goes to \
-         a one-time address and stays private.",
-    );
-    let (_, paste) = widgets::field_with_action(
-        ui,
-        pal,
-        "Refund to",
-        &mut form.to,
-        "@handle or xcr1_ address",
-        Some("Paste"),
-    );
-    if paste {
-        st.paste = true;
-    }
-    let form = st.refund.as_mut()?;
-    widgets::amount(ui, pal, "Amount", &mut form.amount, "XCR", None);
-    let plan = plan_refund(
-        &form.to,
-        &form.amount,
-        form.paid.as_ref(),
-        lane,
-        snap.available(),
-        fee(),
-    );
-    if let Ok(p) = &plan {
-        let (tone, words) = route_note(p.route, lane);
-        widgets::callout(ui, pal, tone, &words);
-    }
-    let (label, can) = match &plan {
-        Err(why) => (*why, false),
-        Ok(_) if snap.busy.is_some() => ("Please wait…", false),
-        Ok(_) => ("Review refund", true),
-    };
-    ui.add_space(SPACE_S);
-    let mut review = None;
-    if widgets::primary(ui, pal, label, can).clicked()
-        && let Ok(plan) = plan
-    {
-        review = Some(refund_review(snap, form.paid.as_ref(), plan));
-        st.refund = None;
-    }
-    if widgets::secondary(ui, pal, "Cancel").clicked() {
-        st.refund = None;
-    }
-    review
-}
-
-/// What the form says about how the refund will go, before the review.
-fn route_note(route: RefundRoute, lane: Option<u32>) -> (Tone, String) {
-    match (route, lane) {
-        (RefundRoute::Lane(n), _) => (
-            Tone::Info,
-            format!(
-                "Goes on till {n}'s own payment lane, so it can't clash with refunds from your \
-                 other devices. Anyone can see a payment to a public address."
-            ),
-        ),
-        // A lane is set up but the address is private (`refund_route`).
-        (RefundRoute::Ordinary, Some(_)) => (
-            Tone::Warning,
-            String::from(
-                "A private address can't use this till's lane, so this refund goes the \
-                 ordinary way. If another device sends from this wallet at the same moment, \
-                 one of the two is refused and can be sent again. Nothing is lost.",
-            ),
-        ),
-        _ => (
-            Tone::Info,
-            String::from("Goes the ordinary way, like any payment from this wallet."),
-        ),
-    }
-}
-
-/// The review sheet for a refund.
-pub(super) fn refund_review(
-    snap: &Snapshot,
-    paid: Option<&PaidIn>,
-    plan: crate::core::tills::RefundPlan,
-) -> Review {
-    let amount = plan.amount;
-    let to = plan.to.as_str().to_owned();
-    let mut r = Review::new(
-        "You're refunding",
-        "Refund",
-        Command::Tills(TillsCommand::Refund(plan.clone())),
-    )
-    .hero(snap.show(amount))
-    .summary(format!("You pay back {}.", snap.show(amount)));
-    r = match &plan.to {
-        Recipient::Handle(h) => r.recipient(h.clone()).line("To", h.clone()),
-        _ => r.address("To", to),
-    };
-    if let Some(p) = paid {
-        r = r.line("They paid", snap.show(p.amount));
-        if !p.label.is_empty() {
-            r = r.line("For", p.label.clone());
-        }
-    }
-    r = r
-        .line("Goes", route_words(plan.route, &plan.to))
-        .line("Network fee", snap.show(fee()))
-        .total("Total", snap.show(amount.saturating_add(fee())))
-        .line("Network", snap.network.label());
-    if let RefundRoute::Lane(n) = plan.route {
-        r = r.line("Payment lane", format!("Till {n}"));
-    }
-    r.warn("Check the address. Refunds can't be undone.")
-}
-
 // ---------------------------------------------------------------------------------------------
 // This device as a till
 // ---------------------------------------------------------------------------------------------
 
-fn this_device(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mut State) {
+fn this_device(
+    ui: &mut Ui,
+    pal: &Palette,
+    snap: &Snapshot,
+    view: &TillsView,
+    ctrl: &Controller,
+    st: &mut State,
+) {
     ui.add_space(SPACE_S);
     widgets::group_header(ui, pal, "This phone as a till");
-    let saved = &snap.tills.setup;
+    let saved = &view.setup;
     if !st.setup_open {
         let words = match (saved.name.is_empty(), saved.lane()) {
             (true, _) => String::from("Not set up yet."),
@@ -471,5 +348,6 @@ fn this_device(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, s
     }
 }
 
+mod refund;
 #[cfg(test)]
 mod tests;

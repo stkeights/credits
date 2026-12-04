@@ -161,3 +161,15 @@ fn a_hostile_label_on_a_payment_in_is_shown_as_plain_text() {
     assert!(has(&h, "Till 2gnihton diap"));
     assert!(!has(&h, "\u{202e}"));
 }
+
+#[test]
+fn a_till_read_for_another_wallet_never_shows() {
+    let mut snap = demo_snapshot(Appearance::Light);
+    // Read for the real wallet, while the duress PIN's decoy is the one open.
+    snap.tills.loaded_for = Some((xcr_types::Address::from_bytes([9; 32]), snap.network));
+    let h = harness(snap, |a| a.open_merchant(MerchantScreen::Tills));
+    assert!(has(&h, "Payments in"));
+    for text in ["Order 17", "Front counter", "refunded"] {
+        assert!(!has(&h, text), "{text}");
+    }
+}

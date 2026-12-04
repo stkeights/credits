@@ -141,6 +141,8 @@ impl Worker {
             st.tax = Default::default();
             // Your computer is per wallet: the next wallet opened reads its own.
             st.home_node = Default::default();
+            // Payments in come from the decrypted history; the next wallet reads its own.
+            st.tills = Default::default();
         });
     }
 
