@@ -354,7 +354,7 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
         }
         match st.phrase.get(cx) {
             Some((words, card)) => {
-                super::onboarding::word_grid(ui, &th, &words);
+                super::onboarding::word_grid(ui, &th, words);
                 ui.add_space(space::SM);
                 kit::button_row(ui, |ui| {
                     if kit::secondary(ui, &th, Icon::Hide, "Hide").clicked() {
