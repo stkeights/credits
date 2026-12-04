@@ -149,8 +149,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
         if st.kind.pays_someone() {
             ui.label(RichText::new("To:").small().color(pal.text_muted));
             ui.add(
-                egui::TextEdit::singleline(&mut st.to)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut st.to)
                     .hint_text("@alice.xcr or xcr1_...")
                     .desired_width(ui.available_width() - 16.0),
             );
@@ -188,8 +187,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
         };
         ui.label(RichText::new(unit).small().color(pal.text_muted));
         ui.add(
-            egui::TextEdit::singleline(&mut st.amount)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input(&mut st.amount)
                 .hint_text(if st.kind == StepKind::PayXcr {
                     "2.50"
                 } else {

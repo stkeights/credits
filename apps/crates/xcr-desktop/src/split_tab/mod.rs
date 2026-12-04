@@ -306,7 +306,7 @@ fn add_codes(ui: &mut egui::Ui, cx: &Cx, st: &mut SplitUi) {
             "Paste the codes your group sends you: new costs, people agreeing, new members. Adding them signs nothing.",
         );
         ui.add(
-            egui::TextEdit::multiline(&mut st.codes)
+            kit::input_multiline(&mut st.codes)
                 .hint_text("Starts with xcrgroup")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),

@@ -714,6 +714,31 @@ mod glyph_tests {
         assert!(found.is_empty(), "raw colours: {found:#?}");
     }
 
+    /// Text boxes come from `kit::input` and `kit::input_multiline`, which make them a full
+    /// 32-pixel desktop target (`docs/DESIGN.md` §4). egui's own text edit is about 20 pixels
+    /// tall, so a card that builds one directly would be a small target again.
+    #[test]
+    fn text_inputs_come_from_the_kit() {
+        let direct = [
+            "TextEdit::singleline(",
+            "TextEdit::multiline(",
+            "text_edit_singleline(",
+            "text_edit_multiline(",
+        ];
+        let mut found = Vec::new();
+        for (name, src) in SOURCES
+            .iter()
+            .filter(|(name, _)| *name != "lib.rs" && *name != "kit.rs")
+        {
+            for (n, line) in drawn_lines(src) {
+                if direct.iter().any(|d| line.contains(d)) {
+                    found.push(format!("{name}:{}", n + 1));
+                }
+            }
+        }
+        assert!(found.is_empty(), "text boxes not from the kit: {found:#?}");
+    }
+
     #[test]
     fn screens_draw_no_emoji() {
         let allowed = "·…—–•≈→←“”‘’×±€£≥≤⇄∀↑↓−";

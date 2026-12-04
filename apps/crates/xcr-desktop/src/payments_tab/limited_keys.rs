@@ -176,20 +176,20 @@ fn issue_key_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
     ui.columns(2, |c| {
         c[0].label("Name");
         c[0].add(
-            egui::TextEdit::singleline(&mut st.key_label)
+            kit::input(&mut st.key_label)
                 .hint_text("Arcade app")
                 .desired_width(f32::INFINITY),
         );
         c[1].label("Spending limit (XCR)");
         c[1].add(
-            egui::TextEdit::singleline(&mut st.key_limit)
+            kit::input(&mut st.key_limit)
                 .hint_text("10")
                 .desired_width(f32::INFINITY),
         );
     });
     ui.label("Can pay (an @handle or xcr1_ address; leave empty for anyone)");
     ui.add(
-        egui::TextEdit::singleline(&mut st.key_recipient)
+        kit::input(&mut st.key_recipient)
             .hint_text("@arcade or xcr1_…")
             .desired_width(ui.available_width() - 16.0),
     );

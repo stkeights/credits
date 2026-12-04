@@ -237,7 +237,7 @@ fn create(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         );
         pal.well().show(ui, |ui| {
             ui.add(
-                egui::TextEdit::multiline(&mut st.words)
+                kit::input_multiline(&mut st.words)
                     .frame(false)
                     .font(xcr_ui::mono(14.0))
                     .desired_rows(3)

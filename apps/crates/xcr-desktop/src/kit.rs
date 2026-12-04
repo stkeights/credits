@@ -361,6 +361,27 @@ pub fn divider(ui: &mut Ui, th: &Theme) {
 // Controls
 // ---------------------------------------------------------------------------------------------
 
+/// A one-line text box at least as tall as a desktop pointer target (32 px, `docs/DESIGN.md`
+/// §4), with the text centred in it. Every text input on the desktop starts here, so a card
+/// can't fall back to egui's 20-pixel default; chain `hint_text`, `desired_width`, `password`
+/// and the rest as on any `TextEdit`.
+pub fn input(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .margin(INPUT_MARGIN)
+        .min_size(Vec2::new(0.0, Density::Desktop.min_target()))
+        .vertical_align(Align::Center)
+}
+
+/// [`input`] for several lines: the same padding and at least the same height.
+pub fn input_multiline(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::multiline(text)
+        .margin(INPUT_MARGIN)
+        .min_size(Vec2::new(0.0, Density::Desktop.min_target()))
+}
+
+/// Room around the text in an [`input`]: 8 to the sides, as the kit's text fields have.
+const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(space::XS as i8, 6);
+
 /// A secondary action with an icon.
 pub fn secondary(ui: &mut Ui, th: &Theme, icon: Icon, label: &str) -> Response {
     Button::secondary(label).icon(icon).compact().show(ui, th)
@@ -1015,7 +1036,35 @@ pub fn typed_units(typed: &str, ticker: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
     use xcr_types::Amount;
+
+    /// Every text box is a full desktop pointer target (`docs/DESIGN.md` §4: at least 32 px
+    /// tall), whatever the font, one line or several, empty or not.
+    #[test]
+    fn text_inputs_are_at_least_a_desktop_target_tall() {
+        let ctx = egui::Context::default();
+        crate::theme_qr::install_fonts(&ctx);
+        crate::theme_qr::apply_credits_theme(&ctx, false);
+        for _ in 0..2 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (mut empty, mut typed, mut lines) =
+                        (String::new(), String::from("4.95"), String::from("a\nb"));
+                    for r in [
+                        ui.add(super::input(&mut empty)),
+                        ui.add(super::input(&mut typed).desired_width(70.0)),
+                        ui.add(super::input_multiline(&mut lines).desired_rows(1)),
+                    ] {
+                        // The response's rect is the text inside the padding; the box people
+                        // click is the size egui allocated for it.
+                        let tall = r.intrinsic_size.map_or(0.0, |s| s.y);
+                        assert!(tall >= 32.0, "{tall} px tall");
+                    }
+                });
+            });
+        }
+    }
 
     #[test]
     fn input_amounts_keep_every_digit_and_at_least_two_decimals() {

@@ -321,11 +321,7 @@ fn held_payments_card(
             );
             ui.horizontal(|ui| {
                 ui.label("Amount:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.held_amount)
-                        .margin(egui::Margin::symmetric(8, 6))
-                        .desired_width(90.0),
-                );
+                ui.add(kit::input(&mut st.held_amount).desired_width(90.0));
                 ui.label("XCR, claimable for");
                 days_picker(ui, "held_days", &mut st.held_days, &[1, 3, 7, 30, MAX_DAYS]);
             });
@@ -527,11 +523,7 @@ fn group_pledges_card(
             );
             ui.horizontal(|ui| {
                 ui.label("Goal:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.pledge_goal)
-                        .margin(egui::Margin::symmetric(8, 6))
-                        .desired_width(90.0),
-                );
+                ui.add(kit::input(&mut st.pledge_goal).desired_width(90.0));
                 ui.label("XCR within");
                 days_picker(
                     ui,
@@ -632,11 +624,7 @@ fn group_pledges_card(
             field(ui, "Pledge ID", join_id, "64 characters, or pick one below");
             ui.horizontal(|ui| {
                 ui.label("Amount:");
-                ui.add(
-                    egui::TextEdit::singleline(join_amount)
-                        .margin(egui::Margin::symmetric(8, 6))
-                        .desired_width(90.0),
-                );
+                ui.add(kit::input(join_amount).desired_width(90.0));
                 ui.label("XCR");
             });
             let known = xcr_cli::community::parse_id(join_id, "id")
@@ -886,13 +874,12 @@ fn burn_card(
                         }
                     });
                 ui.add(
-                    egui::TextEdit::singleline(&mut st.burn_amount)
+                    kit::input(&mut st.burn_amount)
                         .hint_text(if st.burn_token.is_some() {
                             "units"
                         } else {
                             "XCR"
                         })
-                        .margin(egui::Margin::symmetric(8, 6))
                         .desired_width(100.0),
                 );
             });
@@ -1069,11 +1056,7 @@ fn polls_card(
             if st.poll_topic != 0 {
                 ui.horizontal(|ui| {
                     ui.label("Suggested value:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut st.poll_value)
-                            .margin(egui::Margin::symmetric(8, 6))
-                            .desired_width(100.0),
-                    );
+                    ui.add(kit::input(&mut st.poll_value).desired_width(100.0));
                 });
             }
             ui.horizontal(|ui| {

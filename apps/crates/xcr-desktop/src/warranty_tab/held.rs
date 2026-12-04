@@ -183,7 +183,7 @@ fn list(ui: &mut egui::Ui, cx: &Cx, view: &WarrantyView, st: &mut HeldUi) {
     }
     if !view.waiting.is_empty() {
         ui.add(
-            egui::TextEdit::multiline(&mut st.keep)
+            kit::input_multiline(&mut st.keep)
                 .hint_text("Credits warranty card 1 …")
                 .font(xcr_ui::mono(12.0))
                 .desired_rows(3)

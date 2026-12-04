@@ -88,7 +88,7 @@ fn pay_local_invoice(
 ) {
     ui.label("Invoice link (xcr:…?price=…&currency=…)");
     ui.add(
-        egui::TextEdit::singleline(&mut st.local_link)
+        kit::input(&mut st.local_link)
             .hint_text("xcr:@cafe?price=15.00&currency=USD")
             .desired_width(ui.available_width() - 16.0),
     );
@@ -221,7 +221,7 @@ fn make_local_invoice(
     ui.horizontal(|ui| {
         ui.label("Price");
         ui.add(
-            egui::TextEdit::singleline(&mut st.local_make_price)
+            kit::input(&mut st.local_make_price)
                 .hint_text("15.00")
                 .desired_width(90.0),
         );
@@ -231,7 +231,7 @@ fn make_local_invoice(
     });
     ui.label("Note (optional)");
     ui.add(
-        egui::TextEdit::singleline(&mut st.local_make_memo)
+        kit::input(&mut st.local_make_memo)
             .hint_text("Lunch")
             .desired_width(ui.available_width() - 16.0),
     );

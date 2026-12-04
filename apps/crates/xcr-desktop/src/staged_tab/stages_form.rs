@@ -171,9 +171,8 @@ pub fn editor(
                             .color(pal.text_muted),
                     );
                     ui.add(
-                        egui::TextEdit::singleline(&mut row.percent)
+                        kit::input(&mut row.percent)
                             .hint_text("e.g. 25")
-                            .margin(egui::Margin::symmetric(8, 6))
                             .desired_width(70.0),
                     );
                     ui.label("%");

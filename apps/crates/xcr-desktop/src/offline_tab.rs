@@ -323,7 +323,7 @@ fn take_payment(
     });
     ui.label("Their payment (xcroffline1_…)");
     ui.add(
-        egui::TextEdit::multiline(&mut st.incoming)
+        kit::input_multiline(&mut st.incoming)
             .desired_rows(2)
             .desired_width(ui.available_width() - 16.0),
     );
@@ -460,9 +460,9 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
         }
     }
     ui.label("Their offline code or full address");
-    ui.text_edit_singleline(&mut st.pay_to);
+    ui.add(kit::input(&mut st.pay_to));
     ui.label("Amount (XCR)");
-    ui.text_edit_singleline(&mut st.pay_amount);
+    ui.add(kit::input(&mut st.pay_amount));
     let parsed = parse_offline_recipient(&st.pay_to);
     if let (Err(e), false) = (&parsed, st.pay_to.trim().is_empty()) {
         ui.label(RichText::new(e).small().color(pal.danger));
@@ -491,7 +491,7 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
     ui.separator();
     ui.label("Set money aside (needs a connection)");
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(&mut st.aside_amount);
+        ui.add(kit::input(&mut st.aside_amount));
         egui::ComboBox::from_id_salt("offline_days")
             .selected_text(format!("{} days", ALLOWANCE_DAY_CHOICES[st.aside_days]))
             .show_ui(ui, |ui| {
@@ -616,9 +616,9 @@ fn send_later(
         });
     }
     ui.label("Their full address");
-    ui.text_edit_singleline(&mut st.relay_to);
+    ui.add(kit::input(&mut st.relay_to));
     ui.label("Amount (XCR)");
-    ui.text_edit_singleline(&mut st.relay_amount);
+    ui.add(kit::input(&mut st.relay_amount));
     let parsed = parse_offline_recipient(&st.relay_to);
     let ready = parsed.is_ok() && amount_of(&st.relay_amount).is_some();
     if primary_button(ui, pal, "Review", ready).clicked()
@@ -727,7 +727,7 @@ fn pass_on(
         .color(pal.text_muted),
     );
     ui.add(
-        egui::TextEdit::multiline(&mut st.pass_on)
+        kit::input_multiline(&mut st.pass_on)
             .desired_rows(2)
             .desired_width(ui.available_width() - 16.0),
     );

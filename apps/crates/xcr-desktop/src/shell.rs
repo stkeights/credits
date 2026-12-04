@@ -843,7 +843,7 @@ impl DesktopUi {
                     ui.add_space(space::XS);
                     Icon::Search.show(ui, 20.0, pal.text_muted, IconStyle::Regular);
                     let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.palette.query)
+                        kit::input(&mut self.palette.query)
                             .id(Id::new("command_palette_query"))
                             .frame(false)
                             .font(TextRole::Body.font())

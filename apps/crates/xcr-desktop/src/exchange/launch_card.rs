@@ -63,56 +63,34 @@ pub(super) fn render_launch_asset(
         if ui.available_width() >= 600.0 {
             ui.columns(2, |cols| {
                 cols[0].label("Short name, like USDX or GOLD");
-                cols[0].add(
-                    egui::TextEdit::singleline(&mut ex_ui.launch_ticker)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[0].add(kit::input(&mut ex_ui.launch_ticker).desired_width(f32::INFINITY));
                 cols[0].add_space(4.0);
                 cols[0].label("How many there will ever be");
-                cols[0].add(
-                    egui::TextEdit::singleline(&mut ex_ui.launch_supply_str)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[0].add(kit::input(&mut ex_ui.launch_supply_str).desired_width(f32::INFINITY));
 
                 cols[1].label("XCR for a starting pool (0 to skip)");
-                cols[1].add(
-                    egui::TextEdit::singleline(&mut ex_ui.launch_pool_xcr_str)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[1]
+                    .add(kit::input(&mut ex_ui.launch_pool_xcr_str).desired_width(f32::INFINITY));
                 cols[1].add_space(4.0);
                 cols[1].label("Tokens for the starting pool");
-                cols[1].add(
-                    egui::TextEdit::singleline(&mut ex_ui.launch_pool_units_str)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[1]
+                    .add(kit::input(&mut ex_ui.launch_pool_units_str).desired_width(f32::INFINITY));
             });
         } else {
             ui.label("Short name, like USDX or GOLD");
-            ui.add(
-                egui::TextEdit::singleline(&mut ex_ui.launch_ticker)
-                    .margin(egui::Margin::symmetric(8, 7))
-                    .desired_width(ui.available_width() - 16.0),
-            );
+            ui.add(kit::input(&mut ex_ui.launch_ticker).desired_width(ui.available_width() - 16.0));
             ui.label("How many there will ever be");
             ui.add(
-                egui::TextEdit::singleline(&mut ex_ui.launch_supply_str)
-                    .margin(egui::Margin::symmetric(8, 7))
-                    .desired_width(ui.available_width() - 16.0),
+                kit::input(&mut ex_ui.launch_supply_str).desired_width(ui.available_width() - 16.0),
             );
             ui.label("XCR for a starting pool (0 to skip)");
             ui.add(
-                egui::TextEdit::singleline(&mut ex_ui.launch_pool_xcr_str)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut ex_ui.launch_pool_xcr_str)
                     .desired_width(ui.available_width() - 16.0),
             );
             ui.label("Tokens for the starting pool");
             ui.add(
-                egui::TextEdit::singleline(&mut ex_ui.launch_pool_units_str)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut ex_ui.launch_pool_units_str)
                     .desired_width(ui.available_width() - 16.0),
             );
         }

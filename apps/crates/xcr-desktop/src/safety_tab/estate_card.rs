@@ -183,7 +183,7 @@ fn make(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, f: &mut EstateForm) {
     );
     th.pal.well().show(ui, |ui| {
         ui.add(
-            egui::TextEdit::multiline(&mut f.letter)
+            kit::input_multiline(&mut f.letter)
                 .frame(false)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)

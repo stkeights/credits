@@ -264,17 +264,10 @@ fn render_atomic_post_card(
             ui.add_space(4.0);
             ui.columns(2, |cols| {
                 cols[0].label("XCR to give");
-                cols[0].add(
-                    egui::TextEdit::singleline(&mut sw_ui.post_xcr_str)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[0].add(kit::input(&mut sw_ui.post_xcr_str).desired_width(f32::INFINITY));
                 cols[1].label(format!("{} to get", cur_rail.0));
-                cols[1].add(
-                    egui::TextEdit::singleline(&mut sw_ui.post_ext_amount_str)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[1]
+                    .add(kit::input(&mut sw_ui.post_ext_amount_str).desired_width(f32::INFINITY));
             });
 
             ui.add_space(4.0);
@@ -326,8 +319,7 @@ fn render_atomic_post_card(
                 .id_salt("swap-lightning")
                 .show(ui, |ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut sw_ui.bolt11_input)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut sw_ui.bolt11_input)
                     .hint_text(
                         "Paste a Lightning invoice (it starts with lnbc or lntb)",
                     )
@@ -373,13 +365,13 @@ fn render_atomic_post_card(
                             ui.columns(2, |cols| {
                                 cols[0].label("Who gets the XCR");
                                 cols[0].add(
-                                    egui::TextEdit::singleline(bolt11_recipient_str)
+                                    kit::input(bolt11_recipient_str)
                                         .hint_text("@peer.xcr or xcr1_...")
                                         .desired_width(f32::INFINITY),
                                 );
                                 cols[1].label("XCR to lock");
                                 cols[1].add(
-                                    egui::TextEdit::singleline(bolt11_xcr_str)
+                                    kit::input(bolt11_xcr_str)
                                         .desired_width(f32::INFINITY),
                                 );
                             });
@@ -432,7 +424,7 @@ fn render_atomic_post_card(
                         .label("Bitcoin key that claims")
                         .on_hover_text("The public key that can take the bitcoin with the secret.");
                     cols[0].add(
-                        egui::TextEdit::singleline(&mut sw_ui.btc_claim_pub33_hex)
+                        kit::input(&mut sw_ui.btc_claim_pub33_hex)
                             .hint_text("02 or 03, then 64 more characters")
                             .desired_width(f32::INFINITY),
                     );
@@ -440,7 +432,7 @@ fn render_atomic_post_card(
                         .label("Bitcoin key for the refund")
                         .on_hover_text("The public key that gets the bitcoin back after the time limit.");
                     cols[1].add(
-                        egui::TextEdit::singleline(&mut sw_ui.btc_refund_pub33_hex)
+                        kit::input(&mut sw_ui.btc_refund_pub33_hex)
                             .hint_text("02 or 03, then 64 more characters")
                             .desired_width(f32::INFINITY),
                     );
@@ -718,14 +710,12 @@ fn render_atomic_board_card(
             .show(ui, |ui| {
         ui.columns(2, |cols| {
             cols[0].add(
-                egui::TextEdit::singleline(&mut sw_ui.manual_claim_escrow_hex)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut sw_ui.manual_claim_escrow_hex)
                     .hint_text("Swap ID (64 characters)")
                     .desired_width(f32::INFINITY),
             );
             cols[1].add(
-                egui::TextEdit::singleline(&mut sw_ui.manual_claim_preimage_hex)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut sw_ui.manual_claim_preimage_hex)
                     .hint_text("Secret (64 characters)")
                     .desired_width(f32::INFINITY),
             );

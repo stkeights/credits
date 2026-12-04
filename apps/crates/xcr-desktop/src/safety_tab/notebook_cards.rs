@@ -121,12 +121,12 @@ pub(super) fn contacts_card(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut st.contact_name)
+                kit::input(&mut st.contact_name)
                     .hint_text("Name")
                     .desired_width(120.0),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut st.contact_address)
+                kit::input(&mut st.contact_address)
                     .hint_text("@handle, xcr1_… or private address")
                     .desired_width(260.0),
             );
@@ -183,7 +183,7 @@ pub(super) fn check_words_card(
                 }
             });
         ui.add(
-            egui::TextEdit::singleline(&mut st.check_their)
+            kit::input(&mut st.check_their)
                 .hint_text("Their address, exactly as they gave it")
                 .desired_width(ui.available_width() - 16.0),
         );
@@ -198,7 +198,7 @@ pub(super) fn check_words_card(
             });
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut st.check_typed)
+                    kit::input(&mut st.check_typed)
                         .hint_text("Or type the words they read out")
                         .desired_width(260.0),
                 );
@@ -292,12 +292,12 @@ pub(super) fn envelopes_card(
         }
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut st.env_name)
+                kit::input(&mut st.env_name)
                     .hint_text("Envelope, e.g. Food")
                     .desired_width(150.0),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut st.env_limit)
+                kit::input(&mut st.env_limit)
                     .hint_text("Monthly limit (optional)")
                     .desired_width(150.0),
             );

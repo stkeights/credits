@@ -144,20 +144,20 @@ fn presigned_prepare(
     }
     ui.label("From (leave empty for this wallet, or a cold wallet's xcr1_ address)");
     ui.add(
-        egui::TextEdit::singleline(&mut st.pre_from)
+        kit::input(&mut st.pre_from)
             .hint_text(snap.short_address.as_str())
             .desired_width(ui.available_width() - 16.0),
     );
     ui.columns(2, |c| {
         c[0].label("To (@handle or xcr1_ address)");
         c[0].add(
-            egui::TextEdit::singleline(&mut st.pre_to)
+            kit::input(&mut st.pre_to)
                 .hint_text("@landlord")
                 .desired_width(f32::INFINITY),
         );
         c[1].label("Amount (XCR)");
         c[1].add(
-            egui::TextEdit::singleline(&mut st.pre_amount)
+            kit::input(&mut st.pre_amount)
                 .hint_text("250")
                 .desired_width(f32::INFINITY),
         );
@@ -258,7 +258,7 @@ fn presigned_sign(
     }
     ui.label("Prepared transfer (xcrpresigned1_… or xcrpresigned2_…)");
     ui.add(
-        egui::TextEdit::singleline(&mut st.pre_unsigned_in)
+        kit::input(&mut st.pre_unsigned_in)
             .hint_text("xcrpresigned1_…")
             .desired_width(ui.available_width() - 16.0),
     );
@@ -312,7 +312,7 @@ fn presigned_sign(
 fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mut PaymentsUi) {
     ui.label("Signed transfer");
     ui.add(
-        egui::TextEdit::singleline(&mut st.pre_signed_in)
+        kit::input(&mut st.pre_signed_in)
             .hint_text("xcrpresigned1_…:…:…")
             .desired_width(ui.available_width() - 16.0),
     );

@@ -564,7 +564,7 @@ pub(crate) fn card_details(
 pub(crate) fn check_box(ui: &mut egui::Ui, cx: &Cx, text: &mut String) {
     let th = cx.th;
     ui.add(
-        egui::TextEdit::multiline(text)
+        kit::input_multiline(text)
             .hint_text("Credits warranty card 1 …")
             .font(xcr_ui::mono(12.0))
             .desired_rows(3)

@@ -209,8 +209,7 @@ pub fn render_send_option(
                 .color(pal.text_muted),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut st.out_amount)
-                .margin(egui::Margin::symmetric(8, 7))
+            crate::kit::input(&mut st.out_amount)
                 .hint_text(if out.is_some() { "10" } else { "2.50" })
                 .desired_width(140.0),
         );

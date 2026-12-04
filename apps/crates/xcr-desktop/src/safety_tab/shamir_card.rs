@@ -146,7 +146,7 @@ pub(super) fn shamir_backup_card(
         ui.add_space(space::XS);
         ui.collapsing("Restore from shares", |ui| {
             ui.add(
-                egui::TextEdit::multiline(&mut st.shamir_combine_input)
+                kit::input_multiline(&mut st.shamir_combine_input)
                     .hint_text("Paste the share codes, one per line (each starts with xcrshare1_)")
                     .desired_rows(3)
                     .desired_width(ui.available_width() - 16.0),

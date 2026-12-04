@@ -98,7 +98,7 @@ pub(super) fn duress_card(
             ui.label(RichText::new("Duress PIN is on.").color(pal.success));
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut st.duress_off_password)
+                    kit::input(&mut st.duress_off_password)
                         .password(true)
                         .hint_text("Wallet password")
                         .desired_width(200.0),
@@ -121,18 +121,18 @@ pub(super) fn duress_card(
             .num_columns(2)
             .show(ui, |ui| {
                 ui.label("Wallet password");
-                ui.add(egui::TextEdit::singleline(&mut st.duress_password).password(true));
+                ui.add(kit::input(&mut st.duress_password).password(true));
                 ui.end_row();
                 ui.label("Duress PIN");
-                ui.add(egui::TextEdit::singleline(&mut st.duress_pin).password(true));
+                ui.add(kit::input(&mut st.duress_pin).password(true));
                 ui.end_row();
                 ui.label("Duress PIN again");
-                ui.add(egui::TextEdit::singleline(&mut st.duress_pin_again).password(true));
+                ui.add(kit::input(&mut st.duress_pin_again).password(true));
                 ui.end_row();
             });
         ui.collapsing("Use a decoy wallet you already have", |ui| {
             ui.add(
-                egui::TextEdit::multiline(&mut st.duress_words)
+                kit::input_multiline(&mut st.duress_words)
                     .hint_text("The decoy's 24 recovery words (leave empty to make a new decoy)")
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 16.0),

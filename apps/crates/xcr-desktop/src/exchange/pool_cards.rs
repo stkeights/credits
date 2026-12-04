@@ -88,17 +88,9 @@ pub(super) fn render_pool_add_card(
             ui.add_space(6.0);
             ui.columns(2, |cols| {
                 cols[0].label("XCR to add");
-                cols[0].add(
-                    egui::TextEdit::singleline(&mut ex_ui.amm_xcr_str)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[0].add(kit::input(&mut ex_ui.amm_xcr_str).desired_width(f32::INFINITY));
                 cols[1].label(format!("{} to add", asset.ticker));
-                cols[1].add(
-                    egui::TextEdit::singleline(&mut ex_ui.amm_units_str)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY),
-                );
+                cols[1].add(kit::input(&mut ex_ui.amm_units_str).desired_width(f32::INFINITY));
             });
             ui.add_space(8.0);
             if xcr_ui::Button::primary("Add to the pool")
@@ -148,11 +140,7 @@ pub(super) fn render_pool_withdraw_card(
         );
         ui.add_space(12.0);
         ui.label("Pool shares to hand back");
-        ui.add(
-            egui::TextEdit::singleline(&mut ex_ui.amm_burn_lp_str)
-                .margin(egui::Margin::symmetric(8, 7))
-                .desired_width(ui.available_width() - 16.0),
-        );
+        ui.add(kit::input(&mut ex_ui.amm_burn_lp_str).desired_width(ui.available_width() - 16.0));
         ui.add_space(10.0);
         if xcr_ui::Button::primary("Take out of the pool")
             .full_width()

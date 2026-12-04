@@ -138,8 +138,7 @@ fn button(
 
 fn field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
-        egui::TextEdit::singleline(value)
-            .margin(egui::Margin::symmetric(8, 7))
+        kit::input(value)
             .hint_text(hint)
             .desired_width(ui.available_width() - 16.0),
     )
@@ -304,8 +303,7 @@ fn render_deeds_card(
         ui.horizontal(|ui| {
             let w = ui.available_width() - 120.0;
             ui.add(
-                egui::TextEdit::singleline(&mut st.lookup_id)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut st.lookup_id)
                     .hint_text("64-character id")
                     .desired_width(w.max(120.0)),
             );
@@ -404,8 +402,7 @@ fn render_deed_details(
         // Several lines: a card or a ticket is pasted whole, and a one-line box would hide all
         // but its first line.
         ui.add(
-            egui::TextEdit::multiline(&mut st.content_check)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input_multiline(&mut st.content_check)
                 .hint_text(hint)
                 .desired_rows(2)
                 .desired_width(ui.available_width() - 16.0),
@@ -488,8 +485,7 @@ fn render_issue_deed(
         });
         ui.label("What it stands for (only its fingerprint goes on the network):");
         ui.add(
-            egui::TextEdit::multiline(&mut st.deed_content)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input_multiline(&mut st.deed_content)
                 .hint_text("Expo 2027, 3 March, Row A Seat 12")
                 .desired_rows(2)
                 .desired_width(ui.available_width() - 16.0),
@@ -658,8 +654,7 @@ fn render_endorsements_card(
         ui.horizontal(|ui| {
             let w = ui.available_width() - 110.0;
             ui.add(
-                egui::TextEdit::singleline(&mut st.proof_input)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut st.proof_input)
                     .hint_text("xcrclaim1_…")
                     .desired_width(w.max(120.0)),
             );
@@ -720,8 +715,7 @@ fn render_issue_endorsement(
         field(ui, &mut st.endorse_schema, "AUDIT-PASS");
         ui.label("The claim (stays off-chain, in the proof you give them):");
         ui.add(
-            egui::TextEdit::multiline(&mut st.endorse_claim)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input_multiline(&mut st.endorse_claim)
                 .hint_text("Passed our 2026 safety audit")
                 .desired_rows(2)
                 .desired_width(ui.available_width() - 16.0),
@@ -816,8 +810,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
         ui.horizontal(|ui| {
             ui.label("Minimum payment (XCR):");
             ui.add(
-                egui::TextEdit::singleline(&mut st.filter_min)
-                    .margin(egui::Margin::symmetric(8, 7))
+                kit::input(&mut st.filter_min)
                     .hint_text("1.00")
                     .desired_width(110.0),
             );
@@ -831,8 +824,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
             xcr_cli::deposit_filter::MAX_ALLOWLIST
         ));
         ui.add(
-            egui::TextEdit::multiline(&mut st.filter_allowlist)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input_multiline(&mut st.filter_allowlist)
                 .hint_text("@payroll.xcr")
                 .desired_rows(2)
                 .desired_width(ui.available_width() - 16.0),

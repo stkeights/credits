@@ -152,8 +152,7 @@ pub(super) fn render_orderbook_entry_card(
         ui.add_space(6.0);
         ui.label(format!("How many {}", asset.ticker));
         ui.add(
-            egui::TextEdit::singleline(&mut ex_ui.order_units_str)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input(&mut ex_ui.order_units_str)
                 .hint_text("10")
                 .desired_width(ui.available_width() - 16.0),
         );
@@ -161,8 +160,7 @@ pub(super) fn render_orderbook_entry_card(
         ui.add_space(4.0);
         ui.label("Price for each, in XCR");
         ui.add(
-            egui::TextEdit::singleline(&mut ex_ui.order_price_xcr_str)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input(&mut ex_ui.order_price_xcr_str)
                 .hint_text("0.50")
                 .desired_width(ui.available_width() - 16.0),
         );

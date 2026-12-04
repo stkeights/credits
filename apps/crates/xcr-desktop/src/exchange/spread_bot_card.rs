@@ -113,7 +113,7 @@ pub(super) fn render_spread_bot(
 
                 cols[2].label("Most XCR it can use");
                 cols[2].add(
-                    egui::TextEdit::singleline(&mut ex_ui.bot_max_xcr_str).margin(egui::Margin::symmetric(8, 7))
+                    crate::kit::input(&mut ex_ui.bot_max_xcr_str)
                         .desired_width(f32::INFINITY),
                 );
             });
@@ -128,7 +128,7 @@ pub(super) fn render_spread_bot(
             });
             ui.label("Most XCR it can use");
             ui.add(
-                egui::TextEdit::singleline(&mut ex_ui.bot_max_xcr_str).margin(egui::Margin::symmetric(8, 7))
+                crate::kit::input(&mut ex_ui.bot_max_xcr_str)
                     .desired_width(ui.available_width() - 16.0),
             );
         }

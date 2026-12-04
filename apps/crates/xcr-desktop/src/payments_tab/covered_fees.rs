@@ -83,7 +83,7 @@ pub(super) fn covered_fees_card(
 fn pay_covered_link(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mut PaymentsUi) {
     ui.label("Payment link (xcr:… with the shop's cover offer)");
     ui.add(
-        egui::TextEdit::singleline(&mut st.cover_link)
+        kit::input(&mut st.cover_link)
             .hint_text("xcr:…?amount=4.95&cover=http://…")
             .desired_width(ui.available_width() - 16.0),
     );
@@ -99,7 +99,7 @@ fn pay_covered_link(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st
     if fixed.is_none() {
         ui.label("Amount (XCR)");
         ui.add(
-            egui::TextEdit::singleline(&mut st.cover_amount)
+            kit::input(&mut st.cover_amount)
                 .hint_text("4.95")
                 .desired_width(ui.available_width() - 16.0),
         );
@@ -185,13 +185,13 @@ fn ask_for_cover(
     ui.columns(2, |c| {
         c[0].label("To (@handle or xcr1_ address)");
         c[0].add(
-            egui::TextEdit::singleline(&mut st.ask_to)
+            kit::input(&mut st.ask_to)
                 .hint_text("@shop")
                 .desired_width(f32::INFINITY),
         );
         c[1].label("Amount (XCR)");
         c[1].add(
-            egui::TextEdit::singleline(&mut st.ask_amount)
+            kit::input(&mut st.ask_amount)
                 .hint_text("5.00")
                 .desired_width(f32::INFINITY),
         );
@@ -245,7 +245,7 @@ fn cover_someones_fee(
 ) {
     ui.label("Their request (xcrfeecover1_…)");
     ui.add(
-        egui::TextEdit::singleline(&mut st.cover_code)
+        kit::input(&mut st.cover_code)
             .hint_text("xcrfeecover1_…")
             .desired_width(ui.available_width() - 16.0),
     );

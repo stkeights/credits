@@ -318,7 +318,7 @@ fn group_box(ui: &mut egui::Ui, th: &Theme, st: &mut State, i: usize, cell: Cell
         _ => pal.text,
     };
     let resp = ui.add(
-        egui::TextEdit::singleline(&mut st.texts[i])
+        kit::input(&mut st.texts[i])
             .id(id)
             .font(xcr_ui::mono(16.0))
             .text_color(color)

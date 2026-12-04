@@ -305,7 +305,7 @@ pub fn render(
                             "Paste the request your child sent you (xcrfamilyask1_…).",
                         );
                         ui.add(
-                            egui::TextEdit::singleline(&mut st.ask_in)
+                            kit::input(&mut st.ask_in)
                                 .hint_text("xcrfamilyask1_…")
                                 .desired_width(ui.available_width() - 16.0),
                         );
@@ -441,7 +441,7 @@ fn change_form(
     ui.horizontal(|ui| {
         ui.label("New cap (XCR)");
         ui.add(
-            egui::TextEdit::singleline(&mut st.change_cap)
+            kit::input(&mut st.change_cap)
                 .hint_text(p.cap.format_display())
                 .desired_width(120.0),
         );
@@ -502,7 +502,7 @@ fn set_up_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
         "On your child's phone, open Family Pockets and make a join code. Paste it here.",
     );
     ui.add(
-        egui::TextEdit::singleline(&mut st.join_in)
+        kit::input(&mut st.join_in)
             .hint_text("xcrfamilyjoin1_…")
             .desired_width(ui.available_width() - 16.0),
     );
@@ -526,13 +526,13 @@ fn set_up_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
     ui.columns(2, |c| {
         c[0].label("Name (optional)");
         c[0].add(
-            egui::TextEdit::singleline(&mut st.setup_name)
+            kit::input(&mut st.setup_name)
                 .hint_text(join.as_ref().map_or("Maya", |j| j.name.as_str()))
                 .desired_width(f32::INFINITY),
         );
         c[1].label("Cap (XCR, fees included)");
         c[1].add(
-            egui::TextEdit::singleline(&mut st.setup_cap)
+            kit::input(&mut st.setup_cap)
                 .hint_text("20")
                 .desired_width(f32::INFINITY),
         );
@@ -671,7 +671,7 @@ fn join_form(
     ui.horizontal(|ui| {
         ui.label("Your name");
         ui.add(
-            egui::TextEdit::singleline(&mut st.my_name)
+            kit::input(&mut st.my_name)
                 .hint_text("Maya")
                 .desired_width(160.0),
         );
@@ -700,7 +700,7 @@ fn join_form(
         });
         ui.label("Pocket text from your parent");
         ui.add(
-            egui::TextEdit::singleline(&mut st.pocket_in)
+            kit::input(&mut st.pocket_in)
                 .hint_text("xcrlimitkey1_…")
                 .desired_width(ui.available_width() - 16.0),
         );
@@ -749,12 +749,12 @@ fn my_pocket(
         ui.label(RichText::new("Pay from your pocket").strong());
         ui.columns(2, |c| {
             c[0].add(
-                egui::TextEdit::singleline(&mut st.pay_to)
+                kit::input(&mut st.pay_to)
                     .hint_text("@shop or xcr1_…")
                     .desired_width(f32::INFINITY),
             );
             c[1].add(
-                egui::TextEdit::singleline(&mut st.pay_amount)
+                kit::input(&mut st.pay_amount)
                     .hint_text("Amount (XCR)")
                     .desired_width(f32::INFINITY),
             );
@@ -804,18 +804,18 @@ fn my_pocket(
             .show(ui, |ui| {
                 ui.columns(2, |c| {
                     c[0].add(
-                        egui::TextEdit::singleline(&mut st.ask_to)
+                        kit::input(&mut st.ask_to)
                             .hint_text("@shop or address")
                             .desired_width(f32::INFINITY),
                     );
                     c[1].add(
-                        egui::TextEdit::singleline(&mut st.ask_amount)
+                        kit::input(&mut st.ask_amount)
                             .hint_text("Amount (XCR)")
                             .desired_width(f32::INFINITY),
                     );
                 });
                 ui.add(
-                    egui::TextEdit::singleline(&mut st.ask_note)
+                    kit::input(&mut st.ask_note)
                         .hint_text("What's it for?")
                         .desired_width(ui.available_width() - 16.0),
                 );

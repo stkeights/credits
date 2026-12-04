@@ -221,7 +221,7 @@ pub fn render(
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(RichText::new(label).small());
     ui.add(
-        egui::TextEdit::singleline(value)
+        kit::input(value)
             .hint_text(hint)
             .desired_width(ui.available_width() - 16.0),
     );
@@ -678,7 +678,7 @@ fn receipt_row(
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new("Refund (XCR)").small());
-            ui.add(egui::TextEdit::singleline(&mut st.refund_amounts[idx].1).desired_width(90.0));
+            ui.add(kit::input(&mut st.refund_amounts[idx].1).desired_width(90.0));
             let amt = parse_decimal_xcr(st.refund_amounts[idx].1.trim())
                 .filter(|a| !a.is_zero() && *a <= r.amount);
             if ui

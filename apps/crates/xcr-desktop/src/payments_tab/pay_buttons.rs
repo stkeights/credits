@@ -95,7 +95,7 @@ fn open_pay_button_ui(
     let Some(opened) = &snap.payments.pay_button else {
         ui.label("Pay button address (http://…/api/pay-button?…), its code, or an xcr: link");
         ui.add(
-            egui::TextEdit::singleline(&mut st.pb_source)
+            kit::input(&mut st.pb_source)
                 .hint_text("http://shop.example/api/pay-button?amount=5.00&label=Coffee")
                 .desired_width(ui.available_width() - 16.0),
         );
@@ -147,7 +147,7 @@ fn open_pay_button_ui(
                 });
                 if c.amount.is_none() {
                     ui.add(
-                        egui::TextEdit::singleline(&mut st.pb_pay_amount)
+                        kit::input(&mut st.pb_pay_amount)
                             .hint_text("Amount")
                             .desired_width(90.0),
                     );
@@ -249,13 +249,13 @@ fn make_pay_button_ui(
     ui.columns(2, |c| {
         c[0].label("What it's for");
         c[0].add(
-            egui::TextEdit::singleline(&mut st.pb_make_label)
+            kit::input(&mut st.pb_make_label)
                 .hint_text("Coffee")
                 .desired_width(f32::INFINITY),
         );
         c[1].label("Amount (XCR)");
         c[1].add(
-            egui::TextEdit::singleline(&mut st.pb_make_amount)
+            kit::input(&mut st.pb_make_amount)
                 .hint_text("4.95")
                 .desired_width(f32::INFINITY),
         );
@@ -316,7 +316,7 @@ fn make_pay_button_ui(
         .color(pal.text_muted),
     );
     ui.add(
-        egui::TextEdit::singleline(&mut st.pb_gateway)
+        kit::input(&mut st.pb_gateway)
             .hint_text("Your gateway, e.g. http://shop.example:8080")
             .desired_width(ui.available_width() - 16.0),
     );

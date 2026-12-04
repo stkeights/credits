@@ -142,17 +142,9 @@ fn render_p2p_fiat_left_card(
         ui.add_space(4.0);
         ui.columns(2, |cols| {
             cols[0].label("XCR to sell");
-            cols[0].add(
-                egui::TextEdit::singleline(&mut f_ui.offer_xcr_str)
-                    .margin(egui::Margin::symmetric(8, 7))
-                    .desired_width(f32::INFINITY),
-            );
+            cols[0].add(kit::input(&mut f_ui.offer_xcr_str).desired_width(f32::INFINITY));
             cols[1].label("Price in cash");
-            cols[1].add(
-                egui::TextEdit::singleline(&mut f_ui.offer_fiat_amount_str)
-                    .margin(egui::Margin::symmetric(8, 7))
-                    .desired_width(f32::INFINITY),
-            );
+            cols[1].add(kit::input(&mut f_ui.offer_fiat_amount_str).desired_width(f32::INFINITY));
         });
         ui.add_space(4.0);
         if xcr_ui::Button::primary("Post offer")
@@ -215,25 +207,16 @@ fn render_p2p_fiat_left_card(
             });
         ui.label("The buyer's key");
         ui.add(
-            egui::TextEdit::singleline(&mut f_ui.lock_buyer_pubkey_hex66)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input(&mut f_ui.lock_buyer_pubkey_hex66)
                 .hint_text("Paste the key the buyer sent you")
                 .desired_width(ui.available_width() - 16.0),
         );
         ui.add_space(4.0);
         ui.columns(2, |cols| {
             cols[0].label("XCR to sell");
-            cols[0].add(
-                egui::TextEdit::singleline(&mut f_ui.lock_trade_xcr_str)
-                    .margin(egui::Margin::symmetric(8, 7))
-                    .desired_width(f32::INFINITY),
-            );
+            cols[0].add(kit::input(&mut f_ui.lock_trade_xcr_str).desired_width(f32::INFINITY));
             cols[1].label("Payment reference");
-            cols[1].add(
-                egui::TextEdit::singleline(&mut f_ui.lock_fiat_memo)
-                    .margin(egui::Margin::symmetric(8, 7))
-                    .desired_width(f32::INFINITY),
-            );
+            cols[1].add(kit::input(&mut f_ui.lock_fiat_memo).desired_width(f32::INFINITY));
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -279,8 +262,7 @@ fn render_p2p_fiat_left_card(
         ui.separator();
         ui.label(RichText::new("Buying: add the seller's trade code").strong());
         ui.add(
-            egui::TextEdit::singleline(&mut f_ui.import_escrow_ticket)
-                .margin(egui::Margin::symmetric(8, 7))
+            kit::input(&mut f_ui.import_escrow_ticket)
                 .hint_text("Paste the code that starts with xcrfiat1_")
                 .desired_width(ui.available_width() - 16.0),
         );
@@ -443,7 +425,7 @@ fn render_p2p_fiat_right_card(
                         if esc.seller_address == snap.pocket_address {
                             ui.add_space(4.0);
                             ui.add(
-                                egui::TextEdit::singleline(&mut f_ui.paste_buyer_cosig).margin(egui::Margin::symmetric(8, 7))
+                                kit::input(&mut f_ui.paste_buyer_cosig)
                                     .hint_text("The buyer's signature, only if it hasn't arrived by itself")
                                     .desired_width(ui.available_width() - 16.0),
                             );

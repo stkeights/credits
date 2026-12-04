@@ -235,14 +235,14 @@ pub(super) fn legacy_split_card(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("Person {}", idx + 1)).strong());
                     ui.add(
-                        egui::TextEdit::singleline(&mut row.recipient)
+                        kit::input(&mut row.recipient)
                             .hint_text("@handle, private address or charity's xcr1_ address")
                             // Room for the share, "%" and Remove after it, so the hint isn't
                             // cut off at 1024 px.
                             .desired_width((ui.available_width() - 200.0).clamp(160.0, 420.0)),
                     );
                     ui.add(
-                        egui::TextEdit::singleline(&mut row.percent)
+                        kit::input(&mut row.percent)
                             .hint_text("Share, like 50")
                             .desired_width(95.0),
                     );
@@ -254,7 +254,7 @@ pub(super) fn legacy_split_card(
                 let note_bytes = row.personal_note.trim().len();
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut row.personal_note)
+                        kit::input(&mut row.personal_note)
                             .hint_text("A private message for them (optional, for an @handle or private address)")
                             .desired_width(ui.available_width().min(480.0)),
                     );
@@ -328,7 +328,7 @@ pub(super) fn legacy_split_card(
 
         ui.collapsing("Paste a list of people and shares", |ui| {
             ui.add(
-                egui::TextEdit::multiline(&mut st.legacy_batch_spec)
+                kit::input_multiline(&mut st.legacy_batch_spec)
                     .hint_text("xcrstealth2_…:60:All my love; @charity.xcr:40")
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 16.0),
@@ -357,7 +357,7 @@ pub(super) fn legacy_split_card(
             ui.label("Days of quiet before it starts")
                 .on_hover_text("From 30 days to 5 years (1,825 days).");
             ui.add(
-                egui::TextEdit::singleline(&mut st.legacy_inactivity_days)
+                kit::input(&mut st.legacy_inactivity_days)
                     .hint_text("365")
                     .desired_width(70.0),
             );
@@ -368,7 +368,7 @@ pub(super) fn legacy_split_card(
                 "From 30 to 90 days. A claim waits this long, and you can cancel it at any point.",
             );
             ui.add(
-                egui::TextEdit::singleline(&mut st.legacy_grace_days)
+                kit::input(&mut st.legacy_grace_days)
                     .hint_text("30")
                     .desired_width(70.0),
             );
