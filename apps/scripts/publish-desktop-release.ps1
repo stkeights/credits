@@ -47,7 +47,12 @@
 #      `.local-secrets\release-signing-v2.wallet`), and later with `-Signed <manifest>`:
 #        a. downloads the draft's files and checks them against SHA256SUMS.txt and against
 #           their build-provenance attestations (built by this repository's release workflow,
-#           from this tag);
+#           from this tag), and then that independent builders reproduced them
+#           (contrib/repro/Check-Builds.ps1, docs/REPRODUCIBLE_BUILDS.md): at least -MinBuilders
+#           (default 3) builders listed in contrib/repro/builders/allowed_signers signed the same
+#           SHA256SUMS on the build-attestations branch, the Linux app is byte-for-byte theirs,
+#           and the Windows app is too once its Authenticode signature is removed. Nothing is
+#           signed otherwise;
 #        b. signs ONE `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures, and
 #           the quantum-safe V3 signature of the k-of-n release policy) with an entry per launch
 #           platform: Windows x86-64
@@ -103,7 +108,11 @@ param(
     # until no 0.4.x installs remain.
     [string[]]$ManifestRepos = @("xcr-org/xcr-desktop", "xcr-org/xcr-core"),
     # Where the release keys live; defaults to this checkout's .local-secrets.
-    [string]$SecretsDir = ""
+    [string]$SecretsDir = "",
+    # How many independent builders must have reproduced the release. xcr-core docs/GOVERNANCE.md
+    # §7 requires three for every release; fewer is only for releases before Mainnet launch.
+    [ValidateRange(1, 99)]
+    [int]$MinBuilders = 3
 )
 
 $ErrorActionPreference = "Stop"
@@ -228,6 +237,14 @@ foreach ($Name in ($Binaries + @("install-desktop.sh", "install-desktop.ps1"))) 
     }
 }
 Write-Host "All release files match SHA256SUMS.txt and their build-provenance attestations." -ForegroundColor Green
+
+# Independent builders reproduced the apps (docs/REPRODUCIBLE_BUILDS.md); nothing is signed otherwise.
+. (Join-Path $RepoRoot "contrib\repro\Check-Builds.ps1")
+if ($MinBuilders -lt 3) {
+    Write-Warning "Only $MinBuilders builder(s) required. Every release needs three (xcr-core docs/GOVERNANCE.md §7); fewer is only for releases before Mainnet launch."
+}
+Write-Host "Checking that independent builders reproduced $ReleaseTag..." -ForegroundColor Cyan
+Assert-ReproducedRelease -Tag $ReleaseTag -ReleaseDir $StageDir -Min $MinBuilders
 
 # The manifest signs each file's SHA-256, which fixes its exact bytes and so its size. Apps also
 # refuse a download outside these bounds, so a file outside them could never be installed.

@@ -8,10 +8,13 @@
 # Launch platforms are Windows and Linux (x86-64). Credits for macOS is coming soon: its
 # packaging is kept working in macos-build.yml, which is run by hand and publishes nothing.
 #
-# All are built from the tagged commit with --locked, a fixed Rust version and reproducible
-# settings (paths remapped, no incremental state, deterministic Windows link). Each file also gets a GitHub
-# build-provenance attestation, which says which commit and which run of this workflow produced
-# it (`gh attestation verify <file> --repo xcr-org/xcr-desktop`).
+# Both apps are built from the tagged commit in the locked environment of contrib/repro/
+# (docs/REPRODUCIBLE_BUILDS.md), so anyone who rebuilds the tag gets the same Linux app byte for
+# byte and the same Windows app once its Authenticode signature is removed. The owner signs the
+# update manifest only after at least three independent builders' signed SHA256SUMS agree
+# (scripts/publish-desktop-release.ps1). Each file also gets a GitHub build-provenance
+# attestation, which says which commit and which run of this workflow produced it
+# (`gh attestation verify <file> --repo xcr-org/xcr-desktop`).
 #
 # The Windows executable is signed with the project's Authenticode certificate in Azure Artifact
 # Signing (formerly Trusted Signing) by the `sign-windows` job, before the checksums and
@@ -98,88 +101,81 @@ jobs:
       - name: The app pins the real release authority and verifies signed updates
         run: "cargo test --locked -p xcr-desktop --lib updater:: -- --include-ignored"
 
+  # Both apps, with the xcr-cli each carries, built once in the locked environment of
+  # contrib/repro/ (docs/REPRODUCIBLE_BUILDS.md), the same one independent builders use: anyone
+  # who rebuilds the tag gets the same Linux app byte for byte, and the same Windows app once
+  # its Authenticode signature is removed. Windows is cross-built with MinGW
+  # (x86_64-pc-windows-gnu), which, unlike MSVC, can be pinned.
   build:
-    name: Build (${{ matrix.artifact }})
+    name: Build reproducibly
     needs: preflight
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     permissions:
       contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Build in contrib/repro
+        run: contrib/repro/build.sh "$GITHUB_SHA" --out "$RUNNER_TEMP/repro"
+      - name: The build has both apps
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/repro/dist"
+          for f in xcr-desktop-linux-x86_64 xcr-desktop-windows-x86_64.exe; do
+            [ -s "$f" ] || { echo "::error::the build has no $f"; exit 1; }
+          done
+          {
+            echo "### SHA256SUMS of $GITHUB_REF_NAME"
+            echo "Independent builders should get exactly this (docs/REPRODUCIBLE_BUILDS.md)."
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: repro-dist
+          path: ${{ runner.temp }}/repro/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Each app starts on its system and installs the xcr-cli it carries.
+  run:
+    name: Runs on ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    permissions: {}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            label: windows-x86_64
             bin: xcr-desktop.exe
             cli: xcr-cli.exe
-            artifact: xcr-desktop-windows-x86_64.exe
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            ext: .exe
+          - os: ubuntu-22.04
+            label: linux-x86_64
             bin: xcr-desktop
             cli: xcr-cli
-            artifact: xcr-desktop-linux-x86_64
+            ext: ""
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          persist-credentials: false
-      # A fixed compiler, not whatever "stable" is on the day: with the settings below, anyone can
-      # rebuild the tag with the same toolchain and get the same Linux binary, and the same Windows
-      # executable before its Authenticode signature is added.
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
-        with:
-          toolchain: 1.100.1
-          targets: ${{ matrix.target }}
-      # No build cache here: a release binary is built from the tagged sources and Cargo.lock
-      # alone, not from anything an earlier run left behind.
-      - name: Reproducible build settings
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Paths in panic messages and debug info name /build and /cargo, not this runner's
-          # folders; no incremental state; the commit's time as the build time.
-          flags="--remap-path-prefix=$GITHUB_WORKSPACE=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-          # The MSVC linker otherwise writes the link time into the executable.
-          if [ "$RUNNER_OS" = Windows ]; then flags="$flags -C link-arg=/Brepro"; fi
-          {
-            echo "RUSTFLAGS=$flags"
-            echo "CARGO_INCREMENTAL=0"
-            echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
-          } >> "$GITHUB_ENV"
-      - name: Install Linux GUI headers
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-      # The command line tool, from the xcr-core that Cargo.lock pins for the app.
-      - name: Build xcr-cli
-        run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-cli --bin xcr-cli
-      - name: Build release binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The app carries xcr-cli inside its executable.
-          export XCR_DESKTOP_BUNDLED_CLI="$PWD/target/${{ matrix.target }}/release/${{ matrix.cli }}"
-          cargo build --release --locked --target ${{ matrix.target }} -p xcr-desktop
+          name: repro-dist
+          path: dist
       - name: The app installs the xcr-cli it carries
         shell: bash
         run: |
           set -euo pipefail
           check="$RUNNER_TEMP/cli-check"
           mkdir -p "$check/data"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$check/"
+          cp "dist/xcr-desktop-${{ matrix.label }}${{ matrix.ext }}" "$check/${{ matrix.bin }}"
+          chmod +x "$check/${{ matrix.bin }}"
           APPDATA="$check/data" HOME="$check/data" "$check/${{ matrix.bin }}" --install-cli
-          cmp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "$check/${{ matrix.cli }}"
+          cmp "dist/xcr-cli/${{ matrix.label }}/${{ matrix.cli }}" "$check/${{ matrix.cli }}"
           "$check/${{ matrix.cli }}" --version
-      - name: Stage the binaries under their release names
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: dist-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
 
   # Signs the Windows executable with Azure Artifact Signing. A separate job from the build, so
   # the signing identity is never present while dependency build scripts run. It logs in with
@@ -187,7 +183,7 @@ jobs:
   # Azure token, and GitHub stores no Azure password or key.
   sign-windows:
     name: Sign the Windows executable
-    needs: build
+    needs: [build, run]
     if: github.ref_type == 'tag'
     runs-on: windows-2025
     environment: release-signing
@@ -195,10 +191,17 @@ jobs:
       contents: read
       id-token: write # exchange this job's OpenID Connect token for an Azure token
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: contrib/repro
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: dist-x86_64-pc-windows-msvc
-          path: dist
+          name: repro-dist
+          path: repro
+      - name: Stage the reproduced Windows app
+        shell: bash
+        run: mkdir -p dist && cp repro/xcr-desktop-windows-x86_64.exe dist/
 
       - name: Is signing configured?
         id: config
@@ -249,6 +252,17 @@ jobs:
           if (-not $sig.TimeStamperCertificate) { throw "the signature has no timestamp" }
           Write-Host "Signed by $($sig.SignerCertificate.Subject)"
 
+      # Signing must add a signature and nothing else, or builders could never match the release.
+      - name: The signed app is the reproduced build plus a signature
+        shell: bash
+        run: |
+          set -eu
+          got="$(python contrib/repro/strip-authenticode.py dist/xcr-desktop-windows-x86_64.exe | cut -d' ' -f1)"
+          want="$(awk '$2 == "xcr-desktop-windows-x86_64.exe" { print $1 }' repro/SHA256SUMS)"
+          [ -n "$want" ] && [ "$got" = "$want" ] ||
+            { echo "::error::the signed app without its signature is $got, not the reproduced $want"; exit 1; }
+          echo "xcr-desktop-windows-x86_64.exe = reproduced build $want"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: signed-windows
@@ -273,8 +287,10 @@ jobs:
       # The Linux build as built, and the Windows build as signed.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: dist-x86_64-unknown-linux-gnu
-          path: release
+          name: repro-dist
+          path: repro
+      - name: The Linux app as built
+        run: mkdir -p release && cp repro/xcr-desktop-linux-x86_64 release/
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: signed-windows
@@ -297,6 +313,9 @@ jobs:
           grep -qxF "PINNED_TAG=\"$TAG\"" install-desktop.sh
           grep -qxF "\$PinnedTag = \"$TAG\"" install-desktop.ps1
           sha256sum xcr-desktop-windows-x86_64.exe xcr-desktop-linux-x86_64 install-desktop.sh install-desktop.ps1 > SHA256SUMS.txt
+          # What this workflow's reproducible build produced, for builders to compare with theirs.
+          # It is not a builder's attestation: those are signed, on the build-attestations branch.
+          cp ../repro/SHA256SUMS "xcr-desktop-$TAG-build-SHA256SUMS.txt"
           cat SHA256SUMS.txt
 
       - name: Attest build provenance
@@ -319,10 +338,12 @@ jobs:
 
           - \`sha256sum -c SHA256SUMS.txt --ignore-missing\` (Windows: \`Get-FileHash <file>\` and compare with \`SHA256SUMS.txt\`);
           - \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\` shows it was built by this repository's release workflow from the commit above;
-          - \`xcr-cli release-verify desktop-update.manifest <file>\` checks the release authority's classical and quantum-safe signatures and that the manifest signs that file (it signs the Windows and Linux files). The app's own updater does this for every update.
+          - \`xcr-cli release-verify desktop-update.manifest <file>\` checks the release authority's classical and quantum-safe signatures and that the manifest signs that file (it signs the Windows and Linux files). The app's own updater does this for every update;
+          - rebuild it yourself: the apps are reproducible (\`contrib/repro/build.sh $TAG\`, docs/REPRODUCIBLE_BUILDS.md). \`xcr-desktop-$TAG-build-SHA256SUMS.txt\` lists what this workflow built; independent builders' signed lists are on the \`build-attestations\` branch, and the release is signed only once three of them agree.
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Credits Desktop ${TAG#desktop-}" --notes-file notes.md \
             release/xcr-desktop-windows-x86_64.exe release/xcr-desktop-linux-x86_64 \
-            release/SHA256SUMS.txt release/install-desktop.sh release/install-desktop.ps1
+            release/SHA256SUMS.txt release/install-desktop.sh release/install-desktop.ps1 \
+            "release/xcr-desktop-$TAG-build-SHA256SUMS.txt"
           echo "::notice::Draft release $TAG is staged. Sign and publish it with scripts/publish-desktop-release.ps1 -ReleaseTag $TAG"
