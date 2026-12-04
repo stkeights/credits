@@ -212,12 +212,15 @@ impl Controller {
     }
 
     /// A controller that only shows `snapshot`: no threads, no network, no wallet file.
-    /// Commands are dropped. Used for UI screenshots and the demo mode of the preview.
+    /// Commands are dropped. Used for UI screenshots and the demo mode of the preview, so it
+    /// is not compiled for Android or iOS.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn offline(snapshot: Snapshot) -> Self {
         Self::offline_with_external(snapshot, xcr_multichain::app::View::default())
     }
 
     /// [`Self::offline`], also showing `external` as the wallet's assets on other chains.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn offline_with_external(snapshot: Snapshot, external: xcr_multichain::app::View) -> Self {
         let (cmd_tx, _) = mpsc::channel();
         let (poke_tx, _) = mpsc::channel();

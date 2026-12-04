@@ -59,6 +59,10 @@ pub trait Platform: 'static {
 
     /// Shows the offline demo wallet instead of the real one (the desktop preview's
     /// `XCR_MOBILE_DEMO=1`). Nothing in demo mode touches the network or a key.
+    ///
+    /// Not part of the trait on Android or iOS: a phone build has no demo wallet to show, so
+    /// made-up money can never appear there as real.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn demo(&self) -> bool {
         false
     }
@@ -188,19 +192,32 @@ impl<P: Platform> Runner<P> {
         }
     }
 
+    /// The demo wallet, when the desktop preview asked for it.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn demo_controller(&self) -> Option<Controller> {
+        self.platform.demo().then(|| {
+            Controller::offline(crate::core::demo::demo_snapshot(
+                crate::core::Appearance::System,
+            ))
+        })
+    }
+
+    /// Phones always open the real wallet.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn demo_controller(&self) -> Option<Controller> {
+        None
+    }
+
     fn ensure_app(&mut self) {
         if self.app.is_none() {
             let ctx = self.ctx.clone();
-            let ctrl = if self.platform.demo() {
-                Controller::offline(crate::core::demo::demo_snapshot(
-                    crate::core::Appearance::System,
-                ))
-            } else {
-                Controller::start(
+            let ctrl = match self.demo_controller() {
+                Some(demo) => demo,
+                None => Controller::start(
                     self.platform.data_dir(),
                     Arc::new(move || ctx.request_repaint()),
                     self.platform.secure_store(),
-                )
+                ),
             };
             let mut app = MobileApp::new(&self.ctx, ctrl);
             app.set_camera(self.platform.camera());

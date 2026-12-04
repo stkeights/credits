@@ -3,6 +3,8 @@
 //! Platform-independent wallet core: no UI, no windowing, no GPU.
 
 pub mod controller;
+// The demo wallet's made-up balances and payments are never compiled into a phone build.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod demo;
 pub mod market;
 pub mod net;
