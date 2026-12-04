@@ -19,6 +19,7 @@ mod external;
 mod family;
 mod grow;
 mod home;
+mod home_node;
 mod merchant;
 mod nav;
 mod needs_you;
@@ -99,6 +100,7 @@ pub struct MobileApp {
     cancellable: cancellable::State,
     external: external::State,
     tax: tax::State,
+    home_node: home_node::State,
     /// The last toast seen, so each one gives one haptic.
     toast_seen: Option<Instant>,
     haptic: Option<Haptic>,
@@ -136,6 +138,7 @@ impl MobileApp {
             cancellable: Default::default(),
             external: Default::default(),
             tax: Default::default(),
+            home_node: Default::default(),
             toast_seen: None,
             haptic: None,
         }

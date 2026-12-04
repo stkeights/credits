@@ -128,6 +128,13 @@ impl MobileApp {
         self.stack.push(Route::Outbox);
     }
 
+    /// Opens Your computer over Settings, so Back returns to Settings (as after tapping it
+    /// there).
+    pub fn open_home_node(&mut self) {
+        self.open(Route::Settings);
+        self.stack.push(Route::HomeNode);
+    }
+
     /// Opens one safeguard over Security, so Back returns to the list of them.
     pub fn open_safeguards(&mut self, section: SafeguardsSection) {
         self.open(Route::Security);

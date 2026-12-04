@@ -94,6 +94,8 @@ pub enum Route {
     Offline,
     /// Payments waiting for a connection, sent by the phone itself (from Offline).
     Outbox,
+    /// Your own computer as this phone's node, and the key it can earn into (from Settings).
+    HomeNode,
     /// Receipts, refunds and exchange reserves: the merchant tools.
     Merchant,
     /// Bitcoin, Ether, stablecoins and the other assets held on their own chains.
@@ -163,4 +165,6 @@ pub(super) enum PasteTo {
     Safety(safety::PasteField),
     /// The recipient box of a send on another chain.
     External,
+    /// The code from your computer (Settings, Your computer).
+    HomeNode,
 }

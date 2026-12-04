@@ -301,6 +301,7 @@ pub fn show(
                 address: std::mem::take(&mut st.node_text),
             });
         }
+        super::home_node::entry(ui, pal, snap, nav);
     });
 
     let _ = Card::new().title("About").show(ui, &theme, |ui| {

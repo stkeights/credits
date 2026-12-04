@@ -69,6 +69,7 @@ impl MobileApp {
         self.send.can_scan = self.camera.is_some();
         self.external.can_scan = self.camera.is_some();
         self.payments.can_scan = self.camera.is_some();
+        self.home_node.can_scan = self.camera.is_some();
         if snap.ready() {
             self.main_shell(ctx, &snap, &pal, insets);
         } else {
@@ -78,6 +79,7 @@ impl MobileApp {
             || std::mem::take(&mut self.external.scan_requested)
             || std::mem::take(&mut self.together.scan_requested)
             || std::mem::take(&mut self.payments.scan_requested)
+            || std::mem::take(&mut self.home_node.scan_requested)
         {
             self.open_scanner(ctx);
         }
@@ -104,6 +106,9 @@ impl MobileApp {
             } else if self.together.accept_code(&text) {
                 // A group's invitation or what its members send: Together, Split.
                 self.open(Route::Together);
+            } else if self.home_node.accept_code(&text) {
+                // Your computer's code from Credits Desktop: Settings, Your computer.
+                self.open_home_node();
             } else if self.safety.accept_code(&text) {
                 // An estate card, for an heir bringing the cards together.
                 self.open_safeguards(self.safety.section);
@@ -140,6 +145,10 @@ impl MobileApp {
         if self.together.accept_code(&self.send.to) {
             self.send.to.clear();
             self.open(Route::Together);
+        }
+        if self.home_node.accept_code(&self.send.to) {
+            self.send.to.clear();
+            self.open_home_node();
         }
         if self.payments.section != payments::Section::Closed
             && self.route() != Some(Route::Payments)
@@ -378,6 +387,10 @@ impl MobileApp {
                 offline::show(ui, pal, snap, ctrl, &mut self.offline)
             }
             Some(Route::Outbox) => super::outbox::show(ui, pal, snap, ctrl),
+            Some(Route::HomeNode) => {
+                super::home_node::show(ui, pal, snap, ctrl, &mut self.home_node);
+                None
+            }
             Some(Route::Merchant) => merchant::show(ui, pal, snap, ctrl, &mut self.merchant),
             Some(Route::OtherAssets) => {
                 external::show(ui, pal, snap, ctrl, &mut self.external);
@@ -426,6 +439,7 @@ impl MobileApp {
             Route::Advanced => "Advanced",
             Route::Offline => "Offline",
             Route::Outbox => "Outbox",
+            Route::HomeNode => "Your computer",
             Route::Merchant => "Merchant tools",
             Route::OtherAssets => "Other assets",
             Route::TaxReport => "Tax report",

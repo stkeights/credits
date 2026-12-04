@@ -87,6 +87,19 @@ fn the_outbox_is_three_taps_from_pay_and_back_returns_to_offline() {
 }
 
 #[test]
+fn your_computer_is_three_taps_from_you_and_back_returns_to_settings() {
+    // Tap 1: You. Tap 2: Settings. Tap 3: Your computer.
+    let mut h = harness(|a| a.set_tab(Tab::You));
+    tap(&mut h, "Settings");
+    assert_eq!(h.state().route(), Some(Route::Settings));
+    tap(&mut h, "Your computer");
+    assert_eq!(h.state().route(), Some(Route::HomeNode));
+    let snap = h.state().ctrl.snapshot();
+    h.state_mut().go_back(&snap);
+    assert_eq!(h.state().route(), Some(Route::Settings));
+}
+
+#[test]
 fn together_has_four_segments_and_still_shows_polls() {
     let h = harness(|a| a.open_together(TogetherSection::Burn));
     let polls = h.state().ctrl.snapshot().together.polls_allowed;

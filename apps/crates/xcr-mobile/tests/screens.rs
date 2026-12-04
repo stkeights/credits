@@ -134,6 +134,7 @@ const DEEPER: &[(&str, Setup)] = &[
     }),
     ("connectivity", |a| a.open(Route::Connectivity)),
     ("settings", |a| a.open(Route::Settings)),
+    ("settings-your-computer", |a| a.open_home_node()),
     ("advanced", |a| {
         a.open_ownership_proof("ExampleX withdrawal 4f1c")
     }),
