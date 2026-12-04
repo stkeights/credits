@@ -130,6 +130,16 @@ pub fn insets_from_inner_rect(window: &Window) -> Insets {
     }
 }
 
+/// A UI colour as an opaque clear colour for the surface.
+fn clear_color(c: egui::Color32) -> wgpu::Color {
+    wgpu::Color {
+        r: f64::from(c.r()) / 255.0,
+        g: f64::from(c.g()) / 255.0,
+        b: f64::from(c.b()) / 255.0,
+        a: 1.0,
+    }
+}
+
 /// Runs the app until the OS closes it.
 pub fn run<P: Platform>(event_loop: EventLoop<Wake>, platform: P) {
     let proxy = event_loop.create_proxy();
@@ -403,12 +413,7 @@ impl<P: Platform> Runner<P> {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(bg.r()) / 255.0,
-                            g: f64::from(bg.g()) / 255.0,
-                            b: f64::from(bg.b()) / 255.0,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color(bg)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -432,6 +437,53 @@ impl<P: Platform> Runner<P> {
             .get(&egui::ViewportId::ROOT)
             .map_or(Duration::MAX, |v| v.repaint_delay);
         self.schedule(delay);
+    }
+
+    /// Replaces what is on screen with the plain background colour.
+    ///
+    /// Called as the app leaves the foreground. The OS keeps a picture of the app's last frame
+    /// for the app switcher (iOS takes it after `applicationWillResignActive`, which winit
+    /// reports as `Suspended`), and that picture must not show recovery words, keys or
+    /// balances. Nothing of the wallet is drawn into this frame.
+    fn present_privacy_cover(&self) {
+        let (Some(live), Some(gpu), Some(app)) =
+            (self.live.as_ref(), self.gpu.as_ref(), self.app.as_ref())
+        else {
+            return;
+        };
+        let Some((surface, _)) = live.surface.as_ref() else {
+            return;
+        };
+        // On Android the native window may already be going away; then there is nothing left
+        // on screen to cover.
+        let Ok(frame) = surface.get_current_texture() else {
+            return;
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("privacy cover"),
+            });
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("privacy cover"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color(app.background(&self.ctx))),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        }));
+        gpu.queue.submit(std::iter::once(enc.finish()));
+        live.window.pre_present_notify();
+        frame.present();
     }
 
     fn schedule(&mut self, delay: Duration) {
@@ -495,6 +547,9 @@ impl<P: Platform> ApplicationHandler<Wake> for Runner<P> {
     }
 
     fn suspended(&mut self, _el: &ActiveEventLoop) {
+        // Cover the screen before the surface goes, while it can still be drawn to. Nothing
+        // is redrawn until the next `Resumed`: `redraw` needs the surface dropped below.
+        self.present_privacy_cover();
         if let Some(l) = self.live.as_mut() {
             l.surface = None;
         }
