@@ -41,6 +41,8 @@
 //! so a stray tap never moves money. The system Back gesture closes the scanner, then the sheet,
 //! then pops a screen, then returns to Home.
 
+/// What an activity row says and the signed figure beside it.
+mod activity_words;
 mod backup;
 mod bundle;
 mod cancellable;

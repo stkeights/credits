@@ -37,15 +37,15 @@
 
 use egui::{Ui, Vec2};
 use xcr_ui::{
-    ActivityKind, ActivityRow, BalanceCard, Card, Icon, QuickAction, StatusChip, day_header,
-    skeleton_block,
+    ActivityRow, BalanceCard, Card, Icon, QuickAction, StatusChip, day_header, skeleton_block,
 };
 
+use super::activity_words::describe;
 use super::theme::Palette;
 use super::widgets::{self, Leading};
 use super::{Go, Route, wallet_move};
 use crate::core::{
-    Activity, Command, Controller, Snapshot, format_units, format_xcr_bits, now_secs, xcr_parts,
+    Command, Controller, Snapshot, format_units, format_xcr_bits, now_secs, xcr_parts,
 };
 
 /// Rows of activity on Home; "See all" opens the rest.
@@ -257,70 +257,6 @@ pub fn activity(ui: &mut Ui, pal: &Palette, snap: &Snapshot, limit: usize, nav: 
     }
 }
 
-/// An activity line as a direction, words and a signed amount: "Sent 3 XCR to @maya" becomes
-/// (Sent, "Sent to @maya", "−3 XCR").
-fn describe(a: &Activity, hide: bool) -> (ActivityKind, String, String) {
-    let t = a.text.as_str();
-    let kind = if !a.ok {
-        ActivityKind::Failed
-    } else if t.starts_with("Received") {
-        ActivityKind::Received
-    } else if t.starts_with("Sent") {
-        ActivityKind::Sent
-    } else if t.starts_with("Swap") {
-        ActivityKind::Swapped
-    } else {
-        ActivityKind::Other(Icon::Activity)
-    };
-    let sign = match kind {
-        ActivityKind::Received => "+",
-        ActivityKind::Sent => "−",
-        _ => "",
-    };
-    if !a.ok || matches!(kind, ActivityKind::Swapped) {
-        return (kind, t.to_owned(), String::new());
-    }
-    match split_amount(t) {
-        Some((words, num, unit)) => {
-            let amount = if hide {
-                format!("•••• {unit}")
-            } else {
-                format!("{sign}{num} {unit}")
-            };
-            let words = if words == "Received a private payment" {
-                String::from("Received privately")
-            } else {
-                words
-            };
-            (kind, words, amount)
-        }
-        None => (kind, t.to_owned(), String::new()),
-    }
-}
-
-/// Finds "12.5 XCR" (a number then an upper-case unit) in `text`. Returns the words without
-/// it (and without a dangling "of"), the number and the unit.
-fn split_amount(text: &str) -> Option<(String, String, String)> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let i = tokens.windows(2).position(|w| {
-        let n = w[0].trim_start_matches('+').replace(',', "");
-        n.parse::<f64>().is_ok()
-            && !w[1].is_empty()
-            && w[1]
-                .trim_end_matches(['.', ','])
-                .chars()
-                .all(|c| c.is_ascii_uppercase())
-    })?;
-    let num = tokens[i].trim_start_matches('+').to_owned();
-    let unit = tokens[i + 1].trim_end_matches(['.', ',']).to_owned();
-    let mut words: Vec<&str> = tokens[..i].to_vec();
-    if words.last() == Some(&"of") {
-        words.pop();
-    }
-    words.extend_from_slice(&tokens[i + 2..]);
-    Some((words.join(" "), num, unit))
-}
-
 /// "Today", "Yesterday", or "Mon 30 Nov" for a day number (days since 1970-01-01, UTC).
 fn day_label(day: u64, today: u64) -> String {
     match today.saturating_sub(day) {
@@ -372,27 +308,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn amounts_come_out_of_activity_words() {
-        let a = |text: &str| Activity {
-            text: text.into(),
-            ok: true,
-            at_unix: 0,
-        };
-        let (k, w, amt) = describe(&a("Sent 3 XCR to @maya"), false);
-        assert!(matches!(k, ActivityKind::Sent));
-        assert_eq!((w.as_str(), amt.as_str()), ("Sent to @maya", "−3 XCR"));
-        let (_, w, amt) = describe(&a("Received a private payment of 12.5 XCR"), false);
-        assert_eq!(
-            (w.as_str(), amt.as_str()),
-            ("Received privately", "+12.5 XCR")
-        );
-        let (_, w, amt) = describe(&a("Received +100 XCR"), false);
-        assert_eq!((w.as_str(), amt.as_str()), ("Received", "+100 XCR"));
-        let (_, _, amt) = describe(&a("Received +100 XCR"), true);
-        assert_eq!(amt, "•••• XCR");
-    }
 
     #[test]
     fn days_read_naturally() {

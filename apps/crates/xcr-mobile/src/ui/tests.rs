@@ -56,6 +56,7 @@ fn every_ui_glyph_is_in_the_bundled_fonts() {
         include_str!("../core/controller/external.rs"),
         include_str!("grow.rs"),
         include_str!("home.rs"),
+        include_str!("activity_words.rs"),
         include_str!("onboarding.rs"),
         include_str!("ownership.rs"),
         include_str!("p2p.rs"),
