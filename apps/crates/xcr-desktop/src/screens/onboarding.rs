@@ -471,6 +471,10 @@ mod tests {
             Some((WORDS.join(" "), String::new()))
         }
 
+        fn recovery_plate(&self) -> Option<String> {
+            None
+        }
+
         fn prove_ownership(&self, _challenge: &str) -> Option<Result<String, String>> {
             None
         }

@@ -297,4 +297,13 @@ impl DesktopController {
         );
         Some((words, card))
     }
+
+    /// The same secret as the recovery words, as the 11 rows of a metal plate
+    /// (`xcr_sdk::format_century_backup_plate`), while unlocked. Never saved.
+    pub fn export_plate_if_unlocked(&self) -> Option<String> {
+        let guard = self.unlocked_seed.lock().unwrap();
+        Some(xcr_sdk::format_century_backup_plate(
+            guard.as_ref()?.master(),
+        ))
+    }
 }

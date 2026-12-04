@@ -38,6 +38,8 @@ const CONTENT_MAX: f32 = 1440.0;
 pub trait Secrets {
     /// The 24 words and the printable backup card, while unlocked.
     fn recovery_words(&self) -> Option<(String, String)>;
+    /// The same secret as rows of numbers for a metal plate, while unlocked.
+    fn recovery_plate(&self) -> Option<String>;
     /// A proof that this wallet owns its address, for an exchange's `challenge`.
     fn prove_ownership(&self, challenge: &str) -> Option<Result<String, String>>;
 }
@@ -45,6 +47,10 @@ pub trait Secrets {
 impl Secrets for crate::backend::DesktopController {
     fn recovery_words(&self) -> Option<(String, String)> {
         self.export_mnemonic_if_unlocked()
+    }
+
+    fn recovery_plate(&self) -> Option<String> {
+        self.export_plate_if_unlocked()
     }
 
     fn prove_ownership(&self, challenge: &str) -> Option<Result<String, String>> {
@@ -60,6 +66,10 @@ pub struct NoSecrets;
 #[cfg(test)]
 impl Secrets for NoSecrets {
     fn recovery_words(&self) -> Option<(String, String)> {
+        None
+    }
+
+    fn recovery_plate(&self) -> Option<String> {
         None
     }
 
@@ -267,6 +277,12 @@ impl DesktopUi {
 
         if let Some(t) = cx.go.take() {
             self.go(t);
+        }
+        // The metal plate is shown only while its card is on screen.
+        if (self.screen != Screen::Security || self.security.segment != nav::security::CHECKUP)
+            && self.security.plate.holds_secrets()
+        {
+            self.security.plate.scrub();
         }
         // Estate cards live only while Security and recovery shows them.
         crate::safety_tab::forget_estate_unless_shown(

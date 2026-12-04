@@ -569,6 +569,12 @@ pub const COMMANDS: &[Command] = &[
         Target::segment(Screen::Security, security::CHECKUP).card("Password"),
     ),
     go(
+        "Metal plate backup",
+        "steel plate stamp engrave numbers fire backup century xcrcentury1",
+        Icon::Phrase,
+        Target::segment(Screen::Security, security::CHECKUP).card("Metal plate backup"),
+    ),
+    go(
         "Scam shield",
         "co-pilot copilot hold new recipient cancel code trusted",
         Icon::Security,

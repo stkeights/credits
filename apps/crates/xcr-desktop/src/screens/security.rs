@@ -37,6 +37,8 @@ pub struct SecurityUi {
     pub segment: usize,
     check: PhraseCheck,
     password: PasswordForm,
+    /// The metal plate backup, next to the phrase.
+    pub plate: super::plate::PlateUi,
     pub move_ui: MoveUi,
     pub safety: crate::safety_tab::SafetyUi,
 }
@@ -48,6 +50,7 @@ impl SecurityUi {
         self.safety.scrub_secrets();
         self.check.scrub();
         self.password.scrub();
+        self.plate.scrub();
         self.show_words = false;
     }
 }
@@ -327,4 +330,5 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
             }
         }
     });
+    super::plate::card(ui, cx, &mut st.plate);
 }
