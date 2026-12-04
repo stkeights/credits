@@ -125,13 +125,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
         |ui, _| {
             kit::card(ui, &th, "Next payout", |ui| {
                 let elapsed = snap.last_epoch_change.elapsed().as_secs_f32();
-                let secs_left = 60u64.saturating_sub(elapsed as u64);
                 if snap.earning_enabled {
+                    // The bar shows the minute passing; the words stay still (no ticking
+                    // seconds), as on Home.
                     kit::progress(
                         ui,
                         &th,
                         (elapsed / 60.0).clamp(0.0, 1.0),
-                        &format!("In about {secs_left} s, at the end of epoch {}", snap.epoch),
+                        &format!("Within a minute, at the end of epoch {}", snap.epoch),
                         Tone::Success,
                     );
                 } else {

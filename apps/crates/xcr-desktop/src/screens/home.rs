@@ -355,14 +355,18 @@ fn earnings_card(ui: &mut egui::Ui, cx: &mut Cx) {
             "Your balance appears here after the first few minutes.",
         );
         ui.add_space(space::XS);
-        let secs_left = 60u64.saturating_sub(snap.last_epoch_change.elapsed().as_secs());
         if snap.earning_enabled {
-            kit::kv(
-                ui,
-                &th,
-                "Next payout",
-                &format!("In about {secs_left} s (epoch {})", snap.epoch + 1),
-            );
+            // Coarse and steady, like the mainnet line: a seconds counter on Home would tick
+            // for no reason to act, and a payout every minute is a fact, not an event to wait
+            // for (no countdown pressure, no variable-reward pull).
+            ui.scope(|ui| {
+                kit::kv(ui, &th, "Next payout", "Within a minute");
+            })
+            .response
+            .on_hover_text(format!(
+                "Payouts come at the end of each network epoch, about once a minute. The next is epoch {}.",
+                snap.epoch + 1
+            ));
         } else {
             kit::kv(ui, &th, "Next payout", "Earning is paused");
         }

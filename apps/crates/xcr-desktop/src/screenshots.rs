@@ -476,6 +476,30 @@ fn mainnet_opening_is_told_in_days_not_ticking_seconds() {
     }
 }
 
+/// The next payout reads "Within a minute" on Home and Mining, never seconds counting down.
+#[test]
+fn the_next_payout_is_told_without_a_seconds_counter() {
+    for screen in [Screen::Home, Screen::Mining] {
+        let h = harness(
+            Target::screen(screen),
+            Vec2::new(1440.0, 900.0),
+            false,
+            false,
+            false,
+        );
+        assert!(
+            h.query_all_by_label_contains("Within a minute")
+                .next()
+                .is_some(),
+            "{screen:?}: no calm payout line"
+        );
+        assert!(
+            h.query_all_by_label_contains("In about").next().is_none(),
+            "{screen:?}: a payout countdown"
+        );
+    }
+}
+
 /// The Safety Vault is on Grow, once: its main path is an amount and two buttons in plain
 /// words, and who can cancel, the waiting time, the key names and a withdrawal elsewhere sit
 /// under Details. No part of Security and recovery has a second copy of it.
