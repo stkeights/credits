@@ -224,6 +224,6 @@ pub(super) fn cancel_review(
     .address("It would have paid", Hash32(recipient.0).to_hex())
     .line("Payment lane", format!("{lane_id}, up to slot {lane_seq}"))
     .line("Network fee", snap.show(fee()))
-    .warn("This transfer, and any unsent transfer signed before it on the same lane, can never be sent. Transfers this app prepares each get their own lane, so usually that is just this one.")
+    .warn("This transfer, and any unsent transfer signed before it on the same lane, can never be sent. A lane numbers one set of payments; transfers this app prepares each get their own, so usually that is just this one.")
     .warn("This can't be undone. It fails if the transfer was already sent.")
 }

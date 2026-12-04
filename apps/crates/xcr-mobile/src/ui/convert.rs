@@ -132,12 +132,17 @@ pub fn show(
     };
     let out_ticker = out.as_ref().map_or("XCR", |(_, t)| t.as_str());
     widgets::amount(ui, pal, "They get", &mut st.amount, out_ticker, None);
+    // Said before the amount is typed, not after the button refuses (Nielsen 5): the fee is
+    // taken in XCR before anything converts, so a payer with no XCR can't pay this way.
     widgets::note(
         ui,
         pal,
         &format!(
-            "Paid from your {}, converted through the order book in the same step.",
-            pay.ticker
+            "Paid from your {t}, converted through the order book in the same step. The \
+             network fee is paid in XCR, so you need a little XCR too. With none, send them \
+             {t} itself and pay the fee in {t}, if they take {t}. It goes to their public \
+             address or @handle, so anyone can see this payment.",
+            t = pay.ticker
         ),
     );
     let out_amount = if out.is_some() {
@@ -189,7 +194,13 @@ pub fn show(
     } else if q.is_some_and(|q| q.max_in_units > pay.owner_balance) {
         (format!("Not enough {}", pay.ticker), false)
     } else if fee > snap.available() {
-        (String::from("Needs a little XCR for the fee"), false)
+        (
+            format!(
+                "Needs {} XCR for the fee",
+                crate::core::plain_xcr(fee.bits())
+            ),
+            false,
+        )
     } else if snap.busy.is_some() {
         (String::from("Please wait…"), false)
     } else {

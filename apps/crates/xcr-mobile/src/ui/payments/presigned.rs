@@ -67,8 +67,8 @@ pub(super) fn presigned(
         ui,
         pal,
         "Prepare a transfer here, sign it on the device with the key (it can stay offline), and \
-         send it whenever you like. Each one uses its own payment lane, so it stays valid while \
-         you keep paying as usual.",
+         send it whenever you like. Each one is numbered on its own payment lane, apart from \
+         your everyday payments, so it stays valid while you keep paying as usual.",
     );
     ui.horizontal_wrapped(|ui| {
         for (m, label) in [

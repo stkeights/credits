@@ -420,8 +420,8 @@ fn send_asset(
     widgets::switch_row(
         ui,
         pal,
-        &format!("Pay the fee in {}", asset.ticker),
-        "Instead of XCR",
+        &format!("Pay the network fee in {}", asset.ticker),
+        "For when you have no XCR. They receive the token itself",
         &mut st.fee_in_asset,
     );
 
@@ -436,7 +436,7 @@ fn send_asset(
         widgets::error(
             ui,
             pal,
-            "Tokens go to an @handle or xcr1_ address, not a private address.",
+            "Tokens go to an @handle or xcr1_ address, not a private address, so anyone can see this payment.",
         );
     }
     let (label, can) = if st.to.trim().is_empty() {
