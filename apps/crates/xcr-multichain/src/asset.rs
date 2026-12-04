@@ -267,9 +267,11 @@ impl ExternalAsset {
 /// Writes `units` of the smallest unit as a decimal number of whole units, without trailing
 /// zeros: `format_units(1_500_000, 6)` is `"1.5"`.
 pub fn format_units(units: u128, decimals: u8) -> String {
-    let scale = 10u128.pow(decimals as u32);
-    let whole = units / scale;
-    let frac = units % scale;
+    // With more decimal places than a `u128` has digits, every amount is below one whole unit.
+    let (whole, frac) = match 10u128.checked_pow(u32::from(decimals)) {
+        Some(scale) => (units / scale, units % scale),
+        None => (0, units),
+    };
     if frac == 0 {
         return whole.to_string();
     }
@@ -296,14 +298,16 @@ pub fn parse_units(text: &str, decimals: u8) -> Option<u128> {
     } else {
         whole.parse().ok()?
     };
-    let mut frac_units: u128 = if frac.is_empty() {
+    let frac_units: u128 = if frac.is_empty() {
         0
     } else {
         frac.parse().ok()?
     };
-    frac_units *= 10u128.pow((decimals as usize - frac.len()) as u32);
+    // `frac.len() <= decimals` was checked above, so the subtraction can't go below zero.
+    let pad = u32::try_from(usize::from(decimals) - frac.len()).ok()?;
+    let frac_units = frac_units.checked_mul(10u128.checked_pow(pad)?)?;
     whole
-        .checked_mul(10u128.checked_pow(decimals as u32)?)?
+        .checked_mul(10u128.checked_pow(u32::from(decimals))?)?
         .checked_add(frac_units)
 }
 
@@ -384,5 +388,37 @@ mod tests {
                 Some(units)
             );
         }
+    }
+
+    #[test]
+    fn units_never_overflow_at_any_number_of_decimals() {
+        // More decimal places than a `u128` has digits: refused or exact, never wrapped.
+        for decimals in [38u8, 39, 40, 77, 255] {
+            assert_eq!(
+                parse_units("1", decimals),
+                10u128.checked_pow(decimals.into())
+            );
+            assert_eq!(parse_units("0.5", decimals), {
+                10u128
+                    .checked_pow(u32::from(decimals) - 1)
+                    .and_then(|p| p.checked_mul(5))
+            });
+            assert_eq!(parse_units("0", decimals), {
+                10u128.checked_pow(decimals.into()).map(|_| 0)
+            });
+            let text = format_units(u128::MAX, decimals);
+            assert!(text.parse::<f64>().is_ok(), "{text}");
+            if decimals > 38 {
+                assert!(text.starts_with("0."), "{text}");
+            }
+        }
+        assert_eq!(
+            format_units(u128::MAX, 38),
+            "3.40282366920938463463374607431768211455"
+        );
+        assert_eq!(
+            parse_units(&format_units(u128::MAX, 38), 38),
+            Some(u128::MAX)
+        );
     }
 }

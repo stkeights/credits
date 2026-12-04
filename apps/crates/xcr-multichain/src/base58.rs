@@ -34,7 +34,18 @@ pub fn encode(alphabet: &[u8; 58], data: &[u8]) -> String {
     out
 }
 
+/// The longest text [`decode`] reads. Nothing this wallet decodes comes close: an address is
+/// at most 47 characters, a Solana signature 88 and an extended key 112.
+pub const MAX_DECODE_CHARS: usize = 128;
+
+/// Decodes `text`, or `None` if it has a character outside `alphabet` or is longer than
+/// [`MAX_DECODE_CHARS`]. Decoding takes time that grows with the square of the length, and the
+/// text is often a stranger's (a scanned code, the clipboard), so the length is capped: a
+/// 200,000-character paste would otherwise freeze the screen for half a minute.
 pub fn decode(alphabet: &[u8; 58], text: &str) -> Option<Vec<u8>> {
+    if text.len() > MAX_DECODE_CHARS {
+        return None;
+    }
     let zeros = text.bytes().take_while(|&c| c == alphabet[0]).count();
     // Bytes, least significant first.
     let mut bytes: Vec<u8> = Vec::with_capacity(text.len());
@@ -91,6 +102,23 @@ mod tests {
         );
         assert_eq!(encode(BITCOIN, &[]), "");
         assert_eq!(decode(BITCOIN, "0OIl"), None);
+    }
+
+    #[test]
+    fn text_longer_than_anything_real_is_refused_before_the_slow_part() {
+        // The longest things decoded here: a 64-byte signature or key pair, an extended key.
+        let longest = encode(BITCOIN, &[0xff; 82]);
+        assert!(longest.len() <= MAX_DECODE_CHARS, "{}", longest.len());
+        assert_eq!(decode(BITCOIN, &longest).unwrap(), [0xff; 82]);
+        assert!(decode(BITCOIN, &"z".repeat(MAX_DECODE_CHARS)).is_some());
+        assert_eq!(decode(BITCOIN, &"z".repeat(MAX_DECODE_CHARS + 1)), None);
+        // A pasted wall of text comes back at once instead of after half a minute.
+        let started = std::time::Instant::now();
+        for alphabet in [BITCOIN, RIPPLE] {
+            assert_eq!(decode(alphabet, &"z".repeat(1_000_000)), None);
+            assert_eq!(decode_check(alphabet, &"r".repeat(1_000_000)), None);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
