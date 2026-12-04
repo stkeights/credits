@@ -5,7 +5,10 @@
 use xcr_sdk::Recipient;
 use xcr_types::{Amount, Hash32};
 
-use super::{cancellable, cash_links, group_tabs, metered, milestones, safety, together};
+use super::{
+    cancellable, cash_links, group_tabs, metered, milestones, presigned_later, safety, together,
+    trade_keys,
+};
 use crate::core::net::Network;
 use crate::core::state::Appearance;
 
@@ -187,4 +190,8 @@ pub enum Command {
     CashLinks(cash_links::CashLinkCommand),
     /// Metered cheques: a ceiling, cashed for what a signed meter reading says.
     Metered(metered::MeteredCommand),
+    /// Pre-signed sends with a date, and cancelling a lane's unsent ones up to a point.
+    PresignedLater(presigned_later::LaterCommand),
+    /// Trading keys: orders for one token inside an owner-set price band.
+    TradeKeys(trade_keys::TradeKeyCommand),
 }

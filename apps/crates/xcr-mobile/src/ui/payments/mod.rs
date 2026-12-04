@@ -15,6 +15,7 @@ use super::Review;
 use super::theme::Palette;
 use crate::core::controller::cash_links::CashLinkCommand;
 use crate::core::controller::metered::MeteredCommand;
+use crate::core::controller::trade_keys::TradeKeyCommand;
 use crate::core::{Command, Controller, Network, Snapshot};
 
 mod cash_links;
@@ -24,7 +25,9 @@ mod local_currency;
 mod metered;
 mod pay_buttons;
 mod presigned;
+mod presigned_later;
 mod shared;
+mod trade_keys;
 
 pub use cash_links::CashMode;
 use cash_links::{CashState, cash_links};
@@ -35,6 +38,7 @@ pub use metered::MeterMode;
 use metered::{MeterState, metered};
 use pay_buttons::{ButtonMode, pay_buttons};
 use presigned::{PreMode, presigned};
+use trade_keys::TradeKeyState;
 
 /// Which part of "More ways to pay" is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +86,7 @@ pub enum PasteField {
     MeterPayee,
     MeterCheque,
     MeterReading,
+    TradeKey,
 }
 
 pub struct State {
@@ -105,6 +110,7 @@ pub struct State {
     pre_unsigned_in: String,
     pre_signed_in: String,
     qr_cache: Option<(String, xcr_sdk::QrCode)>,
+    pre_later: presigned_later::LaterForm,
     pb_mode: ButtonMode,
     pb_source: String,
     pb_pay_amount: String,
@@ -117,6 +123,7 @@ pub struct State {
     local_make_memo: String,
     pub(super) cash: CashState,
     pub(super) meter: MeterState,
+    trade: TradeKeyState,
     /// The phone has a camera the scanner can use.
     pub(super) can_scan: bool,
     /// A Scan button was tapped; the shell opens the scanner and routes what it reads.
@@ -147,6 +154,7 @@ impl Default for State {
             pre_unsigned_in: String::new(),
             pre_signed_in: String::new(),
             qr_cache: None,
+            pre_later: Default::default(),
             pb_mode: ButtonMode::Open,
             pb_source: String::new(),
             pb_pay_amount: String::new(),
@@ -159,6 +167,7 @@ impl Default for State {
             local_make_memo: String::new(),
             cash: CashState::default(),
             meter: MeterState::default(),
+            trade: TradeKeyState::default(),
             can_scan: false,
             scan_requested: false,
             paste: None,
@@ -171,7 +180,9 @@ impl State {
     /// for anything that isn't one of ours (a normal recipient or payment link).
     pub(super) fn accept_code(&mut self, text: &str) -> bool {
         let t = text.trim();
-        if t.starts_with(xcr_sdk::PresignedTransfer::PREFIX) {
+        if t.starts_with(xcr_sdk::PresignedTransfer::PREFIX)
+            || t.starts_with(xcr_sdk::PresignedTransferV2::PREFIX)
+        {
             if t.contains(':') {
                 self.pre_signed_in = t.to_owned();
                 self.pre_mode = PreMode::Send;
@@ -211,6 +222,12 @@ impl State {
         true
     }
 
+    /// Opens Limited keys on trading keys.
+    pub(super) fn show_trading_keys(&mut self) {
+        self.section = Section::LimitedKeys;
+        self.trade.kind = trade_keys::KeyKind::Trading;
+    }
+
     /// Forgets typed text that is worth money by itself: a received cash link and its PIN, and
     /// the PIN chosen for a new link.
     pub(super) fn scrub_secrets(&mut self) {
@@ -233,6 +250,7 @@ impl State {
             PasteField::MeterPayee => self.meter.payee = t,
             PasteField::MeterCheque => self.meter.cheque_in = t,
             PasteField::MeterReading => self.meter.reading_in = t,
+            PasteField::TradeKey => self.trade.delegate = t,
         }
     }
 }
@@ -263,6 +281,7 @@ pub fn show(
         act(ctrl, PaymentsAction::RefreshLimitedKeys);
         ctrl.send(Command::CashLinks(CashLinkCommand::Refresh));
         ctrl.send(Command::Metered(MeteredCommand::Refresh));
+        ctrl.send(Command::TradeKeys(TradeKeyCommand::Refresh));
     }
     let mut review = None;
     pal.card().show(ui, |ui| {
@@ -287,3 +306,6 @@ mod tests;
 
 #[cfg(test)]
 mod links_and_cheques_tests;
+
+#[cfg(test)]
+mod keys_and_dates_tests;

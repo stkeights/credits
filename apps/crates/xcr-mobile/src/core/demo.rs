@@ -266,6 +266,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         cancellable: demo_cancellable(me),
         cash_links: demo_cash_links(me),
         metered: demo_metered(me),
+        trade_keys: demo_trade_keys(me),
         ..Snapshot::default()
     }
 }
@@ -562,6 +563,42 @@ fn demo_metered(me: Address) -> super::controller::metered::MeteredView {
             cheque(82, xcr(25, 0), now - 3_600, None, ChequeState::Cancelled),
         ],
         ..Default::default()
+    }
+}
+
+/// Trading keys set up from this phone: one active for SUN that only sells, one revoked.
+fn demo_trade_keys(me: Address) -> super::controller::trade_keys::TradeKeysView {
+    use super::controller::trade_keys::{BoundTradeKey, TradeKeysView};
+    let now = super::now_secs();
+    let key = |b: u8, name: &str, asset: u8, buy: u64, revoked| {
+        let pk = xcr_sdk::pocket_keypair(&[b; 32]).public_key();
+        let mut code = [0u8; 33];
+        code[0] = pk.scheme as u8;
+        code[1..].copy_from_slice(pk.merkle_root.as_bytes());
+        BoundTradeKey {
+            name: name.into(),
+            delegate: xcr_sdk::hex::hex_encode(&code),
+            delegate_address: pk.to_address(),
+            band: xcr_sdk::TradeKeyBand {
+                asset_id: id(asset),
+                min_sell_price_bits: 5_000_000,
+                max_buy_price_bits: buy,
+                max_units_per_order: Some(20),
+                max_units_per_day: 100,
+                max_fee_bits_per_order: 4 * xcr_types::MIN_BASE_FEE_BITS,
+                max_fee_bits_per_day: 100 * xcr_types::MIN_BASE_FEE_BITS,
+            },
+            bound_unix: now - 3 * 86_400,
+            revoked,
+        }
+    };
+    TradeKeysView {
+        loaded: true,
+        owner: Some((me, super::net::Network::Testnet)),
+        keys: vec![
+            key(0x90, "Market maker", 1, 0, false),
+            key(0x91, "Old bot", 2, 1_000_000, true),
+        ],
     }
 }
 

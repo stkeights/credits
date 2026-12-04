@@ -151,6 +151,7 @@ const DEEPER: &[(&str, Setup)] = &[
         a.open_cash_links(CashLinksPart::Mine)
     }),
     ("pay-metered", |a| a.open_metered(MeteredPart::Pay)),
+    ("pay-trading-keys", |a| a.open_trading_keys()),
     ("pay-metered-get-paid", |a| {
         a.open_metered(MeteredPart::GetPaid)
     }),

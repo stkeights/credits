@@ -7,6 +7,7 @@ use xcr_cli::payments::{IssuedKey, KeyStatus, PaymentsAction};
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
+use super::trade_keys::{KeyKind, trade_keys};
 use super::{PasteField, State, act};
 use crate::core::{Command, Controller, Snapshot, now_secs};
 use crate::ui::Review;
@@ -30,6 +31,19 @@ pub(super) fn limited_keys(
 ) -> Option<Review> {
     let mut review = None;
     ui.add_space(SPACE_S);
+    // Two kinds of key, one choice at the top (Hick's law); each shows only its own form.
+    widgets::segmented(
+        ui,
+        pal,
+        &mut st.trade.kind,
+        &[
+            (KeyKind::Spending, "Spending key"),
+            (KeyKind::Trading, "Trading key"),
+        ],
+    );
+    if st.trade.kind == KeyKind::Trading {
+        return trade_keys(ui, pal, snap, st);
+    }
     widgets::note(
         ui,
         pal,

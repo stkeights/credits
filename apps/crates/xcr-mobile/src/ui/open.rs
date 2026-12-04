@@ -81,6 +81,12 @@ impl MobileApp {
         self.payments.cash.mode = part;
     }
 
+    /// Opens Limited keys on trading keys, e.g. for screenshots.
+    pub fn open_trading_keys(&mut self) {
+        self.open_payments(payments::Section::LimitedKeys);
+        self.payments.show_trading_keys();
+    }
+
     /// Opens Metered cheques on the payer's or the payee's side, e.g. for screenshots.
     pub fn open_metered(&mut self, part: payments::MeterMode) {
         self.open_payments(payments::Section::Metered);

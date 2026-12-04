@@ -49,6 +49,7 @@ const PREFIXES: &[&str] = &[
     "xcrfamilyask1_",
     "xcrfeecover1_",
     "xcrpresigned1_",
+    "xcrpresigned2_",
     "xcrlimitkey1_",
     "xcrshare1_",
     "xcrreceipt1_",
@@ -628,6 +629,14 @@ fn every_scannable_code_reader_survives_hostile_text() {
         (
             "normalize_cash_link_pin",
             reader(|t| xcr_sdk::cash_links::normalize_cash_link_pin(t).map(str::to_owned)),
+        ),
+        (
+            "PresignedTransferV2::from_uri",
+            reader(xcr_sdk::PresignedTransferV2::from_uri),
+        ),
+        (
+            "SignedPresignedTransferV2::parse",
+            reader(xcr_sdk::SignedPresignedTransferV2::parse),
         ),
         (
             "MeteredCheck::from_uri",

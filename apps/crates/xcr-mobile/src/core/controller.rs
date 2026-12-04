@@ -35,20 +35,24 @@ mod ownership;
 // Converting payments and bundles: their command handlers (`controller/trade_plans.rs`).
 /// Cancellable sends: the cancel window on the send review, and pending payments both ways.
 pub mod cancellable;
-/// Splitting shared costs with friends (Together, "Split").
-pub mod group_tabs;
-/// Pledges paid in stages that their backers can stop (Together, "Pledges").
-pub mod milestones;
 /// Cash links: money sent as a link, with a PIN told another way.
 pub mod cash_links;
+/// Splitting shared costs with friends (Together, "Split").
+pub mod group_tabs;
 /// Metered cheques: a ceiling, cashed for what a signed meter reading says.
 pub mod metered;
+/// Pledges paid in stages that their backers can stop (Together, "Pledges").
+pub mod milestones;
 /// Paying with no internet and sending with poor internet (`xcr_cli::offline`).
 mod offline;
+/// Pre-signed sends with a date, and cancelling a lane's unsent ones up to a point.
+pub mod presigned_later;
 /// Alerts, contacts, envelopes and the duress PIN (the Safeguards screen).
 pub mod safety;
 /// Held payments, group pledges, burn receipts and polls (the Together screen).
 pub mod together;
+/// Trading keys: orders for one token inside an owner-set price band.
+pub mod trade_keys;
 // Receipts, refunds and reserves checks (`controller/merchant.rs`).
 mod merchant;
 mod trade_plans;

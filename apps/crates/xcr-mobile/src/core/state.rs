@@ -158,6 +158,10 @@ pub struct Snapshot {
     pub cash_links: super::controller::cash_links::CashLinksView,
     /// Metered cheques this wallet wrote, and the one being cashed.
     pub metered: super::controller::metered::MeteredView,
+    /// A dated pre-signed send being passed between its steps.
+    pub presigned_later: super::controller::presigned_later::LaterView,
+    /// Trading keys bound from this phone.
+    pub trade_keys: super::controller::trade_keys::TradeKeysView,
 }
 
 impl Default for Snapshot {
@@ -208,6 +212,8 @@ impl Default for Snapshot {
             cancellable: Default::default(),
             cash_links: Default::default(),
             metered: Default::default(),
+            presigned_later: Default::default(),
+            trade_keys: Default::default(),
         }
     }
 }
