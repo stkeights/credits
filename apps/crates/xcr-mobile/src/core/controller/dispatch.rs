@@ -211,6 +211,7 @@ impl Worker {
             Command::Metered(c) => self.handle_metered(c),
             Command::PresignedLater(c) => self.handle_presigned_later(c),
             Command::TradeKeys(c) => self.handle_trade_keys(c),
+            Command::Tax(c) => self.handle_tax(c),
         }
     }
 }

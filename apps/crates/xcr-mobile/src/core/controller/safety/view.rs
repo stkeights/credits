@@ -129,6 +129,7 @@ pub(crate) fn clear_wallet_view(st: &mut Snapshot) {
     st.shield = fresh.shield;
     st.estate = fresh.estate;
     st.sos = fresh.sos;
+    st.tax = fresh.tax;
     st.last_sync = None;
     // A decoy made on this phone was never "backed up" here; don't nag about it.
     st.backup_confirmed = true;

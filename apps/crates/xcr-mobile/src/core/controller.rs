@@ -49,6 +49,8 @@ mod offline;
 pub mod presigned_later;
 /// Alerts, contacts, envelopes and the duress PIN (the Safeguards screen).
 pub mod safety;
+/// The tax report: a year's payments with prices, cost and gains, worked out on the phone.
+pub mod tax;
 /// Held payments, group pledges, burn receipts and polls (the Together screen).
 pub mod together;
 /// Trading keys: orders for one token inside an owner-set price band.
@@ -288,13 +290,17 @@ impl Controller {
             .map(|s| xcr_sdk::format_century_backup_plate(s.master()))
     }
 
-    /// A tax CSV of this wallet's history on the current network, for one UTC year or all,
-    /// and how many payments it lists. Built on the phone; nothing is sent anywhere. `None`
-    /// while locked.
+    /// Core's plain CSV of this wallet's history on the current network (`xcr_sdk::tax_csv`),
+    /// every year, without prices, and how many payments it lists. A cash link's reference is
+    /// replaced by the words "Cash link", since the link spends the money. Built on the phone;
+    /// nothing is sent anywhere. `None` while locked.
     pub fn tax_csv(&self, year: Option<i64>) -> Option<(String, usize)> {
         let seed = *self.seed.lock().unwrap().as_ref()?.as_bytes();
         let dir = self.paths.as_ref()?.data();
-        let entries = self.books.current(&dir, &self.state, |b| b.entries(&seed));
+        let mut entries = self.books.current(&dir, &self.state, |b| b.entries(&seed));
+        for e in &mut entries {
+            e.reference = tax::report::shown_reference(&e.reference);
+        }
         let csv = xcr_sdk::tax_csv(&entries, year);
         let rows = csv.lines().count().saturating_sub(1);
         Some((csv, rows))

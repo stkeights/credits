@@ -63,6 +63,9 @@ pub struct MarketSnapshot {
     pub assets: Vec<MarketAsset>,
     pub pools: Vec<PoolView>,
     pub orders: Vec<OrderRow>,
+    /// The network's reference prices: (`USD/XCR`, micros per XCR, reporters, updated).
+    /// The tax report writes them down beside new payments.
+    pub feeds: Vec<(String, u64, u32, u64)>,
     asks: HashMap<Hash32, Vec<OrderRow>>,
     bids: HashMap<Hash32, Vec<OrderRow>>,
     mids: HashMap<Hash32, u64>,
@@ -196,19 +199,23 @@ pub fn fetch_market(pool: &mut RpcPool, owner: Address) -> Option<MarketSnapshot
         )
         .collect();
 
+    let mut feeds = Vec::new();
     let pools = match pool.call(&NodeRpcRequest::GetPoolsAndPrices) {
-        Ok(NodeRpcResponse::PoolsAndPricesSnapshot { pools, .. }) => pools
-            .into_iter()
-            .map(
-                |(asset_id, ticker, reserve_xcr, reserve_asset, total_lp_shares)| PoolView {
-                    asset_id,
-                    ticker,
-                    reserve_xcr,
-                    reserve_asset,
-                    total_lp_shares,
-                },
-            )
-            .collect(),
+        Ok(NodeRpcResponse::PoolsAndPricesSnapshot { pools, feeds: f }) => {
+            feeds = f;
+            pools
+                .into_iter()
+                .map(
+                    |(asset_id, ticker, reserve_xcr, reserve_asset, total_lp_shares)| PoolView {
+                        asset_id,
+                        ticker,
+                        reserve_xcr,
+                        reserve_asset,
+                        total_lp_shares,
+                    },
+                )
+                .collect()
+        }
         _ => Vec::new(),
     };
 
@@ -232,7 +239,9 @@ pub fn fetch_market(pool: &mut RpcPool, owner: Address) -> Option<MarketSnapshot
         _ => Vec::new(),
     };
 
-    Some(MarketSnapshot::new(assets, pools, orders))
+    let mut market = MarketSnapshot::new(assets, pools, orders);
+    market.feeds = feeds;
+    Some(market)
 }
 
 #[cfg(test)]

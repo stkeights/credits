@@ -12,6 +12,7 @@ use xcr_cli::offline::OfflineAction;
 use xcr_cli::wallet_safety::SafetyAction;
 use xcr_mobile::core::controller::cancellable::CancellableCommand;
 use xcr_mobile::core::controller::safety::SafetyCommand;
+use xcr_mobile::core::controller::tax::{Method, TaxCommand};
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
 use xcr_sdk::payment_receipts::TravelRuleParty;
 use xcr_types::Amount;
@@ -148,7 +149,13 @@ fn the_duress_pin_opens_only_the_decoy() {
     wait(&ctrl, "decoy travel details", |s| {
         s.merchant.travel_profile.is_some()
     });
-    let _ = ctrl.tax_csv(None);
+    // The tax report and its price book (`controller/tax.rs`) stay in the decoy's folder too.
+    ctrl.send(Command::Tax(TaxCommand::Choose {
+        year: xcr_sdk::current_utc_year(),
+        currency: "EUR".into(),
+        method: Method::Average,
+    }));
+    wait(&ctrl, "decoy tax report", |s| s.tax.currency_chosen);
     assert_eq!(files(&dir), before, "the decoy wrote to the app's folder");
 
     // Inside the decoy, "setting a duress PIN" can't touch the real wallet.

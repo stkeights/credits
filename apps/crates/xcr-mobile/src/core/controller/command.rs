@@ -194,4 +194,6 @@ pub enum Command {
     PresignedLater(presigned_later::LaterCommand),
     /// Trading keys: orders for one token inside an owner-set price band.
     TradeKeys(trade_keys::TradeKeyCommand),
+    /// The tax report: working it out, the currency and method, and prices typed in.
+    Tax(super::tax::TaxCommand),
 }

@@ -164,6 +164,8 @@ pub struct Snapshot {
     pub presigned_later: super::controller::presigned_later::LaterView,
     /// Trading keys bound from this phone.
     pub trade_keys: super::controller::trade_keys::TradeKeysView,
+    /// The tax report for the year being looked at. Cleared on lock.
+    pub tax: super::controller::tax::TaxView,
     /// The scam shield, the co-pilot and the people this wallet looks after.
     pub shield: super::controller::safety::shield::ShieldView,
     /// Estate cards being handed over or brought together. Never saved.
@@ -224,6 +226,7 @@ impl Default for Snapshot {
             metered: Default::default(),
             presigned_later: Default::default(),
             trade_keys: Default::default(),
+            tax: Default::default(),
             shield: Default::default(),
             estate: Default::default(),
             sos: Default::default(),

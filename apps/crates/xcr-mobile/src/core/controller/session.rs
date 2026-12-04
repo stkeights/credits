@@ -104,6 +104,8 @@ impl Worker {
             // A new cash link's PIN and a cheque being shown go with the session.
             st.cash_links.latest = None;
             st.metered.shown = None;
+            // The tax report holds the decrypted history.
+            st.tax = Default::default();
         });
     }
 

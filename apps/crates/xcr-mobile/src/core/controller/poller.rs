@@ -239,7 +239,17 @@ impl Poller {
 
     fn poll_market(&self, p: &mut RpcPool, addr: Address) {
         if let Some(m) = fetch_market(p, addr) {
+            let feeds = m.feeds.clone();
             mutate(&self.state, |st| st.market = m);
+            if let Some(seed) = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes()) {
+                super::tax::stamp_new_payments(
+                    &self.paths.data(),
+                    &self.books,
+                    &self.state,
+                    &seed,
+                    &feeds,
+                );
+            }
         }
     }
 
