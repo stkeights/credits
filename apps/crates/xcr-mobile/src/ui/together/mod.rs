@@ -246,7 +246,7 @@ fn copy_line(ui: &mut Ui, pal: &Palette, label: &str, value: &str) {
         RichText::new(value)
             .size(CAPTION)
             .monospace()
-            .color(pal.warning),
+            .color(pal.text),
     );
 }
 

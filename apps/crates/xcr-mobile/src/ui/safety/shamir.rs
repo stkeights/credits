@@ -115,7 +115,7 @@ pub(super) fn shamir_backup(
                         RichText::new(format!("{head}…"))
                             .size(CAPTION)
                             .monospace()
-                            .color(pal.warning),
+                            .color(pal.text),
                     );
                     ui.push_id(("shamir_share", sh.index), |ui| {
                         ui.horizontal_wrapped(|ui| {

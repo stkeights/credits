@@ -269,7 +269,7 @@ pub(super) fn legacy_split(
                         RichText::new(format!("{preview}…"))
                             .size(CAPTION)
                             .monospace()
-                            .color(pal.warning),
+                            .color(pal.text),
                     );
                     ui.horizontal_wrapped(|ui| {
                         if widgets::pill_icon(ui, pal, Icon::Copy, "Copy Executor Card").clicked() {

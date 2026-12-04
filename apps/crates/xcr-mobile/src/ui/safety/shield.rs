@@ -637,7 +637,7 @@ fn sends_card(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, no
                                 RichText::new(short_code(code))
                                     .size(CAPTION)
                                     .monospace()
-                                    .color(pal.warning),
+                                    .color(pal.text),
                             );
                             ui.horizontal(|ui| {
                                 if widgets::pill_icon(ui, pal, Icon::Copy, "Copy cancel code")
