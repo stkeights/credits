@@ -734,6 +734,45 @@ fn needs_you_leads_to_where_each_thing_is_done() {
 
 /// A toast whose action has an undo offers it, long enough to use, and Undo opens the same
 /// review as the card; a toast never carries an earlier toast's Undo.
+/// A newer release shows on Home's "Needs you" as a quiet row; after *Later* the row opens the
+/// same update dialog as the top bar's button, which asks before anything is installed.
+#[test]
+fn needs_you_update_row_opens_the_update_dialog() {
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    let manifest = xcr_sdk::DesktopUpdateManifest::sign_for_binary(
+        &[0x51; 32],
+        "9.9.9.abcdef1".to_owned(),
+        999_999,
+        "https://example.invalid/xcr-desktop.exe",
+        "",
+        b"MZ",
+    )
+    .0;
+    h.state_mut().snap.update_status = crate::updater::AutoUpdateStatus::Available { manifest };
+    h.run();
+    assert!(h.query_by_label("A new update is available.").is_some());
+    h.get_by_label("Later").click();
+    h.run();
+    assert!(h.query_by_label("A new update is available.").is_none());
+    h.query_all_by_label_contains("is available")
+        .find(|n| n.role() == egui::accesskit::Role::Button)
+        .expect("a Needs you row for the update")
+        .click();
+    h.run();
+    h.run();
+    assert!(
+        h.query_by_label("A new update is available.").is_some(),
+        "the row opens the update dialog again"
+    );
+    assert_eq!(h.state().ui.screen, Screen::Home, "and stays on Home");
+}
+
 #[test]
 fn a_toast_offers_undo_through_the_review() {
     use crate::backend::Undo;

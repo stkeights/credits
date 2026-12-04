@@ -88,6 +88,8 @@ pub struct Cx<'a> {
     pub host: &'a Host<'a>,
     /// Set by a screen to move to another screen after this frame.
     pub go: Option<Target>,
+    /// Set by a screen to show the update dialog again, as the top bar's button does.
+    pub ask_update: bool,
 }
 
 impl Cx<'_> {
@@ -188,6 +190,7 @@ impl DesktopUi {
             snap,
             host,
             go: None,
+            ask_update: false,
         };
 
         self.external.forward_notice(&cx);
@@ -251,6 +254,9 @@ impl DesktopUi {
             self.focus = None;
         }
         review::show(ctx, &th.pal, host.cmd_tx);
+        if std::mem::take(&mut cx.ask_update) {
+            self.update_prompt.reopen();
+        }
         if !review::is_open(ctx) && !self.palette.open {
             self.update_dialog(ctx, &cx);
         }
@@ -1207,6 +1213,7 @@ pub fn with_cx<R>(snap: &UiSnapshot, tx: &Sender<UserCommand>, f: impl FnOnce(&m
         snap,
         host: &host,
         go: None,
+        ask_update: false,
     };
     f(&mut cx)
 }

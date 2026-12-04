@@ -62,6 +62,9 @@ pub enum Urgency {
     Whenever,
 }
 
+/// Where the update row leads. Clicking it opens the update dialog instead of moving away.
+pub const UPDATE: Target = Target::screen(Screen::Settings).card("Updates");
+
 /// One thing that needs the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
@@ -402,16 +405,29 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
         );
     }
 
-    if matches!(snap.update_status, AutoUpdateStatus::StagedReady { .. }) {
-        add(
+    // A newer signed release: the row opens the same "A new update is available." dialog as
+    // the top bar's button (`updater/prompt.rs`), which always asks first. It stays here after
+    // *Later* as a quiet place to pick it up again, never as a nag or a countdown.
+    match &snap.update_status {
+        AutoUpdateStatus::Available { manifest } => add(
             Urgency::Whenever,
             0,
-            String::from("Update ready"),
-            String::from("Restart Credits to finish updating, whenever suits you."),
+            format!("Credits {} is available", manifest.display_version()),
+            String::from("Signed and checked before it installs. Update now or later."),
             Icon::Download,
             Tone::Info,
-            Target::screen(Screen::Settings),
-        );
+            UPDATE,
+        ),
+        AutoUpdateStatus::StagedReady { manifest } => add(
+            Urgency::Whenever,
+            0,
+            format!("Credits {} is ready to install", manifest.display_version()),
+            String::from("Credits restarts to finish, whenever suits you."),
+            Icon::Download,
+            Tone::Info,
+            UPDATE,
+        ),
+        _ => {}
     }
 
     if !snap.node_online {
@@ -532,7 +548,11 @@ pub fn card(ui: &mut egui::Ui, cx: &mut Cx, all: &mut bool) {
         let shown = if *all { items.len() } else { ON_HOME };
         for (i, p) in items.iter().take(shown).enumerate() {
             if ui.push_id(("needs-you", i), |ui| row(ui, cx, p)).inner {
-                go = Some(p.go);
+                if p.go == UPDATE {
+                    cx.ask_update = true;
+                } else {
+                    go = Some(p.go);
+                }
             }
         }
         if more > 0 && !*all {
