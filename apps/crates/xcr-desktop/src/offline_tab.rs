@@ -563,11 +563,11 @@ fn send_later(
                 if ui.button("Copy code").clicked() {
                     ui.ctx().copy_text(code.text.clone());
                 }
-                if !code.sms_parts.is_empty()
-                    && ui
-                        .button(format!("Copy {} text messages", code.sms_parts.len()))
-                        .clicked()
-                {
+                let copy = match code.sms_parts.len() {
+                    1 => String::from("Copy the text message"),
+                    n => format!("Copy {n} text messages"),
+                };
+                if !code.sms_parts.is_empty() && ui.button(copy).clicked() {
                     // Copying isn't sending: the payment is noted as handed over only when
                     // the person says the messages went (no false feedback, Nielsen 1).
                     ui.ctx().copy_text(code.sms_parts.join("\n"));
