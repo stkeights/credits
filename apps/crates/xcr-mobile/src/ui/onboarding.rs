@@ -30,10 +30,12 @@ pub struct State {
     step: Step,
     passcode: String,
     confirm: String,
-    words: String,
+    pub(super) words: String,
     unlock: String,
     /// The biometric prompt was shown for this lock, so it isn't shown again on every frame.
     biometric_prompted: bool,
+    /// Restoring from a metal plate or a damaged phrase.
+    pub(super) recover: super::recover::State,
 }
 
 impl State {
@@ -42,11 +44,31 @@ impl State {
         self.confirm.clear();
         self.words.clear();
         self.unlock.clear();
+        self.recover.scrub();
+        self.recover.came_from = None;
+    }
+
+    /// Opens Restore on the metal plate (deep links, screenshots).
+    pub(super) fn open_plate(&mut self) {
+        self.step = Step::Restore;
+        self.recover.open_plate(None);
+    }
+
+    /// Opens Restore on fixing a damaged phrase, with `typed` as what was read of it.
+    pub(super) fn open_phrase_fix(&mut self, typed: &str) {
+        self.step = Step::Restore;
+        self.recover.open_phrase(typed);
     }
 
     /// The system Back gesture: one step back. Typed words and passcodes are kept until the
     /// person leaves the step with the on-screen Back.
     pub fn back(&mut self) {
+        // Back from a plate or a phrase being fixed returns to the restore box, and wipes
+        // what was typed there.
+        if self.recover.is_open() {
+            self.recover.scrub();
+            return;
+        }
         self.step = match self.step {
             Step::Intro(n) => Step::Intro(n.saturating_sub(1)),
             Step::Create | Step::Restore => Step::Intro(INTRO.len() - 1),
@@ -78,13 +100,17 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: 
     let busy = snap.busy.is_some();
 
     if snap.initialized && snap.locked {
+        // Nothing typed while restoring outlives a lock.
+        if st.recover.is_open() || st.recover.holds_input() {
+            st.recover.scrub();
+        }
         return unlock(ui, pal, snap, ctrl, st, busy);
     }
     st.biometric_prompted = false;
 
     match st.step {
         Step::Intro(n) => intro(ui, pal, st, n.min(INTRO.len() - 1)),
-        Step::Create | Step::Restore => create(ui, pal, ctrl, st, busy),
+        Step::Create | Step::Restore => create(ui, pal, ctrl, st, busy, snap.network),
     }
 }
 
@@ -186,9 +212,36 @@ fn dots(ui: &mut Ui, pal: &Palette, n: usize) {
     }
 }
 
-fn create(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, busy: bool) {
+fn create(
+    ui: &mut Ui,
+    pal: &Palette,
+    ctrl: &Controller,
+    st: &mut State,
+    busy: bool,
+    network: crate::core::Network,
+) {
     let theme = widgets::th(ui, pal);
     let restoring = st.step == Step::Restore;
+    if restoring && st.recover.is_open() {
+        if let Some(words) = super::recover::show(ui, pal, network, &mut st.recover) {
+            super::backup::scrub_string(&mut st.words);
+            st.words = words;
+        }
+        return;
+    }
+    // A whole plate code pasted into the words box belongs to the plate.
+    if restoring
+        && st
+            .words
+            .trim_start()
+            .starts_with(xcr_sdk::CENTURY_BACKUP_URI_PREFIX)
+    {
+        let code = std::mem::take(&mut st.words);
+        st.recover.open_plate(Some(&code));
+        let mut code = code;
+        super::backup::scrub_string(&mut code);
+        return;
+    }
     ui.add_space(space::MD);
     ui.label(
         TextRole::Title2
@@ -240,6 +293,12 @@ fn create(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, busy: b
                         .hint_text("Paste or type your words, separated by spaces"),
                 );
             });
+            if let Some(from) = st.recover.came_from {
+                widgets::ok_line(ui, pal, from);
+            }
+            // Recognition over recall: the ways round a damaged backup are offered where the
+            // person gets stuck, not in a help page.
+            super::recover::entry(ui, pal, &mut st.recover, &st.words);
         }
         let len = st.passcode.chars().count();
         let short = (len > 0 && len < MIN_PASSCODE_LEN)

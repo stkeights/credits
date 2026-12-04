@@ -32,6 +32,7 @@ mod payments;
 mod plate;
 mod platform;
 mod receive;
+mod recover;
 mod safety;
 mod scan;
 mod send;

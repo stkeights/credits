@@ -47,6 +47,17 @@ impl MobileApp {
         self.external.open_settings();
     }
 
+    /// Opens Restore on typing in a metal plate (first run only).
+    pub fn open_restore_from_plate(&mut self) {
+        self.onboarding.open_plate();
+    }
+
+    /// Opens Restore on fixing a damaged phrase, with `typed` as what can be read of it
+    /// (first run only).
+    pub fn open_phrase_fix(&mut self, typed: &str) {
+        self.onboarding.open_phrase_fix(typed);
+    }
+
     /// Opens Grow on the Safety Vault.
     pub fn open_vault(&mut self) {
         self.set_tab(Tab::Grow);

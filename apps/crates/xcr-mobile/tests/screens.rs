@@ -182,6 +182,14 @@ const DEEPER: &[(&str, Setup)] = &[
     ("other-assets-settings", |a| a.open_other_assets_settings()),
 ];
 
+/// Restoring a wallet from a metal plate or a damaged phrase, on first run.
+const RESTORE: &[(&str, Setup)] = &[
+    ("restore-plate", |a| a.open_restore_from_plate()),
+    ("restore-fix-phrase", |a| {
+        a.open_phrase_fix("amber ? maple? ?leaf orbitx")
+    }),
+];
+
 const USDC_ON_BASE: xcr_multichain::ExternalAsset = xcr_multichain::ExternalAsset::Usdc {
     chain: xcr_multichain::ChainId::Base,
 };
@@ -253,6 +261,10 @@ fn every_screen_draws() {
         }
         let h = harness(welcome(appearance), |_| {}, SIZE.y, false);
         assert!(h.query_by_label("Next").is_some(), "no first-run screens");
+        for (name, setup) in RESTORE {
+            let h = harness(welcome(appearance), setup, SIZE.y, false);
+            assert!(h.query_by_label("Back").is_some(), "{name}: no way back");
+        }
         let h = harness(locked(appearance), |_| {}, SIZE.y, false);
         assert!(h.query_by_label("Passcode").is_some(), "no unlock screen");
     }
@@ -317,6 +329,10 @@ fn render_all_screens() {
         }
         let mut h = harness(welcome(appearance), |_| {}, SIZE.y, true);
         save(&mut h, &format!("welcome-{m}"));
+        for (name, setup) in RESTORE {
+            let mut h = harness(welcome(appearance), setup, 1900.0, true);
+            save(&mut h, &format!("{name}-{m}"));
+        }
         let mut h = harness(locked(appearance), |_| {}, SIZE.y, true);
         save(&mut h, &format!("unlock-{m}"));
         let face_id = Snapshot {
