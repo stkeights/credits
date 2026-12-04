@@ -152,6 +152,7 @@ const SEEDS: &[&str] = &[
     "solana:7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV?amount=1.5&spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&reference=7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV",
     "xrpl:rN7n7otQDd6FczFgLdSqtcsAUxDkw6fzRH?amount=1.5&dt=4294967295",
     "lightning:lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp",
+    "xcrlnpay1_1111111111111111111111111111111111111111111111111111111111111111_2500000_lntb210u1p5n8s6qpp5g6hhwkwr8wuu47pa0ntwhl8j0zyu6gsddpm5laqgfuvz064tf3vqdq2gdhkven9v5xqrrsstfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6q8x0k0",
     "https://pay.example.com/api/pay-button?id=1",
     "{\"schema\":\"xcr-pay-button-v1\",\"to\":\"@cafe.xcr\",\"chips\":495}",
     "1,284.52 XCR",
@@ -608,6 +609,37 @@ fn every_scannable_code_reader_survives_hostile_text() {
             }),
         ),
         ("outbox::decode", reader(xcr_mobile::core::outbox::decode)),
+        (
+            "lightning::parse_code",
+            reader(|t| {
+                // A code that reads names only letters and digits, never the hostile text.
+                if let Ok(c) = xcr_mobile::core::lightning::parse_code(t) {
+                    assert!(c.invoice.bytes().all(|b| b.is_ascii_alphanumeric()));
+                }
+            }),
+        ),
+        (
+            "lightning::decode_invoice",
+            reader(|t| {
+                for n in [
+                    xcr_mobile::core::Network::Testnet,
+                    xcr_mobile::core::Network::Mainnet,
+                ] {
+                    if let Ok(i) = xcr_mobile::core::lightning::decode_invoice(t, n) {
+                        let shown = i.description_shown();
+                        assert!(!shown.chars().any(char::is_control));
+                    }
+                }
+            }),
+        ),
+        (
+            "lightning::parse_preimage",
+            reader(xcr_mobile::core::lightning::parse_preimage),
+        ),
+        (
+            "lightning::decode",
+            reader(xcr_mobile::core::lightning::decode),
+        ),
         (
             "home_node::parse",
             reader(|t| {

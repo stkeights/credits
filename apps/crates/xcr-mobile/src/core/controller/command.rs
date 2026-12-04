@@ -38,6 +38,7 @@ use xcr_sdk::Recipient;
 use xcr_types::{Amount, Hash32};
 
 use super::home_node::HomeNodeCommand;
+use super::lightning::LightningCommand;
 use super::tills::TillsCommand;
 use super::{
     cancellable, cash_links, group_tabs, metered, milestones, presigned_later, safety, together,
@@ -86,6 +87,8 @@ pub enum Command {
     },
     /// Your own computer as this phone's node (Settings, Your computer).
     HomeNode(HomeNodeCommand),
+    /// Paying a Lightning invoice through someone who has Lightning, from either side.
+    Lightning(LightningCommand),
     DismissToast,
     /// Shows a message from a part of the wallet that runs beside the controller (the
     /// other-chain engine), in the same place as every other message.

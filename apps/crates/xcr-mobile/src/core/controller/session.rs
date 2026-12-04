@@ -143,6 +143,8 @@ impl Worker {
             st.home_node = Default::default();
             // Payments in come from the decrypted history; the next wallet reads its own.
             st.tills = Default::default();
+            // The Lightning payments are per wallet too.
+            st.lightning = Default::default();
         });
     }
 
@@ -162,6 +164,7 @@ impl Worker {
         mutate(&self.state, |st| apply_identity(st, &s));
         self.load_notebook(s.as_bytes(), role);
         self.load_home_node();
+        self.load_lightning(s.as_bytes());
         self.publish_stealth_address(*s.as_bytes());
         *self.seed.lock().unwrap() = Some(s);
         let _ = self.poke.send(());
@@ -240,6 +243,7 @@ impl Worker {
             st.network
         });
         self.load_notebook(&keys, xcr_sdk::SlotRole::Alone);
+        self.load_lightning(&keys);
         *self.seed.lock().unwrap() = Some(unlocked);
         self.save_settings();
 

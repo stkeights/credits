@@ -48,6 +48,8 @@ use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use super::market::{MarketAsset, MarketSnapshot, OrderRow, PoolView};
 use super::state::{Activity, Appearance, Snapshot};
 
+/// Lightning invoices paid through someone who has Lightning, from both sides.
+pub mod lightning;
 /// The tax report.
 mod tax;
 mod tills;
@@ -260,6 +262,12 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
     .collect();
 
     let (swaps, fiat) = demo_p2p(&seed);
+    // Lightning payments, and their locks beside the swaps' (`demo/lightning.rs`).
+    let (lightning, ln_locks) = lightning::demo_lightning(me);
+    let swaps = AtomicSwapSnapshot {
+        htlcs: [swaps.htlcs.clone(), ln_locks].concat(),
+        ..swaps
+    };
 
     Snapshot {
         initialized: true,
@@ -268,6 +276,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
             &xcr_sdk::pocket_keypair(&seed).public_key(),
         ),
         home_node: demo_home_node(me),
+        lightning,
         swaps,
         fiat,
         locked: false,

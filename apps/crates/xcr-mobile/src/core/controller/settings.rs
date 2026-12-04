@@ -88,6 +88,7 @@ impl Worker {
         });
         if let Some(s) = switched {
             self.publish_stealth_address(*s.as_bytes());
+            self.load_lightning(s.as_bytes());
         }
         self.save_settings();
         self.load_home_node();

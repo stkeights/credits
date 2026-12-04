@@ -191,6 +191,17 @@ impl Poller {
             if tick.is_multiple_of(2) {
                 self.poll_market(p, st.address);
                 self.poll_swaps(p, st.address);
+                // Lightning locks of ours past their time limit come back (`lightning.rs`).
+                if let Some(seed) = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes()) {
+                    let dir = self.paths.data();
+                    super::lightning::take_back_due(
+                        &self.state,
+                        &self.books,
+                        &dir,
+                        &seed,
+                        p.endpoint(),
+                    );
+                }
                 safety::poll_legacy_status(&self.state, st.address, p.endpoint());
                 let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
                 cancellable::refresh(

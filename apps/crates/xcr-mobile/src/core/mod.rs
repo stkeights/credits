@@ -40,6 +40,8 @@ pub mod controller;
 pub mod demo;
 /// Your own computer as this phone's node, and the key a computer can earn into.
 pub mod home_node;
+/// Paying a Lightning invoice with XCR through someone who has Lightning.
+pub mod lightning;
 pub mod market;
 pub mod net;
 /// Payments waiting for a connection, sent by the phone itself when it reaches the network.

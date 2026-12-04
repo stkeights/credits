@@ -73,6 +73,8 @@ pub mod cash_links;
 pub mod group_tabs;
 /// Your own computer as this phone's node: adding it from its code, and removing it.
 pub mod home_node;
+/// Paying a Lightning invoice with XCR through someone who has Lightning.
+pub mod lightning;
 /// Metered cheques: a ceiling, cashed for what a signed meter reading says.
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together, "Pledges").

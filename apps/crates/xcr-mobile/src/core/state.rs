@@ -156,6 +156,9 @@ pub struct Snapshot {
     pub watch_key_hex: String,
     /// Your own computer as this phone's node, for the wallet and network it was read for.
     pub home_node: super::home_node::HomeNodeView,
+    /// Lightning invoices paid through someone who has Lightning, for the wallet and network
+    /// they were read for.
+    pub lightning: super::lightning::LightningView,
 
     pub online: bool,
     pub endpoint: String,
@@ -245,6 +248,7 @@ impl Default for Snapshot {
             trade_key_hex: String::new(),
             watch_key_hex: String::new(),
             home_node: Default::default(),
+            lightning: Default::default(),
             online: false,
             endpoint: String::new(),
             epoch: 0,
