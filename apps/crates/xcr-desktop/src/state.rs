@@ -74,13 +74,17 @@ pub struct ShamirUiState {
 
 /// Maps an on-chain [`VaultInfoWire`] response into [`VaultState`].
 pub fn vault_state_from_wire(info: &VaultInfoWire) -> VaultState {
-    let next_id = info
+    // The node says which number the vault gives out next. Withdrawals that were cancelled or
+    // paid out are gone from `pending`, so the list alone would give a number already used; it
+    // is only the floor here, for an answer that carries no number.
+    let after_pending = info
         .pending
         .iter()
         .map(|(id, _, _, _)| *id)
         .max()
         .unwrap_or(0)
         .saturating_add(1);
+    let next_id = info.next_withdrawal_id.max(after_pending);
     VaultState {
         balance: info.balance,
         timelock_ms: info.timelock_ms,
@@ -244,7 +248,17 @@ mod tests {
             now_ms: 1_000_000,
             has_active_guardian: true,
             pending: vec![(4, dest, Amount::from_credits(50).unwrap(), 87_400_000)],
+            next_withdrawal_id: 0,
         };
+        // A vault whose later withdrawals were cancelled: the node's number wins.
+        let cancelled_later = VaultInfoWire {
+            next_withdrawal_id: 9,
+            ..wire.clone()
+        };
+        assert_eq!(
+            vault_state_from_wire(&cancelled_later).next_withdrawal_id,
+            9
+        );
         let vs = vault_state_from_wire(&wire);
         assert_eq!(vs.balance, Amount::from_credits(250).unwrap());
         assert_eq!(vs.timelock_ms, 86_400_000);
