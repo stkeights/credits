@@ -21,6 +21,7 @@ use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S, SUBHEAD};
 use super::widgets::{self, Leading, Tone};
+use crate::core::controller::outbox::OutboxCommand;
 use crate::core::{Command, Controller, Network, Snapshot, now_secs};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
@@ -237,7 +238,7 @@ pub fn show(
         Section::GetPaid => get_paid(ui, pal, snap, ctrl, st),
         Section::SendLater => send_later(ui, pal, snap, ctrl, st),
         Section::PassOn => {
-            pass_on(ui, pal, ctrl, st);
+            pass_on(ui, pal, snap, ctrl, st);
             None
         }
     }
@@ -617,21 +618,32 @@ fn send_later(
         pal.card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             animated_qr(ui, pal, &mut st.qr, code);
-            widgets::kv(ui, pal, "Paying", RichText::new(snap.show(code.amount)).strong());
+            widgets::kv(
+                ui,
+                pal,
+                "Paying",
+                RichText::new(snap.show(code.amount)).strong(),
+            );
             widgets::kv(ui, pal, "To", code.to.short_hex());
             widgets::note(
                 ui,
                 pal,
-                &format!(
-                    "A nearby Credits app can scan these codes and pass it on. Or copy it as {} text messages for a Credits gateway's number.",
-                    code.sms_parts.len()
-                ),
+                "A nearby Credits app can scan these codes and pass it on.",
             );
+            // Say the cost of the text route up front, in numbers (no hidden costs): a signed
+            // payment is about 5.5 KB, which is dozens of messages.
+            widgets::note(ui, pal, &sms_count_text(code.sms_parts.len()));
             ui.horizontal(|ui| {
                 if widgets::pill(ui, pal, "Copy code").clicked() {
                     ui.ctx().copy_text(code.text.clone());
                 }
-                if widgets::pill(ui, pal, "Copy as text messages").clicked() {
+                if widgets::pill(
+                    ui,
+                    pal,
+                    &format!("Copy {} text messages", code.sms_parts.len()),
+                )
+                .clicked()
+                {
                     ui.ctx().copy_text(code.sms_parts.join("\n"));
                     ctrl.send(Command::Offline(OfflineAction::MarkHandedOver {
                         tx_id: code.id,
@@ -688,7 +700,7 @@ fn send_later(
                 .hero(format!("−{}", snap.show(amount)))
                 .address("To", full(to))
                 .line("Network fee", snap.show(Amount::from_bits(MIN_BASE_FEE_BITS)))
-                .warn("Whoever holds the code can send it, once, and only to this address. Until it settles you can cancel it when you're online."),
+                .warn("Whoever holds the code can send it, once, and only to this address. It waits in your Outbox, and this phone sends it by itself when it's back online. Until it settles you can cancel it when you're online."),
             );
             st.relay_amount.clear();
         }
@@ -778,12 +790,24 @@ fn cancel_review(snap: &Snapshot, tx_id: Hash32, amount: Amount) -> Review {
 // Pass on someone else's payment
 // ---------------------------------------------------------------------------------------------
 
-fn pass_on(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State) {
+/// How a code goes by text message to a Credits gateway, said with its real count: how many
+/// messages, that the gateway needs every one, and that the order doesn't matter.
+pub fn sms_count_text(parts: usize) -> String {
+    match parts {
+        0 => String::from("This code is too long to send by text message."),
+        1 => String::from("Or text it to a Credits gateway's number: it fits in 1 text message."),
+        n => format!(
+            "Or text it to a Credits gateway's number: it takes {n} text messages. The gateway needs all {n}, in any order; send them all to the same number."
+        ),
+    }
+}
+
+fn pass_on(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mut State) {
     widgets::callout(
         ui,
         pal,
         Tone::Info,
-        "Someone without a connection gave you a payment code? Pass it on to the network for them. It pays only who it says, you can't change it, and it costs you nothing.",
+        "Someone without a connection gave you a payment code? Pass it on to the network for them. You're only passing it on: it moves none of your money, it pays only who it says, nobody can change it, and it costs you nothing.",
     );
     pal.card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -806,8 +830,20 @@ fn pass_on(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State) {
             Ok(r) => {
                 widgets::ok_line(ui, pal, &r.summary);
                 widgets::ok_line(ui, pal, "Signed in full by the payer");
-                if widgets::success(ui, pal, "Pass it on", true).clicked() {
-                    ctrl.send(Command::Offline(OfflineAction::PassOn {
+                // It always goes through the outbox, so a code is never lost to a bad
+                // connection and the same payment is never kept or sent twice.
+                widgets::note(
+                    ui,
+                    pal,
+                    if snap.online {
+                        "If the network can't be reached, this phone keeps it in your Outbox and sends it by itself later."
+                    } else {
+                        "No connection now. This phone keeps it in your Outbox and sends it by itself when it's back online."
+                    },
+                );
+                let label = if snap.online { "Pass it on" } else { "Keep to send later" };
+                if widgets::success(ui, pal, label, true).clicked() {
+                    ctrl.send(Command::Outbox(OutboxCommand::Keep {
                         code: st.pass_on.trim().to_owned(),
                     }));
                     st.pass_on.clear();
