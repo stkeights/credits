@@ -9,9 +9,10 @@
 //! - every wallet that opens is shown to core ([`Worker::sync_sos`] calls `silent_sos::arm`),
 //!   real or decoy, by the same code at the same moment; only core knows which one has guardians,
 //!   and it sends the alarm in the background, writing nothing and saying nothing;
-//! - setup needs the passcode and the duress PIN and lives only in the real wallet: the decoy's
-//!   seed it opens is held on this thread, never in the snapshot, and forgotten on lock; in the
-//!   decoy every setup request gets core's one refusal, the same a wallet without a decoy gets;
+//! - setup needs the passcode and the duress PIN: the decoy's seed it opens is held on this
+//!   thread, never in the snapshot, and forgotten on lock; in the decoy, setup answers as in a
+//!   real wallet whose only duress PIN is one set in that session, and never reaches the real
+//!   kit ([`Worker::session_decoy_seed`] says why it does not just refuse);
 //! - the kit file is beside the wallet file, always the same size, made for every network
 //!   when the wallet file is made (or, for an older wallet, at its first opening, real or
 //!   decoy alike), so neither its presence nor its date says anything
@@ -196,6 +197,61 @@ impl Worker {
             .ok_or_else(refused)
     }
 
+    /// Inside a decoy session: what [`Self::decoy_seed`] is in a real wallet, for the duress
+    /// PIN set in this session.
+    ///
+    /// Why not refuse everything here? Someone holding the phone can set a duress PIN inside
+    /// the decoy (it lets them, as a real wallet does), then try it in Silent SOS. A real wallet
+    /// with a new duress PIN opens an empty, working setup for it; a refusal would tell them
+    /// this wallet is not the real one (Nielsen's "consistency": the same action gets the same
+    /// answer in both). So the decoy answers as a real wallet whose only duress PIN is the one
+    /// set in this session:
+    ///
+    /// - its passcode and that PIN open the setup, for the wallet that PIN would open; every
+    ///   other pair, including the real passcode and the real duress PIN, gets core's one
+    ///   refusal, as in a wallet whose passcode is the one that opened this session;
+    /// - the setup is the real code with a real key (the session's decoy, made when its PIN was
+    ///   set), so enrolling, the threshold, the courier and the test all work; its kit is kept
+    ///   in the session's throwaway folder ([`Self::settings_kit`]) and goes at lock with the
+    ///   PIN itself; the real kit beside the wallet file is never read or written by it;
+    /// - each try opens the wallet file twice, as core's check does in a real wallet, so the
+    ///   time it takes does not differ either.
+    ///
+    /// What this cannot hide: someone who compares the app's folder before and after sees no kit
+    /// written. That holds for everything a decoy session saves (it writes nothing there), so it
+    /// adds nothing new. Money sent to the courier here is real, and after the lock it is
+    /// reachable only from the session decoy's recovery words, shown when its PIN was set.
+    fn session_decoy_seed(&self, passcode: &str, pin: &str) -> Result<[u8; 32], String> {
+        let refused = || SOS_SETUP_REFUSED.to_owned();
+        let raw = std::fs::read(self.paths.wallet()).map_err(|_| refused())?;
+        let session = self.master_seed().ok_or_else(refused)?;
+        let pins = [self.sealing_pass(pin).ok(), Some(pin.to_owned())];
+        for p in pins.into_iter().flatten() {
+            // As core: the wallet's own slot with the passcode, then the decoy's with the PIN.
+            let Ok(mine) = self.open_with_role(passcode) else {
+                continue;
+            };
+            let _ = xcr_sdk::open_paired_wallet(&raw, &p);
+            if *mine.seed.as_bytes() == session
+                && let Some(decoy) = super::duress::session_decoy(pin)
+            {
+                return Ok(xcr_cli::cli_keys_seed(&decoy));
+            }
+        }
+        Err(refused())
+    }
+
+    /// The kit the SOS settings read and write: in the real wallet, the one beside the wallet
+    /// file that core arms; in a decoy session, one in its throwaway folder for the duress PIN
+    /// set in it ([`Self::session_decoy_seed`]).
+    fn settings_kit(&self) -> PathBuf {
+        if self.paths.decoy_open() {
+            silent_sos::sos_kit_path(&self.paths.data().join("wallet.dat"))
+        } else {
+            self.sos_kit()
+        }
+    }
+
     fn open_decoy(&self) -> Option<[u8; 32]> {
         let me = read(&self.state).address;
         let d = DECOY.lock().unwrap();
@@ -207,15 +263,13 @@ impl Worker {
     pub(super) fn handle_sos(&self, cmd: SosCommand) {
         let Some(seed) = self.seed() else { return };
         match cmd {
-            // Inside the decoy the same work is done and the same refusal given, even for the
-            // real passcode: setup lives only in the real wallet.
             SosCommand::Open { passcode, pin } => {
-                match self
-                    .decoy_seed(&passcode, &pin)
-                    .and_then(|d| match self.paths.decoy_open() {
-                        true => Err(SOS_SETUP_REFUSED.to_owned()),
-                        false => Ok(d),
-                    }) {
+                let opened = if self.paths.decoy_open() {
+                    self.session_decoy_seed(&passcode, &pin)
+                } else {
+                    self.decoy_seed(&passcode, &pin)
+                };
+                match opened {
                     Ok(decoy) => {
                         let me = read(&self.state).address;
                         *DECOY.lock().unwrap() = Some((me, ZeroizingSeed::new(decoy)));
@@ -248,7 +302,7 @@ impl Worker {
     }
 
     fn sos_owner(&self, seed: &[u8; 32], decoy: &[u8; 32], cmd: SosCommand) {
-        let kit = self.sos_kit();
+        let kit = self.settings_kit();
         let ep = self.endpoint();
         match cmd {
             SosCommand::Enrol {
@@ -368,7 +422,7 @@ impl Worker {
         let Some(decoy) = self.open_decoy() else {
             return;
         };
-        let kit = silent_sos::kit(&self.sos_kit(), &decoy);
+        let kit = silent_sos::kit(&self.settings_kit(), &decoy);
         let ep = self.endpoint();
         let courier = courier_balance(&decoy, ep).ok().map(|(_, held)| held);
         let owner = xcr_sdk::pocket_keypair(&decoy).address();

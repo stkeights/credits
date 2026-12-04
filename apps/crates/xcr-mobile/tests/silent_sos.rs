@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Silent SOS through the wallet controller, offline: the settings open only with the passcode
-//! and the duress PIN, in the real wallet; they reach the same decoy the duress PIN opens; and
-//! the decoy answers every attempt exactly as a wallet without a decoy does, writes nothing,
-//! and shows nothing of SOS.
+//! and the duress PIN; in the real wallet they reach the same decoy the duress PIN opens; and
+//! the decoy answers exactly as a real wallet would: without a duress PIN of its own, every
+//! attempt gets the refusal; with one set inside it, an empty, working setup opens for that PIN.
+//! Either way it never touches the app's folder and shows nothing of the real SOS.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,8 +131,8 @@ fn sos_settings_open_only_in_the_real_wallet_and_the_decoy_shows_nothing() {
     assert!(!s.sos.open && s.sos.decoy.is_none());
     let before = files(&dir);
 
-    // The decoy: nothing of SOS shows, every attempt gets the refusal a wallet without a
-    // decoy gets, and nothing in the app's folder changes.
+    // The decoy: nothing of SOS shows, and without a duress PIN of its own every attempt gets
+    // the refusal a wallet without a decoy gets.
     ctrl.send(Command::Unlock {
         passcode: PIN.into(),
     });
@@ -148,8 +149,97 @@ fn sos_settings_open_only_in_the_real_wallet_and_the_decoy_shows_nothing() {
         assert_eq!(toast(&s), refusal, "{pass} {pin}");
         assert!(!s.sos.open);
     }
+
+    // A duress PIN set inside the decoy: the setup opens for it, empty and working, as it does
+    // in a real wallet that has just set one.
+    const FAKE_PIN: &str = "246802";
+    ctrl.send(Command::Safety(SafetyCommand::SetDuressPin {
+        passcode: PIN.into(),
+        pin: FAKE_PIN.into(),
+        decoy_words: String::new(),
+    }));
+    let s = wait(&ctrl, "duress in the decoy", |s| s.safety.duress_on);
+    let (fake_short, _) = s.safety.new_decoy.clone().unwrap();
+    assert_ne!(fake_short, decoy_short);
+    // A second one is refused, as in a real wallet.
+    let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
+    ctrl.send(Command::Safety(SafetyCommand::SetDuressPin {
+        passcode: PIN.into(),
+        pin: "975310".into(),
+        decoy_words: String::new(),
+    }));
+    let s = wait(&ctrl, "second pin", |s| {
+        s.toast.as_ref().is_some_and(|t| Some(t.2) != last)
+    });
+    assert!(toast(&s).contains("already set"), "{}", toast(&s));
+
+    // Every pair but this wallet's passcode and its own PIN still gets the refusal, the real
+    // passcode and the real duress PIN included.
+    for (pass, pin) in [
+        (PASSCODE, PIN),
+        (PASSCODE, FAKE_PIN),
+        (PIN, PIN),
+        (FAKE_PIN, PIN),
+    ] {
+        let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
+        ctrl.send(open(pass, pin));
+        let s = wait(&ctrl, "decoy refusal", |s| {
+            s.toast.as_ref().is_some_and(|t| Some(t.2) != last)
+        });
+        assert_eq!(toast(&s), refusal, "{pass} {pin}");
+        assert!(!s.sos.open);
+    }
+    ctrl.send(open(PIN, FAKE_PIN));
+    let s = wait(&ctrl, "decoy's own setup", |s| s.sos.open);
+    assert_eq!(s.sos.decoy.unwrap().short_hex(), fake_short);
+    assert!(s.sos.guardians.is_empty());
+    // It answers a setting as the real one does (here offline, before any guardian).
+    let threshold = xcr_types::Amount::from_credits(5).unwrap();
+    let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
+    ctrl.send(sos(SosCommand::Threshold(threshold)));
+    let s = wait(&ctrl, "threshold", |s| {
+        s.toast.as_ref().is_some_and(|t| Some(t.2) != last)
+    });
+    let decoy_answer = toast(&s);
+    assert!(s.sos.open);
+    assert_eq!(
+        files(&dir),
+        before,
+        "the decoy's setup wrote to the app's folder"
+    );
+
     ctrl.send(Command::Lock);
     wait(&ctrl, "lock", |s| s.locked);
     assert_eq!(files(&dir), before, "the decoy changed the app's folder");
+
+    // The PIN set in the decoy went with it.
+    ctrl.send(Command::Unlock {
+        passcode: PIN.into(),
+    });
+    wait(&ctrl, "decoy again", |s| s.ready());
+    let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
+    ctrl.send(open(PIN, FAKE_PIN));
+    let s = wait(&ctrl, "forgotten", |s| {
+        s.toast.as_ref().is_some_and(|t| Some(t.2) != last)
+    });
+    assert_eq!(toast(&s), refusal);
+    ctrl.send(Command::Lock);
+    wait(&ctrl, "lock", |s| s.locked);
+
+    // The real wallet's setup is as it was, and answers the same setting the same way.
+    ctrl.send(Command::Unlock {
+        passcode: PASSCODE.into(),
+    });
+    wait(&ctrl, "real", |s| s.ready());
+    ctrl.send(open(PASSCODE, PIN));
+    let s = wait(&ctrl, "real setup", |s| s.sos.open);
+    assert_eq!(s.sos.decoy.unwrap().short_hex(), decoy_short);
+    assert!(s.sos.guardians.is_empty());
+    let last = s.toast.as_ref().map(|t| t.2);
+    ctrl.send(sos(SosCommand::Threshold(threshold)));
+    let s = wait(&ctrl, "real threshold", |s| {
+        s.toast.as_ref().is_some_and(|t| Some(t.2) != last)
+    });
+    assert_eq!(toast(&s), decoy_answer);
     let _ = std::fs::remove_dir_all(&dir);
 }

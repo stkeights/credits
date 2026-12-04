@@ -161,6 +161,7 @@ pub(crate) fn alert(state: &Shared, kind: &str, amount: Amount) {
 impl Worker {
     /// Starts or ends the decoy session for what just opened, and loads its notebook.
     pub(crate) fn begin_session(&self, role: SlotRole) {
+        super::duress::forget_session_decoy();
         if role.is_decoy() {
             self.paths.begin_decoy();
         } else {
@@ -180,6 +181,7 @@ impl Worker {
 
     /// On lock: ends a decoy session and puts the real wallet's view back.
     pub(crate) fn end_session(&self) {
+        super::duress::forget_session_decoy();
         let was_decoy = self.paths.end_decoy();
         mutate(&self.state, |st| {
             st.safety = SafetyView::default();

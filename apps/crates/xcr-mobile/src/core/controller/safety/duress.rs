@@ -9,9 +9,44 @@ use xcr_sdk::{
     is_paired_wallet_bytes, open_paired_wallet, reseal_slot, seal_paired_wallet,
 };
 
+use std::sync::Mutex;
+
+use xcr_sdk::ZeroizingSeed;
+
 use crate::core::controller::{Worker, mutate, read};
 use crate::core::secure::{DEVICE_KEY, device_key, wallet_passphrase};
 use crate::core::storage::write_atomic;
+
+const ALREADY_SET: &str = "A duress PIN is already set. Turn it off first to change it.";
+
+/// A duress PIN "set" inside a decoy session: the decoy can't hold a second decoy, so the PIN
+/// and the wallet it would open live in memory until the session locks. Kept so that what a
+/// real wallet does with its duress PIN (refuse a second one, open the Silent SOS setup) the
+/// decoy does with this one. The PIN is kept only as a hash.
+struct SessionDecoy {
+    pin: [u8; 32],
+    master: ZeroizingSeed,
+}
+
+static SESSION_DECOY: Mutex<Option<SessionDecoy>> = Mutex::new(None);
+
+fn pin_hash(pin: &str) -> [u8; 32] {
+    xcr_crypto::domain_hash("XCR.MOBILE.SESSION_DURESS_PIN.V1", &[pin.as_bytes()]).0
+}
+
+/// Forgets the duress PIN set inside a decoy session. On lock, and when any wallet opens.
+pub(crate) fn forget_session_decoy() {
+    *SESSION_DECOY.lock().unwrap() = None;
+}
+
+/// The master seed of the decoy that `pin` opens in this decoy session, if `pin` is the duress
+/// PIN set in it.
+pub(crate) fn session_decoy(pin: &str) -> Option<[u8; 32]> {
+    let held = SESSION_DECOY.lock().unwrap();
+    held.as_ref()
+        .filter(|d| d.pin == pin_hash(pin))
+        .map(|d| *d.master.as_bytes())
+}
 
 impl Worker {
     /// Opens the wallet file with the passcode, bound to this device's key if it is, and says
@@ -104,6 +139,7 @@ impl Worker {
         };
         match res {
             Ok(()) => {
+                forget_session_decoy();
                 mutate(&self.state, |st| {
                     st.safety.duress_on = false;
                     st.safety.new_decoy = None;
@@ -139,12 +175,23 @@ impl Worker {
         }
         if self.paths.decoy_open() {
             // The decoy can't hold a second decoy: it looks the same, but lasts only until it
-            // locks (docs/GETTING_STARTED.md, "Duress PIN").
+            // locks (docs/GETTING_STARTED.md, "Duress PIN"). Like a real wallet, it refuses a
+            // second PIN while one is set.
             self.check_passcode(passcode)?;
-            return match words {
-                Some(w) => decode_mnemonic_24(w).map_err(|e| format!("Decoy recovery words: {e}")),
-                None => Ok(xcr_sdk::new_master_seed()),
+            if SESSION_DECOY.lock().unwrap().is_some() {
+                return Err(ALREADY_SET.into());
+            }
+            let master = match words {
+                Some(w) => {
+                    decode_mnemonic_24(w).map_err(|e| format!("Decoy recovery words: {e}"))?
+                }
+                None => xcr_sdk::new_master_seed(),
             };
+            *SESSION_DECOY.lock().unwrap() = Some(SessionDecoy {
+                pin: pin_hash(pin),
+                master: ZeroizingSeed::new(master),
+            });
+            return Ok(master);
         }
         // After a biometric unlock the app can't tell a duress PIN is set; don't replace it.
         if self
@@ -152,7 +199,7 @@ impl Worker {
             .is_ok_and(|o| o.role == SlotRole::Guarded)
         {
             mutate(&self.state, |st| st.safety.duress_on = true);
-            return Err("A duress PIN is already set. Turn it off first to change it.".into());
+            return Err(ALREADY_SET.into());
         }
         let pass = self.sealing_pass(passcode)?;
         let pin_pass = self.sealing_pass(pin)?;
