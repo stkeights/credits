@@ -355,6 +355,16 @@ impl Worker {
         let _ = self.poke.send(());
     }
 
+    /// [`Self::ok`], with the snackbar offering to undo it at once. Loss aversion: the moment
+    /// right after an action is when a mistake is noticed, so the way back is offered there
+    /// (it also stays where the feature lists it).
+    fn ok_with_undo(&self, msg: impl Into<String>, undo: crate::core::Undo) {
+        self.ok(msg);
+        mutate(&self.state, |st| {
+            st.undo = st.toast.as_ref().map(|t| (t.2, undo));
+        });
+    }
+
     /// The unlocked wallet's master seed: what its wallet files hold. Keys come from
     /// [`Self::seed`].
     fn master_seed(&self) -> Option<[u8; 32]> {

@@ -155,11 +155,14 @@ impl Worker {
             (None, _) => String::new(),
         };
         let shown = read(&self.state).show(o.send.amount);
-        self.ok(format!(
-            "Your scam shield sent {shown} with a cancel window because {}. You can cancel it for {} under Pending payments.{told}",
-            o.reason.explain(),
-            window_label(o.window_secs)
-        ));
+        self.ok_with_undo(
+            format!(
+                "Your scam shield sent {shown} with a cancel window because {}. You can cancel it for {}: Undo here, or under Pending payments on Pay.{told}",
+                o.reason.explain(),
+                window_label(o.window_secs)
+            ),
+            crate::core::Undo::CancelSend(o.send.send_id),
+        );
         refresh(&self.state, &self.paths.data(), seed, None);
     }
 

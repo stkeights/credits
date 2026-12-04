@@ -69,7 +69,10 @@ impl Worker {
                     "Send this to the people you paid. Your balance in the group clears when each of them confirms it on their phone.",
                     &all,
                 )));
-                self.ok(format!("Paid {}.", st.show(total)));
+                self.ok(format!(
+                    "Paid {}. Send them the code shown with the group; your share clears as each confirms.",
+                    st.show(total)
+                ));
             }
             Err(e) => self.fail(plain_refusal(&e)),
         }

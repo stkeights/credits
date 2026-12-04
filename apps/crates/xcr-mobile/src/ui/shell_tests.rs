@@ -221,3 +221,53 @@ fn pasting_decides_between_credits_and_other_chains() {
     app.go_back(&snap);
     assert_eq!(app.route(), None);
 }
+
+#[test]
+fn a_toast_with_an_undo_offers_it_and_stays_long_enough_to_use() {
+    let at = Instant::now();
+    let text =
+        "Sent 25.00 XCR. You can cancel it for 1 h: Undo here, or under Pending payments on Pay.";
+    let snap = crate::core::Snapshot {
+        toast: Some((text.into(), true, at)),
+        undo: Some((
+            at,
+            crate::core::Undo::CancelSend(xcr_types::Hash32([7; 32])),
+        )),
+        ..demo_snapshot(Appearance::Light)
+    };
+    let ctx = egui::Context::default();
+    let mut h = harness(MobileApp::new(&ctx, Controller::offline(snap)));
+    h.run_steps(2);
+    assert!(h.query_by_label("Undo").is_some(), "no Undo on the toast");
+    // Long enough to read and to reach: more than the plain 4 s, never forever.
+    let d = super::chrome::toast_duration(text, true);
+    assert!(
+        d >= Duration::from_secs(8) && d <= Duration::from_secs(12),
+        "{d:?}"
+    );
+    assert_eq!(
+        super::chrome::toast_duration("Copied", false),
+        Duration::from_secs(4)
+    );
+}
+
+#[test]
+fn a_toast_without_an_undo_has_no_action() {
+    let snap = crate::core::Snapshot {
+        toast: Some((
+            "Claimed 5.00 XCR. It's in your wallet now.".into(),
+            true,
+            Instant::now(),
+        )),
+        // An undo that belongs to an earlier toast is not offered on this one.
+        undo: Some((
+            Instant::now() - Duration::from_secs(1),
+            crate::core::Undo::CancelCheque(xcr_types::Hash32([8; 32])),
+        )),
+        ..demo_snapshot(Appearance::Light)
+    };
+    let ctx = egui::Context::default();
+    let mut h = harness(MobileApp::new(&ctx, Controller::offline(snap)));
+    h.run_steps(2);
+    assert!(h.query_by_label("Undo").is_none());
+}

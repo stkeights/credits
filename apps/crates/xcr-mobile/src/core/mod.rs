@@ -20,7 +20,7 @@ pub use net::Network;
 pub use scan::{Camera, CameraEvents, FrameSink, GrayFrame, Scanner, StillCamera};
 pub use secure::{Biometric, MemoryStore, Protection, SecureError, SecureStore};
 pub use state::{
-    Activity, Appearance, LegacyView, ShamirCombineOutcome, ShamirView, Snapshot, WalletMove,
+    Activity, Appearance, LegacyView, ShamirCombineOutcome, ShamirView, Snapshot, Undo, WalletMove,
 };
 pub use xcr_sdk::{BestPriceQuote, SwapVenue};
 pub use xcr_sdk::{ParsedRecipient, Recipient, RecipientError, parse_recipient};

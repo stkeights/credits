@@ -10,7 +10,9 @@ use xcr_ui::{Icon, IconStyle, StatusChip, TextRole, Toast, Tone, Weight, space};
 use super::nav::{Go, Route, Tab};
 use super::theme::Palette;
 use super::{MobileApp, sheet, theme};
-use crate::core::{Command, Snapshot};
+use crate::core::controller::cancellable::CancellableCommand;
+use crate::core::controller::metered::MeteredCommand;
+use crate::core::{Command, Snapshot, Undo};
 use crate::runner::{Haptic, Insets};
 
 /// Height of the bottom bar, above the home indicator.
@@ -181,16 +183,18 @@ impl MobileApp {
         insets: Insets,
     ) {
         let busy = snap.busy.as_deref();
-        let secs = Toast::DURATION as u64;
+        let undo_for =
+            |at: &std::time::Instant| snap.undo.filter(|(when, _)| when == at).map(|(_, u)| u);
         let toast = snap
             .toast
             .as_ref()
-            .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(secs));
+            .filter(|(t, _, at)| at.elapsed() < toast_duration(t, undo_for(at).is_some()));
         if busy.is_none() && toast.is_none() {
             return;
         }
-        if let Some((_, _, at)) = toast {
-            ctx.request_repaint_after(Duration::from_secs(secs).saturating_sub(at.elapsed()));
+        if let Some((t, _, at)) = toast {
+            let left = toast_duration(t, undo_for(at).is_some()).saturating_sub(at.elapsed());
+            ctx.request_repaint_after(left);
         }
         let above = if snap.ready() && self.route().is_none() {
             TAB_BAR_HEIGHT + space::SM
@@ -231,15 +235,24 @@ impl MobileApp {
                                 });
                             });
                     }
-                    (None, Some((t, _, _))) => {
-                        let acted = Toast::new(t).show(ui, &theme);
-                        let tapped = ui
-                            .interact(ui.min_rect(), Id::new("toast-tap"), Sense::click())
-                            .clicked();
-                        if acted || tapped {
-                            self.ctrl.send(Command::DismissToast);
+                    (None, Some((t, _, at))) => match undo_for(at) {
+                        // Undo right where the result is read (DESIGN.md §6 snackbar).
+                        Some(u) => {
+                            if Toast::new(t).action("Undo").show(ui, &theme) {
+                                self.ctrl.send(undo_command(u));
+                                self.ctrl.send(Command::DismissToast);
+                            }
                         }
-                    }
+                        None => {
+                            let _ = Toast::new(t).show(ui, &theme);
+                            let tapped = ui
+                                .interact(ui.min_rect(), Id::new("toast-tap"), Sense::click())
+                                .clicked();
+                            if tapped {
+                                self.ctrl.send(Command::DismissToast);
+                            }
+                        }
+                    },
                     (None, None) => {}
                 }
             });
@@ -269,6 +282,25 @@ impl MobileApp {
         if out.close {
             self.review = None;
         }
+    }
+}
+
+/// How long a toast stays: long enough to read at an unhurried pace (about 180 words a minute,
+/// plus a second to notice it), never less than the kit's 4 s, and at least 8 s when it offers
+/// Undo, which also needs time to decide and reach (WCAG 2.2.1, enough time; Material's
+/// snackbar guidance gives actions longer). Capped, so a toast never outstays the screen.
+pub(super) fn toast_duration(text: &str, undo: bool) -> Duration {
+    let words = text.split_whitespace().count() as f32;
+    let reading = words / 3.0 + 1.0;
+    let floor = if undo { 8.0 } else { Toast::DURATION };
+    Duration::from_secs_f32(reading.clamp(floor, 12.0))
+}
+
+/// The command a toast's Undo sends.
+fn undo_command(u: Undo) -> Command {
+    match u {
+        Undo::CancelSend(id) => Command::Cancellable(CancellableCommand::Cancel(id)),
+        Undo::CancelCheque(id) => Command::Metered(MeteredCommand::Cancel(id)),
     }
 }
 

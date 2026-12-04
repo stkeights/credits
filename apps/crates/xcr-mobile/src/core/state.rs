@@ -128,6 +128,8 @@ pub struct Snapshot {
     /// A command is running in the background; the UI disables actions that would race it.
     pub busy: Option<String>,
     pub toast: Option<(String, bool, Instant)>,
+    /// What the snackbar's one action undoes, and the toast (by its time) it belongs to.
+    pub undo: Option<(Instant, Undo)>,
     pub activity: VecDeque<Activity>,
 
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices.
@@ -204,6 +206,7 @@ impl Default for Snapshot {
             last_sync: None,
             busy: None,
             toast: None,
+            undo: None,
             activity: VecDeque::new(),
             payments: Default::default(),
             merchant: Default::default(),
@@ -277,6 +280,17 @@ impl Snapshot {
         let me = self.address;
         self.market.orders.iter().filter(move |o| o.maker == me)
     }
+}
+
+/// An action a toast can undo at once, from the snackbar (`docs/DESIGN.md` §6: "with Undo where
+/// an undo exists"). Each one only brings the person's own money back or closes what they just
+/// opened, so it needs no review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undo {
+    /// Cancels a payment still in its cancel window.
+    CancelSend(Hash32),
+    /// Cancels a metered cheque before anyone cashes it.
+    CancelCheque(Hash32),
 }
 
 /// Light, dark, or follow the phone (the default, as both Apple and Google recommend).

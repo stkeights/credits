@@ -142,10 +142,13 @@ impl Worker {
                                 );
                             });
                             let shown = read(&self.state).show(amount);
-                            self.ok(format!(
-                                "Sent {shown}. You can cancel it for {} under Pending.",
-                                window_label(window_secs)
-                            ));
+                            self.ok_with_undo(
+                                format!(
+                                    "Sent {shown}. You can cancel it for {}: Undo here, or under Pending payments on Pay.",
+                                    window_label(window_secs)
+                                ),
+                                crate::core::Undo::CancelSend(signed.send_id),
+                            );
                         }
                         Err(why) => return self.fail(why),
                     },

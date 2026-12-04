@@ -15,7 +15,9 @@ use xcr_cli::community::{is_on_chain, receipt_result};
 use xcr_cli::{MeterBook, cli_resolve_pocket_address};
 use xcr_net::{NodeRpcRequest, rpc_call};
 use xcr_sdk::text_parts::{QR_PART_CHARS, split_into_parts};
-use xcr_sdk::{MeterReading, MeteredCheck, sign_metered_cancel, sign_metered_cash};
+use xcr_sdk::{
+    MeterReading, MeteredCheck, format_utc_minute, sign_metered_cancel, sign_metered_cash,
+};
 use xcr_types::{Address, Amount, Hash32};
 
 use super::{Worker, mutate, network_error, now_secs, read};
@@ -297,7 +299,15 @@ impl Worker {
                             s.metered.shown =
                                 Some(ShownCode::new(check.check_id, None, check.to_uri()));
                         });
-                        self.ok("Cheque written. Pass it to the payee.");
+                        // What happens next and when, and the way back (Undo, or Cancel on
+                        // the cheque until it is cashed).
+                        self.ok_with_undo(
+                            format!(
+                                "Cheque written. Pass it to the payee. Nothing is paid until they cash it, once, by {}.",
+                                format_utc_minute(expiry)
+                            ),
+                            crate::core::Undo::CancelCheque(check.check_id),
+                        );
                         self.refresh_metered(&seed);
                     }
                     Err(e) => self.fail(sentence(&e)),
@@ -403,7 +413,7 @@ impl Worker {
                             s.metered.cashed = Some((check.check_id, paid));
                             s.metered.looked = Some((check.check_id, true));
                         });
-                        self.ok(format!("Cashed {}", shown(paid)));
+                        self.ok(format!("Cashed {}. It's in your wallet now.", shown(paid)));
                     }
                     Err(e) => self.fail(cash_refusal(&e)),
                 }

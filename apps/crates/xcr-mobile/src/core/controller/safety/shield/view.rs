@@ -383,7 +383,7 @@ pub(in crate::core::controller) fn poll(
         if report.new_undo_requests > 0 {
             toast(
                 s,
-                "Your co-pilot asks you to cancel a payment. Look under Pending payments.",
+                "Your co-pilot asks you to cancel a payment. See Pending payments on Pay, or Things that need you on Home.",
                 false,
             );
         } else if report.new_note_memos > 0 && s.shield.watched_open().next().is_some() {
