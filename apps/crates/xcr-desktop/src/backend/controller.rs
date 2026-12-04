@@ -101,6 +101,8 @@ impl DesktopController {
         cleanup_old_binary_on_startup();
         let app_dir = default_app_data_dir();
         let _ = fs::create_dir_all(&app_dir);
+        // After an update, the command line tool beside the app becomes this release's too.
+        crate::bundled_cli::refresh_in_background(app_dir.clone());
 
         let unlocked_seed: Arc<Mutex<Option<UnlockedSeed>>> = Arc::new(Mutex::new(None));
         let (cmd_tx, cmd_rx) = mpsc::channel::<UserCommand>();

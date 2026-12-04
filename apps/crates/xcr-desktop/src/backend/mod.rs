@@ -152,7 +152,7 @@ pub use xcr_sdk::UnlockedSeed;
 
 pub(crate) use app_wide::{AppWide, app_wide_now};
 pub use command::UserCommand;
-pub use controller::DesktopController;
+pub use controller::{DesktopController, default_app_data_dir};
 pub use display::{
     coarse_span, format_vault_remaining, mainnet_opens_in, mainnet_opens_text,
     mask_figures_in_line, vault_unlock_progress,

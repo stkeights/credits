@@ -45,6 +45,7 @@
 
 mod atomic_swap;
 mod backend;
+mod bundled_cli;
 mod bundles;
 mod cancellable_ui;
 mod converting_pay;
@@ -138,14 +139,24 @@ impl eframe::App for CreditsDesktopApp {
     }
 }
 
-/// Runs the native `eframe` Credits Desktop application (or prints `--version`).
+/// Runs the native `eframe` Credits Desktop application, or one of its window-less commands:
+/// `--version`, and `--install-cli [--replace]`, which puts the command line tool `xcr-cli` this
+/// release carries beside the app ([`bundled_cli`]) and exits with its status.
 pub fn run_desktop_main() -> eframe::Result<()> {
-    if std::env::args()
-        .skip(1)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .iter()
         .any(|a| matches!(a.as_str(), "--version" | "-V" | "version"))
     {
         println!("xcr-desktop {APP_FULL_VERSION}");
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--install-cli") {
+        let replace = args.iter().any(|a| a == "--replace");
+        std::process::exit(bundled_cli::install_command(
+            &backend::default_app_data_dir(),
+            replace,
+        ));
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
