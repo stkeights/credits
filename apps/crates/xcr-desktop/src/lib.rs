@@ -821,8 +821,12 @@ mod glyph_tests {
             ("1-RTT", true),
             ("wgpu", true),
             ("escrow refunded", true),
+            ("on-chain", true),
+            ("on chain", true),
+            ("onchain", true),
+            ("escrow", true),
         ];
-        let allowed: [(&str, &str, &str); 8] = [
+        let allowed: [(&str, &str, &str); 10] = [
             ("state.rs", "epoch", "its test checks the word is gone"),
             ("backend/mask_tests.rs", "epoch", "a test line"),
             (
@@ -844,6 +848,17 @@ mod glyph_tests {
                 "backend/trade_words.rs",
                 "escrow refunded",
                 "the node's receipts its tests read",
+            ),
+            (
+                "backend/trade_words.rs",
+                "escrow",
+                "the node's receipts and reasons it reads and its tests check, never shown",
+            ),
+            (
+                "nav.rs",
+                "escrow",
+                "a search keyword, matched and never drawn: someone who types the word they \
+                 know finds Held payments",
             ),
             (
                 "gpu_wgpu.rs",
