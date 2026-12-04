@@ -25,7 +25,7 @@ pub use view::{
     Registered, ShieldView, ShieldedRow, WardRow, WatchedRow, is_protocol_note, plain_refusal,
     shield_book_path,
 };
-pub(in crate::core::controller) use view::{keep_note, notes_stub, poll, refresh};
+pub(in crate::core::controller) use view::{keep_note, notes_log, notes_stub, poll, refresh};
 
 /// What the shield and co-pilot screens ask for. Amounts are parsed by the UI.
 #[derive(Debug)]
@@ -126,6 +126,8 @@ impl Worker {
                 }
             }
         }
+        // And which wallet core's Silent SOS watches (`sos.rs`).
+        self.sync_sos();
     }
 
     /// After the shield sent a payment with a cancel window instead of at once.

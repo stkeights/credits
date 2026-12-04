@@ -166,6 +166,9 @@ pub struct Snapshot {
     pub shield: super::controller::safety::shield::ShieldView,
     /// Estate cards being handed over or brought together. Never saved.
     pub estate: super::controller::safety::estate::EstateView,
+    /// Silent SOS: the owner's guardians (while opened with the duress PIN) and the people this
+    /// wallet guards.
+    pub sos: super::controller::safety::sos::SosView,
 }
 
 impl Default for Snapshot {
@@ -220,6 +223,7 @@ impl Default for Snapshot {
             trade_keys: Default::default(),
             shield: Default::default(),
             estate: Default::default(),
+            sos: Default::default(),
         }
     }
 }

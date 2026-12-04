@@ -89,6 +89,7 @@ const PREFIXES: &[&str] = &[
     "xcrundo1_",
     "xcrcopilot1_",
     "xcrestate1_",
+    "xcrsos1_",
     "lightning:",
     "lnbc",
     "https://",
@@ -661,6 +662,17 @@ fn every_scannable_code_reader_survives_hostile_text() {
         (
             "read_estate_cards",
             reader(xcr_sdk::estate_seal::read_estate_cards),
+        ),
+        (
+            "GuardianPack::open",
+            reader(|t| {
+                let me = xcr_sdk::stealth_keypair(&[0x51; 32]);
+                xcr_sdk::silent_sos::GuardianPack::open(t, &me).is_ok()
+            }),
+        ),
+        (
+            "is_protocol_note",
+            reader(xcr_mobile::core::controller::safety::shield::is_protocol_note),
         ),
         (
             "parse_copilot_key_code",

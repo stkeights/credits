@@ -65,6 +65,7 @@ pub(crate) fn reset_network_scoped_state(
     st.cancellable = Default::default();
     st.shield = Default::default();
     st.estate = Default::default();
+    st.sos = Default::default();
     st.safety.alerts.clear();
     st.safety.unseen = 0;
     st.safety.send_envelope = None;
@@ -127,6 +128,7 @@ pub(crate) fn clear_wallet_view(st: &mut Snapshot) {
     st.cancellable = fresh.cancellable;
     st.shield = fresh.shield;
     st.estate = fresh.estate;
+    st.sos = fresh.sos;
     st.last_sync = None;
     // A decoy made on this phone was never "backed up" here; don't nag about it.
     st.backup_confirmed = true;

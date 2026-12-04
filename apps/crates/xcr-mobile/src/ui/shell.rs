@@ -47,6 +47,7 @@ impl MobileApp {
             self.backup.scrub_secrets();
             self.external.scrub_secrets();
             self.payments.scrub_secrets();
+            self.safety.scrub_secrets();
         }
         self.external.forward_notice(&self.ctrl);
         // Estate cards are kept only while their screen shows them.

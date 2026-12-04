@@ -273,6 +273,8 @@ impl Poller {
             return;
         };
         safety::shield::poll(&self.state, &self.paths.data(), &seed, p.endpoint());
+        // The same for every wallet: one that guards nobody asks the network nothing.
+        safety::sos::poll(&self.state, &self.paths.data(), &seed, p.endpoint());
     }
 
     /// Finds and claims incoming private (stealth) payments.

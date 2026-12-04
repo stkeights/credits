@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Silent SOS (`xcr_cli::silent_sos`), the owner's side: guardians who are quietly told when
+//! money leaves the decoy wallet the duress PIN opens, and who can cancel a forced Safety Vault
+//! withdrawal with cancellations the owner signed in advance.
+//!
+//! **Nothing in the decoy may show that SOS exists.** So:
+//!
+//! - every wallet that opens is shown to core ([`Worker::sync_sos`] calls `silent_sos::arm`),
+//!   real or decoy, by the same code at the same moment; only core knows which one has guardians,
+//!   and it sends the alarm in the background, writing nothing and saying nothing;
+//! - setup needs the passcode and the duress PIN and lives only in the real wallet: the decoy's
+//!   seed it opens is held on this thread, never in the snapshot, and forgotten on lock; in the
+//!   decoy every setup request gets core's one refusal, the same a wallet without a decoy gets;
+//! - the kit file is beside the wallet file, always the same size, made for every wallet the
+//!   first time it opens, so its presence says nothing.
+//!
+//! The guardian's side is in `sos/guard.rs`.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use xcr_cli::silent_sos::{
+    self, SOS_SETUP_REFUSED, courier_balance, decoy_seed_for_setup, enrol_guardian, fund_courier,
+    next_withdrawal_number, remove_guardian, send_drill, set_transfer_threshold, sos_cost,
+    sweep_courier,
+};
+use xcr_cli::vault_and_legacy_cli::fetch_vault_state;
+use xcr_sdk::{ZeroizingSeed, network_seed, open_paired_wallet};
+use xcr_types::{Address, Amount};
+
+use crate::core::controller::{Worker, mutate, now_secs, read};
+
+/// The guardian's side, the poller's pass and the view.
+mod guard;
+pub(in crate::core::controller) use guard::poll;
+pub use guard::{AlertRow, GuardianRow, SosView, WardRow, alert_text};
+
+/// What the SOS screens ask for.
+pub enum SosCommand {
+    /// Owner: opens the SOS settings with the passcode and the duress PIN.
+    Open {
+        passcode: String,
+        pin: String,
+    },
+    /// Owner: closes them, forgetting the decoy's key.
+    Close,
+    /// Owner: enrols a guardian (their private address or @handle) and makes their pack.
+    Enrol {
+        to: String,
+        name: String,
+        my_name: String,
+        tickets: u16,
+    },
+    /// Owner: the pack was handed over.
+    DismissPack,
+    Remove(String),
+    /// Owner: payments under the duress PIN of at least this much raise the alarm.
+    Threshold(Amount),
+    /// Owner: fills the courier that pays for alarms, from this wallet.
+    Fund(Amount),
+    /// Owner: brings what is left in the courier back to this wallet.
+    Sweep,
+    /// Owner: sends every guardian a test.
+    Drill,
+    /// Guardian: takes in a pack someone sent.
+    AddWard {
+        code: String,
+        name: String,
+    },
+    RemoveWard(String),
+    /// Guardian: how long to hold a cancellation back after an SOS.
+    SetDelay(u64),
+    /// Re-reads both sides; the owner's courier from the network.
+    Refresh,
+}
+
+impl std::fmt::Debug for SosCommand {
+    // Passcodes, PINs and packs never reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open { .. } => "Open",
+            Self::Close => "Close",
+            Self::Enrol { .. } => "Enrol",
+            Self::DismissPack => "DismissPack",
+            Self::Remove(_) => "Remove",
+            Self::Threshold(_) => "Threshold",
+            Self::Fund(_) => "Fund",
+            Self::Sweep => "Sweep",
+            Self::Drill => "Drill",
+            Self::AddWard { .. } => "AddWard",
+            Self::RemoveWard(_) => "RemoveWard",
+            Self::SetDelay(_) => "SetDelay",
+            Self::Refresh => "Refresh",
+        })
+    }
+}
+
+impl SosCommand {
+    pub fn busy_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Open { .. } => Some("Checking…"),
+            Self::Enrol { .. } => Some("Signing cancellations…"),
+            Self::Fund(_) | Self::Sweep => Some("Sending…"),
+            Self::Drill => Some("Sending a test…"),
+            Self::AddWard { .. } => Some("Opening the pack…"),
+            _ => None,
+        }
+    }
+}
+
+/// The decoy's seed while the owner has SOS settings open, and the real wallet it belongs to.
+/// Held on the command thread only.
+static DECOY: Mutex<Option<(Address, ZeroizingSeed)>> = Mutex::new(None);
+
+/// What `silent_sos::arm` was last told: the wallet and the kit file.
+static ARMED: Mutex<Option<(Address, PathBuf)>> = Mutex::new(None);
+
+impl Worker {
+    /// The kit file of this wallet file on the network in use: beside the wallet file, so the
+    /// real wallet and the decoy find the same one.
+    fn sos_kit(&self) -> PathBuf {
+        let profile = read(&self.state).network.profile();
+        xcr_cli::sidecar_path_for_network(&self.paths.wallet(), profile, "sos")
+    }
+
+    /// Tells core which wallet is open, after every command: unlocking (real or decoy),
+    /// switching network and locking all change it. Done the same way for every wallet.
+    pub(in crate::core::controller) fn sync_sos(&self) {
+        let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
+        let mut armed = ARMED.lock().unwrap();
+        match seed {
+            Some(seed) => {
+                let me = xcr_sdk::pocket_keypair(&seed).address();
+                let kit = self.sos_kit();
+                if armed.as_ref() != Some(&(me, kit.clone())) {
+                    silent_sos::arm(&kit, &seed);
+                    *armed = Some((me, kit));
+                    // A different wallet or network: the decoy key of another is no use.
+                    let mut d = DECOY.lock().unwrap();
+                    if d.as_ref().is_some_and(|(a, _)| *a != me) {
+                        *d = None;
+                    }
+                    drop(d);
+                    guard::refresh(&self.state, &self.paths.data(), &seed);
+                }
+            }
+            None => {
+                if armed.take().is_some() {
+                    silent_sos::disarm();
+                    *DECOY.lock().unwrap() = None;
+                    mutate(&self.state, |st| st.sos = SosView::default());
+                }
+            }
+        }
+    }
+
+    /// The decoy's seed on this network, if `passcode` opens this wallet and `pin` its decoy.
+    /// Every failure is core's one refusal.
+    fn decoy_seed(&self, passcode: &str, pin: &str) -> Result<[u8; 32], String> {
+        let refused = || SOS_SETUP_REFUSED.to_owned();
+        let path = self.paths.wallet();
+        let pass = self.sealing_pass(passcode).map_err(|_| refused())?;
+        // A decoy added before the wallet was bound to this phone opens with the PIN alone.
+        let pins = [self.sealing_pass(pin).ok(), Some(pin.to_owned())];
+        for p in pins.into_iter().flatten() {
+            // Core checks the roles of both slots; the seed is then made for this network,
+            // as the decoy's own session makes it (core's answer is for its own network).
+            if decoy_seed_for_setup(&path, Some(&pass), &p).is_ok() {
+                let raw = std::fs::read(&path).map_err(|_| refused())?;
+                let decoy = open_paired_wallet(&raw, &p).map_err(|_| refused())?;
+                let profile = read(&self.state).network.profile();
+                return Ok(network_seed(decoy.seed.as_bytes(), profile));
+            }
+        }
+        Err(refused())
+    }
+
+    fn open_decoy(&self) -> Option<[u8; 32]> {
+        let me = read(&self.state).address;
+        let d = DECOY.lock().unwrap();
+        d.as_ref()
+            .filter(|(a, _)| *a == me)
+            .map(|(_, s)| *s.as_bytes())
+    }
+
+    pub(super) fn handle_sos(&self, cmd: SosCommand) {
+        let Some(seed) = self.seed() else { return };
+        match cmd {
+            // Inside the decoy the same work is done and the same refusal given, even for the
+            // real passcode: setup lives only in the real wallet.
+            SosCommand::Open { passcode, pin } => {
+                match self
+                    .decoy_seed(&passcode, &pin)
+                    .and_then(|d| match self.paths.decoy_open() {
+                        true => Err(SOS_SETUP_REFUSED.to_owned()),
+                        false => Ok(d),
+                    }) {
+                    Ok(decoy) => {
+                        let me = read(&self.state).address;
+                        *DECOY.lock().unwrap() = Some((me, ZeroizingSeed::new(decoy)));
+                        mutate(&self.state, |st| st.sos.open = true);
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            SosCommand::Close => {
+                *DECOY.lock().unwrap() = None;
+                mutate(&self.state, |st| {
+                    st.sos.open = false;
+                    st.sos.decoy = None;
+                    st.sos.guardians.clear();
+                    st.sos.pack = None;
+                });
+            }
+            SosCommand::AddWard { code, name } => guard::add(self, &seed, &code, &name),
+            SosCommand::RemoveWard(name) => guard::remove(self, &seed, &name),
+            SosCommand::SetDelay(secs) => guard::set_delay(self, &seed, secs),
+            SosCommand::Refresh => {}
+            owner => {
+                let Some(decoy) = self.open_decoy() else {
+                    return self.fail("Open the SOS settings with your duress PIN first.");
+                };
+                self.sos_owner(&seed, &decoy, owner);
+            }
+        }
+        self.refresh_sos(&seed);
+    }
+
+    fn sos_owner(&self, seed: &[u8; 32], decoy: &[u8; 32], cmd: SosCommand) {
+        let kit = self.sos_kit();
+        let ep = self.endpoint();
+        match cmd {
+            SosCommand::Enrol {
+                to,
+                name,
+                my_name,
+                tickets,
+            } => {
+                let meta = match xcr_cli::resolve_recipient_destination(None, to.trim(), ep) {
+                    Ok((meta, ..)) => meta,
+                    Err(e) => return self.fail(format!("Couldn't find {}: {e}", to.trim())),
+                };
+                let first = match next_withdrawal_number(decoy, ep) {
+                    Ok(n) => n,
+                    Err(e) => return self.fail(e),
+                };
+                match enrol_guardian(
+                    &kit,
+                    decoy,
+                    &meta,
+                    &name,
+                    &my_name,
+                    first,
+                    tickets,
+                    now_secs(),
+                ) {
+                    Ok(done) => {
+                        let label = done.guardian.label.clone();
+                        mutate(&self.state, |st| {
+                            st.sos.pack = Some((label.clone(), done.pack_code));
+                        });
+                        self.ok(format!(
+                            "{label} is your guardian. Send them their pack now: it is sealed so only their wallet can open it."
+                        ));
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            SosCommand::DismissPack => mutate(&self.state, |st| st.sos.pack = None),
+            SosCommand::Remove(name) => match remove_guardian(&kit, decoy, &name) {
+                Ok(g) => self.ok(format!(
+                    "{} is no longer told. The cancellations they hold (withdrawals {} to {}) still work until the decoy's vault has passed those numbers.",
+                    g.label,
+                    g.first_ticket,
+                    g.first_ticket + u64::from(g.tickets).saturating_sub(1)
+                )),
+                Err(e) => self.fail(e),
+            },
+            SosCommand::Threshold(amount) => match set_transfer_threshold(&kit, decoy, amount) {
+                Ok(()) => {
+                    let shown = read(&self.state).show(amount);
+                    self.ok(if amount.is_zero() {
+                        String::from("Any payment made with the duress PIN tells your guardians.")
+                    } else {
+                        format!(
+                            "Payments of {shown} or more made with the duress PIN tell your guardians."
+                        )
+                    });
+                }
+                Err(e) => self.fail(e),
+            },
+            SosCommand::Fund(amount) => {
+                if !self.spendable_check(amount.saturating_add(crate::core::fee())) {
+                    return;
+                }
+                match fund_courier(seed, decoy, amount, ep) {
+                    Ok(held) => {
+                        self.books.current(&self.paths.data(), &self.state, |b| {
+                            b.record(
+                                seed,
+                                xcr_sdk::KIND_SENT,
+                                amount,
+                                "Silent SOS courier",
+                                "pays for alarms",
+                            );
+                        });
+                        let shown = read(&self.state).show(held);
+                        self.ok(format!("The courier holds {shown} to pay for alarms."));
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            SosCommand::Sweep => match sweep_courier(decoy, seed, ep) {
+                Ok(back) => {
+                    let shown = read(&self.state).show(back);
+                    self.ok(format!(
+                        "{shown} is back in your wallet. Until you fill the courier again, an alarm would be paid from the decoy's own balance, where it shows."
+                    ));
+                }
+                Err(e) => self.fail(e),
+            },
+            SosCommand::Drill => match send_drill(&kit, decoy, now_secs(), ep) {
+                Ok(sent) => {
+                    let failed: Vec<String> = sent
+                        .iter()
+                        .filter(|(_, r)| r.is_err())
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    if failed.is_empty() {
+                        self.ok("Test sent. Each guardian's app reports it within a minute or two and cancels nothing.");
+                    } else {
+                        self.fail(format!(
+                            "The test couldn't reach {}. Try again.",
+                            failed.join(", ")
+                        ));
+                    }
+                }
+                Err(e) => self.fail(e),
+            },
+            _ => {}
+        }
+    }
+
+    /// Re-reads the owner's kit (while it is open) and the guardian's book into the snapshot.
+    fn refresh_sos(&self, seed: &[u8; 32]) {
+        guard::refresh(&self.state, &self.paths.data(), seed);
+        let Some(decoy) = self.open_decoy() else {
+            return;
+        };
+        let kit = silent_sos::kit(&self.sos_kit(), &decoy);
+        let ep = self.endpoint();
+        let courier = courier_balance(&decoy, ep).ok().map(|(_, held)| held);
+        let owner = xcr_sdk::pocket_keypair(&decoy).address();
+        let newest = fetch_vault_state(ep, &owner)
+            .ok()
+            .and_then(|v| v.pending.iter().map(|(id, ..)| *id).max());
+        let guardians = kit
+            .guardians
+            .iter()
+            .map(|g| GuardianRow {
+                name: g.label.clone(),
+                first: g.first_ticket,
+                last: g.first_ticket + u64::from(g.tickets).saturating_sub(1),
+                running_out: newest.is_some_and(|n| n + 2 >= g.first_ticket + u64::from(g.tickets)),
+            })
+            .collect();
+        let cost = sos_cost(kit.guardians.len());
+        mutate(&self.state, |st| {
+            st.sos.open = true;
+            st.sos.decoy = Some(owner);
+            st.sos.guardians = guardians;
+            st.sos.min_transfer = kit.min_transfer;
+            st.sos.courier = courier;
+            st.sos.alarm_cost = cost;
+        });
+    }
+}

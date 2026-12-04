@@ -269,6 +269,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         trade_keys: demo_trade_keys(me),
         shield: demo_shield(me, &seed),
         estate: demo_estate(other),
+        sos: demo_sos(other),
         ..Snapshot::default()
     }
 }
@@ -730,6 +731,57 @@ fn demo_estate(owner: Address) -> crate::core::controller::safety::estate::Estat
             epochs_left: 3 * 1_440,
         }),
         ..EstateView::default()
+    }
+}
+
+/// Silent SOS opened with the duress PIN: two guardians and a filled courier; and as a
+/// guardian, Mum, whose forced vault withdrawal this wallet cancelled.
+fn demo_sos(decoy: Address) -> crate::core::controller::safety::sos::SosView {
+    use crate::core::controller::safety::sos::{AlertRow, GuardianRow, SosView, WardRow};
+    use xcr_sdk::silent_sos::{AlertState, SosReason};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let guardian = |name: &str, first| GuardianRow {
+        name: name.into(),
+        first,
+        last: first + 7,
+        running_out: false,
+    };
+    SosView {
+        open: true,
+        decoy: Some(decoy),
+        guardians: vec![guardian("Ana", 1), guardian("Ben", 1)],
+        min_transfer: xcr(5, 0),
+        courier: Some(Amount::from_bits(30 * xcr_types::BITS_PER_CHIP)),
+        alarm_cost: xcr_cli::silent_sos::sos_cost(2),
+        loaded: true,
+        wards: vec![WardRow {
+            name: "Mum".into(),
+            owner: xcr_sdk::pocket_keypair(&[0x4e; 32]).address(),
+            first: 3,
+            last: 10,
+        }],
+        alerts: vec![
+            AlertRow {
+                name: "Mum".into(),
+                reason: SosReason::VaultWithdrawal,
+                withdrawal_id: 3,
+                sent_unix: now - 600,
+                state: AlertState::Waiting,
+                waiting: Some("cancelling in 20 minutes, as you asked".into()),
+            },
+            AlertRow {
+                name: "Mum".into(),
+                reason: SosReason::Drill,
+                withdrawal_id: 0,
+                sent_unix: now - 9 * 86_400,
+                state: AlertState::Noted,
+                waiting: None,
+            },
+        ],
+        delay_secs: 1_800,
+        ..SosView::default()
     }
 }
 

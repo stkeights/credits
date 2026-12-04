@@ -29,6 +29,10 @@ mod send;
 mod shamir;
 /// The scam shield and the co-pilot, owner's side.
 pub(super) mod shield;
+/// Silent SOS, the owner's setup.
+mod sos;
+/// Silent SOS, the guardian's side.
+mod sos_guard;
 mod vault;
 
 use alerts::alerts;
@@ -61,6 +65,8 @@ pub enum Section {
     Shield,
     /// The estate seal.
     Estate,
+    /// Silent SOS.
+    Sos,
 }
 
 /// Which input a Paste button in Safeguards fills.
@@ -83,6 +89,10 @@ pub enum PasteField {
     UndoCode,
     /// Estate: a card, or some of its parts.
     EstateCard,
+    /// SOS: a guardian's private address or @handle.
+    SosGuardianTo,
+    /// SOS: a pack someone sent this wallet.
+    SosPack,
 }
 
 pub struct State {
@@ -122,6 +132,8 @@ pub struct State {
     shield: shield::Form,
     // The estate seal:
     estate: estate::Form,
+    // Silent SOS:
+    sos: sos::Form,
 }
 
 impl Default for State {
@@ -158,11 +170,18 @@ impl Default for State {
             shamir_show_recovered_words: false,
             shield: shield::Form::default(),
             estate: estate::Form::default(),
+            sos: sos::Form::default(),
         }
     }
 }
 
 impl State {
+    /// Drops passcodes and codes typed here, when the wallet locks.
+    pub fn scrub_secrets(&mut self) {
+        self.sos.scrub();
+        self.estate.input.clear();
+    }
+
     pub fn deliver_paste(&mut self, field: PasteField, text: &str) {
         let trimmed = text.trim().to_owned();
         match field {
@@ -195,6 +214,8 @@ impl State {
                 }
                 self.estate.input.push_str(&trimmed);
             }
+            PasteField::SosGuardianTo => self.sos.guardian_to = trimmed,
+            PasteField::SosPack => self.sos.pack = trimmed,
         }
     }
 }
@@ -242,6 +263,7 @@ pub fn show(
             (Section::Legacy, "Legacy"),
             (Section::Shamir, "Shamir"),
             (Section::Estate, "Estate"),
+            (Section::Sos, "SOS"),
             (Section::Alerts, "Alerts"),
             (Section::Contacts, "Contacts"),
             (Section::Envelopes, "Budget"),
@@ -258,6 +280,9 @@ pub fn show(
     if st.section == Section::Estate {
         return estate::estate(ui, pal, snap, ctrl, st);
     }
+    if st.section == Section::Sos {
+        return sos::sos(ui, pal, snap, ctrl, st);
+    }
     match st.section {
         Section::Alerts => alerts(ui, pal, snap, ctrl),
         Section::Contacts => contacts(ui, pal, snap, ctrl, st),
@@ -266,7 +291,7 @@ pub fn show(
         Section::Vault => safety_vault(ui, pal, snap, ctrl, st),
         Section::Legacy => legacy_split(ui, pal, snap, ctrl, st),
         Section::Shamir => shamir_backup(ui, pal, snap, ctrl, st),
-        Section::Shield | Section::Estate => {}
+        Section::Shield | Section::Estate | Section::Sos => {}
     }
     None
 }

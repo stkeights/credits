@@ -34,12 +34,15 @@ pub fn looked_after(
     }
     keep_fresh(ui, snap, ctrl, &mut st.shield);
     let mut review = None;
+    // An SOS can't wait: before anything else.
+    super::sos_guard::alerts(ui, pal, snap);
     // What needs acting on comes first, before setup (recognition over recall: the person does
     // not have to remember where a held payment is listed).
     if let Some(r) = watched_card(ui, pal, snap) {
         review = Some(r);
     }
     wards_card(ui, pal, snap, ctrl, st);
+    super::sos_guard::wards(ui, pal, snap, ctrl, st);
     if let Some(r) = code_card(ui, pal, snap, st) {
         review = Some(r);
     }

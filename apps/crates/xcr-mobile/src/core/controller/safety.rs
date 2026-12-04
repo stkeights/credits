@@ -24,6 +24,8 @@ mod legacy;
 mod shamir;
 /// The scam shield, the co-pilot and the people this wallet looks after.
 pub mod shield;
+/// Silent SOS: guardians told when the duress PIN's decoy gives up money.
+pub mod sos;
 /// Safety Vault transactions and the vault / Legacy sync.
 mod vault;
 /// The snapshot's view of the open wallet: network-scoped state, notebook, decoy session.
@@ -106,6 +108,8 @@ pub enum SafetyCommand {
     Shield(shield::ShieldCommand),
     /// The estate seal.
     Estate(estate::EstateCommand),
+    /// Silent SOS.
+    Sos(sos::SosCommand),
 }
 
 impl SafetyCommand {
@@ -121,6 +125,7 @@ impl SafetyCommand {
             Self::CheckFinalizedLegacyGifts => Some("Checking finalized Legacy gifts…"),
             Self::Shield(c) => c.busy_label(),
             Self::Estate(c) => c.busy_label(),
+            Self::Sos(c) => c.busy_label(),
             _ => None,
         }
     }

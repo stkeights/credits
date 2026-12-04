@@ -106,6 +106,9 @@ const DEEPER: &[(&str, Setup)] = &[
     ("security-estate", |a| {
         a.open_safeguards(SafeguardsSection::Estate)
     }),
+    ("security-sos", |a| {
+        a.open_safeguards(SafeguardsSection::Sos)
+    }),
     ("family-look-after", |a| {
         a.open_family(FamilySection::LookAfter)
     }),

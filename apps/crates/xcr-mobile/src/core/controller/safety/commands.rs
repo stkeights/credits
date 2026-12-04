@@ -62,6 +62,9 @@ impl Worker {
 
             // The estate seal (`estate.rs`).
             SafetyCommand::Estate(c) => self.handle_estate(c),
+
+            // Silent SOS (`sos.rs`).
+            SafetyCommand::Sos(c) => self.handle_sos(c),
         }
     }
 }
