@@ -56,7 +56,7 @@ pub(super) fn show(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State
             ui,
             pal,
             "Other assets",
-            "Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP",
+            "Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin",
             &mut on,
         ) {
             engine.act(Action::SetEnabled(on));
@@ -267,7 +267,7 @@ fn tax(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, view: &Vie
         let label = match copied {
             Some((_, 1)) => String::from("Copied 1 record"),
             Some((_, n)) => format!("Copied {n} records"),
-            None => String::from("Copy tax records (CSV)"),
+            None => String::from("Copy tax records"),
         };
         let r = Button::secondary(&label)
             .icon(if copied.is_some() { Icon::Check } else { Icon::Copy })

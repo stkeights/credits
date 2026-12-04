@@ -215,7 +215,7 @@ fn shown(snap: &Snapshot, text: String) -> String {
 pub fn home_summary(snap: &Snapshot, view: &View) -> (String, String) {
     if !view.enabled {
         return (
-            String::from("Bitcoin, Ether, USDC, USDT, Solana, XRP, Litecoin"),
+            String::from("Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin"),
             String::from("›"),
         );
     }
@@ -282,7 +282,7 @@ fn list(
             widgets::note(
                 ui,
                 pal,
-                "Bitcoin, Litecoin, Ether, USDC and USDT, Solana and XRP. Only you hold the keys, and your recovery phrase restores them all.",
+                "Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin. Only you hold the keys, and your recovery phrase restores them all.",
             );
             widgets::callout(
                 ui,

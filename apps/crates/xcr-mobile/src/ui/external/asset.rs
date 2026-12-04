@@ -292,7 +292,7 @@ fn send(
         } else if waiting {
             "Please wait…"
         } else {
-            "Check fee and review"
+            "Review"
         };
         let already = matches!(view.quote, QuoteState::Ready(_)) && st.checked_form == key;
         if !already && widgets::primary(ui, pal, label, ready && !waiting).clicked() {
@@ -419,7 +419,7 @@ fn review(
                 engine.act(Action::DropQuote);
             }
         } else {
-            let label = format!("Hold to send {}", amount_text(quote.asset, quote.amount));
+            let label = format!("Press and hold to send {}", amount_text(quote.asset, quote.amount));
             if hold_to_confirm(ui, pal, &label, snap.busy.is_none()) {
                 engine.act(Action::ConfirmSend);
             }
