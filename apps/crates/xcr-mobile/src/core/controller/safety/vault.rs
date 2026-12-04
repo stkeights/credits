@@ -154,7 +154,9 @@ impl Worker {
                 let prev_spendable = st.available();
                 st.vault = new_vault;
                 st.balance = prev_spendable.saturating_add(st.total_in_vault());
-                save_vault_for_network(&self.paths, st.network, &st.vault);
+                // After the person acted on the vault (or asked for a refresh): what the node
+                // says is written over the ledger, whatever was there.
+                let _ = save_vault_for_network(&self.paths, st.network, seed, &st.vault);
             }
             if let Some(status) = legacy_opt {
                 st.legacy.status = status;

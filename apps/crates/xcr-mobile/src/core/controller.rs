@@ -177,8 +177,6 @@ impl Controller {
             biometric_unlock: settings.biometric_unlock && biometric.is_some(),
             ..Snapshot::default()
         };
-        load_vault_for_network(&paths, init.network, &mut init.vault);
-        init.balance = init.total_in_vault();
         init.swaps.local_secrets = load_swap_secrets(&paths.data());
         init.fiat.escrows = load_fiat_escrows(&paths.data());
         if let Ok(raw) = fs::read(paths.wallet()) {
@@ -195,6 +193,9 @@ impl Controller {
         {
             let s = UnlockedSeed::new(s, init.network.profile());
             apply_identity(&mut init, &s);
+            // The vault's ledger is sealed for the wallet: it opens with the wallet.
+            load_vault_for_network(&paths, init.network, s.as_bytes(), &mut init.vault);
+            init.balance = init.total_in_vault();
             *seed.lock().unwrap() = Some(s);
         }
 

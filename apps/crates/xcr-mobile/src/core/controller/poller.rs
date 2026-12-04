@@ -52,7 +52,7 @@ use crate::core::AUTO_LOCK_AFTER_SECS;
 use crate::core::market::fetch_market;
 use crate::core::net::{Network, Nodes, RpcPool};
 use crate::core::state::Activity;
-use crate::core::storage::{Paths, save_vault_for_network};
+use crate::core::storage::{Paths, refresh_vault_for_network};
 
 /// The node in use answered `req` with `mine`; checks it against a node introduced by someone
 /// else. If they disagree, both are asked again (a payment may have landed in between); if they
@@ -314,8 +314,8 @@ impl Poller {
             }
             to_save
         });
-        if let Some((net, v)) = saved_vault {
-            save_vault_for_network(&self.paths, net, &v);
+        if let (Some((net, v)), Some(seed)) = (saved_vault, seed) {
+            refresh_vault_for_network(&self.paths, net, &seed, &v);
         }
     }
 

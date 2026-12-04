@@ -67,7 +67,10 @@ pub(crate) fn reset_network_scoped_state(
         2,
         Hash32::ZERO,
     );
-    load_vault_for_network(paths, target_network, &mut st.vault);
+    // The vault's ledger is sealed for the wallet's seed on that network: read once unlocked.
+    if let Some(s) = unlocked {
+        load_vault_for_network(paths, target_network, s.as_bytes(), &mut st.vault);
+    }
     st.balance = st.total_in_vault();
     st.legacy = LegacyView::default();
     st.shamir = ShamirView::default();
@@ -119,8 +122,20 @@ pub(super) fn mainnet(st: &Snapshot) -> bool {
     st.network == Network::Mainnet
 }
 
-/// Loads the wallet's notebook into the snapshot after an unlock.
+/// Loads the wallet's notebook and its sealed Safety Vault ledger into the snapshot after an
+/// unlock. `seed` is the wallet's seed on the network in use.
 pub(crate) fn load_view(paths: &Paths, st: &mut Snapshot, seed: &[u8; 32], role: SlotRole) {
+    st.vault = VaultState::new(
+        Amount::ZERO,
+        DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
+        2,
+        Hash32::ZERO,
+    );
+    load_vault_for_network(paths, st.network, seed, &mut st.vault);
+    // Until the node has answered, the balance is what the vault's ledger holds, as at start.
+    if st.last_sync.is_none() {
+        st.balance = st.total_in_vault();
+    }
     st.safety = SafetyView {
         notebook: WalletNotebook::load(&notebook_path(&paths.data(), st.address), seed),
         duress_on: role == SlotRole::Guarded,
@@ -177,7 +192,8 @@ pub(crate) fn restore_real_view(paths: &Paths, st: &mut Snapshot) {
     st.hide_figures = s.hide_figures;
     st.network = s.network;
     st.handle = load_network_handle(paths, s.network, &s);
-    load_vault_for_network(paths, s.network, &mut st.vault);
+    // The real wallet is locked now: its sealed vault ledger is read when it next opens
+    // (`load_view`).
     st.balance = st.total_in_vault();
     st.swaps.local_secrets = xcr_cli::swaps::load_swap_secrets(&paths.data());
     st.fiat.escrows = xcr_cli::swaps::load_fiat_escrows(&paths.data());

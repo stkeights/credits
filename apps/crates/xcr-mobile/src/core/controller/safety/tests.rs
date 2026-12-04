@@ -123,7 +123,7 @@ fn switching_networks_isolates_account_vault_legacy_and_handle_state() {
         amount: Amount::from_credits(40).unwrap(),
         unlock_at_ms: 1_900_000_000_000,
     });
-    save_vault_for_network(&paths, Network::Testnet, &st.vault);
+    save_vault_for_network(&paths, Network::Testnet, testnet_seed.as_bytes(), &st.vault).unwrap();
     st.balance = Amount::from_credits(500).unwrap();
     st.legacy = LegacyView {
         status: xcr_net::LegacyOwnerStatusWire {

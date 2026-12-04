@@ -34,13 +34,17 @@
 
 //! On-device persistence: settings and the Safety Vault ledger.
 //!
-//! The wallet file itself uses the same `XCRENC01` keystore format as `xcr-desktop`.
+//! The wallet file itself uses the same two-slot keystore format as `xcr-desktop`. The Safety
+//! Vault ledger is sealed for the wallet's seed on the network in use (`xcr_sdk::seal_vault_ledger`,
+//! shared with Credits Desktop): without the seed it is random bytes of a fixed size, so it shows
+//! neither the vault's balance nor whose it is, and it can only be read once the wallet is open.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use xcr_cli::duress_pin::DecoyScratch;
+use xcr_sdk::VaultLedgerRead;
 use xcr_types::VaultState;
 
 use super::net::Network;
@@ -94,6 +98,7 @@ impl Paths {
         self.data().join("settings.txt")
     }
 
+    /// The clear-text practice-network ledger of the earliest builds, read once to move it.
     fn vault(&self) -> PathBuf {
         self.data().join(xcr_sdk::VAULT_LEDGER_FILE)
     }
@@ -175,35 +180,62 @@ impl Settings {
     }
 }
 
-/// Reads the Safety Vault ledger (format shared with Credits Desktop via `xcr_sdk`).
-pub fn load_vault(paths: &Paths, vault: &mut VaultState) {
-    if let Ok(raw) = fs::read_to_string(paths.vault()) {
-        xcr_sdk::apply_vault_ledger(vault, &raw);
-    }
-}
-
-pub fn save_vault(paths: &Paths, vault: &VaultState) {
-    let _ = write_atomic(
-        &paths.vault(),
-        xcr_sdk::format_vault_ledger(vault).as_bytes(),
-    );
-}
-
-/// Reads the cached Safety Vault state scoped strictly to `network` so Practice data never
-/// bleeds into Mainnet.
-pub fn load_vault_for_network(paths: &Paths, network: Network, vault: &mut VaultState) {
-    if let Ok(raw) = fs::read_to_string(paths.vault_for_network(network)) {
-        xcr_sdk::apply_vault_ledger(vault, &raw);
+/// Reads the Safety Vault ledger cached for `network` into `vault`, for the wallet whose seed on
+/// that network is `seed`. A clear-text ledger an earlier build wrote is read once and sealed over
+/// at once (the practice network's oldest file, `vault_state.txt`, is moved into the network's
+/// own file and deleted). A ledger this wallet can't open (another wallet's, or damaged) loads
+/// nothing and is left as it is: the vault is unknown until the node says otherwise.
+pub fn load_vault_for_network(
+    paths: &Paths,
+    network: Network,
+    seed: &[u8; 32],
+    vault: &mut VaultState,
+) {
+    if let Ok(raw) = fs::read(paths.vault_for_network(network)) {
+        if xcr_sdk::open_vault_ledger(seed, &raw, vault) == VaultLedgerRead::LegacyPlainText {
+            let _ = save_vault_for_network(paths, network, seed, vault);
+        }
     } else if network == Network::Testnet {
-        load_vault(paths, vault);
+        let legacy = paths.vault();
+        if let Ok(raw) = fs::read(&legacy)
+            && xcr_sdk::open_vault_ledger(seed, &raw, vault) == VaultLedgerRead::LegacyPlainText
+            && save_vault_for_network(paths, network, seed, vault).is_ok()
+        {
+            let _ = fs::remove_file(&legacy);
+        }
     }
 }
 
-pub fn save_vault_for_network(paths: &Paths, network: Network, vault: &VaultState) {
-    let _ = write_atomic(
+/// Seals `vault` for the wallet whose seed on `network` is `seed` and writes it over the
+/// network's ledger: after the person acted on the vault, or a clear-text ledger was read.
+pub fn save_vault_for_network(
+    paths: &Paths,
+    network: Network,
+    seed: &[u8; 32],
+    vault: &VaultState,
+) -> std::io::Result<()> {
+    write_atomic(
         &paths.vault_for_network(network),
-        xcr_sdk::format_vault_ledger(vault).as_bytes(),
-    );
+        &xcr_sdk::seal_vault_ledger(seed, vault),
+    )
+}
+
+/// [`save_vault_for_network`] for what the node said in the background: a ledger this wallet
+/// can't open is left as it is (core: write over it only when the person acts on the vault).
+pub fn refresh_vault_for_network(
+    paths: &Paths,
+    network: Network,
+    seed: &[u8; 32],
+    vault: &VaultState,
+) {
+    let path = paths.vault_for_network(network);
+    if let Ok(raw) = fs::read(&path) {
+        let mut probe = vault.clone();
+        if xcr_sdk::open_vault_ledger(seed, &raw, &mut probe) == VaultLedgerRead::NotThisWallet {
+            return;
+        }
+    }
+    let _ = save_vault_for_network(paths, network, seed, vault);
 }
 
 /// Reads the claimed `@handle` scoped to `network`, falling back to `settings.handle` only when
@@ -255,6 +287,64 @@ mod tests {
         };
         s.save(&paths);
         assert_eq!(Settings::load(&paths), s);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    fn vault_with(bits: u64) -> VaultState {
+        VaultState::new(
+            xcr_types::Amount::from_bits(bits),
+            xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
+            2,
+            xcr_types::Hash32::ZERO,
+        )
+    }
+
+    #[test]
+    fn the_vault_ledger_is_sealed_for_its_wallet_and_clear_text_is_sealed_over() {
+        let paths = Paths::new(temp_dir("vault"));
+        let (mine, other) = ([1u8; 32], [2u8; 32]);
+        let practice = paths.vault_for_network(Network::Testnet);
+        // An earlier build's clear text, in the practice network's oldest file: read once,
+        // sealed into the network's own file, and deleted.
+        fs::write(
+            paths.vault(),
+            xcr_sdk::format_vault_ledger(&vault_with(7_000)),
+        )
+        .unwrap();
+        let mut v = vault_with(0);
+        load_vault_for_network(&paths, Network::Testnet, &mine, &mut v);
+        assert_eq!(v.balance.bits(), 7_000);
+        assert!(
+            !paths.vault().exists(),
+            "the clear-text ledger stays behind"
+        );
+        let sealed = fs::read(&practice).unwrap();
+        assert_eq!(sealed.len(), xcr_sdk::VAULT_LEDGER_SEALED_LEN);
+        assert!(!sealed.starts_with(b"balance_bits"));
+
+        // Another wallet reads nothing from it, and what the node says in the background
+        // doesn't write over it.
+        let mut theirs = vault_with(0);
+        load_vault_for_network(&paths, Network::Testnet, &other, &mut theirs);
+        assert!(theirs.balance.is_zero());
+        refresh_vault_for_network(&paths, Network::Testnet, &other, &vault_with(1));
+        assert_eq!(fs::read(&practice).unwrap(), sealed);
+
+        // A clear-text ledger in a network's own file is sealed over at the first read.
+        let main = paths.vault_for_network(Network::Mainnet);
+        fs::write(&main, xcr_sdk::format_vault_ledger(&vault_with(9))).unwrap();
+        let mut m = vault_with(0);
+        load_vault_for_network(&paths, Network::Mainnet, &mine, &mut m);
+        assert_eq!(m.balance.bits(), 9);
+        assert_eq!(
+            fs::read(&main).unwrap().len(),
+            xcr_sdk::VAULT_LEDGER_SEALED_LEN
+        );
+        // The wallet's own ledger follows the node.
+        refresh_vault_for_network(&paths, Network::Mainnet, &mine, &vault_with(11));
+        let mut again = vault_with(0);
+        load_vault_for_network(&paths, Network::Mainnet, &mine, &mut again);
+        assert_eq!(again.balance.bits(), 11);
         let _ = fs::remove_dir_all(&paths.dir);
     }
 }
