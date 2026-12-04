@@ -220,15 +220,7 @@ pub fn card(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
                 } else {
                     row.static_row()
                 };
-                let status = if c.done {
-                    "Done"
-                } else if c.optional {
-                    "Optional"
-                } else {
-                    "Not yet"
-                };
                 let resp = row.show(ui, &theme);
-                widgets::name_row(&resp, fix.is_some(), &[c.title, status, &c.detail]);
                 if resp.clicked()
                     && let Some(go) = fix
                 {

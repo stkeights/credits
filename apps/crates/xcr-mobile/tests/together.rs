@@ -90,11 +90,13 @@ const LISBON: xcr_types::Hash32 = xcr_types::Hash32([0x80; 32]);
 #[test]
 fn split_shows_where_you_stand_and_opens_a_group_in_one_tap() {
     let mut h = harness(demo_snapshot(Appearance::Light), TogetherSection::Split);
-    assert!(h.query_by_label("Lisbon trip").is_some());
+    // The group's row is named with where you stand in it, as it reads on screen.
+    let row = h.get_by_label_contains("Lisbon trip, ");
+    assert!(row.label().is_some_and(|l| l.contains("people")), "{row:?}");
     assert!(h.query_by_label("Start a group").is_some());
     // Details are one tap away.
     assert!(h.query_by_label("Who pays whom").is_none());
-    h.get_by_label("Lisbon trip").click();
+    h.get_by_label_contains("Lisbon trip, ").click();
     h.run();
     assert!(h.query_by_label("Who pays whom").is_some());
     assert!(h.query_by_label("Add a cost you paid").is_some());

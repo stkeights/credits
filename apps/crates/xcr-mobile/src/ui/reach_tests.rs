@@ -27,8 +27,12 @@ fn harness(setup: impl FnOnce(&mut MobileApp)) -> Harness<'static, MobileApp> {
     h
 }
 
+/// Taps what is named `label`, or the list row titled `label` (a row's name goes on with its
+/// subtitle and status after a comma).
 fn tap(h: &mut Harness<'static, MobileApp>, label: &str) {
-    h.get_by_label(label).click();
+    let row = format!("{label}, ");
+    h.get_by(move |n| n.label().is_some_and(|l| l == label || l.starts_with(&row)))
+        .click();
     h.run_steps(2);
 }
 

@@ -309,17 +309,10 @@ fn row(ui: &mut Ui, pal: &Palette, p: &Prompt) -> bool {
         .avatar(Avatar::Icon(p.icon, p.tone))
         .subtitle(&p.detail)
         .chevron();
-    let urgent = p.urgency == Urgency::Now;
-    if urgent {
+    if p.urgency == Urgency::Now {
         r = r.chip(StatusChip::new(Tone::Danger, Icon::Alert, "Urgent"));
     }
-    let resp = r.show(ui, &theme);
-    widgets::name_row(
-        &resp,
-        true,
-        &[&p.title, if urgent { "Urgent" } else { "" }, &p.detail],
-    );
-    resp.clicked()
+    r.show(ui, &theme).clicked()
 }
 
 /// The card on Home: the most urgent few, and "See all" when there are more.

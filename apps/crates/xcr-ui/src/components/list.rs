@@ -148,6 +148,27 @@ impl<'a> ListRow<'a> {
             Sense::hover()
         };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+        // Named before the visibility check, so a row scrolled out of view is still found by
+        // its name. The name is everything the row shows, most telling first: the title and
+        // value, then the chip (or the detail it replaces), then the subtitle. A screen
+        // reader user hears what a sighted user reads (WCAG 1.3.1, 2.5.3).
+        let label = [
+            Some(self.title),
+            self.value,
+            self.chip.as_ref().map(|c| c.text.as_str()).or(self.detail),
+            self.subtitle,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+        let kind = if self.clickable {
+            WidgetType::Button
+        } else {
+            WidgetType::Label
+        };
+        resp.widget_info(|| WidgetInfo::labeled(kind, true, &label));
         if !ui.is_rect_visible(rect) {
             return resp;
         }
@@ -251,16 +272,6 @@ impl<'a> ListRow<'a> {
         if self.clickable {
             interact_feedback(ui, &resp, pal, rect, radius::CONTROL);
         }
-        let label = match self.value {
-            Some(v) => format!("{}, {v}", self.title),
-            None => self.title.to_owned(),
-        };
-        let kind = if self.clickable {
-            WidgetType::Button
-        } else {
-            WidgetType::Label
-        };
-        resp.widget_info(|| WidgetInfo::labeled(kind, true, &label));
         resp
     }
 }

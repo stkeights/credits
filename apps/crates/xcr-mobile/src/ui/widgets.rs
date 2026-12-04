@@ -416,24 +416,6 @@ pub fn meter(ui: &mut Ui, fraction: f32, fill: Color32, words: &str) -> Response
     r
 }
 
-/// Gives a list row the accessible name it reads as on screen: its title, then its status word
-/// and its subtitle. The kit's row announces only its title and value, so a status chip
-/// ("Done", "Urgent") would otherwise be seen but not heard (WCAG 1.3.1, 4.1.2).
-pub fn name_row(r: &Response, clickable: bool, parts: &[&str]) {
-    let name = parts
-        .iter()
-        .filter(|p| !p.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let kind = if clickable {
-        egui::WidgetType::Button
-    } else {
-        egui::WidgetType::Label
-    };
-    r.widget_info(|| egui::WidgetInfo::labeled(kind, true, &name));
-}
-
 /// A thin divider, indented past the leading avatar in lists.
 pub fn row_divider(ui: &mut Ui, pal: &Palette, indent: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());

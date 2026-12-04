@@ -96,6 +96,18 @@ fn every_component_draws() {
                 "{name}: nothing labelled {label:?}"
             );
         }
+        // A list row is named with everything it shows: title and value, then its chip (or
+        // the detail in its place), then its subtitle.
+        for label in [
+            "Credits, 1,284.52, $1,312.40, XCR",
+            "Maria Okafor, @maria · paid 3 times",
+            "Safety Vault, 250.00 XCR, Unlocks Thu, 24-hour withdrawals",
+        ] {
+            assert!(
+                h.query_all_by_label(label).next().is_some(),
+                "{name}: no row named {label:?}"
+            );
+        }
     }
 }
 
