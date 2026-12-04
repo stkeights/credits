@@ -25,11 +25,11 @@ use super::snapshot::{SharedUiState, UiSnapshot, mutate_state, read_state, set_t
 
 pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::PostCrossChainOffer {
         counter_asset,
         counter_amount,

@@ -61,12 +61,12 @@ pub fn wallet_move_blocker(snap: &UiSnapshot) -> Option<&'static str> {
 
 pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         wallet_file,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::PrepareWalletMove { password } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -143,7 +143,6 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
 
 pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         t_port,
@@ -152,6 +151,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
         pubkey_cache_file,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::ConfirmWalletMove = cmd else {
         unreachable!("dispatched by command")
     };
@@ -253,7 +253,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             st.balance_history.clear();
             st.wallet_move = WalletMove::Done { moved };
             crate::safety_tab::begin_session(
-                app_dir,
+                ctx.real_app_dir,
                 st,
                 keys.as_bytes(),
                 xcr_sdk::SlotRole::Alone,

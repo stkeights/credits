@@ -160,7 +160,7 @@ fn cash_refusal(why: &str) -> String {
 
 impl Worker<'_> {
     fn meter_book(&self) -> PathBuf {
-        meter_book_file(self.data(), &self.address(), self.net_tag())
+        meter_book_file(&self.data(), &self.address(), self.net_tag())
     }
 
     fn refresh_metered(&self, seed: &[u8; 32]) {

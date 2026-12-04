@@ -114,7 +114,7 @@ pub fn group_tab_book_path(dir: &std::path::Path, wallet: &Address, net: &str) -
 
 impl Worker<'_> {
     fn group_tab_book(&self) -> PathBuf {
-        group_tab_book_path(self.data(), &self.address(), self.net_tag())
+        group_tab_book_path(&self.data(), &self.address(), self.net_tag())
     }
 
     /// Reads the book again; what is being shared and the last import's report stay. With

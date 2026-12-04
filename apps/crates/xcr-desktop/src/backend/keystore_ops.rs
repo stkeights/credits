@@ -22,13 +22,16 @@ use super::wallet_move_ops::note_seed_check;
 
 pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         wallet_file,
         pubkey_cache_file,
         ..
     } = *ctx;
+    // Opening a wallet starts a new session: what the old one kept goes, and the session is
+    // the app folder's ([`crate::safety_tab::begin_session`]). Only the real wallet's own
+    // check file and the node live there; any other data goes to [`CommandCtx::data_dir`].
+    let app_dir = ctx.real_app_dir;
     let UserCommand::CreateOrSetupWallet {
         password,
         recovery_words,
@@ -107,7 +110,6 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
 
 pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         m_port,
@@ -115,6 +117,10 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         pubkey_cache_file,
         ..
     } = *ctx;
+    // Opening a wallet starts a new session: what the old one kept goes, and the session is
+    // the app folder's ([`crate::safety_tab::begin_session`]). Only the real wallet's own
+    // check file and the node live there; any other data goes to [`CommandCtx::data_dir`].
+    let app_dir = ctx.real_app_dir;
     let UserCommand::UnlockWallet { password } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -137,7 +143,8 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                     note_seed_check(app_dir, seed.as_bytes(), pk.to_address())
                 };
                 let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
-                *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
+                // The session (and so where this wallet's data goes) is set before its seed is,
+                // so the background poller never pairs this seed with another folder.
                 mutate_state(state, |st| {
                     if role.is_decoy() {
                         clear_wallet_view(st);
@@ -147,6 +154,7 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                     crate::safety_tab::begin_session(app_dir, st, keys.as_bytes(), role);
                     set_toast(st, "Wallet unlocked.", true);
                 });
+                *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
                 let snap = read_state(state);
                 if !role.is_decoy()
                     && !outdated
@@ -169,12 +177,12 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
 
 pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         t_port,
         m_port,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::CompleteOnboarding {
         enable_earning,
         arm_mainnet,
@@ -225,12 +233,12 @@ pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>)
 
 pub(super) fn handle_set_earning_enabled(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         t_port,
         m_port,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::SetEarningEnabled(enabled) = cmd else {
         unreachable!("dispatched by command")
     };

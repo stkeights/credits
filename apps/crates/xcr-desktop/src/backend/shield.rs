@@ -95,7 +95,7 @@ impl Worker<'_> {
     /// Where the open wallet keeps its shield book.
     fn shield_book(&self, seed: &[u8; 32]) -> PathBuf {
         shield_book_path(
-            self.data(),
+            &self.data(),
             &xcr_sdk::pocket_keypair(seed).address(),
             self.mode(),
         )
@@ -115,7 +115,7 @@ impl Worker<'_> {
                 let shown = read(self.state());
                 if shown.pocket_address == me && (!shown.shield.loaded || shown.shield.owner != me)
                 {
-                    refresh(self.state(), self.data(), &seed, None);
+                    refresh(self.state(), &self.data(), &seed, None);
                 }
             }
             None => {
@@ -130,12 +130,12 @@ impl Worker<'_> {
     /// After the shield sent a payment with a cancel window instead of at once.
     pub(super) fn shield_sent(&self, seed: &[u8; 32], to: &str, o: &ShieldedOutcome) {
         let me = self.address();
-        let book = cancellable::book_path(self.data(), &me, self.mode());
+        let book = cancellable::book_path(&self.data(), &me, self.mode());
         CancellableBook::remember_made(&book, seed, &o.send);
-        cancellable::remember_paid(self.data(), self.state(), seed, to.trim());
-        crate::safety_tab::after_send(self.data(), self.state(), seed, to.trim(), o.send.amount);
+        cancellable::remember_paid(&self.data(), self.state(), seed, to.trim());
+        crate::safety_tab::after_send(&self.data(), self.state(), seed, to.trim(), o.send.amount);
         record_in_book(
-            self.data(),
+            &self.data(),
             self.state(),
             seed,
             xcr_sdk::KIND_SENT,
@@ -154,7 +154,7 @@ impl Worker<'_> {
             o.reason.explain(),
             window_label(o.window_secs)
         ));
-        refresh(self.state(), self.data(), seed, None);
+        refresh(self.state(), &self.data(), seed, None);
     }
 
     pub(super) fn handle_shield(&self, cmd: ShieldCommand) {
@@ -353,7 +353,7 @@ impl Worker<'_> {
                 }
             }
         }
-        refresh(self.state(), self.data(), &seed, network.then_some(ep));
+        refresh(self.state(), &self.data(), &seed, network.then_some(ep));
     }
 }
 

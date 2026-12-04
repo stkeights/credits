@@ -82,13 +82,28 @@ impl App {
         self.dir.join("wallet.dat")
     }
 
-    /// Runs `f` with a worker as the command thread would make one now.
-    fn worker<T>(&self, f: impl FnOnce(&Worker<'_>) -> T) -> T {
-        let data = crate::safety_tab::data_dir(&self.dir);
+    /// Runs `f` with a command context as the command thread would make one now.
+    fn ctx<T>(&self, f: impl FnOnce(&CommandCtx<'_>) -> T) -> T {
         let wallet = self.wallet();
         let cache = self.dir.join("public_identity.hex");
         let ctx = CommandCtx {
-            app_dir: &data,
+            real_app_dir: &self.dir,
+            state: &self.state,
+            unlocked_seed: &self.unlocked,
+            bot_proxy_seed: &self.bot,
+            t_port: &self.t_port,
+            m_port: &self.m_port,
+            wallet_file: &wallet,
+            pubkey_cache_file: &cache,
+        };
+        f(&ctx)
+    }
+
+    /// Runs `f` with a worker as the command thread would make one now.
+    fn worker<T>(&self, f: impl FnOnce(&Worker<'_>) -> T) -> T {
+        let wallet = self.wallet();
+        let cache = self.dir.join("public_identity.hex");
+        let ctx = CommandCtx {
             real_app_dir: &self.dir,
             state: &self.state,
             unlocked_seed: &self.unlocked,
@@ -363,4 +378,73 @@ fn core_is_told_the_network_whenever_the_app_chooses_one() {
     app.run(UserCommand::LockWallet);
     assert!(!in_decoy(&app));
     assert_eq!(xcr_cli::cli_network(), net(&app));
+}
+
+#[test]
+fn a_command_context_follows_the_session_its_own_command_opens_and_closes() {
+    let _guards = guards_test_lock();
+    let app = App::with_duress_pin("one-ctx", &xcr_sdk::new_master_seed());
+    // One context for the unlock and for what runs after it, as the command thread has.
+    app.ctx(|ctx| {
+        assert_eq!(ctx.data_dir(), app.dir);
+        super::super::keystore_ops::handle_unlock_wallet(
+            UserCommand::UnlockWallet {
+                password: PIN.into(),
+            },
+            ctx,
+        );
+        let scratch = ctx.data_dir();
+        assert_ne!(
+            scratch, app.dir,
+            "the decoy's data goes to its own folder at once"
+        );
+        assert_eq!(Worker::new(ctx).data(), scratch);
+        // What the same command does next goes there, not to the app's folder.
+        Worker::new(ctx).sync_guards();
+        let me = app.snap().pocket_address;
+        let mode = app.snap().active_mode;
+        assert!(
+            !super::super::shield::shield_book_path(&app.dir, &me, mode).exists()
+                && !std::fs::read_dir(&app.dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().contains(&me.short_hex())),
+            "nothing of the decoy's in the app's folder"
+        );
+        super::super::keystore_ops::handle_lock_wallet(ctx);
+        assert_eq!(ctx.data_dir(), app.dir);
+        assert!(!scratch.exists());
+    });
+}
+
+#[test]
+fn the_poller_never_pairs_a_seed_with_another_wallets_folder() {
+    let _guards = guards_test_lock();
+    let app = App::with_duress_pin("poller", &xcr_sdk::new_master_seed());
+    let seed = |dir: &Path| super::super::poller::session_seed(&app.dir, dir, &app.unlocked);
+    // A tick that began in the decoy's session.
+    app.run(UserCommand::UnlockWallet {
+        password: PIN.into(),
+    });
+    let scratch = crate::safety_tab::data_dir(&app.dir);
+    assert!(seed(&scratch).is_some());
+    assert!(seed(&app.dir).is_none());
+    // The decoy locks and the real wallet opens while that tick runs: it gets no seed.
+    app.run(UserCommand::LockWallet);
+    assert!(seed(&scratch).is_none());
+    app.run(UserCommand::UnlockWallet {
+        password: PASSWORD.into(),
+    });
+    assert!(seed(&scratch).is_none());
+    assert!(seed(&app.dir).is_some());
+    // And the other way round.
+    app.run(UserCommand::LockWallet);
+    app.run(UserCommand::UnlockWallet {
+        password: PIN.into(),
+    });
+    assert!(
+        seed(&app.dir).is_none(),
+        "the decoy's seed with the app's folder"
+    );
+    app.run(UserCommand::LockWallet);
 }

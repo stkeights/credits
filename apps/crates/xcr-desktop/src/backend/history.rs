@@ -66,11 +66,11 @@ fn downloads_dir() -> Option<PathBuf> {
 
 pub(super) fn handle_export_tax_records(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::ExportTaxRecords { year } = cmd else {
         unreachable!("dispatched by command")
     };

@@ -103,7 +103,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
     let spendable = snap.available_wallet_balance();
     drop(snap);
     let ep = ctx.wallet_rpc_endpoint(mode);
-    let book = book_path(ctx.app_dir, &me, mode);
+    let book = book_path(&ctx.data_dir(), &me, mode);
     let fail = |msg: String| mutate_state(state, |st| set_toast(st, msg, false));
 
     match cmd {
@@ -127,7 +127,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
             match xcr_cli::co_pilot::shield_route_with_window(&seed, &to, amount, window_secs, ep) {
                 Ok(Some(o)) => {
                     super::worker::Worker::new(ctx).shield_sent(&seed, &to, &o);
-                    return poll(ctx.app_dir, state, Some(seed), ep);
+                    return poll(&ctx.data_dir(), state, Some(seed), ep);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -144,14 +144,14 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
             {
                 Ok((signed, Ok(_))) => {
                     CancellableBook::remember_made(&book, &seed, &signed);
-                    remember_paid(ctx.app_dir, state, &seed, &to);
+                    remember_paid(&ctx.data_dir(), state, &seed, &to);
                     // The scam shield knows them from now on, as after any payment.
                     xcr_cli::co_pilot::remember_paid(
                         &seed,
                         &xcr_cli::co_pilot::ShieldTo::both(&to, recipient),
                     );
                     record_in_book(
-                        ctx.app_dir,
+                        &ctx.data_dir(),
                         state,
                         &seed,
                         xcr_sdk::KIND_SENT,
@@ -170,7 +170,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                             true,
                         );
                     });
-                    poll(ctx.app_dir, state, Some(seed), ep);
+                    poll(&ctx.data_dir(), state, Some(seed), ep);
                 }
                 Ok((_, Err(why))) => fail(format!("Send refused: {why}")),
                 Err(e) => fail(format!("Send failed: {e}")),
@@ -182,7 +182,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                     mutate_state(state, |st| {
                         set_toast(st, "↩ Cancelled. The money is back in your wallet.", true);
                     });
-                    poll(ctx.app_dir, state, Some(seed), ep);
+                    poll(&ctx.data_dir(), state, Some(seed), ep);
                 }
                 Err(why) => fail(format!("Couldn't cancel: {why}")),
             }

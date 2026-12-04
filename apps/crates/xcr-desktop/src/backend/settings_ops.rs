@@ -27,7 +27,7 @@ fn change_setting(ctx: &CommandCtx<'_>, change: impl FnOnce(&mut UiSnapshot) -> 
         }
         body
     });
-    write_settings_body(ctx.app_dir, &settings_body);
+    write_settings_body(&ctx.data_dir(), &settings_body);
 }
 
 pub(super) fn set_dark_mode(dark: bool, ctx: &CommandCtx<'_>) {

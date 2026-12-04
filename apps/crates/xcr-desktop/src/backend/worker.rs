@@ -7,7 +7,7 @@
 //! These handlers say the same as Credits Mobile's, so the helpers here read the same too.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_types::{Address, Amount};
@@ -107,8 +107,8 @@ impl<'a> Worker<'a> {
     }
 
     /// Where this wallet's files go (the decoy session's folder while it is open).
-    pub(super) fn data(&self) -> &Path {
-        self.ctx.app_dir
+    pub(super) fn data(&self) -> PathBuf {
+        self.ctx.data_dir()
     }
 
     pub(super) fn endpoint(&self) -> SocketAddr {
@@ -157,7 +157,7 @@ impl<'a> Worker<'a> {
         memo: &str,
     ) {
         record_in_book(
-            self.ctx.app_dir,
+            &self.ctx.data_dir(),
             self.ctx.state,
             seed,
             kind,

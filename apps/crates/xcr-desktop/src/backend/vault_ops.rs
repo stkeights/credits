@@ -96,11 +96,11 @@ pub(crate) fn probe_device_wots_guardian<'a>(
 
 pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::VaultDeposit { amount_str } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -311,11 +311,11 @@ pub(crate) fn submit_vault_queue_withdraw(
 
 pub(super) fn handle_vault_queue_withdraw(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::VaultQueueWithdraw { amount_str } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -335,11 +335,11 @@ pub(super) fn handle_vault_queue_withdraw(cmd: UserCommand, ctx: &CommandCtx<'_>
 
 pub(super) fn handle_vault_emergency_undo(id: u64, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let Some(seed) = unlocked_seed
         .lock()
         .unwrap()

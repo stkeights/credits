@@ -56,6 +56,24 @@ pub(crate) fn evaluate_auto_mainnet_rollover(
     }
 }
 
+/// The unlocked wallet's seed, while `data_dir` is still where its data goes. A wallet can lock
+/// and another (the decoy, or the real one) open while a tick runs; a session is set before its
+/// seed is and ended after it is cleared, so a seed this returns is never paired with another
+/// wallet's folder: the decoy's data never lands in the app's folder, nor the real wallet's in
+/// a decoy's.
+pub(super) fn session_seed(
+    real_app_dir: &Path,
+    data_dir: &Path,
+    unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
+) -> Option<[u8; 32]> {
+    let seed = unlocked_seed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|z| *z.as_bytes())?;
+    (crate::safety_tab::data_dir(real_app_dir) == data_dir).then_some(seed)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn poll_network_and_wallet(
     tick: u64,
@@ -74,6 +92,7 @@ pub(super) fn poll_network_and_wallet(
     // While the duress PIN's decoy is open, its history goes to its throwaway folder.
     let data_dir = crate::safety_tab::data_dir(app_dir);
     let app_dir = data_dir.as_path();
+    let seed_here = || session_seed(real_app_dir, &data_dir, unlocked_seed);
     let now_unix = now_unix_secs();
     let secs_to_mainnet =
         match VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None) {
@@ -89,7 +108,7 @@ pub(super) fn poll_network_and_wallet(
     let maybe_gpu_dev = gpu_zk_device_name();
     let now_ms = now_unix_ms();
 
-    let (initialized, go_mainnet, maybe_settings_body, maybe_vault_info) = mutate_state(
+    let (initialized, go_mainnet, maybe_settings_body, maybe_vault_info, view_dir) = mutate_state(
         state,
         |st| {
             st.seconds_to_mainnet = secs_to_mainnet;
@@ -127,14 +146,23 @@ pub(super) fn poll_network_and_wallet(
             // Automatically switch to Mainnet whenever `2027-01-01T00:00:00Z` arrives if armed,
             // and immediately disarm so the user can manually switch back to Testnet afterwards!
             let (go_mainnet, settings_body) = evaluate_auto_mainnet_rollover(st, now_unix);
-            (st.initialized, go_mainnet, settings_body, vault_info)
+            // The folder of the wallet this view is of, read with it: a session starts and ends
+            // with the view, so the decoy's vault and settings never go to the app's folder.
+            let view_dir = crate::safety_tab::data_dir(real_app_dir);
+            (
+                st.initialized,
+                go_mainnet,
+                settings_body,
+                vault_info,
+                view_dir,
+            )
         },
     );
     if let Some((v_mode, body)) = maybe_vault_info {
-        write_vault_state_for_mode(app_dir, v_mode, &body);
+        write_vault_state_for_mode(&view_dir, v_mode, &body);
     }
     if let Some(settings_body) = maybe_settings_body {
-        write_settings_body(app_dir, &settings_body);
+        write_settings_body(&view_dir, &settings_body);
     }
     if go_mainnet {
         // Stop the practice testnet node so 100% of CPU/GPU PoNC capacity goes to Mainnet.
@@ -207,12 +235,7 @@ pub(super) fn poll_network_and_wallet(
     if let Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) = pocket_res {
         // Keep the tax history in step with the balance (only while unlocked: it's encrypted
         // with the seed). Changes while locked are picked up at the next unlocked reading.
-        if let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|z| *z.as_bytes())
-        {
+        if let Some(seed) = seed_here() {
             let seen = if found { balance } else { Amount::ZERO };
             if let Some((kind, amount)) =
                 with_book(app_dir, addr, active_mode, |b| b.observe(&seed, seen))
@@ -253,11 +276,7 @@ pub(super) fn poll_network_and_wallet(
 
     // Background zero-click Stealth incoming sweep every ~9 seconds when unlocked (in-memory + O(1) negative cache):
     if tick.is_multiple_of(6)
-        && let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|z| *z.as_bytes())
+        && let Some(seed) = seed_here()
         && let Ok((_, matches)) =
             cli_scan_and_claim_stealth_v2_with_seed(&seed, primary, true, Some(scanned_non_mine))
     {
@@ -303,11 +322,7 @@ pub(super) fn poll_network_and_wallet(
     // The co-pilot's and the guardian's passes, after the sweep so their notes are on file.
     // Every wallet runs them the same way, the decoy too.
     if tick.is_multiple_of(GUARD_EVERY_TICKS)
-        && let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|z| *z.as_bytes())
+        && let Some(seed) = seed_here()
     {
         shield::poll(state, app_dir, &seed, primary);
         sos::poll(state, app_dir, &seed, primary);
@@ -316,11 +331,7 @@ pub(super) fn poll_network_and_wallet(
     // Refresh tokens, liquidity pools, open orders, and on-chain Safety Vault / Legacy status:
     if tick == 1 || tick.is_multiple_of(2) {
         refresh_exchange_snapshot(addr, primary, fallback, state, Some(rpc_pool));
-        let seed = unlocked_seed
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|z| *z.as_bytes());
+        let seed = seed_here();
         cancellable::poll(app_dir, state, seed, primary);
         if seed.is_some() && read_state(state).node_online {
             refresh_vault_and_legacy_from_node(

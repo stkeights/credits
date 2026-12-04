@@ -36,7 +36,7 @@ pub(super) fn handle(cmd: OwnershipCommand, ctx: &CommandCtx<'_>) {
         ActiveNetworkMode::PracticeTestnet => "practice",
         ActiveNetworkMode::MainnetLiveOrStandby => "mainnet",
     };
-    let journal = ctx.app_dir.join(ownership_panel::journal_file_name(
+    let journal = ctx.data_dir().join(ownership_panel::journal_file_name(
         &snap.pocket_address,
         net,
     ));

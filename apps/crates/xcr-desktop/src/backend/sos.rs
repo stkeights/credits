@@ -164,7 +164,7 @@ impl Worker<'_> {
                         }
                         st.sos = SosView::default();
                     });
-                    guard::refresh(self.state(), self.data(), &seed);
+                    guard::refresh(self.state(), &self.data(), &seed);
                 }
             }
             None => {
@@ -406,7 +406,7 @@ impl Worker<'_> {
 
     /// Re-reads the owner's kit (while it is open) and the guardian's book into the snapshot.
     fn refresh_sos(&self, seed: &[u8; 32]) {
-        guard::refresh(self.state(), self.data(), seed);
+        guard::refresh(self.state(), &self.data(), seed);
         let Some(decoy) = self.open_decoy() else {
             return;
         };

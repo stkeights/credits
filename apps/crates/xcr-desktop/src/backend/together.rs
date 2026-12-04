@@ -133,7 +133,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
     let snap = read_state(state);
     let mode = snap.active_mode;
     let ep = ctx.wallet_rpc_endpoint(mode);
-    let book = community_book_path(ctx.app_dir, &snap.pocket_address, net_code(mode));
+    let book = community_book_path(&ctx.data_dir(), &snap.pocket_address, net_code(mode));
     let spendable = snap.available_wallet_balance();
     drop(snap);
 
@@ -218,7 +218,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                 Ok((_, msg)) => {
                     CommunityBook::remember_pledge(&book, &seed, &id);
                     record_in_book(
-                        ctx.app_dir,
+                        &ctx.data_dir(),
                         state,
                         &seed,
                         xcr_sdk::KIND_SENT,
@@ -331,7 +331,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                     CommunityBook::remember_burn(&book, &seed, &receipt);
                     if token.is_none() {
                         record_in_book(
-                            ctx.app_dir,
+                            &ctx.data_dir(),
                             state,
                             &seed,
                             xcr_sdk::KIND_SENT,
@@ -388,7 +388,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                 Ok((rec, Ok(_))) => {
                     CommunityBook::remember_held(&book, &seed, &rec);
                     record_in_book(
-                        ctx.app_dir,
+                        &ctx.data_dir(),
                         state,
                         &seed,
                         "voucher_out",

@@ -245,7 +245,7 @@ pub fn clean(mut view: MilestonePledgeView) -> MilestonePledgeView {
 
 impl Worker<'_> {
     fn milestone_book(&self) -> PathBuf {
-        milestone_book_path(self.data(), &self.address(), self.net_tag())
+        milestone_book_path(&self.data(), &self.address(), self.net_tag())
     }
 
     /// Reads every followed pledge from the network by its ID. Once the network fails to

@@ -90,11 +90,11 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
 
 pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::LockP2pFiatEscrow {
         buyer_pubkey_hex66,
         trade_xcr_str,
@@ -174,7 +174,8 @@ pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>
 }
 
 pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'_>) {
-    let CommandCtx { app_dir, state, .. } = *ctx;
+    let CommandCtx { state, .. } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::ImportP2pFiatTicket { ticket } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -216,11 +217,11 @@ pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'
 
 pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::BuyerSignFiatSent { vault_id } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -271,11 +272,11 @@ pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>
 
 pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::SellerReleaseFiatEscrow {
         vault_id,
         buyer_cosig_hex,

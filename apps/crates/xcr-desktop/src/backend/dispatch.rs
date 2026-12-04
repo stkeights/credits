@@ -4,7 +4,7 @@
 //! handler.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use xcr_sdk::ZeroizingSeed;
@@ -21,10 +21,12 @@ use super::{
 
 /// What every command handler may use.
 #[derive(Clone, Copy)]
+///
+/// It holds no data folder: where wallet data goes depends on the session (the app's folder,
+/// or the duress PIN decoy's throwaway folder while it is open), and the commands that unlock
+/// and lock change the session as they run. [`CommandCtx::data_dir`] asks the session each
+/// time, so a command never writes to a folder the session has already left.
 pub(super) struct CommandCtx<'a> {
-    /// Where wallet data goes: the app's folder, or the throwaway folder of the duress PIN's
-    /// decoy while it is open.
-    pub(super) app_dir: &'a Path,
     /// The app's own folder even while the decoy is open: the nodes, updates and the wallet
     /// file live here.
     pub(super) real_app_dir: &'a Path,
@@ -38,6 +40,12 @@ pub(super) struct CommandCtx<'a> {
 }
 
 impl CommandCtx<'_> {
+    /// Where wallet data goes now: the app's folder, or the throwaway folder of the duress
+    /// PIN's decoy while it is open.
+    pub(super) fn data_dir(&self) -> PathBuf {
+        crate::safety_tab::data_dir(self.real_app_dir)
+    }
+
     /// Where this command's wallet requests go ([`wallet_route`](super::wallet_route)).
     pub(super) fn wallet_rpc_endpoint(&self, mode: ActiveNetworkMode) -> SocketAddr {
         wallet_rpc_endpoint(mode, self.t_port, self.m_port)
@@ -56,10 +64,7 @@ pub(super) fn handle_command(
 ) -> bool {
     let wallet_file = real_app_dir.join("wallet.dat");
     let pubkey_cache_file = real_app_dir.join("public_identity.hex");
-    // While the duress PIN's decoy is open, wallet data goes to its throwaway folder.
-    let data_dir = crate::safety_tab::data_dir(real_app_dir);
     let ctx = &CommandCtx {
-        app_dir: data_dir.as_path(),
         real_app_dir,
         state,
         unlocked_seed,
@@ -72,16 +77,8 @@ pub(super) fn handle_command(
     let closing = matches!(cmd, UserCommand::ShutdownAll);
     route(cmd, ctx);
     // Unlocking, locking, switching network and the decoy wallet all change which wallet core's
-    // scam shield and Silent SOS watch. Read the data folder again: the command may have
-    // opened or closed a decoy session.
-    sync_guards(
-        real_app_dir,
-        state,
-        unlocked_seed,
-        bot_proxy_seed,
-        t_port,
-        m_port,
-    );
+    // scam shield and Silent SOS watch.
+    Worker::new(ctx).sync_guards();
     // Unlocking, locking, switching network and the decoy wallet all change which keys the
     // other-chain engine may hold.
     external::sync(real_app_dir, state, unlocked_seed);
@@ -89,8 +86,8 @@ pub(super) fn handle_command(
 }
 
 /// Tells core which network the app is on and which wallet is open, with the files of the
-/// active wallet's data folder (a decoy session's own, while one is open). At start and after
-/// every command ([`Worker::sync_guards`]).
+/// active wallet's data folder (a decoy session's own, while one is open). At start; after
+/// every command [`handle_command`] does it ([`Worker::sync_guards`]).
 pub(super) fn sync_guards(
     real_app_dir: &Path,
     state: &SharedUiState,
@@ -101,9 +98,7 @@ pub(super) fn sync_guards(
 ) {
     let wallet_file = real_app_dir.join("wallet.dat");
     let pubkey_cache_file = real_app_dir.join("public_identity.hex");
-    let data_dir = crate::safety_tab::data_dir(real_app_dir);
     let ctx = CommandCtx {
-        app_dir: data_dir.as_path(),
         real_app_dir,
         state,
         unlocked_seed,

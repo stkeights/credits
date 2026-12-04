@@ -301,7 +301,7 @@ pub(in crate::backend) fn poll(
 }
 
 pub(super) fn add(w: &Worker<'_>, seed: &[u8; 32], code: &str, name: &str) {
-    let path = book_path(w.data(), &w.address(), w.mode());
+    let path = book_path(&w.data(), &w.address(), w.mode());
     let label = Some(name.trim()).filter(|n| !n.is_empty());
     match add_ward(&path, seed, code.trim(), label, now_secs()) {
         Ok(ward) => w.ok(format!(
@@ -313,7 +313,7 @@ pub(super) fn add(w: &Worker<'_>, seed: &[u8; 32], code: &str, name: &str) {
 }
 
 pub(super) fn remove(w: &Worker<'_>, seed: &[u8; 32], name: &str) {
-    let path = book_path(w.data(), &w.address(), w.mode());
+    let path = book_path(&w.data(), &w.address(), w.mode());
     match remove_ward(&path, seed, name) {
         Ok(ward) => w.ok(format!(
             "You no longer guard {}.",
@@ -324,7 +324,7 @@ pub(super) fn remove(w: &Worker<'_>, seed: &[u8; 32], name: &str) {
 }
 
 pub(super) fn set_delay(w: &Worker<'_>, secs: u64) {
-    let path = delay_path(w.data(), &w.address(), w.mode());
+    let path = delay_path(&w.data(), &w.address(), w.mode());
     let tmp = path.with_extension("tmp");
     let saved = std::fs::write(&tmp, secs.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
     if saved.is_err() {

@@ -27,11 +27,11 @@ use super::{cancellable, fallback_rpc_endpoint};
 
 pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::SendSimplePayment {
         to,
         amount_str,
@@ -143,11 +143,11 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
 
 pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::ClaimHandle { handle } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -192,11 +192,11 @@ pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) {
 
 pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
-        app_dir,
         state,
         unlocked_seed,
         ..
     } = *ctx;
+    let app_dir = &ctx.data_dir();
     let UserCommand::CreateDrop {
         each_amount_str,
         claims,

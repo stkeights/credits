@@ -131,7 +131,7 @@ pub fn load_keys(path: &Path, seed: &[u8; 32]) -> Vec<BoundTradeKey> {
 
 impl Worker<'_> {
     fn trade_key_book(&self) -> PathBuf {
-        trade_key_book_file(self.data(), &self.address(), self.net_tag())
+        trade_key_book_file(&self.data(), &self.address(), self.net_tag())
     }
 
     fn refresh_trade_keys(&self, seed: &[u8; 32]) {

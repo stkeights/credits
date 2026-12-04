@@ -24,27 +24,27 @@ fn wallet_node(ctx: &CommandCtx<'_>) -> SocketAddr {
 
 pub(super) fn payments(action: PaymentsAction, ctx: &CommandCtx<'_>) {
     let node = wallet_node(ctx);
-    crate::payments_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+    crate::payments_tab::handle(action, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);
 }
 
 pub(super) fn family(action: FamilyAction, ctx: &CommandCtx<'_>) {
     let node = wallet_node(ctx);
-    crate::family_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+    crate::family_tab::handle(action, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);
 }
 
 pub(super) fn guardian(action: GuardianAction, ctx: &CommandCtx<'_>) {
     let node = wallet_node(ctx);
-    crate::family_tab::handle_guardian(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+    crate::family_tab::handle_guardian(action, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);
 }
 
 pub(super) fn offline(action: OfflineAction, ctx: &CommandCtx<'_>) {
     let node = wallet_node(ctx);
-    crate::offline_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+    crate::offline_tab::handle(action, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);
 }
 
 pub(super) fn merchant(action: MerchantAction, ctx: &CommandCtx<'_>) {
     let node = wallet_node(ctx);
-    crate::merchant_tab::handle(action, ctx.app_dir, ctx.state, ctx.unlocked_seed, node);
+    crate::merchant_tab::handle(action, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);
 }
 
 /// Safeguards gets the app's own folder and works out the decoy session's folder itself.
