@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use xcr_cli::cli_scan_and_claim_stealth_v2_with_seed;
 use xcr_cli::swaps::{SwapBoard, claim_htlc, claimable_htlcs};
 use xcr_net::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::{Address, Amount};
+use xcr_types::{Address, Amount, PendingWithdrawal};
 
 use super::command::Command;
 use super::shared::{Books, mutate, now_secs, read, toast};
@@ -97,6 +97,9 @@ impl Poller {
         let mut scope: Option<(Address, Network)> = None;
         // The outbox: loaded for each wallet, and sent once the phone is back online.
         let mut outbox = super::outbox::Trigger::default();
+        // The queued Safety Vault withdrawals this poller last read, to see which ones the node
+        // pays out.
+        let mut vault_seen: Option<(Address, Vec<PendingWithdrawal>)> = None;
 
         loop {
             match poke.recv_timeout(TICK) {
@@ -140,7 +143,12 @@ impl Poller {
                 scope = Some((st.address, st.network));
             }
 
-            self.poll_balance(p, st.address, tick.is_multiple_of(CHECK_EVERY_TICKS));
+            self.poll_balance(
+                p,
+                st.address,
+                tick.is_multiple_of(CHECK_EVERY_TICKS),
+                &mut vault_seen,
+            );
             if let Some(c) = outbox.tick(&read(&self.state), now_secs()) {
                 let _ = self.cmd_tx.send(Command::Outbox(c));
             }
@@ -167,38 +175,60 @@ impl Poller {
         }
     }
 
-    fn poll_balance(&self, p: &mut RpcPool, addr: Address, check: bool) {
+    fn poll_balance(
+        &self,
+        p: &mut RpcPool,
+        addr: Address,
+        check: bool,
+        vault_seen: &mut Option<(Address, Vec<PendingWithdrawal>)>,
+    ) {
         let telem = p.call(&NodeRpcRequest::GetNetworkTelemetry);
         let req = NodeRpcRequest::GetPocket { address: addr };
         let mut pocket = p.call(&req);
         if check && let Ok(mine) = pocket {
             pocket = Ok(checked_against_others(p, &req, mine));
         }
-        let vault_wire = xcr_cli::vault_and_legacy_cli::fetch_vault_state(p.endpoint(), &addr);
+        let vault_wire = xcr_cli::vault_and_legacy_cli::fetch_vault_state(p.endpoint(), &addr).ok();
         let endpoint = p.endpoint().to_string();
-        let synced_vault = vault_wire.ok().map(|w| safety::vault_state_from_wire(&w));
-        let vault_total = synced_vault
-            .as_ref()
-            .map(|v| {
-                let pending = v
-                    .pending
-                    .iter()
-                    .fold(Amount::ZERO, |s, w| s.saturating_add(w.amount));
-                v.balance.saturating_add(pending)
-            })
-            .unwrap_or_else(|| read(&self.state).total_in_vault());
-        // Keep the tax history in step with the total XCR balance (Pocket + Safety Vault) so
-        // moving funds into or out of your own Safety Vault isn't misread as an incoming payment.
-        if let Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) = &pocket
-            && let Some(seed) = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes())
-        {
-            let seen = if *found { *balance } else { Amount::ZERO }.saturating_add(vault_total);
-            if let Some((kind, amount)) = self
-                .books
-                .current(&self.paths.data(), &self.state, |b| b.observe(&seed, seen))
-            {
+        let synced_vault = vault_wire.as_ref().map(safety::vault_state_from_wire);
+        let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
+        // Keep the tax history in step with the total XCR balance (Pocket + Safety Vault, queued
+        // withdrawals included) so moving funds into or out of your own Safety Vault isn't misread
+        // as an incoming payment. Both halves come from this reading: a Safety Vault not yet read
+        // from the node would make the first total too small and the next one look like income.
+        if let (Some(wire), Some(v), Some(seed)) = (&vault_wire, &synced_vault, seed) {
+            let before = match vault_seen.take() {
+                Some((owner, pending)) if owner == addr => pending,
+                _ => {
+                    let st = read(&self.state);
+                    if st.address == addr {
+                        st.vault.pending.clone()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            let pocket_seen = match &pocket {
+                Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) => {
+                    Some(if *found { *balance } else { Amount::ZERO })
+                }
+                _ => None,
+            };
+            let total_in_vault = v
+                .pending
+                .iter()
+                .fold(v.balance, |s, w| s.saturating_add(w.amount));
+            let wrote = self.books.current(&self.paths.data(), &self.state, |b| {
+                for w in safety::paid_out(&before, wire, addr) {
+                    safety::record_paid_out(b, &seed, w);
+                }
+                pocket_seen
+                    .and_then(|pocket| b.observe(&seed, pocket.saturating_add(total_in_vault)))
+            });
+            if let Some((kind, amount)) = wrote {
                 safety::alert(&self.state, kind, amount);
             }
+            *vault_seen = Some((addr, v.pending.clone()));
         }
         let saved_vault = mutate(&self.state, |st| {
             if st.address != addr {

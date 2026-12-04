@@ -12,7 +12,7 @@ use xcr_cli::vault_and_legacy_cli::{
     vault_emergency_cancel_with_seed, vault_queue_withdrawal_with_seed,
 };
 use xcr_net::VaultInfoWire;
-use xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS;
+use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, PocketBook};
 use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 
 use crate::core::controller::{Shared, Worker, fee, mutate, now_secs, read, receipt};
@@ -51,6 +51,46 @@ pub fn vault_state_from_wire(info: &VaultInfoWire) -> VaultState {
     v.next_withdrawal_id = next_id;
     v.pending = pending;
     v
+}
+
+/// What the history calls the Safety Vault.
+pub(crate) const VAULT_REFERENCE: &str = "Safety Vault";
+
+/// Writes down the network fee of a Safety Vault transaction, and nothing else. The poller
+/// counts Pocket plus Safety Vault (queued withdrawals included), so moving XCR between them
+/// changes that total only by the fee. Writing the amount moved would leave the next reading to
+/// explain it as an incoming payment.
+pub(crate) fn record_vault_fee(book: &mut PocketBook, seed: &[u8; 32], fee: Amount, memo: &str) {
+    if !fee.is_zero() {
+        book.record(seed, xcr_sdk::KIND_FEE_OR_OTHER, fee, VAULT_REFERENCE, memo);
+    }
+}
+
+/// Queued withdrawals to another address that the node has paid out: in `before`, gone from
+/// `after`, with their cooling window over by the node's clock. A cancel can only come inside
+/// the window, so it is never taken for a payout. A withdrawal home leaves Pocket plus Safety
+/// Vault as it was, so it is not one either.
+pub(crate) fn paid_out<'a>(
+    before: &'a [PendingWithdrawal],
+    after: &'a VaultInfoWire,
+    owner: Address,
+) -> impl Iterator<Item = &'a PendingWithdrawal> {
+    before.iter().filter(move |w| {
+        w.destination != owner
+            && w.unlock_at_ms <= after.now_ms
+            && !after.pending.iter().any(|p| p.0 == w.id)
+    })
+}
+
+/// Writes down XCR the Safety Vault paid out to another address: money out, like a payment.
+pub(crate) fn record_paid_out(book: &mut PocketBook, seed: &[u8; 32], w: &PendingWithdrawal) {
+    book.record(
+        seed,
+        xcr_sdk::KIND_SENT,
+        w.amount,
+        w.destination.to_string(),
+        "Paid out from the Safety Vault",
+    );
 }
 
 /// Background poller hook: queries metadata-only `LegacyOwnerStatusWire` for `owner`.
@@ -122,13 +162,7 @@ impl Worker {
         match receipt(vault_deposit_with_seed(&seed, amount, tl, tx_fee, ep)) {
             Ok(_) => {
                 self.books.current(&self.paths.data(), &self.state, |b| {
-                    b.record(
-                        &seed,
-                        xcr_sdk::KIND_MOVED_OUT,
-                        amount,
-                        "Safety Vault",
-                        "Safety Vault deposit",
-                    );
+                    record_vault_fee(b, &seed, tx_fee, "Fee for moving XCR into the Safety Vault");
                 });
                 self.sync_vault_and_legacy(&seed, ep);
                 let shown = read(&self.state).show(amount);
@@ -160,14 +194,16 @@ impl Worker {
                 Err(e) => return self.fail(format!("Invalid destination address: {e}")),
             }
         };
+        let tx_fee = fee();
         match receipt(vault_queue_withdrawal_with_seed(
-            &seed,
-            dest_addr,
-            amount,
-            fee(),
-            ep,
+            &seed, dest_addr, amount, tx_fee, ep,
         )) {
             Ok(_) => {
+                // Only the fee leaves now. A withdrawal home changes nothing more; one to another
+                // address is written down when the node pays it out (see `paid_out`).
+                self.books.current(&self.paths.data(), &self.state, |b| {
+                    record_vault_fee(b, &seed, tx_fee, "Fee for a Safety Vault withdrawal");
+                });
                 self.sync_vault_and_legacy(&seed, ep);
                 let shown = read(&self.state).show(amount);
                 self.ok(format!(
@@ -202,6 +238,8 @@ impl Worker {
         } else {
             vault_emergency_cancel_with_seed(&seed, withdrawal_id, None, ep)
         };
+        // An emergency cancel costs no fee and keeps the XCR in the Safety Vault, so Pocket plus
+        // Safety Vault stays as it was and there is nothing to write down.
         match receipt(res) {
             Ok(_) => {
                 if use_guardian {
@@ -214,5 +252,183 @@ impl Worker {
             }
             Err(e) => self.fail(format!("Couldn't cancel withdrawal #{withdrawal_id}: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xcr_net::VaultInfoWire;
+    use xcr_sdk::{KIND_RECEIVED, PocketBook};
+    use xcr_types::{Address, Amount, PendingWithdrawal};
+
+    use super::{paid_out, record_paid_out, record_vault_fee};
+    use crate::core::controller::now_secs;
+    use crate::core::controller::tax::prices::PriceBook;
+    use crate::core::controller::tax::report::{Flow, Method, build, utc_year};
+
+    const SEED: [u8; 32] = [7; 32];
+
+    fn xcr(n: u64) -> Amount {
+        Amount::from_bits(n * 1_000_000)
+    }
+
+    fn wire(
+        owner: Address,
+        balance: Amount,
+        pending: &[&PendingWithdrawal],
+        now_ms: u64,
+    ) -> VaultInfoWire {
+        VaultInfoWire {
+            owner,
+            balance,
+            timelock_ms: 0,
+            now_ms,
+            has_active_guardian: false,
+            pending: pending
+                .iter()
+                .map(|w| (w.id, w.destination, w.amount, w.unlock_at_ms))
+                .collect(),
+            next_withdrawal_id: 9,
+        }
+    }
+
+    /// What the poller sees after a node reading: payouts first, then Pocket plus Safety Vault.
+    fn reading(
+        book: &mut PocketBook,
+        before: &[PendingWithdrawal],
+        after: &VaultInfoWire,
+        pocket: Amount,
+    ) -> Option<(&'static str, Amount)> {
+        for w in paid_out(before, after, after.owner) {
+            record_paid_out(book, &SEED, w);
+        }
+        let in_vault = after
+            .pending
+            .iter()
+            .fold(after.balance, |s, w| s.saturating_add(w.2));
+        // A recorded change that doesn't show yet waits a few readings; give it those readings.
+        (0..4).find_map(|_| book.observe(&SEED, pocket.saturating_add(in_vault)))
+    }
+
+    #[test]
+    fn a_deposit_and_a_withdrawal_home_are_no_income() {
+        let dir = std::env::temp_dir().join(format!("xcr-mobile-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut book = PocketBook::open(dir.join("history-me-practice.dat"));
+        let me = Address([1; 32]);
+        let shop = Address([2; 32]);
+        let fee = Amount::from_bits(1_000);
+        let now_ms = now_secs() * 1_000;
+        let less = |a: Amount, n: u64| a.checked_sub(Amount::from_bits(1_000 * n)).unwrap();
+
+        // 100 XCR in the Pocket, nothing in the Safety Vault.
+        assert_eq!(
+            reading(
+                &mut book,
+                &[],
+                &wire(me, Amount::ZERO, &[], now_ms),
+                xcr(100)
+            ),
+            None
+        );
+
+        // Move 40 in: the total drops by the fee only.
+        record_vault_fee(
+            &mut book,
+            &SEED,
+            fee,
+            "Fee for moving XCR into the Safety Vault",
+        );
+        let parked = wire(me, xcr(40), &[], now_ms);
+        assert_eq!(reading(&mut book, &[], &parked, less(xcr(60), 1)), None);
+
+        // Queue all 40 home, then the node pays it out after the cooling window.
+        record_vault_fee(&mut book, &SEED, fee, "Fee for a Safety Vault withdrawal");
+        let home = PendingWithdrawal {
+            id: 1,
+            destination: me,
+            amount: xcr(40),
+            unlock_at_ms: now_ms + 10,
+        };
+        let queued = wire(me, Amount::ZERO, &[&home], now_ms);
+        assert_eq!(reading(&mut book, &[], &queued, less(xcr(60), 2)), None);
+        let released = wire(me, Amount::ZERO, &[], now_ms + 20);
+        assert_eq!(
+            reading(
+                &mut book,
+                std::slice::from_ref(&home),
+                &released,
+                less(xcr(100), 2)
+            ),
+            None
+        );
+
+        // 30 more in and queued to a shop; cancelled once inside the window, then paid out.
+        record_vault_fee(
+            &mut book,
+            &SEED,
+            fee,
+            "Fee for moving XCR into the Safety Vault",
+        );
+        record_vault_fee(&mut book, &SEED, fee, "Fee for a Safety Vault withdrawal");
+        let to_shop = PendingWithdrawal {
+            id: 2,
+            destination: shop,
+            amount: xcr(30),
+            unlock_at_ms: now_ms + 50,
+        };
+        let queued = wire(me, Amount::ZERO, &[&to_shop], now_ms + 30);
+        assert_eq!(reading(&mut book, &[], &queued, less(xcr(70), 4)), None);
+        let cancelled = wire(me, xcr(30), &[], now_ms + 40);
+        assert_eq!(
+            reading(
+                &mut book,
+                std::slice::from_ref(&to_shop),
+                &cancelled,
+                less(xcr(70), 4)
+            ),
+            None
+        );
+        let again = PendingWithdrawal {
+            id: 3,
+            unlock_at_ms: now_ms + 70,
+            ..to_shop.clone()
+        };
+        record_vault_fee(&mut book, &SEED, fee, "Fee for a Safety Vault withdrawal");
+        let queued = wire(me, Amount::ZERO, &[&again], now_ms + 60);
+        assert_eq!(reading(&mut book, &[], &queued, less(xcr(70), 5)), None);
+        let paid = wire(me, Amount::ZERO, &[], now_ms + 80);
+        assert_eq!(
+            reading(
+                &mut book,
+                std::slice::from_ref(&again),
+                &paid,
+                less(xcr(70), 5)
+            ),
+            None
+        );
+
+        let history = book.entries(&SEED);
+        assert!(
+            history.iter().all(|e| e.kind != KIND_RECEIVED),
+            "{history:?}"
+        );
+        let sent: Vec<_> = history
+            .iter()
+            .filter(|e| e.kind == xcr_sdk::KIND_SENT)
+            .collect();
+        assert_eq!(sent.len(), 1, "only the payout to the shop is money out");
+        assert_eq!(sent[0].amount, xcr(30));
+        assert_eq!(sent[0].reference, shop.to_string());
+
+        let year = utc_year(now_secs());
+        let report = build(&history, &PriceBook::default(), year, "USD", Method::Fifo);
+        assert_eq!(report.totals.received, 0);
+        assert!(report.rows.iter().all(|r| r.flow != Flow::In));
+        assert_eq!(
+            report.rows.iter().filter(|r| r.flow == Flow::Fee).count(),
+            5
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

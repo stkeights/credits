@@ -33,6 +33,7 @@ mod view;
 
 pub(super) use vault::poll_legacy_status;
 pub use vault::vault_state_from_wire;
+pub(crate) use vault::{paid_out, record_paid_out};
 pub(super) use view::{alert, reset_network_scoped_state};
 
 /// 60-second epochs per UTC day (`1,440`).
