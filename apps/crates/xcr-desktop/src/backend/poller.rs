@@ -332,16 +332,16 @@ pub(super) fn poll_network_and_wallet(
                 let delta = new_bal.checked_sub(st.balance).unwrap_or(Amount::ZERO);
                 let home = from_vault.min(delta);
                 let rest = delta.checked_sub(home).unwrap_or(Amount::ZERO);
-                let ep_num = st.epoch;
                 if !home.is_zero() {
                     st.recent_events
                         .push_front(format!("{VAULT_RETURN_WORDS} +{}", home.format_display(),));
                 }
                 if !rest.is_zero() {
-                    st.recent_events.push_front(format!(
-                        "⚡ Earned / Received +{} (Epoch #{ep_num})",
-                        rest.format_display(),
-                    ));
+                    // The balance rose by more than came home from the vault: a payment or a
+                    // reward, which a balance reading can't tell apart. Plain words, and no
+                    // network epoch number: the feed is for people, not for the node.
+                    st.recent_events
+                        .push_front(format!("Received or earned +{}", rest.format_display(),));
                 }
                 while st.recent_events.len() > 25 {
                     st.recent_events.pop_back();

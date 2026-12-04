@@ -106,7 +106,7 @@ pub(crate) fn returned_home(
 static FEED_VAULT_SEEN: Mutex<SeenPending> = Mutex::new(None);
 
 /// How much of a Pocket increase read now came back from the Safety Vault, for the session
-/// feed, which then says so instead of "Earned / Received". `vault` is read in the same tick as
+/// feed, which then says so instead of "Received or earned". `vault` is read in the same tick as
 /// the Pocket. Before the first reading this run, the withdrawals the screen shows stand in.
 pub(crate) fn feed_returned_home(
     owner: Address,

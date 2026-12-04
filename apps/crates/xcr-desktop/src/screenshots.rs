@@ -200,12 +200,12 @@ pub fn sample(dark: bool) -> UiSnapshot {
         vault,
         exchange,
         recent_events: [
-            "Earned / Received +0.40 XCR (Epoch #18214)",
+            "Received or earned +0.40 XCR",
             "Sent 12.50 XCR to @maria",
             "Swapped 100.00 XCR for 196 USDX",
             "Received 25.00 XCR from @sam",
             "Vault withdrawal of 40.00 XCR queued: unlocks in 24h",
-            "Earned / Received +0.38 XCR (Epoch #18213)",
+            "Received or earned +0.38 XCR",
         ]
         .into_iter()
         .map(String::from)
