@@ -15,9 +15,9 @@ use xcr_types::{Address, Amount, Hash32, VaultState};
 use crate::exchange::ExchangeSnapshot;
 use crate::updater::AutoUpdateStatus;
 
-use super::shield;
 use super::{cancellable, group_tabs, milestones, ownership};
 use super::{cash_links, metered, presigned_later, trade_keys};
+use super::{estate, shield};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveNetworkMode {
@@ -181,6 +181,8 @@ pub struct UiSnapshot {
     pub cancellable: cancellable::CancellableView,
     /// The scam shield, the co-pilot and the people this wallet looks after.
     pub shield: shield::ShieldView,
+    /// Estate cards being handed over or brought together. Memory only.
+    pub estate: estate::EstateView,
 }
 
 impl Default for UiSnapshot {
@@ -255,6 +257,7 @@ impl Default for UiSnapshot {
             merchant: Default::default(),
             cancellable: Default::default(),
             shield: Default::default(),
+            estate: Default::default(),
         }
     }
 }

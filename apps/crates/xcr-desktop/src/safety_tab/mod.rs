@@ -23,6 +23,7 @@ mod vault_ops;
 
 // The tab and its cards.
 mod duress_card;
+mod estate_card;
 mod legacy_card;
 mod looked_after;
 mod notebook_cards;
@@ -37,6 +38,7 @@ mod view;
 mod tests;
 
 pub use command::SafetyCommand;
+pub use estate_card::forget_unless_shown as forget_estate_unless_shown;
 pub(crate) use handler::handle;
 pub use looked_after::render_looked_after;
 pub use send_review::{annotate_review, send_extras};

@@ -43,6 +43,8 @@ mod wallet_move_ops;
 pub mod cancellable;
 /// Cash links: money anyone with the link and its PIN can claim (Pay, More ways to pay).
 pub mod cash_links;
+/// Estate cards for the owner and the heirs (Security and recovery, beside Legacy).
+pub mod estate;
 /// Other chains: the `xcr_multichain` engine and keeping it in step with the wallet.
 pub mod external;
 /// Splitting shared costs with friends (Together, "Split costs").

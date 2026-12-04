@@ -227,6 +227,13 @@ impl DesktopUi {
         if let Some(t) = cx.go.take() {
             self.go(t);
         }
+        // Estate cards live only while Security and recovery shows them.
+        crate::safety_tab::forget_estate_unless_shown(
+            snap,
+            self.screen == Screen::Security,
+            host.cmd_tx,
+            &mut self.security.safety.estate,
+        );
         if let Some(code) = self.pay.group_code.take() {
             self.together.accept_code(&code);
         }

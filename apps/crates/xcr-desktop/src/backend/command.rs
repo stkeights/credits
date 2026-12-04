@@ -4,10 +4,10 @@
 
 use xcr_types::{Amount, Hash32};
 
-use super::shield;
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
 use super::{cancellable, group_tabs, milestones, ownership, together};
 use super::{cash_links, metered, presigned_later, trade_keys};
+use super::{estate, shield};
 
 pub enum UserCommand {
     CreateOrSetupWallet {
@@ -203,6 +203,8 @@ pub enum UserCommand {
     Cancellable(cancellable::CancellableCommand),
     /// The scam shield and the co-pilot. Signing ones arrive after the review.
     Shield(shield::ShieldCommand),
+    /// Estate cards, owner and heir. Making cards and claiming arrive after the review.
+    Estate(estate::EstateCommand),
     ShutdownAll,
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices
     /// (`payments_tab`). Money-moving actions arrive here only after the review dialog.

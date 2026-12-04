@@ -155,6 +155,7 @@ pub(crate) fn switch_network(
         st.ownership = Default::default();
         st.cancellable = Default::default();
         st.shield = Default::default();
+        st.estate = Default::default();
         st.latest_drop.clear();
         st.claimed_handle = match mode {
             ActiveNetworkMode::PracticeTestnet => st.practice_claimed_handle.clone(),
@@ -233,6 +234,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.presigned_later = fresh.presigned_later;
     st.safety = fresh.safety;
     st.shield = fresh.shield;
+    st.estate = fresh.estate;
 }
 
 /// After a decoy session: the real wallet's files and cached identity, as at startup.

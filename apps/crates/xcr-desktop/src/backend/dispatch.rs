@@ -164,6 +164,7 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::PresignedLater(cmd) => Worker::new(ctx).handle_presigned_later(cmd),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Shield(cmd) => Worker::new(ctx).handle_shield(cmd),
+        C::Estate(cmd) => Worker::new(ctx).handle_estate(cmd),
         C::Ownership(cmd) => ownership::handle(cmd, ctx),
 
         // The Safety Vault.

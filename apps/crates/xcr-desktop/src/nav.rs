@@ -512,6 +512,12 @@ pub const COMMANDS: &[Command] = &[
         Target::screen(Screen::Security),
     ),
     go(
+        "Estate cards",
+        "estate seal heir inheritance cards claim",
+        Icon::Security,
+        Target::screen(Screen::Security),
+    ),
+    go(
         "Licences",
         "open source fonts icons",
         Icon::Info,

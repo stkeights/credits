@@ -15,6 +15,7 @@ use crate::theme_qr::ThemePalette;
 
 use super::command::SafetyCommand;
 use super::duress_card::duress_card;
+use super::estate_card::{EstateForm, estate_card};
 use super::legacy_card::legacy_split_card;
 use super::notebook_cards::{alerts_card, check_words_card, contacts_card, envelopes_card};
 use super::shamir_card::shamir_backup_card;
@@ -50,13 +51,15 @@ pub struct SafetyUi {
     pub shamir_threshold: u8,
     pub shamir_total: u8,
     pub shamir_combine_input: String,
-    // The scam shield and the co-pilot:
+    // The scam shield and the co-pilot, and estate cards:
     pub(super) shield: ShieldForm,
+    pub estate: EstateForm,
 }
 
 impl SafetyUi {
     /// Drops what was typed that must not outlive the session: passwords, PINs, cards.
     pub fn scrub_secrets(&mut self) {
+        self.estate.scrub();
         self.shield.cancel_code.clear();
     }
 }
@@ -92,6 +95,7 @@ impl Default for SafetyUi {
             shamir_total: 3,
             shamir_combine_input: String::new(),
             shield: ShieldForm::default(),
+            estate: EstateForm::default(),
         }
     }
 }
@@ -122,6 +126,7 @@ pub fn render(
     shield_cards(ui, snap, &th, &mut st.shield, cmd_tx);
     onchain_vault_card(ui, snap, pal, st, cmd_tx);
     legacy_split_card(ui, snap, pal, st, cmd_tx);
+    estate_card(ui, snap, &th, &mut st.estate, cmd_tx);
     shamir_backup_card(ui, snap, pal, st, cmd_tx);
     duress_card(ui, snap, pal, st, cmd_tx);
 }
