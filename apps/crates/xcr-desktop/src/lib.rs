@@ -52,6 +52,7 @@ mod ownership_ui;
 mod p2p_fiat;
 mod payments_tab;
 mod qr_sequence;
+mod recovery;
 mod review;
 mod safety_tab;
 mod screens;
