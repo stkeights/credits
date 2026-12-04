@@ -63,6 +63,10 @@ xcr-org/xcr-android
 
 Recipients are parsed and private addresses resolved in `xcr-core` (`xcr_sdk::parse_recipient`, `xcr_sdk::resolve_stealth_target`). The send form refuses input that the SDK does not recognise before anything can be signed.
 
+### Spreadsheet exports
+
+Every text cell of a CSV export (the tax report and Other assets' history) goes through the same check as `xcr-core`'s `csv_field`: a cell that starts with `=`, `+`, `-`, `@`, a tab, a carriage return or a newline, after any leading spaces or byte order mark, or with the full-width forms of those signs, is prefixed with `'` so a spreadsheet shows it as text instead of running it as a formula.
+
 ### Tests and screen snapshots
 
 `cargo test` draws every screen at phone size in light and dark mode without a GPU (`every_screen_draws`). Reference PNG snapshots live in `crates/xcr-mobile/tests/snapshots/`. Comparing and refreshing them needs a GPU, so those tests are marked `ignored`:

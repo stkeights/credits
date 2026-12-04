@@ -221,9 +221,21 @@ fn stamp((y, mo, d, h, mi, s): (i64, u32, u32, u32, u32, u32)) -> String {
 }
 
 /// Quotes a field when it needs it, and defuses text a spreadsheet would run as a formula,
-/// since memos and counterparty names come from other people.
-fn csv_field(s: &str) -> String {
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+/// since memos and counterparty names come from other people. Spreadsheets skip leading blanks
+/// and a byte-order mark before deciding a cell is a formula, and read the full-width signs
+/// (`＝`, `＋`, `－`, `＠`) as the ASCII ones, so the check looks past the blanks and knows those
+/// signs too (the same rule as `csv_field` in xcr-sdk's history export). The phone's own tax
+/// report uses it as well.
+pub fn csv_field(s: &str) -> String {
+    let first = s
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .chars()
+        .next();
+    let formula = matches!(
+        first,
+        Some('=' | '+' | '-' | '@' | '\u{ff1d}' | '\u{ff0b}' | '\u{ff0d}' | '\u{ff20}')
+    );
+    let s = if formula || s.starts_with(['\t', '\r', '\n']) {
         format!("'{s}")
     } else {
         s.to_owned()
@@ -397,5 +409,33 @@ mod tests {
              \"'=HYPERLINK(\"\"x\"\"), lunch\""
         );
         assert_eq!(lines[3], "");
+    }
+
+    #[test]
+    fn a_formula_is_defused_after_blanks_a_bom_or_in_full_width() {
+        for memo in [
+            "=WEBSERVICE(\"http://evil.tld/\")",
+            "  =1+1",
+            "\u{feff}=1+1",
+            "\u{3000}+1",
+            " \t-1",
+            "\u{ff1d}1+1",
+            "\u{ff0b}1",
+            "\u{ff0d}1",
+            "\u{ff20}SUM(A1)",
+            "@SUM(A1)",
+            "\tx",
+            "\rx",
+        ] {
+            let field = csv_field(memo);
+            let unquoted = field
+                .strip_prefix('"')
+                .and_then(|f| f.strip_suffix('"'))
+                .unwrap_or(&field);
+            assert!(unquoted.starts_with('\''), "{memo:?} -> {field:?}");
+        }
+        for plain in ["lunch", "café ☕", "1+1", "", "a=b"] {
+            assert_eq!(csv_field(plain), plain);
+        }
     }
 }

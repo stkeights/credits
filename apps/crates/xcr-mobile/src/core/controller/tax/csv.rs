@@ -118,17 +118,8 @@ pub fn date_utc(unix: u64) -> String {
 }
 
 /// Quotes a field when it needs it, and defuses text a spreadsheet would run as a formula,
-/// since memos and references can come from other people. The same rule as core's
-/// `xcr_sdk::tax_csv`.
+/// since memos and references can come from other people: Other assets' rule
+/// (`xcr_multichain::tax::csv_field`), which matches core's `csv_field`.
 pub fn csv_field(s: &str) -> String {
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        format!("'{s}")
-    } else {
-        s.to_owned()
-    };
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s
-    }
+    xcr_multichain::tax::csv_field(s)
 }
