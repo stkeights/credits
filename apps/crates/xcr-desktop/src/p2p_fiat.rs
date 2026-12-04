@@ -348,7 +348,7 @@ fn render_p2p_fiat_right_card(
                         if esc.buyer_address == snap.pocket_address {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if xcr_ui::Button::primary("I Sent Fiat — Sign Release")
+                                if xcr_ui::Button::primary("I sent the cash: sign the release")
                                     .compact()
                                     .show(ui, &kit::theme(pal))
                                     .clicked()
