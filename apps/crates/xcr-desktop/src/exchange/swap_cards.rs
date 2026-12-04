@@ -102,13 +102,13 @@ pub(super) fn render_simple_swap_ticket_card(
         ui.horizontal(|ui| {
             ui.label(TextRole::Subhead.text("Price room").color(pal.text_muted))
                 .on_hover_text("How far the price may move before the swap is cancelled");
-            let choices = [50u64, 100, 250];
-            let mut sel = choices
+            let mut sel = super::PRICE_ROOM
                 .iter()
-                .position(|b| *b == ex_ui.swap_slippage_bps)
+                .position(|(b, _)| *b == ex_ui.swap_slippage_bps)
                 .unwrap_or(1);
-            if kit::segments(ui, &th, &mut sel, &["0.5%", "1%", "2.5%"]).changed() {
-                ex_ui.swap_slippage_bps = choices[sel];
+            let words = super::PRICE_ROOM.map(|(_, w)| w);
+            if kit::segments(ui, &th, &mut sel, &words).changed() {
+                ex_ui.swap_slippage_bps = super::PRICE_ROOM[sel].0;
             }
         });
 

@@ -1152,6 +1152,27 @@ fn rewards_go_to_a_phone_only_after_the_person_agrees() {
     );
 }
 
+/// Trade, Swap: the price room offers the three choices a converting payment and a bundle
+/// offer, the ones `docs/GETTING_STARTED.md` names (0.5%, 1% or 3%).
+#[test]
+fn swap_offers_the_same_price_room_as_the_rest_of_the_app() {
+    let h = harness(
+        Target::segment(Screen::Trade, 0),
+        Vec2::new(1440.0, 2400.0),
+        false,
+        false,
+        false,
+    );
+    assert!(h.query_all_by_label("Price room").next().is_some());
+    for words in ["0.5%", "1%", "3%"] {
+        assert!(
+            h.query_all_by_label(words).next().is_some(),
+            "no {words:?} choice"
+        );
+    }
+    assert!(h.query_all_by_label("2.5%").next().is_none());
+}
+
 /// (file name part, window size)
 const SIZES: [(&str, Vec2); 2] = [
     ("1440x900", Vec2::new(1440.0, 900.0)),

@@ -215,7 +215,7 @@ pub fn render_send_option(
                 .desired_width(140.0),
         );
         ui.label(RichText::new("Price room:").small().color(pal.text_muted));
-        for (bps, lbl) in [(50u64, "0.5%"), (100, "1%"), (300, "3%")] {
+        for (bps, lbl) in crate::exchange::PRICE_ROOM {
             if ui.selectable_label(st.slippage_bps == bps, lbl).clicked() {
                 st.slippage_bps = bps;
             }
