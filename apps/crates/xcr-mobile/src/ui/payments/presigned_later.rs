@@ -38,7 +38,7 @@
 
 use egui::Ui;
 use xcr_sdk::{PresignedTransferV2, SignedPresignedTransferV2, format_utc_minute};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::core::controller::presigned_later::LaterCommand;
 use crate::core::{Command, Snapshot, fee, now_secs};
@@ -114,14 +114,18 @@ pub(super) fn read_unsigned(code: &str) -> Result<PresignedTransferV2, String> {
         .ok_or_else(|| String::from("That isn't a prepared transfer (xcrpresigned2_…)."))
 }
 
-/// Reads a signed dated transfer and checks its signature, for the send step.
-pub(super) fn read_signed(code: &str) -> Result<SignedPresignedTransferV2, String> {
+/// Reads a signed dated transfer and checks its signature for the network `chain`, for the
+/// send step.
+pub(super) fn read_signed(
+    chain: &ChainDomain,
+    code: &str,
+) -> Result<SignedPresignedTransferV2, String> {
     if !code.contains(':') {
         return Err(
             "This transfer isn't signed yet. Sign it on the wallet it's from first.".into(),
         );
     }
-    SignedPresignedTransferV2::parse(code).ok_or_else(|| {
+    SignedPresignedTransferV2::parse(chain, code).ok_or_else(|| {
         String::from("That isn't a signed transfer, or its signature doesn't match.")
     })
 }
@@ -150,7 +154,7 @@ pub(super) fn send_step(
     snap: &Snapshot,
     code: String,
 ) -> Option<Review> {
-    let s = match read_signed(&code) {
+    let s = match read_signed(&snap.network.profile().chain_domain(), &code) {
         Ok(s) => s,
         Err(e) => {
             widgets::error(ui, pal, &e);

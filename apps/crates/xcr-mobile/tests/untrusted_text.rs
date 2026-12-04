@@ -535,6 +535,12 @@ fn decimal_amounts_are_exact_or_refused_never_wrapped() {
 type Reader = Box<dyn Fn(&str)>;
 
 /// A reader whose result doesn't matter here, only that it comes back.
+/// The network the readers check signatures for. Hostile text must be refused calmly on any
+/// network; the app's own one is the practice network until the person picks mainnet.
+fn chain() -> xcr_types::ChainDomain {
+    xcr_mobile::core::Network::Testnet.profile().chain_domain()
+}
+
 fn reader<T>(read: impl Fn(&str) -> T + 'static) -> Reader {
     Box::new(move |text| {
         let _ = read(text);
@@ -572,7 +578,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "FeeCoverRequest::from_code",
-            reader(xcr_sdk::checkout::FeeCoverRequest::from_code),
+            reader(|t| xcr_sdk::checkout::FeeCoverRequest::from_code(&chain(), t)),
         ),
         ("fee_cover_url", reader(xcr_sdk::checkout::fee_cover_url)),
         (
@@ -742,11 +748,11 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "SignedPresignedTransferV2::parse",
-            reader(xcr_sdk::SignedPresignedTransferV2::parse),
+            reader(|t| xcr_sdk::SignedPresignedTransferV2::parse(&chain(), t)),
         ),
         (
             "MeteredCheck::from_uri",
-            reader(xcr_sdk::MeteredCheck::from_uri),
+            reader(|t| xcr_sdk::MeteredCheck::from_uri(&chain(), t)),
         ),
         (
             "MeterReading::from_uri",
@@ -755,7 +761,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ("metered_check_id_of", reader(xcr_cli::metered_check_id_of)),
         (
             "UndoCode::parse",
-            reader(|t| xcr_sdk::co_pilot::UndoCode::parse(t).map(|c| c.verify())),
+            reader(|t| xcr_sdk::co_pilot::UndoCode::parse(t).map(|c| c.verify(&chain()))),
         ),
         (
             "EstateCard::from_text",
@@ -769,7 +775,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
             "GuardianPack::open",
             reader(|t| {
                 let me = xcr_sdk::stealth_keypair(&[0x51; 32]);
-                xcr_sdk::silent_sos::GuardianPack::open(t, &me).is_ok()
+                xcr_sdk::silent_sos::GuardianPack::open(&chain(), t, &me).is_ok()
             }),
         ),
         (

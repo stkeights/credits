@@ -269,9 +269,12 @@ impl Worker {
     /// onboarding does. Runs in the background; says so if the network refuses, so an empty
     /// wallet isn't a mystery. `asked` is true when the user tapped the button.
     pub(super) fn request_practice_coins(&self, seed: &[u8; 32], asked: bool) {
-        let pk = xcr_sdk::pocket_keypair(seed).public_key();
+        let grant_from_miner = Amount::from_credits(25).unwrap_or(Amount::ZERO);
+        let daily_limit = Amount::from_credits(250).unwrap_or(Amount::ZERO);
+        // The node opens a Pocket only for its own key's signature, made for its network.
+        let (address, public_key, signature) =
+            xcr_sdk::sign_pocket_registration(&self.chain(), seed, daily_limit, grant_from_miner);
         let ep = self.endpoint();
-        let addr = read(&self.state).address;
         let state = Arc::clone(&self.state);
         let poke = self.poke.clone();
         let repaint = Arc::clone(&self.repaint);
@@ -279,10 +282,11 @@ impl Worker {
             let res = xcr_net::rpc_call(
                 ep,
                 &NodeRpcRequest::RegisterPocket {
-                    address: addr,
-                    public_key: pk,
-                    grant_from_miner: Amount::from_credits(25).unwrap_or(Amount::ZERO),
-                    daily_limit: Amount::from_credits(250).unwrap_or(Amount::ZERO),
+                    address,
+                    public_key,
+                    grant_from_miner,
+                    daily_limit,
+                    signature,
                 },
                 Duration::from_secs(4),
             );

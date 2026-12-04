@@ -37,6 +37,7 @@
 
 use egui::Ui;
 use xcr_sdk::{MeterReading, MeteredCheck, format_utc_minute};
+use xcr_types::ChainDomain;
 
 use super::{send, sentence};
 use crate::core::controller::metered::MeteredCommand;
@@ -51,25 +52,29 @@ use crate::ui::widgets::{self, Tone};
 pub(super) struct Opened {
     cheque_text: String,
     reading_text: String,
+    /// The network both were checked for: the one of the node in use.
+    chain: ChainDomain,
     cheque: Option<MeteredCheck>,
     /// The reading, or why it does not go with this cheque.
     reading: Option<Result<MeterReading, String>>,
 }
 
 impl Opened {
-    fn read(cheque_text: &str, reading_text: &str) -> Self {
-        let cheque = MeteredCheck::from_uri(cheque_text);
+    fn read(chain: ChainDomain, cheque_text: &str, reading_text: &str) -> Self {
+        let cheque = MeteredCheck::from_uri(&chain, cheque_text);
         let reading = (!reading_text.is_empty()).then(|| {
             let r = MeterReading::from_uri(reading_text)
                 .ok_or("That isn't a meter reading. Ask the payer for it again.")?;
             if let Some(c) = &cheque {
-                r.verify_for(c).map_err(|e| sentence(&e.to_string()))?;
+                r.verify_for(&chain, c)
+                    .map_err(|e| sentence(&e.to_string()))?;
             }
             Ok(r)
         });
         Self {
             cheque_text: cheque_text.to_owned(),
             reading_text: reading_text.to_owned(),
+            chain,
             cheque,
             reading,
         }
@@ -118,11 +123,11 @@ pub(super) fn get_paid(
     }
     let m = &mut st.meter;
     let (cheque_text, reading_text) = (m.cheque_in.trim(), m.reading_in.trim());
-    if m.opened
-        .as_ref()
-        .is_none_or(|o| o.cheque_text != cheque_text || o.reading_text != reading_text)
-    {
-        m.opened = Some(Opened::read(cheque_text, reading_text));
+    let chain = snap.network.profile().chain_domain();
+    if m.opened.as_ref().is_none_or(|o| {
+        o.cheque_text != cheque_text || o.reading_text != reading_text || o.chain != chain
+    }) {
+        m.opened = Some(Opened::read(chain, cheque_text, reading_text));
     }
     let opened = m.opened.as_ref()?;
     let now = now_secs();

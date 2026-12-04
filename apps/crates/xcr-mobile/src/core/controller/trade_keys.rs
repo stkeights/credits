@@ -200,6 +200,7 @@ impl Worker {
         }
         let Some(seed) = self.seed() else { return };
         let ep = self.endpoint();
+        let chain = self.chain();
         let salt = xcr_crypto::os_random_16();
         match cmd {
             TradeKeyCommand::Bind {
@@ -214,7 +215,7 @@ impl Worker {
                     return;
                 }
                 let (owner, owner_pubkey, tx_id, sig65) =
-                    match sign_trade_key_bind(&seed, &pk, &band, fee(), salt) {
+                    match sign_trade_key_bind(&chain, &seed, &pk, &band, fee(), salt) {
                         Ok(x) => x,
                         Err(e) => return self.fail(sentence(&e.to_string())),
                     };
@@ -256,7 +257,7 @@ impl Worker {
                     return;
                 }
                 let (owner, actor_pubkey, tx_id, sig65) =
-                    match sign_restricted_key_bind(&seed, &pk, KEY_ROLE_REVOKE, salt) {
+                    match sign_restricted_key_bind(&chain, &seed, &pk, KEY_ROLE_REVOKE, salt) {
                         Ok(x) => x,
                         Err(e) => return self.fail(sentence(e)),
                     };

@@ -43,7 +43,7 @@ use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use super::Section;
 use super::covered_fees::CoverMode;
 use super::presigned::PreMode;
-use crate::core::demo::demo_snapshot;
+use crate::core::demo::{demo_chain, demo_snapshot};
 use crate::core::{Appearance, Command, Controller, Snapshot, now_secs};
 use crate::runner::Insets;
 use crate::ui::{MobileApp, Tab};
@@ -112,6 +112,7 @@ fn issuing_and_revoking_keys_open_a_review_first() {
 fn covering_a_fee_reviews_the_payment_first() {
     let shop = Address::from_bytes([0x77; 32]);
     let req = xcr_sdk::checkout::FeeCoverRequest::build(
+        &demo_chain(),
         &[0x61; 32],
         shop,
         Amount::from_credits(3).unwrap(),

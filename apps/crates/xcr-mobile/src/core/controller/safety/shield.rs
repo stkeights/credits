@@ -385,7 +385,7 @@ impl Worker {
                     None => self.fail(
                         "That isn't a cancel code. The person you look after copies it from their Shield screen.",
                     ),
-                    Some(c) if !c.verify() => self.fail(
+                    Some(c) if !c.verify(&self.chain()) => self.fail(
                         "That cancel code wasn't signed by the wallet it names. It can't cancel anything.",
                     ),
                     Some(_) => match co_pilot::undo_with_code(code.trim(), ep) {

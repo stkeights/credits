@@ -301,6 +301,7 @@ impl Worker {
         }
         let Some(seed) = self.seed() else { return };
         let ep = self.endpoint();
+        let chain = self.chain();
         let book = self.meter_book();
         let shown = |a: Amount| read(&self.state).show(a);
         match cmd {
@@ -325,7 +326,7 @@ impl Worker {
                     return self.fail(sentence(&e.to_string()));
                 }
                 let expiry = now_secs().saturating_add(valid_secs);
-                match write_cheque(&book, &seed, to, ceiling, expiry) {
+                match write_cheque(&chain, &book, &seed, to, ceiling, expiry) {
                     Ok(check) => {
                         mutate(&self.state, |s| {
                             s.metered.shown =
@@ -346,7 +347,7 @@ impl Worker {
                 }
             }
 
-            MeteredCommand::Show(id) => match written(&book, &seed, &id) {
+            MeteredCommand::Show(id) => match written(&chain, &book, &seed, &id) {
                 Ok((_, check)) => mutate(&self.state, |s| {
                     s.metered.shown = Some(ShownCode::new(id, None, check.to_uri()));
                 }),
@@ -354,7 +355,7 @@ impl Worker {
             },
 
             MeteredCommand::SignReading { check_id, total } => {
-                match sign_reading(&book, &seed, &check_id, total) {
+                match sign_reading(&chain, &book, &seed, &check_id, total) {
                     Ok(reading) => {
                         mutate(&self.state, |s| {
                             s.metered.shown =
@@ -371,11 +372,11 @@ impl Worker {
             }
 
             MeteredCommand::Cancel(id) => {
-                let check = match written(&book, &seed, &id) {
+                let check = match written(&chain, &book, &seed, &id) {
                     Ok((_, c)) => c,
                     Err(e) => return self.fail(sentence(&e)),
                 };
-                let (actor_pubkey, actor_sig) = sign_metered_cancel(&seed, &id);
+                let (actor_pubkey, actor_sig) = sign_metered_cancel(&chain, &seed, &id);
                 let res = rpc_call(
                     ep,
                     &NodeRpcRequest::CashOrCancelMeteredCheck {
@@ -414,14 +415,14 @@ impl Worker {
                 reading,
                 amount,
             } => {
-                let Some(check) = MeteredCheck::from_uri(&cheque) else {
+                let Some(check) = MeteredCheck::from_uri(&chain, &cheque) else {
                     return self.fail("That isn't a metered cheque, or it was changed on the way.");
                 };
                 let Some(read_ing) = MeterReading::from_uri(&reading) else {
                     return self.fail("That isn't a meter reading. Ask the payer for it again.");
                 };
                 let (actor_pubkey, actor_sig) =
-                    match sign_metered_cash(&seed, &check, &read_ing, amount) {
+                    match sign_metered_cash(&chain, &seed, &check, &read_ing, amount) {
                         Ok(x) => x,
                         Err(e) => return self.fail(sentence(&e.to_string())),
                     };
@@ -466,6 +467,7 @@ mod tests {
     #[test]
     fn a_long_code_is_cut_into_qr_codes_that_join_back() {
         let check = MeteredCheck::issue(
+            &Network::Testnet.profile().chain_domain(),
             &[0x45; 32],
             Address::from_bytes([0x46; 32]),
             Amount::from_credits(5).unwrap(),

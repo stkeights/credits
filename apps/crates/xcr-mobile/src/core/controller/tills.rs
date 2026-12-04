@@ -184,14 +184,21 @@ impl Worker {
                 return false;
             }
         };
-        let (sender, sender_pubkey, tx_id, sig65) =
-            match sign_parallel_lane_pay(seed, &recipient, lane, lane_seq, plan.amount, fee()) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.fail(e);
-                    return false;
-                }
-            };
+        let (sender, sender_pubkey, tx_id, sig65) = match sign_parallel_lane_pay(
+            &self.chain(),
+            seed,
+            &recipient,
+            lane,
+            lane_seq,
+            plan.amount,
+            fee(),
+        ) {
+            Ok(x) => x,
+            Err(e) => {
+                self.fail(e);
+                return false;
+            }
+        };
         let res = rpc_call(
             ep,
             &NodeRpcRequest::ParallelLanePay {

@@ -37,14 +37,25 @@
 
 use egui::Ui;
 use xcr_cli::payments::PaymentsAction;
+use xcr_sdk::checkout::FeeCoverRequest;
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_types::{Amount, ChainDomain, MIN_BASE_FEE_BITS};
 
 use super::{PasteField, State, act};
 use crate::core::{Command, Controller, Snapshot, now_secs};
 use crate::ui::Review;
 use crate::ui::theme::{Palette, SPACE_S};
 use crate::ui::widgets::{self, Tone};
+
+/// Reads someone's covered-fee request and checks it for the network `chain` (the one this
+/// screen shows), in the words of core's `read_fee_cover_code`.
+fn read_request(chain: &ChainDomain, code: &str, now_unix: u64) -> Result<FeeCoverRequest, String> {
+    let req = FeeCoverRequest::from_code(chain, code)
+        .ok_or_else(|| String::from("That isn't a covered-fee request (xcrfeecover1_…)."))?;
+    req.check(chain, now_unix)
+        .map_err(|e| format!("Can't cover this request: {e}."))?;
+    Ok(req)
+}
 
 /// Which covered-fee task is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,7 +265,8 @@ fn cover_someones_fee(
         st.paste = Some(PasteField::CoverCode);
     }
     let code = st.cover_code.trim().to_owned();
-    let req = (!code.is_empty()).then(|| xcr_cli::payments::read_fee_cover_code(&code, now_secs()));
+    let chain = snap.network.profile().chain_domain();
+    let req = (!code.is_empty()).then(|| read_request(&chain, &code, now_secs()));
     if let Some(Err(e)) = &req {
         widgets::error(ui, pal, e);
     }

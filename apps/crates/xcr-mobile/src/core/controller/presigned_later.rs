@@ -143,6 +143,7 @@ fn plain(why: &str, t: Option<&PresignedTransferV2>) -> String {
 impl Worker {
     pub(super) fn handle_presigned_later(&self, cmd: LaterCommand) {
         let ep = self.endpoint();
+        let chain = self.chain();
         match cmd {
             LaterCommand::Dismiss => {
                 mutate(&self.state, |s| s.presigned_later = LaterView::default())
@@ -213,7 +214,7 @@ impl Worker {
                 if let Err(e) = xcr_cli::co_pilot::gate(&seed, &shield, t.amount) {
                     return self.fail(plain(&e.to_string(), None));
                 }
-                match t.sign_offline(&seed) {
+                match t.sign_offline(&chain, &seed) {
                     Ok((pk, sig)) => {
                         let code = t.signed_code(&pk, &sig);
                         mutate(&self.state, |s| {
@@ -232,7 +233,7 @@ impl Worker {
             }
 
             LaterCommand::Send { signed } => {
-                let Some(s) = SignedPresignedTransferV2::parse(&signed) else {
+                let Some(s) = SignedPresignedTransferV2::parse(&chain, &signed) else {
                     return self
                         .fail("That isn't a signed transfer, or its signature doesn't match.");
                 };
@@ -240,7 +241,7 @@ impl Worker {
                 let res = rpc_call(
                     ep,
                     &NodeRpcRequest::ParallelLanePayV2 {
-                        tx_id: t.signing_digest(),
+                        tx_id: t.signing_digest(&chain),
                         sender: t.sender,
                         sender_pubkey: s.pubkey,
                         recipient: t.recipient,
@@ -276,11 +277,11 @@ impl Worker {
                 if !self.spendable_check(fee()) {
                     return;
                 }
-                let (me, pk, tx_id, sig65) = match sign_lane_advance(&seed, lane_id, new_seq, fee())
-                {
-                    Ok(x) => x,
-                    Err(e) => return self.fail(plain(e, None)),
-                };
+                let (me, pk, tx_id, sig65) =
+                    match sign_lane_advance(&chain, &seed, lane_id, new_seq, fee()) {
+                        Ok(x) => x,
+                        Err(e) => return self.fail(plain(e, None)),
+                    };
                 let res = rpc_call(
                     ep,
                     &NodeRpcRequest::LaneAdvance {
@@ -331,7 +332,8 @@ mod tests {
             sender: xcr_sdk::pocket_keypair(&seed).address(),
             ..t.clone()
         };
-        let (pk, sig) = mine.sign_offline(&seed).unwrap();
+        let chain = crate::core::net::Network::Testnet.profile().chain_domain();
+        let (pk, sig) = mine.sign_offline(&chain, &seed).unwrap();
         assert_eq!(
             lane_of(&mine.signed_code(&pk, &sig)),
             Some((mine.sender, 42, 7))

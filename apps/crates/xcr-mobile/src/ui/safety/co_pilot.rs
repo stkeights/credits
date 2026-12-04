@@ -339,7 +339,9 @@ fn code_card(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Opt
         let (label, can) = match &parsed {
             _ if text.is_empty() => ("Paste the code", false),
             None => ("That isn't a cancel code", false),
-            Some(c) if !c.verify() => ("That code isn't signed by its wallet", false),
+            Some(c) if !c.verify(&snap.network.profile().chain_domain()) => {
+                ("That code isn't signed by its wallet", false)
+            }
             Some(_) if snap.busy.is_some() => ("Please wait…", false),
             Some(_) => ("Review", true),
         };

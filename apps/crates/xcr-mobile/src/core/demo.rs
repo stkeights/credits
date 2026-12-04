@@ -62,6 +62,12 @@ fn id(b: u8) -> Hash32 {
     Hash32([b; 32])
 }
 
+/// What the demo's signed offers and codes commit to: the practice network, which the demo
+/// wallet is on (`Snapshot::default`, and the practice node in its endpoint).
+pub fn demo_chain() -> xcr_types::ChainDomain {
+    super::net::Network::Testnet.profile().chain_domain()
+}
+
 fn xcr(whole: u64, frac_bits: u64) -> Amount {
     Amount::from_bits(whole * xcr_types::BITS_PER_CREDIT + frac_bits)
 }
@@ -73,6 +79,7 @@ fn demo_p2p(seed: &[u8; 32]) -> (AtomicSwapSnapshot, P2pFiatSnapshot) {
     let offer = |s: u8, xcr_whole: u64, asset: &str, amount: &str| {
         let (_, hl) = xcr_sdk::generate_htlc_secret(&[s; 32]);
         AtomicSwapOffer::sign_new(
+            &demo_chain(),
             &[s; 32],
             xcr(xcr_whole, 0),
             asset,
@@ -85,8 +92,17 @@ fn demo_p2p(seed: &[u8; 32]) -> (AtomicSwapSnapshot, P2pFiatSnapshot) {
     };
     let mine = |hl_seed: u8| {
         let (_, hl) = xcr_sdk::generate_htlc_secret(&[hl_seed; 32]);
-        AtomicSwapOffer::sign_new(seed, xcr(120, 0), "ETH", "0.035", hl, 7_200, expiry)
-            .expect("demo offer")
+        AtomicSwapOffer::sign_new(
+            &demo_chain(),
+            seed,
+            xcr(120, 0),
+            "ETH",
+            "0.035",
+            hl,
+            7_200,
+            expiry,
+        )
+        .expect("demo offer")
     };
     let me = xcr_sdk::pocket_keypair(seed);
     let swaps = AtomicSwapSnapshot {
@@ -114,6 +130,7 @@ fn demo_p2p(seed: &[u8; 32]) -> (AtomicSwapSnapshot, P2pFiatSnapshot) {
 
     let fiat_offer = |s: u8, xcr_whole: u64, rail: &str, price: &str| {
         AtomicSwapOffer::sign_new(
+            &demo_chain(),
             &[s; 32],
             xcr(xcr_whole, 0),
             rail,

@@ -37,7 +37,10 @@
 
 use egui::Ui;
 use xcr_cli::payments::PaymentsAction;
-use xcr_sdk::{Recipient, parse_decimal_xcr, parse_recipient};
+use xcr_sdk::{
+    PresignedTransfer, Recipient, SignedPresignedTransfer, parse_decimal_xcr, parse_recipient,
+};
+use xcr_types::ChainDomain;
 
 use super::presigned_later as later;
 use super::{PasteField, State};
@@ -46,6 +49,19 @@ use crate::core::{Command, Controller, Snapshot};
 use crate::ui::Review;
 use crate::ui::theme::{Palette, SPACE_S};
 use crate::ui::widgets::{self, Tone};
+
+/// Reads a signed transfer and checks its signature for the network `chain` (the one this
+/// screen shows), in the words of core's `read_presigned_signed`.
+fn read_signed(chain: &ChainDomain, code: &str) -> Result<SignedPresignedTransfer, String> {
+    if PresignedTransfer::from_uri(code).is_some() {
+        return Err(
+            "This transfer isn't signed yet. Sign it on the wallet it's from first.".into(),
+        );
+    }
+    SignedPresignedTransfer::parse(chain, code).ok_or_else(|| {
+        String::from("That isn't a signed transfer, or its signature doesn't match.")
+    })
+}
 
 /// Which step of a pre-signed transfer is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,7 +323,8 @@ fn presigned_send(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -
     if code.starts_with(xcr_sdk::PresignedTransferV2::PREFIX) {
         return later::send_step(ui, pal, snap, code);
     }
-    let s = (!code.is_empty()).then(|| xcr_cli::payments::read_presigned_signed(&code));
+    let chain = snap.network.profile().chain_domain();
+    let s = (!code.is_empty()).then(|| read_signed(&chain, &code));
     if let Some(Err(e)) = &s {
         widgets::error(ui, pal, e);
     }

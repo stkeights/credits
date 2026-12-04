@@ -45,7 +45,7 @@ use super::cash_links::CashMode;
 use super::metered::MeterMode;
 use crate::core::controller::cash_links::{CashLinkCommand, PinChoice};
 use crate::core::controller::metered::{MeteredCommand, ShownCode};
-use crate::core::demo::{demo_new_cash_link, demo_snapshot};
+use crate::core::demo::{demo_chain, demo_new_cash_link, demo_snapshot};
 use crate::core::{Appearance, Command, Controller, Snapshot, fee, now_secs};
 use crate::runner::Insets;
 use crate::ui::MobileApp;
@@ -321,6 +321,7 @@ fn snap_parts(text: &str) -> usize {
 fn cheque_and_reading(payee: Address, total: Amount) -> (MeteredCheck, String, String) {
     let secret = [0x71; 32];
     let check = MeteredCheck::issue(
+        &demo_chain(),
         &[0x72; 32],
         payee,
         xcr(30),
@@ -329,7 +330,7 @@ fn cheque_and_reading(payee: Address, total: Amount) -> (MeteredCheck, String, S
         [0x73; 16],
     )
     .unwrap();
-    let reading = MeterReading::sign(&secret, &check, total, None).unwrap();
+    let reading = MeterReading::sign(&demo_chain(), &secret, &check, total, None).unwrap();
     let (c, r) = (check.to_uri(), reading.to_uri());
     (check, c, r)
 }
@@ -383,8 +384,10 @@ fn a_cheque_for_someone_else_a_stray_reading_and_a_closed_cheque_cannot_be_cashe
     let (mine, my_cheque, my_reading) = cheque_and_reading(me, total);
     // A reading signed by another meter key.
     let stray = MeterReading::sign(
+        &demo_chain(),
         &[0x75; 32],
         &MeteredCheck::issue(
+            &demo_chain(),
             &[0x72; 32],
             me,
             xcr(30),

@@ -357,8 +357,10 @@ impl Controller {
         challenge: &str,
     ) -> Option<Result<String, xcr_sdk::OwnershipError>> {
         let seed = self.seed.lock().unwrap();
+        let seed = seed.as_ref()?;
         Some(xcr_sdk::prove_pocket_ownership(
-            seed.as_ref()?.as_bytes(),
+            &seed.chain_domain(),
+            seed.as_bytes(),
             challenge,
         ))
     }
@@ -446,6 +448,12 @@ impl Worker {
 
     fn endpoint(&self) -> std::net::SocketAddr {
         self.nodes.get(read(&self.state).network)
+    }
+
+    /// What a signature made now commits to: the network of the node the app talks to
+    /// ([`Self::endpoint`]), never a fixed one. A signature made for another network is refused.
+    fn chain(&self) -> xcr_types::ChainDomain {
+        read(&self.state).network.profile().chain_domain()
     }
 
     /// The wallet and network open now, which views read from this wallet's books record

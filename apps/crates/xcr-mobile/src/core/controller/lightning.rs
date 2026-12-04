@@ -236,8 +236,16 @@ impl Worker {
         // The lock's ID, worked out as core signs it, kept before anything is sent: an answer
         // lost on a poor connection never loses track of the XCR.
         let salt = random_salt16("XCR.MOBILE.LIGHTNING_LOCK.V1");
-        let escrow_id =
-            htlc_lock_signing_digest(&me, &maker, xcr, fee(), &inv.payment_hash, expiry, &salt);
+        let escrow_id = htlc_lock_signing_digest(
+            &self.chain(),
+            &me,
+            &maker,
+            xcr,
+            fee(),
+            &inv.payment_hash,
+            expiry,
+            &salt,
+        );
         let item = LnItem {
             role: Role::Payer,
             escrow_id,

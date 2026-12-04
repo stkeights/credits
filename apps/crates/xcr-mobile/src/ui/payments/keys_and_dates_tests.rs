@@ -45,7 +45,7 @@ use super::Section;
 use super::presigned::PreMode;
 use crate::core::controller::presigned_later::LaterCommand;
 use crate::core::controller::trade_keys::TradeKeyCommand;
-use crate::core::demo::demo_snapshot;
+use crate::core::demo::{demo_chain, demo_snapshot};
 use crate::core::{Appearance, Command, Controller, Snapshot, fee, now_secs};
 use crate::runner::Insets;
 use crate::ui::MobileApp;
@@ -163,7 +163,7 @@ fn dated(not_before_unix: u64) -> (PresignedTransferV2, String, String) {
         fee: fee(),
         not_before_unix,
     };
-    let (pk, sig) = t.sign_offline(&DEMO_SEED).unwrap();
+    let (pk, sig) = t.sign_offline(&demo_chain(), &DEMO_SEED).unwrap();
     let (unsigned, signed) = (t.to_uri(), t.signed_code(&pk, &sig));
     (t, unsigned, signed)
 }
@@ -283,7 +283,7 @@ fn an_undated_transfer_is_now_cancelled_by_moving_its_lane() {
         amount: Amount::from_credits(2).unwrap(),
         fee: fee(),
     };
-    let (pk, sig) = t.sign_offline(&DEMO_SEED).unwrap();
+    let (pk, sig) = t.sign_offline(&demo_chain(), &DEMO_SEED).unwrap();
     let signed = format!(
         "{}:{:02x}{}:{}",
         t.to_uri(),
