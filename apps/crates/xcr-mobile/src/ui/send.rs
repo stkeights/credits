@@ -66,6 +66,19 @@ pub struct State {
     pub(super) scan_requested: bool,
     /// "They receive" for a converting payment (`super::convert`).
     convert: super::convert::State,
+    /// The payment link that opened this screen, and what it says about it.
+    pub(super) link: Option<super::pay_link::Notice>,
+}
+
+impl State {
+    /// Back to sending XCR with nothing filled in, before a link fills the form.
+    pub(super) fn clear_for_link(&mut self) {
+        self.asset = None;
+        self.to.clear();
+        self.amount.clear();
+        self.memo.clear();
+        self.filled_from.clear();
+    }
 }
 
 type Parsed = Option<Result<ParsedRecipient, RecipientError>>;
@@ -85,6 +98,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Opti
         st.asset = None;
     }
 
+    super::pay_link::notice(ui, pal, st);
     let mut review = None;
     let _ = Card::new().show(ui, &theme, |ui| {
         ui.spacing_mut().item_spacing.y = xcr_ui::space::SM;

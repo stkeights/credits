@@ -123,6 +123,13 @@ pub fn run_desktop_preview(
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("create event loop");
+    // `XCR_MOBILE_OPEN_LINK=<link>` opens a payment link at start, as a tapped tag or the
+    // camera app would on a phone.
+    if let Ok(link) = std::env::var("XCR_MOBILE_OPEN_LINK")
+        && !link.is_empty()
+    {
+        crate::open_link(&link);
+    }
     crate::run(
         event_loop,
         DesktopPreview {

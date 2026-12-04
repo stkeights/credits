@@ -175,6 +175,7 @@ fn clear_color(c: egui::Color32) -> wgpu::Color {
 /// Runs the app until the OS closes it.
 pub fn run<P: Platform>(event_loop: EventLoop<Wake>, platform: P) {
     let proxy = event_loop.create_proxy();
+    crate::links::set_waker(proxy.clone());
     let mut app = Runner::new(platform, &proxy);
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("event loop exited with error: {e}");
@@ -185,6 +186,13 @@ pub fn run<P: Platform>(event_loop: EventLoop<Wake>, platform: P) {
 #[derive(Debug, Clone, Copy)]
 pub struct Wake {
     delay: Duration,
+}
+
+impl Wake {
+    /// Draw a frame now.
+    pub(crate) const NOW: Wake = Wake {
+        delay: Duration::ZERO,
+    };
 }
 
 struct Gpu {
@@ -383,6 +391,10 @@ impl<P: Platform> Runner<P> {
             right: raw.right / zoom,
         };
         app.set_reduce_motion(&self.ctx, self.reduce_motion);
+        // A link the system asked the app to open (`crate::open_link`).
+        if let Some(link) = crate::links::take() {
+            app.accept_link(link);
+        }
 
         let back = std::mem::take(&mut self.back);
         let output = self.ctx.run(input, |ctx| app.ui(ctx, insets, back));

@@ -169,6 +169,10 @@ const DEEPER: &[(&str, Setup)] = &[
     ("connectivity", |a| a.open(Route::Connectivity)),
     ("settings", |a| a.open(Route::Settings)),
     ("settings-your-computer", |a| a.open_home_node()),
+    ("pay-from-link", |a| {
+        a.open_link("https://xcr-credits.com/pay#xcr%3A%40maya.xcr%3Fchips%3D2500%26memo%3DLunch")
+    }),
+    ("pay-link-refused", |a| a.open_link("xcr://claim#00")),
     ("pay-lightning", |a| a.open_lightning_invoice("")),
     ("pay-lightning-invoice", |a| {
         let (invoice, _, _) =

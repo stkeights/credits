@@ -43,6 +43,8 @@
 //!
 //! - [`core`]: wallet keystore, network light client, market maths and the background controller.
 //! - [`ui`]: touch-first egui screens (Home, Pay, Trade, Grow, You), built from `xcr-ui`.
+//! - [`links`]: [`open_link`], for a payment link the phone was asked to open (an NFC tag, the
+//!   camera app, another app).
 //! - [`runner`]: the `winit` + `wgpu` + `egui` event loop, including surface teardown and
 //!   recreation across `Suspended` / `Resumed`.
 //! - [`preview`] (feature `desktop-preview`): phone-sized host preview runner shared by `xcr-ios`
@@ -65,6 +67,7 @@ compile_error!(
 
 pub mod core;
 pub mod licences;
+pub mod links;
 #[cfg(all(
     feature = "desktop-preview",
     any(windows, target_os = "macos", target_os = "linux")
@@ -73,4 +76,5 @@ pub mod preview;
 pub mod runner;
 pub mod ui;
 
+pub use links::open_link;
 pub use runner::{Haptic, Insets, Platform, run};

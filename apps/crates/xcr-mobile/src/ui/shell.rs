@@ -89,6 +89,8 @@ impl MobileApp {
             self.plate.scrub_secrets();
         }
         self.external.forward_notice(&self.ctrl);
+        // A payment link from a tag, the camera app or another app, once the wallet is unlocked.
+        self.show_held_link(&snap);
         // Estate cards are kept only while their screen shows them.
         let estate_shown = self.route() == Some(Route::Safeguards)
             && self.safety.section == safety::Section::Estate;
@@ -153,6 +155,11 @@ impl MobileApp {
             } else if self.lightning.accept_code(&text) {
                 // A code from someone paying a Lightning invoice through you: Pay, Lightning.
                 self.open(Route::Lightning);
+            } else if crate::core::pay_link::is_web_link(&text) {
+                // The website's payment link (a tag's QR code), read as if the camera app had
+                // opened it.
+                self.open_link(&text);
+                self.show_held_link(&snap);
             } else {
                 if !self.payments.accept_code(&text) {
                     self.send.to = text.trim().to_owned();

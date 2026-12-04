@@ -63,6 +63,7 @@ mod outbox;
 mod ownership;
 mod p2p;
 mod pay;
+mod pay_link;
 mod payments;
 mod plate;
 mod platform;
@@ -137,6 +138,8 @@ pub struct MobileApp {
     tax: tax::State,
     home_node: home_node::State,
     lightning: lightning::State,
+    /// A payment link opened from outside the app, waiting for the wallet to be unlocked.
+    held_link: Option<crate::links::Incoming>,
     /// The last toast seen, so each one gives one haptic.
     toast_seen: Option<Instant>,
     haptic: Option<Haptic>,
@@ -176,6 +179,7 @@ impl MobileApp {
             tax: Default::default(),
             home_node: Default::default(),
             lightning: Default::default(),
+            held_link: None,
             toast_seen: None,
             haptic: None,
         }
@@ -190,3 +194,6 @@ mod shell_tests;
 
 #[cfg(test)]
 mod reach_tests;
+
+#[cfg(test)]
+mod pay_link_tests;

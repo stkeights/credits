@@ -46,6 +46,8 @@ pub mod market;
 pub mod net;
 /// Payments waiting for a connection, sent by the phone itself when it reaches the network.
 pub mod outbox;
+/// Payment links that open the app: `xcr:` requests and the website's `/pay#` links.
+pub mod pay_link;
 pub mod recovery;
 pub mod scan;
 pub mod secure;
