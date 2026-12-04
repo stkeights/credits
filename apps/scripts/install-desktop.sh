@@ -33,7 +33,9 @@
 ##                            :::::::::::                                                         ##
 ## ============================================================================================== ##
 
-# Credits Desktop installer for macOS (Apple Silicon & Intel) and Linux (x86_64).
+# Credits Desktop installer for Linux (x86_64). Windows uses install-desktop.ps1. Credits for
+# macOS is coming soon: until its releases are published, this installer says so on a Mac. The
+# macOS install steps below are kept for then.
 #
 # Installs one named release, never "the latest": the download and its checksum come from
 # https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/, over HTTPS (TLS 1.2+), and
@@ -89,11 +91,11 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "${OS}:${ARCH}" in
-  Darwin:arm64)
-    ARTIFACT="Credits-macos-aarch64.app.zip"
-    ;;
-  Darwin:x86_64)
-    ARTIFACT="Credits-macos-x86_64.app.zip"
+  # When macOS releases are published again, these cases become
+  #   Darwin:arm64) ARTIFACT="Credits-macos-aarch64.app.zip" ;;
+  #   Darwin:x86_64) ARTIFACT="Credits-macos-x86_64.app.zip" ;;
+  Darwin:*)
+    fail "Credits for macOS is coming soon; releases are for Windows and Linux for now. To try it today, build from source: cargo install --locked --git https://github.com/${REPO}.git xcr-desktop"
     ;;
   Linux:x86_64)
     ARTIFACT="xcr-desktop-linux-x86_64"
