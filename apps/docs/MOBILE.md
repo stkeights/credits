@@ -70,6 +70,14 @@ When the camera permission is refused, the scanner says so and, on a platform wh
 
 While the screen is being recorded, mirrored or shared (`Platform::screen_captured`, for example `UIScreen.isCaptured` on iOS), the app draws only a cover that says Credits is hidden while the screen is being recorded or shared, so recovery words, keys and balances never reach a recording. A platform that can tell when this changes calls the repaint hook it is given in `Platform::watch_screen_capture`. Both default to "not captured", so a platform that cannot tell shows the app as before. Android blocks screenshots and recording of the app window with `FLAG_SECURE` instead.
 
+### Clipboard
+
+Other apps can read the clipboard (on Android before 10, any app in the background), and keyboards and sync services may keep what is on it. So:
+
+- **The recovery phrase never goes on the clipboard.** The 24 words, the metal-plate groups and words brought back from Shamir shares are shown only to be written down; no screen has a copy button for them, and `tests/device_build_guard.rs` (`recovery_words_are_never_put_on_the_clipboard`) fails the build if a copy of them appears. Credits Desktop follows the same rule (`tests/recovery_phrase_guard.rs` there), and its word grid can't be selected either.
+- **Everything else the wallet copies** (addresses, payment links, invoices, codes) is copied through `Platform::set_clipboard`, which keeps it on this phone and short-lived: on Android it is marked `ClipDescription.EXTRA_IS_SENSITIVE` (hidden from the preview and keyboard suggestions on Android 13+; older versions ignore the extra) and cleared after 60 seconds if the clipboard still holds it; on iOS it is written with `UIPasteboardOptionLocalOnly` (kept out of Universal Clipboard) and `UIPasteboardOptionExpirationDate` 60 seconds ahead.
+- **The app reads the clipboard only when you press Paste** (`App::take_paste_request`), never on its own.
+
 ### Spreadsheet exports
 
 Every text cell of a CSV export (the tax report and Other assets' history) goes through the same check as `xcr-core`'s `csv_field`: a cell that starts with `=`, `+`, `-`, `@`, a tab, a carriage return or a newline, after any leading spaces or byte order mark, or with the full-width forms of those signs, is prefixed with `'` so a spreadsheet shows it as text instead of running it as a formula.
