@@ -23,7 +23,7 @@ pub(super) fn shamir_backup_card(
     cmd_tx: &Sender<UserCommand>,
 ) {
     let th = kit::theme(pal);
-    kit::card(ui, &th, "Shamir k-of-n Guardian Share Backup", |ui| {
+    kit::card(ui, &th, "Backup shares", |ui| {
         kit::para(
             ui,
             &th,

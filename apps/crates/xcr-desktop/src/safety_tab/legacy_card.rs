@@ -30,7 +30,7 @@ pub(super) fn legacy_split_card(
     cmd_tx: &Sender<UserCommand>,
 ) {
     let th = kit::theme(pal);
-    kit::card(ui, &th, "Heartbeat Legacy Split Plan", |ui| {
+    kit::card(ui, &th, "Legacy plan", |ui| {
         kit::para(
             ui,
             &th,
@@ -81,7 +81,7 @@ pub(super) fn legacy_split_card(
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if Button::secondary("Check In (Heartbeat Ping)")
+            if Button::secondary("Check in")
                 .compact()
                 .show(ui, &th)
                 .clicked()
@@ -89,7 +89,7 @@ pub(super) fn legacy_split_card(
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::HeartbeatPing));
             }
             if snap.legacy.pending_claim_epoch().is_some()
-                && Button::destructive("Cancel Legacy Claim")
+                && Button::destructive("Cancel claim")
                     .compact()
                     .show(ui, &th)
                     .clicked()

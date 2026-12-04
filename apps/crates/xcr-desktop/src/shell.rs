@@ -125,6 +125,8 @@ pub struct DesktopUi {
     pub family: crate::family_tab::FamilyUi,
     /// The "A new update is available." dialog: when it may show (see [`UpdatePrompt`]).
     update_prompt: UpdatePrompt,
+    /// The card the last [`Target`] named, and how many more frames to wait for it to be drawn.
+    focus: Option<(&'static str, u8)>,
 }
 
 impl DesktopUi {
@@ -153,6 +155,7 @@ impl DesktopUi {
             advanced: Default::default(),
             family: Default::default(),
             update_prompt: UpdatePrompt::default(),
+            focus: None,
         };
         ui.go(start);
         ui
@@ -167,9 +170,12 @@ impl DesktopUi {
                 Screen::Trade => self.trade_segment = seg,
                 Screen::Grow => self.grow.segment = seg,
                 Screen::Together => self.together.segment = seg,
+                Screen::Security => self.security.segment = seg,
                 _ => {}
             }
         }
+        // A few frames: a card below a segment switch or a scroll is drawn a frame later.
+        self.focus = t.card.map(|c| (c, 4));
     }
 
     /// Draws one frame.
@@ -188,7 +194,7 @@ impl DesktopUi {
         if !ready {
             self.external.scrub_secrets();
             self.pay.payments.scrub_secrets();
-            self.security.safety.scrub_secrets();
+            self.security.scrub_secrets();
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(pal.bg))
                 .show(ctx, |ui| {
@@ -202,6 +208,17 @@ impl DesktopUi {
         self.sidebar(ctx, &mut cx);
         self.top_bar(ctx, &mut cx);
 
+        match self.focus {
+            Some((card, n)) if n > 0 => {
+                kit::ask_focus(ctx, card);
+                self.focus = Some((card, n - 1));
+            }
+            Some(_) => {
+                kit::drop_focus(ctx);
+                self.focus = None;
+            }
+            None => {}
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg))
             .show(ctx, |ui| {
@@ -229,6 +246,10 @@ impl DesktopUi {
                     });
             });
 
+        if self.focus.is_some() && kit::focus_asked(ctx).is_none() {
+            // The card was drawn and brought into view.
+            self.focus = None;
+        }
         review::show(ctx, &th.pal, host.cmd_tx);
         if !review::is_open(ctx) && !self.palette.open {
             self.update_dialog(ctx, &cx);
@@ -242,7 +263,7 @@ impl DesktopUi {
         // Estate cards live only while Security and recovery shows them.
         crate::safety_tab::forget_estate_unless_shown(
             snap,
-            self.screen == Screen::Security,
+            self.screen == Screen::Security && self.security.segment == nav::security::SAVINGS,
             host.cmd_tx,
             &mut self.security.safety.estate,
         );
@@ -818,10 +839,13 @@ fn nav_item(
     }
     let label = screen.label();
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, label));
+    // What is inside, on hover: the sidebar names eleven places, and the line under each title
+    // lets a person recognise which one holds a feature without opening them in turn
+    // (recognition over recall, Nielsen 6). Collapsed, the name comes first.
     let resp = if collapsed {
-        resp.on_hover_text(label)
+        resp.on_hover_text(format!("{label}\n{}", screen.blurb()))
     } else {
-        resp
+        resp.on_hover_text(screen.blurb())
     };
     ui.add_space(2.0);
     resp

@@ -224,6 +224,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.latest_drop = fresh.latest_drop;
     st.last_tax_export = fresh.last_tax_export;
     st.wallet_move = fresh.wallet_move;
+    st.phrase_checked = fresh.phrase_checked;
     st.ownership = fresh.ownership;
     st.payments = fresh.payments;
     st.together = fresh.together;

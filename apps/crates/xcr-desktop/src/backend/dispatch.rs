@@ -126,6 +126,7 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         cmd @ C::PrepareWalletMove { .. } => wallet_move_ops::handle_prepare_wallet_move(cmd, ctx),
         cmd @ C::ConfirmWalletMove => wallet_move_ops::handle_confirm_wallet_move(cmd, ctx),
         C::DismissWalletMove => wallet_move_ops::handle_dismiss_wallet_move(ctx),
+        C::ConfirmPhraseChecked => super::phrase_check::confirm(ctx),
 
         // Settings, updates, networks and nodes.
         C::SetDarkMode(dark) => settings_ops::set_dark_mode(dark, ctx),

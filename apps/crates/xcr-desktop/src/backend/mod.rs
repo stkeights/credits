@@ -26,6 +26,7 @@ mod updates;
 // The wallet itself: its identity per network and its files.
 mod history;
 mod persist;
+mod phrase_check;
 mod session;
 
 // Command handlers, by topic.
@@ -73,6 +74,8 @@ mod wallet_route;
 /// What the newer command handlers share on the command thread.
 mod worker;
 
+#[cfg(test)]
+mod checkup_decoy_tests;
 #[cfg(test)]
 mod mask_tests;
 #[cfg(test)]

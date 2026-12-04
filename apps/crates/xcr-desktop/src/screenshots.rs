@@ -438,7 +438,7 @@ fn together_draws_split_costs_and_pledges_in_stages() {
                 "Split costs (dark={dark}): nothing labelled {label:?}"
             );
         }
-        h.get_by_label("Pledges and more").click();
+        h.get_by_label("Hold, pledge, burn").click();
         h.run();
         assert!(
             h.query_all_by_label_contains("Pledges paid in stages")
@@ -484,6 +484,158 @@ fn pay_more_draws_cash_links_metered_cheques_and_trading_keys() {
             "Pay, More (dark={dark}): no trading key form"
         );
     }
+}
+
+/// Security and recovery's four parts, each with its cards, in light and dark; and every
+/// safeguard listed on Checkup opens its part (three clicks from launch: the sidebar, the
+/// part, the card).
+#[test]
+fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
+    use crate::nav::{SECURITY_SEGMENTS, security};
+    let parts: [(usize, &[&str]); 4] = [
+        (
+            security::CHECKUP,
+            &["Checkup", "Recovery phrase", "Safeguards", "in place"],
+        ),
+        (
+            security::PAYMENTS,
+            &[
+                "Scam shield settings",
+                "Contacts",
+                "Check words",
+                "Budgets",
+                "Alerts",
+            ],
+        ),
+        (
+            security::SAVINGS,
+            &[
+                "Legacy plan",
+                "Estate cards",
+                "Backup shares",
+                "Safety Vault controls",
+            ],
+        ),
+        (
+            security::FAMILY,
+            &[
+                "People I look after",
+                "Family pockets",
+                "Duress PIN",
+                "Silent SOS",
+            ],
+        ),
+    ];
+    for dark in [false, true] {
+        for (seg, labels) in parts {
+            let h = harness(
+                Target::segment(Screen::Security, seg),
+                Vec2::new(1440.0, 900.0),
+                dark,
+                false,
+                false,
+            );
+            assert!(
+                h.query_all_by_label(SECURITY_SEGMENTS[seg])
+                    .next()
+                    .is_some()
+            );
+            for label in labels {
+                assert!(
+                    h.query_all_by_label_contains(label).next().is_some(),
+                    "Security part {seg} (dark={dark}): nothing labelled {label:?}"
+                );
+            }
+        }
+    }
+    for (_, rows) in crate::screens::security::SAFEGUARDS {
+        for &(card, _, seg, _) in rows {
+            let mut h = harness(
+                Target::segment(Screen::Security, security::CHECKUP),
+                Vec2::new(1440.0, 900.0),
+                false,
+                false,
+                false,
+            );
+            h.query_all_by_label_contains(card)
+                .find(|n| n.role() == egui::accesskit::Role::Button)
+                .unwrap_or_else(|| panic!("no row for {card}"))
+                .click();
+            h.run();
+            assert_eq!(h.state().ui.screen, Screen::Security, "{card}");
+            assert_eq!(h.state().ui.security.segment, seg, "{card}");
+            assert!(
+                h.query_all_by_label_contains(card).next().is_some(),
+                "{card} isn't drawn on its part"
+            );
+        }
+    }
+}
+
+/// Every command palette entry opens a screen whose part (segment) exists, and the newer
+/// features are findable by the words people use for them (DESIGN.md §7: findable by search).
+#[test]
+fn the_newer_features_are_found_by_search() {
+    use crate::nav::{COMMANDS, matches};
+    for (query, title) in [
+        ("cash link", "Cash links"),
+        ("cheque", "Metered cheques"),
+        ("trading", "Trading keys"),
+        ("date", "Send on a date"),
+        ("split", "Split costs with friends"),
+        ("stages", "Pledges paid in stages"),
+        ("scam", "Scam shield"),
+        ("estate", "Estate cards"),
+        ("sos", "Silent SOS"),
+        ("look after", "People I look after"),
+        ("mainnet", "Move to mainnet when it opens"),
+        ("checkup", "Security checkup"),
+    ] {
+        assert!(
+            COMMANDS
+                .iter()
+                .any(|c| c.title == title && matches(query, &format!("{} {}", c.title, c.keywords))),
+            "{query:?} doesn't find {title:?}"
+        );
+    }
+    let segments = |s: Screen| match s {
+        Screen::Pay => crate::nav::PAY_SEGMENTS.len(),
+        Screen::Trade => crate::nav::TRADE_SEGMENTS.len(),
+        Screen::Grow => crate::nav::GROW_SEGMENTS.len(),
+        Screen::Together => crate::nav::TOGETHER_SEGMENTS.len(),
+        Screen::Security => crate::nav::SECURITY_SEGMENTS.len(),
+        _ => 0,
+    };
+    for c in COMMANDS {
+        if let crate::nav::Action::Go(t) = c.action
+            && let Some(seg) = t.segment
+        {
+            assert!(
+                seg < segments(t.screen),
+                "{} opens a part that isn't there",
+                c.title
+            );
+        }
+    }
+    // A search result lands on its card: Estate cards opens Savings and heirs.
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    let estate = COMMANDS.iter().find(|c| c.title == "Estate cards").unwrap();
+    if let crate::nav::Action::Go(t) = estate.action {
+        h.state_mut().ui.go(t);
+    }
+    h.run();
+    assert_eq!(h.state().ui.security.segment, crate::nav::security::SAVINGS);
+    assert!(
+        h.query_all_by_label_contains("Estate cards")
+            .next()
+            .is_some()
+    );
 }
 
 /// (file name part, window size)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Safeguards tab itself: its input state, the layout and the live-veto banner.
+//! The safeguards under Security and recovery: their input state, the layout of each part and
+//! the live-veto banner.
 
 use std::sync::mpsc::Sender;
 
@@ -104,8 +105,35 @@ impl Default for SafetyUi {
     }
 }
 
-/// Draws the tab.
-pub fn render(
+/// Reads the vault and Legacy plan once for each wallet and network, whichever part of
+/// Security and recovery is open: the checkup and Home both show what it finds.
+pub fn keep_loaded(snap: &UiSnapshot, st: &mut SafetyUi, cmd_tx: &Sender<UserCommand>) {
+    if !snap.initialized || snap.locked {
+        return;
+    }
+    let scope = (snap.pocket_address, snap.active_mode);
+    if st.loaded_for != Some(scope) {
+        st.loaded_for = Some(scope);
+        let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::RefreshVaultAndLegacy));
+    }
+}
+
+/// What can't wait, above every part of Security and recovery: a Legacy claim someone started
+/// on this wallet.
+pub fn urgent(
+    ui: &mut egui::Ui,
+    snap: &UiSnapshot,
+    pal: &ThemePalette,
+    cmd_tx: &Sender<UserCommand>,
+) {
+    if snap.initialized && !snap.locked {
+        live_veto_banner(ui, snap, pal, cmd_tx);
+    }
+}
+
+/// Security and recovery, Everyday payments: the scam shield and its co-pilot, then alerts,
+/// contacts with check words and budgets side by side.
+pub fn render_payments(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
     pal: &ThemePalette,
@@ -115,28 +143,73 @@ pub fn render(
     if !snap.initialized || snap.locked {
         return;
     }
-    let scope = (snap.pocket_address, snap.active_mode);
-    if st.loaded_for != Some(scope) {
-        st.loaded_for = Some(scope);
-        let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::RefreshVaultAndLegacy));
-    }
-
-    live_veto_banner(ui, snap, pal, cmd_tx);
-    alerts_card(ui, snap, pal, cmd_tx);
-    contacts_card(ui, snap, pal, st, cmd_tx);
-    check_words_card(ui, snap, pal, st, cmd_tx);
-    envelopes_card(ui, snap, pal, st, cmd_tx);
     let th = kit::theme(pal);
     shield_cards(ui, snap, &th, &mut st.shield, cmd_tx);
-    onchain_vault_card(ui, snap, pal, st, cmd_tx);
-    legacy_split_card(ui, snap, pal, st, cmd_tx);
-    estate_card(ui, snap, &th, &mut st.estate, cmd_tx);
-    shamir_backup_card(ui, snap, pal, st, cmd_tx);
-    duress_card(ui, snap, pal, st, cmd_tx);
-    sos_card(ui, snap, &th, &mut st.sos, cmd_tx);
+    kit::split(
+        ui,
+        st,
+        |ui, st| {
+            contacts_card(ui, snap, pal, st, cmd_tx);
+            check_words_card(ui, snap, pal, st, cmd_tx);
+        },
+        |ui, st| {
+            alerts_card(ui, snap, pal, cmd_tx);
+            envelopes_card(ui, snap, pal, st, cmd_tx);
+        },
+    );
 }
 
-/// Prominent 1-Tap Live Veto Banner shown whenever `legacy_owner_status.claim_started_epoch.is_some()`.
+/// Security and recovery, Savings and heirs: the Legacy plan and estate cards (what happens to
+/// the money later), then backup shares and the vault's quick controls.
+pub fn render_savings(
+    ui: &mut egui::Ui,
+    snap: &UiSnapshot,
+    pal: &ThemePalette,
+    st: &mut SafetyUi,
+    cmd_tx: &Sender<UserCommand>,
+) {
+    if !snap.initialized || snap.locked {
+        return;
+    }
+    let th = kit::theme(pal);
+    kit::split(
+        ui,
+        st,
+        |ui, st| {
+            legacy_split_card(ui, snap, pal, st, cmd_tx);
+            shamir_backup_card(ui, snap, pal, st, cmd_tx);
+        },
+        |ui, st| {
+            estate_card(ui, snap, &th, &mut st.estate, cmd_tx);
+            onchain_vault_card(ui, snap, pal, st, cmd_tx);
+        },
+    );
+}
+
+/// Security and recovery, Family and emergencies: the duress PIN and Silent SOS, the owner's
+/// side. Shown the same way in every session (`backend/sos.rs`).
+pub fn render_emergencies(
+    ui: &mut egui::Ui,
+    snap: &UiSnapshot,
+    pal: &ThemePalette,
+    st: &mut SafetyUi,
+    cmd_tx: &Sender<UserCommand>,
+) {
+    if !snap.initialized || snap.locked {
+        return;
+    }
+    let th = kit::theme(pal);
+    kit::split(
+        ui,
+        st,
+        |ui, st| duress_card(ui, snap, pal, st, cmd_tx),
+        |ui, st| sos_card(ui, snap, &th, &mut st.sos, cmd_tx),
+    );
+}
+
+/// The banner shown whenever someone started a claim on this wallet's Legacy plan and it hasn't
+/// finished: the one thing here that cannot wait, with its two answers next to it. Cancel is
+/// the destructive one, so it sits apart from "Check in" (DESIGN.md §1.7).
 fn live_veto_banner(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
@@ -147,23 +220,26 @@ fn live_veto_banner(
         return;
     };
     let th = kit::theme(pal);
-    let _ = Banner::danger("Someone started a Legacy claim on your wallet — tap Cancel Legacy Claim to stop it immediately")
+    let _ = Banner::danger("Someone started a Legacy claim on your wallet")
+        .icon(Icon::Alert)
         .message(&format!(
-            "Claim opened at epoch #{started_epoch}. Cancelling is instant and costs zero network fee."
+            "The claim opened at epoch {started_epoch}. If you're here, cancel it: it stops at once and has no network fee. Checking in also shows the wallet is in use."
         ))
         .show(ui, &th);
     ui.add_space(space::XS);
     ui.horizontal_wrapped(|ui| {
-        if Button::destructive("Cancel Legacy Claim")
+        if Button::destructive("Cancel claim")
             .icon(Icon::Warning)
             .show(ui, &th)
             .clicked()
         {
             let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::CancelLegacyClaim));
         }
-        if Button::secondary("Check In (Heartbeat Ping)")
+        ui.add_space(space::LG);
+        if Button::secondary("Check in")
             .icon(Icon::Check)
             .show(ui, &th)
+            .on_hover_text("Tells the network this wallet is in use, as any payment does.")
             .clicked()
         {
             let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::HeartbeatPing));

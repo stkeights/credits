@@ -99,6 +99,7 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
                 keys.as_bytes(),
                 xcr_sdk::SlotRole::Alone,
             );
+            super::phrase_check::load(&crate::safety_tab::data_dir(app_dir), st);
             set_toast(
                 st,
                 "Wallet created! Save your 24 recovery words safely.",
@@ -152,6 +153,7 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                     apply_derived_identity(st, derived);
                     st.seed_outdated = outdated;
                     crate::safety_tab::begin_session(app_dir, st, keys.as_bytes(), role);
+                    super::phrase_check::load(&crate::safety_tab::data_dir(app_dir), st);
                     set_toast(st, "Wallet unlocked.", true);
                 });
                 *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));

@@ -97,6 +97,22 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
                     cx.send(UserCommand::SetActiveNetwork(modes[sel]));
                 }
                 ui.add_space(space::XS);
+                // What happens next and when, in words, where the move is chosen (the
+                // command palette's "Move to mainnet when it opens" lands here).
+                if snap.active_mode == ActiveNetworkMode::PracticeTestnet && !snap.mainnet_open {
+                    let (icon, words) = if snap.auto_mainnet_armed {
+                        (
+                            Icon::Timer,
+                            "This app moves to mainnet by itself once mainnet is open. Nothing to do until then.",
+                        )
+                    } else {
+                        (
+                            Icon::Info,
+                            "This app stays on the practice network until you choose Mainnet above.",
+                        )
+                    };
+                    kit::status_line(ui, &th, Tone::Neutral, icon, words);
+                }
                 if snap.mainnet_open {
                     kit::kv(ui, &th, "Mainnet", "Open");
                 } else if snap.seconds_to_mainnet > 0 {

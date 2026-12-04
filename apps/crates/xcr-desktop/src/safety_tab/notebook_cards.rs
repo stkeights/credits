@@ -211,11 +211,11 @@ pub(super) fn envelopes_card(
     cmd_tx: &Sender<UserCommand>,
 ) {
     let main = mainnet(snap);
-    kit::card(ui, &kit::theme(pal), "Envelopes", |ui| {
+    kit::card(ui, &kit::theme(pal), "Budgets", |ui| {
         kit::para(
             ui,
             &kit::theme(pal),
-            "Budget categories for what you send. Pick one on the Send form, or sort this month's \
+            "Budget envelopes for what you send. Pick one on the Send form, or sort this month's \
              sends below. A limit warns you before a send would take an envelope near or over it. \
              Kept on this computer, encrypted with your wallet.",
         );

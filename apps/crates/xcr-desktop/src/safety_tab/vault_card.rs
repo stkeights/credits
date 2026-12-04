@@ -26,7 +26,7 @@ pub(super) fn onchain_vault_card(
     cmd_tx: &Sender<UserCommand>,
 ) {
     let th = kit::theme(pal);
-    kit::card(ui, &th, "On-Chain Safety Vault & Guardian Cancel", |ui| {
+    kit::card(ui, &th, "Safety Vault controls", |ui| {
         kit::para(
             ui,
             &th,

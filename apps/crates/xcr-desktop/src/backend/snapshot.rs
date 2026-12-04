@@ -152,6 +152,9 @@ pub struct UiSnapshot {
     pub last_tax_export: String,
     /// The wallet's seed was made by an earlier build and can be guessed: move to a new wallet.
     pub seed_outdated: bool,
+    /// The person checked their written recovery phrase against this wallet
+    /// (`phrase_check.rs`).
+    pub phrase_checked: bool,
     pub wallet_move: WalletMove,
     /// Deeds, endorsements and the deposit filter.
     pub ownership: ownership::OwnershipSnapshot,
@@ -247,6 +250,7 @@ impl Default for UiSnapshot {
             latest_drop: String::new(),
             last_tax_export: String::new(),
             seed_outdated: false,
+            phrase_checked: false,
             wallet_move: WalletMove::Idle,
             ownership: ownership::OwnershipSnapshot::default(),
             toast: None,

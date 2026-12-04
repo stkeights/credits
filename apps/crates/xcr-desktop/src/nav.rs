@@ -83,7 +83,9 @@ impl Screen {
         match self {
             Screen::Home => "Your money at a glance, and anything that needs you.",
             Screen::Activity => "Everything that came in and went out, newest first.",
-            Screen::Pay => "Send, receive and request XCR, and the ways apps and shops can pay.",
+            Screen::Pay => {
+                "Send, receive and request XCR; cash links, metered cheques, dated and pre-signed sends, and keys for apps and trading."
+            }
             Screen::Trade => {
                 "Swap tokens at the best price, place orders, trade other coins or buy for cash."
             }
@@ -92,7 +94,7 @@ impl Screen {
                 "Bitcoin, Ether, stablecoins, Solana, XRP and Litecoin, held by the same recovery phrase."
             }
             Screen::Together => {
-                "Hold a payment for someone, pool money towards a goal, split costs with friends, vote, or burn with a receipt."
+                "Hold a payment for someone, pool money towards a goal at once or in stages, split costs with friends, vote, or burn with a receipt."
             }
             Screen::Ownership => {
                 "Deeds and endorsements you hold or gave, who may pay you, and proof this wallet is yours."
@@ -102,7 +104,7 @@ impl Screen {
             }
             Screen::Node => "The network this app follows and how it's connected.",
             Screen::Security => {
-                "Your recovery phrase, your password and a checkup of what's left to do."
+                "A checkup of what's in place, your recovery phrase, the scam shield and co-pilot, savings and heirs, and the people you look after."
             }
             Screen::Settings => "Appearance, privacy of figures, updates and licences.",
             Screen::Advanced => {
@@ -170,16 +172,39 @@ pub const GROUPS: [Group; 5] = [
 pub const PAY_SEGMENTS: [&str; 4] = ["Send", "Receive", "Request", "More"];
 /// Trade's segments (§6).
 pub const TRADE_SEGMENTS: [&str; 4] = ["Swap", "Orders", "Other coins", "Cash"];
-/// Together's segments.
-pub const TOGETHER_SEGMENTS: [&str; 2] = ["Pledges and more", "Split costs"];
+/// Together's segments. The first names what it holds instead of "and more", so the person
+/// recognises where held payments and burns are without opening it (Nielsen 6).
+pub const TOGETHER_SEGMENTS: [&str; 2] = ["Hold, pledge, burn", "Split costs"];
 /// Grow's segments.
 pub const GROW_SEGMENTS: [&str; 2] = ["Safety Vault", "Pools"];
+/// Security and recovery's segments: what is in place first, then the safeguards grouped by
+/// what a person is trying to do (Hick's law: a wall of twelve cards becomes four short pages,
+/// each one click away; DESIGN.md §6: two to four peers in a segmented control).
+pub const SECURITY_SEGMENTS: [&str; 4] = [
+    "Checkup",
+    "Everyday payments",
+    "Savings and heirs",
+    "Family and emergencies",
+];
 
-/// A place to go: a screen and, for screens with segments, which one.
+/// Security's segments, by name, so links and tests don't count positions.
+pub mod security {
+    pub const CHECKUP: usize = 0;
+    pub const PAYMENTS: usize = 1;
+    pub const SAVINGS: usize = 2;
+    pub const FAMILY: usize = 3;
+}
+
+/// A place to go: a screen, for screens with segments which one, and the card to bring into
+/// view there (by its title).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
     pub screen: Screen,
     pub segment: Option<usize>,
+    /// The title of the card to scroll to, so a search result or a "needs you" row lands on the
+    /// card itself rather than the top of a long page (recognition over recall: nobody has to
+    /// remember where on the page it was).
+    pub card: Option<&'static str>,
 }
 
 impl Target {
@@ -187,6 +212,7 @@ impl Target {
         Self {
             screen,
             segment: None,
+            card: None,
         }
     }
 
@@ -194,6 +220,15 @@ impl Target {
         Self {
             screen,
             segment: Some(segment),
+            card: None,
+        }
+    }
+
+    /// The same place, with the card titled `title` brought into view.
+    pub const fn card(self, title: &'static str) -> Self {
+        Self {
+            card: Some(title),
+            ..self
         }
     }
 }
@@ -215,7 +250,10 @@ pub fn from_link(name: &str) -> Option<Target> {
         "vault" => Target::segment(Screen::Grow, 0),
         "pools" => Target::segment(Screen::Grow, 1),
         "split" => Target::segment(Screen::Together, 1),
-        "recovery" => Target::screen(Screen::Security),
+        "recovery" | "checkup" => Target::segment(Screen::Security, security::CHECKUP),
+        "safeguards" | "shield" => Target::segment(Screen::Security, security::PAYMENTS),
+        "heirs" | "estate" | "legacy" => Target::segment(Screen::Security, security::SAVINGS),
+        "family" => Target::segment(Screen::Security, security::FAMILY),
         other => {
             return Screen::ALL
                 .into_iter()
@@ -353,37 +391,43 @@ pub const COMMANDS: &[Command] = &[
         "Pre-signed transfers",
         "lane offline sign ahead schedule",
         Icon::Pending,
-        Target::segment(Screen::Pay, 3),
+        Target::segment(Screen::Pay, 3).card("Pre-signed transfers"),
+    ),
+    go(
+        "Send on a date",
+        "dated pre-signed later not before schedule future",
+        Icon::Timer,
+        Target::segment(Screen::Pay, 3).card("Pre-signed transfers"),
     ),
     go(
         "Limited keys",
         "app script spending limit key",
         Icon::Key,
-        Target::segment(Screen::Pay, 3),
+        Target::segment(Screen::Pay, 3).card("Limited keys"),
     ),
     go(
         "Covered fees",
         "pay someone's fee sponsor",
         Icon::Coins,
-        Target::segment(Screen::Pay, 3),
+        Target::segment(Screen::Pay, 3).card("Fee covered by someone else"),
     ),
     go(
         "Cash links",
-        "send money as a link pin claim voucher",
+        "send money as a link pin claim voucher take back",
         Icon::Link,
-        Target::segment(Screen::Pay, 3),
+        Target::segment(Screen::Pay, 3).card("Cash links"),
     ),
     go(
         "Metered cheques",
-        "meter fuel charging taxi reading cheque",
+        "meter fuel charging taxi reading cheque cash",
         Icon::Timer,
-        Target::segment(Screen::Pay, 3),
+        Target::segment(Screen::Pay, 3).card("Metered cheques"),
     ),
     go(
         "Trading keys",
         "trading app bot price band limited key",
         Icon::Key,
-        Target::segment(Screen::Pay, 3),
+        Target::segment(Screen::Pay, 3).card("Limited keys"),
     ),
     go(
         "Swap tokens",
@@ -427,17 +471,18 @@ pub const COMMANDS: &[Command] = &[
         Icon::Invest,
         Target::segment(Screen::Grow, 1),
     ),
+    // Together's first segment, opened on it even from Split costs.
     go(
         "Hold a payment for someone",
-        "held escrow claim",
+        "held escrow claim take back",
         Icon::Held,
-        Target::screen(Screen::Together),
+        Target::segment(Screen::Together, 0).card("Held payments"),
     ),
     go(
         "Group pledges",
         "pool goal crowdfund",
         Icon::Pledge,
-        Target::screen(Screen::Together),
+        Target::segment(Screen::Together, 0).card("Group pledges"),
     ),
     go(
         "Split costs with friends",
@@ -447,15 +492,15 @@ pub const COMMANDS: &[Command] = &[
     ),
     go(
         "Pledges paid in stages",
-        "milestone veto stages crowdfund",
+        "milestone veto stages crowdfund stop",
         Icon::Pledge,
-        Target::segment(Screen::Together, 0),
+        Target::segment(Screen::Together, 0).card("Pledges paid in stages"),
     ),
     go(
         "Burn with a receipt",
         "burn destroy receipt",
         Icon::Receipt,
-        Target::screen(Screen::Together),
+        Target::segment(Screen::Together, 0).card("Burn receipts"),
     ),
     go(
         "Deeds and endorsements",
@@ -494,34 +539,82 @@ pub const COMMANDS: &[Command] = &[
         Target::screen(Screen::Node),
     ),
     go(
+        "Move to mainnet when it opens",
+        "mainnet launch open automatic switch real xcr",
+        Icon::Network,
+        Target::screen(Screen::Node).card("Network"),
+    ),
+    go(
+        "Things that need you",
+        "to do needs attention review urgent",
+        Icon::Notifications,
+        Target::screen(Screen::Home).card("Needs you"),
+    ),
+    go(
+        "Security checkup",
+        "check safe done what's left",
+        Icon::Security,
+        Target::segment(Screen::Security, security::CHECKUP).card("Checkup"),
+    ),
+    go(
         "Show recovery phrase",
         "words backup seed 24",
         Icon::Phrase,
-        Target::screen(Screen::Security),
+        Target::segment(Screen::Security, security::CHECKUP).card("Recovery phrase"),
     ),
     go(
         "Scam shield",
         "co-pilot copilot hold new recipient cancel code trusted",
         Icon::Security,
-        Target::screen(Screen::Security),
+        Target::segment(Screen::Security, security::PAYMENTS).card("Scam shield settings"),
     ),
     go(
-        "People I look after",
-        "co-pilot copilot guardian ward family watch sos",
-        Icon::Security,
-        Target::screen(Screen::Security),
+        "Contacts and check words",
+        "address book look-alike verify",
+        Icon::Contacts,
+        Target::segment(Screen::Security, security::PAYMENTS).card("Contacts"),
+    ),
+    go(
+        "Budgets",
+        "envelope monthly limit spending",
+        Icon::Coins,
+        Target::segment(Screen::Security, security::PAYMENTS).card("Budgets"),
+    ),
+    go(
+        "Legacy plan",
+        "heirs inheritance inactive heartbeat",
+        Icon::Family,
+        Target::segment(Screen::Security, security::SAVINGS).card("Legacy plan"),
     ),
     go(
         "Estate cards",
         "estate seal heir inheritance cards claim",
-        Icon::Security,
-        Target::screen(Screen::Security),
+        Icon::Deed,
+        Target::segment(Screen::Security, security::SAVINGS).card("Estate cards"),
+    ),
+    go(
+        "Backup shares",
+        "split recovery phrase trusted people shamir",
+        Icon::Phrase,
+        Target::segment(Screen::Security, security::SAVINGS).card("Backup shares"),
+    ),
+    go(
+        "People I look after",
+        "co-pilot copilot guardian ward family watch sos",
+        Icon::Family,
+        Target::segment(Screen::Security, security::FAMILY).card("People I look after"),
+    ),
+    go(
+        "Family pockets",
+        "child pocket money allowance parent",
+        Icon::Family,
+        Target::segment(Screen::Security, security::FAMILY).card("Family pockets"),
     ),
     go(
         "Silent SOS",
         "duress guardian alert courier emergency",
-        Icon::Security,
-        Target::screen(Screen::Security),
+        Icon::Support,
+        Target::segment(Screen::Security, security::FAMILY).card("Silent SOS"),
     ),
     go(
         "Licences",

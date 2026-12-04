@@ -6,6 +6,7 @@
 
 pub mod activity;
 pub mod advanced;
+pub mod checkup;
 pub mod external;
 pub mod grow;
 pub mod home;
@@ -14,6 +15,7 @@ pub mod node;
 pub mod onboarding;
 pub mod ownership;
 pub mod pay;
+pub mod phrase_check;
 pub mod security;
 pub mod settings;
 pub mod together;

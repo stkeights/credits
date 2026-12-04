@@ -52,4 +52,6 @@ pub(crate) use session::{
     reload_notebook,
 };
 pub use shield_card::{blocks as shield_blocks, held as shield_held, urgent_banners};
-pub use view::{SafetyUi, render};
+pub use view::{
+    SafetyUi, keep_loaded, render_emergencies, render_payments, render_savings, urgent,
+};

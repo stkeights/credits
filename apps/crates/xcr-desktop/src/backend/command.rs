@@ -183,6 +183,8 @@ pub enum UserCommand {
     /// Moves the money to the prepared wallet and switches to it.
     ConfirmWalletMove,
     DismissWalletMove,
+    /// The person picked every word of the recovery phrase check correctly.
+    ConfirmPhraseChecked,
     /// Deeds, endorsements and the deposit filter.
     Ownership(ownership::OwnershipCommand),
     /// Group pledges, polls, burn receipts and held payments.

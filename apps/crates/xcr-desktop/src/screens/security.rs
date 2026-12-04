@@ -1,24 +1,150 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Security and recovery: a checkup of what's done and what's left (never nagging), the
-//! recovery phrase, locking, moving away from an outdated wallet, and the home for family
-//! and recovery contacts.
+//! Security and recovery (`docs/DESIGN.md` §7 and §9), in four parts:
+//!
+//! - **Checkup**: what is in place and what is left (`checkup.rs`), the recovery phrase and
+//!   checking the written copy, moving away from an outdated wallet, and every safeguard listed
+//!   by what it is for, one click from its card.
+//! - **Everyday payments**: the scam shield and co-pilot, alerts, contacts with check words and
+//!   budgets.
+//! - **Savings and heirs**: the Legacy plan, estate cards, backup shares and the vault's quick
+//!   controls.
+//! - **Family and emergencies**: the people this wallet looks after, family pockets, the duress
+//!   PIN and Silent SOS.
+//!
+//! Twelve cards on one long page asked people to scroll and scan them all (Hick's law); four
+//! peers in a segmented control keep each page short, and the list of safeguards on Checkup
+//! says where each one is, so nothing is hidden. What can't wait (an SOS from someone guarded,
+//! a co-pilot's request, a Legacy claim) shows above every part.
 
 use eframe::egui;
-use xcr_ui::{Avatar, Banner, Button, Icon, ListRow, StatusChip, Tone, space};
+use xcr_ui::{Avatar, Banner, Button, Icon, ListRow, Tone, space};
 
 use crate::backend::UserCommand;
 use crate::kit;
-use crate::nav::{Screen, Target};
+use crate::nav::{SECURITY_SEGMENTS, Screen, Target, security};
 use crate::shell::Cx;
 use crate::wallet_move::{self, MoveUi};
+
+use super::checkup;
+use super::phrase_check::PhraseCheck;
 
 #[derive(Default)]
 pub struct SecurityUi {
     show_words: bool,
+    /// Which part is open ([`SECURITY_SEGMENTS`]).
+    pub segment: usize,
+    check: PhraseCheck,
     pub move_ui: MoveUi,
     pub safety: crate::safety_tab::SafetyUi,
 }
+
+impl SecurityUi {
+    /// Forgets what must not outlive the session: typed secrets and the words a phrase check
+    /// held.
+    pub fn scrub_secrets(&mut self) {
+        self.safety.scrub_secrets();
+        self.check.scrub();
+        self.show_words = false;
+    }
+}
+
+/// One safeguard in the list on Checkup: its title (the card's), where it is, and one line on
+/// when to use it.
+type Safeguard = (&'static str, Icon, usize, &'static str);
+
+/// Every safeguard, grouped by what a person is trying to do (recognition over recall: the
+/// choice is first "what for", then "which"). The same in every session: what is listed never
+/// depends on what is set up (`backend/sos.rs`).
+pub const SAFEGUARDS: [(&str, &[Safeguard]); 3] = [
+    (
+        "Everyday payments",
+        &[
+            (
+                "Scam shield settings",
+                Icon::Security,
+                security::PAYMENTS,
+                "Holds big payments to new people; a co-pilot you trust can stop a scam",
+            ),
+            (
+                "Contacts",
+                Icon::Contacts,
+                security::PAYMENTS,
+                "People you pay, with words to check it's really them",
+            ),
+            (
+                "Budgets",
+                Icon::Coins,
+                security::PAYMENTS,
+                "Monthly limits for what you send",
+            ),
+            (
+                "Alerts",
+                Icon::Notifications,
+                security::PAYMENTS,
+                "What this wallet noticed and told you about",
+            ),
+        ],
+    ),
+    (
+        "Savings and heirs",
+        &[
+            (
+                "Legacy plan",
+                Icon::Family,
+                security::SAVINGS,
+                "Who receives your money if the wallet goes quiet for a long time",
+            ),
+            (
+                "Estate cards",
+                Icon::Deed,
+                security::SAVINGS,
+                "Cards your heirs bring together to claim",
+            ),
+            (
+                "Backup shares",
+                Icon::Phrase,
+                security::SAVINGS,
+                "Split your recovery phrase between people you trust",
+            ),
+            (
+                "Safety Vault controls",
+                Icon::Vault,
+                security::SAVINGS,
+                "Savings that take 24 hours to leave, so a theft can be stopped",
+            ),
+        ],
+    ),
+    (
+        "Family and emergencies",
+        &[
+            (
+                "People I look after",
+                Icon::Together,
+                security::FAMILY,
+                "Their payments to new people, and their SOS if they send one",
+            ),
+            (
+                "Family pockets",
+                Icon::Family,
+                security::FAMILY,
+                "Money a child can spend within limits you set",
+            ),
+            (
+                "Duress PIN",
+                Icon::Lock,
+                security::FAMILY,
+                "A second PIN that opens a different, smaller wallet",
+            ),
+            (
+                "Silent SOS",
+                Icon::Support,
+                security::FAMILY,
+                "Quietly tells people you trust if that PIN is used to move money",
+            ),
+        ],
+    ),
+];
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -39,114 +165,90 @@ pub fn show(
                     .icon(Icon::Lock)
                     .compact()
                     .show(ui, &th)
+                    .on_hover_text("Lock (Ctrl+L)")
                     .clicked()
             {
                 cx.send(UserCommand::LockWallet);
             }
         },
     );
-    // An SOS from someone this wallet guards, or a co-pilot's request, can't wait: first.
+    crate::safety_tab::keep_loaded(snap, &mut st.safety, cx.host.cmd_tx);
+    // An SOS from someone this wallet guards, a co-pilot's request or a Legacy claim can't
+    // wait: above every part, so it is seen whichever one is open.
     crate::safety_tab::urgent_banners(ui, snap, &th);
-    wallet_move::render(ui, cx, &mut st.move_ui);
-    kit::split(
-        ui,
-        &mut (&mut *cx, &mut *st),
-        |ui, (cx, _)| checkup(ui, cx),
-        |ui, (cx, st)| phrase_card(ui, cx, st),
-    );
-    // Alerts, checked contacts and check words, envelopes and the duress PIN.
+    crate::safety_tab::urgent(ui, snap, &th.pal, cx.host.cmd_tx);
+    st.segment = st.segment.min(SECURITY_SEGMENTS.len() - 1);
+    kit::segments(ui, &th, &mut st.segment, &SECURITY_SEGMENTS);
     ui.add_space(space::MD);
-    ui.label(
-        xcr_ui::TextRole::Title2
-            .text("Safeguards")
-            .color(th.pal.text),
-    );
-    ui.add_space(space::XS);
-    crate::safety_tab::render(ui, cx.snap, &th.pal, &mut st.safety, cx.host.cmd_tx);
-    // Recovery contacts and family pockets.
-    ui.add_space(space::MD);
-    ui.label(
-        xcr_ui::TextRole::Title2
-            .text("Family and recovery")
-            .color(th.pal.text),
-    );
-    ui.add_space(space::XS);
-    crate::safety_tab::render_looked_after(ui, cx.snap, &th.pal, &mut st.safety, cx.host.cmd_tx);
-    crate::family_tab::render(ui, cx.snap, family, cx.host.cmd_tx, &th.pal);
+    let (pal, tx) = (&th.pal, cx.host.cmd_tx);
+    match st.segment {
+        security::PAYMENTS => {
+            crate::safety_tab::render_payments(ui, cx.snap, pal, &mut st.safety, tx);
+        }
+        security::SAVINGS => {
+            crate::safety_tab::render_savings(ui, cx.snap, pal, &mut st.safety, tx);
+        }
+        security::FAMILY => {
+            crate::safety_tab::render_looked_after(ui, cx.snap, pal, &mut st.safety, tx);
+            ui.add_space(space::MD);
+            crate::family_tab::render(ui, cx.snap, family, tx, pal);
+            ui.add_space(space::MD);
+            kit::subheading(ui, &th, "If someone forces you");
+            ui.add_space(space::XS);
+            crate::safety_tab::render_emergencies(ui, cx.snap, pal, &mut st.safety, tx);
+        }
+        _ => {
+            wallet_move::render(ui, cx, &mut st.move_ui);
+            kit::split(
+                ui,
+                &mut (&mut *cx, &mut *st),
+                |ui, (cx, _)| {
+                    checkup::card(ui, cx);
+                },
+                |ui, (cx, st)| phrase_card(ui, cx, st),
+            );
+            safeguards(ui, cx);
+        }
+    }
 }
 
-/// What's done and what's left, each with its state in words.
-fn checkup(ui: &mut egui::Ui, cx: &mut Cx) {
+/// Every safeguard by what it's for, three groups side by side on a wide window. A click opens
+/// its part of this screen on its card.
+fn safeguards(ui: &mut egui::Ui, cx: &mut Cx) {
     let th = cx.th;
-    let snap = cx.snap;
     let mut go = None;
-    kit::card(ui, &th, "Checkup", |ui| {
-        let rows: [(Icon, &str, &str, StatusChip, Option<Target>); 4] = [
-            (
-                Icon::Key,
-                "Wallet keys",
-                if snap.seed_outdated {
-                    "Made by an older version that could be guessed. Move to a new wallet."
-                } else {
-                    "Made by this version of Credits."
-                },
-                if snap.seed_outdated {
-                    StatusChip::new(Tone::Danger, Icon::Warning, "Move now")
-                } else {
-                    StatusChip::new(Tone::Success, Icon::Check, "Good")
-                },
-                None,
-            ),
-            (
-                Icon::Lock,
-                "Password on this computer",
-                if snap.encrypted_on_disk {
-                    "Needed to open the wallet and to spend."
-                } else {
-                    "The wallet opens without one. Choose one when you next set up or restore it."
-                },
-                if snap.encrypted_on_disk {
-                    StatusChip::new(Tone::Success, Icon::Check, "On")
-                } else {
-                    StatusChip::new(Tone::Neutral, Icon::Info, "Off")
-                },
-                None,
-            ),
-            (
-                Icon::Vault,
-                "Safety Vault",
-                if snap.vault.balance.is_zero() {
-                    "Savings in the vault take 24 hours to leave, so a thief can be stopped."
-                } else {
-                    "Your savings take 24 hours to leave."
-                },
-                if snap.vault.balance.is_zero() {
-                    StatusChip::new(Tone::Neutral, Icon::Info, "Not used")
-                } else {
-                    StatusChip::new(Tone::Success, Icon::Check, "In use")
-                },
-                Some(Target::segment(Screen::Grow, 0)),
-            ),
-            (
-                Icon::Phrase,
-                "Recovery phrase",
-                "Your 24 words restore the wallet anywhere. Keep them offline.",
-                StatusChip::new(Tone::Info, Icon::Phrase, "Keep it safe"),
-                None,
-            ),
-        ];
-        for (icon, title, sub, chip, target) in rows {
-            let mut row = ListRow::new(title)
-                .avatar(Avatar::Icon(icon, Tone::Neutral))
-                .subtitle(sub)
-                .chip(chip);
-            row = if target.is_some() {
-                row.chevron()
-            } else {
-                row.static_row()
+    kit::card(ui, &th, "Safeguards", |ui| {
+        kit::para(
+            ui,
+            &th,
+            "Each one is optional. Open one to see what it does and set it up.",
+        );
+        ui.add_space(space::XS);
+        let group =
+            |ui: &mut egui::Ui, (title, rows): (&str, &[Safeguard]), go: &mut Option<Target>| {
+                kit::subheading(ui, &th, title);
+                for &(card, icon, segment, sub) in rows {
+                    let r = ListRow::new(card)
+                        .avatar(Avatar::Icon(icon, Tone::Info))
+                        .subtitle(sub)
+                        .chevron()
+                        .show(ui, &th);
+                    kit::name_row(&r, true, &[card, sub]);
+                    if r.clicked() {
+                        *go = Some(Target::segment(Screen::Security, segment).card(card));
+                    }
+                }
             };
-            if row.show(ui, &th).clicked() && target.is_some() {
-                go = target;
+        if kit::wide(ui) {
+            kit::columns(ui, SAFEGUARDS.len(), |c| {
+                for (col, g) in c.iter_mut().zip(SAFEGUARDS) {
+                    group(col, g, &mut go);
+                }
+            });
+        } else {
+            for g in SAFEGUARDS {
+                group(ui, g, &mut go);
+                ui.add_space(space::XS);
             }
         }
     });
@@ -165,13 +267,17 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
         );
         ui.add_space(space::SM);
         if !st.show_words {
-            if Button::secondary("Show recovery phrase")
-                .icon(Icon::Show)
-                .show(ui, &th)
-                .clicked()
+            if !st.check.active()
+                && Button::secondary("Show recovery phrase")
+                    .icon(Icon::Show)
+                    .show(ui, &th)
+                    .clicked()
             {
                 st.show_words = true;
             }
+            ui.add_space(space::XS);
+            let words = cx.host.secrets.recovery_words().map(|(w, _)| w);
+            super::phrase_check::show(ui, cx, &mut st.check, words.as_deref());
             return;
         }
         match cx.host.secrets.recovery_words() {

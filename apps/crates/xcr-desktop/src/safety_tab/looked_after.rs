@@ -46,7 +46,8 @@ pub fn render_looked_after(
     }
     let th = kit::theme(pal);
     keep_fresh(ui, snap, tx, &mut st.shield);
-    kit::subheading(ui, &th, "People I look after");
+    let r = kit::subheading(ui, &th, "People I look after");
+    kit::focus_here(ui, "People I look after", &r);
     ui.add_space(space::XS);
     // An SOS can't wait: before anything else.
     super::sos_guard_card::alerts(ui, snap, &th);

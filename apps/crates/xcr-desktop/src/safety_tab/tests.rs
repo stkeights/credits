@@ -21,7 +21,7 @@ use super::command::SafetyCommand;
 use super::handler::handle;
 use super::send_review::annotate_review;
 use super::session::{begin_session, data_dir, decoy_open, end_session, real_dir};
-use super::view::{SafetyUi, render};
+use super::view::{SafetyUi, render_savings, urgent};
 
 #[test]
 fn a_decoy_session_writes_to_its_own_folder_and_cleans_up() {
@@ -215,7 +215,8 @@ fn live_veto_banner_renders_and_dispatches_one_tap_cancel() {
             }
             egui::CentralPanel::default().show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    render(ui, &snap, &pal, &mut st, &tx);
+                    urgent(ui, &snap, &pal, &tx);
+                    render_savings(ui, &snap, &pal, &mut st, &tx);
                 });
             });
         });
@@ -229,10 +230,7 @@ fn live_veto_banner_renders_and_dispatches_one_tap_cancel() {
             .next()
             .is_some()
     );
-    h.query_all_by_label("Cancel Legacy Claim")
-        .next()
-        .unwrap()
-        .click();
+    h.query_all_by_label("Cancel claim").next().unwrap().click();
     h.run();
     let cmds: Vec<UserCommand> = rx.try_iter().collect();
     assert!(matches!(

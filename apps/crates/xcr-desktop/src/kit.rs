@@ -159,11 +159,13 @@ pub fn clean(text: &str) -> String {
 // Layout
 // ---------------------------------------------------------------------------------------------
 
-/// A titled card.
+/// A titled card. Brought into view when a search result or a link asked for it by title
+/// ([`ask_focus`]).
 pub fn card<R>(ui: &mut Ui, th: &Theme, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let out = Card::new().title(title).show(ui, th, add).inner;
+    let out = Card::new().title(title).show(ui, th, add);
+    focus_here(ui, title, &out.response);
     ui.add_space(space::CARD_GAP);
-    out
+    out.inner
 }
 
 /// A titled card with one header action ("See all"). Returns whether it was pressed.
@@ -175,8 +177,37 @@ pub fn card_with_action<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
     let out = Card::new().title(title).action(action).show(ui, th, add);
+    focus_here(ui, title, &out.response);
     ui.add_space(space::CARD_GAP);
     (out.inner, out.action_clicked)
+}
+
+fn focus_id() -> egui::Id {
+    egui::Id::new("kit-focus-card")
+}
+
+/// Asks the screen being drawn to bring the card titled `title` into view, once. The shell
+/// asks for the card a command palette entry or a "needs you" row names.
+pub fn ask_focus(ctx: &egui::Context, title: &str) {
+    ctx.data_mut(|d| d.insert_temp(focus_id(), title.to_owned()));
+}
+
+/// The card still waiting to be brought into view, if any.
+pub fn focus_asked(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|d| d.get_temp::<String>(focus_id()))
+}
+
+/// Forgets a request nothing on screen answered.
+pub fn drop_focus(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<String>(focus_id()));
+}
+
+/// Scrolls `r` to the top of the view when it is the card asked for ([`ask_focus`]).
+pub fn focus_here(ui: &Ui, title: &str, r: &Response) {
+    if focus_asked(ui.ctx()).as_deref() == Some(title) {
+        r.scroll_to_me(Some(Align::Min));
+        drop_focus(ui.ctx());
+    }
 }
 
 /// A card without a header.
@@ -445,19 +476,49 @@ pub fn segments(ui: &mut Ui, th: &Theme, selected: &mut usize, options: &[&str])
 /// A progress bar in the tokens, with words beside it (never the bar alone).
 pub fn progress(ui: &mut Ui, th: &Theme, fraction: f32, words: &str, tone: Tone) {
     let pal = &th.pal;
-    let (fg, _) = pal.tone(tone);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = space::XXS;
-        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(r, CornerRadius::same(4), pal.surface_sunken);
-        let f = fraction.clamp(0.0, 1.0);
-        if f > 0.0 {
-            let fill = Rect::from_min_size(r.min, Vec2::new((r.width() * f).max(8.0), r.height()));
-            p.rect_filled(fill, CornerRadius::same(4), fg);
-        }
+        meter(ui, th, fraction, words, tone);
         ui.label(TextRole::Caption.text(words).color(pal.text_muted));
     });
+}
+
+/// A thin bar whose accessible name says in words what it shows ("12.00 XCR of 50.00 XCR"),
+/// so a screen reader announces more than a bare progress indicator (WCAG 1.3.1, 4.1.2).
+/// Callers put the same words on screen too: the bar never speaks by colour or length alone
+/// (WCAG 1.4.1).
+pub fn meter(ui: &mut Ui, th: &Theme, fraction: f32, words: &str, tone: Tone) -> Response {
+    let pal = &th.pal;
+    let (fg, _) = pal.tone(tone);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(4), pal.surface_sunken);
+    let f = fraction.clamp(0.0, 1.0);
+    if f > 0.0 {
+        let fill = Rect::from_min_size(r.min, Vec2::new((r.width() * f).max(8.0), r.height()));
+        p.rect_filled(fill, CornerRadius::same(4), fg);
+    }
+    let words = words.to_owned();
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, &words));
+    resp
+}
+
+/// Gives a list row the accessible name it reads as on screen: its title, its status word and
+/// its line under the title. The kit's row announces only its title, so a status chip ("Done",
+/// "Urgent") would be seen but not heard (WCAG 1.3.1, 4.1.2).
+pub fn name_row(r: &Response, clickable: bool, parts: &[&str]) {
+    let name = parts
+        .iter()
+        .filter(|p| !p.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let kind = if clickable {
+        WidgetType::Button
+    } else {
+        WidgetType::Label
+    };
+    r.widget_info(|| WidgetInfo::labeled(kind, true, &name));
 }
 
 // ---------------------------------------------------------------------------------------------
