@@ -207,7 +207,7 @@ pub(crate) fn reconstruct_from_share_lines(
         .collect();
     if tokens.is_empty() {
         return Err(String::from(
-            "Paste at least two xcrshare1_ Guardian Share lines.",
+            "Paste at least two share codes (each starts with xcrshare1_).",
         ));
     }
     let mut parsed = Vec::with_capacity(tokens.len());

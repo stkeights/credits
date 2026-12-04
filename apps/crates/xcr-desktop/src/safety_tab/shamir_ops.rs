@@ -61,13 +61,13 @@ pub(super) fn split_shares(threshold: u8, total_shares: u8, ctx: &SafetyCtx<'_>)
                 set_toast(
                     st,
                     format!(
-                        "Generated {total_shares} Guardian Share cards (any {threshold} reconstruct your wallet)."
+                        "Made {total_shares} share cards. Any {threshold} of them bring your wallet back."
                     ),
                     true,
                 );
             });
         }
-        Err(e) => ctx.toast(format!("Shamir split error: {e}"), false),
+        Err(e) => ctx.toast(format!("Couldn't make the shares: {e}"), false),
     }
 }
 
@@ -89,7 +89,7 @@ pub(super) fn combine_shares(raw_shares: &str, ctx: &SafetyCtx<'_>) {
                 st.shamir.reconstructed = Some((short_addr.clone(), words));
                 set_toast(
                     st,
-                    format!("Reconstructed 24-word recovery phrase for wallet {short_addr}."),
+                    format!("Found the 24 words for wallet {short_addr}."),
                     true,
                 );
             });
@@ -97,7 +97,7 @@ pub(super) fn combine_shares(raw_shares: &str, ctx: &SafetyCtx<'_>) {
         Err(e) => {
             mutate_state(ctx.state, |st| {
                 st.shamir.reconstructed = None;
-                set_toast(st, format!("Shamir reconstruction failed: {e}"), false);
+                set_toast(st, format!("Couldn't put the shares together: {e}"), false);
             });
         }
     }
