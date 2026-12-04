@@ -2,9 +2,9 @@ name: Credits Desktop CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
 
 # Jobs only read the repository; nothing here publishes, comments or uploads.
 permissions:
