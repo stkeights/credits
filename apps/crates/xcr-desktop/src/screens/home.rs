@@ -11,7 +11,7 @@ use xcr_ui::{
     space,
 };
 
-use crate::backend::{ActiveNetworkMode, format_vault_remaining};
+use crate::backend::{ActiveNetworkMode, format_countdown, format_vault_remaining};
 use crate::kit;
 use crate::nav::{Screen, Target};
 use crate::shell::Cx;
@@ -470,7 +470,16 @@ fn earnings_card(ui: &mut egui::Ui, cx: &mut Cx) {
             kit::kv(ui, &th, "Next payout", "Earning is paused");
         }
         if snap.active_mode == ActiveNetworkMode::PracticeTestnet && !snap.mainnet_open {
-            kit::kv(ui, &th, "Mainnet", "Not open yet");
+            if snap.seconds_to_mainnet > 0 {
+                kit::kv(
+                    ui,
+                    &th,
+                    "Mainnet opens in",
+                    &format_countdown(snap.seconds_to_mainnet),
+                );
+            } else {
+                kit::kv(ui, &th, "Mainnet", "Not open yet");
+            }
         }
     });
     if open {

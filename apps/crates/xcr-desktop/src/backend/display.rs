@@ -4,6 +4,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_consensus::{GenesisStandbyStatus, MAINNET_GENESIS_UNIX, VerifiableGenesisBeacon};
+
 pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -16,6 +18,81 @@ pub(super) fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Seconds left until mainnet's official opening time, core's genesis time
+/// (`xcr_consensus::MAINNET_GENESIS_UNIX`); `0` once it has passed. Mainnet can open earlier if
+/// the network is ready: that is what `UiSnapshot::mainnet_open` says, not this.
+pub(super) fn seconds_to_official_mainnet(now_unix: u64) -> u64 {
+    match VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None) {
+        GenesisStandbyStatus::StandbyCountdown {
+            seconds_remaining, ..
+        } => seconds_remaining,
+        _ => 0,
+    }
+}
+
+/// Time left as `12d 04h 05m 06s`.
+pub fn format_countdown(secs: u64) -> String {
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+    format!("{d}d {h:02}h {m:02}m {s:02}s")
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// A Unix time as `1 January 2027 at 00:00 UTC`.
+pub fn format_utc_moment(unix: u64) -> String {
+    // Days to a civil date (Howard Hinnant's algorithm), for any time from 1970 on.
+    let days = (unix / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let secs = unix % 86_400;
+    format!(
+        "{day} {} {year} at {:02}:{:02} UTC",
+        MONTHS[(month - 1) as usize],
+        secs / 3_600,
+        (secs % 3_600) / 60
+    )
+}
+
+/// Mainnet's official opening time, read from core (`MAINNET_GENESIS_UNIX`), never kept here.
+pub fn official_mainnet_date() -> String {
+    format_utc_moment(MAINNET_GENESIS_UNIX)
+}
+
+/// When mainnet opens, in words: the official date while it is ahead, and "when the network is
+/// ready" once it has passed with mainnet still not open.
+pub fn mainnet_opens_text(seconds_to_mainnet: u64) -> String {
+    if seconds_to_mainnet > 0 {
+        format!(
+            "Mainnet opens on {}, or earlier if the network is ready.",
+            official_mainnet_date()
+        )
+    } else {
+        String::from("Mainnet opens when the network is ready.")
+    }
 }
 
 /// Formats remaining time until `unlock_at_ms` for pending 24-hour Safety Vault withdrawals.

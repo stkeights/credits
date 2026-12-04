@@ -5,7 +5,7 @@
 use eframe::egui;
 use xcr_ui::{Button, Icon, StatTile, StatusChip, TextField, Tone, space};
 
-use crate::backend::{ActiveNetworkMode, UserCommand};
+use crate::backend::{ActiveNetworkMode, UserCommand, format_countdown, mainnet_opens_text};
 use crate::kit;
 use crate::nav::Screen;
 use crate::shell::Cx;
@@ -75,7 +75,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
                 kit::para(
                     ui,
                     &th,
-                    "The practice network runs today so you can earn and try everything. Mainnet, with real XCR, opens when the network is ready.",
+                    &format!(
+                        "The practice network runs today so you can earn and try everything. Mainnet uses real XCR. {}",
+                        if snap.mainnet_open {
+                            String::from("It is open now.")
+                        } else {
+                            mainnet_opens_text(snap.seconds_to_mainnet)
+                        }
+                    ),
                 );
                 ui.add_space(space::SM);
                 let modes = [
@@ -90,16 +97,18 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
                     cx.send(UserCommand::SetActiveNetwork(modes[sel]));
                 }
                 ui.add_space(space::XS);
-                kit::kv(
-                    ui,
-                    &th,
-                    "Mainnet",
-                    if snap.mainnet_open {
-                        "Open"
-                    } else {
-                        "Not open yet"
-                    },
-                );
+                if snap.mainnet_open {
+                    kit::kv(ui, &th, "Mainnet", "Open");
+                } else if snap.seconds_to_mainnet > 0 {
+                    kit::kv(
+                        ui,
+                        &th,
+                        "Mainnet opens in",
+                        &format_countdown(snap.seconds_to_mainnet),
+                    );
+                } else {
+                    kit::kv(ui, &th, "Mainnet", "Not open yet");
+                }
                 kit::kv(
                     ui,
                     &th,

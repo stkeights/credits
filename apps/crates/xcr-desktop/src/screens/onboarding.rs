@@ -6,7 +6,7 @@
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 use xcr_ui::{Banner, Button, Icon, TextField, TextRole, Theme, Tone, space};
 
-use crate::backend::UserCommand;
+use crate::backend::{UserCommand, mainnet_opens_text};
 use crate::kit;
 use crate::shell::Cx;
 
@@ -294,7 +294,10 @@ fn earning(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         &th,
         &mut st.arm_mainnet,
         "Move to mainnet when it opens",
-        "Mainnet opens when the network is ready. Earning then moves to real XCR on its own.",
+        &format!(
+            "{} Earning then moves to real XCR on its own.",
+            mainnet_opens_text(cx.snap.seconds_to_mainnet)
+        ),
     );
     ui.add_space(space::MD);
     TextField::new("Drop code from a friend (optional)", &mut st.gift_code)

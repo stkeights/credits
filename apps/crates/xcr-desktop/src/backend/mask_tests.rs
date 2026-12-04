@@ -8,9 +8,13 @@ use xcr_net::LegacyOwnerStatusWire;
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
 use xcr_types::{Address, Amount, Hash32, VaultState};
 
+use super::display::{format_utc_moment, official_mainnet_date, seconds_to_official_mainnet};
 use super::poller::{evaluate_auto_mainnet_rollover, mainnet_may_be_open, reply_says_mainnet_open};
 use super::session::switch_network;
-use super::{ActiveNetworkMode, UiSnapshot, mask_figures_in_line, read_state};
+use super::{
+    ActiveNetworkMode, UiSnapshot, format_countdown, mainnet_opens_text, mask_figures_in_line,
+    read_state,
+};
 use xcr_consensus::{MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX};
 use xcr_net::NodeRpcResponse;
 use xcr_types::EpochId;
@@ -88,6 +92,49 @@ fn mainnet_open_follows_core_not_a_date_in_the_app() {
     assert_eq!(
         mainnet_may_be_open(MAINNET_GENESIS_UNIX + 60),
         MAINNET_BTC_GENESIS_CHECKPOINT.is_some()
+    );
+}
+
+#[test]
+fn the_official_date_and_countdown_come_from_core() {
+    // The formatter itself.
+    assert_eq!(format_utc_moment(0), "1 January 1970 at 00:00 UTC");
+    assert_eq!(
+        format_utc_moment(1_798_761_600),
+        "1 January 2027 at 00:00 UTC"
+    );
+    assert_eq!(
+        format_utc_moment(951_825_600),
+        "29 February 2000 at 12:00 UTC"
+    );
+    assert_eq!(
+        format_utc_moment(1_735_689_599),
+        "31 December 2024 at 23:59 UTC"
+    );
+    // The date shown is core's genesis time, whatever core sets it to.
+    assert_eq!(
+        official_mainnet_date(),
+        format_utc_moment(MAINNET_GENESIS_UNIX)
+    );
+    // The countdown runs to core's time and stops there, never below zero.
+    assert_eq!(seconds_to_official_mainnet(MAINNET_GENESIS_UNIX - 90), 90);
+    assert_eq!(seconds_to_official_mainnet(MAINNET_GENESIS_UNIX), 0);
+    assert_eq!(seconds_to_official_mainnet(MAINNET_GENESIS_UNIX + 3_600), 0);
+    assert_eq!(format_countdown(86_400 + 3_600 + 61), "1d 01h 01m 01s");
+}
+
+#[test]
+fn before_the_date_it_is_named_and_after_it_the_network_decides() {
+    assert_eq!(
+        mainnet_opens_text(42),
+        format!(
+            "Mainnet opens on {}, or earlier if the network is ready.",
+            official_mainnet_date()
+        )
+    );
+    assert_eq!(
+        mainnet_opens_text(0),
+        "Mainnet opens when the network is ready."
     );
 }
 

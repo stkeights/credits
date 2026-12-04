@@ -20,7 +20,7 @@ use xcr_sdk::ZeroizingSeed;
 use xcr_types::{Address, Amount};
 
 use super::dex_ops::refresh_exchange_snapshot;
-use super::display::{now_unix_ms, now_unix_secs};
+use super::display::{now_unix_ms, now_unix_secs, seconds_to_official_mainnet};
 use super::history::with_book;
 use super::node_supervisor::{ensure_node_running, stop_node_if_running};
 use super::persist::{
@@ -53,8 +53,9 @@ const MAINNET_CHECK_TIMEOUT: Duration = Duration::from_millis(900);
 
 /// Whether mainnet could have opened by `now_unix`, by core's own rules: core's genesis time has
 /// come and this build of core carries the pinned Bitcoin checkpoint it needs to accept mainnet's
-/// opening at all. Both live in core and are set in the launch release, so the app follows them
-/// with no change of its own. Until this is true nothing asks the network.
+/// opening at all. Both live in core: a launch on the official date, or an earlier one, comes
+/// with a core release that sets them, and the app follows with no change of its own. Until
+/// this is true nothing asks the network.
 pub(crate) fn mainnet_may_be_open(now_unix: u64) -> bool {
     MAINNET_BTC_GENESIS_CHECKPOINT.is_some()
         && !matches!(
@@ -125,6 +126,7 @@ pub(super) fn poll_network_and_wallet(
         && !read_state(state).mainnet_open
         && mainnet_may_be_open(now_unix)
         && ask_whether_mainnet_open(m_port);
+    let secs_to_mainnet = seconds_to_official_mainnet(now_unix);
     let hps = local_ponc_hashrate_hps();
     let weight = local_ponc_epoch_weight();
     let gpu_on = is_gpu_zk_boost_enabled();
@@ -138,6 +140,7 @@ pub(super) fn poll_network_and_wallet(
             if mainnet_opened {
                 st.mainnet_open = true;
             }
+            st.seconds_to_mainnet = secs_to_mainnet;
             st.hashrate_hps = hps;
             st.local_epoch_weight = weight;
             st.gpu_boost_enabled = gpu_on;

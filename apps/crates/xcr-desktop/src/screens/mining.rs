@@ -6,7 +6,7 @@
 use eframe::egui;
 use xcr_ui::{Icon, StatTile, StatusChip, Tone, space};
 
-use crate::backend::{ActiveNetworkMode, CpuPowerMode, UserCommand};
+use crate::backend::{ActiveNetworkMode, CpuPowerMode, UserCommand, format_countdown};
 use crate::kit;
 use crate::nav::Screen;
 use crate::shell::Cx;
@@ -185,7 +185,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                         &th,
                         Tone::Info,
                         Icon::Timer,
-                        "Moves to mainnet on its own when mainnet opens.",
+                        &if snap.seconds_to_mainnet > 0 {
+                            format!(
+                                "Moves to mainnet on its own when it opens: in {}, or earlier if the network is ready.",
+                                format_countdown(snap.seconds_to_mainnet)
+                            )
+                        } else {
+                            String::from("Moves to mainnet on its own when it opens.")
+                        },
                     );
                 } else if snap.mainnet_open {
                     kit::status_line(
@@ -201,7 +208,16 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                         &th,
                         Tone::Neutral,
                         Icon::Info,
-                        "Mainnet opens when the network is ready. Switch networks in Node.",
+                        &if snap.seconds_to_mainnet > 0 {
+                            format!(
+                                "Mainnet opens in {}, or earlier if the network is ready. Switch networks in Node.",
+                                format_countdown(snap.seconds_to_mainnet)
+                            )
+                        } else {
+                            String::from(
+                                "Mainnet opens when the network is ready. Switch networks in Node.",
+                            )
+                        },
                     );
                 }
             });

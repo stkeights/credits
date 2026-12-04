@@ -100,7 +100,10 @@ pub use xcr_sdk::UnlockedSeed;
 pub(crate) use app_wide::{AppWide, app_wide_now};
 pub use command::UserCommand;
 pub use controller::DesktopController;
-pub use display::{format_vault_remaining, mask_figures_in_line, vault_unlock_progress};
+pub use display::{
+    format_countdown, format_vault_remaining, mainnet_opens_text, mask_figures_in_line,
+    vault_unlock_progress,
+};
 pub(crate) use history::record_in_book;
 pub(crate) use persist::format_settings_body;
 pub use rpc_pool::{PollerRpcPool, rpc_call_prefer_primary_pooled};
