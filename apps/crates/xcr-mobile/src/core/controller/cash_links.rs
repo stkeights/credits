@@ -135,8 +135,8 @@ pub fn new_pin() -> String {
     const LIMIT: u32 = u32::MAX - u32::MAX % SPAN;
     loop {
         let r = xcr_crypto::os_random_32();
-        for c in r.chunks_exact(4) {
-            let n = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        for c in r.as_chunks::<4>().0 {
+            let n = u32::from_le_bytes(*c);
             if n < LIMIT {
                 return format!("{:0width$}", n % SPAN, width = PIN_DIGITS);
             }
