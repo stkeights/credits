@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Self-custody keys, addresses and transaction signing for Bitcoin, Litecoin, Ethereum and its rollups, Solana and the XRP Ledger, derived from a Credits wallet seed"
 
 [lints]

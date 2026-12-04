@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+# Nothing here writes to the repository or needs any other token scope.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -33,3 +37,37 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace
+
+  phone-targets:
+    name: Phone builds contain no preview or demo code (aarch64-apple-ios)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      # The engine as an iPhone compiles it: the demo wallet and the preview's debug
+      # overrides (XCR_MOBILE_DEMO, XCR_MOBILE_FAKE_FACE_ID, ...) are cfg'd out, so anything
+      # that still reached them would fail to compile here. xcr-android's CI does the same
+      # for Android, which needs the app crate to pick winit's activity backend.
+      - name: Check xcr-mobile for aarch64-apple-ios
+        run: cargo check -p xcr-mobile --target aarch64-apple-ios
+      - name: A phone build that asks for the desktop preview must not compile
+        run: |
+          if cargo check -p xcr-mobile --target aarch64-apple-ios --features desktop-preview 2> preview.log; then
+            echo "::error::xcr-mobile compiled for iOS with the desktop-preview feature"
+            exit 1
+          fi
+          grep -q "must not contain the preview's debug overrides" preview.log
+
+  supply-chain:
+    name: Advisories, banned crates & crate sources (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+      - run: cargo deny check advisories bans sources

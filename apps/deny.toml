@@ -1,0 +1,46 @@
+# Supply-chain policy for `cargo deny check advisories bans sources` (run by CI).
+#
+# Licences are not checked here: `crates/xcr-mobile/tests/licence_notices.rs` already audits
+# every shipped crate's licence against the bundled notices on each `cargo test`.
+
+[graph]
+# Every target the crates build for (desktop preview, Android, iOS) and every feature.
+all-features = true
+
+[advisories]
+version = 2
+# A crate version withdrawn by its author is treated like an advisory.
+yanked = "deny"
+# RustSec advisories that are accepted, each with the reason it does not apply. Keep it short,
+# and remove an entry as soon as an upgrade makes it unnecessary.
+ignore = [
+    # quick-xml 0.30 (fixed in 0.41) is only reached through zbus_xml, used by the Linux
+    # screen-reader bridge (accesskit_unix -> atspi -> zbus-lockstep) that egui-winit's
+    # `accesskit` feature and eframe pull in as dev-dependencies for the tests and the gallery
+    # example. It is in no phone build and in no shipped binary, and it only reads the D-Bus
+    # interface files bundled with atspi, never text from outside. The fix needs the egui 0.31
+    # stack to move to a newer accesskit.
+    { id = "RUSTSEC-2026-0194", reason = "dev-only: parses bundled D-Bus XML for the Linux accessibility bridge; never untrusted input" },
+    { id = "RUSTSEC-2026-0195", reason = "dev-only: parses bundled D-Bus XML for the Linux accessibility bridge; never untrusted input" },
+]
+
+[bans]
+# The GUI stack (egui, wgpu, winit) pulls several versions of small crates; that is noise,
+# not risk.
+multiple-versions = "allow"
+# A requirement of `*` accepts whatever a registry serves next, so it is refused. The only
+# dependencies without a version are this organisation's own repositories, pinned by git tag
+# (`[sources]` below limits where those may come from); `allow-wildcard-paths` lets them
+# through because the crates here are `publish = false`.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Code may come from crates.io and from this organisation's own repositories, nowhere else.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = ["xcr-org"]
