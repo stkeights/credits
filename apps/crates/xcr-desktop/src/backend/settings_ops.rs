@@ -93,9 +93,9 @@ pub(super) fn set_gpu_boost_enabled(enabled: bool, ctx: &CommandCtx<'_>) {
     change_setting(ctx, |st| {
         st.gpu_boost_enabled = enabled;
         let msg = if enabled {
-            "🎮 GPU ZK Boost ON (0W idle until transactions flow)."
+            "The graphics card now helps prove. It idles at 0 W when there's nothing to prove."
         } else {
-            "⏸ GPU ZK Boost paused (CPU-only earning active)."
+            "The graphics card no longer proves. The processor keeps earning."
         };
         Some(msg.to_owned())
     });
@@ -105,9 +105,9 @@ pub(super) fn set_auto_update_enabled(enabled: bool, ctx: &CommandCtx<'_>) {
     change_setting(ctx, |st| {
         st.auto_update_enabled = enabled;
         let msg = if enabled {
-            "🔄 Automatic signed updates enabled."
+            "Updates now download on their own. Credits still asks before it installs one."
         } else {
-            "Manual update mode set."
+            "Updates no longer download on their own. Check for them in Settings."
         };
         Some(msg.to_owned())
     });

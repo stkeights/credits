@@ -111,7 +111,8 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
                 message,
                 ..
             }) => {
-                mutate_state(state, |st| set_toast(st, format!("⚡ {message}"), true));
+                let done = swap_done_words(&message, is_buy_asset, &ticker);
+                mutate_state(state, |st| set_toast(st, done, true));
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
@@ -191,14 +192,21 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
             ep,
         );
         match res {
-            Ok(NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                message,
-                ..
-            }) => {
-                mutate_state(state, |st| {
-                    set_toast(st, format!("📊 {ticker}: {message}"), true);
-                });
+            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                let order = format!(
+                    "{} {} {ticker} at {} each.",
+                    if is_sell_asset { "sell" } else { "buy" },
+                    xcr_types::group_thousands(units),
+                    Amount::from_bits(price_bits_per_unit).format_display(),
+                );
+                let done = if immediate_or_cancel {
+                    format!("Order sent: {order} Whatever didn't fill at once was cancelled.")
+                } else {
+                    format!(
+                        "Order placed: {order} It waits on the book until it fills or you cancel it."
+                    )
+                };
+                mutate_state(state, |st| set_toast(st, done, true));
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
@@ -235,12 +243,14 @@ pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) 
         let ep = ctx.wallet_rpc_endpoint(mode);
         let res = cli_cancel_order_with_seed(&seed, &order_id.to_hex(), ep);
         match res {
-            Ok(NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                message,
-                ..
-            }) => {
-                mutate_state(state, |st| set_toast(st, format!("✔ {message}"), true));
+            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                mutate_state(state, |st| {
+                    set_toast(
+                        st,
+                        "Order cancelled. What it was holding is back in your wallet.",
+                        true,
+                    );
+                });
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
@@ -320,14 +330,20 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
             ep,
         );
         match res {
-            Ok(NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                message,
-                ..
-            }) => {
-                mutate_state(state, |st| {
-                    set_toast(st, format!("💧 {ticker}: {message}"), true);
-                });
+            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                let done = if is_remove {
+                    format!(
+                        "Took {} pool shares out of the XCR / {ticker} pool. Your part of both sides is back in your wallet.",
+                        xcr_types::group_thousands(units_or_lp)
+                    )
+                } else {
+                    format!(
+                        "Put {} and {} {ticker} into the XCR / {ticker} pool.",
+                        xcr_amt.format_display(),
+                        xcr_types::group_thousands(units_or_lp)
+                    )
+                };
+                mutate_state(state, |st| set_toast(st, done, true));
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
@@ -386,26 +402,28 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
             Ok(NodeRpcResponse::ContractReceipt {
                 accepted: true,
                 contract_id: minted_asset_id,
-                message,
                 ..
             }) => {
-                let mut final_msg = format!("🚀 Minted `{ticker}`! ({message})");
+                let supply = xcr_types::group_thousands(total_supply);
+                let mut final_msg = format!("Made {supply} {ticker}. They're all in your wallet.");
                 if !pool_xcr.is_zero() && pool_units > 0 && pool_units <= total_supply {
                     let lp_salt = random_salt16("XCR.DESKTOP.INIT_POOL.V1");
-                    if let Ok(NodeRpcResponse::ContractReceipt {
-                        accepted: true,
-                        message: lp_msg,
-                        ..
-                    }) = cli_pool_liquidity_with_seed(
-                        &seed,
-                        false,
-                        &minted_asset_id.to_hex(),
-                        pool_xcr,
-                        pool_units,
-                        lp_salt,
-                        ep,
-                    ) {
-                        final_msg = format!("🚀 `{ticker}` live with a liquidity pool! ({lp_msg})");
+                    if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
+                        cli_pool_liquidity_with_seed(
+                            &seed,
+                            false,
+                            &minted_asset_id.to_hex(),
+                            pool_xcr,
+                            pool_units,
+                            lp_salt,
+                            ep,
+                        )
+                    {
+                        final_msg = format!(
+                            "Made {supply} {ticker} and opened its pool with {} and {} {ticker}.",
+                            pool_xcr.format_display(),
+                            xcr_types::group_thousands(pool_units)
+                        );
                     }
                 }
                 mutate_state(state, |st| {
@@ -459,4 +477,99 @@ pub(super) fn handle_refresh_exchange_now(ctx: &CommandCtx<'_>) {
     let primary = ctx.wallet_rpc_endpoint(snap.active_mode);
     let fallback = fallback_rpc_endpoint(snap.active_mode);
     refresh_exchange_snapshot(snap.pocket_address, primary, fallback, ctx.state, None);
+}
+
+/// A filled swap in plain words, from the node's receipt: "Swapped 100.00 XCR for 196 USDX" or
+/// "Swapped 196 USDX for 100.00 XCR", amounts as the rest of the app shows them. The receipt
+/// names the route ("via pool", "order book offered …"), which is the network's business, not
+/// the person's (`docs/DESIGN.md` §1.5). A receipt this app can't read still says the swap
+/// happened, without figures it would have to guess.
+pub(crate) fn swap_done_words(receipt: &str, bought_token: bool, ticker: &str) -> String {
+    let read = || -> Option<(Amount, u64)> {
+        let (_, trade) = receipt.split_once(": ")?;
+        let (paid, got) = trade.split_once(" -> ")?;
+        let got = got.split(" (").next()?;
+        let (xcr, token) = if bought_token {
+            (paid, got)
+        } else {
+            (got, paid.strip_prefix("sold ")?)
+        };
+        let xcr = xcr.trim().strip_prefix('\u{2200}')?.trim();
+        let xcr = parse_decimal_xcr(xcr.strip_suffix(" XCR")?)?;
+        let units = token.trim().split(' ').next()?.parse::<u64>().ok()?;
+        Some((xcr, units))
+    };
+    match read() {
+        Some((xcr, units)) => {
+            let token = format!("{} {ticker}", xcr_types::group_thousands(units));
+            if bought_token {
+                format!("Swapped {} for {token}", xcr.format_display())
+            } else {
+                format!("Swapped {token} for {}", xcr.format_display())
+            }
+        }
+        None if bought_token => format!("Swap done: XCR for {ticker}."),
+        None => format!("Swap done: {ticker} for XCR."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::swap_done_words;
+
+    /// The four receipts `xcr-node`'s best-price swap writes (pools_and_onboarding/
+    /// best_price_swap.rs), read into the words the activity feed signs.
+    #[test]
+    fn a_swap_receipt_reads_as_plain_words() {
+        assert_eq!(
+            swap_done_words(
+                "best-price swap via pool: \u{2200} 10400.000000 XCR -> 20800 `USDX` (order book offered 20000)",
+                true,
+                "USDX"
+            ),
+            "Swapped 10,400.00 XCR for 20,800 USDX"
+        );
+        assert_eq!(
+            swap_done_words(
+                "best-price swap via order book: \u{2200} 100.500000 XCR -> 196 `USDX` (pool offered 190)",
+                true,
+                "USDX"
+            ),
+            "Swapped 100.50 XCR for 196 USDX"
+        );
+        assert_eq!(
+            swap_done_words(
+                "best-price swap via pool: sold 10400 `USDX` -> \u{2200} 5200.000000 XCR",
+                false,
+                "USDX"
+            ),
+            "Swapped 10,400 USDX for 5,200.00 XCR"
+        );
+        assert_eq!(
+            swap_done_words(
+                "best-price swap via order book: sold 4 `USDX` -> \u{2200} 2.000000 XCR",
+                false,
+                "USDX"
+            ),
+            "Swapped 4 USDX for 2.00 XCR"
+        );
+        assert_eq!(
+            swap_done_words("something new", true, "USDX"),
+            "Swap done: XCR for USDX."
+        );
+    }
+
+    #[test]
+    fn a_swap_receipt_signs_its_xcr_side_in_the_feed() {
+        let e = crate::screens::event_line(
+            &swap_done_words(
+                "best-price swap via pool: sold 10400 `USDX` -> \u{2200} 5200.000000 XCR",
+                false,
+                "USDX",
+            ),
+            false,
+        );
+        assert_eq!(e.amount, "+5,200.00 XCR");
+        assert_eq!(e.words, "Swapped 10,400 USDX for XCR");
+    }
 }

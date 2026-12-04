@@ -191,7 +191,7 @@ pub(super) fn handle_run_bundle(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     match res {
         Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
             mutate_state(state, |st| {
-                set_toast(st, format!("📦 Bundle done: all {n} steps happened."), true)
+                set_toast(st, format!("Bundle done: all {n} steps happened."), true)
             });
             refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
         }

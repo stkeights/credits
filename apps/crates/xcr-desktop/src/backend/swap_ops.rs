@@ -171,12 +171,12 @@ pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_
         let ep = ctx.wallet_rpc_endpoint(mode);
         let res = lock_htlc(&seed, &recipient, xcr_amt, hashlock, timelock_secs, ep);
         match res {
-            Ok(NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                message,
-                ..
-            }) => {
-                mutate_state(state, |st| set_toast(st, format!("🔒 {message}"), true));
+            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                let done = format!(
+                    "Locked {} for the swap. The other side gets it when they claim it with the secret; if they don't, you can take it back once the time limit passes.",
+                    xcr_amt.format_display()
+                );
+                mutate_state(state, |st| set_toast(st, done, true));
                 refresh_swaps_and_fiat_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
@@ -196,32 +196,35 @@ pub(super) fn handle_claim_cross_chain_htlc(
     let snap = read_state(ctx.state);
     let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
     let res = cli_htlc_claim(escrow_hex.trim(), preimage_hex.trim(), ep);
-    show_htlc_receipt(res, "🔓", &snap, ep, ctx.state);
+    show_htlc_receipt(res, "Claimed the swap's XCR.", &snap, ep, ctx.state);
 }
 
 pub(super) fn handle_refund_cross_chain_htlc(escrow_id: Hash32, ctx: &CommandCtx<'_>) {
     let snap = read_state(ctx.state);
     let ep = ctx.wallet_rpc_endpoint(snap.active_mode);
     let res = refund_htlc(escrow_id, ep);
-    show_htlc_receipt(res, "↩", &snap, ep, ctx.state);
+    show_htlc_receipt(
+        res,
+        "Refunded: the XCR you locked is back in your wallet.",
+        &snap,
+        ep,
+        ctx.state,
+    );
 }
 
 /// Toasts the node's answer to a claim or refund sent to `ep`, and refreshes the swaps board
-/// when it was accepted. `snap` is the wallet as it was when the request went out.
+/// when it was accepted: `done` in plain words, or the node's reason when it refused. `snap` is
+/// the wallet as it was when the request went out.
 fn show_htlc_receipt<E: Display>(
     res: Result<NodeRpcResponse, E>,
-    mark: &str,
+    done: &str,
     snap: &UiSnapshot,
     ep: SocketAddr,
     state: &SharedUiState,
 ) {
     match res {
-        Ok(NodeRpcResponse::ContractReceipt {
-            accepted: true,
-            message,
-            ..
-        }) => {
-            mutate_state(state, |st| set_toast(st, format!("{mark} {message}"), true));
+        Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+            mutate_state(state, |st| set_toast(st, done, true));
             refresh_swaps_and_fiat_snapshot(
                 snap.pocket_address,
                 ep,
@@ -274,7 +277,7 @@ pub(super) fn refresh_swaps_and_fiat_snapshot(
                 mutate_state(state, |st| {
                     set_toast(
                         st,
-                        format!("🔓 Claimed an incoming swap: +{}", amt.format_display()),
+                        format!("Claimed an incoming swap: +{}", amt.format_display()),
                         true,
                     );
                 });

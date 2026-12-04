@@ -54,8 +54,8 @@ use xcr_types::EpochId;
 #[test]
 fn hides_every_amount_and_nothing_else() {
     assert_eq!(
-        mask_figures_in_line("✔ Sent 1,284.52 XCR to @maya, fee 0.00001 XCR", true),
-        "✔ Sent •••• XCR to @maya, fee •••• XCR"
+        mask_figures_in_line("Sent 1,284.52 XCR to @maya, fee 0.00001 XCR", true),
+        "Sent •••• XCR to @maya, fee •••• XCR"
     );
     assert_eq!(
         mask_figures_in_line("Earned +∀ 12.500000 XCR (Epoch #4)", true),

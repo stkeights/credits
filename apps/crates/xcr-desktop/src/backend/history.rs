@@ -147,7 +147,7 @@ pub(super) fn handle_export_tax_records(cmd: UserCommand, ctx: &CommandCtx<'_>) 
                 set_toast(
                     st,
                     format!(
-                        "✔ Saved {rows} payment{} to {}",
+                        "Saved {rows} payment{} to {}",
                         if rows == 1 { "" } else { "s" },
                         path.display()
                     ),

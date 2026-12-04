@@ -284,7 +284,7 @@ pub(super) fn handle_buyer_sign_fiat_sent(cmd: UserCommand, ctx: &CommandCtx<'_>
                     let copy = st.p2p_fiat.escrows.clone();
                     set_toast(
                         st,
-                        "💸 Signed Fiat-Sent Co-Signature! Click `📋 Copy Co-Sig` to send to Seller.",
+                        "Signed: you've told the seller the cash is on its way. If their app doesn't pick it up, use Copy my signature and send it to them.",
                         true,
                     );
                     Some(copy)

@@ -150,8 +150,9 @@ pub fn figure(text: impl Into<String>, color: Color32) -> RichText {
     TextRole::Headline.text(text).color(color)
 }
 
-/// Strips the emoji and pictographs that backend messages may still start with, so the
-/// activity feed and toasts read as plain words next to proper icons.
+/// Strips emoji and pictographs from a toast or feed line, so it reads as plain words next to
+/// proper icons. The app's own messages carry none (the glyph tests in `lib.rs` hold every
+/// source file to that); this keeps a reason passed on from the node to the same rule.
 pub fn clean(text: &str) -> String {
     let keep = |c: char| {
         c.is_alphanumeric()

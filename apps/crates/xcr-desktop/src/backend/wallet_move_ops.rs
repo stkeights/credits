@@ -292,7 +292,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             );
             // The new wallet's own words: the checkup asks for them to be checked afresh.
             super::phrase_check::load(&crate::safety_tab::data_dir(ctx.real_app_dir), st);
-            set_toast(st, "✔ You're now using your new wallet.", true);
+            set_toast(st, "You're now using your new wallet.", true);
             (
                 st.onboarding_done,
                 st.earning_enabled,

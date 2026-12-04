@@ -224,7 +224,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                     CommunityBook::remember_pledge(&book, &seed, &id);
                     mutate_state(state, |st| {
                         st.together.latest_pledge = Some(id);
-                        set_toast(st, "✔ Group pledge open. Share its ID with backers.", true);
+                        set_toast(st, "Group pledge open. Share its ID with backers.", true);
                     });
                     refresh();
                 }
@@ -258,7 +258,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                         &id.to_hex(),
                         "Group pledge",
                     );
-                    mutate_state(state, |st| set_toast(st, format!("✔ Pledged: {msg}"), true));
+                    mutate_state(state, |st| set_toast(st, format!("Pledged: {msg}"), true));
                     refresh();
                     // A pledge paid in stages also shows under "Pledges paid in stages".
                     super::worker::Worker::new(ctx).follow_if_staged(&seed, &id);
@@ -269,7 +269,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
 
         TogetherCommand::ClosePledge { id } => match receipt_result(group_pledge_close(&id, ep)) {
             Ok((_, msg)) => {
-                mutate_state(state, |st| set_toast(st, format!("✔ {msg}"), true));
+                mutate_state(state, |st| set_toast(st, msg, true));
                 refresh();
             }
             Err(why) => fail(why),
@@ -297,7 +297,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                 .map(|(_, r)| receipt_result(Ok(r)))
             {
                 Ok(Ok(_)) => {
-                    mutate_state(state, |st| set_toast(st, "✔ Poll open.", true));
+                    mutate_state(state, |st| set_toast(st, "Poll open.", true));
                     refresh();
                 }
                 Ok(Err(why)) => fail(why),
@@ -309,7 +309,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
             match receipt_result(poll_vote_with_seed(&seed, &id, choice, ep)) {
                 Ok(_) => {
                     mutate_state(state, |st| {
-                        set_toast(st, format!("✔ You voted {}.", choice.label()), true);
+                        set_toast(st, format!("You voted {}.", choice.label()), true);
                     });
                     refresh();
                 }
@@ -322,11 +322,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
             match receipt_result(poll_delegate_with_seed(&seed, &delegate, salt, ep)) {
                 Ok(_) => {
                     mutate_state(state, |st| {
-                        set_toast(
-                            st,
-                            format!("✔ {delegate} now votes in polls for you."),
-                            true,
-                        );
+                        set_toast(st, format!("{delegate} now votes in polls for you."), true);
                     });
                     refresh();
                 }
@@ -379,11 +375,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                     let uri = receipt.to_uri();
                     mutate_state(state, |st| {
                         st.together.latest_burn = Some(uri);
-                        set_toast(
-                            st,
-                            format!("🔥 Burned {what}. Your receipt is ready."),
-                            true,
-                        );
+                        set_toast(st, format!("Burned {what}. Your receipt is ready."), true);
                     });
                     refresh();
                 }
@@ -432,7 +424,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                         st.together.latest_held = Some(rec.claim_id);
                         set_toast(
                             st,
-                            "✔ Payment held. Send them the claim ID so they can collect it.",
+                            "Payment held. Send them the claim ID so they can collect it.",
                             true,
                         );
                     });
@@ -451,11 +443,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
             )) {
                 Ok((amount, _)) => {
                     mutate_state(state, |st| {
-                        set_toast(
-                            st,
-                            format!("✔ Took back {}.", amount.format_display()),
-                            true,
-                        );
+                        set_toast(st, format!("Took back {}.", amount.format_display()), true);
                     });
                     refresh();
                 }

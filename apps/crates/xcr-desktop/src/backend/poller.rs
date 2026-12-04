@@ -408,10 +408,7 @@ pub(super) fn poll_network_and_wallet(
                 if !total_in.is_zero() {
                     set_toast(
                         st,
-                        format!(
-                            "✔ Auto-received private payment +{}",
-                            total_in.format_display()
-                        ),
+                        format!("Received a private payment +{}", total_in.format_display()),
                         true,
                     );
                 }

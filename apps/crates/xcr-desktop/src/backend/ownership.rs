@@ -87,7 +87,6 @@ pub(super) fn handle(cmd: OwnershipCommand, ctx: &CommandCtx<'_>) {
     );
     mutate_state(state, |st| {
         if let Some((msg, ok)) = update.toast.clone() {
-            let msg = if ok { format!("✔ {msg}") } else { msg };
             set_toast(st, msg, ok);
         }
         st.ownership.apply(update, key);

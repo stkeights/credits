@@ -110,7 +110,7 @@ pub(super) fn poll(
     mutate_state(state, |st| {
         st.cancellable = view;
         if let Some(n) = news.pop() {
-            set_toast(st, format!("✔ {n}"), true);
+            set_toast(st, n, true);
         }
     });
 }
@@ -195,7 +195,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                         super::snapshot::set_toast_with_undo(
                             st,
                             format!(
-                                "✔ Sent {}. You can cancel it for {}: Undo here, or under Pending payments on Pay.",
+                                "Sent {}. You can cancel it for {}: Undo here, or under Pending payments on Pay.",
                                 amount.format_display(),
                                 window_label(window_secs)
                             ),
@@ -212,7 +212,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
             match receipt_message(cancel_send_with_seed(&seed, &send_id, ep)) {
                 Ok(_) => {
                     mutate_state(state, |st| {
-                        set_toast(st, "↩ Cancelled. The money is back in your wallet.", true);
+                        set_toast(st, "Cancelled. The money is back in your wallet.", true);
                     });
                     poll(&ctx.data_dir(), state, Some(seed), ep);
                 }
@@ -229,7 +229,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                 set_toast(
                     st,
                     format!(
-                        "✔ First payments to someone new above {} will offer a cancel window.",
+                        "First payments to someone new above {} will offer a cancel window.",
                         t.format_display()
                     ),
                     true,
