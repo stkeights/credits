@@ -44,7 +44,7 @@
 //! it, and a change re-seals only the decoy's own part of the file.
 
 use eframe::egui;
-use xcr_ui::{Banner, Button, Icon, TextField, Tone, space};
+use xcr_ui::{Banner, Button, Icon, TextField, Theme, Tone, space};
 
 use crate::backend::{MIN_PASSWORD_LEN, PasswordRefusal, UserCommand};
 use crate::kit;
@@ -75,14 +75,59 @@ impl PasswordForm {
     fn blocked(&self, has_one: bool) -> Option<&'static str> {
         if has_one && self.current.is_empty() {
             Some("Enter the current password")
-        } else if self.new.chars().count() < MIN_PASSWORD_LEN {
-            Some(PasswordRefusal::TooShort.words())
-        } else if self.again != self.new {
-            Some("Type the new password the same way twice")
         } else {
-            None
+            new_blocked(&self.new, &self.again)
         }
     }
+}
+
+/// What a new password needs, under its field: length and nothing else (NIST SP 800-63B), and
+/// pasting is welcome. Setup (`onboarding.rs`) says the same.
+pub fn length_guidance() -> String {
+    format!(
+        "At least {MIN_PASSWORD_LEN} characters. A few unrelated words are easy to remember and hard to guess. Pasting from a password manager is fine."
+    )
+}
+
+/// Why a new password typed twice can't be used yet, in the words a button shows.
+pub fn new_blocked(new: &str, again: &str) -> Option<&'static str> {
+    if new.chars().count() < MIN_PASSWORD_LEN {
+        Some(PasswordRefusal::TooShort.words())
+    } else if again != new {
+        Some("Type the new password the same way twice")
+    } else {
+        None
+    }
+}
+
+/// Under the new password: "Type it again", then how many characters are still missing or that
+/// the two match, then the banner that nobody can recover it. Shared with setup so a password
+/// is chosen the same way everywhere. Returns the second field's response.
+pub fn confirm_new(ui: &mut egui::Ui, th: &Theme, new: &str, again: &mut String) -> egui::Response {
+    let mismatch = !again.is_empty() && again != new;
+    let r = TextField::new("Type it again", again)
+        .password()
+        .error(mismatch.then_some("These don't match yet"))
+        .show(ui, th);
+    // Feedback as you type (Nielsen 1): a count of what's left, not a strength meter.
+    let short = MIN_PASSWORD_LEN.saturating_sub(new.chars().count());
+    if !new.is_empty() && short > 0 {
+        let more = if short == 1 {
+            String::from("1 more character")
+        } else {
+            format!("{short} more characters")
+        };
+        kit::status_line(ui, th, Tone::Neutral, Icon::Info, &more);
+    } else if short == 0 && again == new {
+        kit::status_line(ui, th, Tone::Success, Icon::Check, "These match");
+    }
+    ui.add_space(space::XS);
+    let _ = Banner::info("Nobody can recover this password")
+        .message(
+            "If you forget it, your 24 recovery words still restore the wallet. Keep them somewhere safe and apart from this computer.",
+        )
+        .show(ui, th);
+    r
 }
 
 pub fn card(ui: &mut egui::Ui, cx: &mut Cx, f: &mut PasswordForm) {
@@ -127,34 +172,12 @@ pub fn card(ui: &mut egui::Ui, cx: &mut Cx, f: &mut PasswordForm) {
                     .password()
                     .show(ui, &th);
             }
+            let guidance = length_guidance();
             TextField::new("New password", &mut f.new)
                 .password()
-                .helper(
-                    "At least 8 characters. A few unrelated words are easy to remember and hard to guess. Pasting from a password manager is fine.",
-                )
+                .helper(&guidance)
                 .show(ui, &th);
-            let mismatch = !f.again.is_empty() && f.again != f.new;
-            TextField::new("Type it again", &mut f.again)
-                .password()
-                .error(mismatch.then_some("These don't match yet"))
-                .show(ui, &th);
-            let short = MIN_PASSWORD_LEN.saturating_sub(f.new.chars().count());
-            if !f.new.is_empty() && short > 0 {
-                let more = if short == 1 {
-                    String::from("1 more character")
-                } else {
-                    format!("{short} more characters")
-                };
-                kit::status_line(ui, &th, Tone::Neutral, Icon::Info, &more);
-            } else if short == 0 && f.again == f.new {
-                kit::status_line(ui, &th, Tone::Success, Icon::Check, "These match");
-            }
-            ui.add_space(space::XS);
-            let _ = Banner::info("Nobody can recover this password")
-                .message(
-                    "If you forget it, your 24 recovery words still restore the wallet. Keep them somewhere safe and apart from this computer.",
-                )
-                .show(ui, &th);
+            confirm_new(ui, &th, &f.new, &mut f.again);
             ui.add_space(space::SM);
             let blocked = f.blocked(has_one);
             kit::button_row(ui, |ui| {

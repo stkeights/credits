@@ -133,8 +133,12 @@ pub fn show(
     };
     if let Some(words) = found {
         st.came_from = Some(match st.open {
-            Open::Plate => "Words from your plate. Choose a password to finish.",
-            _ => "Words from the phrase you fixed. Choose a password to finish.",
+            Open::Plate => {
+                "Words from your plate. Add a password below if you want one, then restore."
+            }
+            _ => {
+                "Words from the phrase you fixed. Add a password below if you want one, then restore."
+            }
         });
         st.scrub();
         return Some(words);

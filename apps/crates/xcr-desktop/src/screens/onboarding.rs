@@ -47,6 +47,8 @@ pub struct OnboardingUi {
     step: u8,
     restore: usize,
     password: String,
+    /// The password typed a second time; it is hidden while typed.
+    password_again: String,
     words: String,
     enable_earning: bool,
     arm_mainnet: bool,
@@ -65,6 +67,7 @@ impl Default for OnboardingUi {
             step: 1,
             restore: 0,
             password: String::new(),
+            password_again: String::new(),
             words: String::new(),
             enable_earning: true,
             arm_mainnet: true,
@@ -248,16 +251,33 @@ fn create(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         super::recover::entry(ui, &th, &mut st.recover, &st.words);
         ui.add_space(space::SM);
     }
+    // The same guidance as Security's password card (NIST SP 800-63B: length only, paste
+    // welcome). The password stays optional, as the checkup can add one later; the second
+    // field and the banner appear once one is being typed (progressive disclosure).
+    let helper = format!(
+        "Locks the wallet on this computer; leave it blank to open without one. {}",
+        super::password::length_guidance()
+    );
     let field = TextField::new("Password (optional)", &mut st.password)
         .password()
         .hint("Leave blank to open without one")
-        .helper(
-            "Locks the wallet on this computer. Your recovery phrase still restores it anywhere.",
-        )
+        .helper(&helper)
         .show(ui, &th);
-    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if st.password.is_empty() {
+        crate::recovery::scrub(&mut st.password_again);
+    } else {
+        let again = super::password::confirm_new(ui, &th, &st.password, &mut st.password_again);
+        enter |= again.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    }
     ui.add_space(space::LG);
-    let blocked = (restoring && word_count != 24).then_some("Enter all 24 words");
+    let blocked = if restoring && word_count != 24 {
+        Some("Enter all 24 words")
+    } else if st.password.is_empty() {
+        None
+    } else {
+        super::password::new_blocked(&st.password, &st.password_again)
+    };
     let label = if restoring {
         "Restore my wallet"
     } else {
@@ -270,6 +290,7 @@ fn create(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         .clicked();
     if (clicked || enter) && blocked.is_none() {
         let pw = std::mem::take(&mut st.password);
+        crate::recovery::scrub(&mut st.password_again);
         let rw = std::mem::take(&mut st.words);
         cx.send(UserCommand::CreateOrSetupWallet {
             password: (!pw.is_empty()).then_some(pw),
@@ -577,6 +598,23 @@ mod tests {
         Harness<'static, Phrase>,
         std::sync::mpsc::Receiver<UserCommand>,
     ) {
+        setup_at(
+            OnboardingUi {
+                step: 2,
+                ..OnboardingUi::default()
+            },
+            true,
+        )
+    }
+
+    /// Setup drawn from `ui`, with or without a wallet yet, and what it sends.
+    fn setup_at(
+        ui: OnboardingUi,
+        initialized: bool,
+    ) -> (
+        Harness<'static, Phrase>,
+        std::sync::mpsc::Receiver<UserCommand>,
+    ) {
         let (tx, rx) = std::sync::mpsc::channel();
         let h = Harness::builder()
             .with_size(Vec2::new(900.0, 1000.0))
@@ -603,12 +641,9 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut cx, &mut s.ui));
                 },
                 Phrase {
-                    ui: OnboardingUi {
-                        step: 2,
-                        ..OnboardingUi::default()
-                    },
+                    ui,
                     snap: crate::backend::UiSnapshot {
-                        initialized: true,
+                        initialized,
                         ..Default::default()
                     },
                     tx,
@@ -676,5 +711,71 @@ mod tests {
         h.run();
         assert_eq!(h.state().ui.step, 3);
         assert!(!checked(&rx), "nothing is recorded for a check not done");
+    }
+
+    fn type_password(h: &mut Harness<'static, Phrase>, nth: usize, text: &str) {
+        h.query_all_by_role(egui::accesskit::Role::PasswordInput)
+            .nth(nth)
+            .expect("the field is there")
+            .type_text(text);
+        h.run();
+    }
+
+    fn created(rx: &std::sync::mpsc::Receiver<UserCommand>) -> Option<Option<String>> {
+        rx.try_iter().find_map(|c| match c {
+            UserCommand::CreateOrSetupWallet { password, .. } => Some(password),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_new_wallet_password_follows_the_same_rules_as_the_password_card() {
+        let (mut h, rx) = setup_at(OnboardingUi::default(), false);
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("Pasting from a password manager is fine")
+                .next()
+                .is_some()
+        );
+        // Blank is allowed: no second field, and the wallet opens without a password.
+        assert_eq!(
+            h.query_all_by_role(egui::accesskit::Role::PasswordInput)
+                .count(),
+            1
+        );
+        type_password(&mut h, 0, "hunter");
+        assert!(h.query_by_label("2 more characters").is_some());
+        h.get_by_label("Use at least 8 characters.").click();
+        h.run();
+        assert_eq!(created(&rx), None, "a short password makes nothing");
+        type_password(&mut h, 0, "22");
+        type_password(&mut h, 1, "hunter2");
+        h.get_by_label("Type the new password the same way twice")
+            .click();
+        h.run();
+        assert_eq!(created(&rx), None, "two different passwords make nothing");
+        type_password(&mut h, 1, "2");
+        assert!(h.query_by_label("These match").is_some());
+        assert!(
+            h.query_all_by_label("Nobody can recover this password")
+                .next()
+                .is_some()
+        );
+        h.get_by_label("Create my wallet").click();
+        h.run();
+        assert_eq!(created(&rx), Some(Some(String::from("hunter22"))));
+        assert!(
+            h.state().ui.password_again.is_empty(),
+            "nothing typed stays"
+        );
+    }
+
+    #[test]
+    fn a_wallet_can_still_be_made_without_a_password() {
+        let (mut h, rx) = setup_at(OnboardingUi::default(), false);
+        h.run();
+        h.get_by_label("Create my wallet").click();
+        h.run();
+        assert_eq!(created(&rx), Some(None));
     }
 }

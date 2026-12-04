@@ -71,6 +71,15 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
     else {
         unreachable!("dispatched by command")
     };
+    // Setup checks this as you type; the same rule holds here so no path makes a short one.
+    if password
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && p.chars().count() < super::MIN_PASSWORD_LEN)
+    {
+        let words = super::PasswordRefusal::TooShort.words();
+        mutate_state(state, |st| set_toast(st, words.to_owned(), false));
+        return;
+    }
     {
         let seed_bytes = if let Some(words) = recovery_words.filter(|w| !w.trim().is_empty()) {
             match decode_mnemonic_24(&words) {

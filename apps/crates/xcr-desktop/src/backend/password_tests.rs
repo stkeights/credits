@@ -210,3 +210,17 @@ fn the_decoy_changes_its_own_password_exactly_as_the_real_wallet_does() {
     assert!(app.snap().safety.duress_on);
     app.run(UserCommand::LockWallet);
 }
+
+/// Setup holds a password to the same minimum as the password card, whatever sends it.
+#[test]
+fn setup_refuses_a_short_password_and_makes_no_wallet() {
+    let _guards = guards_test_lock();
+    let app = App::new("password-setup-short");
+    app.run(UserCommand::CreateOrSetupWallet {
+        password: Some(String::from("1234567")),
+        recovery_words: None,
+    });
+    assert_eq!(app.toast(), "Use at least 8 characters.");
+    assert!(!app.snap().initialized, "no wallet was made");
+    assert!(!app.wallet().exists());
+}
