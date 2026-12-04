@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! The background poll of the network and the wallet, and the automatic mainnet rollover.
 
@@ -340,20 +372,30 @@ pub(super) fn poll_network_and_wallet(
             let kind = xcr_sdk::kind_for_private_payment(memo.as_deref());
             crate::safety_tab::after_balance_change(state, kind, *amount);
         }
-        let total_in = matches
-            .iter()
-            .filter(|(_, _, was_claimed, _, _)| *was_claimed)
-            .fold(Amount::ZERO, |s, (_, a, _, _, _)| s.saturating_add(*a));
-        if !total_in.is_zero() {
+        // A payment that came with a till's or an order's label gets its own line, so the shop
+        // sees where it came in (`crate::tills`); the rest are added up as before.
+        let (labelled, total_in) = crate::tills::split_incoming(
+            matches
+                .iter()
+                .filter(|(_, _, was_claimed, _, _)| *was_claimed)
+                .map(|m| (m.1, m.4.as_deref())),
+        );
+        if !labelled.is_empty() || !total_in.is_zero() {
             mutate_state(state, |st| {
-                set_toast(
-                    st,
-                    format!(
-                        "✔ Auto-received private payment +{}",
-                        total_in.format_display()
-                    ),
-                    true,
-                );
+                for (amount, label) in &labelled {
+                    let shown = st.display_amount(*amount);
+                    set_toast(st, format!("Received {shown} for {label}"), true);
+                }
+                if !total_in.is_zero() {
+                    set_toast(
+                        st,
+                        format!(
+                            "✔ Auto-received private payment +{}",
+                            total_in.format_display()
+                        ),
+                        true,
+                    );
+                }
             });
         }
     }

@@ -1,10 +1,43 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! [`UserCommand`]: everything the UI can ask the background worker to do.
 
 use xcr_types::{Amount, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
+use super::tills::TillsCommand;
 use super::{cancellable, group_tabs, milestones, ownership, together};
 use super::{cash_links, metered, presigned_later, trade_keys};
 use super::{estate, shield, sos};
@@ -226,6 +259,13 @@ pub enum UserCommand {
     /// The outbox (`outbox_tab`): keeping someone's code to pass on, sending what waits, Try
     /// again, Remove.
     Outbox(super::outbox::OutboxCommand),
+    /// Lightning invoices (`lightning_tab`): locking XCR for an invoice, checking a payer's
+    /// lock, claiming with the payment proof, taking an unclaimed lock back. Locks and claims
+    /// arrive here only after the review dialog.
+    Lightning(super::lightning::LightningCommand),
+    /// Use this computer from your phone (`phone_link_tab`): the node's port, and rewards to a
+    /// phone's wallet after the person agreed on the card.
+    HomeNode(super::home_node::HomeNodeCommand),
     /// Family Pockets (`family_tab`). Actions that sign arrive only after the review dialog.
     Family(xcr_cli::family::FamilyAction),
     /// The vault guardian key (`family_tab`).
@@ -235,4 +275,7 @@ pub enum UserCommand {
     /// Receipts, travel-rule details, refunds and reserves checks (`merchant_tab`).
     /// Money-moving actions arrive here only after the review dialog.
     Merchant(xcr_cli::merchant::MerchantAction),
+    /// Tills (`tills_tab`): this computer's name and number, and refunds from a till. A
+    /// refund arrives here only after the review dialog.
+    Tills(TillsCommand),
 }

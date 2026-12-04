@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! Credits Desktop drawn whole, from a sample wallet: every sidebar destination and the send
 //! review, at 1440×900 and 1024×768, light and dark (`docs/DESIGN.md` §9).
@@ -38,6 +70,24 @@ fn xcr(n: f64) -> Amount {
 
 fn now_ms() -> u64 {
     crate::kit::now_unix() * 1000
+}
+
+/// This computer on the home network, its practice node on its usual port, earning for itself.
+fn sample_home_node(me: Address) -> crate::backend::home_node::HomeNodeView {
+    let lan: Vec<std::net::IpAddr> = vec![[192, 168, 1, 20].into()];
+    let addrs: Vec<std::net::SocketAddr> = lan
+        .iter()
+        .map(|ip| std::net::SocketAddr::new(*ip, 9501))
+        .collect();
+    crate::backend::home_node::HomeNodeView {
+        scope: Some((me, ActiveNetworkMode::PracticeTestnet)),
+        port: 9501,
+        running_port: Some(9501),
+        port_busy: false,
+        code: crate::backend::home_node::encode(false, &addrs),
+        lan,
+        phone: None,
+    }
 }
 
 /// A wallet a few days in: some XCR, savings in the vault with a withdrawal on its way, two
@@ -105,6 +155,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         amount: xcr(40.0),
         unlock_at_ms: now_ms() + 9 * 3_600_000,
     });
+    let (lightning, htlcs) = crate::lightning_tab::sample::sample(me);
     let history: Vec<f64> = (0..40)
         .map(|i| 1_520.0 + f64::from(i) * 1.6 + (f64::from(i) * 0.7).sin() * 4.0)
         .collect();
@@ -122,6 +173,13 @@ pub fn sample(dark: bool) -> UiSnapshot {
         active_mode: ActiveNetworkMode::PracticeTestnet,
         pocket_address: me,
         tax: crate::backend::tax::demo::demo_tax(me, ActiveNetworkMode::PracticeTestnet),
+        tills: crate::tills::demo_tills(me, ActiveNetworkMode::PracticeTestnet),
+        lightning,
+        atomic_swaps: xcr_cli::swaps::AtomicSwapSnapshot {
+            htlcs,
+            ..Default::default()
+        },
+        home_node: sample_home_node(me),
         short_address: me.short_hex(),
         full_address_hex: "3a".repeat(32),
         stealth_uri: String::from("xcrstealth2_9f3k7m2h9x4c6t0w5n8r1y3j2l7p9d4s6"),
@@ -296,6 +354,10 @@ fn expect(screen: Screen) -> &'static [&'static str] {
         Screen::Node => &[
             "Practice network",
             "Mainnet",
+            "Use this computer from your phone",
+            "xcrhome1_testnet_192.168.1.20:9501",
+            "unencrypted",
+            "Send rewards to a phone",
             "Offline and relayed payments",
         ],
         Screen::Security => &["Checkup", "Recovery phrase", "Safeguards", "Family pockets"],
@@ -1010,6 +1072,78 @@ fn a_toast_offers_undo_through_the_review() {
     assert!(h.query_by_label("Undo").is_none());
 }
 
+/// Use this computer from your phone: rewards go to a phone's wallet only after the person has
+/// read where they go and that this computer can't spend them; the way back is on the same card,
+/// and Mining and proving says where rewards go.
+#[test]
+fn rewards_go_to_a_phone_only_after_the_person_agrees() {
+    use crate::backend::home_node::{HomeNodeCommand, ending, watch_key_hex};
+    let phone = xcr_sdk::pocket_keypair(&[0x77; 32]).public_key();
+    let key = watch_key_hex(&phone);
+    let mut h = harness(
+        Target::screen(Screen::Node),
+        Vec2::new(1440.0, 2400.0),
+        false,
+        false,
+        false,
+    );
+    let (tx, rx) = mpsc::channel();
+    h.state_mut().tx = tx;
+    // The kit's text fields carry no accessible name: the key field is the last one on Node,
+    // after "Add a node".
+    h.query_all_by_role(egui::accesskit::Role::TextInput)
+        .last()
+        .expect("the key field")
+        .type_text(&key);
+    h.run();
+    assert!(h.query_by_label("Send rewards to this phone").is_none());
+    h.get_by_label("Continue").click();
+    h.run();
+    let sentence = format!(
+        "Rewards from this computer go to the phone wallet ending {}; this computer can't spend them.",
+        ending(&phone.to_address())
+    );
+    assert!(h.query_all_by_label_contains(&sentence).next().is_some());
+    assert!(
+        rx.try_recv().is_err(),
+        "nothing changes before the person agrees"
+    );
+    h.get_by_label("Send rewards to this phone").click();
+    h.run();
+    match rx.try_recv() {
+        Ok(UserCommand::HomeNode(HomeNodeCommand::SendRewardsTo { key_hex })) => {
+            assert_eq!(key_hex, key);
+        }
+        _ => panic!("no command to send rewards to the phone"),
+    }
+
+    // Once chosen: the same sentence, and the way back.
+    h.state_mut().snap.home_node.phone = Some(phone);
+    h.run();
+    assert!(h.query_all_by_label_contains(&sentence).next().is_some());
+    h.get_by_label("Keep rewards on this computer").click();
+    h.run();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserCommand::HomeNode(HomeNodeCommand::KeepRewardsHere))
+    ));
+
+    let mut m = harness(
+        Target::screen(Screen::Mining),
+        Vec2::new(1440.0, 900.0),
+        true,
+        false,
+        false,
+    );
+    m.state_mut().snap.home_node.phone = Some(phone);
+    m.run();
+    assert!(
+        m.query_all_by_label_contains("Rewards go to the phone wallet ending")
+            .next()
+            .is_some()
+    );
+}
+
 /// (file name part, window size)
 const SIZES: [(&str, Vec2); 2] = [
     ("1440x900", Vec2::new(1440.0, 900.0)),
@@ -1037,4 +1171,47 @@ fn desktop_snapshots() {
         }
     }
     assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// Pay, Request: the Tills card, in light and dark, with its refund form open on the newest
+/// payment, which opens the review dialog before anything is signed.
+#[test]
+fn tills_draw_and_a_refund_opens_the_review() {
+    for dark in [false, true] {
+        let mut h = harness(
+            Target::segment(Screen::Pay, 2),
+            Vec2::new(1440.0, 2400.0),
+            dark,
+            false,
+            false,
+        );
+        for label in [
+            "Tills",
+            "Ask for a payment",
+            "Payments in",
+            "Front counter",
+            "Order 17",
+            "This computer as a till",
+            "Front counter · till 2, refunds on its own lane",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Tills (dark={dark}): nothing labelled {label:?}"
+            );
+        }
+        let newest = h.state().snap.tills.paid_in.first().cloned();
+        h.state_mut().ui.pay.tills.open_refund(newest);
+        h.state_mut().ui.pay.tills.refund.as_mut().unwrap().to = String::from("@maya.xcr");
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("Goes on till 2's own payment lane")
+                .next()
+                .is_some(),
+            "Tills (dark={dark}): no lane note"
+        );
+        assert!(!review::is_open(&h.ctx));
+        h.get_by_label("Review refund").click();
+        h.run();
+        assert!(review::is_open(&h.ctx), "Tills (dark={dark}): no review");
+    }
 }

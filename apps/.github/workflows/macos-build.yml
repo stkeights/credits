@@ -1,0 +1,196 @@
+# Builds Credits Desktop for macOS (Apple Silicon and Intel) as a signed, zipped Credits.app,
+# and publishes nothing.
+#
+# macOS is not a launch platform: Credits for macOS is coming soon, and release.yml builds only
+# Windows and Linux. This workflow keeps the macOS packaging working until it ships, and is run
+# by hand (Actions > Build Credits for macOS > Run workflow). Its zips are kept as workflow
+# artifacts for 7 days, for testing.
+#
+# Signing, as it will be for a release:
+#
+#   - With a Developer ID certificate (secrets MACOS_CERTIFICATE_P12_BASE64,
+#     MACOS_CERTIFICATE_PASSWORD, MACOS_SIGNING_IDENTITY), it signs with the hardened runtime and
+#     a secure timestamp. Without them it signs ad hoc, which seals the bundle (so the updater's
+#     `codesign --verify --deep --strict` passes) but names no developer.
+#   - With an App Store Connect API key as well (secrets APPLE_NOTARY_KEY_P8_BASE64,
+#     APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID), it notarizes the bundle and staples the
+#     ticket, so Gatekeeper opens a copy downloaded in a browser without a warning.
+#
+# macOS ships a whole .app bundle, never a bare executable: the in-app updater swaps bundles,
+# so the bundle's code-signing seal stays valid. xcr-cli goes inside it, at
+# Credits.app/Contents/MacOS/xcr-cli, and is signed first.
+#
+# To make macOS a release platform again: move the `build` rows and the `macos-bundle` job back
+# into release.yml, add the two Credits-macos-*.app.zip files to its publish job, add their
+# entries to scripts/publish-desktop-release.ps1, and restore the Darwin cases in
+# scripts/install-desktop.sh.
+name: Build Credits for macOS
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: xcr-desktop-macos-aarch64-bin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: xcr-desktop-macos-x86_64-bin
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      # The command line tool, from the xcr-core that Cargo.lock pins for the app. On macOS it
+      # goes into Credits.app beside the app rather than inside the executable.
+      - name: Build xcr-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-cli --bin xcr-cli
+      - name: Build the app
+        run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-desktop
+      - name: Stage the binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/xcr-desktop" "dist/${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/xcr-cli" "dist/${{ matrix.artifact }}-cli"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Packs each macOS executable into Credits.app, signs it, notarizes it when the Apple secrets
+  # are set, and zips it. A separate job from the build, so the signing certificate is never
+  # present while dependency build scripts run.
+  macos-bundle:
+    name: Package Credits.app (${{ matrix.arch }})
+    needs: build
+    runs-on: macos-14
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            packaging
+            BUILD_NUMBER
+            Cargo.toml
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-${{ matrix.target }}
+          path: bin
+
+      - name: Build Credits.app
+        run: |
+          set -euo pipefail
+          series="$(sed -nE 's/^version *= *"([0-9]+\.[0-9]+)(\.[0-9]+)?"$/\1/p' Cargo.toml | head -n 1)"
+          build="$(tr -d '[:space:]' < BUILD_NUMBER)"
+          app="Credits.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m 0755 "bin/xcr-desktop-macos-${{ matrix.arch }}-bin" "$app/Contents/MacOS/xcr-desktop"
+          install -m 0755 "bin/xcr-desktop-macos-${{ matrix.arch }}-bin-cli" "$app/Contents/MacOS/xcr-cli"
+          sed -e "s/@VERSION@/$series.$build/" -e "s/@BUILD@/$build/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          printf 'APPL????' > "$app/Contents/PkgInfo"
+          lipo -info "$app/Contents/MacOS/xcr-desktop"
+          lipo -info "$app/Contents/MacOS/xcr-cli"
+
+      - name: Sign Credits.app
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MACOS_CERTIFICATE_P12_BASE64" ] && [ -n "$MACOS_SIGNING_IDENTITY" ]; then
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            keychain_pw="$(openssl rand -hex 24)"
+            security create-keychain -p "$keychain_pw" "$keychain"
+            security set-keychain-settings -lut 3600 "$keychain"
+            security unlock-keychain -p "$keychain_pw" "$keychain"
+            printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            rm -f "$RUNNER_TEMP/cert.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_pw" "$keychain" >/dev/null
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            # Inside out: the command line tool first, then the bundle that seals it.
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" --keychain "$keychain" Credits.app/Contents/MacOS/xcr-cli
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" --keychain "$keychain" Credits.app
+            echo "SIGNED_BY_DEVELOPER_ID=1" >> "$GITHUB_ENV"
+            echo "Signed with Developer ID: $MACOS_SIGNING_IDENTITY"
+          else
+            codesign --force --sign - Credits.app/Contents/MacOS/xcr-cli
+            codesign --force --sign - Credits.app
+            echo "::warning::No Developer ID secrets: Credits.app is signed ad hoc and not notarized. In-app updates still work; a copy downloaded in a browser needs right-click > Open the first time."
+          fi
+          codesign --verify --deep --strict --verbose=2 Credits.app
+          codesign --verify --strict --verbose=2 Credits.app/Contents/MacOS/xcr-cli
+          codesign --display --verbose=2 Credits.app
+          # This runner is Apple Silicon, so only that build of the tool can run here.
+          if [ "${{ matrix.arch }}" = aarch64 ]; then Credits.app/Contents/MacOS/xcr-cli --version; fi
+
+      - name: Notarize and staple Credits.app
+        env:
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${SIGNED_BY_DEVELOPER_ID:-0}" != 1 ] || [ -z "$APPLE_NOTARY_KEY_P8_BASE64" ] || [ -z "$APPLE_NOTARY_KEY_ID" ] || [ -z "$APPLE_NOTARY_ISSUER_ID" ]; then
+            echo "::warning::Not notarized (needs the Developer ID and App Store Connect API key secrets)."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/notary.p8"
+          printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | base64 --decode > "$key"
+          ditto -c -k --sequesterRsrc --keepParent Credits.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$key" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait --timeout 30m
+          rm -f "$key"
+          xcrun stapler staple Credits.app
+          xcrun stapler validate Credits.app
+          spctl --assess --type execute --verbose Credits.app
+          codesign --verify --deep --strict --verbose=2 Credits.app
+
+      - name: Zip Credits.app
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # ditto keeps the bundle's signature and extended attributes; the updater unpacks
+          # with ditto too.
+          ditto -c -k --sequesterRsrc --keepParent Credits.app "dist/Credits-macos-${{ matrix.arch }}.app.zip"
+          # The archive must unpack to one bundle whose seal still verifies.
+          mkdir check && ditto -x -k "dist/Credits-macos-${{ matrix.arch }}.app.zip" check
+          codesign --verify --deep --strict check/Credits.app
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-macos-app-${{ matrix.arch }}
+          path: dist/Credits-macos-${{ matrix.arch }}.app.zip
+          if-no-files-found: error
+          retention-days: 7

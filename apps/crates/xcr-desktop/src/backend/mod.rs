@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! Non-blocking background node controller, `XCRENC01` keystore manager, and async RPC worker.
 //!
@@ -55,6 +87,11 @@ pub mod estate;
 pub mod external;
 /// Splitting shared costs with friends (Together, "Split costs").
 pub mod group_tabs;
+/// Use this computer from your phone: the node's fixed port, the code a phone reads, and
+/// rewards to a phone's wallet (Node).
+pub mod home_node;
+/// Paying a Lightning invoice with XCR through someone who has Lightning (Pay, More).
+pub mod lightning;
 /// Metered cheques: pay as a meter reading comes in, up to a cap (Pay, More ways to pay).
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together).
@@ -71,6 +108,8 @@ pub mod shield;
 pub mod sos;
 /// The tax report: a year's payments with prices, cost and gains (Activity, Tax report).
 pub mod tax;
+/// Tills: this computer's name and number, and refunds from a till (Pay, Request).
+pub mod tills;
 pub mod together;
 /// Limited keys that may only trade, inside a price band (Pay, More ways to pay).
 pub mod trade_keys;
@@ -81,6 +120,8 @@ mod worker;
 
 #[cfg(test)]
 mod checkup_decoy_tests;
+#[cfg(test)]
+mod lightning_tests;
 #[cfg(test)]
 mod mask_tests;
 #[cfg(test)]
@@ -111,7 +152,7 @@ pub use xcr_sdk::UnlockedSeed;
 
 pub(crate) use app_wide::{AppWide, app_wide_now};
 pub use command::UserCommand;
-pub use controller::DesktopController;
+pub use controller::{DesktopController, default_app_data_dir};
 pub use display::{
     coarse_span, format_vault_remaining, mainnet_opens_in, mainnet_opens_text,
     mask_figures_in_line, vault_unlock_progress,

@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! Putting a verified update in place of the running app, one way per platform.
 //!
@@ -195,8 +227,9 @@ pub fn swap_app_bundles(current: &Path, new: &Path, pid: u32) -> io::Result<Path
     Ok(old)
 }
 
-/// Removes `xcr-desktop*.old` / `credit-desktop*.old` files (Windows) and unfinished
-/// `.<exe>.update-*.tmp` files (Linux) in `dir`, never `current_exe` itself.
+/// Removes `xcr-desktop*.old` / `credit-desktop*.old` / `xcr-cli*.old` files and unfinished
+/// `xcr-cli.exe.<pid>.tmp` files (Windows), and unfinished `.<exe>.update-*.tmp` /
+/// `.xcr-cli.update-*.tmp` files (Linux) in `dir`, never `current_exe` itself.
 pub fn cleanup_executable_leftovers(dir: &Path, current_exe: &Path) {
     let exe_name = current_exe
         .file_name()
@@ -210,13 +243,24 @@ pub fn cleanup_executable_leftovers(dir: &Path, current_exe: &Path) {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let old_exe = (name.starts_with("xcr-desktop") || name.starts_with("credit-desktop"))
+        let old_exe = (name.starts_with("xcr-desktop")
+            || name.starts_with("credit-desktop")
+            || name.starts_with("xcr-cli"))
             && name.ends_with(".old");
-        let unfinished = !exe_name.is_empty()
-            && name
-                .strip_prefix('.')
-                .and_then(|n| n.strip_prefix(exe_name.as_str()))
-                .is_some_and(|n| n.starts_with(".update-") && n.ends_with(".tmp"));
+        let unfinished_unix = |exe: &str| {
+            !exe.is_empty()
+                && name
+                    .strip_prefix('.')
+                    .and_then(|n| n.strip_prefix(exe))
+                    .is_some_and(|n| n.starts_with(".update-") && n.ends_with(".tmp"))
+        };
+        let unfinished_cli_exe = name
+            .strip_prefix("xcr-cli.exe.")
+            .and_then(|n| n.strip_suffix(".tmp"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        let unfinished = unfinished_unix(exe_name.as_str())
+            || unfinished_unix(crate::bundled_cli::CLI_FILE_NAME)
+            || unfinished_cli_exe;
         if (old_exe || unfinished)
             && p != current_exe
             && entry.file_type().is_ok_and(|t| t.is_file())
@@ -494,10 +538,28 @@ mod tests {
         fs::write(&stale, b"partial").unwrap();
         fs::write(dir.join("xcr-desktop.exe.17.old"), b"old").unwrap();
         fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        // The command line tool beside the app leaves the same kinds of leftovers.
+        let cli = dir.join("xcr-cli");
+        fs::write(&cli, b"tool").unwrap();
+        for leftover in [
+            ".xcr-cli.update-4242.tmp",
+            "xcr-cli.exe.17.old",
+            "xcr-cli.exe.17.tmp",
+        ] {
+            fs::write(dir.join(leftover), b"partial").unwrap();
+        }
         cleanup_executable_leftovers(&dir, &target);
         assert!(!stale.exists());
         assert!(!dir.join("xcr-desktop.exe.17.old").exists());
         assert!(target.exists() && dir.join("notes.txt").exists());
+        assert!(cli.exists(), "the tool itself is kept");
+        for leftover in [
+            ".xcr-cli.update-4242.tmp",
+            "xcr-cli.exe.17.old",
+            "xcr-cli.exe.17.tmp",
+        ] {
+            assert!(!dir.join(leftover).exists(), "{leftover} was left behind");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

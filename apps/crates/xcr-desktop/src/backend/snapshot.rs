@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! What the UI reads: [`UiSnapshot`], the shared state that holds it, and the enums it is built from.
 
@@ -167,6 +199,10 @@ pub struct UiSnapshot {
     pub offline: xcr_cli::offline::OfflineView,
     /// Payments waiting for a connection: this wallet's and codes passed on for others.
     pub outbox: crate::outbox::OutboxView,
+    /// Lightning invoices this wallet is paying, or paying for others (`lightning_tab`).
+    pub lightning: crate::lightning::LightningView,
+    /// Use this computer from your phone: the node's port, its code, and the phone it earns for.
+    pub home_node: super::home_node::HomeNodeView,
     /// The Together tab: group pledges, polls, burn receipts and held payments.
     pub together: xcr_cli::community::CommunitySnapshot,
     /// Together, "Split costs": this wallet's groups, balances and the code to pass on.
@@ -191,6 +227,8 @@ pub struct UiSnapshot {
     pub safety: xcr_cli::wallet_safety::SafetyView,
     /// Receipts, refunds and reserves checks (`merchant_tab`).
     pub merchant: xcr_cli::merchant::MerchantView,
+    /// Tills: this computer's name and number, and the payments that came in (`tills_tab`).
+    pub tills: crate::tills::TillsView,
     /// Cancellable sends: pending payments both ways, and the new-recipient threshold.
     pub cancellable: cancellable::CancellableView,
     /// The scam shield, the co-pilot and the people this wallet looks after.
@@ -264,6 +302,8 @@ impl Default for UiSnapshot {
             payments: Default::default(),
             offline: Default::default(),
             outbox: Default::default(),
+            lightning: Default::default(),
+            home_node: Default::default(),
             together: Default::default(),
             group_tabs: Default::default(),
             milestones: Default::default(),
@@ -276,6 +316,7 @@ impl Default for UiSnapshot {
             guardian: Default::default(),
             safety: Default::default(),
             merchant: Default::default(),
+            tills: Default::default(),
             cancellable: Default::default(),
             shield: Default::default(),
             estate: Default::default(),

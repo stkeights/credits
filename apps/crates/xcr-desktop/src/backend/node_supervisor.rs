@@ -1,8 +1,40 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! Starts and stops Desktop's own background nodes.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,24 +45,41 @@ use xcr_crypto::PublicKey;
 use xcr_node::{MeshPeerConfig, run_mesh_peer_with_reward_pubkey};
 
 use super::dispatch::CommandCtx;
-use super::wallet_move_ops::seed_checked_current;
 use super::{MAINNET_SEEDS, TESTNET_SEEDS, wallet_route};
 
-fn pick_ephemeral_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(19501)
+/// A node that runs: its port, the wallet that started it and the key it earns for (that
+/// wallet's own, or a phone's it chose: [`super::home_node`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunningNode {
+    pub(super) port: u16,
+    pub(super) wallet: PublicKey,
+    pub(super) earns_for: PublicKey,
 }
 
-/// The node each network's slot runs (practice, mainnet): its port and the key it earns for,
-/// from its start until its thread ends. What a decoy session keeps, to put the real wallet's
-/// nodes back as they were ([`super::app_wide`]).
-static RUNNING: Mutex<[Option<(u16, PublicKey)>; 2]> = Mutex::new([None, None]);
+/// The node each network's slot runs (practice, mainnet), from its start until its thread
+/// ends. What a decoy session keeps, to put the real wallet's nodes back as they were
+/// ([`super::app_wide`]).
+static RUNNING: Mutex<[Option<RunningNode>; 2]> = Mutex::new([None, None]);
 
-/// The key each network's node earns for (practice, mainnet), while it runs.
+/// The wallet each network's node was started for (practice, mainnet), while it runs.
 pub(super) fn running_rewards() -> [Option<PublicKey>; 2] {
-    RUNNING.lock().unwrap().map(|n| n.map(|(_, key)| key))
+    RUNNING.lock().unwrap().map(|n| n.map(|r| r.wallet))
+}
+
+/// `is_mainnet`'s node, while it runs.
+pub(super) fn running_node(is_mainnet: bool) -> Option<RunningNode> {
+    RUNNING.lock().unwrap()[usize::from(is_mainnet)]
+}
+
+/// How long to wait for a stopped node to let go of its folder and port.
+const NODE_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits (a few seconds at most) for the node started on `port` to end.
+pub(super) fn wait_for_node_to_end(port: u16) {
+    let until = std::time::Instant::now() + NODE_STOP_WAIT;
+    while node_alive(port) && std::time::Instant::now() < until {
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// True while a node thread started on `port` has not ended.
@@ -40,7 +89,7 @@ pub(super) fn node_alive(port: u16) -> bool {
         .unwrap()
         .iter()
         .flatten()
-        .any(|(p, _)| *p == port)
+        .any(|r| r.port == port)
 }
 
 pub(super) fn ensure_node_running(
@@ -51,22 +100,28 @@ pub(super) fn ensure_node_running(
 ) {
     // The node lives in the app's own folder, never a decoy session's throwaway one.
     let app_dir = &crate::safety_tab::real_dir(app_dir);
-    // Never mine real money into a wallet whose key an earlier build made guessable.
-    if is_mainnet && !seed_checked_current(app_dir, &reward_pubkey) {
+    // Never mine real money into a wallet whose key an earlier build made guessable; earn for
+    // a phone's wallet instead when the open wallet chose one (`home_node`).
+    let Some(earns_for) = super::home_node::earn_for(app_dir, is_mainnet, reward_pubkey) else {
         return;
-    }
+    };
     {
         let guard = port_slot.lock().unwrap();
         if guard.is_some() {
             return;
         }
     }
-    let port = pick_ephemeral_port();
+    // The same port every time, so a phone that uses this node finds it again.
+    let port = super::home_node::port_to_start(app_dir, is_mainnet);
     // A new node starts behind: wallet requests stay on the fallback until it has caught up.
     wallet_route::forget_port(port);
     *port_slot.lock().unwrap() = Some(port);
     let net = usize::from(is_mainnet);
-    RUNNING.lock().unwrap()[net] = Some((port, reward_pubkey));
+    RUNNING.lock().unwrap()[net] = Some(RunningNode {
+        port,
+        wallet: reward_pubkey,
+        earns_for,
+    });
 
     let sub_dir = if is_mainnet {
         app_dir.join("mainnet-node")
@@ -98,7 +153,7 @@ pub(super) fn ensure_node_running(
     };
     let slot_clone = Arc::clone(port_slot);
     thread::spawn(move || {
-        let _ = run_mesh_peer_with_reward_pubkey(cfg, Some(reward_pubkey));
+        let _ = run_mesh_peer_with_reward_pubkey(cfg, Some(earns_for));
         let mut slot = slot_clone.lock().unwrap();
         // A restart may already have put a new node in the slot: only clear our own.
         if *slot == Some(port) {
@@ -106,7 +161,7 @@ pub(super) fn ensure_node_running(
         }
         drop(slot);
         let mut running = RUNNING.lock().unwrap();
-        if running[net].is_some_and(|(p, _)| p == port) {
+        if running[net].is_some_and(|r| r.port == port) {
             running[net] = None;
         }
         drop(running);

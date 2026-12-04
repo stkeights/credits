@@ -1,4 +1,36 @@
-# SPDX-License-Identifier: Apache-2.0
+## ============================================================================================== ##
+##                          ..::-----::..                                                         ##
+##                    ..::--=============--::..                     CREDITS (XCR)                 ##
+##              ..::--=========================--::..               ----------------------------- ##
+##        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  ##
+##  ..::--==================-------------==================--::..                                 ##
+## :==================-------------------------==================:  INTEGRITY                     ##
+## :==============---------------------------------==============:  INNOVATION                    ##
+## :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           ##
+## :=========--------###---------------------###--------=========:                                ##
+## :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      ##
+## :=========--------#####-----------------#####--------=========:  Apache-2.0                    ##
+## :=================#####=================#####=================:  Copyright (c) 2026 Credits    ##
+## :---------======###############################======---------:                                ##
+## :---------======###############################======---------:  ----------------------------- ##
+## :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci ##
+## :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy ##
+##  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe ##
+##  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs ##
+##  :----------=============######+######=============----------:   xgdo xgfu                     ##
+##   :----------=============###########=============----------:    ----------------------------- ##
+##    :----------=============#########=============----------:                                   ##
+##     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  ##
+##      :-----------============#####============-----------:                                     ##
+##        :-----------===========###===========-----------:                                       ##
+##         :------------==========#==========------------:                                        ##
+##           :-------------===============-------------:                                          ##
+##             ::---------------=====---------------::                                            ##
+##                ::-------------------------------::                                             ##
+##                   ::-------------------------::                                                ##
+##                       :::---------------:::                                                    ##
+##                            :::::::::::                                                         ##
+## ============================================================================================== ##
 
 # Signs and publishes a Credits Desktop release that CI has built.
 #
@@ -6,8 +38,8 @@
 #
 #   1. Bump BUILD_NUMBER (`-BumpBuild` does it), commit, and push the tag
 #      `desktop-<major>.<minor>.<BUILD_NUMBER>` (e.g. `desktop-0.5.204`).
-#   2. `.github/workflows/release.yml` builds the tag for Windows, macOS (Apple Silicon and Intel,
-#      each a zipped, signed Credits.app) and Linux, attests each file's build provenance, and
+#   2. `.github/workflows/release.yml` builds the tag for Windows (Authenticode-signed with Azure
+#      Artifact Signing) and Linux, attests each file's build provenance, and
 #      stages a DRAFT GitHub Release with them, SHA256SUMS.txt and the installers. Nobody is
 #      offered a draft.
 #   3. This script, run with `-ReleaseTag desktop-X.Y.N` on the machine that holds the offline
@@ -16,8 +48,8 @@
 #           their build-provenance attestations (built by this repository's release workflow,
 #           from this tag);
 #        b. signs ONE `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures and
-#           the quantum-safe V3 signature) with an entry per platform: Windows x86-64, macOS
-#           Apple Silicon, macOS Intel and Linux x86-64, each with its download address inside
+#           the quantum-safe V3 signature) with an entry per launch platform: Windows x86-64
+#           and Linux x86-64 (macOS is coming soon and not released yet), each with its download address inside
 #           the release and its SHA-256 (`xcr-cli release-sign --artifact`), and checks every
 #           file against it the way an installed app will (`xcr-cli release-verify --target`).
 #           Every platform's app reads this manifest and asks its user to update;
@@ -140,11 +172,11 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 # One entry per platform in the signed manifest. Windows is the manifest's primary entry (the
 # only one 0.4.x apps read); the others ride on `--artifact`. The manifest format has no entry
-# for Linux on ARM, so release.yml doesn't build one.
+# for Linux on ARM, so release.yml doesn't build one. macOS is not a launch platform: when it
+# ships, add back the entries macos-aarch64 / macos_aarch64 / Credits-macos-aarch64.app.zip and
+# macos-x86_64 / macos_x86_64 / Credits-macos-x86_64.app.zip (built by macos-build.yml).
 $Platforms = @(
     @{ Target = "windows-x86_64"; Key = "windows_x86_64"; File = "xcr-desktop-windows-x86_64.exe" },
-    @{ Target = "macos-aarch64"; Key = "macos_aarch64"; File = "Credits-macos-aarch64.app.zip" },
-    @{ Target = "macos-x86_64"; Key = "macos_x86_64"; File = "Credits-macos-x86_64.app.zip" },
     @{ Target = "linux-x86_64"; Key = "linux_x86_64"; File = "xcr-desktop-linux-x86_64" }
 )
 $ReleaseBase = "https://github.com/$Repo/releases/download/$ReleaseTag"

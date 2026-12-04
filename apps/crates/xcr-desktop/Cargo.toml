@@ -20,9 +20,9 @@ xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" 
 xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
 xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
 xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.5.4" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.5.5" }
 # Other chains (Bitcoin, Ether, stablecoins, Solana, XRP, Litecoin).
-xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.5.4" }
+xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.5.5" }
 eframe = "0.31"
 wgpu = "24"
 pollster = "0.4"

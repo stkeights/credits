@@ -1,9 +1,41 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! [`DesktopController`]: loads the wallet and settings at startup and spawns the worker threads.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use std::{env, fs, thread};
@@ -69,79 +101,41 @@ impl DesktopController {
         cleanup_old_binary_on_startup();
         let app_dir = default_app_data_dir();
         let _ = fs::create_dir_all(&app_dir);
+        // After an update, the command line tool beside the app becomes this release's too.
+        crate::bundled_cli::refresh_in_background(app_dir.clone());
 
         let unlocked_seed: Arc<Mutex<Option<UnlockedSeed>>> = Arc::new(Mutex::new(None));
         let (cmd_tx, cmd_rx) = mpsc::channel::<UserCommand>();
 
-        let wallet_file = app_dir.join("wallet.dat");
-        let settings_file = app_dir.join("settings.txt");
-        let pubkey_cache_file = app_dir.join("public_identity.hex");
+        let (state, initial_earning, initial_mainnet) = bootstrap_wallet(&app_dir, &unlocked_seed);
+        let controller = Self {
+            app_dir,
+            state,
+            cmd_tx,
+            unlocked_seed,
+        };
+        controller.start_workers(egui_ctx, cmd_rx, initial_earning, initial_mainnet);
+        controller
+    }
 
-        // Load existing settings & wallet state on startup (before publishing shared Arc):
-        let mut initial_earning = false;
-        let mut initial_mainnet = true;
-        let mut init_st = UiSnapshot::default();
-        if let Ok(cfg_txt) = fs::read_to_string(&settings_file) {
-            apply_settings_text(&cfg_txt, &mut init_st);
-        }
-        // The app's own lists of nodes, for when its node can't take wallet requests.
-        wallet_route::open_peer_books(&app_dir);
-        load_vault_state_for_mode(&app_dir, init_st.active_mode, &mut init_st.vault);
-        init_st.atomic_swaps.local_secrets = load_swap_secrets(&app_dir);
-        init_st.p2p_fiat.escrows = load_fiat_escrows(&app_dir);
-        // Core keeps one network per process, mainnet unless told: tell it the saved one first.
-        xcr_cli::set_cli_network(init_st.active_mode.network());
-        set_ponc_miner_threads(init_st.cpu_power_mode.thread_count());
-        set_gpu_zk_boost_enabled(init_st.gpu_boost_enabled);
-        if wallet_file.exists()
-            && let Ok(raw) = fs::read(&wallet_file)
-        {
-            init_st.initialized = true;
-            init_st.encrypted_on_disk = is_encrypted_wallet_bytes(&raw);
-            match open_wallet_bytes(&raw, None) {
-                Ok(seed) => {
-                    let mode = init_st.active_mode;
-                    let derived = derive_identity_from_seed(seed.as_bytes(), mode);
-                    let _ = fs::write(&pubkey_cache_file, &derived.pubkey_cache_hex);
-                    init_st.seed_outdated = note_seed_check(
-                        &app_dir,
-                        seed.as_bytes(),
-                        derived.mainnet_pubkey.to_address(),
-                    );
-                    let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
-                    apply_derived_identity(&mut init_st, derived);
-                    crate::safety_tab::begin_session(
-                        &app_dir,
-                        &mut init_st,
-                        keys.as_bytes(),
-                        xcr_sdk::SlotRole::Alone,
-                    );
-                    *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
-                }
-                Err(_) => {
-                    init_st.locked = true;
-                    // Even while locked, restore the earning keys from `public_identity.hex` so
-                    // background earning still works.
-                    if let Some((practice, mainnet)) = read_identity_cache(&pubkey_cache_file) {
-                        apply_cached_identity(&mut init_st, practice, mainnet);
-                    }
-                }
-            }
-        }
-        if init_st.initialized && init_st.onboarding_done && init_st.earning_enabled {
-            initial_earning = true;
-            initial_mainnet = init_st.auto_mainnet_armed
-                || init_st.active_mode == ActiveNetworkMode::MainnetLiveOrStandby;
-        }
-        let state: SharedUiState = Arc::new(Mutex::new(Arc::new(init_st)));
-
+    fn start_workers(
+        &self,
+        egui_ctx: eframe::egui::Context,
+        cmd_rx: mpsc::Receiver<UserCommand>,
+        initial_earning: bool,
+        initial_mainnet: bool,
+    ) {
+        let app_dir = &self.app_dir;
+        let state = &self.state;
+        let unlocked_seed = &self.unlocked_seed;
+        let cmd_tx = &self.cmd_tx;
         let testnet_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
         let mainnet_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
         let bot_proxy_seed: Arc<Mutex<Option<ZeroizingSeed>>> = Arc::new(Mutex::new(None));
 
         // Probe cross-platform `wgpu` (`DX12` / `Metal` / `Vulkan`) hardware adapter asynchronously:
         {
-            let state_g = Arc::clone(&state);
+            let state_g = Arc::clone(state);
             let ctx_g = egui_ctx.clone();
             thread::spawn(move || {
                 match WgpuZkProver::probe() {
@@ -169,8 +163,8 @@ impl DesktopController {
         // Spawn command processor thread:
         {
             let app_dir_c = app_dir.clone();
-            let state_c = Arc::clone(&state);
-            let seed_c = Arc::clone(&unlocked_seed);
+            let state_c = Arc::clone(state);
+            let seed_c = Arc::clone(unlocked_seed);
             let bot_c = Arc::clone(&bot_proxy_seed);
             let t_port_c = Arc::clone(&testnet_port);
             let m_port_c = Arc::clone(&mainnet_port);
@@ -210,7 +204,7 @@ impl DesktopController {
         // Background cryptographically verified auto-update checker (5s after launch + every 30m):
         {
             let app_dir_u = app_dir.clone();
-            let state_u = Arc::clone(&state);
+            let state_u = Arc::clone(state);
             let ctx_u = egui_ctx.clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_secs(5));
@@ -225,8 +219,8 @@ impl DesktopController {
         // Spawn 1.5s non-blocking telemetry & auto-stealth-sweep poller thread:
         {
             let app_dir_p = app_dir.clone();
-            let state_p = Arc::clone(&state);
-            let seed_p = Arc::clone(&unlocked_seed);
+            let state_p = Arc::clone(state);
+            let seed_p = Arc::clone(unlocked_seed);
             let bot_p = Arc::clone(&bot_proxy_seed);
             let t_port_p = Arc::clone(&testnet_port);
             let m_port_p = Arc::clone(&mainnet_port);
@@ -261,16 +255,15 @@ impl DesktopController {
                     );
                     // The outbox: loaded for each wallet, and sent once the app is back online.
                     super::outbox::tick(&state_p, &cmd_p);
+                    // Lightning locks: loaded for each wallet, and taken back past their time limit.
+                    super::lightning::tick(&state_p, &cmd_p);
+                    // Use this computer from your phone: the port, the code and the phone.
+                    if tick % 4 == 1 {
+                        super::home_node::refresh(&app_dir_p, &state_p);
+                    }
                     ctx_p.request_repaint();
                 }
             });
-        }
-
-        Self {
-            app_dir,
-            state,
-            cmd_tx,
-            unlocked_seed,
         }
     }
 
@@ -309,4 +302,73 @@ impl DesktopController {
             guard.as_ref()?.master(),
         ))
     }
+}
+
+fn bootstrap_wallet(
+    app_dir: &Path,
+    unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
+) -> (SharedUiState, bool, bool) {
+    let wallet_file = app_dir.join("wallet.dat");
+    let settings_file = app_dir.join("settings.txt");
+    let pubkey_cache_file = app_dir.join("public_identity.hex");
+
+    // Load existing settings & wallet state on startup (before publishing shared Arc):
+    let mut initial_earning = false;
+    let mut initial_mainnet = true;
+    let mut init_st = UiSnapshot::default();
+    if let Ok(cfg_txt) = fs::read_to_string(&settings_file) {
+        apply_settings_text(&cfg_txt, &mut init_st);
+    }
+    // The app's own lists of nodes, for when its node can't take wallet requests.
+    wallet_route::open_peer_books(app_dir);
+    load_vault_state_for_mode(app_dir, init_st.active_mode, &mut init_st.vault);
+    init_st.atomic_swaps.local_secrets = load_swap_secrets(app_dir);
+    init_st.p2p_fiat.escrows = load_fiat_escrows(app_dir);
+    // Core keeps one network per process, mainnet unless told: tell it the saved one first.
+    xcr_cli::set_cli_network(init_st.active_mode.network());
+    set_ponc_miner_threads(init_st.cpu_power_mode.thread_count());
+    set_gpu_zk_boost_enabled(init_st.gpu_boost_enabled);
+    if wallet_file.exists()
+        && let Ok(raw) = fs::read(&wallet_file)
+    {
+        init_st.initialized = true;
+        init_st.encrypted_on_disk = is_encrypted_wallet_bytes(&raw);
+        match open_wallet_bytes(&raw, None) {
+            Ok(seed) => {
+                let mode = init_st.active_mode;
+                let derived = derive_identity_from_seed(seed.as_bytes(), mode);
+                let _ = fs::write(&pubkey_cache_file, &derived.pubkey_cache_hex);
+                init_st.seed_outdated = note_seed_check(
+                    app_dir,
+                    seed.as_bytes(),
+                    derived.mainnet_pubkey.to_address(),
+                );
+                let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
+                apply_derived_identity(&mut init_st, derived);
+                crate::safety_tab::begin_session(
+                    app_dir,
+                    &mut init_st,
+                    keys.as_bytes(),
+                    xcr_sdk::SlotRole::Alone,
+                );
+                *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
+            }
+            Err(_) => {
+                init_st.locked = true;
+                // Even while locked, restore the earning keys from `public_identity.hex` so
+                // background earning still works.
+                if let Some((practice, mainnet)) = read_identity_cache(&pubkey_cache_file) {
+                    apply_cached_identity(&mut init_st, practice, mainnet);
+                }
+            }
+        }
+    }
+    if init_st.initialized && init_st.onboarding_done && init_st.earning_enabled {
+        initial_earning = true;
+        initial_mainnet = init_st.auto_mainnet_armed
+            || init_st.active_mode == ActiveNetworkMode::MainnetLiveOrStandby;
+    }
+    let state: SharedUiState = Arc::new(Mutex::new(Arc::new(init_st)));
+
+    (state, initial_earning, initial_mainnet)
 }

@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! Other assets: Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP held by the same
 //! recovery phrase. Holdings on the left, one asset's Receive and Send on the right, and the
@@ -48,6 +80,9 @@ pub struct ExternalUi {
     was_sending: bool,
     /// Why a pasted code can't be paid from here.
     message: Option<String>,
+    /// A Lightning invoice pasted here, handed to Pay, More, Lightning invoices, where it's
+    /// paid with XCR through someone who has Lightning (`lightning_tab`).
+    lightning: Option<String>,
     qr: Option<(String, xcr_sdk::QrCode)>,
     notice_seen: u64,
     node_chain: Option<ChainId>,
@@ -79,6 +114,11 @@ impl ExternalUi {
         }
     }
 
+    /// The Lightning invoice last pasted here, once.
+    pub fn take_lightning(&mut self) -> Option<String> {
+        self.lightning.take()
+    }
+
     /// Takes pasted text if it is an address or payment request on another chain.
     fn accept_code(&mut self, text: &str, view: &View) -> bool {
         match classify(text, view.network) {
@@ -90,9 +130,9 @@ impl ExternalUi {
                 self.message = Some(why);
                 true
             }
-            Scanned::Lightning(_) => {
-                self.message =
-                    Some("Lightning invoices can't be paid from this wallet yet.".to_owned());
+            Scanned::Lightning(invoice) => {
+                self.message = None;
+                self.lightning = Some(invoice);
                 true
             }
             Scanned::Credits(_) => {

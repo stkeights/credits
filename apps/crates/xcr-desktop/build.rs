@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! Resolves `xcr-desktop`'s monotonic `APP_BUILD_NUMBER`, `APP_GIT_SHA`, and `APP_FULL_VERSION`
 //! directly from `xcr-desktop`'s own workspace root (`BUILD_NUMBER` + `.git/HEAD`), so Desktop's
@@ -110,6 +142,39 @@ fn resolve_build_number(repo_root: &Path) -> u64 {
         .unwrap_or(200)
 }
 
+/// Carries the command line tool `xcr-cli` inside the app when `XCR_DESKTOP_BUNDLED_CLI` names
+/// a built `xcr-cli` executable (the release workflow builds it from this workspace's
+/// `Cargo.lock`, so it is the same `xcr-core` the app links). The app then puts it beside itself
+/// (`src/bundled_cli.rs`), and because it is part of the app's own bytes, the release authority's
+/// signature on the app covers it and every app update brings the matching tool. Unset (an
+/// everyday build), the app carries none.
+fn write_bundled_cli(out_dir: &Path) {
+    println!("cargo:rerun-if-env-changed=XCR_DESKTOP_BUNDLED_CLI");
+    let code = match env::var_os("XCR_DESKTOP_BUNDLED_CLI").filter(|v| !v.is_empty()) {
+        Some(path) => {
+            let path = fs::canonicalize(PathBuf::from(&path)).unwrap_or_else(|e| {
+                panic!(
+                    "XCR_DESKTOP_BUNDLED_CLI={}: {e}",
+                    PathBuf::from(&path).display()
+                )
+            });
+            let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            assert!(
+                len >= 100_000,
+                "XCR_DESKTOP_BUNDLED_CLI={} is not an xcr-cli build ({len} bytes)",
+                path.display()
+            );
+            println!("cargo:rerun-if-changed={}", path.display());
+            let literal = path
+                .to_str()
+                .expect("XCR_DESKTOP_BUNDLED_CLI must be a UTF-8 path");
+            format!("pub const BUNDLED_CLI: Option<&[u8]> = Some(include_bytes!({literal:?}));\n")
+        }
+        None => String::from("pub const BUNDLED_CLI: Option<&[u8]> = None;\n"),
+    };
+    fs::write(out_dir.join("bundled_cli.rs"), code).expect("write bundled_cli.rs");
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
@@ -131,6 +196,7 @@ fn main() {
     println!("cargo:rustc-env=XCR_DESKTOP_FULL_VERSION={full_version}");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    write_bundled_cli(&out_dir);
     let generated = format!(
         "/// Monotonic sequential build counter embedded from `xcr-desktop`'s workspace `BUILD_NUMBER`.\npub const APP_BUILD_NUMBER: u64 = {build_num};\n"
     );

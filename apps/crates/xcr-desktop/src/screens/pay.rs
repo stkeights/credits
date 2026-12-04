@@ -1,4 +1,36 @@
-// SPDX-License-Identifier: Apache-2.0
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 //! Pay (`docs/DESIGN.md` §7): Send (XCR, other tokens, drops, pending payments), Receive (QR,
 //! address, @handle, claiming), Request (invoices priced in dollars or euros, pay buttons) and
@@ -35,8 +67,12 @@ pub struct PayUi {
     /// Offline payments: codes pasted here open them on Node.
     pub offline: crate::offline_tab::OfflineUi,
     pub merchant: crate::merchant_tab::MerchantUi,
+    /// Tills: labelled requests, payments in and refunds (`tills_tab`).
+    pub tills: crate::tills_tab::TillsUi,
     /// A group code pasted into the Send box, on its way to Together, Split costs.
     pub group_code: Option<String>,
+    /// Lightning invoices on More: an invoice or a payer's code pasted into Send opens it.
+    pub lightning: crate::lightning_tab::LightningUi,
 }
 
 impl Default for PayUi {
@@ -57,7 +93,9 @@ impl Default for PayUi {
             token: WalletTabUiState::default(),
             offline: Default::default(),
             merchant: Default::default(),
+            tills: Default::default(),
             group_code: None,
+            lightning: Default::default(),
         }
     }
 }
@@ -87,6 +125,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             cx.go = Some(crate::nav::Target::screen(Screen::Node));
         }
     }
+    if !st.send_to.is_empty() && st.lightning.take_code_from_send_box(&mut st.send_to) {
+        // A Lightning invoice, or a code from someone paying one: More, Lightning invoices.
+        cx.go = Some(crate::nav::Target::segment(Screen::Pay, 3).card(crate::lightning_tab::TITLE));
+    }
     kit::segments(ui, &th, &mut st.segment, &PAY_SEGMENTS);
     ui.add_space(space::MD);
     match st.segment {
@@ -114,9 +156,16 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
         ),
         2 => {
             payments_tab::render_requests(ui, cx, &mut st.payments);
+            crate::tills_tab::render(ui, cx, &mut st.tills);
+            if std::mem::take(&mut st.tills.go_receipts) {
+                crate::merchant_tab::open_receipts(&mut st.merchant);
+            }
             crate::merchant_tab::render(ui, cx.snap, &cx.th.pal, &mut st.merchant, cx.host.cmd_tx);
         }
-        _ => payments_tab::render_more(ui, cx, &mut st.payments),
+        _ => {
+            payments_tab::render_more(ui, cx, &mut st.payments);
+            crate::lightning_tab::render(ui, cx, &mut st.lightning);
+        }
     }
 }
 

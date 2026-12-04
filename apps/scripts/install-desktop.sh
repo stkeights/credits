@@ -1,7 +1,41 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+## ============================================================================================== ##
+##                          ..::-----::..                                                         ##
+##                    ..::--=============--::..                     CREDITS (XCR)                 ##
+##              ..::--=========================--::..               ----------------------------- ##
+##        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  ##
+##  ..::--==================-------------==================--::..                                 ##
+## :==================-------------------------==================:  INTEGRITY                     ##
+## :==============---------------------------------==============:  INNOVATION                    ##
+## :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           ##
+## :=========--------###---------------------###--------=========:                                ##
+## :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      ##
+## :=========--------#####-----------------#####--------=========:  Apache-2.0                    ##
+## :=================#####=================#####=================:  Copyright (c) 2026 Credits    ##
+## :---------======###############################======---------:                                ##
+## :---------======###############################======---------:  ----------------------------- ##
+## :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci ##
+## :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy ##
+##  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe ##
+##  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs ##
+##  :----------=============######+######=============----------:   xgdo xgfu                     ##
+##   :----------=============###########=============----------:    ----------------------------- ##
+##    :----------=============#########=============----------:                                   ##
+##     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  ##
+##      :-----------============#####============-----------:                                     ##
+##        :-----------===========###===========-----------:                                       ##
+##         :------------==========#==========------------:                                        ##
+##           :-------------===============-------------:                                          ##
+##             ::---------------=====---------------::                                            ##
+##                ::-------------------------------::                                             ##
+##                   ::-------------------------::                                                ##
+##                       :::---------------:::                                                    ##
+##                            :::::::::::                                                         ##
+## ============================================================================================== ##
 
-# Credits Desktop installer for macOS (Apple Silicon & Intel) and Linux (x86_64).
+# Credits Desktop installer for Linux (x86_64). Windows uses install-desktop.ps1. Credits for
+# macOS is coming soon: until its releases are published, this installer says so on a Mac. The
+# macOS install steps below are kept for then.
 #
 # Installs one named release, never "the latest": the download and its checksum come from
 # https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/, over HTTPS (TLS 1.2+), and
@@ -14,6 +48,11 @@
 # to it. Keep the app there: the in-app updater replaces the whole Credits.app bundle.
 # On Linux the release is the `xcr-desktop` executable itself.
 #
+# Every release carries the command line tool `xcr-cli`, built from the same xcr-core as the
+# app. On Linux this installer puts the copy the app carries beside `xcr-desktop`
+# (`xcr-desktop --install-cli`), and app updates keep it up to date. An `xcr-cli` that
+# something else installed there (such as xcr-core's installer) is left as it is.
+#
 # The copy of this script published with each release carries that release's tag:
 #
 #   curl --proto '=https' --tlsv1.2 -fsSL \
@@ -23,6 +62,7 @@
 #
 #   XCR_DESKTOP_TAG           release to install, e.g. desktop-0.5.204 (overrides the script's own)
 #   XCR_INSTALL_DIR           where to put xcr-desktop (default ~/.local/bin; on macOS a link)
+#                             and, on Linux, xcr-cli
 #   XCR_APP_DIR               macOS: where to put Credits.app (default ~/Applications)
 #   XCR_REQUIRE_ATTESTATION   1 = refuse to install unless the attestation was checked
 set -euo pipefail
@@ -51,11 +91,11 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "${OS}:${ARCH}" in
-  Darwin:arm64)
-    ARTIFACT="Credits-macos-aarch64.app.zip"
-    ;;
-  Darwin:x86_64)
-    ARTIFACT="Credits-macos-x86_64.app.zip"
+  # When macOS releases are published again, these cases become
+  #   Darwin:arm64) ARTIFACT="Credits-macos-aarch64.app.zip" ;;
+  #   Darwin:x86_64) ARTIFACT="Credits-macos-x86_64.app.zip" ;;
+  Darwin:*)
+    fail "Credits for macOS is coming soon; releases are for Windows and Linux for now. To try it today, build from source: cargo install --locked --git https://github.com/${REPO}.git xcr-desktop"
     ;;
   Linux:x86_64)
     ARTIFACT="xcr-desktop-linux-x86_64"
@@ -133,4 +173,22 @@ if [ "${OS}" = Darwin ]; then
 else
   install -m 0755 "${TMP_DIR}/${ARTIFACT}" "${INSTALL_DIR}/xcr-desktop"
   echo "Installed Credits Desktop ${TAG} to ${INSTALL_DIR}/xcr-desktop"
+
+  # The app carries the command line tool and puts it beside itself.
+  CLI_STATUS=0
+  "${INSTALL_DIR}/xcr-desktop" --install-cli || CLI_STATUS=$?
+  case "${CLI_STATUS}" in
+    0) ;;
+    2) echo "Credits Desktop's own xcr-cli replaces it if you run: ${INSTALL_DIR}/xcr-desktop --install-cli --replace" ;;
+    *) echo "The command line tool wasn't installed (exit code ${CLI_STATUS}). To add it, run: ${INSTALL_DIR}/xcr-desktop --install-cli" ;;
+  esac
 fi
+
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    echo ""
+    echo "${INSTALL_DIR} is not on your PATH. To run xcr-desktop and xcr-cli by name, add this to your shell profile:"
+    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac

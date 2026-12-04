@@ -1,34 +1,28 @@
 # Builds Credits Desktop for a release tag and stages a draft GitHub Release:
 #
-#   xcr-desktop-windows-x86_64.exe     Windows executable
-#   Credits-macos-aarch64.app.zip      macOS (Apple Silicon): the signed Credits.app, zipped
-#   Credits-macos-x86_64.app.zip       macOS (Intel): the signed Credits.app, zipped
+#   xcr-desktop-windows-x86_64.exe     Windows executable, Authenticode-signed
 #   xcr-desktop-linux-x86_64           Linux executable
 #   SHA256SUMS.txt                     their SHA-256 digests
 #   install-desktop.sh / .ps1          the installers, fixed to this tag
+#
+# Launch platforms are Windows and Linux (x86-64). Credits for macOS is coming soon: its
+# packaging is kept working in macos-build.yml, which is run by hand and publishes nothing.
 #
 # All are built from the tagged commit with --locked. Each file also gets a GitHub
 # build-provenance attestation, which says which commit and which run of this workflow produced
 # it (`gh attestation verify <file> --repo xcr-org/xcr-desktop`).
 #
-# macOS ships a whole .app bundle, never a bare executable: the in-app updater swaps bundles,
-# so the bundle's code-signing seal stays valid. The `macos-bundle` job signs it:
-#
-#   - With a Developer ID certificate (secrets MACOS_CERTIFICATE_P12_BASE64,
-#     MACOS_CERTIFICATE_PASSWORD, MACOS_SIGNING_IDENTITY), it signs with the hardened runtime and
-#     a secure timestamp. Without them it signs ad hoc, which seals the bundle (so the updater's
-#     `codesign --verify --deep --strict` passes) but names no developer.
-#   - With an App Store Connect API key as well (secrets APPLE_NOTARY_KEY_P8_BASE64,
-#     APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID), it notarizes the bundle and staples the
-#     ticket, so Gatekeeper opens a copy downloaded in a browser without a warning.
-#
-# In-app updates don't depend on either: they are authenticated by the release authority's
-# signed manifest and the file's SHA-256, and files the app downloads itself are not
-# quarantined.
+# The Windows executable is signed with the project's Authenticode certificate in Azure Artifact
+# Signing (formerly Trusted Signing) by the `sign-windows` job, before the checksums and
+# attestations are made, so Windows SmartScreen shows a named publisher. The job logs in with
+# OpenID Connect from the `release-signing` environment; no Azure secret is stored in GitHub.
+# Until the environment variable ARTIFACT_SIGNING_ACCOUNT is set, the executable is staged
+# unsigned with a warning. Setup: xcr-core docs/RELEASE_AND_OPERATIONS.md, "Windows code
+# signing".
 #
 # The release stays a draft, invisible to users and to `releases/latest`, until the owner
 # signs `desktop-update.manifest` offline with the release authority keys and publishes it:
-# `scripts/publish-desktop-release.ps1 -ReleaseTag desktop-X.Y.N`. No signing key is ever in CI.
+# `scripts/publish-desktop-release.ps1 -ReleaseTag desktop-X.Y.N`. No release key is ever in CI.
 #
 # The tag is `desktop-<major>.<minor>.<BUILD_NUMBER>`, e.g. `desktop-0.5.204`.
 name: Release Credits Desktop
@@ -116,19 +110,12 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: xcr-desktop.exe
+            cli: xcr-cli.exe
             artifact: xcr-desktop-windows-x86_64.exe
-          # The macOS executables go into Credits.app in the `macos-bundle` job.
-          - os: macos-14
-            target: aarch64-apple-darwin
-            bin: xcr-desktop
-            artifact: xcr-desktop-macos-aarch64-bin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            bin: xcr-desktop
-            artifact: xcr-desktop-macos-x86_64-bin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin: xcr-desktop
+            cli: xcr-cli
             artifact: xcr-desktop-linux-x86_64
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -143,133 +130,117 @@ jobs:
       - name: Install Linux GUI headers
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      # The command line tool, from the xcr-core that Cargo.lock pins for the app.
+      - name: Build xcr-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-cli --bin xcr-cli
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-desktop
-      - name: Stage the binary under its release name
         shell: bash
         run: |
+          set -euo pipefail
+          # The app carries xcr-cli inside its executable.
+          export XCR_DESKTOP_BUNDLED_CLI="$PWD/target/${{ matrix.target }}/release/${{ matrix.cli }}"
+          cargo build --release --locked --target ${{ matrix.target }} -p xcr-desktop
+      - name: The app installs the xcr-cli it carries
+        shell: bash
+        run: |
+          set -euo pipefail
+          check="$RUNNER_TEMP/cli-check"
+          mkdir -p "$check/data"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$check/"
+          APPDATA="$check/data" HOME="$check/data" "$check/${{ matrix.bin }}" --install-cli
+          cmp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "$check/${{ matrix.cli }}"
+          "$check/${{ matrix.cli }}" --version
+      - name: Stage the binaries under their release names
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.target }}
-          path: dist/${{ matrix.artifact }}
+          path: dist/
           if-no-files-found: error
           retention-days: 7
 
-  # Packs each macOS executable into Credits.app, signs it, notarizes it when the Apple secrets
-  # are set, and zips it. A separate job from the build, so the signing certificate is never
-  # present while dependency build scripts run.
-  macos-bundle:
-    name: Package Credits.app (${{ matrix.arch }})
+  # Signs the Windows executable with Azure Artifact Signing. A separate job from the build, so
+  # the signing identity is never present while dependency build scripts run. It logs in with
+  # OpenID Connect: only a job in this repository's `release-signing` environment can get an
+  # Azure token, and GitHub stores no Azure password or key.
+  sign-windows:
+    name: Sign the Windows executable
     needs: build
-    runs-on: macos-14
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    environment: release-signing
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
+      id-token: write # exchange this job's OpenID Connect token for an Azure token
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            packaging
-            BUILD_NUMBER
-            Cargo.toml
-          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: dist-${{ matrix.target }}
-          path: bin
+          name: dist-x86_64-pc-windows-msvc
+          path: dist
 
-      - name: Build Credits.app
-        run: |
-          set -euo pipefail
-          series="$(sed -nE 's/^version *= *"([0-9]+\.[0-9]+)(\.[0-9]+)?"$/\1/p' Cargo.toml | head -n 1)"
-          build="$(tr -d '[:space:]' < BUILD_NUMBER)"
-          app="Credits.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          install -m 0755 "bin/xcr-desktop-macos-${{ matrix.arch }}-bin" "$app/Contents/MacOS/xcr-desktop"
-          sed -e "s/@VERSION@/$series.$build/" -e "s/@BUILD@/$build/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-          plutil -lint "$app/Contents/Info.plist"
-          printf 'APPL????' > "$app/Contents/PkgInfo"
-          lipo -info "$app/Contents/MacOS/xcr-desktop"
-
-      - name: Sign Credits.app
+      - name: Is signing configured?
+        id: config
+        shell: bash
         env:
-          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
         run: |
-          set -euo pipefail
-          if [ -n "$MACOS_CERTIFICATE_P12_BASE64" ] && [ -n "$MACOS_SIGNING_IDENTITY" ]; then
-            keychain="$RUNNER_TEMP/signing.keychain-db"
-            keychain_pw="$(openssl rand -hex 24)"
-            security create-keychain -p "$keychain_pw" "$keychain"
-            security set-keychain-settings -lut 3600 "$keychain"
-            security unlock-keychain -p "$keychain_pw" "$keychain"
-            printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-            security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-            rm -f "$RUNNER_TEMP/cert.p12"
-            security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_pw" "$keychain" >/dev/null
-            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" --keychain "$keychain" Credits.app
-            echo "SIGNED_BY_DEVELOPER_ID=1" >> "$GITHUB_ENV"
-            echo "Signed with Developer ID: $MACOS_SIGNING_IDENTITY"
+          if [ -n "$ACCOUNT" ]; then
+            echo "sign=true" >> "$GITHUB_OUTPUT"
           else
-            codesign --force --sign - Credits.app
-            echo "::warning::No Developer ID secrets: Credits.app is signed ad hoc and not notarized. In-app updates still work; a copy downloaded in a browser needs right-click > Open the first time."
+            echo "::warning::Windows signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset in the release-signing environment): the executable is staged unsigned, and SmartScreen will warn whoever downloads it."
+            echo "sign=false" >> "$GITHUB_OUTPUT"
           fi
-          codesign --verify --deep --strict --verbose=2 Credits.app
-          codesign --display --verbose=2 Credits.app
 
-      - name: Notarize and staple Credits.app
-        env:
-          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          if [ "${SIGNED_BY_DEVELOPER_ID:-0}" != 1 ] || [ -z "$APPLE_NOTARY_KEY_P8_BASE64" ] || [ -z "$APPLE_NOTARY_KEY_ID" ] || [ -z "$APPLE_NOTARY_ISSUER_ID" ]; then
-            echo "::warning::Not notarized (needs the Developer ID and App Store Connect API key secrets)."
-            exit 0
-          fi
-          key="$RUNNER_TEMP/notary.p8"
-          printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | base64 --decode > "$key"
-          ditto -c -k --sequesterRsrc --keepParent Credits.app "$RUNNER_TEMP/notarize.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$key" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait --timeout 30m
-          rm -f "$key"
-          xcrun stapler staple Credits.app
-          xcrun stapler validate Credits.app
-          spctl --assess --type execute --verbose Credits.app
-          codesign --verify --deep --strict --verbose=2 Credits.app
+      - name: Azure login (OpenID Connect)
+        if: steps.config.outputs.sign == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Zip Credits.app
+      - name: Sign with Azure Artifact Signing
+        if: steps.config.outputs.sign == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\xcr-desktop-windows-x86_64.exe
+          description: Credits Desktop
+          description-url: https://xcr-credits.com/
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          # Use only the Azure CLI login above.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-azure-cli-credential: false
+
+      - name: Check the signature
+        if: steps.config.outputs.sign == 'true'
+        shell: pwsh
         run: |
-          set -euo pipefail
-          mkdir -p dist
-          # ditto keeps the bundle's signature and extended attributes; the updater unpacks
-          # with ditto too.
-          ditto -c -k --sequesterRsrc --keepParent Credits.app "dist/Credits-macos-${{ matrix.arch }}.app.zip"
-          # The archive must unpack to one bundle whose seal still verifies.
-          mkdir check && ditto -x -k "dist/Credits-macos-${{ matrix.arch }}.app.zip" check
-          codesign --verify --deep --strict check/Credits.app
+          $sig = Get-AuthenticodeSignature dist\xcr-desktop-windows-x86_64.exe
+          if ($sig.Status -ne 'Valid') { throw "not validly signed: $($sig.Status) $($sig.StatusMessage)" }
+          if (-not $sig.TimeStamperCertificate) { throw "the signature has no timestamp" }
+          Write-Host "Signed by $($sig.SignerCertificate.Subject)"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: dist-macos-app-${{ matrix.arch }}
-          path: dist/Credits-macos-${{ matrix.arch }}.app.zip
+          name: signed-windows
+          path: dist/xcr-desktop-windows-x86_64.exe
           if-no-files-found: error
           retention-days: 7
 
   publish:
     name: Attest and stage the draft release
-    needs: [build, macos-bundle]
+    needs: [build, sign-windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -281,10 +252,15 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: scripts
+      # The Linux build as built, and the Windows build as signed.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          name: dist-x86_64-unknown-linux-gnu
           path: release
-          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-windows
+          path: release
 
       - name: Checksums and installers fixed to this tag
         env:
@@ -292,9 +268,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release
-          # The bare macOS executables were only the input of Credits.app.
-          rm -f xcr-desktop-macos-aarch64-bin xcr-desktop-macos-x86_64-bin
-          for f in xcr-desktop-windows-x86_64.exe Credits-macos-aarch64.app.zip Credits-macos-x86_64.app.zip xcr-desktop-linux-x86_64; do
+          for f in xcr-desktop-windows-x86_64.exe xcr-desktop-linux-x86_64; do
             [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
           done
           # The installers in the repository refuse to run without a release tag. The copies
@@ -304,7 +278,7 @@ jobs:
           sed -E "s|^\\\$PinnedTag = \"\"\$|\$PinnedTag = \"$TAG\"|" ../scripts/install-desktop.ps1 > install-desktop.ps1
           grep -qxF "PINNED_TAG=\"$TAG\"" install-desktop.sh
           grep -qxF "\$PinnedTag = \"$TAG\"" install-desktop.ps1
-          sha256sum xcr-desktop-windows-x86_64.exe Credits-macos-aarch64.app.zip Credits-macos-x86_64.app.zip xcr-desktop-linux-x86_64 install-desktop.sh install-desktop.ps1 > SHA256SUMS.txt
+          sha256sum xcr-desktop-windows-x86_64.exe xcr-desktop-linux-x86_64 install-desktop.sh install-desktop.ps1 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest build provenance
@@ -321,15 +295,16 @@ jobs:
           cat > notes.md <<EOF
           Credits Desktop \`$TAG\`, built from commit \`$GITHUB_SHA\`.
 
+          Each download includes the command line tool \`xcr-cli\`, built from the same xcr-core as the app. The installers put it on your PATH, and app updates keep it up to date. Credits for macOS is coming soon.
+
           Verify a download before you run it:
 
           - \`sha256sum -c SHA256SUMS.txt --ignore-missing\` (Windows: \`Get-FileHash <file>\` and compare with \`SHA256SUMS.txt\`);
           - \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\` shows it was built by this repository's release workflow from the commit above;
-          - \`xcr-cli release-verify desktop-update.manifest <file>\` checks the release authority's classical and quantum-safe signatures and that the manifest signs that file (it signs the Windows, macOS and Linux files). The app's own updater does this for every update.
+          - \`xcr-cli release-verify desktop-update.manifest <file>\` checks the release authority's classical and quantum-safe signatures and that the manifest signs that file (it signs the Windows and Linux files). The app's own updater does this for every update.
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Credits Desktop ${TAG#desktop-}" --notes-file notes.md \
-            release/xcr-desktop-windows-x86_64.exe release/Credits-macos-aarch64.app.zip \
-            release/Credits-macos-x86_64.app.zip release/xcr-desktop-linux-x86_64 \
+            release/xcr-desktop-windows-x86_64.exe release/xcr-desktop-linux-x86_64 \
             release/SHA256SUMS.txt release/install-desktop.sh release/install-desktop.ps1
           echo "::notice::Draft release $TAG is staged. Sign and publish it with scripts/publish-desktop-release.ps1 -ReleaseTag $TAG"

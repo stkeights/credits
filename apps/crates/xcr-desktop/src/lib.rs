@@ -1,29 +1,36 @@
-//
-// ==================================================================================================
-// ==================================================================================================
-// ===============================================++++===============================================
-// ========================================++**************++========================================
-// =================================++****************************++=================================
-// ==============================+***********++++++++++++++***********+==============================
-// ==============================+*****+++++*++++++++++++++*+++++*****+==============================
-// ==============================+****++++*@@%*++++++++++*%@@*++++****+==============================
-// ==============================+****+++++*@@%*++++++++*%@@*+++++****+==============================
-// ==============================++++++***%@@@@@@@@@@@@@@@@@@@***++++++==============================
-// ==============================++++++*******%@@#****#@@%*******++++++==============================
-// ==============================++++++*****%@@@@@@@@@@@@@@%*****++++++==============================
-// ===============================++++++********%@@##@@%*********+++++===============================
-// ================================++++++********%@@@@%*********+++++================================
-// =================================++++++********%@@%********++++++=================================
-// ==================================++++++++******%%******++++++++==================================
-// ====================================+++++++++********+++++++++====================================
-// =======================================++++++++++++++++++++=======================================
-// ==========================================++++++++++++++==========================================
-// ===============================================++++===============================================
-// ==================================================================================================
-// ==================================================================================================
-//
-//                                SPDX-License-Identifier: Apache-2.0
-//
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +45,7 @@
 
 mod atomic_swap;
 mod backend;
+mod bundled_cli;
 mod bundles;
 mod cancellable_ui;
 mod converting_pay;
@@ -45,6 +53,8 @@ mod exchange;
 mod family_tab;
 mod gpu_wgpu;
 mod kit;
+mod lightning;
+mod lightning_tab;
 mod merchant_tab;
 mod nav;
 mod offline_tab;
@@ -53,6 +63,7 @@ mod outbox_tab;
 mod ownership_ui;
 mod p2p_fiat;
 mod payments_tab;
+mod phone_link_tab;
 mod qr_sequence;
 mod recovery;
 mod review;
@@ -63,6 +74,9 @@ mod split_tab;
 mod staged_tab;
 pub mod state;
 mod theme_qr;
+/// Tills: labelled payment requests, and refunds on a device's own payment lane.
+mod tills;
+mod tills_tab;
 mod together_tab;
 mod untrusted;
 mod updater;
@@ -125,14 +139,24 @@ impl eframe::App for CreditsDesktopApp {
     }
 }
 
-/// Runs the native `eframe` Credits Desktop application (or prints `--version`).
+/// Runs the native `eframe` Credits Desktop application, or one of its window-less commands:
+/// `--version`, and `--install-cli [--replace]`, which puts the command line tool `xcr-cli` this
+/// release carries beside the app ([`bundled_cli`]) and exits with its status.
 pub fn run_desktop_main() -> eframe::Result<()> {
-    if std::env::args()
-        .skip(1)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .iter()
         .any(|a| matches!(a.as_str(), "--version" | "-V" | "version"))
     {
         println!("xcr-desktop {APP_FULL_VERSION}");
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--install-cli") {
+        let replace = args.iter().any(|a| a == "--replace");
+        std::process::exit(bundled_cli::install_command(
+            &backend::default_app_data_dir(),
+            replace,
+        ));
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -152,7 +176,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 98] = [
+    const SOURCES: [(&str, &str); 108] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -298,6 +322,28 @@ mod glyph_tests {
         ("outbox.rs", include_str!("outbox.rs")),
         ("outbox_tab.rs", include_str!("outbox_tab.rs")),
         ("backend/outbox.rs", include_str!("backend/outbox.rs")),
+        ("lightning/mod.rs", include_str!("lightning/mod.rs")),
+        ("lightning/code.rs", include_str!("lightning/code.rs")),
+        ("lightning/book.rs", include_str!("lightning/book.rs")),
+        ("lightning_tab/mod.rs", include_str!("lightning_tab/mod.rs")),
+        (
+            "lightning_tab/payer.rs",
+            include_str!("lightning_tab/payer.rs"),
+        ),
+        (
+            "lightning_tab/maker.rs",
+            include_str!("lightning_tab/maker.rs"),
+        ),
+        (
+            "backend/lightning/mod.rs",
+            include_str!("backend/lightning/mod.rs"),
+        ),
+        (
+            "backend/lightning/maker.rs",
+            include_str!("backend/lightning/maker.rs"),
+        ),
+        ("phone_link_tab.rs", include_str!("phone_link_tab.rs")),
+        ("backend/home_node.rs", include_str!("backend/home_node.rs")),
         ("safety_tab/mod.rs", include_str!("safety_tab/mod.rs")),
         (
             "safety_tab/command.rs",
