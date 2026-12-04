@@ -63,6 +63,68 @@ pub const SIDEBAR_WIDTH: f32 = 240.0;
 pub const SIDEBAR_COLLAPSED: f32 = 72.0;
 /// The top bar's height.
 const TOP_BAR: f32 = 64.0;
+
+/// How the sidebar's rows are spaced. The roomiest one that fits the window is used, so every
+/// destination stays in view without a hidden scroll (recognition over recall, Nielsen 6: a
+/// place you can't see is a place you have to remember). Rows never go below the 32 px pointer
+/// target of DESIGN.md §4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SidebarRows {
+    /// A destination's height.
+    item: f32,
+    /// Space under each destination.
+    gap: f32,
+    /// A group title's height and the space above each title after the first, or `None` for a
+    /// divider between groups instead (always so when the sidebar is collapsed to icons).
+    title: Option<(f32, f32)>,
+    /// Space either side of a divider between groups.
+    divider_pad: f32,
+}
+
+impl SidebarRows {
+    const ROOMY: Self = Self {
+        item: 36.0,
+        gap: 2.0,
+        title: Some((24.0, space::SM)),
+        divider_pad: space::XS,
+    };
+    /// Shorter windows, such as 1024 × 700.
+    const COMPACT: Self = Self {
+        item: 32.0,
+        gap: 0.0,
+        title: Some((20.0, space::XXS)),
+        divider_pad: space::XXS,
+    };
+    /// The shortest windows the app allows (600 px tall): hairlines stand in for the group
+    /// titles, as when the sidebar is collapsed.
+    const TIGHT: Self = Self {
+        item: 32.0,
+        gap: 0.0,
+        title: None,
+        divider_pad: 1.0,
+    };
+
+    /// The height of every group and destination, laid out this way.
+    pub(crate) fn height(self, collapsed: bool) -> f32 {
+        let items: usize = GROUPS.iter().map(|g| g.screens.len()).sum();
+        let between = GROUPS.len().saturating_sub(1) as f32;
+        let groups = match self.title {
+            Some((title, above)) if !collapsed => GROUPS.len() as f32 * title + between * above,
+            _ => between * (2.0 * self.divider_pad + 1.0),
+        };
+        items as f32 * (self.item + self.gap) + groups
+    }
+
+    /// The roomiest spacing whose rows fit in `height`; the tightest when none does (the list
+    /// then scrolls, and a destination reached by keyboard scrolls into view).
+    pub(crate) fn fitting(height: f32, collapsed: bool) -> Self {
+        [Self::ROOMY, Self::COMPACT, Self::TIGHT]
+            .into_iter()
+            .find(|r| r.height(collapsed) <= height)
+            .unwrap_or(Self::TIGHT)
+    }
+}
+
 /// Content wider than this is centred, so lines and cards don't stretch across huge windows.
 const CONTENT_MAX: f32 = 1440.0;
 
@@ -489,6 +551,7 @@ impl DesktopUi {
 
                 let footer_h = if collapsed { 100.0 } else { 60.0 };
                 let list_h = (ui.available_height() - footer_h).max(120.0);
+                let rows = SidebarRows::fitting(list_h, collapsed);
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar_list")
                     .max_height(list_h)
@@ -496,14 +559,10 @@ impl DesktopUi {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for (gi, g) in GROUPS.iter().enumerate() {
-                            if collapsed {
-                                if gi > 0 {
-                                    kit::divider(ui, &th);
-                                }
-                            } else {
-                                ui.add_space(if gi == 0 { 0.0 } else { space::SM });
+                            if let (Some((title_h, above)), false) = (rows.title, collapsed) {
+                                ui.add_space(if gi == 0 { 0.0 } else { above });
                                 let (r, _) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 24.0),
+                                    Vec2::new(ui.available_width(), title_h),
                                     Sense::hover(),
                                 );
                                 ui.painter().text(
@@ -513,9 +572,22 @@ impl DesktopUi {
                                     TextRole::Caption.font(),
                                     pal.text_faint,
                                 );
+                            } else if gi > 0 {
+                                ui.add_space(rows.divider_pad);
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 1.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().line_segment(
+                                    [r.left_center(), r.right_center()],
+                                    Stroke::new(1.0_f32, pal.border),
+                                );
+                                ui.add_space(rows.divider_pad);
                             }
                             for s in g.screens {
-                                if nav_item(ui, &th, *s, self.screen == *s, collapsed).clicked() {
+                                if nav_item(ui, &th, *s, self.screen == *s, collapsed, rows)
+                                    .clicked()
+                                {
                                     cx.go = Some(Target::screen(*s));
                                 }
                             }
@@ -863,9 +935,10 @@ fn nav_item(
     screen: Screen,
     selected: bool,
     collapsed: bool,
+    rows: SidebarRows,
 ) -> egui::Response {
     let pal = &th.pal;
-    let h = 36.0;
+    let h = rows.item;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
     let painter = ui.painter();
     let cr = CornerRadius::same(radius::CONTROL);
@@ -926,7 +999,11 @@ fn nav_item(
     } else {
         resp.on_hover_text(screen.blurb())
     };
-    ui.add_space(2.0);
+    // Tab reaches every destination even when a very short window makes the list scroll.
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    ui.add_space(rows.gap);
     resp
 }
 

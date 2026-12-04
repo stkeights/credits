@@ -1173,6 +1173,52 @@ fn swap_offers_the_same_price_room_as_the_rest_of_the_app() {
     assert!(h.query_all_by_label("2.5%").next().is_none());
 }
 
+/// Every sidebar destination is in view, above the footer, without scrolling the list: at
+/// 1024 × 700, at the smallest window the app allows (960 × 600), and collapsed to icons.
+#[test]
+fn every_sidebar_destination_fits_a_short_window() {
+    for (size, collapsed) in [
+        (Vec2::new(1024.0, 700.0), false),
+        (Vec2::new(1024.0, 700.0), true),
+        (Vec2::new(960.0, 600.0), false),
+        (Vec2::new(960.0, 600.0), true),
+    ] {
+        let mut h = harness(Target::screen(Screen::Home), size, false, false, false);
+        h.state_mut().ui.sidebar_collapsed = collapsed;
+        h.run();
+        let width = if collapsed {
+            crate::shell::SIDEBAR_COLLAPSED
+        } else {
+            crate::shell::SIDEBAR_WIDTH
+        };
+        // The footer (earning and the collapse switch) sits under the list.
+        let footer = if collapsed { 100.0 } else { 60.0 };
+        for screen in Screen::ALL {
+            let label = if collapsed {
+                format!("{}\n{}", screen.label(), screen.blurb())
+            } else {
+                screen.label().to_owned()
+            };
+            let node = h
+                .query_all_by_role(egui::accesskit::Role::Button)
+                .filter(|n| {
+                    n.label().as_deref() == Some(screen.label()) || {
+                        n.description().as_deref() == Some(label.as_str())
+                    }
+                })
+                .find(|n| n.bounding_box().is_some_and(|b| b.x0 < f64::from(width)))
+                .unwrap_or_else(|| panic!("{size:?} collapsed={collapsed}: no {screen:?} row"));
+            let b = node.bounding_box().unwrap();
+            assert!(
+                b.y1 <= f64::from(size.y - footer) + 0.5,
+                "{size:?} collapsed={collapsed}: {screen:?} ends at {} of {}",
+                b.y1,
+                size.y - footer
+            );
+        }
+    }
+}
+
 /// (file name part, window size)
 const SIZES: [(&str, Vec2); 2] = [
     ("1440x900", Vec2::new(1440.0, 900.0)),
