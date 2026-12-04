@@ -14,7 +14,7 @@ Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows, macOS 
 - Silent SOS (Safeguards): when your duress PIN is used, your guardians are quietly told and their app cancels a forced vault withdrawal; and the guardian's side under Family and recovery, with its alerts;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
 - Other assets, an optional wallet for Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP that is off until you turn it on;
-- a self-updater that installs only releases signed by the release authority.
+- an updater for Windows, macOS and Linux that asks before it installs anything, and installs only releases signed by the release authority.
 
 The application forbids `unsafe` code. Its source is on the `main` branch. The `desktop-binaries` branch holds only the signed update manifest that installed apps read; if GitHub shows you that branch, switch to `main`.
 
@@ -41,7 +41,7 @@ What the installers check before they install anything:
 - On Windows, the SHA-256 and build number also match the signed `desktop-update.manifest`. If `xcr-cli` is installed, the installer verifies the release authority's signatures on that manifest.
 - If the GitHub CLI is installed and signed in, the installer verifies the binary's build-provenance attestation. To make this check mandatory, pass `-RequireAttestation` (PowerShell, when you run a downloaded copy of the script) or set `XCR_REQUIRE_ATTESTATION=1` (shell).
 
-The Windows installer puts `xcr-desktop.exe` in `%LOCALAPPDATA%\Programs\Credits` and adds Desktop and Start Menu shortcuts. The shell installer puts `xcr-desktop` in `~/.local/bin`, or in `XCR_INSTALL_DIR` if you set it.
+The Windows installer puts `xcr-desktop.exe` in `%LOCALAPPDATA%\Programs\Credits` and adds Desktop and Start Menu shortcuts. On macOS the shell installer puts `Credits.app` in `~/Applications` (or `XCR_APP_DIR`), checks its code signature, and links `xcr-desktop` to it in `~/.local/bin`. On Linux it puts `xcr-desktop` in `~/.local/bin`. Set `XCR_INSTALL_DIR` to use another folder than `~/.local/bin`.
 
 The copies of the installers in `scripts/` carry no release tag. They need one from you (`-ReleaseTag <tag>` or `XCR_DESKTOP_TAG=<tag>`). Without a tag, `scripts\install-desktop.ps1` run from a checkout installs your own build of the source.
 
@@ -81,8 +81,10 @@ cargo deny check advisories bans sources
 
 ## Updates and security
 
-- **Signed updates:** the app reads `desktop-update.manifest` (`XCR_UPDATE_V1`) and installs an update only if the manifest carries a valid classical signature and a valid quantum-safe signature from the release keys compiled into the app, its build number is higher than the app's own, and the download's SHA-256 is the one that the manifest signs. The app verifies the staged file again immediately before it replaces itself.
-- **Platforms:** `scripts/publish-desktop-release.ps1` signs the manifest for the Windows binary, so in-app updates currently reach Windows. On macOS and Linux, run the installer of the newer release.
+- **You decide:** when you open the app (and every 30 minutes after), it checks for a newer release and, if there is one, asks **Update now** or **Later**. It never installs an update without **Update now**. **Later** waits until you next open the app, or click the update button in the top bar. (Updates that install themselves are for nodes, not this app.) **Settings → Updates → Download updates on their own** only decides whether the download starts before you answer.
+- **Signed updates:** the app reads `desktop-update.manifest` (`XCR_UPDATE_V1`) and uses an update only if the manifest carries a valid classical signature and a valid quantum-safe signature from the release keys compiled into the app, its build number is higher than the app's own, it signs a build for the app's own OS and architecture, and the download's SHA-256 is the one that the manifest signs for that build. The app checks the downloaded file again immediately before it replaces itself.
+- **Platforms:** one signed manifest carries a build for Windows (x86-64), macOS (Apple Silicon and Intel) and Linux (x86-64), so in-app updates reach all of them. On Windows the app renames its running `.exe` aside and writes the new one. On Linux it writes the new executable beside the old one and renames it into place. On macOS the update is a whole signed `Credits.app`: the app unpacks it beside the running one, checks it with `codesign --verify --deep --strict`, and swaps the two bundle folders, so the bundle's code signature stays intact. Each then restarts. Linux on ARM has no release build yet; build it from source.
+- **macOS installs from before:** a copy installed as a bare `xcr-desktop` executable (by an installer older than this one) can't swap a bundle. Run the installer of the newer release once; it installs `Credits.app`, which updates itself from then on.
 - **Independent updates:** a desktop release does not reset your data and does not need network-wide coordination. A manifest can name an epoch by which the release must be installed, and the app then shows "Required before epoch N" beside the update.
 - **Secrets in memory:** seeds and recovery-phrase buffers are held in `ZeroizingSeed` and wiped when dropped.
 - **Embedded node:** the app stops its background node with the node's authenticated local shutdown request (`xcr_cli::cli_shutdown_daemon`).
@@ -93,10 +95,10 @@ cargo deny check advisories bans sources
 Release binaries are built by CI, never on a developer machine. The signing keys are never in CI.
 
 1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
-2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows, macOS (Apple Silicon and Intel) and Linux binaries from the tagged commit with `--locked`, attests their build provenance, and stages a **draft** GitHub Release with the binaries, `SHA256SUMS.txt` and the two installers fixed to that tag.
+2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows, macOS (Apple Silicon and Intel) and Linux binaries from the tagged commit with `--locked`, packs each macOS binary into a signed `Credits.app` (zipped), attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. The workflow's header says which Apple secrets turn on Developer ID signing and notarization; without them `Credits.app` is signed ad hoc, which in-app updates don't mind.
 3. On the machine that holds the offline release keys, run `scripts\publish-desktop-release.ps1 -ReleaseTag <tag>`. The script:
    1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations;
-   2. signs `desktop-update.manifest` and verifies it the way an installed app does (`xcr-cli release-verify`);
+   2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows, macOS Apple Silicon, macOS Intel and Linux (`xcr-cli release-sign --artifact`, from xcr-core `main`), and verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
    3. attaches the manifest to the release and publishes it;
    4. commits the manifest, and no binary, to the `desktop-binaries` branch of this repository and of `xcr-org/xcr-core`, which is where installed apps look for it.
 
@@ -105,7 +107,7 @@ To verify a downloaded binary yourself:
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
 gh attestation verify <file> --repo xcr-org/xcr-desktop
-xcr-cli release-verify desktop-update.manifest xcr-desktop-windows-x86_64.exe
+xcr-cli release-verify desktop-update.manifest <file>
 ```
 
 ## Documentation
