@@ -106,8 +106,15 @@ impl State {
             .error
             .clone()
             .or_else(|| self.scanner.as_ref().and_then(|s| s.error()));
+        // Camera access was refused: offer the app's page in the system settings, where it can be
+        // allowed (Android stops showing its own prompt after two refusals).
+        let offer_settings = self
+            .scanner
+            .as_ref()
+            .is_some_and(|s| s.error().is_some() && s.can_open_settings());
         let screen = ctx.screen_rect();
         let mut cancel = false;
+        let mut open_settings = false;
         egui::Area::new(Id::new("qr_scanner"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -205,7 +212,32 @@ impl State {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Cancel")
                 });
                 cancel = resp.clicked();
+
+                if offer_settings {
+                    let above = btn.translate(Vec2::new(0.0, -(TOUCH + 4.0 + SPACE_L / 2.0)));
+                    let resp = ui.interact(above, Id::new("qr_open_settings"), Sense::click());
+                    let fill = Color32::from_white_alpha(if resp.hovered() { 255 } else { 235 });
+                    p.rect_filled(above, 255, fill);
+                    p.text(
+                        above.center(),
+                        Align2::CENTER_CENTER,
+                        "Open Settings",
+                        FontId::proportional(BODY + 1.0),
+                        Color32::BLACK,
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open Settings")
+                    });
+                    open_settings = resp.clicked();
+                }
             });
+        if open_settings {
+            // Back from the settings, the user scans again with access allowed.
+            if let Some(s) = &self.scanner {
+                s.open_settings();
+            }
+            self.close();
+        }
         if cancel {
             self.close();
         }

@@ -132,6 +132,10 @@ pub type FrameSink = Arc<dyn Fn(GrayFrame) + Send + Sync>;
 pub struct CameraEvents {
     pub frame: FrameSink,
     pub error: Arc<dyn Fn(String) + Send + Sync>,
+    /// The user has not allowed camera access (or the system no longer asks them). Like
+    /// `error`, with a sentence saying where to allow it; the scanner then offers a button
+    /// that opens the app's page in the system settings ([`Camera::open_app_settings`]).
+    pub denied: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 /// A platform camera that streams greyscale frames.
@@ -140,6 +144,18 @@ pub trait Camera: Send + Sync {
     /// quickly; slow work (permission prompts, opening the camera) happens in the background.
     fn start(&self, events: CameraEvents) -> Result<(), String>;
     fn stop(&self);
+
+    /// Whether [`Self::open_app_settings`] can open this app's page in the system settings.
+    fn can_open_app_settings(&self) -> bool {
+        false
+    }
+
+    /// Opens this app's page in the system settings, where the user can allow camera access
+    /// after saying no (Android stops asking after two refusals). Returns `false` if it could
+    /// not.
+    fn open_app_settings(&self) -> bool {
+        false
+    }
 }
 
 /// A running scan: keeps the latest frame for the preview and decodes frames on a background
@@ -151,6 +167,8 @@ pub struct Scanner {
     frame_no: AtomicU64,
     result: Mutex<Option<String>>,
     error: Mutex<Option<String>>,
+    /// The error is that camera access was refused.
+    denied: AtomicBool,
     /// A long code shown as a sequence of QR codes (`xcrpart1_…`): the parts read so far.
     parts: Mutex<PartCollector>,
     stopped: AtomicBool,
@@ -168,6 +186,7 @@ impl Scanner {
             frame_no: AtomicU64::new(0),
             result: Mutex::new(None),
             error: Mutex::new(None),
+            denied: AtomicBool::new(false),
             parts: Mutex::new(PartCollector::new()),
             stopped: AtomicBool::new(false),
         });
@@ -217,18 +236,35 @@ impl Scanner {
                 repaint();
             })
         };
-        let error = {
+        let report = |denied: bool| {
             let me = Arc::downgrade(&me);
+            let repaint = Arc::clone(&repaint);
             Arc::new(move |msg: String| {
                 if let Some(s) = me.upgrade() {
+                    s.denied.store(denied, Ordering::Relaxed);
                     *s.error.lock().unwrap() = Some(msg);
                     s.stop();
                     repaint();
                 }
             })
         };
-        camera.start(CameraEvents { frame: sink, error })?;
+        camera.start(CameraEvents {
+            frame: sink,
+            error: report(false),
+            denied: report(true),
+        })?;
         Ok(me)
+    }
+
+    /// The camera reported that access was refused, and the platform can open the page in the
+    /// system settings where the user allows it.
+    pub fn can_open_settings(&self) -> bool {
+        self.denied.load(Ordering::Relaxed) && self.camera.can_open_app_settings()
+    }
+
+    /// Opens the app's page in the system settings. `false` if it couldn't.
+    pub fn open_settings(&self) -> bool {
+        self.camera.open_app_settings()
     }
 
     /// A problem the camera reported after starting, as a sentence for the user.
@@ -436,6 +472,52 @@ mod tests {
             Ok(())
         }
         fn stop(&self) {}
+    }
+
+    /// A camera the user refused access to, on a platform that can open the app's settings.
+    struct RefusedWithSettings {
+        opened: Arc<AtomicBool>,
+    }
+
+    impl Camera for RefusedWithSettings {
+        fn start(&self, events: CameraEvents) -> Result<(), String> {
+            let denied = events.denied;
+            thread::spawn(move || denied("Camera access is off.".into()));
+            Ok(())
+        }
+        fn stop(&self) {}
+        fn can_open_app_settings(&self) -> bool {
+            true
+        }
+        fn open_app_settings(&self) -> bool {
+            self.opened.store(true, Ordering::Relaxed);
+            true
+        }
+    }
+
+    #[test]
+    fn a_refused_camera_offers_the_settings_page_where_the_platform_has_one() {
+        let opened = Arc::new(AtomicBool::new(false));
+        let camera = RefusedWithSettings {
+            opened: Arc::clone(&opened),
+        };
+        let scanner = Scanner::start(Arc::new(camera), Arc::new(|| {})).unwrap();
+        let start = std::time::Instant::now();
+        while scanner.error().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(scanner.can_open_settings());
+        assert!(scanner.open_settings());
+        assert!(opened.load(Ordering::Relaxed));
+
+        // Another error (or a platform with no settings page) offers no such button.
+        let other = Scanner::start(Arc::new(Refused), Arc::new(|| {})).unwrap();
+        while other.error().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!other.can_open_settings());
     }
 
     #[test]

@@ -143,6 +143,8 @@ pub struct MobileApp {
     /// The last toast seen, so each one gives one haptic.
     toast_seen: Option<Instant>,
     haptic: Option<Haptic>,
+    /// The screen is being recorded or mirrored: draw the capture cover, nothing else.
+    screen_captured: bool,
 }
 
 impl MobileApp {
@@ -182,6 +184,7 @@ impl MobileApp {
             held_link: None,
             toast_seen: None,
             haptic: None,
+            screen_captured: false,
         }
     }
 }

@@ -52,6 +52,24 @@ use super::{
 use crate::core::Snapshot;
 use crate::runner::{Haptic, Insets};
 
+/// What the screen shows while it is being recorded or mirrored.
+pub(super) const CAPTURE_COVER_TEXT: &str =
+    "Credits is hidden while your screen is being recorded or shared.";
+
+fn capture_cover(ctx: &egui::Context, pal: &Palette) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(pal.bg))
+        .show(ctx, |ui| {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(CAPTURE_COVER_TEXT)
+                        .size(theme::BODY)
+                        .color(pal.text_muted),
+                );
+            });
+        });
+}
+
 impl MobileApp {
     /// Draws one frame. `back` is true when the system back gesture or button was used.
     pub fn ui(&mut self, ctx: &egui::Context, insets: Insets, back: bool) {
@@ -95,6 +113,14 @@ impl MobileApp {
         let estate_shown = self.route() == Some(Route::Safeguards)
             && self.safety.section == safety::Section::Estate;
         safety::forget_estate_unless_shown(&snap, estate_shown, &self.ctrl, &mut self.safety);
+
+        // The screen is being recorded, mirrored or shown on another display (iOS): draw a
+        // plain cover and nothing of the wallet, so recovery words, keys and balances never
+        // reach the recording. Android keeps the window out of recordings with FLAG_SECURE.
+        if self.screen_captured {
+            capture_cover(ctx, &pal);
+            return;
+        }
 
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if back || escape {

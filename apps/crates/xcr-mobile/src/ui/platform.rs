@@ -149,6 +149,12 @@ impl MobileApp {
         theme::palette(ctx).bg
     }
 
+    /// Whether the screen is being recorded or mirrored right now (the runner asks the
+    /// platform before every frame). While it is, [`MobileApp::ui`] draws only a cover.
+    pub fn set_screen_captured(&mut self, captured: bool) {
+        self.screen_captured = captured;
+    }
+
     /// Passes the system's reduce-motion setting on (the runner asks the platform).
     pub fn set_reduce_motion(&self, ctx: &egui::Context, reduce: bool) {
         theme::set_reduce_motion(ctx, reduce);

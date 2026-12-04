@@ -147,6 +147,22 @@ pub trait Platform: 'static {
     fn text_scale(&self) -> f32 {
         1.0
     }
+
+    /// The screen is being recorded, mirrored (AirPlay) or shown on another display (iOS
+    /// `UIScreen.isCaptured`). While it is, the app shows a plain cover instead of the wallet,
+    /// so recovery words, keys and balances never reach a recording or a TV. Asked before
+    /// every frame, so it must be cheap.
+    ///
+    /// Android doesn't need it: `FLAG_SECURE` already keeps the window out of recordings and
+    /// casts.
+    fn screen_captured(&self) -> bool {
+        false
+    }
+
+    /// Calls `changed` whenever [`Self::screen_captured`] may have changed (iOS
+    /// `UIScreenCapturedDidChangeNotification`), so the cover goes up at once even if the app
+    /// is idle. Called once, when the app starts.
+    fn watch_screen_capture(&self, _changed: Arc<dyn Fn() + Send + Sync>) {}
 }
 
 /// Derives insets from the window's inner rectangle. On iOS winit reports the safe area as the
@@ -280,6 +296,9 @@ impl<P: Platform> Runner<P> {
             let mut app = MobileApp::new(&self.ctx, ctrl);
             app.set_camera(self.platform.camera());
             self.app = Some(app);
+            let ctx = self.ctx.clone();
+            self.platform
+                .watch_screen_capture(Arc::new(move || ctx.request_repaint()));
         }
     }
 
@@ -403,6 +422,7 @@ impl<P: Platform> Runner<P> {
         if let Some(link) = crate::links::take() {
             app.accept_link(link);
         }
+        app.set_screen_captured(self.platform.screen_captured());
 
         let back = std::mem::take(&mut self.back);
         let output = self.ctx.run(input, |ctx| app.ui(ctx, insets, back));

@@ -63,6 +63,12 @@ xcr-org/xcr-android
 
 Recipients are parsed and private addresses resolved in `xcr-core` (`xcr_sdk::parse_recipient`, `xcr_sdk::resolve_stealth_target`). The send form refuses input that the SDK does not recognise before anything can be signed.
 
+### Camera permission and screen recording
+
+When the camera permission is refused, the scanner says so and, on a platform whose `Camera` can open the app's own settings page (`Camera::can_open_app_settings`, `open_app_settings`), shows **Open Settings** above Cancel. A platform reports a refusal through `CameraEvents::denied`; the default `Camera` offers no settings page, so the button only appears where the phone crate provides one.
+
+While the screen is being recorded, mirrored or shared (`Platform::screen_captured`, for example `UIScreen.isCaptured` on iOS), the app draws only a cover that says Credits is hidden while the screen is being recorded or shared, so recovery words, keys and balances never reach a recording. A platform that can tell when this changes calls the repaint hook it is given in `Platform::watch_screen_capture`. Both default to "not captured", so a platform that cannot tell shows the app as before. Android blocks screenshots and recording of the app window with `FLAG_SECURE` instead.
+
 ### Spreadsheet exports
 
 Every text cell of a CSV export (the tax report and Other assets' history) goes through the same check as `xcr-core`'s `csv_field`: a cell that starts with `=`, `+`, `-`, `@`, a tab, a carriage return or a newline, after any leading spaces or byte order mark, or with the full-width forms of those signs, is prefixed with `'` so a spreadsheet shows it as text instead of running it as a formula.

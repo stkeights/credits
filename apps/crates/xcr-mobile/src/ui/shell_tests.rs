@@ -308,3 +308,94 @@ fn a_toast_without_an_undo_has_no_action() {
     h.run_steps(2);
     assert!(h.query_by_label("Undo").is_none());
 }
+
+/// A camera the user refused access to, on a phone that can open the app's settings page.
+struct RefusedCamera {
+    opened: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::core::Camera for RefusedCamera {
+    fn start(&self, events: crate::core::CameraEvents) -> Result<(), String> {
+        (events.denied)("Camera access is off.".into());
+        Ok(())
+    }
+    fn stop(&self) {}
+    fn can_open_app_settings(&self) -> bool {
+        true
+    }
+    fn open_app_settings(&self) -> bool {
+        self.opened
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+#[test]
+fn a_refused_camera_offers_to_open_the_apps_settings() {
+    let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut app = demo_app();
+    app.set_camera(Some(Arc::new(RefusedCamera {
+        opened: Arc::clone(&opened),
+    })));
+    let mut h = harness(app);
+    h.state_mut().open_send();
+    h.run_steps(2);
+    h.get_by_label("Scan QR code").click();
+    h.run_steps(3);
+    assert!(h.state().scan.is_open());
+    h.get_by_label("Open Settings").click();
+    h.run_steps(2);
+    assert!(opened.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        !h.state().scan.is_open(),
+        "the scanner stays closed until scanned again"
+    );
+
+    // A camera that can't open a settings page offers only Close.
+    let mut app = demo_app();
+    app.set_camera(Some(Arc::new(StillCamera::showing_qr(LINK).unwrap())));
+    let mut h = harness(app);
+    h.state_mut().open_send();
+    h.run_steps(2);
+    h.get_by_label("Scan QR code").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Open Settings").is_none());
+}
+
+#[test]
+fn a_recorded_or_mirrored_screen_shows_only_the_cover() {
+    let mut app = demo_app();
+    app.set_camera(Some(Arc::new(StillCamera::showing_qr(LINK).unwrap())));
+    let mut h = harness(app);
+    h.run_steps(2);
+    assert_eq!(
+        h.query_all_by_label("Scan").count(),
+        2,
+        "the wallet is on screen"
+    );
+
+    h.state_mut().set_screen_captured(true);
+    h.run_steps(2);
+    assert!(h.query_by_label(super::shell::CAPTURE_COVER_TEXT).is_some());
+    assert_eq!(
+        h.query_all_by_label("Scan").count(),
+        0,
+        "the wallet still shows"
+    );
+
+    // Sensitive screens too: the recovery-phrase backup shows nothing while captured.
+    h.state_mut().open(Route::Backup);
+    h.run_steps(2);
+    assert!(h.query_by_label(super::shell::CAPTURE_COVER_TEXT).is_some());
+    assert!(h.query_all_by_label_contains("word").next().is_none());
+
+    // Recording stops: the wallet comes back where it was.
+    h.state_mut().set_screen_captured(false);
+    h.run_steps(2);
+    assert!(h.query_by_label(super::shell::CAPTURE_COVER_TEXT).is_none());
+    assert_eq!(h.state().route(), Some(Route::Backup));
+    assert!(
+        h.query_all_by_label_contains("word").next().is_some(),
+        "the backup screen is back"
+    );
+}
