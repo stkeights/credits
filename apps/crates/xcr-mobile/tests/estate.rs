@@ -104,6 +104,19 @@ fn cards_are_made_handed_over_and_brought_back_together() {
     let s = wait(&ctrl, "refused", |s| toast(s).contains("already added"));
     assert_eq!(s.estate.cards.len(), 1);
 
+    // ...that text holding no card adds nothing, and why, as a first paste would be told...
+    let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
+    ctrl.send(estate(EstateCommand::AddCards(
+        "hello, here's the card".into(),
+    )));
+    let s = wait(&ctrl, "nothing added", |s| {
+        s.toast.as_ref().is_some_and(|t| Some(t.2) != last)
+    });
+    assert!(!s.toast.as_ref().unwrap().1, "{}", toast(&s));
+    assert!(toast(&s).contains("isn't an estate card"), "{}", toast(&s));
+    assert!(!toast(&s).contains("added"), "{}", toast(&s));
+    assert_eq!(s.estate.cards.len(), 1);
+
     // ...then adds card 1 one part at a time.
     let parts = made[0].parts.clone();
     if parts.len() > 1 {

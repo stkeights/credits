@@ -216,6 +216,16 @@ impl Worker {
     }
 
     fn add_estate_cards(&self, text: &str) {
+        // Text with no card and no part of one adds nothing, whatever is already in: say so
+        // and why, as for the first paste. (Read together with the cards already in, it would
+        // otherwise read as fine and be reported as a card added.)
+        let brings_something = text.split_whitespace().any(|w| {
+            w.starts_with(xcr_sdk::estate_seal::ESTATE_CARD_PREFIX)
+                || w.starts_with(xcr_sdk::text_parts::PART_PREFIX)
+        });
+        if !brings_something {
+            return self.fail(card_error(&EstateSealError::NoCards));
+        }
         let view = read(&self.state).estate.clone();
         let mut joined = view.loose_parts.clone();
         joined.push('\n');
