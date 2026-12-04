@@ -119,7 +119,7 @@ pub(super) fn show(ui: &mut Ui, pal: &Palette, network: Network, st: &mut State)
         }
     }
     if let Some(o) = st.outcome.clone()
-        && let Some(words) = outcome(ui, pal, st, &o)
+        && let Some(words) = outcome(ui, pal, &o)
     {
         st.scrub();
         return Some(words);

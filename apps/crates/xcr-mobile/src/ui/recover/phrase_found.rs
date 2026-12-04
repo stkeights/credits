@@ -87,7 +87,7 @@ fn candidate_card(ui: &mut Ui, pal: &Palette, c: &Candidate, n: usize, title: &s
 }
 
 /// What the search found. Returns the words of the phrase the person picks.
-pub(super) fn outcome(ui: &mut Ui, pal: &Palette, st: &mut State, o: &Outcome) -> Option<String> {
+pub(super) fn outcome(ui: &mut Ui, pal: &Palette, o: &Outcome) -> Option<String> {
     match o {
         Outcome::Fits(list, n) if list.len() == 1 && *n == 1 => {
             widgets::ok_line(
@@ -145,8 +145,8 @@ pub(super) fn outcome(ui: &mut Ui, pal: &Palette, st: &mut State, o: &Outcome) -
             None
         }
         Outcome::Stopped => {
+            // Stays until something changes or a new search starts, so it is seen.
             widgets::note(ui, pal, "Stopped. Nothing was kept.");
-            st.outcome = None;
             None
         }
     }
