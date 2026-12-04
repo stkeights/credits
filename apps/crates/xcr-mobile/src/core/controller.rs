@@ -39,6 +39,10 @@ pub mod cancellable;
 pub mod group_tabs;
 /// Pledges paid in stages that their backers can stop (Together, "Pledges").
 pub mod milestones;
+/// Cash links: money sent as a link, with a PIN told another way.
+pub mod cash_links;
+/// Metered cheques: a ceiling, cashed for what a signed meter reading says.
+pub mod metered;
 /// Paying with no internet and sending with poor internet (`xcr_cli::offline`).
 mod offline;
 /// Alerts, contacts, envelopes and the duress PIN (the Safeguards screen).

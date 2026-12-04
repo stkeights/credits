@@ -154,6 +154,10 @@ pub struct Snapshot {
     pub shamir: ShamirView,
     /// Cancellable sends: pending payments both ways, and the new-recipient threshold.
     pub cancellable: xcr_cli::cancellable::CancellableView,
+    /// Cash links this wallet made, and the one being claimed.
+    pub cash_links: super::controller::cash_links::CashLinksView,
+    /// Metered cheques this wallet wrote, and the one being cashed.
+    pub metered: super::controller::metered::MeteredView,
 }
 
 impl Default for Snapshot {
@@ -202,6 +206,8 @@ impl Default for Snapshot {
             legacy: Default::default(),
             shamir: Default::default(),
             cancellable: Default::default(),
+            cash_links: Default::default(),
+            metered: Default::default(),
         }
     }
 }

@@ -101,6 +101,9 @@ impl Worker {
             st.busy = None;
             st.wallet_move = WalletMove::Idle;
             st.shamir = Default::default();
+            // A new cash link's PIN and a cheque being shown go with the session.
+            st.cash_links.latest = None;
+            st.metered.shown = None;
         });
     }
 

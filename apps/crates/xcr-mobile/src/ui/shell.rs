@@ -46,6 +46,7 @@ impl MobileApp {
             self.settings.scrub_secrets();
             self.backup.scrub_secrets();
             self.external.scrub_secrets();
+            self.payments.scrub_secrets();
         }
         self.external.forward_notice(&self.ctrl);
 
@@ -56,6 +57,7 @@ impl MobileApp {
 
         self.send.can_scan = self.camera.is_some();
         self.external.can_scan = self.camera.is_some();
+        self.payments.can_scan = self.camera.is_some();
         if snap.ready() {
             self.main_shell(ctx, &snap, &pal, insets);
         } else {
@@ -64,6 +66,7 @@ impl MobileApp {
         if std::mem::take(&mut self.send.scan_requested)
             || std::mem::take(&mut self.external.scan_requested)
             || std::mem::take(&mut self.together.scan_requested)
+            || std::mem::take(&mut self.payments.scan_requested)
         {
             self.open_scanner(ctx);
         }

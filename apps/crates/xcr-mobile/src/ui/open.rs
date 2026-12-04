@@ -75,6 +75,18 @@ impl MobileApp {
         }
     }
 
+    /// Opens Cash links on one of its parts, e.g. for screenshots.
+    pub fn open_cash_links(&mut self, part: payments::CashMode) {
+        self.open_payments(payments::Section::CashLinks);
+        self.payments.cash.mode = part;
+    }
+
+    /// Opens Metered cheques on the payer's or the payee's side, e.g. for screenshots.
+    pub fn open_metered(&mut self, part: payments::MeterMode) {
+        self.open_payments(payments::Section::Metered);
+        self.payments.meter.mode = part;
+    }
+
     /// Opens a section of Family and recovery, e.g. for screenshots or deep links.
     pub fn open_family(&mut self, section: FamilySection) {
         self.open(Route::Family);

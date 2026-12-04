@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pay (`docs/DESIGN.md` §7): Send and Receive, then every other way to pay one tap deeper:
-//! requests in dollars or euros, pay buttons, pre-signed sends, covered fees, limited keys and
-//! your `@handle`, offline payments and the merchant tools. Send also shows saved contacts and
-//! payments still in their cancel window.
+//! requests in dollars or euros, pay buttons, pre-signed sends, covered fees, limited keys,
+//! cash links, metered cheques and your `@handle`, offline payments and the merchant tools.
+//! Send also shows saved contacts and payments still in their cancel window.
 
 use egui::Ui;
 use xcr_ui::{Card, Icon, Tone};
@@ -52,6 +52,16 @@ const MORE: &[(Section, Icon, &str)] = &[
         Section::LimitedKeys,
         Icon::Key,
         "Let an app spend up to a limit",
+    ),
+    (
+        Section::CashLinks,
+        Icon::Link,
+        "Send money as a link, with a PIN you tell them",
+    ),
+    (
+        Section::Metered,
+        Icon::Timer,
+        "A cheque for fuel, charging or a taxi, paid by the meter",
     ),
 ];
 

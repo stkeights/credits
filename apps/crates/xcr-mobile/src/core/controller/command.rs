@@ -5,7 +5,7 @@
 use xcr_sdk::Recipient;
 use xcr_types::{Amount, Hash32};
 
-use super::{cancellable, group_tabs, milestones, safety, together};
+use super::{cancellable, cash_links, group_tabs, metered, milestones, safety, together};
 use crate::core::net::Network;
 use crate::core::state::Appearance;
 
@@ -183,4 +183,8 @@ pub enum Command {
     Safety(safety::SafetyCommand),
     /// Sending with a cancel window, cancelling, and the new-recipient threshold.
     Cancellable(cancellable::CancellableCommand),
+    /// Cash links: money sent as a link, with a PIN told another way.
+    CashLinks(cash_links::CashLinkCommand),
+    /// Metered cheques: a ceiling, cashed for what a signed meter reading says.
+    Metered(metered::MeteredCommand),
 }

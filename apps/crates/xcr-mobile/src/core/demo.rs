@@ -264,6 +264,8 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
             record: None,
         },
         cancellable: demo_cancellable(me),
+        cash_links: demo_cash_links(me),
+        metered: demo_metered(me),
         ..Snapshot::default()
     }
 }
@@ -469,6 +471,97 @@ fn demo_together(me: Address) -> xcr_cli::community::CommunitySnapshot {
             salt: [7; 16],
         }],
         ..CommunitySnapshot::default()
+    }
+}
+
+/// Cash links this wallet made: one waiting, one claimed, one that came back by itself and one
+/// that expired a moment ago.
+fn demo_cash_links(me: Address) -> super::controller::cash_links::CashLinksView {
+    use xcr_cli::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
+    let now = super::now_secs();
+    let link = |b: u8, amt: Amount, expiry: u64, status| HeldPaymentView {
+        record: HeldPaymentRecord {
+            claim_id: id(b),
+            recipient: Address::from_bytes([b; 32]),
+            amount: amt.saturating_add(super::fee()),
+            expiry_unix: expiry,
+        },
+        status,
+    };
+    super::controller::cash_links::CashLinksView {
+        loaded: true,
+        owner: Some((me, super::net::Network::Testnet)),
+        mine: vec![
+            link(70, xcr(20, 0), now + 6 * 86_400, HeldStatus::Waiting),
+            link(71, xcr(5, 0), now + 86_400, HeldStatus::Claimed),
+            link(72, xcr(12, 0), now - 2 * 86_400, HeldStatus::Reclaimed),
+            link(73, xcr(3, 0), now - 20, HeldStatus::Waiting),
+        ],
+        ..Default::default()
+    }
+}
+
+/// A cash link just made, with its PIN, as the screen shows it once.
+pub fn demo_new_cash_link(me: Address) -> super::controller::cash_links::NewCashLink {
+    let gift = xcr(20, 0);
+    let link = xcr_sdk::CashLink {
+        secret: [0x6b; 32],
+        claim_id: id(70),
+        sender: me,
+        amount: gift.saturating_add(super::fee()),
+        expiry_unix: super::now_secs() + 7 * 86_400,
+        pin_required: true,
+        kdf_rounds: xcr_sdk::CASH_LINK_DEFAULT_KDF_ROUNDS,
+    };
+    super::controller::cash_links::NewCashLink {
+        claim_id: link.claim_id,
+        url: link
+            .to_url(xcr_sdk::CASH_LINK_DEFAULT_HOST)
+            .unwrap_or_default(),
+        text: link.to_text(),
+        pin: Some(String::from("482913")),
+        gift,
+        total_cost: gift
+            .saturating_add(super::fee())
+            .saturating_add(super::fee()),
+        expiry_unix: link.expiry_unix,
+    }
+}
+
+/// Metered cheques this wallet wrote: one open with a reading signed, one cashed, one
+/// cancelled.
+fn demo_metered(me: Address) -> super::controller::metered::MeteredView {
+    use super::controller::metered::{ChequeState, MeteredView, WrittenCheque};
+    let now = super::now_secs();
+    let cheque = |b: u8, max: Amount, expiry: u64, last, state| WrittenCheque {
+        check_id: id(b),
+        payee: Address::from_bytes([b; 32]),
+        max_amount: max,
+        expiry_unix: expiry,
+        last_reading: last,
+        state,
+    };
+    MeteredView {
+        loaded: true,
+        owner: Some((me, super::net::Network::Testnet)),
+        written: vec![
+            cheque(
+                80,
+                xcr(60, 0),
+                now + 5 * 3_600,
+                Some(xcr(18, 400_000)),
+                ChequeState::Open,
+            ),
+            cheque(
+                81,
+                xcr(40, 0),
+                now - 86_400,
+                Some(xcr(31, 0)),
+                ChequeState::Cashed,
+            ),
+            cheque(82, xcr(25, 0), now - 3_600, None, ChequeState::Cancelled),
+        ],
+        ..Default::default()
     }
 }
 

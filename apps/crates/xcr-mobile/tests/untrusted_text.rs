@@ -72,6 +72,10 @@ const PREFIXES: &[&str] = &[
     "xcrgroup1_",
     "xcrgroupiou1_",
     "xcrgroupsig1_",
+    "xcrcash1_",
+    "https://xcr-credits.com/claim#k=xcrcash1_",
+    "xcrmeter1_",
+    "xcrreading1_",
     "FIAT:",
     "@",
     "$",
@@ -620,6 +624,20 @@ fn every_scannable_code_reader_survives_hostile_text() {
                 );
             }),
         ),
+        ("CashLink::parse", reader(xcr_sdk::CashLink::parse)),
+        (
+            "normalize_cash_link_pin",
+            reader(|t| xcr_sdk::cash_links::normalize_cash_link_pin(t).map(str::to_owned)),
+        ),
+        (
+            "MeteredCheck::from_uri",
+            reader(xcr_sdk::MeteredCheck::from_uri),
+        ),
+        (
+            "MeterReading::from_uri",
+            reader(xcr_sdk::MeterReading::from_uri),
+        ),
+        ("metered_check_id_of", reader(xcr_cli::metered_check_id_of)),
     ];
     for (name, read) in &readers {
         never_panics(name, &inputs, read);

@@ -23,8 +23,8 @@ use xcr_mobile::Insets;
 use xcr_mobile::core::demo::{demo_external, demo_snapshot};
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{
-    FamilySection, MerchantScreen, MobileApp, OfflineSection, PaymentsScreen, Route,
-    SafeguardsSection, Tab, TogetherSection, TradeScreen,
+    CashLinksPart, FamilySection, MerchantScreen, MeteredPart, MobileApp, OfflineSection,
+    PaymentsScreen, Route, SafeguardsSection, Tab, TogetherSection, TradeScreen,
 };
 
 /// An iPhone-like viewport with a notch and home indicator.
@@ -142,6 +142,17 @@ const DEEPER: &[(&str, Setup)] = &[
     }),
     ("pay-local", |a| {
         a.open_payments(PaymentsScreen::LocalCurrency)
+    }),
+    ("pay-cash-links", |a| a.open_cash_links(CashLinksPart::Make)),
+    ("pay-cash-links-claim", |a| {
+        a.open_cash_links(CashLinksPart::Claim)
+    }),
+    ("pay-cash-links-mine", |a| {
+        a.open_cash_links(CashLinksPart::Mine)
+    }),
+    ("pay-metered", |a| a.open_metered(MeteredPart::Pay)),
+    ("pay-metered-get-paid", |a| {
+        a.open_metered(MeteredPart::GetPaid)
     }),
     ("other-assets", |a| a.open_other_assets(None, false)),
     ("other-assets-receive", |a| {

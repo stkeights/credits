@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! "More ways to pay", under the Send tab: limited keys, covered fees, pre-signed transfers,
-//! pay buttons and local-currency invoices.
+//! pay buttons, local-currency invoices, cash links and metered cheques.
 //!
 //! The wallet logic is shared with Credits Desktop (`xcr_cli::payments`). Anything that moves
 //! money or hands out spending power returns a [`Review`] for the sheet; nothing is signed from
@@ -13,17 +13,26 @@ use xcr_types::Address;
 
 use super::Review;
 use super::theme::Palette;
+use crate::core::controller::cash_links::CashLinkCommand;
+use crate::core::controller::metered::MeteredCommand;
 use crate::core::{Command, Controller, Network, Snapshot};
 
+mod cash_links;
 mod covered_fees;
 mod limited_keys;
 mod local_currency;
+mod metered;
 mod pay_buttons;
 mod presigned;
+mod shared;
 
+pub use cash_links::CashMode;
+use cash_links::{CashState, cash_links};
 use covered_fees::{CoverMode, covered_fees};
 use limited_keys::limited_keys;
 use local_currency::{LocalMode, local_currency};
+pub use metered::MeterMode;
+use metered::{MeterState, metered};
 use pay_buttons::{ButtonMode, pay_buttons};
 use presigned::{PreMode, presigned};
 
@@ -37,6 +46,8 @@ pub enum Section {
     Presigned,
     PayButtons,
     LocalCurrency,
+    CashLinks,
+    Metered,
 }
 
 impl Section {
@@ -49,6 +60,8 @@ impl Section {
             Section::Presigned => "Pre-signed sends",
             Section::PayButtons => "Pay buttons",
             Section::LocalCurrency => "Request in dollars or euros",
+            Section::CashLinks => "Cash links",
+            Section::Metered => "Metered cheques",
         }
     }
 }
@@ -65,6 +78,10 @@ pub enum PasteField {
     PreSigned,
     PbSource,
     LocalLink,
+    CashLink,
+    MeterPayee,
+    MeterCheque,
+    MeterReading,
 }
 
 pub struct State {
@@ -98,6 +115,12 @@ pub struct State {
     local_make_price: String,
     local_make_currency: usize,
     local_make_memo: String,
+    pub(super) cash: CashState,
+    pub(super) meter: MeterState,
+    /// The phone has a camera the scanner can use.
+    pub(super) can_scan: bool,
+    /// A Scan button was tapped; the shell opens the scanner and routes what it reads.
+    pub(super) scan_requested: bool,
     /// A Paste button was tapped; the shell delivers the clipboard next frame.
     pub(super) paste: Option<PasteField>,
 }
@@ -134,6 +157,10 @@ impl Default for State {
             local_make_price: String::new(),
             local_make_currency: 0,
             local_make_memo: String::new(),
+            cash: CashState::default(),
+            meter: MeterState::default(),
+            can_scan: false,
+            scan_requested: false,
             paste: None,
         }
     }
@@ -165,6 +192,15 @@ impl State {
             self.local_link = t.to_owned();
             self.local_mode = LocalMode::Pay;
             self.section = Section::LocalCurrency;
+        } else if is_cash_link(t) {
+            self.cash.open_claim(t);
+            self.section = Section::CashLinks;
+        } else if t.starts_with(xcr_sdk::MeteredCheck::PREFIX) {
+            self.meter.open_cheque(t);
+            self.section = Section::Metered;
+        } else if t.starts_with(xcr_sdk::MeterReading::PREFIX) {
+            self.meter.open_reading(t);
+            self.section = Section::Metered;
         } else if t.contains("/api/pay-button") || t.starts_with("{\"schema\":\"xcr-pay") {
             self.pb_source = t.to_owned();
             self.pb_mode = ButtonMode::Open;
@@ -173,6 +209,12 @@ impl State {
             return false;
         }
         true
+    }
+
+    /// Forgets typed text that is worth money by itself: a received cash link and its PIN, and
+    /// the PIN chosen for a new link.
+    pub(super) fn scrub_secrets(&mut self) {
+        self.cash.scrub();
     }
 
     pub(super) fn deliver_paste(&mut self, field: PasteField, text: &str) {
@@ -187,8 +229,21 @@ impl State {
             PasteField::PreSigned => self.pre_signed_in = t,
             PasteField::PbSource => self.pb_source = t,
             PasteField::LocalLink => self.local_link = t,
+            PasteField::CashLink => self.cash.link_in = t,
+            PasteField::MeterPayee => self.meter.payee = t,
+            PasteField::MeterCheque => self.meter.cheque_in = t,
+            PasteField::MeterReading => self.meter.reading_in = t,
         }
     }
+}
+
+/// Whether `t` is a cash link in either form: `xcrcash1_…`, or a web link whose `#k=` part
+/// carries the code. Only looks at how the text starts, so any pasted text is answered at once.
+fn is_cash_link(t: &str) -> bool {
+    t.starts_with(xcr_sdk::CASH_LINK_PREFIX)
+        || (t.starts_with("https://")
+            && t.contains("/claim#k=")
+            && !t.contains(char::is_whitespace))
 }
 
 fn act(ctrl: &Controller, a: PaymentsAction) {
@@ -206,6 +261,8 @@ pub fn show(
     if st.loaded_for != Some(here) {
         st.loaded_for = Some(here);
         act(ctrl, PaymentsAction::RefreshLimitedKeys);
+        ctrl.send(Command::CashLinks(CashLinkCommand::Refresh));
+        ctrl.send(Command::Metered(MeteredCommand::Refresh));
     }
     let mut review = None;
     pal.card().show(ui, |ui| {
@@ -218,6 +275,8 @@ pub fn show(
             Section::Presigned => review = presigned(ui, pal, snap, ctrl, st),
             Section::PayButtons => review = pay_buttons(ui, pal, snap, ctrl, st),
             Section::LocalCurrency => review = local_currency(ui, pal, snap, ctrl, st),
+            Section::CashLinks => review = cash_links(ui, pal, snap, ctrl, st),
+            Section::Metered => review = metered(ui, pal, snap, ctrl, st),
         }
     });
     review
@@ -225,3 +284,6 @@ pub fn show(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod links_and_cheques_tests;

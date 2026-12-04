@@ -46,6 +46,8 @@ impl Worker {
             Command::Guardian(a) => a.busy_label(),
             Command::Safety(c) => c.busy_label(),
             Command::Cancellable(c) => c.busy_label(),
+            Command::CashLinks(c) => c.busy_label(),
+            Command::Metered(c) => c.busy_label(),
             _ => None,
         };
         if let Some(l) = label {
@@ -203,6 +205,8 @@ impl Worker {
             Command::Guardian(a) => self.guardian(a),
             Command::Safety(c) => self.handle_safety(c),
             Command::Cancellable(c) => self.handle_cancellable(c),
+            Command::CashLinks(c) => self.handle_cash_links(c),
+            Command::Metered(c) => self.handle_metered(c),
         }
     }
 }

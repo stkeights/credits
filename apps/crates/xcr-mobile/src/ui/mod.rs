@@ -52,6 +52,7 @@ pub use family::Section as FamilySection;
 pub use merchant::Section as MerchantScreen;
 pub use offline::Section as OfflineSection;
 pub use payments::Section as PaymentsScreen;
+pub use payments::{CashMode as CashLinksPart, MeterMode as MeteredPart};
 pub use safety::Section as SafeguardsSection;
 pub use sheet::Review;
 pub use together::Section as TogetherSection;
