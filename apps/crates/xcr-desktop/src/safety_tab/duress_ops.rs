@@ -4,14 +4,44 @@
 //! one but write nothing.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use xcr_cli::duress_pin::{remove_duress_pin, set_duress_pin};
-use xcr_sdk::{MIN_DURESS_PIN_LEN, decode_mnemonic_24, open_paired_wallet};
+use xcr_sdk::{MIN_DURESS_PIN_LEN, ZeroizingSeed, decode_mnemonic_24, open_paired_wallet};
 
 use crate::backend::{mutate_state, set_toast};
 
 use super::handler::SafetyCtx;
 use super::session::decoy_open;
+
+/// A duress PIN "set" inside a decoy session: the decoy can't hold a second decoy, so the PIN
+/// and the wallet it would open live in memory until the session locks. Kept so that what a
+/// real wallet does with its duress PIN (open the Silent SOS setup for it) the decoy does with
+/// this one (`backend/sos.rs`, `session_decoy_seed`). The PIN is kept only as a hash.
+struct SessionDecoy {
+    pin: [u8; 32],
+    master: ZeroizingSeed,
+}
+
+static SESSION_DECOY: Mutex<Option<SessionDecoy>> = Mutex::new(None);
+
+fn pin_hash(pin: &str) -> [u8; 32] {
+    xcr_crypto::domain_hash("XCR.DESKTOP.SESSION_DURESS_PIN.V1", &[pin.as_bytes()]).0
+}
+
+/// Forgets the duress PIN set inside a decoy session. On lock, and when any wallet opens.
+pub(crate) fn forget_session_decoy() {
+    *SESSION_DECOY.lock().unwrap() = None;
+}
+
+/// The master seed of the decoy that `pin` opens in this decoy session, if `pin` is the duress
+/// PIN set in it.
+pub(crate) fn session_decoy(pin: &str) -> Option<[u8; 32]> {
+    let held = SESSION_DECOY.lock().unwrap();
+    held.as_ref()
+        .filter(|d| d.pin == pin_hash(pin))
+        .map(|d| *d.master.as_bytes())
+}
 
 /// Sets the duress PIN. Blank `decoy_words` means a new decoy wallet is made.
 pub(super) fn set_pin(password: &str, pin: &str, decoy_words: &str, ctx: &SafetyCtx<'_>) {
@@ -22,7 +52,13 @@ pub(super) fn set_pin(password: &str, pin: &str, decoy_words: &str, ctx: &Safety
     let res = if decoy_open() {
         // The decoy can't hold a second decoy: it looks the same, but lasts only until
         // it locks (see docs/GETTING_STARTED.md, "Duress PIN").
-        pretend_duress(ctx.wallet_file, password, pin, words)
+        // A real wallet replaces its duress PIN when a new one is set; so does this one.
+        pretend_duress(ctx.wallet_file, password, pin, words).inspect(|master| {
+            *SESSION_DECOY.lock().unwrap() = Some(SessionDecoy {
+                pin: pin_hash(pin),
+                master: ZeroizingSeed::new(*master),
+            });
+        })
     } else {
         set_duress_pin(ctx.wallet_file, password, pin, words)
     };
@@ -47,6 +83,9 @@ pub(super) fn remove_pin(password: &str, ctx: &SafetyCtx<'_>) {
     };
     mutate_state(ctx.state, |st| match res {
         Ok(()) => {
+            if decoy_open() {
+                forget_session_decoy();
+            }
             st.safety.duress_on = false;
             st.safety.new_decoy = None;
             set_toast(st, "Duress PIN is off.", true);

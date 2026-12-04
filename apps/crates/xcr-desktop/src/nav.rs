@@ -518,6 +518,12 @@ pub const COMMANDS: &[Command] = &[
         Target::screen(Screen::Security),
     ),
     go(
+        "Silent SOS",
+        "duress guardian alert courier emergency",
+        Icon::Security,
+        Target::screen(Screen::Security),
+    ),
+    go(
         "Licences",
         "open source fonts icons",
         Icon::Info,

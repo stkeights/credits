@@ -32,7 +32,7 @@ use view::refresh;
 pub use view::{
     Registered, ShieldView, WatchedRow, is_protocol_note, plain_refusal, shield_book_path,
 };
-pub(super) use view::{keep_note, notes_stub, poll};
+pub(super) use view::{keep_note, notes_log, notes_stub, poll};
 
 /// What the shield and co-pilot cards ask for. Amounts are parsed by the UI.
 #[derive(Debug)]
@@ -102,10 +102,11 @@ impl Worker<'_> {
     }
 
     /// Tells core which network the app is on, which wallet is open and where its shield book
-    /// is, so every send is checked against it. Runs at start and after every command.
+    /// is, so every send is checked against it; and which wallet core's Silent SOS watches
+    /// (`sos.rs`). Runs at start and after every command.
     pub(super) fn sync_guards(&self) {
-        // Core keeps one network per process; network-dependent limits (cancel windows) follow
-        // it. Set again here so nothing that changes the network can miss it.
+        // Core keeps one network per process; network-dependent limits (cancel windows, the SOS
+        // kit's file) follow it. Set again here so nothing that changes the network can miss it.
         xcr_cli::set_cli_network(self.mode().network());
         match self.seed_quiet() {
             Some(seed) => {
@@ -123,6 +124,7 @@ impl Worker<'_> {
                 }
             }
         }
+        self.sync_sos();
     }
 
     /// After the shield sent a payment with a cancel window instead of at once.

@@ -11,6 +11,7 @@ Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows, macOS 
 - Together: hold a payment for someone, pool money towards a goal (paid all at once, or in stages that backers can stop), split costs with friends and settle up, and burn with a receipt;
 - a scam shield (Security and recovery) that holds large payments to new recipients for a cancel window and can tell a co-pilot you choose, who can ask you to cancel or cancel with your code, and the co-pilot's side under People I look after;
 - estate cards: split what an heir needs into K-of-N cards to hand to people you trust, and, as an heir, add the cards you were given and claim;
+- Silent SOS: when your duress PIN is used, your guardians are quietly told and their app cancels a forced vault withdrawal; and the guardian's side, with its alerts;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
 - Other assets, an optional wallet for Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP that is off until you turn it on;
 - a self-updater that installs only releases signed by the release authority.

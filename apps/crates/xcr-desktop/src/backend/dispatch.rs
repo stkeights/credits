@@ -72,7 +72,7 @@ pub(super) fn handle_command(
     let closing = matches!(cmd, UserCommand::ShutdownAll);
     route(cmd, ctx);
     // Unlocking, locking, switching network and the decoy wallet all change which wallet core's
-    // scam shield watches. Read the data folder again: the command may have
+    // scam shield and Silent SOS watch. Read the data folder again: the command may have
     // opened or closed a decoy session.
     sync_guards(
         real_app_dir,
@@ -165,6 +165,7 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Shield(cmd) => Worker::new(ctx).handle_shield(cmd),
         C::Estate(cmd) => Worker::new(ctx).handle_estate(cmd),
+        C::Sos(cmd) => Worker::new(ctx).handle_sos(cmd),
         C::Ownership(cmd) => ownership::handle(cmd, ctx),
 
         // The Safety Vault.

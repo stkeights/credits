@@ -20,6 +20,7 @@ use super::legacy_card::legacy_split_card;
 use super::notebook_cards::{alerts_card, check_words_card, contacts_card, envelopes_card};
 use super::shamir_card::shamir_backup_card;
 use super::shield_card::{ShieldForm, shield_cards};
+use super::sos_card::{SosForm, sos_card};
 use super::vault_card::onchain_vault_card;
 
 /// Input boxes on the Safeguards tab.
@@ -51,14 +52,16 @@ pub struct SafetyUi {
     pub shamir_threshold: u8,
     pub shamir_total: u8,
     pub shamir_combine_input: String,
-    // The scam shield and the co-pilot, and estate cards:
+    // The scam shield and the co-pilot, estate cards and Silent SOS:
     pub(super) shield: ShieldForm,
     pub estate: EstateForm,
+    pub sos: SosForm,
 }
 
 impl SafetyUi {
     /// Drops what was typed that must not outlive the session: passwords, PINs, cards.
     pub fn scrub_secrets(&mut self) {
+        self.sos.scrub();
         self.estate.scrub();
         self.shield.cancel_code.clear();
     }
@@ -96,6 +99,7 @@ impl Default for SafetyUi {
             shamir_combine_input: String::new(),
             shield: ShieldForm::default(),
             estate: EstateForm::default(),
+            sos: SosForm::default(),
         }
     }
 }
@@ -129,6 +133,7 @@ pub fn render(
     estate_card(ui, snap, &th, &mut st.estate, cmd_tx);
     shamir_backup_card(ui, snap, pal, st, cmd_tx);
     duress_card(ui, snap, pal, st, cmd_tx);
+    sos_card(ui, snap, &th, &mut st.sos, cmd_tx);
 }
 
 /// Prominent 1-Tap Live Veto Banner shown whenever `legacy_owner_status.claim_started_epoch.is_some()`.

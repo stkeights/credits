@@ -45,7 +45,7 @@ pub fn show(
             }
         },
     );
-    // A co-pilot's request to cancel a payment can't wait: first.
+    // An SOS from someone this wallet guards, or a co-pilot's request, can't wait: first.
     crate::safety_tab::urgent_banners(ui, snap, &th);
     wallet_move::render(ui, cx, &mut st.move_ui);
     kit::split(

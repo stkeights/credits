@@ -31,13 +31,18 @@ mod send_review;
 mod shamir_card;
 mod shield_card;
 mod shield_sends;
+mod sos_card;
+mod sos_guard_card;
 mod vault_card;
 mod view;
 
 #[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
 mod tests;
 
 pub use command::SafetyCommand;
+pub(crate) use duress_ops::session_decoy;
 pub use estate_card::forget_unless_shown as forget_estate_unless_shown;
 pub(crate) use handler::handle;
 pub use looked_after::render_looked_after;

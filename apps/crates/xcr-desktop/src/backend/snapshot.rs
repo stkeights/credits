@@ -17,7 +17,7 @@ use crate::updater::AutoUpdateStatus;
 
 use super::{cancellable, group_tabs, milestones, ownership};
 use super::{cash_links, metered, presigned_later, trade_keys};
-use super::{estate, shield};
+use super::{estate, shield, sos};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveNetworkMode {
@@ -183,6 +183,8 @@ pub struct UiSnapshot {
     pub shield: shield::ShieldView,
     /// Estate cards being handed over or brought together. Memory only.
     pub estate: estate::EstateView,
+    /// Silent SOS: the owner's settings while open, and the guardian's side.
+    pub sos: sos::SosView,
 }
 
 impl Default for UiSnapshot {
@@ -258,6 +260,7 @@ impl Default for UiSnapshot {
             cancellable: Default::default(),
             shield: Default::default(),
             estate: Default::default(),
+            sos: Default::default(),
         }
     }
 }

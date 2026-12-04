@@ -44,6 +44,7 @@ pub(crate) fn decoy_open() -> bool {
 /// Called after an unlock with what opened. Starts a decoy session for the decoy, and loads the
 /// wallet's notebook into the snapshot either way.
 pub(crate) fn begin_session(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32], role: SlotRole) {
+    super::duress_ops::forget_session_decoy();
     if role.is_decoy() {
         if let Ok(scratch) = DecoyScratch::create() {
             *DECOY.lock().unwrap() = Some((scratch, app_dir.to_path_buf()));
@@ -69,6 +70,7 @@ pub(crate) fn reload_notebook(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 3
 /// Called on lock. Ends a decoy session (deleting its folder) and returns `true` if one was
 /// open, so the backend can put the real wallet's view back.
 pub(crate) fn end_session(st: &mut UiSnapshot) -> bool {
+    super::duress_ops::forget_session_decoy();
     st.safety = SafetyView::default();
     DECOY.lock().unwrap().take().is_some()
 }

@@ -133,9 +133,10 @@ pub fn blocks(snap: &UiSnapshot, to: &str, amount: Amount) -> Option<String> {
 }
 
 /// What can't wait, at the top of Security and recovery so it is seen without scrolling
-/// (DESIGN.md §1.8: warnings rare and specific, so they are read): the co-pilot's request to
-/// cancel a payment. Shows nothing otherwise.
+/// (DESIGN.md §1.8: warnings rare and specific, so they are read): an SOS from someone this
+/// wallet guards, and the co-pilot's request to cancel a payment. Shows nothing otherwise.
 pub fn urgent_banners(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme) {
+    super::sos_guard_card::alerts(ui, snap, th);
     let asked = snap.shield.open_requests(kit::now_unix()).count();
     if asked > 0 {
         let _ = Banner::warning("Your co-pilot asks you to cancel a payment")

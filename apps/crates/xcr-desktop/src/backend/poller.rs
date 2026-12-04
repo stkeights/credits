@@ -26,7 +26,6 @@ use super::persist::{
 };
 use super::rpc_pool::PollerRpcPool;
 use super::session::switch_network;
-use super::shield;
 use super::snapshot::{
     ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, read_state, set_toast,
 };
@@ -34,9 +33,10 @@ use super::spread_bot::run_spread_bot_tick;
 use super::swap_ops::refresh_swaps_and_fiat_snapshot;
 use super::vault_ops::refresh_vault_and_legacy_from_node;
 use super::{UnlockedSeed, cancellable, fallback_rpc_endpoint, wallet_route, wallet_rpc_endpoint};
+use super::{shield, sos};
 
-/// About every half minute, the scam shield's co-pilot notes are read (the network is asked
-/// nothing for a wallet that has nothing to watch).
+/// About every half minute, the scam shield's co-pilot notes and the Silent SOS guardian's
+/// watch run (each asks the network nothing for a wallet that has nothing to watch).
 const GUARD_EVERY_TICKS: u64 = 20;
 
 /// Checks whether `st.auto_mainnet_armed` should trigger the automatic `2027-01-01T00:00:00Z`
@@ -310,6 +310,7 @@ pub(super) fn poll_network_and_wallet(
             .map(|z| *z.as_bytes())
     {
         shield::poll(state, app_dir, &seed, primary);
+        sos::poll(state, app_dir, &seed, primary);
     }
 
     // Refresh tokens, liquidity pools, open orders, and on-chain Safety Vault / Legacy status:

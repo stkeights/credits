@@ -59,6 +59,8 @@ pub mod ownership;
 pub mod presigned_later;
 /// The scam shield and the co-pilot, both sides (Security and recovery).
 pub mod shield;
+/// Silent SOS: the duress PIN owner's guardians, and the guardian's side (Security and recovery).
+pub mod sos;
 pub mod together;
 /// Limited keys that may only trade, inside a price band (Pay, More ways to pay).
 pub mod trade_keys;

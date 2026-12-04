@@ -113,7 +113,7 @@ pub(crate) fn switch_network(
     // Pause and clear any active trade-only proxy seed so Testnet bot keys never cross networks.
     *bot_proxy_seed.lock().unwrap() = None;
     // Core keeps one network per process: tell it before anything runs on the new one, so
-    // network-dependent limits (cancel windows) are the new network's.
+    // network-dependent limits (cancel windows, the SOS kit's file) are the new network's.
     xcr_cli::set_cli_network(mode.network());
 
     // The seed's lock is released before the UI state's is taken.
@@ -156,6 +156,7 @@ pub(crate) fn switch_network(
         st.cancellable = Default::default();
         st.shield = Default::default();
         st.estate = Default::default();
+        st.sos = Default::default();
         st.latest_drop.clear();
         st.claimed_handle = match mode {
             ActiveNetworkMode::PracticeTestnet => st.practice_claimed_handle.clone(),
@@ -235,6 +236,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.safety = fresh.safety;
     st.shield = fresh.shield;
     st.estate = fresh.estate;
+    st.sos = fresh.sos;
 }
 
 /// After a decoy session: the real wallet's files and cached identity, as at startup.

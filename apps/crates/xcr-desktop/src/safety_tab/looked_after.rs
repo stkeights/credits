@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! "People I look after", under Security and recovery, Family and recovery: the co-pilot's
-//! side of the scam shield.
+//! side of the scam shield and the guardian's side of Silent SOS.
 //!
 //! A co-pilot never holds a key that moves someone else's money anywhere but back to them:
 //! they are told, they can ask, they can use a cancel code they were handed, and, if the person
@@ -48,10 +48,17 @@ pub fn render_looked_after(
     keep_fresh(ui, snap, tx, &mut st.shield);
     kit::subheading(ui, &th, "People I look after");
     ui.add_space(space::XS);
+    // An SOS can't wait: before anything else.
+    super::sos_guard_card::alerts(ui, snap, &th);
     // What needs acting on comes first, before setup (recognition over recall: the person does
     // not have to remember where a held payment is listed).
     watched_card(ui, snap, &th);
-    wards_card(ui, snap, &th, st, tx);
+    kit::split(
+        ui,
+        st,
+        |ui, st| wards_card(ui, snap, &th, st, tx),
+        |ui, st| super::sos_guard_card::wards(ui, snap, &th, &mut st.sos, tx),
+    );
     kit::split(
         ui,
         st,
