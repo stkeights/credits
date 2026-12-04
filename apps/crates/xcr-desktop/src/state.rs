@@ -139,22 +139,36 @@ pub const fn days_to_epochs(days: u64) -> u64 {
     days.saturating_mul(EPOCHS_PER_DAY)
 }
 
-/// Formats an epoch duration in whole days when at least 1 day, or epochs on fast local devnets.
+/// A span of network epochs as time: the network closes one a minute (`EPOCHS_PER_DAY`), so
+/// "3 days", "2.5 days", "6 hours" or "45 minutes". People think in time, not in the network's
+/// count (`docs/DESIGN.md` §1.5); the count is what the plan stores.
 pub fn format_epochs_window(epochs: u64) -> String {
-    if epochs >= EPOCHS_PER_DAY && epochs.is_multiple_of(EPOCHS_PER_DAY) {
-        let d = epochs / EPOCHS_PER_DAY;
-        if d == 1 {
-            String::from("1 day")
+    const PER_HOUR: u64 = EPOCHS_PER_DAY / 24;
+    let plural = |n: u64, one: &str| {
+        if n == 1 {
+            format!("1 {one}")
         } else {
-            format!("{d} days")
+            format!("{} {one}s", xcr_types::group_thousands(n))
         }
+    };
+    if epochs >= EPOCHS_PER_DAY && epochs.is_multiple_of(EPOCHS_PER_DAY) {
+        plural(epochs / EPOCHS_PER_DAY, "day")
     } else if epochs >= EPOCHS_PER_DAY {
-        format!(
-            "{:.1} days ({epochs} epochs)",
-            epochs as f64 / EPOCHS_PER_DAY as f64
-        )
+        format!("{:.1} days", epochs as f64 / EPOCHS_PER_DAY as f64)
+    } else if epochs >= PER_HOUR && epochs.is_multiple_of(PER_HOUR) {
+        plural(epochs / PER_HOUR, "hour")
+    } else if epochs >= PER_HOUR {
+        format!("{:.1} hours", epochs as f64 / PER_HOUR as f64)
     } else {
-        format!("{epochs} epochs")
+        plural(epochs, "minute")
+    }
+}
+
+/// How long ago the network epoch `then` was, seen from epoch `now`: "3 days ago", "just now".
+pub fn epochs_ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        0 => String::from("just now"),
+        n => format!("{} ago", format_epochs_window(n)),
     }
 }
 
@@ -264,6 +278,26 @@ mod tests {
     use xcr_types::Amount;
 
     use super::*;
+
+    /// A Legacy plan's quiet time and waiting time read as time, never as a count of the
+    /// network's epochs (a minute each).
+    #[test]
+    fn epoch_spans_read_as_time() {
+        assert_eq!(format_epochs_window(EPOCHS_PER_DAY), "1 day");
+        assert_eq!(format_epochs_window(180 * EPOCHS_PER_DAY), "180 days");
+        assert_eq!(format_epochs_window(EPOCHS_PER_DAY * 5 / 2), "2.5 days");
+        assert_eq!(format_epochs_window(60), "1 hour");
+        assert_eq!(format_epochs_window(360), "6 hours");
+        assert_eq!(format_epochs_window(90), "1.5 hours");
+        assert_eq!(format_epochs_window(45), "45 minutes");
+        assert_eq!(format_epochs_window(1), "1 minute");
+        assert_eq!(epochs_ago(100, 100), "just now");
+        assert_eq!(epochs_ago(100, 100 + 3 * EPOCHS_PER_DAY), "3 days ago");
+        assert_eq!(epochs_ago(200, 100), "just now");
+        for n in [0, 1, 59, 60, 61, 1_439, 1_440, 1_441, 10_000_000] {
+            assert!(!format_epochs_window(n).contains("epoch"), "{n}");
+        }
+    }
 
     #[test]
     fn vault_wire_maps_balance_guardian_and_pending_withdrawals() {

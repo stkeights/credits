@@ -161,16 +161,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                 // something to watch or wait for (no countdown pressure, no variable-reward
                 // pull; DESIGN.md §1.8 and §4 motion). Home says the same.
                 if snap.earning_enabled {
-                    kit::status_line(
-                        ui,
-                        &th,
-                        Tone::Success,
-                        Icon::Pending,
-                        &format!(
-                            "Within a minute, at the end of epoch {}",
-                            kit::count(snap.epoch)
-                        ),
-                    );
+                    kit::status_line(ui, &th, Tone::Success, Icon::Pending, "Within a minute");
                 } else {
                     kit::status_line(ui, &th, Tone::Neutral, Icon::Pending, "Earning is paused");
                 }
@@ -178,7 +169,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                 kit::kv(
                     ui,
                     &th,
-                    "Your weight this epoch",
+                    "Work counted this minute",
                     &snap.local_epoch_weight.to_string(),
                 );
                 kit::kv(

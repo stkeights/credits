@@ -146,7 +146,9 @@ impl DesktopController {
                     }
                     None => {
                         mutate_state(&state_g, |st| {
-                            st.gpu_device_name = String::from("CPU-only (no wgpu adapter)");
+                            st.gpu_device_name = String::from(
+                                "No graphics card found, so the processor proves alone",
+                            );
                         });
                     }
                 }

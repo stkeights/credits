@@ -1097,8 +1097,7 @@ fn network_pill(ui: &mut Ui, th: &Theme, snap: &UiSnapshot) -> egui::Response {
     let r = chip.show(ui, th);
     let tip = if snap.node_online {
         format!(
-            "Epoch {} \u{00b7} {} peers \u{00b7} {} computers earning. Open Node.",
-            snap.epoch,
+            "{} peers \u{00b7} {} computers earning. Open Node.",
             snap.connected_peers,
             snap.active_miners.max(1)
         )

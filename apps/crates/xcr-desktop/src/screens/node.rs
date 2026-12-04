@@ -63,7 +63,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
     let unit = "XCR";
     let cols = kit::stat_columns(ui);
     let tiles: [(&str, &str, Option<&str>, Icon, Tone); 4] = [
-        ("Epoch", &epoch, None, Icon::Timer, Tone::Info),
+        // The network settles shared changes once a minute (its "epoch"); the tile counts
+        // those minutes in plain words (DESIGN.md §1.5, GETTING_STARTED "What takes longer").
+        ("Network minute", &epoch, None, Icon::Timer, Tone::Info),
         (
             "Connected peers",
             &peers,

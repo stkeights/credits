@@ -257,7 +257,7 @@ impl Default for UiSnapshot {
             hashrate_hps: 0,
             local_epoch_weight: 0,
             gpu_boost_enabled: true,
-            gpu_device_name: String::from("Detecting GPU…"),
+            gpu_device_name: String::from("Looking for a graphics card…"),
             gpu_evals_per_sec: 0,
             auto_update_enabled: true,
             update_status: AutoUpdateStatus::UpToDate,

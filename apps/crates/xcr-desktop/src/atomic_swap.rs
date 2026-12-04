@@ -241,9 +241,11 @@ fn render_atomic_post_card(
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(
-                            "Technically, a hash time-locked contract (HTLC) on each chain. The \
-                             secret is saved on this computer before your offer is sent, so a \
-                             crash can't strand your coins.",
+                            "Each side's coins are locked so that only the secret can claim them, \
+                             and only until a set time: after it, they go back to whoever locked \
+                             them. That is what a hash time-locked contract (HTLC) is, one on \
+                             each chain. The secret is saved on this computer before your offer \
+                             is sent, so a crash can't strand your coins.",
                         )
                         .small()
                         .color(pal.text_muted),

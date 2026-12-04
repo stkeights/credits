@@ -239,7 +239,8 @@ fn pay_with_receipt_card(
             RichText::new(
                 "Your wallet hands the shop or exchange an encrypted receipt, never on the network. It \
                  can carry a one-time return address, so they can refund you without learning \
-                 an address you use again, and the travel-rule details exchanges must collect.",
+                 an address you use again, and your sender details: who you are, which an \
+                 exchange must record about anyone who sends it money.",
             )
             .small()
             .color(pal.text_muted),
@@ -306,7 +307,7 @@ fn pay_form(
             None => String::from("you'll copy the receipt and send it yourself"),
         });
         if i.wants_travel_rule {
-            notes.push(String::from("asks for travel-rule details"));
+            notes.push(String::from("asks for your sender details"));
         }
         ui.label(
             RichText::new(notes.join(" · "))
@@ -333,9 +334,15 @@ fn pay_form(
     st.no_return_address = !with_return;
     let must = info.as_ref().is_some_and(|i| i.wants_travel_rule);
     ui.add_enabled_ui(!must, |ui| {
+        // The rule's name stays in the tooltip, for those who know it from an exchange or
+        // the guide: the label says what it asks for (DESIGN.md §1.5).
         ui.checkbox(
             &mut st.travel_rule,
-            "Add travel-rule details (sending to an exchange)",
+            "Add my sender details (sending to an exchange)",
+        )
+        .on_hover_text(
+            "Exchanges must record who sends them money (the travel rule). Your details go \
+             only inside the encrypted receipt, to that exchange.",
         );
     });
     if st.travel_rule {
@@ -363,7 +370,7 @@ fn pay_form(
         (_, Some(a)) if a.saturating_add(fee) > snap.available_wallet_balance() => {
             ("Not enough XCR available", false)
         }
-        _ if details_err.is_some() => ("Complete the travel-rule details", false),
+        _ if details_err.is_some() => ("Complete your sender details", false),
         _ => ("Review payment", true),
     };
     if primary_button(ui, pal, label, can).clicked()
@@ -580,7 +587,7 @@ fn shop_receipts_card(
         |ui| {
             ui.label(
             RichText::new(
-                "For shops: take a customer's receipt, read any travel-rule details, and refund \
+                "For shops: take a customer's receipt, read any sender details in it, and refund \
                  to their one-time return address. You never learn an address they reuse.",
             )
             .small()
@@ -654,8 +661,14 @@ fn receipt_row(
     );
     if !r.travel_rule.is_empty() {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Travel rule: {}", r.travel_rule)).small());
-            if ui.small_button("Copy IVMS101").clicked() {
+            ui.label(RichText::new(format!("Sender: {}", r.travel_rule)).small());
+            if ui
+                .small_button("Copy IVMS101")
+                .on_hover_text(
+                    "The sender's details in IVMS101, the format compliance systems read.",
+                )
+                .clicked()
+            {
                 ui.ctx().copy_text(r.ivms101_json.clone());
             }
         });

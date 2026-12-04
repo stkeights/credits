@@ -46,7 +46,8 @@ use xcr_ui::{Button, space};
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::kit;
 use crate::state::{
-    LegacyDraftRow, compile_legacy_recipient_specs, format_epochs_window, sum_draft_rows_bps,
+    LegacyDraftRow, compile_legacy_recipient_specs, epochs_ago, format_epochs_window,
+    sum_draft_rows_bps,
 };
 use crate::theme_qr::ThemePalette;
 
@@ -99,11 +100,12 @@ pub(super) fn legacy_split_card(
                     } else {
                         pal.success
                     };
-                    // The exact network times are there for anyone who looks for them.
+                    // When the wallet last showed it's in use, for anyone who looks for it, as
+                    // time rather than the network's epoch count (DESIGN.md §1.5).
                     ui.label(RichText::new(state_txt).color(col).strong())
                         .on_hover_text(format!(
-                            "Last active at network epoch {}",
-                            os.last_active_epoch
+                            "This wallet was last active {}.",
+                            epochs_ago(os.last_active_epoch, snap.epoch)
                         ));
                 }
                 Some(_) => {

@@ -395,10 +395,9 @@ fn earnings_card(ui: &mut egui::Ui, cx: &mut Cx) {
                 kit::kv(ui, &th, "Next payout", "Within a minute");
             })
             .response
-            .on_hover_text(format!(
-                "Payouts come at the end of each network epoch, about once a minute. The next is epoch {}.",
-                kit::count(snap.epoch + 1)
-            ));
+            .on_hover_text(
+                "Payouts come about once a minute, when the network settles the minute's work.",
+            );
         } else {
             kit::kv(ui, &th, "Next payout", "Earning is paused");
         }

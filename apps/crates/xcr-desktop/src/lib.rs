@@ -767,6 +767,108 @@ mod glyph_tests {
         assert!(found.is_empty(), "three dots for an ellipsis: {found:#?}");
     }
 
+    /// The text inside a source file's string literals, line by line, including the lines a
+    /// long string continues on.
+    fn literal_text(src: &str) -> Vec<(usize, String)> {
+        let mut out: Vec<(usize, String)> = Vec::new();
+        let mut inside = false;
+        for (n, line) in src.lines().enumerate() {
+            if !inside && line.trim_start().starts_with("//") {
+                continue;
+            }
+            let mut text = String::new();
+            let mut prev = ' ';
+            let mut chars = line.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '"' && prev != '\\' && !(prev == '\'' && chars.peek() == Some(&'\'')) {
+                    inside = !inside;
+                } else if inside {
+                    text.push(c);
+                }
+                // An escaped backslash doesn't escape the quote after it.
+                prev = if prev == '\\' && c == '\\' { ' ' } else { c };
+            }
+            if !text.is_empty() {
+                out.push((n, text));
+            }
+        }
+        out
+    }
+
+    /// The main path speaks plainly (`docs/DESIGN.md` §1.5): no network epochs (people read
+    /// time), no protocol or library names. A technical name may appear only where it is
+    /// explained, behind Details or in a tooltip, and those places are listed here with why.
+    #[test]
+    fn screens_say_no_protocol_words() {
+        // (word, matched without regard to case)
+        let words = [
+            ("epoch", true),
+            ("HTLC", false),
+            ("travel-rule", true),
+            ("travel rule", true),
+            ("1-RTT", true),
+            ("wgpu", true),
+            ("escrow refunded", true),
+        ];
+        let allowed: [(&str, &str, &str); 9] = [
+            ("state.rs", "epoch", "its test checks the word is gone"),
+            ("backend/mask_tests.rs", "epoch", "a test line"),
+            (
+                "atomic_swap.rs",
+                "HTLC",
+                "under Details, after what it means",
+            ),
+            (
+                "merchant_tab.rs",
+                "travel rule",
+                "the checkbox's tooltip names the rule it explains",
+            ),
+            (
+                "backend/trade_words.rs",
+                "1-RTT",
+                "the node's receipts its tests read",
+            ),
+            (
+                "backend/trade_words.rs",
+                "escrow refunded",
+                "the node's receipts its tests read",
+            ),
+            (
+                "gpu_wgpu.rs",
+                "wgpu",
+                "a device label for the graphics driver",
+            ),
+            ("screenshots.rs", "wgpu", "a test's ignore reason"),
+            (
+                "updater.rs",
+                "epoch",
+                "the signed manifest's deadline; still to be put in time",
+            ),
+        ];
+        let mut found = Vec::new();
+        for (name, src) in SOURCES.iter().filter(|(name, _)| *name != "lib.rs") {
+            for (n, text) in literal_text(src) {
+                let lower = text.to_lowercase();
+                for (word, any_case) in words {
+                    let hit = if any_case {
+                        lower.contains(&word.to_lowercase())
+                    } else {
+                        text.contains(word)
+                    };
+                    let ok = allowed
+                        .iter()
+                        .any(|(f, w, _)| f == name && w.eq_ignore_ascii_case(word));
+                    if hit && !ok {
+                        found.push(format!("{name}:{}: {word:?} in {text:?}", n + 1));
+                    }
+                }
+            }
+        }
+        // shell.rs shows the update deadline from updater.rs; its tooltip says the same.
+        found.retain(|f| !(f.starts_with("shell.rs:") && f.contains("after that epoch")));
+        assert!(found.is_empty(), "protocol words on screen: {found:#?}");
+    }
+
     /// Text boxes come from `kit::input` and `kit::input_multiline`, which make them a full
     /// 32-pixel desktop target (`docs/DESIGN.md` §4). egui's own text edit is about 20 pixels
     /// tall, so a card that builds one directly would be a small target again.
