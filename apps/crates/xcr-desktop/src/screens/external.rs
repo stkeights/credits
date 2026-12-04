@@ -240,7 +240,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut ExternalUi) {
             kit::para(
                 ui,
                 &th,
-                "Bitcoin, Litecoin, Ether, USDC and USDT, Solana and XRP. Only you hold the keys, and your recovery phrase restores them all.",
+                "Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin. Only you hold the keys, and your recovery phrase restores them all.",
             );
             let _ = Banner::info("Turning this on asks public servers for your balances.")
                 .message("They can see your addresses on those chains and where you connect from. You can point each chain at your own server instead, below.")
@@ -622,7 +622,7 @@ fn send(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View, asset: Ext
             };
             let already = matches!(view.quote, QuoteState::Ready(_)) && st.checked_form == key;
             if !already
-                && Button::primary("Check fee and review")
+                && Button::primary("Review")
                     .blocked(blocked)
                     .full_width()
                     .show(ui, &th)
@@ -929,7 +929,7 @@ fn tax(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
         let label = match copied {
             Some((_, 1)) => String::from("Copied 1 record"),
             Some((_, n)) => format!("Copied {n} records"),
-            None => String::from("Copy tax records (CSV)"),
+            None => String::from("Copy tax records"),
         };
         if kit::secondary(ui, &th, Icon::Copy, &label).clicked() {
             let (csv, rows) = engine().tax_csv(period);
