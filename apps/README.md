@@ -99,7 +99,10 @@ Every release includes `xcr-cli`, the Credits command line tool from [`xcr-org/x
 xcr-cli --version
 xcr-cli balance --wallet my.wallet
 xcr-cli release-verify desktop-update.manifest <file>
+contrib/repro/check-builds.sh <tag> --release-files <folder with the downloads>   # the builders agree
 ```
+
+Or rebuild it yourself with `contrib/repro/build.sh <tag>` ([docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)).
 
 Where it is and how it stays up to date:
 
@@ -168,9 +171,9 @@ cargo deny check advisories bans sources
 Release binaries are built by CI, never on a developer machine. The signing keys are never in CI.
 
 1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
-2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows and Linux binaries and `xcr-cli` from the tagged commit with `--locked`, puts `xcr-cli` inside each executable (and checks that each one installs it), signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (xcr-core [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.
+2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows and Linux binaries and `xcr-cli` from the tagged commit in the locked environment of `contrib/repro/`, so anyone can rebuild the same bytes ([docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)), puts `xcr-cli` inside each executable (and checks that each one installs it), checks that signing added nothing but a signature, signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (xcr-core [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.
 3. The holder of the classical release key runs `scripts\publish-desktop-release.ps1 -ReleaseTag <tag> -Policy <xcrmsig1_...>`, then, once `k` keyholders have co-signed the manifest it wrote (`xcr-cli release-cosign` on their own offline machines, then `xcr-cli release-combine`), `scripts\publish-desktop-release.ps1 -ReleaseTag <tag> -Signed desktop-update-<tag>.manifest`. The script:
-   1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations;
+   1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations, and then that at least three independent builders reproduced them (their signed `SHA256SUMS` on the `build-attestations` branch must agree with both apps, the Windows one compared without its Authenticode signature). It signs nothing otherwise;
    2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows and Linux (`xcr-cli release-sign --policy --artifact`, from xcr-core `main`), and, once the keyholders have signed it, verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
    3. attaches the manifest to the release and publishes it;
    4. commits the manifest, and no binary, to the `desktop-binaries` branch of this repository and of `xcr-org/xcr-core`, which is where installed apps look for it.
@@ -185,6 +188,7 @@ xcr-cli release-verify desktop-update.manifest <file>
 
 ## Documentation
 
+- [`docs/REPRODUCIBLE_BUILDS.md`](docs/REPRODUCIBLE_BUILDS.md): how to rebuild a release byte for byte, sign your result as a builder, and check a release.
 - [`docs/DESIGN.md`](docs/DESIGN.md): the design system that the apps and websites share. The master copy is in [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md).
 
 ## Related repositories
