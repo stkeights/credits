@@ -368,6 +368,18 @@ pub const COMMANDS: &[Command] = &[
         Target::segment(Screen::Pay, 3),
     ),
     go(
+        "Cash links",
+        "send money as a link pin claim voucher",
+        Icon::Link,
+        Target::segment(Screen::Pay, 3),
+    ),
+    go(
+        "Metered cheques",
+        "meter fuel charging taxi reading cheque",
+        Icon::Timer,
+        Target::segment(Screen::Pay, 3),
+    ),
+    go(
         "Swap tokens",
         "exchange convert buy sell",
         Icon::Swap,

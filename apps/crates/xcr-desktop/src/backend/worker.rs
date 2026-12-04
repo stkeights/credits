@@ -46,6 +46,19 @@ pub fn network_error(e: &std::io::Error) -> String {
     }
 }
 
+/// A reason from the rules or the node as a sentence: a capital first and a stop at the end.
+pub fn sentence(why: &str) -> String {
+    let mut c = why.trim().chars();
+    let mut s: String = match c.next() {
+        Some(first) => first.to_uppercase().chain(c).collect(),
+        None => return String::new(),
+    };
+    if !s.ends_with(['.', '!', '?']) {
+        s.push('.');
+    }
+    s
+}
+
 /// The command thread's view of the wallet for one command.
 #[derive(Clone, Copy)]
 pub(super) struct Worker<'a> {
@@ -102,6 +115,11 @@ impl<'a> Worker<'a> {
         self.ctx.wallet_rpc_endpoint(self.mode())
     }
 
+    /// An amount as the screen shows it, dots while figures are hidden.
+    pub(super) fn show(&self, a: Amount) -> String {
+        read_state(self.ctx.state).display_amount(a)
+    }
+
     pub(super) fn ok(&self, msg: impl Into<String>) {
         let msg = msg.into();
         mutate_state(self.ctx.state, |st| set_toast(st, msg, true));
@@ -151,6 +169,16 @@ impl<'a> Worker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasons_read_as_sentences() {
+        assert_eq!(
+            sentence("the amount is above the ceiling"),
+            "The amount is above the ceiling."
+        );
+        assert_eq!(sentence("Done."), "Done.");
+        assert_eq!(sentence(""), "");
+    }
 
     #[test]
     fn plain_amounts_have_no_unit_or_separators() {

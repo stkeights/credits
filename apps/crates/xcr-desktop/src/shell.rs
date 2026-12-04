@@ -178,6 +178,7 @@ impl DesktopUi {
         self.external.forward_notice(&cx);
         if !ready {
             self.external.scrub_secrets();
+            self.pay.payments.scrub_secrets();
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(pal.bg))
                 .show(ctx, |ui| {

@@ -16,6 +16,7 @@ use crate::exchange::ExchangeSnapshot;
 use crate::updater::AutoUpdateStatus;
 
 use super::{cancellable, group_tabs, milestones, ownership};
+use super::{cash_links, metered};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveNetworkMode {
@@ -159,6 +160,10 @@ pub struct UiSnapshot {
     pub group_tabs: group_tabs::GroupTabsView,
     /// The pledges paid in stages this wallet follows on this network.
     pub milestones: milestones::MilestonesView,
+    /// Pay, More ways to pay: this wallet's cash links and the link being claimed.
+    pub cash_links: cash_links::CashLinksView,
+    /// Pay, More ways to pay: metered cheques written and received.
+    pub metered: metered::MeteredView,
     /// Family Pockets, as parent and as child (`family_tab`).
     pub family: xcr_cli::family::FamilyView,
     /// The vault guardian key (`family_tab`).
@@ -233,6 +238,8 @@ impl Default for UiSnapshot {
             together: Default::default(),
             group_tabs: Default::default(),
             milestones: Default::default(),
+            cash_links: Default::default(),
+            metered: Default::default(),
             family: Default::default(),
             guardian: Default::default(),
             safety: Default::default(),

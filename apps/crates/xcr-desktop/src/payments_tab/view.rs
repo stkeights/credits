@@ -12,15 +12,19 @@ use eframe::egui;
 use xcr_cli::payments::{PaymentsAction, PaymentsCtx, run};
 use xcr_types::Address;
 
+use crate::backend::cash_links::CashLinkCommand;
+use crate::backend::metered::MeteredCommand;
 use crate::backend::{
     ActiveNetworkMode, SharedUiState, UserCommand, mutate_state, read_state, set_toast,
 };
 use crate::kit;
 use crate::shell::Cx;
 
+use super::cash_links::{CashState, cash_links_card};
 use super::covered_fees::covered_fees_card;
 use super::limited_keys::limited_keys_card;
 use super::local_invoices::local_currency_card;
+use super::metered::{MeterState, metered_card};
 use super::pay_buttons::pay_buttons_card;
 use super::presigned::presigned_card;
 
@@ -57,6 +61,10 @@ pub struct PaymentsUi {
     pub(super) local_make_currency: usize,
     pub(super) local_make_memo: String,
     pub(super) local_qr: Option<(String, xcr_sdk::QrCode)>,
+    /// Cash links: the form, a received link and its PIN.
+    pub(super) cash: CashState,
+    /// Metered cheques, as payer and as payee.
+    pub(super) meter: MeterState,
 }
 
 impl Default for PaymentsUi {
@@ -91,8 +99,55 @@ impl Default for PaymentsUi {
             local_make_currency: 0,
             local_make_memo: String::new(),
             local_qr: None,
+            cash: CashState::default(),
+            meter: MeterState::default(),
         }
     }
+}
+
+impl PaymentsUi {
+    /// Forgets typed text that is worth money by itself: a received cash link and its PIN, and
+    /// the PIN chosen for a new link. Called while the wallet is locked.
+    pub fn scrub_secrets(&mut self) {
+        self.cash.scrub();
+    }
+}
+
+/// A short row of choices, one selected (Hick's law: a few presets rather than free input).
+/// Selectable labels, so each one can be reached with the keyboard and read by a screen reader.
+pub(super) fn choices(ui: &mut egui::Ui, selected: &mut usize, options: &[&str]) {
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in options.iter().enumerate() {
+            if ui.selectable_label(*selected == i, *label).clicked() {
+                *selected = i;
+            }
+        }
+    });
+}
+
+/// "in 3 days", "2 hours ago".
+pub(super) fn when(unix: u64, now: u64) -> String {
+    let (d, future) = if unix >= now {
+        (unix - now, true)
+    } else {
+        (now - unix, false)
+    };
+    let span = match d {
+        0..=89 => String::from("a minute"),
+        90..=5_399 => format!("{} minutes", d.div_ceil(60)),
+        5_400..=129_599 => format!("{} hours", d.div_ceil(3_600)),
+        _ => format!("{} days", d.div_ceil(86_400)),
+    };
+    if future {
+        format!("in {span}")
+    } else {
+        format!("{span} ago")
+    }
+}
+
+/// The smallest network fee, which each of the newer payments pays.
+pub(super) fn fee() -> xcr_types::Amount {
+    xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
 }
 
 pub(super) fn now_unix() -> u64 {
@@ -166,7 +221,8 @@ pub fn render_requests(ui: &mut egui::Ui, cx: &Cx, st: &mut PaymentsUi) {
     }
 }
 
-/// On Pay, More: pre-signed transfers on their payment lanes, limited keys and covered fees.
+/// On Pay, More: pre-signed transfers on their payment lanes, cash links, limited keys,
+/// metered cheques and covered fees.
 pub fn render_more(ui: &mut egui::Ui, cx: &Cx, st: &mut PaymentsUi) {
     let (snap, cmd_tx, pal) = (cx.snap, cx.host.cmd_tx, &cx.th.pal);
     if !snap.initialized || snap.locked {
@@ -176,18 +232,33 @@ pub fn render_more(ui: &mut egui::Ui, cx: &Cx, st: &mut PaymentsUi) {
     if st.loaded_for != Some(here) {
         st.loaded_for = Some(here);
         send(cmd_tx, PaymentsAction::RefreshLimitedKeys);
+        cx.send(UserCommand::CashLinks(CashLinkCommand::Refresh));
+        cx.send(UserCommand::Metered(MeteredCommand::Refresh));
     }
     if kit::wide(ui) {
         kit::columns(ui, 2, |c| {
             presigned_card(&mut c[0], snap, pal, st, cmd_tx);
+            cash_links_card(&mut c[0], cx, st);
             limited_keys_card(&mut c[1], snap, pal, st, cmd_tx);
+            metered_card(&mut c[1], cx, st);
             covered_fees_card(&mut c[1], snap, pal, st, cmd_tx);
         });
     } else {
         presigned_card(ui, snap, pal, st, cmd_tx);
+        cash_links_card(ui, cx, st);
         limited_keys_card(ui, snap, pal, st, cmd_tx);
+        metered_card(ui, cx, st);
         covered_fees_card(ui, snap, pal, st, cmd_tx);
     }
+}
+
+/// Whether `t` is a cash link in either form: `xcrcash1_…`, or a web link whose `#k=` part
+/// carries the code. Only looks at how the text starts, so any pasted text is answered at once.
+pub(super) fn is_cash_link(t: &str) -> bool {
+    t.starts_with(xcr_sdk::CASH_LINK_PREFIX)
+        || (t.starts_with("https://")
+            && t.contains("/claim#k=")
+            && !t.contains(char::is_whitespace))
 }
 
 pub(super) fn short(addr: &Address) -> String {
@@ -203,7 +274,8 @@ pub(super) fn force_open(st: &mut PaymentsUi, key: &str) -> Option<bool> {
 }
 
 /// Moves a code pasted into the Send box (a prepared or signed transfer, a covered-fee request
-/// or link...) to the card that handles it, opens that card, and says which Pay segment it's on.
+/// or link, a cash link, a metered cheque or reading...) to the card that handles it, opens
+/// that card, and says which Pay segment it's on.
 pub fn take_code_from_send_box(st: &mut PaymentsUi, send_to: &mut String) -> Option<usize> {
     let t = send_to.trim();
     let (field, key) = if t.starts_with(xcr_sdk::PresignedTransfer::PREFIX) {
@@ -220,6 +292,15 @@ pub fn take_code_from_send_box(st: &mut PaymentsUi, send_to: &mut String) -> Opt
         (&mut st.local_link, "pay_local_invoice")
     } else if t.contains("/api/pay-button") || t.starts_with("{\"schema\":\"xcr-pay") {
         (&mut st.pb_source, "open_pay_button")
+    } else if is_cash_link(t) {
+        st.cash.open_claim();
+        (&mut st.cash.link_in, "cash_links")
+    } else if t.starts_with(xcr_sdk::MeteredCheck::PREFIX) {
+        st.meter.open_get_paid();
+        (&mut st.meter.cheque_in, "metered")
+    } else if t.starts_with(xcr_sdk::MeterReading::PREFIX) {
+        st.meter.open_get_paid();
+        (&mut st.meter.reading_in, "metered")
     } else {
         return None;
     };

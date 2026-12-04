@@ -6,6 +6,7 @@ use xcr_types::{Amount, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
 use super::{cancellable, group_tabs, milestones, ownership, together};
+use super::{cash_links, metered};
 
 pub enum UserCommand {
     CreateOrSetupWallet {
@@ -189,6 +190,10 @@ pub enum UserCommand {
     GroupTabs(group_tabs::GroupTabCommand),
     /// Pledges paid in stages: open, back, look up, veto. Signing ones arrive after the review.
     Milestones(milestones::MilestoneCommand),
+    /// Cash links with a PIN told separately. Making one arrives after the review.
+    CashLinks(cash_links::CashLinkCommand),
+    /// Metered cheques, as payer and as payee. Signing ones arrive after the review.
+    Metered(metered::MeteredCommand),
     /// Sending with a cancel window, cancelling, and the new-recipient threshold.
     Cancellable(cancellable::CancellableCommand),
     ShutdownAll,

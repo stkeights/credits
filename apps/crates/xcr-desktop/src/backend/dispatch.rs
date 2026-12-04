@@ -119,6 +119,8 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::Together(cmd) => together::handle(cmd, ctx),
         C::GroupTabs(cmd) => Worker::new(ctx).handle_group_tabs(cmd),
         C::Milestones(cmd) => Worker::new(ctx).handle_milestones(cmd),
+        C::CashLinks(cmd) => Worker::new(ctx).handle_cash_links(cmd),
+        C::Metered(cmd) => Worker::new(ctx).handle_metered(cmd),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Ownership(cmd) => ownership::handle(cmd, ctx),
 

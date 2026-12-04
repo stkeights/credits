@@ -5,6 +5,7 @@
 Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows, macOS and Linux. It includes:
 
 - the wallet: send, receive and request XCR and tokens, with a review step before anything is signed;
+- more ways to pay (Pay, More): cash links with a PIN told separately, metered cheques paid by the reading, pre-signed transfers, limited keys and covered fees;
 - the built-in exchange: swaps, limit orders, cross-chain atomic swaps and peer-to-peer cash trades;
 - the 24-hour Safety Vault and liquidity pools;
 - Together: hold a payment for someone, pool money towards a goal (paid all at once, or in stages that backers can stop), split costs with friends and settle up, and burn with a receipt;

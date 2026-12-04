@@ -41,10 +41,14 @@ mod wallet_move_ops;
 
 /// Group pledges, polls, burn receipts and held payments (the Together tab).
 pub mod cancellable;
+/// Cash links: money anyone with the link and its PIN can claim (Pay, More ways to pay).
+pub mod cash_links;
 /// Other chains: the `xcr_multichain` engine and keeping it in step with the wallet.
 pub mod external;
 /// Splitting shared costs with friends (Together, "Split costs").
 pub mod group_tabs;
+/// Metered cheques: pay as a meter reading comes in, up to a cap (Pay, More ways to pay).
+pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together).
 pub mod milestones;
 /// Deeds, endorsements and the deposit filter (`ownership::OwnershipCommand`).
