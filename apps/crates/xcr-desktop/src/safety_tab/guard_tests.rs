@@ -141,3 +141,37 @@ fn an_sos_from_someone_guarded_is_shown_first_with_a_safe_name() {
     );
     assert!(h.query_all_by_label_contains("SOS").next().is_none());
 }
+
+#[test]
+fn with_a_duress_pin_on_the_card_offers_only_turn_off() {
+    // The same in the real wallet and in a decoy with a PIN set in it: the snapshot says only
+    // that a PIN is on, so neither can be told from the other here.
+    let mut snap = UiSnapshot {
+        initialized: true,
+        encrypted_on_disk: true,
+        ..UiSnapshot::default()
+    };
+    snap.safety.duress_on = true;
+    let (tx, rx) = mpsc::channel();
+    let h = harness(
+        snap,
+        super::view::SafetyUi::default(),
+        tx,
+        |ui, snap, th, st, tx| {
+            super::duress_card::duress_card(ui, snap, &th.pal, st, tx);
+        },
+    );
+    assert!(h.query_by_label("Duress PIN is on.").is_some());
+    assert!(h.query_by_label("Turn off").is_some());
+    assert!(
+        h.query_all_by_label_contains("Turn on duress PIN")
+            .next()
+            .is_none()
+    );
+    assert!(
+        h.query_all_by_label_contains("Duress PIN again")
+            .next()
+            .is_none()
+    );
+    assert!(sent(&rx).is_empty());
+}

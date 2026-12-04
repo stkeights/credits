@@ -40,7 +40,11 @@ pub(super) fn set_pin(password: &str, pin: &str, decoy_words: &str, ctx: &Safety
     let res = if decoy_open(ctx.app_dir) {
         // The decoy can't hold a second decoy: it looks the same, but lasts only until
         // it locks (see docs/GETTING_STARTED.md, "Duress PIN").
-        // A real wallet replaces its duress PIN when a new one is set; so does this one.
+        // It does what this app's real wallet does in the same place. Once a PIN is on, the
+        // card offers only "Turn off" (both show "Duress PIN is on"); a set that arrives anyway
+        // replaces the PIN, as core's `set_duress_pin` does for the real wallet. (Credits
+        // Mobile's real wallet refuses a second PIN, so its decoy refuses too: each app's decoy
+        // follows its own real wallet.)
         pretend_duress(ctx.wallet_file, &open.master_seed, password, pin, words).inspect(|master| {
             with_session_pin(ctx.app_dir, |held| {
                 *held = Some(SessionPin {

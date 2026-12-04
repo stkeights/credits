@@ -539,3 +539,48 @@ fn after_a_decoy_the_real_wallet_is_back_on_its_own_network_and_settings() {
         assert_eq!(xcr_cli::cli_network(), practice.network());
     }
 }
+
+#[test]
+fn a_second_duress_pin_does_in_the_decoy_what_it_does_in_the_real_wallet() {
+    let _guards = guards_test_lock();
+    let app = App::with_duress_pin("second-pin", &xcr_sdk::new_master_seed());
+    let set = |password: &str, pin: &str| {
+        app.run(UserCommand::Safety(SafetyCommand::SetDuressPin {
+            password: password.into(),
+            pin: pin.into(),
+            decoy_words: String::new(),
+        }));
+        app.toast()
+    };
+
+    // The real wallet: a second PIN replaces the first, and the card shows the PIN as on.
+    app.run(UserCommand::UnlockWallet {
+        password: PASSWORD.into(),
+    });
+    assert!(app.snap().safety.duress_on, "the card offers only Turn off");
+    let real_answer = set(PASSWORD, "864209");
+    assert_eq!(real_answer, "Duress PIN is on.");
+    assert!(app.snap().safety.duress_on);
+    app.run(UserCommand::LockWallet);
+    app.run(UserCommand::UnlockWallet {
+        password: PIN.into(),
+    });
+    assert!(
+        app.toast().starts_with("Incorrect password"),
+        "the first PIN no longer opens"
+    );
+    app.run(UserCommand::UnlockWallet {
+        password: "864209".into(),
+    });
+    assert!(in_decoy(&app), "the second one does");
+
+    // The decoy: the same steps give the same answers, and the second PIN replaces the first.
+    assert!(!app.snap().safety.duress_on);
+    assert_eq!(set("864209", "731905"), real_answer);
+    assert!(app.snap().safety.duress_on, "the card offers only Turn off");
+    assert_eq!(set("864209", "550217"), real_answer);
+    assert!(app.snap().safety.duress_on);
+    assert!(crate::safety_tab::session_decoy(&app.dir, "550217").is_some());
+    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_none());
+    app.run(UserCommand::LockWallet);
+}
