@@ -134,6 +134,14 @@ pub trait Platform: 'static {
         false
     }
 
+    /// A link the system opened the app with and that hasn't been handed over yet, read each
+    /// time the app comes to the foreground and passed to [`crate::open_link`]. For platforms
+    /// that can only ask for it (Android reads its Activity's intent here); others call
+    /// [`crate::open_link`] themselves when the link arrives.
+    fn take_opened_link(&self) -> Option<String> {
+        None
+    }
+
     /// The system text size as a factor of the default (Dynamic Type, Android font scale).
     /// The whole UI is zoomed by it, up to 2, so text grows without clipping.
     fn text_scale(&self) -> f32 {
@@ -545,6 +553,9 @@ impl<P: Platform> Runner<P> {
 impl<P: Platform> ApplicationHandler<Wake> for Runner<P> {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         self.ensure_app();
+        if let Some(link) = self.platform.take_opened_link() {
+            crate::open_link(&link);
+        }
 
         if self.live.is_none() {
             let window = match el.create_window(self.platform.window_attributes()) {
