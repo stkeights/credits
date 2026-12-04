@@ -391,14 +391,24 @@ impl Poller {
                 let kind = xcr_sdk::kind_for_private_payment(memo.as_deref());
                 safety::alert(&self.state, kind, *amount);
             }
-            let total = matches
-                .iter()
-                .filter(|m| m.2)
-                .fold(Amount::ZERO, |s, m| s.saturating_add(m.1));
-            if !total.is_zero() {
+            // A payment that came with a till's or an order's label gets its own line, so the
+            // shop sees where it came in (`core::tills`); the rest are added up as before.
+            let (labelled, total) = crate::core::tills::split_incoming(
+                matches
+                    .iter()
+                    .filter(|m| m.2)
+                    .map(|m| (m.1, m.4.as_deref())),
+            );
+            if !labelled.is_empty() || !total.is_zero() {
                 mutate(&self.state, |st| {
-                    let shown = st.show(total);
-                    toast(st, format!("Received a private payment of {shown}"), true);
+                    for (amount, label) in &labelled {
+                        let shown = st.show(*amount);
+                        toast(st, format!("Received {shown} for {label}"), true);
+                    }
+                    if !total.is_zero() {
+                        let shown = st.show(total);
+                        toast(st, format!("Received a private payment of {shown}"), true);
+                    }
                 });
             }
         }

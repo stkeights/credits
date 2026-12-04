@@ -49,6 +49,8 @@ pub mod scan;
 pub mod secure;
 pub mod state;
 pub mod storage;
+/// Tills: labelled payment requests, and refunds on a device's own payment lane.
+pub mod tills;
 pub mod untrusted;
 
 pub use controller::{Command, Controller};
