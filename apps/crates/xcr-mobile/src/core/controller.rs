@@ -117,6 +117,7 @@ impl Controller {
     ) -> Self {
         let paths = Arc::new(Paths::new(data_dir));
         let settings = Settings::load(&paths);
+        settings::tell_core_network(settings.network);
         let biometric = store.as_ref().and_then(|s| s.biometric());
 
         let mut init = Snapshot {

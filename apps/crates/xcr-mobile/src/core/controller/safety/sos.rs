@@ -26,7 +26,7 @@ use xcr_cli::silent_sos::{
     sweep_courier,
 };
 use xcr_cli::vault_and_legacy_cli::fetch_vault_state;
-use xcr_sdk::{ZeroizingSeed, network_seed, open_paired_wallet};
+use xcr_sdk::ZeroizingSeed;
 use xcr_types::{Address, Amount};
 
 use crate::core::controller::{Worker, mutate, now_secs, read};
@@ -118,10 +118,10 @@ static ARMED: Mutex<Option<(Address, PathBuf)>> = Mutex::new(None);
 
 impl Worker {
     /// The kit file of this wallet file on the network in use: beside the wallet file, so the
-    /// real wallet and the decoy find the same one.
+    /// real wallet and the decoy find the same one. Core names it for the network the app told
+    /// it (`settings::tell_core_network`).
     fn sos_kit(&self) -> PathBuf {
-        let profile = read(&self.state).network.profile();
-        xcr_cli::sidecar_path_for_network(&self.paths.wallet(), profile, "sos")
+        silent_sos::sos_kit_path(&self.paths.wallet())
     }
 
     /// Tells core which wallet is open, after every command: unlocking (real or decoy),
@@ -156,24 +156,18 @@ impl Worker {
     }
 
     /// The decoy's seed on this network, if `passcode` opens this wallet and `pin` its decoy.
-    /// Every failure is core's one refusal.
+    /// Every failure is core's one refusal. Core checks the roles of both slots and makes the
+    /// seed for the network the app told it, as the decoy's own session makes it.
     fn decoy_seed(&self, passcode: &str, pin: &str) -> Result<[u8; 32], String> {
         let refused = || SOS_SETUP_REFUSED.to_owned();
         let path = self.paths.wallet();
         let pass = self.sealing_pass(passcode).map_err(|_| refused())?;
         // A decoy added before the wallet was bound to this phone opens with the PIN alone.
         let pins = [self.sealing_pass(pin).ok(), Some(pin.to_owned())];
-        for p in pins.into_iter().flatten() {
-            // Core checks the roles of both slots; the seed is then made for this network,
-            // as the decoy's own session makes it (core's answer is for its own network).
-            if decoy_seed_for_setup(&path, Some(&pass), &p).is_ok() {
-                let raw = std::fs::read(&path).map_err(|_| refused())?;
-                let decoy = open_paired_wallet(&raw, &p).map_err(|_| refused())?;
-                let profile = read(&self.state).network.profile();
-                return Ok(network_seed(decoy.seed.as_bytes(), profile));
-            }
-        }
-        Err(refused())
+        pins.into_iter()
+            .flatten()
+            .find_map(|p| decoy_seed_for_setup(&path, Some(&pass), &p).ok())
+            .ok_or_else(refused)
     }
 
     fn open_decoy(&self) -> Option<[u8; 32]> {

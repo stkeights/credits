@@ -190,6 +190,7 @@ impl Worker {
                 restore_real_view(&self.paths, st);
             }
         });
+        crate::core::controller::settings::tell_core_network(read(&self.state).network);
     }
 
     /// Applies a change to alerts, contacts, check words or envelopes, and saves it.

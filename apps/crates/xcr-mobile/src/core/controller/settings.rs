@@ -13,6 +13,15 @@ use crate::core::net::Network;
 use crate::core::state::Appearance;
 use crate::core::storage::save_network_handle;
 
+/// Tells core which network the app is on. Core keeps one network for the whole process
+/// (`xcr_cli::cli_network`, mainnet unless told), and uses it for the scam shield's cancel
+/// windows, the kit file's name and the decoy's keys in Silent SOS, the fiat escrow's mediator
+/// rule and every other `cli_*` helper. Called before anything runs on a network: at start,
+/// on every switch, and when a decoy session ends and the real wallet's network is back.
+pub(super) fn tell_core_network(n: Network) {
+    xcr_cli::set_cli_network(n.profile());
+}
+
 impl Worker {
     pub(super) fn confirm_backup(&self) {
         mutate(&self.state, |st| st.backup_confirmed = true);
@@ -37,6 +46,7 @@ impl Worker {
         }
         // Each network has its own keys and address; the seed's lock is released before
         // the state's is taken.
+        tell_core_network(n);
         let switched = self.seed.lock().unwrap().as_mut().map(|s| {
             s.set_network(n.profile());
             UnlockedSeed::new(ZeroizingSeed::new(*s.master()), n.profile())
