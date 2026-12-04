@@ -179,3 +179,52 @@ fn every_ui_glyph_is_in_the_bundled_fonts() {
         "glyphs missing from the embedded fonts: {missing:?}"
     );
 }
+
+/// "Loading…", never "Loading...": what the app is still doing ends in the one ellipsis
+/// character, which reads as one mark and doesn't break across lines. Every source file of the
+/// app is read, so a new screen can't slip past a list.
+#[test]
+fn waiting_words_end_in_one_ellipsis_character() {
+    fn rust_files(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("source folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(root, &path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).expect("source file");
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                out.push((name, text));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&root, &root, &mut files);
+    let shared = xcr_multichain::UI_MESSAGE_SOURCES
+        .iter()
+        .map(|(name, src)| ((*name).to_owned(), (*src).to_owned()));
+    // Spelt out, so this test doesn't find itself.
+    let dots = ".".repeat(3);
+    let mut found = Vec::new();
+    for (name, src) in files.into_iter().chain(shared) {
+        for (n, line) in src.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            // Only text inside string literals.
+            if line
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .any(|t| t.contains(&dots))
+            {
+                found.push(format!("{name}:{}", n + 1));
+            }
+        }
+    }
+    assert!(found.is_empty(), "three dots for an ellipsis: {found:#?}");
+}
