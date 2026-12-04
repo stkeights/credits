@@ -169,8 +169,22 @@ fn vault_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut GrowUi) {
                         .line("Network fee (at most)", fee.format_display()),
                     );
                 }
-                if Button::secondary("Start a withdrawal")
+            });
+            // Taking money out is a different decision from putting it in, so it isn't beside
+            // the primary: it has its own row under a hairline, in the quieter tertiary style,
+            // so a slip on "Move into vault" can't start a withdrawal (Fitts's law; DESIGN.md
+            // §1.7 and §6, one primary per screen). It can be cancelled for 24 hours either way.
+            ui.add_space(space::SM);
+            kit::divider(ui, &th);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    TextRole::Subhead
+                        .text("Taking money out waits 24 hours.")
+                        .color(th.pal.text_muted),
+                );
+                if Button::tertiary("Start a withdrawal")
                     .icon(Icon::Pending)
+                    .compact()
                     .blocked(out_blocked)
                     .show(ui, &th)
                     .clicked()
@@ -197,7 +211,7 @@ fn vault_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut GrowUi) {
             });
             ui.add_space(space::XS);
             // What most people never need stays folded away, so the main path is the amount
-            // and two buttons (progressive disclosure, Nielsen 8).
+            // and the two actions (progressive disclosure, Nielsen 8).
             egui::CollapsingHeader::new("Details")
                 .id_salt("vault-details")
                 .show(ui, |ui| vault_details(ui, cx, st, amount));
@@ -363,5 +377,79 @@ fn earned_card(ui: &mut egui::Ui, cx: &mut Cx) {
     });
     if open {
         cx.go = Some(Target::screen(Screen::Mining));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    use super::{GrowUi, vault_card};
+    use crate::backend::{UiSnapshot, UserCommand};
+    use crate::kit;
+    use crate::shell::{Cx, Host, NoSecrets};
+
+    struct Scene {
+        ui: GrowUi,
+        snap: UiSnapshot,
+        tx: std::sync::mpsc::Sender<UserCommand>,
+        ready: bool,
+    }
+
+    /// "Start a withdrawal" is not beside "Move into vault": it is on its own row, a hairline
+    /// and more than a target gap below, so a slip on the deposit can't start a withdrawal.
+    #[test]
+    fn a_withdrawal_is_not_one_slip_from_a_deposit() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 900.0))
+            .build_state(
+                |ctx, s: &mut Scene| {
+                    if !s.ready {
+                        crate::theme_qr::install_fonts(ctx);
+                        s.ready = true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let host = Host {
+                        cmd_tx: &s.tx,
+                        app_dir: std::path::Path::new("."),
+                        secrets: &NoSecrets,
+                    };
+                    let mut cx = Cx {
+                        th: kit::theme(&xcr_ui::Palette::light()),
+                        snap: &s.snap,
+                        host: &host,
+                        go: None,
+                        ask_update: false,
+                    };
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| vault_card(ui, &mut cx, &mut s.ui));
+                },
+                Scene {
+                    ui: GrowUi::default(),
+                    snap: UiSnapshot::default(),
+                    tx,
+                    ready: false,
+                },
+            );
+        h.run();
+        h.run();
+        // With no amount yet, the deposit says what's missing and the withdrawal keeps its name.
+        let deposit = h
+            .get_by_label("Enter an amount")
+            .bounding_box()
+            .expect("drawn");
+        let withdraw = h
+            .get_by_label("Start a withdrawal")
+            .bounding_box()
+            .expect("drawn");
+        assert!(
+            withdraw.y0 >= deposit.y1 + 16.0,
+            "the withdrawal sits {} px under the deposit",
+            withdraw.y0 - deposit.y1
+        );
     }
 }
