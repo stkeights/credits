@@ -7,138 +7,18 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use xcr_cli::silent_sos::SOS_SETUP_REFUSED;
 use xcr_consensus::NetworkProfile;
-use xcr_sdk::{UnlockedSeed, ZeroizingSeed, encode_mnemonic_24};
+use xcr_sdk::encode_mnemonic_24;
 use xcr_types::Amount;
 
-use super::super::dispatch::{CommandCtx, handle_command};
 use super::super::shield::ShieldCommand;
+use super::super::test_app::{App, PASSWORD, PIN, in_decoy};
 use super::super::worker::Worker;
-use super::super::{
-    ActiveNetworkMode, SharedUiState, UiSnapshot, UserCommand, guards_test_lock, read_state,
-};
+use super::super::{ActiveNetworkMode, UserCommand, guards_test_lock};
 use super::{NETWORKS, SosCommand};
 use crate::safety_tab::SafetyCommand;
-
-const PASSWORD: &str = "correct horse battery";
-const PIN: &str = "258046";
-
-/// One app folder and the command thread's shared state.
-struct App {
-    dir: PathBuf,
-    state: SharedUiState,
-    unlocked: Arc<Mutex<Option<UnlockedSeed>>>,
-    bot: Arc<Mutex<Option<ZeroizingSeed>>>,
-    t_port: Arc<Mutex<Option<u16>>>,
-    m_port: Arc<Mutex<Option<u16>>>,
-}
-
-impl App {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("xcr-desk-sos-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self {
-            dir,
-            state: Arc::new(Mutex::new(Arc::new(UiSnapshot::default()))),
-            unlocked: Arc::new(Mutex::new(None)),
-            bot: Arc::new(Mutex::new(None)),
-            t_port: Arc::new(Mutex::new(None)),
-            m_port: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    fn run(&self, cmd: UserCommand) {
-        handle_command(
-            cmd,
-            &self.dir,
-            &self.state,
-            &self.unlocked,
-            &self.bot,
-            &self.t_port,
-            &self.m_port,
-        );
-    }
-
-    /// The last toast, cleared.
-    fn toast(&self) -> String {
-        let said = read_state(&self.state)
-            .toast
-            .clone()
-            .map(|(s, ..)| s)
-            .unwrap_or_default();
-        super::super::mutate_state(&self.state, |st| st.toast = None);
-        said
-    }
-
-    fn snap(&self) -> Arc<UiSnapshot> {
-        read_state(&self.state)
-    }
-
-    fn wallet(&self) -> PathBuf {
-        self.dir.join("wallet.dat")
-    }
-
-    /// Runs `f` with a command context as the command thread would make one now.
-    fn ctx<T>(&self, f: impl FnOnce(&CommandCtx<'_>) -> T) -> T {
-        let wallet = self.wallet();
-        let cache = self.dir.join("public_identity.hex");
-        let ctx = CommandCtx {
-            real_app_dir: &self.dir,
-            state: &self.state,
-            unlocked_seed: &self.unlocked,
-            bot_proxy_seed: &self.bot,
-            t_port: &self.t_port,
-            m_port: &self.m_port,
-            wallet_file: &wallet,
-            pubkey_cache_file: &cache,
-        };
-        f(&ctx)
-    }
-
-    /// Runs `f` with a worker as the command thread would make one now.
-    fn worker<T>(&self, f: impl FnOnce(&Worker<'_>) -> T) -> T {
-        let wallet = self.wallet();
-        let cache = self.dir.join("public_identity.hex");
-        let ctx = CommandCtx {
-            real_app_dir: &self.dir,
-            state: &self.state,
-            unlocked_seed: &self.unlocked,
-            bot_proxy_seed: &self.bot,
-            t_port: &self.t_port,
-            m_port: &self.m_port,
-            wallet_file: &wallet,
-            pubkey_cache_file: &cache,
-        };
-        f(&Worker::new(&ctx))
-    }
-
-    /// A new wallet with a duress PIN whose decoy is `decoy`, left locked.
-    fn with_duress_pin(name: &str, decoy: &[u8; 32]) -> Self {
-        let app = Self::new(name);
-        app.run(UserCommand::CreateOrSetupWallet {
-            password: Some(PASSWORD.into()),
-            recovery_words: None,
-        });
-        app.run(UserCommand::Safety(SafetyCommand::SetDuressPin {
-            password: PASSWORD.into(),
-            pin: PIN.into(),
-            decoy_words: encode_mnemonic_24(decoy),
-        }));
-        assert_eq!(app.toast(), "Duress PIN is on.");
-        app.run(UserCommand::LockWallet);
-        app
-    }
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 /// Every file under `dir` and its bytes.
 fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -155,11 +35,6 @@ fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     all
-}
-
-/// True while the duress PIN's decoy is open in `app` (its data goes to a throwaway folder).
-fn in_decoy(app: &App) -> bool {
-    crate::safety_tab::data_dir(&app.dir) != app.dir
 }
 
 fn covers(wallet: &Path) -> Vec<(PathBuf, u64)> {

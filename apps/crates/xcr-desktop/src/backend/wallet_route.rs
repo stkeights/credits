@@ -180,6 +180,32 @@ pub(crate) fn introduce_if_short(mode: ActiveNetworkMode) {
     }
 }
 
+/// Both networks' lists as they are now (practice, mainnet).
+pub(super) fn peer_books() -> [PeerBook; 2] {
+    [
+        book(ActiveNetworkMode::PracticeTestnet)
+            .lock()
+            .unwrap()
+            .clone(),
+        book(ActiveNetworkMode::MainnetLiveOrStandby)
+            .lock()
+            .unwrap()
+            .clone(),
+    ]
+}
+
+/// Puts both networks' lists back as [`peer_books`] gave them, and saves them.
+pub(super) fn put_back_peer_books(books: [PeerBook; 2]) {
+    let [practice, mainnet] = books;
+    for (mode, b) in [
+        (ActiveNetworkMode::PracticeTestnet, practice),
+        (ActiveNetworkMode::MainnetLiveOrStandby, mainnet),
+    ] {
+        b.save();
+        *book(mode).lock().unwrap() = b;
+    }
+}
+
 /// Adds a node the user typed to the list for `mode`.
 pub(crate) fn add_node_by_hand(mode: ActiveNetworkMode, addr: SocketAddr) {
     book(mode).lock().unwrap().add_by_hand(addr);

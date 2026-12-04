@@ -23,6 +23,26 @@ fn pick_ephemeral_port() -> u16 {
         .unwrap_or(19501)
 }
 
+/// The node each network's slot runs (practice, mainnet): its port and the key it earns for,
+/// from its start until its thread ends. What a decoy session keeps, to put the real wallet's
+/// nodes back as they were ([`super::app_wide`]).
+static RUNNING: Mutex<[Option<(u16, PublicKey)>; 2]> = Mutex::new([None, None]);
+
+/// The key each network's node earns for (practice, mainnet), while it runs.
+pub(super) fn running_rewards() -> [Option<PublicKey>; 2] {
+    RUNNING.lock().unwrap().map(|n| n.map(|(_, key)| key))
+}
+
+/// True while a node thread started on `port` has not ended.
+pub(super) fn node_alive(port: u16) -> bool {
+    RUNNING
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .any(|(p, _)| *p == port)
+}
+
 pub(super) fn ensure_node_running(
     app_dir: &Path,
     is_mainnet: bool,
@@ -45,6 +65,8 @@ pub(super) fn ensure_node_running(
     // A new node starts behind: wallet requests stay on the fallback until it has caught up.
     wallet_route::forget_port(port);
     *port_slot.lock().unwrap() = Some(port);
+    let net = usize::from(is_mainnet);
+    RUNNING.lock().unwrap()[net] = Some((port, reward_pubkey));
 
     let sub_dir = if is_mainnet {
         app_dir.join("mainnet-node")
@@ -82,6 +104,12 @@ pub(super) fn ensure_node_running(
         if *slot == Some(port) {
             *slot = None;
         }
+        drop(slot);
+        let mut running = RUNNING.lock().unwrap();
+        if running[net].is_some_and(|(p, _)| p == port) {
+            running[net] = None;
+        }
+        drop(running);
         wallet_route::forget_port(port);
     });
 }

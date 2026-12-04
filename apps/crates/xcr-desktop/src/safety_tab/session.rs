@@ -32,6 +32,8 @@ pub(super) struct SessionPin {
 pub(crate) struct RealView {
     pub(crate) mode: ActiveNetworkMode,
     pub(crate) settings: String,
+    /// The miner, the nodes and the node lists, which the decoy changes for the whole app.
+    pub(crate) app: crate::backend::AppWide,
 }
 
 /// An open decoy session: the app folder it stands in for, its throwaway folder, a duress PIN
@@ -97,6 +99,7 @@ pub(crate) fn begin_session(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32]
             view: RealView {
                 mode: st.active_mode,
                 settings: crate::backend::format_settings_body(st),
+                app: crate::backend::app_wide_now(),
             },
         });
     }

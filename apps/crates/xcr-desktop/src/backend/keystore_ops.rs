@@ -283,7 +283,7 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
     } = *ctx;
     *unlocked_seed.lock().unwrap() = None;
     *bot_proxy_seed.lock().unwrap() = None;
-    mutate_state(state, |st| {
+    let ended = mutate_state(state, |st| {
         st.shamir = Default::default();
         st.legacy.executor_card = None;
         st.exchange.spread_bot.enabled = false;
@@ -293,9 +293,10 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         st.presigned_later = Default::default();
         // Estate cards are kept in memory only, and never past a lock.
         st.estate = Default::default();
-        if let Some(real) = crate::safety_tab::end_session(real_app_dir, st) {
+        let ended = crate::safety_tab::end_session(real_app_dir, st);
+        if let Some(real) = &ended {
             // The decoy closed: show the real wallet's locked screen and data again.
-            restore_real_wallet_view(real_app_dir, pubkey_cache_file, st, &real);
+            restore_real_wallet_view(real_app_dir, pubkey_cache_file, st, real);
         }
         st.locked = true;
         set_toast(
@@ -303,5 +304,11 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
             "Wallet locked (background earning continues safely!).",
             true,
         );
+        ended
     });
+    // And the miner, the nodes and the node lists as the real wallet left them; outside the
+    // view's lock, as starting and stopping nodes takes a moment.
+    if let Some(real) = ended {
+        super::app_wide::put_back(real.app, real_app_dir, ctx.t_port, ctx.m_port);
+    }
 }

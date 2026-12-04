@@ -12,6 +12,8 @@ mod display;
 mod snapshot;
 
 // Startup and the worker threads.
+/// What a decoy session may change for the whole app, kept and put back at lock.
+mod app_wide;
 mod controller;
 mod dispatch;
 mod node_supervisor;
@@ -71,6 +73,8 @@ mod worker;
 
 #[cfg(test)]
 mod mask_tests;
+#[cfg(test)]
+mod test_app;
 
 /// Tests that open a decoy session, switch network or arm core's guards change process-wide
 /// state (the decoy session, core's network and armed wallet): they hold this while they run.
@@ -89,6 +93,7 @@ use xcr_consensus::{MAINNET_SEED_NODES as MAINNET_SEEDS, TESTNET_SEED_NODES as T
 /// practice network can't be replayed on mainnet.
 pub use xcr_sdk::UnlockedSeed;
 
+pub(crate) use app_wide::{AppWide, app_wide_now};
 pub use command::UserCommand;
 pub use controller::DesktopController;
 pub use display::{format_vault_remaining, mask_figures_in_line, vault_unlock_progress};
