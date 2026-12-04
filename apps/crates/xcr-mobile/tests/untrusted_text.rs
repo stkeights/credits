@@ -69,6 +69,9 @@ const PREFIXES: &[&str] = &[
     "xcrcentury1_",
     "xcrivk1_",
     "xcrfvk1_",
+    "xcrgroup1_",
+    "xcrgroupiou1_",
+    "xcrgroupsig1_",
     "FIAT:",
     "@",
     "$",
@@ -580,6 +583,43 @@ fn every_scannable_code_reader_survives_hostile_text() {
             }),
         ),
         ("QrCode::encode_str", reader(xcr_sdk::QrCode::encode_str)),
+        (
+            "Group::from_invite",
+            reader(xcr_sdk::group_tabs::Group::from_invite),
+        ),
+        (
+            "SignedExpense::from_code",
+            reader(xcr_sdk::group_tabs::SignedExpense::from_code),
+        ),
+        (
+            "Countersignature::from_code",
+            reader(xcr_sdk::group_tabs::Countersignature::from_code),
+        ),
+        (
+            "join_code_parts",
+            reader(xcr_sdk::group_tabs::join_code_parts),
+        ),
+        (
+            "milestones::parse_percent",
+            reader(|t| {
+                // A share is read exactly or not at all, and never as 100% or more.
+                if let Some(bps) = xcr_mobile::core::controller::milestones::parse_percent(t) {
+                    assert!((1..10_000).contains(&bps), "{t:?}");
+                }
+            }),
+        ),
+        (
+            "untrusted::shown",
+            reader(|t| {
+                // A name or memo from a code is one plain line of bounded length.
+                let s = xcr_mobile::core::untrusted::shown(t, 48);
+                assert!(s.chars().count() <= 49, "{t:?}");
+                assert!(
+                    !s.chars().any(|c| c.is_control() || c == '\u{202e}'),
+                    "{t:?}"
+                );
+            }),
+        ),
     ];
     for (name, read) in &readers {
         never_panics(name, &inputs, read);

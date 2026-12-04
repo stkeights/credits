@@ -68,6 +68,12 @@ const DEEPER: &[(&str, Setup)] = &[
     ("together-pledges", |a| {
         a.open_together(TogetherSection::Pledges)
     }),
+    ("together-split", |a| {
+        a.open_together(TogetherSection::Split)
+    }),
+    ("together-split-group", |a| {
+        a.open_split_group(xcr_types::Hash32([0x80; 32]))
+    }),
     ("together-burn", |a| a.open_together(TogetherSection::Burn)),
     ("together-polls", |a| {
         a.open_together(TogetherSection::Polls)

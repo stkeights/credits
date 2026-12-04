@@ -105,6 +105,12 @@ impl MobileApp {
         self.together.open(section);
     }
 
+    /// Opens one group under Together, Split, with its details showing.
+    pub fn open_split_group(&mut self, group: xcr_types::Hash32) {
+        self.open_together(TogetherSection::Split);
+        self.together.open_group(group);
+    }
+
     /// Opens the QR scanner, as Scan does. What it reads goes to Send.
     pub fn open_scanner(&mut self, ctx: &egui::Context) {
         if let Some(cam) = &self.camera {

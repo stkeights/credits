@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Group pledges.
+//! Group pledges: paid all at once, or in stages (the stages themselves are in
+//! [`super::staged`] and [`super::stages_form`]).
 
 use egui::{RichText, Ui};
 use xcr_cli::community::{GroupPledgeView, MAX_TITLE_BYTES, PledgeOutcome, parse_id};
+use xcr_cli::milestone_pledges::{MilestoneOutcome, MilestonePledgeView};
 use xcr_sdk::parse_decimal_xcr;
+use xcr_types::Amount;
 
-use super::{PasteField, State, copy_line, days_chip, paste_field, when, who};
+use super::{PasteField, State, copy_line, days_chip, paste_field, staged, stages_form, when, who};
+use crate::core::controller::milestones::{MilestoneCommand, percent};
 use crate::core::controller::together::{MAX_DAYS, TogetherCommand};
 use crate::core::{Command, Snapshot, fee};
 use crate::ui::Review;
@@ -47,10 +51,21 @@ pub(super) fn pledges(
         if let Some(p) = known {
             widgets::kv(ui, pal, &p.title, format!("{} of {}", p.pledged.format_display(), p.goal.format_display()));
         }
+        // A pledge paid in stages this phone follows: backed the same way, reviewed with its
+        // stages and the veto.
+        let in_stages = parse_id(&st.join_id, "id")
+            .ok()
+            .and_then(|id| snap.milestones.pledge(&id));
+        if let Some(p) = in_stages {
+            widgets::kv(ui, pal, &p.title, format!("{} of {}, paid in stages", p.pledged.format_display(), p.goal.format_display()));
+        }
         widgets::amount(ui, pal, "Amount", &mut st.join_amount, "XCR", None);
         let amount = parse_decimal_xcr(st.join_amount.trim()).filter(|a| !a.is_zero());
         let id = parse_id(&st.join_id, "id").ok();
-        let open = known.is_none_or(|p| p.outcome == PledgeOutcome::Open);
+        let open = known.is_none_or(|p| p.outcome == PledgeOutcome::Open)
+            && in_stages.is_none_or(|p| {
+                p.outcome == MilestoneOutcome::Open && now < p.deadline_unix
+            });
         let missing = if id.is_none() {
             Some("Enter a pledge ID")
         } else if !open {
@@ -60,7 +75,13 @@ pub(super) fn pledges(
         } else {
             None
         };
-        if widgets::primary(ui, pal, missing.unwrap_or("Pledge"), missing.is_none()).clicked()
+        let clicked =
+            widgets::primary(ui, pal, missing.unwrap_or("Pledge"), missing.is_none()).clicked();
+        if clicked
+            && let (Some(a), Some(p)) = (amount, in_stages)
+        {
+            review = Some(back_in_stages(snap, p, a, now));
+        } else if clicked
             && let (Some(a), Some(id)) = (amount, id)
         {
             let cmd = Command::Together(TogetherCommand::JoinPledge { id, amount: a });
@@ -102,8 +123,23 @@ pub(super) fn pledges(
             ui.label(RichText::new("Deadline").size(SUBHEAD).color(pal.text_muted));
             days_chip(ui, pal, "pledge_days", &mut st.pledge_days, &[7, 14, 30, 60, MAX_DAYS]);
         });
+        // All at once is the default; stages are one tap away for those who want them
+        // (progressive disclosure, and no option pre-chosen for the person).
+        widgets::label(ui, pal, "Pays out");
+        ui.horizontal(|ui| {
+            if widgets::chip(ui, pal, "All at once", !st.staged.in_stages).clicked() {
+                st.staged.in_stages = false;
+            }
+            if widgets::chip(ui, pal, "In stages", st.staged.in_stages).clicked() {
+                st.staged.in_stages = true;
+            }
+        });
+        let stages = st.staged.in_stages.then(|| {
+            stages_form::editor(ui, pal, &mut st.staged.stages, st.pledge_days, now)
+        });
         let title = st.pledge_title.trim().to_owned();
         let goal = parse_decimal_xcr(st.pledge_goal.trim()).filter(|a| !a.is_zero());
+        let stage_problem = stages.as_ref().and_then(|s| s.as_ref().err());
         let missing = if title.is_empty() {
             Some("Say what it's for")
         } else if title.len() > MAX_TITLE_BYTES {
@@ -113,10 +149,17 @@ pub(super) fn pledges(
         } else if goal.is_none() {
             Some("Enter a goal")
         } else {
-            None
+            stage_problem.map(String::as_str)
         };
-        if widgets::primary(ui, pal, missing.unwrap_or("Open the pledge"), missing.is_none())
-            .clicked()
+        let clicked =
+            widgets::primary(ui, pal, missing.unwrap_or("Open the pledge"), missing.is_none())
+                .clicked();
+        if clicked
+            && let (Some(g), Some(Ok(stages))) = (goal, stages)
+        {
+            review = Some(stages_form::review(title, &st.pledge_for, g, st.pledge_days, stages, now));
+        } else if clicked
+            && !st.staged.in_stages
             && let Some(g) = goal
         {
             let cmd = Command::Together(TogetherCommand::CreatePledge {
@@ -232,4 +275,33 @@ fn pledge_row(
         }
     });
     review
+}
+
+/// The review for backing a pledge paid in stages: the ordinary join, with the stages and the
+/// veto said plainly.
+fn back_in_stages(snap: &Snapshot, p: &MilestonePledgeView, amount: Amount, now: u64) -> Review {
+    let cmd = Command::Milestones(MilestoneCommand::Back { id: p.id, amount });
+    let stages = p
+        .tranches
+        .iter()
+        .map(|t| percent(t.share_bps))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let r = Review::new(
+        "You're backing a pledge paid in stages",
+        format!("Pledge {}", amount.format_display()),
+        cmd,
+    )
+    .hero(format!("−{}", amount.format_display()))
+    .line("Pledge", p.title.clone())
+    .line("So far", format!("{} of {}", snap.show(p.pledged), p.goal.format_display()))
+    .line("Deadline", when(p.deadline_unix, now))
+    .line("Paid out", format!("In {} stages: {stages}", p.tranches.len()))
+    .line("Network fee", fee().format_display())
+    .warn("Your money is held by the network. If the goal isn't reached by the deadline, it comes back to you. If it is, it's paid out in stages, and backers who pledged more than half of the pot can stop the stages not yet paid. You can't take it out early.");
+    if staged::funds_it(p, amount) {
+        r.warn("This reaches the goal, so the first stage is paid to the receiver straight away, and the pledge takes no more money.")
+    } else {
+        r
+    }
 }

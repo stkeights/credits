@@ -64,7 +64,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
                     Route::Together,
                     Icon::Together,
                     "Together",
-                    "Held payments, group pledges, burn receipts",
+                    "Held payments, pledges, split costs, burn receipts",
                 ),
                 (
                     Route::Ownership,

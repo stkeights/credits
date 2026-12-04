@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Together: hold a payment for someone, pool money towards a goal, burn with a public
-//! receipt, and (on networks whose rules allow them, never mainnet) advisory polls.
+//! Together: hold a payment for someone, pool money towards a goal (all at once or in stages),
+//! split shared costs with friends, burn with a public receipt, and (on networks whose rules
+//! allow them, never mainnet) advisory polls.
 //!
 //! Everything that signs goes through the review sheet (`docs/DESIGN.md`).
 
@@ -13,6 +14,8 @@ use xcr_types::Hash32;
 use super::Review;
 use super::theme::{CAPTION, Palette, SUBHEAD};
 use super::widgets;
+use crate::core::controller::group_tabs::GroupTabCommand;
+use crate::core::controller::milestones::MilestoneCommand;
 use crate::core::controller::together::TogetherCommand;
 use crate::core::{Command, Controller, Network, Snapshot, now_secs};
 
@@ -20,11 +23,16 @@ mod burn;
 mod held;
 mod pledges;
 mod polls;
+mod split;
+mod staged;
+mod stages_form;
 
 use burn::burn;
 use held::held;
 use pledges::pledges;
 use polls::polls;
+use split::split;
+use staged::staged;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 
@@ -33,6 +41,8 @@ pub enum Section {
     #[default]
     Held,
     Pledges,
+    /// Splitting shared costs with friends.
+    Split,
     Burn,
     Polls,
 }
@@ -46,6 +56,12 @@ pub enum PasteField {
     JoinId,
     Lookup,
     Delegate,
+    /// A group's invitation, to join it.
+    GroupInvite,
+    /// Codes other members sent: entries, agreements, rosters.
+    GroupCodes,
+    /// The ID of a pledge paid in stages, to follow it.
+    StagedLookup,
 }
 
 pub struct State {
@@ -73,6 +89,15 @@ pub struct State {
     last_refresh: Option<(Instant, Network)>,
     /// A Paste button was tapped; the runner fetches the clipboard for this field.
     pub paste: Option<PasteField>,
+    /// Splitting costs: the forms and what is open.
+    split: split::Form,
+    /// Pledges paid in stages: the stages being written and the ID to look up.
+    staged: staged::Form,
+    /// A Scan button was tapped: the app opens the camera, and a group code it reads comes back
+    /// here through [`State::accept_code`].
+    pub scan_requested: bool,
+    split_refresh: Option<(Instant, Network)>,
+    staged_refresh: Option<(Instant, Network)>,
 }
 
 impl Default for State {
@@ -101,6 +126,11 @@ impl Default for State {
             delegate: String::new(),
             last_refresh: None,
             paste: None,
+            split: Default::default(),
+            staged: Default::default(),
+            scan_requested: false,
+            split_refresh: None,
+            staged_refresh: None,
         }
     }
 }
@@ -108,6 +138,12 @@ impl Default for State {
 impl State {
     pub fn open(&mut self, section: Section) {
         self.section = section;
+    }
+
+    /// Shows one group's details under Split.
+    pub fn open_group(&mut self, group: Hash32) {
+        self.section = Section::Split;
+        self.split.open_group(group);
     }
 
     pub fn deliver_paste(&mut self, f: PasteField, text: &str) {
@@ -119,8 +155,32 @@ impl State {
             PasteField::JoinId => self.join_id = t,
             PasteField::Lookup => self.lookup = t,
             PasteField::Delegate => self.delegate = t,
+            PasteField::GroupInvite => self.split.invite = t,
+            PasteField::GroupCodes => self.split.take_codes(t),
+            PasteField::StagedLookup => self.staged.lookup = t,
         }
     }
+
+    /// Takes a scanned group code (an invitation, an entry, an agreement) to Split. Returns
+    /// true if it was one.
+    pub fn accept_code(&mut self, text: &str) -> bool {
+        if split::is_group_code(text) {
+            self.section = Section::Split;
+            self.split.take_codes(text.trim().to_owned());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Whether a refresh of one part is due: every [`REFRESH_EVERY`], and at once on another network.
+fn refresh_due(last: &mut Option<(Instant, Network)>, network: Network) -> bool {
+    let due = last.is_none_or(|(t, n)| t.elapsed() >= REFRESH_EVERY || n != network);
+    if due {
+        *last = Some((Instant::now(), network));
+    }
+    due
 }
 
 /// "in 3 days", "in 5 hours", "2 days ago".
@@ -213,6 +273,7 @@ pub fn show(
     let mut sections = vec![
         (Section::Held, "Held"),
         (Section::Pledges, "Pledges"),
+        (Section::Split, "Split"),
         (Section::Burn, "Burn"),
     ];
     if t.polls_allowed {
@@ -225,7 +286,19 @@ pub fn show(
     let now = now_secs();
     match st.section {
         Section::Held => held(ui, pal, snap, ctrl, st, now),
-        Section::Pledges => pledges(ui, pal, snap, st, now),
+        Section::Pledges => {
+            if refresh_due(&mut st.staged_refresh, snap.network) {
+                ctrl.send(Command::Milestones(MilestoneCommand::Refresh));
+            }
+            let all_at_once = pledges(ui, pal, snap, st, now);
+            staged(ui, pal, snap, ctrl, st, now).or(all_at_once)
+        }
+        Section::Split => {
+            if refresh_due(&mut st.split_refresh, snap.network) {
+                ctrl.send(Command::GroupTabs(GroupTabCommand::Refresh));
+            }
+            split(ui, pal, snap, ctrl, st)
+        }
         Section::Burn => burn(ui, pal, snap, ctrl, st),
         Section::Polls => polls(ui, pal, snap, st, now),
     }
@@ -248,5 +321,16 @@ mod tests {
         st.deliver_paste(PasteField::JoinId, "def");
         assert_eq!(st.claim, "abc");
         assert_eq!(st.join_id, "def");
+    }
+
+    #[test]
+    fn scanned_group_codes_open_split_and_others_pass_by() {
+        let mut st = State::default();
+        assert!(!st.accept_code("xcr1_abc"));
+        assert_eq!(st.section, Section::Held);
+        assert!(st.accept_code(" xcrgroupiou1_abc "));
+        assert_eq!(st.section, Section::Split);
+        st.deliver_paste(PasteField::StagedLookup, " 00ff ");
+        assert_eq!(st.staged.lookup, "00ff");
     }
 }

@@ -63,6 +63,7 @@ impl MobileApp {
         }
         if std::mem::take(&mut self.send.scan_requested)
             || std::mem::take(&mut self.external.scan_requested)
+            || std::mem::take(&mut self.together.scan_requested)
         {
             self.open_scanner(ctx);
         }
@@ -86,6 +87,9 @@ impl MobileApp {
                 self.open(Route::Family);
             } else if self.merchant.accept_code(&text) {
                 self.open(Route::Merchant);
+            } else if self.together.accept_code(&text) {
+                // A group's invitation or what its members send: Together, Split.
+                self.open(Route::Together);
             } else if self.external.accept_code(&text, &snap) {
                 // An address or payment request on another chain (Bitcoin, Ethereum, Solana...).
                 self.open(Route::OtherAssets);
@@ -115,6 +119,10 @@ impl MobileApp {
         if self.family.accept_code(&self.send.to) {
             self.send.to.clear();
             self.open(Route::Family);
+        }
+        if self.together.accept_code(&self.send.to) {
+            self.send.to.clear();
+            self.open(Route::Together);
         }
         if self.payments.section != payments::Section::Closed
             && self.route() != Some(Route::Payments)
