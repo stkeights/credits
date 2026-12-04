@@ -2,30 +2,65 @@
 
 # Credits Desktop (`xcr-desktop`)
 
-Native `#![forbid(unsafe_code)]` desktop wallet, built-in exchange, 24-hour Safety Vault, `wgpu` zero-knowledge prover, and one-click embedded background node for **Credits (`XCR`)** on Windows, macOS, and Linux.
+Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows, macOS and Linux. It includes:
 
-## Ecosystem Architecture
+- the wallet: send, receive and request XCR and tokens, with a review step before anything is signed;
+- the built-in exchange: swaps, limit orders, cross-chain atomic swaps and peer-to-peer cash trades;
+- the 24-hour Safety Vault and liquidity pools;
+- an embedded node that mines and proves in the background, with a `wgpu` compute prover;
+- Other assets, an optional wallet for Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP that is off until you turn it on;
+- a self-updater that installs only releases signed by the release authority.
 
-- **Protocol Core & Node (`0` external deps):** [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)
-- **Shared Design System & Mobile Engine:** [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui)
-- **Credits Desktop (this repo):** [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop)
-- **Credits for iPhone & iPad:** [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios)
-- **Credits for Android:** [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android)
-- **Merchant POS & Web Gateway:** [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway)
-- **Websites & Brand Kit:** [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web)
+The application forbids `unsafe` code. Its source is on the `main` branch. The `desktop-binaries` branch holds only the signed update manifest that installed apps read; if GitHub shows you that branch, switch to `main`.
 
-## Running, Building & Security Notes
+## Install
 
-- **Dependency Pins:** `crates/xcr-desktop/Cargo.toml` pins both `core-X.Y.Z` ([`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)) and `ui-X.Y.Z` ([`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui)), and `BUILD_NUMBER` tracks the sequential desktop build embedded into `FULL_VERSION`. Use `cargo fetch` when bumping git tags so `Cargo.lock` updates cleanly.
-- **Local Security (`0.5.1+`):** Master seeds, per-network `keys_seed`s, mnemonic export buffers, and spread-bot proxy seeds are wiped on drop via `ZeroizingSeed`; embedded background-node shutdown authenticates over loopback via `<data_dir>/admin.cookie` (`NodeRpcRequest::WithAdminToken`); Esplora UTXO checks enforce `--proto =https --tlsv1.2`; and desktop self-updates verify classical Curve25519 Schnorr + V3 post-quantum `HybridSchnorr25519MlDsa65` signatures (`XCR_UPDATE_V1`).
-- **Rolling Updates (Tier 2):** Desktop updates ship independently via signed `XCR_UPDATE_V1` manifests without resetting `.xcr-data` or requiring network-wide coordination. An app installs an update only if the manifest carries both release-authority signatures, its build number is higher than the app's own, and the download's SHA-256 is the one the manifest signs.
-- **Releases:** Pushing the tag `desktop-<major>.<minor>.<BUILD_NUMBER>` runs `.github/workflows/release.yml`, which builds Windows, macOS and Linux binaries from the tagged commit, attests their build provenance (`gh attestation verify <file> --repo xcr-org/xcr-desktop`), and stages a draft GitHub Release with the binaries, `SHA256SUMS.txt` and installers fixed to that tag. `scripts/publish-desktop-release.ps1 -ReleaseTag <tag>` then checks those files, signs `desktop-update.manifest` with the offline release keys, publishes the release, and commits the manifest (no binaries) to the `desktop-binaries` branch that installed apps poll. `scripts/install-desktop.sh` / `scripts/install-desktop.ps1` install one named release and verify it first.
+Each release has its own installer, which installs that release and no other. Replace `<tag>` with a tag from the [releases page](https://github.com/xcr-org/xcr-desktop/releases), for example `desktop-0.5.204`.
+
+**Windows (64-bit x86):**
 
 ```powershell
-# Launch Credits Desktop from source
+irm https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.ps1 | iex
+```
+
+**macOS (Apple Silicon or Intel) and Linux (x86-64):**
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.sh | bash
+```
+
+What the installers check before they install anything:
+
+- The download's SHA-256 matches `SHA256SUMS.txt` from the same release.
+- On Windows, the SHA-256 and build number also match the signed `desktop-update.manifest`. If `xcr-cli` is installed, the installer verifies the release authority's signatures on that manifest.
+- If the GitHub CLI is installed and signed in, the installer verifies the binary's build-provenance attestation. To make this check mandatory, pass `-RequireAttestation` (PowerShell, when you run a downloaded copy of the script) or set `XCR_REQUIRE_ATTESTATION=1` (shell).
+
+The Windows installer puts `xcr-desktop.exe` in `%LOCALAPPDATA%\Programs\Credits` and adds Desktop and Start Menu shortcuts. The shell installer puts `xcr-desktop` in `~/.local/bin`, or in `XCR_INSTALL_DIR` if you set it.
+
+The copies of the installers in `scripts/` carry no release tag. They need one from you (`-ReleaseTag <tag>` or `XCR_DESKTOP_TAG=<tag>`). Without a tag, `scripts\install-desktop.ps1` run from a checkout installs your own build of the source.
+
+## Build from source
+
+You need Rust 1.88 or later. On Linux, also install the GUI headers: `pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev`.
+
+```bash
+# Run Credits Desktop
 cargo run --release -p xcr-desktop
 
-# Verify formatting, zero Clippy warnings, and all 73+ unit/UI tests
+# Open on a particular screen (home, activity, pay, trade, grow, other-assets, together,
+# ownership, mining, node, security, settings, advanced)
+cargo run --release -p xcr-desktop -- --tab pay
+
+# Print the version and build number
+cargo run --release -p xcr-desktop -- --version
+```
+
+The app keeps its data in `%APPDATA%\Credits` on Windows, `~/Library/Application Support/Credits` on macOS and `~/.credits-desktop` on Linux.
+
+## Develop
+
+```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -34,6 +69,56 @@ cargo test --workspace
 cargo deny check advisories bans sources
 ```
 
-## License
+`.github/workflows/ci.yml` runs these checks on Linux, Windows and macOS.
 
-Licensed under **Apache-2.0** ([`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md)); brand usage is governed by [`TRADEMARK.md`](TRADEMARK.md).
+- **Dependency pins:** `crates/xcr-desktop/Cargo.toml` pins [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) by a `core-X.Y.Z` tag and [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) by a `ui-X.Y.Z` tag. After you change a tag, run `cargo fetch` so that `Cargo.lock` follows.
+- **Build number:** `BUILD_NUMBER` is the sequential desktop build. It is compiled into the version that the app shows, and the updater compares it with the build number of a release.
+
+## Updates and security
+
+- **Signed updates:** the app reads `desktop-update.manifest` (`XCR_UPDATE_V1`) and installs an update only if the manifest carries a valid classical signature and a valid quantum-safe signature from the release keys compiled into the app, its build number is higher than the app's own, and the download's SHA-256 is the one that the manifest signs. The app verifies the staged file again immediately before it replaces itself.
+- **Platforms:** `scripts/publish-desktop-release.ps1` signs the manifest for the Windows binary, so in-app updates currently reach Windows. On macOS and Linux, run the installer of the newer release.
+- **Independent updates:** a desktop release does not reset your data and does not need network-wide coordination. A manifest can name an epoch by which the release must be installed, and the app then shows "Required before epoch N" beside the update.
+- **Secrets in memory:** seeds and recovery-phrase buffers are held in `ZeroizingSeed` and wiped when dropped.
+- **Embedded node:** the app stops its background node with the node's authenticated local shutdown request (`xcr_cli::cli_shutdown_daemon`).
+- **Network transport:** downloads made through the system `curl` (updates, and the Bitcoin checks for atomic swaps) are restricted to HTTPS with TLS 1.2 or later. Other assets uses `rustls`. `deny.toml` bans OpenSSL from the dependency tree.
+
+## Release
+
+Release binaries are built by CI, never on a developer machine. The signing keys are never in CI.
+
+1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
+2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows, macOS (Apple Silicon and Intel) and Linux binaries from the tagged commit with `--locked`, attests their build provenance, and stages a **draft** GitHub Release with the binaries, `SHA256SUMS.txt` and the two installers fixed to that tag.
+3. On the machine that holds the offline release keys, run `scripts\publish-desktop-release.ps1 -ReleaseTag <tag>`. The script:
+   1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations;
+   2. signs `desktop-update.manifest` and verifies it the way an installed app does (`xcr-cli release-verify`);
+   3. attaches the manifest to the release and publishes it;
+   4. commits the manifest, and no binary, to the `desktop-binaries` branch of this repository and of `xcr-org/xcr-core`, which is where installed apps look for it.
+
+To verify a downloaded binary yourself:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify <file> --repo xcr-org/xcr-desktop
+xcr-cli release-verify desktop-update.manifest xcr-desktop-windows-x86_64.exe
+```
+
+## Documentation
+
+- [`docs/DESIGN.md`](docs/DESIGN.md): the design system that the apps and websites share. The master copy is in [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md).
+
+## Related repositories
+
+| Repository | Contents |
+| :--- | :--- |
+| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Core protocol, node (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`) and protocol specifications |
+| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, practice-network explorer feed and the EVM atomic-swap contract |
+| [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and multi-chain wallet library (`xcr-multichain`) |
+| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) (this repository) | Credits Desktop (`xcr-desktop`) for Windows, macOS and Linux, and its signed update manifests |
+| [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`) |
+| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`) |
+| [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
+
+## Licence
+
+Licensed under **Apache-2.0**. See [`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md). Use of the brand is governed by [`TRADEMARK.md`](TRADEMARK.md).
