@@ -166,6 +166,16 @@ const DEEPER: &[(&str, Setup)] = &[
     }),
     ("merchant-tills", |a| a.open_merchant(MerchantScreen::Tills)),
     ("merchant-till-refund", |a| a.open_till_refund()),
+    ("merchant-warranties", |a| {
+        a.open_merchant(MerchantScreen::Warranties)
+    }),
+    ("merchant-warranty-form", |a| {
+        a.open_warranty_form("@maya.xcr", "Coffee grinder CG-1", "Parts and labour")
+    }),
+    ("warranties", |a| a.open_warranties(None)),
+    ("warranties-card", |a| {
+        a.open_warranties(Some(xcr_types::Hash32([0xa1; 32])))
+    }),
     ("connectivity", |a| a.open(Route::Connectivity)),
     ("settings", |a| a.open(Route::Settings)),
     ("settings-your-computer", |a| a.open_home_node()),

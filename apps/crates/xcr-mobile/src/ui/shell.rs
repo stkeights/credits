@@ -181,6 +181,9 @@ impl MobileApp {
             } else if self.lightning.accept_code(&text) {
                 // A code from someone paying a Lightning invoice through you: Pay, Lightning.
                 self.open(Route::Lightning);
+            } else if self.warranties.accept_code(&text) {
+                // A warranty card: You, Warranties, to keep it or check it.
+                self.open(Route::Warranties);
             } else if crate::core::pay_link::is_web_link(&text) {
                 // The website's payment link (a tag's QR code), read as if the camera app had
                 // opened it.
@@ -224,6 +227,10 @@ impl MobileApp {
         if self.lightning.accept_code(&self.send.to) {
             self.send.to.clear();
             self.open(Route::Lightning);
+        }
+        if self.warranties.accept_code(&self.send.to) {
+            self.send.to.clear();
+            self.open(Route::Warranties);
         }
         // A Lightning invoice scanned or pasted in Other assets opens Pay, Lightning invoices.
         if let Some(invoice) = self.external.take_lightning() {
@@ -500,6 +507,9 @@ impl MobileApp {
                 super::tax::show(ui, pal, snap, ctrl, &mut self.tax);
                 None
             }
+            Some(Route::Warranties) => {
+                super::warranty::show_held(ui, pal, snap, ctrl, &mut self.warranties)
+            }
         }
     }
 
@@ -527,6 +537,7 @@ impl MobileApp {
             Route::Lightning => "Lightning invoices",
             Route::OtherAssets => "Other assets",
             Route::TaxReport => "Tax report",
+            Route::Warranties => "Warranties",
         }
     }
 }

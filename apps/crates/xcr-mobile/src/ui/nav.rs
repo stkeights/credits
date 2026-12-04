@@ -139,6 +139,8 @@ pub enum Route {
     NeedsYou,
     /// A year's payments with prices, cost and gains, and the spreadsheet of them.
     TaxReport,
+    /// The warranty cards this wallet holds, and checking one (from You).
+    Warranties,
 }
 
 impl Route {
@@ -205,4 +207,6 @@ pub(super) enum PasteTo {
     HomeNode,
     /// An invoice, an address, a payer's code or a payment proof (Pay, Lightning invoices).
     Lightning(lightning::PasteField),
+    /// A warranty card to keep or check (You › Warranties).
+    Warranty,
 }

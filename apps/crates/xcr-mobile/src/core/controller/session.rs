@@ -143,6 +143,8 @@ impl Worker {
             st.home_node = Default::default();
             // Payments in come from the decrypted history; the next wallet reads its own.
             st.tills = Default::default();
+            // Warranty cards are per wallet: the next wallet reads its own book.
+            st.warranty = Default::default();
             // The Lightning payments are per wallet too.
             st.lightning = Default::default();
         });

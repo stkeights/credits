@@ -82,6 +82,8 @@ mod tills;
 mod together;
 mod trade;
 mod wallet_move;
+/// Warranty cards: issued in the merchant tools, held and checked under You.
+mod warranty;
 mod widgets;
 mod you;
 
@@ -138,6 +140,8 @@ pub struct MobileApp {
     tax: tax::State,
     home_node: home_node::State,
     lightning: lightning::State,
+    /// The warranty cards this wallet holds, and checking one (You › Warranties).
+    warranties: warranty::HeldState,
     /// A payment link opened from outside the app, waiting for the wallet to be unlocked.
     held_link: Option<crate::links::Incoming>,
     /// The last toast seen, so each one gives one haptic.
@@ -181,6 +185,7 @@ impl MobileApp {
             tax: Default::default(),
             home_node: Default::default(),
             lightning: Default::default(),
+            warranties: Default::default(),
             held_link: None,
             toast_seen: None,
             haptic: None,

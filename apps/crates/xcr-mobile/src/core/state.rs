@@ -178,6 +178,8 @@ pub struct Snapshot {
     pub merchant: xcr_cli::merchant::MerchantView,
     /// Tills: this device's name and number, and the payments that came in.
     pub tills: super::tills::TillsView,
+    /// Warranty cards this wallet holds and issued, and the last one checked.
+    pub warranty: super::warranty::WarrantyView,
     /// The Together screen: held payments, group pledges, burn receipts and polls.
     pub together: xcr_cli::community::CommunitySnapshot,
     /// Together, "Split": groups that share costs, their balances and codes to pass on.
@@ -260,6 +262,7 @@ impl Default for Snapshot {
             payments: Default::default(),
             merchant: Default::default(),
             tills: Default::default(),
+            warranty: Default::default(),
             together: Default::default(),
             group_tabs: Default::default(),
             milestones: Default::default(),

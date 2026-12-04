@@ -112,6 +112,12 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
                     "Family and recovery",
                     "Family pockets, people you look after, guardian key",
                 ),
+                (
+                    Route::Warranties,
+                    Icon::Deed,
+                    "Warranties",
+                    "Cards from shops: what's covered and until when",
+                ),
             ],
         );
     });

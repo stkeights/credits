@@ -102,6 +102,10 @@ impl MobileApp {
             self.paste_into = PasteTo::Lightning(f);
             return true;
         }
+        if self.warranties.paste.take().is_some() {
+            self.paste_into = PasteTo::Warranty;
+            return true;
+        }
         false
     }
 
@@ -119,6 +123,7 @@ impl MobileApp {
             PasteTo::Safety(f) => self.safety.deliver_paste(f, text),
             PasteTo::HomeNode => self.home_node.deliver_paste(text),
             PasteTo::Lightning(f) => self.lightning.deliver_paste(f, text),
+            PasteTo::Warranty => self.warranties.deliver_paste(text),
             PasteTo::External => {
                 let snap = self.ctrl.snapshot();
                 self.external.deliver_paste(text, &snap);

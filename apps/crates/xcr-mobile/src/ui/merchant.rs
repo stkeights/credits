@@ -63,6 +63,8 @@ pub enum Section {
     Reserves,
     /// Labelled requests, payments in and refunds from a till (`super::tills`).
     Tills,
+    /// Warranty cards this shop issues (`super::warranty`).
+    Warranties,
 }
 
 const SECTIONS: &[(Section, &str)] = &[
@@ -70,6 +72,7 @@ const SECTIONS: &[(Section, &str)] = &[
     (Section::Receipts, "Receipts"),
     (Section::Tills, "Tills"),
     (Section::Reserves, "Reserves"),
+    (Section::Warranties, "Warranties"),
 ];
 
 /// Which input a Paste button is filling.
@@ -80,6 +83,8 @@ pub enum PasteField {
     ReservesSource,
     ReservesEntry,
     TillRefundTo,
+    /// The customer, or a card a customer shows (`super::warranty`).
+    Warranty(super::warranty::PasteField),
 }
 
 #[derive(Default)]
@@ -105,6 +110,7 @@ pub struct State {
     reserves_balance: String,
     pub(super) paste: Option<PasteField>,
     pub(super) tills: super::tills::State,
+    pub(super) warranty: super::warranty::IssueState,
 }
 
 impl State {
@@ -137,6 +143,7 @@ impl State {
             PasteField::ReservesSource => self.reserves_source = t,
             PasteField::ReservesEntry => self.reserves_entry = t,
             PasteField::TillRefundTo => self.tills.deliver_paste(&t),
+            PasteField::Warranty(f) => self.warranty.deliver_paste(f, &t),
         }
     }
 }
@@ -178,10 +185,16 @@ pub fn show(
             Section::Receipts => review = receipts(ui, pal, snap, ctrl, st),
             Section::Reserves => reserves(ui, pal, snap, ctrl, st),
             Section::Tills => review = super::tills::show(ui, pal, snap, ctrl, &mut st.tills),
+            Section::Warranties => {
+                review = super::warranty::issue(ui, pal, snap, ctrl, &mut st.warranty);
+            }
         }
     });
     if std::mem::take(&mut st.tills.paste) {
         st.paste = Some(PasteField::TillRefundTo);
+    }
+    if let Some(f) = st.warranty.paste.take() {
+        st.paste = Some(PasteField::Warranty(f));
     }
     if std::mem::take(&mut st.tills.go_receipts) {
         st.section = Section::Receipts;

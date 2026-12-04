@@ -40,6 +40,7 @@ use xcr_types::{Amount, Hash32};
 use super::home_node::HomeNodeCommand;
 use super::lightning::LightningCommand;
 use super::tills::TillsCommand;
+use super::warranty::WarrantyCommand;
 use super::{
     cancellable, cash_links, group_tabs, metered, milestones, presigned_later, safety, together,
     trade_keys,
@@ -209,6 +210,9 @@ pub enum Command {
     /// Tills: this device's name and number, and refunds from a till. A refund comes here
     /// only after a review.
     Tills(TillsCommand),
+    /// Warranty cards: issuing one as a deed (only from the review sheet), keeping and
+    /// checking a card's text, and the shop's void note.
+    Warranty(WarrantyCommand),
 
     /// Held payments, group pledges, burn receipts and polls.
     Together(together::TogetherCommand),

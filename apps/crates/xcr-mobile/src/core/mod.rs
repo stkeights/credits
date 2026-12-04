@@ -56,6 +56,8 @@ pub mod storage;
 /// Tills: labelled payment requests, and refunds on a device's own payment lane.
 pub mod tills;
 pub mod untrusted;
+/// Warranty cards: a shop's warranty for a sale, carried by a deed the customer holds.
+pub mod warranty;
 
 pub use controller::{Command, Controller};
 pub use market::{MarketAsset, MarketSnapshot, OrderRow, PoolView};

@@ -95,6 +95,8 @@ pub mod tills;
 pub mod together;
 /// Trading keys: orders for one token inside an owner-set price band.
 pub mod trade_keys;
+/// Warranty cards issued as deeds, kept, checked and voided.
+pub mod warranty;
 // Receipts, refunds and reserves checks (`controller/merchant.rs`).
 mod merchant;
 mod trade_plans;

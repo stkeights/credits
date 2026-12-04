@@ -55,6 +55,8 @@ mod tax;
 mod tills;
 /// A group splitting costs and pledges paid in stages.
 mod together_more;
+/// Warranty cards held and issued.
+mod warranty;
 
 fn id(b: u8) -> Hash32 {
     Hash32([b; 32])
@@ -321,6 +323,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         estate: demo_estate(other),
         sos: demo_sos(other),
         tills: tills::demo_tills(me),
+        warranty: warranty::demo_warranties(me, super::net::Network::Testnet),
         ..Snapshot::default()
     }
 }
