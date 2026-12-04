@@ -36,7 +36,7 @@
 
 use eframe::egui;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Amount, BITS_PER_CREDIT, Hash32, MIN_BASE_FEE_BITS};
+use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_ui::TextRole;
 
 use crate::backend::{UiSnapshot, UserCommand};
@@ -380,9 +380,7 @@ pub(super) fn render_compact_depth_ladder(
             .on_hover_text("Use this price in a new order")
             .clicked()
         {
-            let w = o.price_bits_per_unit / BITS_PER_CREDIT;
-            let f = o.price_bits_per_unit % BITS_PER_CREDIT;
-            ex_ui.order_price_xcr_str = format!("{w}.{f:06}");
+            ex_ui.order_price_xcr_str = kit::input_amount(Amount::from_bits(o.price_bits_per_unit));
         }
     };
 

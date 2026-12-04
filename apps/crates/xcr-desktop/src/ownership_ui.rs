@@ -486,7 +486,7 @@ fn render_issue_deed(
             c[1].label("Title (up to 48 characters):");
             field(&mut c[1], &mut st.deed_title, "Row A, Seat 12");
         });
-        ui.label("What it stands for (only its fingerprint goes on-chain):");
+        ui.label("What it stands for (only its fingerprint goes on the network):");
         ui.add(
             egui::TextEdit::multiline(&mut st.deed_content)
                 .margin(egui::Margin::symmetric(8, 7))
@@ -552,7 +552,7 @@ fn render_endorsement_details(
         ui.label(RichText::new(status).color(if good { pal.success } else { pal.danger }));
         ui.label(RichText::new(format!("By {} about {}", who(&e.endorser, me), who(&e.subject, me))).small());
         ui.label(
-            RichText::new("Only a fingerprint of the claim is on-chain. Ask the person for their proof to see and check the claim.")
+            RichText::new("Only a fingerprint of the claim is on the network. Ask the person for their proof to see and check the claim.")
                 .small()
                 .color(pal.text_muted),
         );
@@ -572,7 +572,7 @@ fn render_endorsements_card(
     kit::card(ui, &kit::theme(pal), "Endorsements", |ui| {
         ui.label(
             RichText::new(
-                "A signed claim one person makes about another, such as \"passed our safety audit\". Only a fingerprint goes on-chain; the claim travels as a proof the person shows to whoever needs to check it.",
+                "A signed claim one person makes about another, such as \"passed our safety audit\". Only a fingerprint goes on the network; the claim travels as a proof the person shows to whoever needs to check it.",
             )
             .color(pal.text_muted),
         );

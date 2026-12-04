@@ -126,26 +126,32 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut TaxUi) {
         kit::note(ui, &cx.th, "Working out your report on this computer…");
         return;
     };
+    let left = |ui: &mut egui::Ui, (cx, st): &mut (&mut Cx, &mut TaxUi)| {
+        choices(ui, cx, st, &rep, this_year);
+        summary(ui, cx, &rep);
+        export(ui, cx, st, &rep);
+    };
+    let right = |ui: &mut egui::Ui, (cx, st): &mut (&mut Cx, &mut TaxUi)| {
+        if let Some(key) = st.editing.clone()
+            && let Some(r) = rep.row(&key)
+        {
+            editor(ui, cx, st, &rep, r);
+        }
+        payments(ui, cx, st, &rep);
+    };
     let mut both = (cx, st);
-    kit::split_ratio(
-        ui,
-        0.4,
-        &mut both,
-        |ui, (cx, st)| {
-            choices(ui, cx, st, &rep, this_year);
-            summary(ui, cx, &rep);
-            export(ui, cx, st, &rep);
-        },
-        |ui, (cx, st)| {
-            if let Some(key) = st.editing.clone()
-                && let Some(r) = rep.row(&key)
-            {
-                editor(ui, cx, st, &rep, r);
-            }
-            payments(ui, cx, st, &rep);
-        },
-    );
+    // The payments table has seven columns and needs about 700 px for a date and an amount to
+    // show whole; with less room beside the choices it goes under them instead.
+    if ui.available_width() >= SIDE_BY_SIDE {
+        kit::split_ratio(ui, 0.4, &mut both, left, right);
+    } else {
+        left(ui, &mut both);
+        right(ui, &mut both);
+    }
 }
+
+/// The content width from which the payments table sits beside the choices.
+const SIDE_BY_SIDE: f32 = 1180.0;
 
 /// Year, currency and method.
 fn choices(ui: &mut egui::Ui, cx: &mut Cx, st: &mut TaxUi, rep: &Report, this_year: i64) {
@@ -438,12 +444,13 @@ fn payments(ui: &mut egui::Ui, cx: &mut Cx, st: &mut TaxUi, rep: &Report) {
             );
         }
         let cols = [
-            Col::text("Date", 1.1),
-            Col::text("What", 1.6),
-            Col::num("Amount", 1.2),
+            // Wide enough at 1024 px for a whole date and an amount in the thousands.
+            Col::text("Date", 1.4),
+            Col::text("What", 1.3),
+            Col::num("Amount", 1.4),
             Col {
                 sortable: false,
-                ..Col::text("Price per XCR", 1.6)
+                ..Col::text("Price per XCR", 1.4)
             },
             Col::num("Worth", 1.2),
             Col::num("Gain or loss", 1.2),

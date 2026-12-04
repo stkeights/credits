@@ -237,7 +237,9 @@ pub(super) fn legacy_split_card(
                     ui.add(
                         egui::TextEdit::singleline(&mut row.recipient)
                             .hint_text("@handle, private address or charity's xcr1_ address")
-                            .desired_width(ui.available_width().clamp(160.0, 320.0)),
+                            // Room for the share, "%" and Remove after it, so the hint isn't
+                            // cut off at 1024 px.
+                            .desired_width((ui.available_width() - 200.0).clamp(160.0, 420.0)),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut row.percent)

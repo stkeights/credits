@@ -269,65 +269,68 @@ pub fn render(
         st.loaded_for = Some(here);
         send(cmd_tx, FamilyAction::Refresh);
     }
-    kit::card(ui, &kit::theme(pal), "Family pockets", |ui| {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Refresh").clicked() {
-                    send(cmd_tx, FamilyAction::Refresh);
-                }
-            });
-        });
-        muted(
-            ui,
-            pal,
-            "Give a child or teen their own key to spend from your wallet, up to a cap and until \
+    // Refresh is the card's header action, as on Deeds, not a row of its own.
+    let (_, refresh) = kit::card_with_action(
+        ui,
+        &kit::theme(pal),
+        "Family pockets",
+        "Refresh",
+        |ui| {
+            muted(
+                ui,
+                pal,
+                "Give a child or teen their own key to spend from your wallet, up to a cap and until \
              an end date. You see what they spend, approve anything bigger, and can change or \
              end it at any time. Their key stays on their phone.",
-        );
-        if let Some(p) = &snap.family.my_pocket {
-            my_pocket(ui, snap, pal, st, cmd_tx, p);
-        }
-        new_pocket_notice(ui, snap, pal, cmd_tx);
-        for p in &snap.family.children {
-            child_row(ui, snap, pal, st, p);
-        }
-        opened_ask(ui, snap, pal, cmd_tx);
-        ui.add_space(4.0);
-        egui::CollapsingHeader::new("Set up a pocket for a child")
-            .id_salt("family_set_up")
-            .show(ui, |ui| set_up_form(ui, snap, pal, st));
-        if !snap.family.children.is_empty() {
-            egui::CollapsingHeader::new("Approve a request from your child")
-                .id_salt("family_approve")
-                .show(ui, |ui| {
-                    muted(
-                        ui,
-                        pal,
-                        "Paste the request your child sent you (xcrfamilyask1_…).",
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut st.ask_in)
-                            .hint_text("xcrfamilyask1_…")
-                            .desired_width(ui.available_width() - 16.0),
-                    );
-                    let ok = st.ask_in.trim().starts_with("xcrfamilyask1_");
-                    if primary_button(ui, pal, "Open request", ok).clicked() {
-                        send(
-                            cmd_tx,
-                            FamilyAction::OpenAsk {
-                                code: st.ask_in.trim().to_owned(),
-                            },
+            );
+            if let Some(p) = &snap.family.my_pocket {
+                my_pocket(ui, snap, pal, st, cmd_tx, p);
+            }
+            new_pocket_notice(ui, snap, pal, cmd_tx);
+            for p in &snap.family.children {
+                child_row(ui, snap, pal, st, p);
+            }
+            opened_ask(ui, snap, pal, cmd_tx);
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("Set up a pocket for a child")
+                .id_salt("family_set_up")
+                .show(ui, |ui| set_up_form(ui, snap, pal, st));
+            if !snap.family.children.is_empty() {
+                egui::CollapsingHeader::new("Approve a request from your child")
+                    .id_salt("family_approve")
+                    .show(ui, |ui| {
+                        muted(
+                            ui,
+                            pal,
+                            "Paste the request your child sent you (xcrfamilyask1_…).",
                         );
-                        st.ask_in.clear();
-                    }
-                });
-        }
-        if snap.family.my_pocket.is_none() {
-            egui::CollapsingHeader::new("Join a parent's Family Pocket")
-                .id_salt("family_join")
-                .show(ui, |ui| join_form(ui, snap, pal, st, cmd_tx));
-        }
-    });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.ask_in)
+                                .hint_text("xcrfamilyask1_…")
+                                .desired_width(ui.available_width() - 16.0),
+                        );
+                        let ok = st.ask_in.trim().starts_with("xcrfamilyask1_");
+                        if primary_button(ui, pal, "Open request", ok).clicked() {
+                            send(
+                                cmd_tx,
+                                FamilyAction::OpenAsk {
+                                    code: st.ask_in.trim().to_owned(),
+                                },
+                            );
+                            st.ask_in.clear();
+                        }
+                    });
+            }
+            if snap.family.my_pocket.is_none() {
+                egui::CollapsingHeader::new("Join a parent's Family Pocket")
+                    .id_salt("family_join")
+                    .show(ui, |ui| join_form(ui, snap, pal, st, cmd_tx));
+            }
+        },
+    );
+    if refresh {
+        send(cmd_tx, FamilyAction::Refresh);
+    }
 }
 
 fn new_pocket_notice(
@@ -873,32 +876,40 @@ pub fn render_guardian(
         let _ = cmd_tx.send(UserCommand::Guardian(GuardianAction::Refresh));
     }
     let g = &snap.guardian;
-    kit::card(ui, &kit::theme(pal), "Vault guardian key", |ui| {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Refresh").clicked() {
-                    let _ = cmd_tx.send(UserCommand::Guardian(GuardianAction::Refresh));
-                }
-            });
-        });
-        muted(
-            ui,
-            pal,
-            "A quantum-safe key that signs vault recoveries. Each of its 1,024 signatures is used \
+    // Refresh is the card's header action, as on Deeds: a row of its own left a blank line
+    // above the text with a small button on the right.
+    let (_, refresh) = kit::card_with_action(
+        ui,
+        &kit::theme(pal),
+        "Vault guardian key",
+        "Refresh",
+        |ui| {
+            muted(
+                ui,
+                pal,
+                "A quantum-safe key that signs vault recoveries. Each of its 1,024 signatures is used \
              once, so this device keeps count. A wallet restored from its 24 words registers a \
              fresh one instead.",
-        );
-        let (text, warn) = guardian_status_text(g.status);
-        ui.add(
-            egui::Label::new(RichText::new(text).color(if warn { pal.warning } else { pal.text }))
+            );
+            let (text, warn) = guardian_status_text(g.status);
+            ui.add(
+                egui::Label::new(RichText::new(text).color(if warn {
+                    pal.warning
+                } else {
+                    pal.text
+                }))
                 .wrap(),
-        );
-        if g.status.can_register()
-            && primary_button(ui, pal, "Register a fresh guardian key", true).clicked()
-        {
-            review::request(ui.ctx(), guardian_review(snap, g.record.as_ref()));
-        }
-    });
+            );
+            if g.status.can_register()
+                && primary_button(ui, pal, "Register a fresh guardian key", true).clicked()
+            {
+                review::request(ui.ctx(), guardian_review(snap, g.record.as_ref()));
+            }
+        },
+    );
+    if refresh {
+        let _ = cmd_tx.send(UserCommand::Guardian(GuardianAction::Refresh));
+    }
 }
 
 /// What the card says for `status`, and whether it's a warning.

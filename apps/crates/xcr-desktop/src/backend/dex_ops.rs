@@ -333,12 +333,12 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
                 let done = if is_remove {
                     format!(
-                        "Took {} pool shares out of the XCR / {ticker} pool. Your part of both sides is back in your wallet.",
+                        "Took {} pool shares out of the {ticker} pool. Your part of both sides is back in your wallet.",
                         xcr_types::group_thousands(units_or_lp)
                     )
                 } else {
                     format!(
-                        "Put {} and {} {ticker} into the XCR / {ticker} pool.",
+                        "Put {} and {} {ticker} into the {ticker} pool.",
                         xcr_amt.format_display(),
                         xcr_types::group_thousands(units_or_lp)
                     )

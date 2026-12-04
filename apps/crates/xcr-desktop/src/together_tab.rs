@@ -846,7 +846,7 @@ fn burn_card(
         kit::para(
             ui,
             &kit::theme(pal),
-            "Destroy XCR or some of a token's supply for good, with a public memo. You get a receipt anyone can check against the chain.",
+            "Destroy XCR or some of a token's supply for good, with a public memo. You get a receipt anyone can check against the network.",
         );
         ui.add_space(xcr_ui::space::XS);
         let mut burn = |ui: &mut egui::Ui| {

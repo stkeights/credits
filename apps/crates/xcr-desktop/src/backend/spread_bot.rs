@@ -74,7 +74,7 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
             mutate_state(state, |st| {
                 set_toast(
                     st,
-                    "Unlock wallet once to bind or revoke your on-chain trade-only key.",
+                    "Unlock your wallet to set up or remove the bot's trading key.",
                     false,
                 );
             });

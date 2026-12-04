@@ -237,7 +237,7 @@ fn pay_with_receipt_card(
     kit::card(ui, &kit::theme(pal), "Pay with a receipt", |ui| {
         ui.label(
             RichText::new(
-                "Your wallet hands the shop or exchange an encrypted receipt, never on chain. It \
+                "Your wallet hands the shop or exchange an encrypted receipt, never on the network. It \
                  can carry a one-time return address, so they can refund you without learning \
                  an address you use again, and the travel-rule details exchanges must collect.",
             )
@@ -420,7 +420,7 @@ fn pay_form(
                         d.beneficiary_vasp.clone()
                     },
                 )
-                .warn("Your name and details go only to this exchange, inside the encrypted receipt. They're never put on chain.");
+                .warn("Your name and details go only to this exchange, inside the encrypted receipt. They're never put on the network.");
         }
         review::request(
             ui.ctx(),

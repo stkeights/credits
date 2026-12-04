@@ -82,7 +82,7 @@ impl Default for ExchangeUiState {
             swap_slippage_bps: 100, // 1.00%
             order_is_sell: false,
             order_units_str: String::from("10"),
-            order_price_xcr_str: String::from("0.500000"),
+            order_price_xcr_str: String::from("0.50"),
             order_ioc: false,
             amm_xcr_str: String::from("5.00"),
             amm_units_str: String::from("10"),

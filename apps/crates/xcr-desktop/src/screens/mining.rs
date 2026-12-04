@@ -166,7 +166,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                         &th,
                         Tone::Success,
                         Icon::Pending,
-                        &format!("Within a minute, at the end of epoch {}", snap.epoch),
+                        &format!(
+                            "Within a minute, at the end of epoch {}",
+                            kit::count(snap.epoch)
+                        ),
                     );
                 } else {
                     kit::status_line(ui, &th, Tone::Neutral, Icon::Pending, "Earning is paused");

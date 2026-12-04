@@ -163,7 +163,7 @@ pub(super) fn render_orderbook_entry_card(
         ui.add(
             egui::TextEdit::singleline(&mut ex_ui.order_price_xcr_str)
                 .margin(egui::Margin::symmetric(8, 7))
-                .hint_text("0.500000")
+                .hint_text("0.50")
                 .desired_width(ui.available_width() - 16.0),
         );
 

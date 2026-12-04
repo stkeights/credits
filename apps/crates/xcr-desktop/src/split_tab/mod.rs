@@ -388,13 +388,17 @@ fn start_or_join(ui: &mut egui::Ui, cx: &Cx, st: &mut SplitUi) {
                 &mut st.invite,
                 "Starts with xcrgroup1_",
             );
-            field(
-                ui,
-                cx,
-                "Your name in it",
-                &mut st.my_name,
-                "What the others call you",
-            );
+            // Its own id: "Start a group" shows a field with the same label above it when this
+            // is the first group, and two fields with one id share their state and focus.
+            ui.push_id("join_name", |ui| {
+                field(
+                    ui,
+                    cx,
+                    "Your name in it",
+                    &mut st.my_name,
+                    "What the others call you",
+                );
+            });
             let invite = st.invite.trim();
             let missing = if invite.is_empty() {
                 Some("Paste the invitation")
