@@ -563,6 +563,12 @@ pub const COMMANDS: &[Command] = &[
         Target::segment(Screen::Security, security::CHECKUP).card("Recovery phrase"),
     ),
     go(
+        "Change password",
+        "add set password passphrase unlock encrypt",
+        Icon::Lock,
+        Target::segment(Screen::Security, security::CHECKUP).card("Password"),
+    ),
+    go(
         "Scam shield",
         "co-pilot copilot hold new recipient cancel code trusted",
         Icon::Security,

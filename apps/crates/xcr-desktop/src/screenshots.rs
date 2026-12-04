@@ -500,6 +500,27 @@ fn the_next_payout_is_told_without_a_seconds_counter() {
     }
 }
 
+/// The checkup's "Password on this computer" step opens the card that adds one.
+#[test]
+fn the_password_step_opens_the_password_card() {
+    let mut h = harness(
+        Target::segment(Screen::Security, crate::nav::security::CHECKUP),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    h.state_mut().snap.encrypted_on_disk = false;
+    h.run();
+    h.query_all_by_label_contains("Password on this computer")
+        .next()
+        .expect("the step is in the checkup")
+        .click();
+    h.run();
+    assert_eq!(h.state().ui.screen, Screen::Security);
+    assert!(h.query_by_label("Add a password").is_some());
+}
+
 /// The Safety Vault is on Grow, once: its main path is an amount and two buttons in plain
 /// words, and who can cancel, the waiting time, the key names and a withdrawal elsewhere sit
 /// under Details. No part of Security and recovery has a second copy of it.
@@ -709,6 +730,7 @@ fn the_newer_features_are_found_by_search() {
         ("look after", "People I look after"),
         ("mainnet", "Move to mainnet when it opens"),
         ("checkup", "Security checkup"),
+        ("password", "Change password"),
     ] {
         assert!(
             COMMANDS

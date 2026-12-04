@@ -3,8 +3,8 @@
 //! Security and recovery (`docs/DESIGN.md` §7 and §9), in four parts:
 //!
 //! - **Checkup**: what is in place and what is left (`checkup.rs`), the recovery phrase and
-//!   checking the written copy, moving away from an outdated wallet, and every safeguard listed
-//!   by what it is for, one click from its card.
+//!   checking the written copy, the password on this computer (`password.rs`), moving away from
+//!   an outdated wallet, and every safeguard listed by what it is for, one click from its card.
 //! - **Everyday payments**: the scam shield and co-pilot, alerts, contacts with check words and
 //!   budgets.
 //! - **Savings and heirs**: the Legacy plan, estate cards, backup shares and the vault's quick
@@ -27,6 +27,7 @@ use crate::shell::Cx;
 use crate::wallet_move::{self, MoveUi};
 
 use super::checkup;
+use super::password::{self, PasswordForm};
 use super::phrase_check::PhraseCheck;
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ pub struct SecurityUi {
     /// Which part is open ([`SECURITY_SEGMENTS`]).
     pub segment: usize,
     check: PhraseCheck,
+    password: PasswordForm,
     pub move_ui: MoveUi,
     pub safety: crate::safety_tab::SafetyUi,
 }
@@ -45,6 +47,7 @@ impl SecurityUi {
     pub fn scrub_secrets(&mut self) {
         self.safety.scrub_secrets();
         self.check.scrub();
+        self.password.scrub();
         self.show_words = false;
     }
 }
@@ -222,6 +225,7 @@ pub fn show(
                 },
                 |ui, (cx, st)| phrase_card(ui, cx, st),
             );
+            password::card(ui, cx, &mut st.password);
             safeguards(ui, cx);
         }
     }

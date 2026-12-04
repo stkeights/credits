@@ -185,6 +185,11 @@ pub enum UserCommand {
     DismissWalletMove,
     /// The person picked every word of the recovery phrase check correctly.
     ConfirmPhraseChecked,
+    /// Adds a password to the open wallet (`current` is `None` when it has none) or changes it.
+    ChangeWalletPassword {
+        current: Option<String>,
+        new: String,
+    },
     /// Deeds, endorsements and the deposit filter.
     Ownership(ownership::OwnershipCommand),
     /// Group pledges, polls, burn receipts and held payments.

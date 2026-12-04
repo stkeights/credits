@@ -25,6 +25,7 @@ mod updates;
 
 // The wallet itself: its identity per network and its files.
 mod history;
+mod password_ops;
 mod persist;
 mod phrase_check;
 mod session;
@@ -79,6 +80,8 @@ mod checkup_decoy_tests;
 #[cfg(test)]
 mod mask_tests;
 #[cfg(test)]
+mod password_tests;
+#[cfg(test)]
 mod test_app;
 #[cfg(test)]
 mod tick_tests;
@@ -108,6 +111,7 @@ pub use display::{
     mask_figures_in_line, vault_unlock_progress,
 };
 pub(crate) use history::record_in_book;
+pub use password_ops::{MIN_PASSWORD_LEN, PasswordRefusal};
 pub(crate) use persist::format_settings_body;
 pub use rpc_pool::{PollerRpcPool, rpc_call_prefer_primary_pooled};
 pub use snapshot::{ActiveNetworkMode, CpuPowerMode, SharedUiState, UiSnapshot, Undo, WalletMove};

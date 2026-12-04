@@ -87,10 +87,10 @@ pub fn checkup(snap: &UiSnapshot, now: u64) -> Vec<CheckItem> {
             detail: pick(
                 snap.encrypted_on_disk,
                 "Needed to open the wallet and to spend",
-                "The wallet opens without one. Choose one when you next set up or restore it",
+                "The wallet opens without one. Add one here",
             ),
             icon: Icon::Lock,
-            fix: None,
+            fix: Some(checkup_page.card(super::password::TITLE)),
         },
         CheckItem {
             title: "Strong wallet keys",

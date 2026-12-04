@@ -15,6 +15,7 @@ pub mod needs_you;
 pub mod node;
 pub mod onboarding;
 pub mod ownership;
+pub mod password;
 pub mod pay;
 pub mod phrase_check;
 pub mod security;

@@ -127,6 +127,9 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         cmd @ C::ConfirmWalletMove => wallet_move_ops::handle_confirm_wallet_move(cmd, ctx),
         C::DismissWalletMove => wallet_move_ops::handle_dismiss_wallet_move(ctx),
         C::ConfirmPhraseChecked => super::phrase_check::confirm(ctx),
+        cmd @ C::ChangeWalletPassword { .. } => {
+            super::password_ops::handle_change_password(cmd, ctx)
+        }
 
         // Settings, updates, networks and nodes.
         C::SetDarkMode(dark) => settings_ops::set_dark_mode(dark, ctx),
