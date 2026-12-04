@@ -11,19 +11,23 @@ use xcr_ui::{
     space,
 };
 
-use crate::backend::{ActiveNetworkMode, format_countdown, format_vault_remaining};
+use crate::backend::{ActiveNetworkMode, format_vault_remaining};
 use crate::kit;
 use crate::nav::{Screen, Target};
 use crate::shell::Cx;
-use crate::updater::AutoUpdateStatus;
 use crate::wallet_tab::{estimated_total_portfolio_xcr, reserved_in_orders_and_escrows};
 
 use super::{event_line, number_and_unit};
 
 #[derive(Default)]
-pub struct HomeUi;
+pub struct HomeUi {
+    /// "Needs you" shows every prompt, not just the first few.
+    needs_all: bool,
+    /// The wallet and network whose prompts were last read ([`super::needs_you::refresh_once`]).
+    refreshed_for: Option<(xcr_types::Address, ActiveNetworkMode)>,
+}
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx, _st: &mut HomeUi) {
+pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut HomeUi) {
     let th = cx.th;
     let mut go = None;
     kit::page_header(ui, &th, "Home", Screen::Home.blurb(), |ui| {
@@ -42,6 +46,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, _st: &mut HomeUi) {
             go = Some(Target::segment(Screen::Trade, 0));
         }
     });
+    super::needs_you::refresh_once(cx, &mut st.refreshed_for);
+    // Someone this wallet guards sent an SOS: above everything else on Home.
+    super::needs_you::urgent(ui, cx);
     stat_tiles(ui, cx);
     ui.add_space(space::CARD_GAP);
     kit::split(
@@ -52,7 +59,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, _st: &mut HomeUi) {
             holdings_card(ui, cx);
         },
         |ui, cx| {
-            needs_you_card(ui, cx);
+            super::needs_you::card(ui, cx, &mut st.needs_all);
             market_card(ui, cx);
             earnings_card(ui, cx);
         },
@@ -287,120 +294,6 @@ fn holdings_card(ui: &mut egui::Ui, cx: &mut Cx) {
     }
 }
 
-/// Things that need the user, most urgent first. Empty when there's nothing: no nagging.
-fn needs_you_card(ui: &mut egui::Ui, cx: &mut Cx) {
-    let th = cx.th;
-    let snap = cx.snap;
-    let now = kit::now_unix();
-    let mut items: Vec<(Icon, Tone, String, String, Target)> = Vec::new();
-    if snap.legacy.pending_claim_epoch().is_some() {
-        items.push((
-            Icon::Warning,
-            Tone::Danger,
-            String::from("Legacy claim started on your wallet"),
-            String::from(
-                "Someone started a Legacy claim — open Security and recovery to cancel it immediately.",
-            ),
-            Target::screen(Screen::Security),
-        ));
-    }
-    if snap.seed_outdated {
-        items.push((
-            Icon::Warning,
-            Tone::Danger,
-            String::from("Move to a new wallet"),
-            String::from("This wallet was made by an older version and can be guessed."),
-            Target::screen(Screen::Security),
-        ));
-    }
-    if matches!(snap.update_status, AutoUpdateStatus::StagedReady { .. }) {
-        items.push((
-            Icon::Download,
-            Tone::Info,
-            String::from("Update ready"),
-            String::from("Restart Credits to finish updating."),
-            Target::screen(Screen::Settings),
-        ));
-    }
-    let take_back = snap
-        .together
-        .held
-        .iter()
-        .filter(|h| h.can_take_back(now))
-        .count();
-    if take_back > 0 {
-        items.push((
-            Icon::Held,
-            Tone::Warning,
-            format!(
-                "{take_back} held payment{} to take back",
-                if take_back == 1 { "" } else { "s" }
-            ),
-            String::from("Nobody claimed them in time."),
-            Target::screen(Screen::Together),
-        ));
-    }
-    let incoming = snap.cancellable.incoming_total();
-    if !incoming.is_zero() {
-        items.push((
-            Icon::Pending,
-            Tone::Info,
-            format!("{} on its way to you", snap.display_amount(incoming)),
-            String::from("The sender can still cancel it. It isn't yours yet."),
-            Target::segment(Screen::Pay, 0),
-        ));
-    }
-    if let Some(w) = snap.vault.pending.iter().min_by_key(|w| w.unlock_at_ms) {
-        items.push((
-            Icon::Vault,
-            Tone::Warning,
-            String::from("Vault withdrawal on its way"),
-            format!(
-                "{}: {}. Cancel it if you didn't start it.",
-                snap.display_amount(w.amount),
-                format_vault_remaining(w.unlock_at_ms)
-            ),
-            Target::segment(Screen::Grow, 0),
-        ));
-    }
-    if !snap.node_online {
-        items.push((
-            Icon::Offline,
-            Tone::Warning,
-            String::from("Not connected yet"),
-            String::from("Credits is looking for other computers on the network."),
-            Target::screen(Screen::Node),
-        ));
-    }
-    let mut go = None;
-    kit::card(ui, &th, "Needs you", |ui| {
-        if items.is_empty() {
-            kit::status_line(
-                ui,
-                &th,
-                Tone::Success,
-                Icon::Confirmed,
-                "Nothing needs you right now.",
-            );
-            return;
-        }
-        for (icon, tone, title, sub, target) in &items {
-            if ListRow::new(title)
-                .avatar(Avatar::Icon(*icon, *tone))
-                .subtitle(sub)
-                .chevron()
-                .show(ui, &th)
-                .clicked()
-            {
-                go = Some(*target);
-            }
-        }
-    });
-    if go.is_some() {
-        cx.go = go;
-    }
-}
-
 fn market_card(ui: &mut egui::Ui, cx: &mut Cx) {
     let th = cx.th;
     let snap = cx.snap;
@@ -471,12 +364,23 @@ fn earnings_card(ui: &mut egui::Ui, cx: &mut Cx) {
         }
         if snap.active_mode == ActiveNetworkMode::PracticeTestnet && !snap.mainnet_open {
             if snap.seconds_to_mainnet > 0 {
-                kit::kv(
-                    ui,
-                    &th,
-                    "Mainnet opens in",
-                    &format_countdown(snap.seconds_to_mainnet),
-                );
+                // In days or hours, not a seconds counter: Home is glanced at often, and a
+                // ticking clock on it reads as pressure to act when there is nothing to do.
+                // Node and Mining keep the exact countdown for those who look for it.
+                let now = kit::now_unix();
+                ui.scope(|ui| {
+                    kit::kv(
+                        ui,
+                        &th,
+                        "Mainnet opens",
+                        &crate::together_tab::when(
+                            now.saturating_add(snap.seconds_to_mainnet),
+                            now,
+                        ),
+                    );
+                })
+                .response
+                .on_hover_text(crate::backend::mainnet_opens_text(snap.seconds_to_mainnet));
             } else {
                 kit::kv(ui, &th, "Mainnet", "Not open yet");
             }

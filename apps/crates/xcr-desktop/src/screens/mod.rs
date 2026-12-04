@@ -11,6 +11,7 @@ pub mod external;
 pub mod grow;
 pub mod home;
 pub mod mining;
+pub mod needs_you;
 pub mod node;
 pub mod onboarding;
 pub mod ownership;

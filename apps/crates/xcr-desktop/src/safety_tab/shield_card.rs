@@ -140,7 +140,7 @@ pub fn urgent_banners(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme) {
     let asked = snap.shield.open_requests(kit::now_unix()).count();
     if asked > 0 {
         let _ = Banner::warning("Your co-pilot asks you to cancel a payment")
-            .message("It is under Scam shield, Payments the shield held. If anyone told you to make it, or to keep it secret, cancel it and call your co-pilot.")
+            .message("It is under Security and recovery, Everyday payments, Payments the shield held. If anyone told you to make it, or to keep it secret, cancel it and call your co-pilot.")
             .show(ui, th);
         ui.add_space(space::XS);
     }

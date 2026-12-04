@@ -638,6 +638,81 @@ fn the_newer_features_are_found_by_search() {
     );
 }
 
+/// Home's "Needs you" leads to where each thing is done, an SOS is at the very top, and
+/// "See all" shows every prompt in place.
+#[test]
+fn needs_you_leads_to_where_each_thing_is_done() {
+    use crate::backend::sos::AlertRow;
+    use xcr_sdk::silent_sos::{AlertState, SosReason};
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    h.query_all_by_label_contains("Vault withdrawal on its way")
+        .next()
+        .expect("the vault withdrawal is on Home")
+        .click();
+    h.run();
+    assert_eq!(h.state().ui.screen, Screen::Grow);
+    assert_eq!(h.state().ui.grow.segment, 0);
+
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    h.state_mut().snap.sos.alerts = vec![AlertRow {
+        name: String::from("Maya"),
+        reason: SosReason::VaultWithdrawal,
+        withdrawal_id: 1,
+        sent_unix: 1_700_000_000,
+        state: AlertState::Waiting,
+        waiting: None,
+    }];
+    h.state_mut().snap.seed_outdated = true;
+    h.run();
+    assert!(h.query_all_by_label_contains("SOS: Maya").next().is_some());
+    h.get_by_label("See what to do").click();
+    h.run();
+    assert_eq!(h.state().ui.screen, Screen::Security);
+    assert_eq!(h.state().ui.security.segment, crate::nav::security::FAMILY);
+
+    // More prompts than fit: "See all" shows them all, in place.
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    let snap = &mut h.state_mut().snap;
+    snap.seed_outdated = true;
+    snap.node_online = false;
+    if let Some(held) = snap.together.held.first_mut() {
+        held.record.expiry_unix = crate::kit::now_unix() - 60;
+    }
+    h.run();
+    let n = crate::screens::needs_you::prompts(&h.state().snap, crate::kit::now_unix()).len();
+    assert!(n > crate::screens::needs_you::ON_HOME, "{n}");
+    assert!(
+        h.query_all_by_label_contains("Not connected yet")
+            .next()
+            .is_none()
+    );
+    h.get_by_label(&format!("See all {n}")).click();
+    h.run();
+    assert!(
+        h.query_all_by_label_contains("Not connected yet")
+            .next()
+            .is_some()
+    );
+}
+
 /// (file name part, window size)
 const SIZES: [(&str, Vec2); 2] = [
     ("1440x900", Vec2::new(1440.0, 900.0)),
