@@ -2,7 +2,7 @@
 
 # Fonts embedded in the Credits apps
 
-`xcr-ui` compiles these into Credits Mobile and Credits Desktop (see `src/fonts.rs`). Both are under the SIL Open Font License 1.1; the licence texts sit next to the fonts, and `xcr_ui::BUNDLED_ASSETS` puts them in the apps' open-source notices.
+`xcr-ui` compiles these fonts into Credits Mobile and Credits Desktop (see `src/fonts.rs`). Both families are under the SIL Open Font License 1.1. The licence texts sit next to the fonts, and `xcr_ui::BUNDLED_ASSETS` puts them in the apps' open-source notices.
 
 | File | What it is | Licence |
 |---|---|---|
@@ -19,7 +19,7 @@ Only the digits `0`–`9` change. Inter's `tnum` feature also widens punctuation
 
 The family is renamed from "Inter" to "Credits Inter" (and "CreditsInter-…" in the PostScript name), as the OFL asks of a modified version. Inter declares no Reserved Font Name. Inter's copyright, licence, version and vendor records are kept unchanged.
 
-The weights the doc gives as 650 (Display, Title 1) use SemiBold (600), the nearest static weight: egui draws one weight per font file and doesn't read variable fonts' axes.
+The weights that `docs/DESIGN.md` gives as 650 (Display, Title 1) use SemiBold (600), the nearest static weight: egui draws one weight per font file and does not read a variable font's axes.
 
 ### How it was made
 
@@ -49,6 +49,10 @@ f6e12e0fa759cda2398d7ce81d7bc5179dfc05917574da07c462c7c3b5b09731  CreditsInter-S
 ## JetBrains Mono
 
 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) 2.304, `fonts/ttf/JetBrainsMono-Regular.ttf` from `JetBrainsMono-2.304.zip` on <https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304> (archive SHA-256 `6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf`), unmodified (SHA-256 `a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f`). `JetBrainsMono-OFL.txt` is the release's `OFL.txt`.
+
+## Icons
+
+The Phosphor icon fonts (regular and fill) come from the `egui-phosphor` crate, not from this folder. Their MIT licence text is `../icons/Phosphor-LICENSE.txt`, and it is listed in `xcr_ui::BUNDLED_ASSETS` too.
 
 ## Fallbacks
 

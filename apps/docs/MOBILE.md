@@ -1,51 +1,72 @@
 <p align="center"><img src="../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
-# Credits Mobile Engine (`xcr-mobile`)
+# Credits mobile engine (`xcr-mobile`)
 
-`crates/xcr-mobile` is the shared `#![forbid(unsafe_code)]` phone wallet engine and touch UI consumed by **[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios)** and **[`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android)**. It holds, sends, receives, trades, and invests XCR and native tokens as a multi-node post-quantum light client, signing everything locally on the phone.
+`crates/xcr-mobile` is the phone wallet shared by [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) and [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android): the light client, the background controller and every touch screen. It holds, sends, receives and trades XCR and tokens on Credits, and signs everything on the phone. Like the rest of this workspace, it forbids `unsafe` code.
 
-## Shared Screens & Wallet Capabilities
+This document describes the code on `main`. Each app repository pins a `ui-X.Y.Z` tag in its `Cargo.toml`, so an app has the screens of the tag it pins.
 
-A bottom bar with five labelled destinations ([`DESIGN.md`](DESIGN.md) §7–§8). Deeper screens push over them with Back, and the system Back gesture closes the scanner, then the review sheet, then the screen.
+## Screens
 
-| Tab | Features |
+The app has a bottom bar with five labelled destinations ([`DESIGN.md`](DESIGN.md) §7 and §8). Deeper screens push over them with Back. The system Back gesture closes the scanner, then the review sheet, then the screen.
+
+| Tab | What it holds |
 |---|---|
-| **Home** | Balance card (total, available vs. vault, hide-balance eye) with Send, Receive, Swap, and Scan; incoming cancellable funds shown separately as "On the way"; contextual action prompts (offline notice, recovery phrase backup, active cash trade, unlocking vault withdrawal, claimable held payment, practice coins); holdings priced at market; activity grouped by day |
-| **Pay** | **Send:** XCR or any held token via typed, pasted, or QR-scanned recipient; private (stealth) or public payments; `xcr:` payment links prefilling amount and note; saved contacts and spending envelopes; cancel window on public/`@handle` sends. **Receive:** QR code + grouped address for stealth (`xcrsid1_` / `xcrstealth2_`) or public Pocket; automatic stealth claiming. **More ways to pay:** fiat-denominated requests, pay buttons, pre-signed sends, sponsored fees, scoped keys, offline payments, merchant receipts & refunds, and `@handle` registration |
-| **Trade** | **Swap:** best-price routing across AMM pools and the limit order book, plus atomic multi-step bundles. **Orders:** live order book and open-order management. **Other coins:** cross-chain HTLC atomic swaps (Bitcoin, Lightning, Ethereum, USDT, USDC, Litecoin). **Cash:** 2-of-3 P2P escrow with seller bond |
-| **Grow** | Pool liquidity provision (0.30% swap fee) and 24-hour Safety Vault |
-| **You** | Together (held payments, group pledges, burn receipts, polls); Ownership (deeds, endorsements, deposit filter); Family & recovery (Family Pockets, vault guardian key); Security (biometric unlock, recovery phrase checkup, alerts, contacts, envelopes, duress PIN); Offline & connectivity; Settings (appearance, network, licences); Advanced (proof of reserves, tax export) |
+| **Home** | The balance card (total, available and in vault, hide-balance eye) with Send, Receive, Swap and Scan. Incoming funds that can still be cancelled are shown separately as "On the way". Prompts for things that need you: an offline notice, backing up the recovery phrase, an active cash trade, a vault withdrawal that is unlocking, a held payment you can claim, practice coins. Holdings priced at market, a row that opens Other assets, and recent activity grouped by day. |
+| **Pay** | **Send:** XCR or any held token to a typed, pasted or scanned recipient; private (stealth) or public payments; `xcr:` payment links that fill in the amount and note; saved contacts and spending envelopes; a cancel window on public and `@handle` sends. **Receive:** a QR code and grouped address for a private address or the public Pocket; private payments are claimed automatically. **More ways to pay:** limited keys, covered fees, pre-signed sends, pay buttons and requests priced in a local currency. Pay also holds offline payments, the merchant tools (receipts, refunds, exchange reserves) and `@handle` registration. |
+| **Trade** | **Swap:** best-price routing across liquidity pools and the limit order book, and bundles of several steps that settle together or not at all. **Orders:** the live order book and your open orders. **Other coins:** cross-chain atomic swaps with Bitcoin, Bitcoin Lightning, Ethereum, USDT (Ethereum), USDC (Base) and Litecoin. **Cash:** two-of-three peer-to-peer escrow with a seller bond. |
+| **Grow** | Pool liquidity (a share of the 0.30% swap fee) and the 24-hour Safety Vault. |
+| **You** | Together (held payments, group pledges, burn receipts, polls); Ownership (deeds, endorsements, deposit filter); Family and recovery (Family Pockets, guardian keys); Security (biometric unlock where the platform provides it, recovery phrase checkup, alerts, contacts, envelopes, duress PIN); Offline and connectivity; Settings (appearance, network, licences); Advanced (proof that you own the wallet for an exchange, tax records, the public address). |
 
-Every signing flow opens a plain-language review sheet with a 0.6 s hold-to-confirm button (or instant confirmation via keyboard / screen-reader activate gesture). Wallets use the standard `XCRENC01` keystore and 24-word recovery phrase shared with [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop).
+Every action that signs something opens a review sheet in plain language. You confirm by holding the button for 0.6 seconds; keyboard and screen-reader activation confirm at once. Wallets use the standard `XCRENC01` keystore and 24-word recovery phrase, the same as [Credits Desktop](https://github.com/xcr-org/xcr-desktop).
 
-## Architecture Split
+## Other assets
+
+Other assets is an optional wallet for coins on their own chains, built on `crates/xcr-multichain`. It is off by default, and while it is off the app asks no server about these chains. You turn it on from the Other assets row on Home.
+
+- **Assets:** BTC, LTC, ETH (Ethereum, Base, Arbitrum One), USDC (Ethereum, Base, Arbitrum One, Solana), USDT (Ethereum, Solana), SOL and XRP. Token contracts are fixed in the source and are never fetched.
+- **Keys:** derived on the device from the wallet's master seed, so the same recovery phrase restores them. The settings can export a chain's keys to another wallet.
+- **Networks:** the chains follow the Credits network in use. On the practice network the wallet uses Bitcoin Signet, Litecoin Testnet, the Sepolia networks, Solana Devnet and the XRP Ledger Testnet.
+- **Servers:** balances and fees come from public servers by default. Turning the feature on tells those servers your addresses on these chains and where you connect from. You can set your own server for each chain in the settings.
+- **Prices:** shown in AUD, USD, EUR, GBP, NZD or CAD, from Coinbase, CoinGecko or your own server, or not at all.
+- **Sending:** each payment is priced first, then shown on a review card, and signed only as shown. Lightning invoices cannot be paid from this wallet.
+- **Records:** the history is kept encrypted on the device and can be exported as a tax spreadsheet.
+
+## Architecture
 
 ```
 xcr-org/xcr-ui
-  crates/xcr-ui       shared egui design system (Desktop + iOS + Android)
-  crates/xcr-mobile   shared light client, controller, touch screens, winit+wgpu runner,
-                      pure-Rust rqrr QR decoder, licence auditor, and desktop preview
+  crates/xcr-ui          shared egui design system (desktop, iOS and Android)
+  crates/xcr-mobile      light client, controller, touch screens, winit + wgpu runner,
+                         rqrr QR decoder, licence audit and desktop preview
+  crates/xcr-multichain  keys, signing and network access for Other assets
 
 xcr-org/xcr-ios
-  crates/xcr-ios      UIKit + Metal entry, Keychain + Face ID/Touch ID, AVFoundation camera,
-                      Info.plist, PrivacyInfo.xcprivacy, iOS App Store licences.txt
+  crates/xcr-ios         UIKit and Metal entry point, Keychain with Face ID and Touch ID,
+                         AVFoundation camera, Info.plist, PrivacyInfo.xcprivacy, licences.txt
 
 xcr-org/xcr-android
-  crates/xcr-android  NativeActivity android_main + Vulkan/GLES, Android Keystore JNI,
-                      NDK Camera2 QR frames, Play Store licences.txt
+  crates/xcr-android     NativeActivity entry point with Vulkan or GLES, Android Keystore
+                         over JNI, NDK camera, licences.txt
 ```
 
-### Send Safety
+### Send safety
 
-Recipient parsing and stealth resolution live exclusively in `xcr-core` (`xcr_sdk::parse_recipient`, `xcr_sdk::resolve_stealth_target`, and `xcr_cli::resolve_recipient_destination`), refusing unrecognized input before any transaction can be signed.
+Recipients are parsed and private addresses resolved in `xcr-core` (`xcr_sdk::parse_recipient`, `xcr_sdk::resolve_stealth_target`). The send form refuses input that the SDK does not recognise before anything can be signed.
 
-### Headless & GPU Screen Snapshots
+### Tests and screen snapshots
 
-Every screen renders at phone dimensions in light and dark mode during `cargo test` (`every_screen_draws`). Reference PNG snapshots live in `crates/xcr-mobile/tests/snapshots/`:
+`cargo test` draws every screen at phone size in light and dark mode without a GPU (`every_screen_draws`). Reference PNG snapshots live in `crates/xcr-mobile/tests/snapshots/`. Comparing and refreshing them needs a GPU, so those tests are marked `ignored`:
 
-```powershell
+```bash
+# Compare against the reference snapshots
 cargo test -p xcr-mobile --test screens screen_snapshots -- --ignored
-$env:UPDATE_SNAPSHOTS = "1"; cargo test -p xcr-mobile --test screens screen_snapshots -- --ignored
-$env:XCR_SCREENS_DIR = "target/screens"; cargo test -p xcr-mobile --test screens render_all_screens -- --ignored
+
+# Refresh the reference snapshots
+UPDATE_SNAPSHOTS=1 cargo test -p xcr-mobile --test screens screen_snapshots -- --ignored
+
+# Write every screen, including the deeper ones, to XCR_SCREENS_DIR (default target/screens)
+cargo test -p xcr-mobile --test screens render_all_screens -- --ignored
 ```
 
+In PowerShell, set a variable first, for example `$env:UPDATE_SNAPSHOTS = "1"`.
