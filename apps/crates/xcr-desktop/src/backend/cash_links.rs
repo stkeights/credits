@@ -251,11 +251,16 @@ impl Worker<'_> {
                             &made.record.claim_id.to_hex(),
                             "Cash link",
                         );
-                        let said = if pin.is_some() {
-                            "Cash link ready. Send the link, and tell them the PIN another way."
+                        // What to do now, until when, and what happens if nobody claims it.
+                        let how = if pin.is_some() {
+                            "Send the link, and tell them the PIN another way."
                         } else {
-                            "Cash link ready. Anyone who has it can claim it."
+                            "Anyone who has it can claim it."
                         };
+                        let said = format!(
+                            "Cash link ready. {how} It can be claimed until {}; if nobody does, it comes back to you by itself.",
+                            xcr_sdk::format_utc_minute(expiry_unix)
+                        );
                         mutate(self.state(), |s| {
                             s.cash_links.latest = Some(NewCashLink {
                                 claim_id: made.record.claim_id,
@@ -286,7 +291,10 @@ impl Worker<'_> {
                             s.cash_links.claimed = Some((parsed.claim_id, got.amount));
                             s.cash_links.looked = None;
                         });
-                        self.ok(format!("Claimed {}", shown(got.amount)));
+                        self.ok(format!(
+                            "Claimed {}. It's in your wallet now.",
+                            shown(got.amount)
+                        ));
                     }
                     Err(e) => self.fail(e.to_string()),
                 }
@@ -294,7 +302,10 @@ impl Worker<'_> {
 
             CashLinkCommand::TakeBack(id) => {
                 match cash_link_take_back_with_seed(&seed, &id, ep) {
-                    Ok(amount) => self.ok(format!("Took back {}", shown(amount))),
+                    Ok(amount) => self.ok(format!(
+                        "Took back {}. It's in your wallet again.",
+                        shown(amount)
+                    )),
                     Err(e) => self.fail(sentence(&e)),
                 }
                 self.refresh_cash_links(&seed);

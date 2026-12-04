@@ -110,7 +110,7 @@ pub use display::{
 pub(crate) use history::record_in_book;
 pub(crate) use persist::format_settings_body;
 pub use rpc_pool::{PollerRpcPool, rpc_call_prefer_primary_pooled};
-pub use snapshot::{ActiveNetworkMode, CpuPowerMode, SharedUiState, UiSnapshot, WalletMove};
+pub use snapshot::{ActiveNetworkMode, CpuPowerMode, SharedUiState, UiSnapshot, Undo, WalletMove};
 pub(crate) use snapshot::{mutate_state, read_state, set_toast};
 pub(crate) use vault_ops::{
     probe_device_wots_guardian, refresh_vault_and_legacy_from_node, submit_vault_queue_withdraw,

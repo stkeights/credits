@@ -125,6 +125,14 @@ impl<'a> Worker<'a> {
         mutate_state(self.ctx.state, |st| set_toast(st, msg, true));
     }
 
+    /// [`Self::ok`], with the toast offering to undo it ([`super::Undo`]).
+    pub(super) fn ok_with_undo(&self, msg: impl Into<String>, undo: super::Undo) {
+        let msg = msg.into();
+        mutate_state(self.ctx.state, |st| {
+            super::snapshot::set_toast_with_undo(st, msg, undo);
+        });
+    }
+
     pub(super) fn fail(&self, msg: impl Into<String>) {
         let msg = msg.into();
         // Core's refusal by the scam shield, in the app's words.

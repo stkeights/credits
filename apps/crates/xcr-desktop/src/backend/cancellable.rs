@@ -160,14 +160,14 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                         &format!("cancellable for {}", window_label(window_secs)),
                     );
                     mutate_state(state, |st| {
-                        set_toast(
+                        super::snapshot::set_toast_with_undo(
                             st,
                             format!(
-                                "✔ Sent {}. You can cancel it for {} under Pending payments.",
+                                "✔ Sent {}. You can cancel it for {}: Undo here, or under Pending payments on Pay.",
                                 amount.format_display(),
                                 window_label(window_secs)
                             ),
-                            true,
+                            super::Undo::CancelSend(signed.send_id),
                         );
                     });
                     poll(&ctx.data_dir(), state, Some(seed), ep);

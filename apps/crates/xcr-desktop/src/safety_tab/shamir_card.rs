@@ -51,7 +51,7 @@ pub(super) fn shamir_backup_card(
                         ui.selectable_value(&mut st.shamir_total, n, format!("{n}"));
                     }
                 });
-            if primary_button(ui, pal, "Split into Guardian Shares", true).clicked() {
+            if primary_button(ui, pal, "Make backup shares", true).clicked() {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::SplitShamirShares {
                     threshold: st.shamir_threshold,
                     total_shares: st.shamir_total,
@@ -113,7 +113,10 @@ pub(super) fn shamir_backup_card(
             );
             let has_input = !st.shamir_combine_input.trim().is_empty();
             if ui
-                .add_enabled(has_input, egui::Button::new("Reconstruct Recovery Phrase"))
+                .add_enabled(
+                    has_input,
+                    egui::Button::new("Bring the phrase back together"),
+                )
                 .clicked()
             {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::CombineShamirShares {

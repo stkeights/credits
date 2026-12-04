@@ -148,12 +148,15 @@ impl Worker<'_> {
             (Some(name), _) => format!(" {name} couldn't be told yet; the app keeps trying."),
             (None, _) => String::new(),
         };
-        self.ok(format!(
-            "Your scam shield sent {} with a cancel window because {}. You can cancel it for {} under Pending payments.{told}",
-            self.show(o.send.amount),
-            o.reason.explain(),
-            window_label(o.window_secs)
-        ));
+        self.ok_with_undo(
+            format!(
+                "Your scam shield sent {} with a cancel window because {}. You can cancel it for {}: Undo here, or under Pending payments on Pay.{told}",
+                self.show(o.send.amount),
+                o.reason.explain(),
+                window_label(o.window_secs)
+            ),
+            super::Undo::CancelSend(o.send.send_id),
+        );
         refresh(self.state(), &self.data(), seed, None);
     }
 

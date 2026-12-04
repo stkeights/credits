@@ -96,7 +96,7 @@ pub(super) fn legacy_split_card(
             {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::CancelLegacyClaim));
             }
-            if ui.button("Export Executor Card").clicked() {
+            if ui.button("Export executor card").clicked() {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::ExportExecutorCard));
             }
             if ui.button("Check for Finalized Legacy Gifts").clicked() {
@@ -347,7 +347,7 @@ pub(super) fn legacy_split_card(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let can_save = specs_valid && windows_valid;
-            if primary_button(ui, pal, "Save Plan", can_save).clicked()
+            if primary_button(ui, pal, "Save plan", can_save).clicked()
                 && let (Some(inact), Some(grace)) = (inact_days, grace_days)
             {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::SaveLegacyPlan {

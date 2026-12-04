@@ -267,7 +267,15 @@ impl Worker<'_> {
                             s.metered.shown =
                                 Some(ShownCode::new(check.check_id, None, check.to_uri()));
                         });
-                        self.ok("Cheque written. Pass it to the payee.");
+                        // What happens next and when, and the way back (Undo, or Cancel cheque
+                        // until it is cashed).
+                        self.ok_with_undo(
+                            format!(
+                                "Cheque written. Pass it to the payee. Nothing is paid until they cash it, once, by {}.",
+                                xcr_sdk::format_utc_minute(expiry)
+                            ),
+                            super::Undo::CancelCheque(check.check_id),
+                        );
                         self.refresh_metered(&seed);
                     }
                     Err(e) => self.fail(sentence(&e)),
@@ -371,7 +379,7 @@ impl Worker<'_> {
                             s.metered.cashed = Some((check.check_id, paid));
                             s.metered.looked = Some((check.check_id, true));
                         });
-                        self.ok(format!("Cashed {}", shown(paid)));
+                        self.ok(format!("Cashed {}. It's in your wallet now.", shown(paid)));
                     }
                     Err(e) => self.fail(cash_refusal(&e)),
                 }

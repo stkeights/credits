@@ -235,7 +235,7 @@ impl Worker<'_> {
                         if good == 0 {
                             self.fail("Nothing was added. See why under the code.");
                         } else if good == lines.len() {
-                            self.ok("Added.");
+                            self.ok("Added. Each code's result is shown under it.");
                         } else {
                             self.ok("Added what could be read. See the rest under the code.");
                         }

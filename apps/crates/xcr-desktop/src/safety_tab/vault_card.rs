@@ -79,7 +79,7 @@ pub(super) fn onchain_vault_card(
             let can_dep =
                 amt.is_some_and(|a| a.saturating_add(fee) <= snap.available_wallet_balance());
             if ui
-                .add_enabled(can_dep, egui::Button::new("Deposit to Vault"))
+                .add_enabled(can_dep, egui::Button::new("Move into the vault"))
                 .clicked()
                 && let Some(a) = amt
             {
@@ -90,7 +90,7 @@ pub(super) fn onchain_vault_card(
             }
             let can_wd = amt.is_some_and(|a| a <= snap.vault.balance);
             if ui
-                .add_enabled(can_wd, egui::Button::new("Queue Withdrawal"))
+                .add_enabled(can_wd, egui::Button::new("Queue withdrawal"))
                 .clicked()
                 && let Some(a) = amt
             {
@@ -113,7 +113,7 @@ pub(super) fn onchain_vault_card(
                         w.destination.short_hex(),
                         format_vault_remaining(w.unlock_at_ms)
                     ));
-                    if Button::destructive("Emergency Cancel")
+                    if Button::destructive("Cancel at once")
                         .compact()
                         .show(ui, &th)
                         .clicked()

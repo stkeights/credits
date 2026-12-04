@@ -17,7 +17,7 @@ mod cash_links;
 mod covered_fees;
 mod limited_keys;
 mod local_invoices;
-mod metered;
+pub(crate) mod metered;
 mod metered_cash;
 mod pay_buttons;
 mod presigned;

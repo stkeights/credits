@@ -713,6 +713,70 @@ fn needs_you_leads_to_where_each_thing_is_done() {
     );
 }
 
+/// A toast whose action has an undo offers it, long enough to use, and Undo opens the same
+/// review as the card; a toast never carries an earlier toast's Undo.
+#[test]
+fn a_toast_offers_undo_through_the_review() {
+    use crate::backend::Undo;
+    use crate::shell::toast_duration;
+    use xcr_cli::cancellable::PendingSend;
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    let id = Hash32([0x5e; 32]);
+    let at = Instant::now();
+    let text =
+        "Sent 25.00 XCR. You can cancel it for 1 h: Undo here, or under Pending payments on Pay.";
+    let snap = &mut h.state_mut().snap;
+    snap.toast = Some((text.into(), true, at));
+    snap.undo = Some((at, Undo::CancelSend(id)));
+    snap.cancellable.pending = vec![PendingSend {
+        send_id: id,
+        sender: snap.pocket_address,
+        recipient: Address::from_bytes([8; 32]),
+        amount: xcr(25.0),
+        cancel_until_unix: crate::kit::now_unix() + 3_600,
+        settles_at_unix: crate::kit::now_unix() + 3_700,
+        outgoing: true,
+        status: xcr_sdk::cancellable_sends::CancellableStatus::Cancellable,
+        cancel_secs_left: 3_600,
+        settle_secs_left: 3_700,
+    }];
+    h.run();
+    h.get_by_label("Undo").click();
+    h.run();
+    assert!(review::is_open(&h.ctx), "Undo opens the review");
+    assert!(h.query_by_label("Cancel payment").is_some());
+
+    let d = toast_duration(text, true);
+    assert!(d >= std::time::Duration::from_secs(10) && d <= std::time::Duration::from_secs(15));
+    assert_eq!(
+        toast_duration("Copied", false),
+        std::time::Duration::from_secs(6)
+    );
+
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    let snap = &mut h.state_mut().snap;
+    snap.toast = Some((
+        "Claimed 5.00 XCR. It's in your wallet now.".into(),
+        true,
+        Instant::now(),
+    ));
+    snap.undo = Some((at, Undo::CancelCheque(id)));
+    h.run();
+    assert!(h.query_by_label("Undo").is_none());
+}
+
 /// (file name part, window size)
 const SIZES: [(&str, Vec2); 2] = [
     ("1440x900", Vec2::new(1440.0, 900.0)),

@@ -200,7 +200,7 @@ impl DesktopUi {
                 .show(ctx, |ui| {
                     screens::onboarding::show(ui, &mut cx, &mut self.onboarding);
                 });
-            show_toast(ctx, &th, snap);
+            let _ = show_toast(ctx, &th, snap, false);
             return;
         }
 
@@ -255,7 +255,9 @@ impl DesktopUi {
             self.update_dialog(ctx, &cx);
         }
         self.command_palette(ctx, &mut cx);
-        show_toast(ctx, &th, snap);
+        if let Some(t) = show_toast(ctx, &th, snap, true) {
+            cx.go = Some(t);
+        }
 
         if let Some(t) = cx.go.take() {
             self.go(t);
@@ -1065,25 +1067,115 @@ fn palette_row(
     resp
 }
 
-/// The result of the last action, for six seconds: the kit's toast, or a danger banner when it
-/// failed.
-fn show_toast(ctx: &egui::Context, th: &Theme, snap: &UiSnapshot) {
-    let Some((msg, ok, ts)) = &snap.toast else {
-        return;
-    };
-    if ts.elapsed() >= Duration::from_secs(6) {
-        return;
+/// How long a toast stays: long enough to read at an unhurried pace (about 180 words a minute,
+/// plus a second to notice it), at least 6 s, and at least 10 s when it offers Undo, which also
+/// needs time to decide and reach (WCAG 2.2.1, enough time). Capped, so a toast never outstays
+/// the screen.
+pub(crate) fn toast_duration(text: &str, undo: bool) -> Duration {
+    let words = text.split_whitespace().count() as f32;
+    let reading = words / 3.0 + 1.0;
+    let floor = if undo { 10.0 } else { 6.0 };
+    Duration::from_secs_f32(reading.clamp(floor, 15.0))
+}
+
+/// The Undo the toast now showing offers, if it offers one: the undo belongs to its own toast,
+/// so a later toast never carries an earlier one's Undo.
+fn toast_undo(snap: &UiSnapshot) -> Option<crate::backend::Undo> {
+    let (_, ok, at) = snap.toast.as_ref()?;
+    let (when, undo) = snap.undo?;
+    (*ok && when == *at).then_some(undo)
+}
+
+/// Offers the way back for `undo`: the same review its card offers (everything that signs is
+/// reviewed first, DESIGN.md §1.1), or, if the row isn't in view yet, the place it is listed.
+fn run_undo(ctx: &egui::Context, snap: &UiSnapshot, undo: crate::backend::Undo) -> Option<Target> {
+    use crate::backend::Undo;
+    match undo {
+        Undo::CancelSend(id) => match snap.cancellable.pending.iter().find(|p| p.send_id == id) {
+            Some(p) => review::request(ctx, crate::cancellable_ui::cancel_review(p)),
+            None => {
+                return Some(Target::segment(Screen::Pay, 0).card("Pending payments"));
+            }
+        },
+        Undo::CancelCheque(id) => match snap.metered.written.iter().find(|c| c.check_id == id) {
+            Some(c) => review::request(ctx, crate::payments_tab::metered::cancel_review(snap, c)),
+            None => return Some(Target::segment(Screen::Pay, 3).card("Metered cheques")),
+        },
     }
+    None
+}
+
+/// The result of the last action: the toast, with Undo where an undo exists (also Ctrl+Z while
+/// no text field has the keyboard), or a danger banner when it failed. `ready` is false on the
+/// lock and setup screens, where no Undo is offered. Returns where Undo asked to go.
+fn show_toast(ctx: &egui::Context, th: &Theme, snap: &UiSnapshot, ready: bool) -> Option<Target> {
+    let (msg, ok, ts) = snap.toast.as_ref()?;
+    let undo = toast_undo(snap).filter(|_| ready);
     let text = kit::clean(&mask_figures_in_line(msg, snap.hide_figures));
-    let width = 480.0_f32.min(ctx.screen_rect().width() - 2.0 * space::XL);
+    let shown_for = toast_duration(&text, undo.is_some());
+    if ts.elapsed() >= shown_for {
+        return None;
+    }
+    let mut undone = false;
+    if undo.is_some() && !review::is_open(ctx) && !ctx.wants_keyboard_input() {
+        undone = ctx
+            .input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)));
+    }
+    let width = 520.0_f32.min(ctx.screen_rect().width() - 2.0 * space::XL);
     egui::Area::new(Id::new("bottom_toast_overlay"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -space::XL))
         .order(egui::Order::Foreground)
-        .interactable(false)
+        .interactable(undo.is_some())
         .show(ctx, |ui| {
             ui.set_width(width);
             if *ok {
-                let _ = xcr_ui::Toast::new(&text).show(ui, th);
+                // The kit's toast colours (an inverted surface) with the text wrapped, so a
+                // longer result is read whole, and a real button for Undo.
+                let pal = &th.pal;
+                let action = Palette::for_mode(!snap.dark_mode).primary;
+                egui::Frame::NONE
+                    .fill(pal.text)
+                    .corner_radius(CornerRadius::same(radius::CONTROL))
+                    .shadow(pal.sheet_shadow())
+                    .inner_margin(egui::Margin::symmetric(space::MD as i8, space::XS as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let undo_w = if undo.is_some() { 96.0 } else { 0.0 };
+                            ui.scope(|ui| {
+                                ui.set_max_width(ui.available_width() - undo_w);
+                                ui.add(
+                                    egui::Label::new(TextRole::Body.text(&text).color(pal.surface))
+                                        .wrap(),
+                                );
+                            });
+                            if undo.is_some() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let r = ui
+                                        .add(
+                                            egui::Button::new(
+                                                TextRole::Subhead
+                                                    .text("Undo")
+                                                    .font(
+                                                        TextRole::Subhead
+                                                            .font_weighted(Weight::Semibold),
+                                                    )
+                                                    .color(action),
+                                            )
+                                            .frame(false)
+                                            .min_size(Vec2::new(64.0, 32.0)),
+                                        )
+                                        .on_hover_text("Undo (Ctrl+Z). You review it first.");
+                                    if r.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if r.clicked() {
+                                        undone = true;
+                                    }
+                                });
+                            }
+                        });
+                    });
             } else {
                 egui::Frame::NONE
                     .fill(th.pal.surface_raised)
@@ -1095,6 +1187,10 @@ fn show_toast(ctx: &egui::Context, th: &Theme, snap: &UiSnapshot) {
             }
         });
     ctx.request_repaint_after(Duration::from_millis(500));
+    match undo {
+        Some(u) if undone => run_undo(ctx, snap, u),
+        _ => None,
+    }
 }
 
 /// For tests: a [`Cx`] over `snap` that sends to `tx`, with no secrets.

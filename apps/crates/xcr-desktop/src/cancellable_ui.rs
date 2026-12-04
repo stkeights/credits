@@ -146,23 +146,7 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx, st: &mut CancellableUi) {
                                 .show(ui, &th)
                                 .clicked()
                             {
-                                review::request(
-                                    ui.ctx(),
-                                    Review::new(
-                                        "You're cancelling a payment",
-                                        "Cancel payment",
-                                        UserCommand::Cancellable(CancellableCommand::Cancel {
-                                            send_id: p.send_id,
-                                        }),
-                                    )
-                                    .summary(format!(
-                                        "You cancel the {} you sent to {}.",
-                                        p.amount.format_display(),
-                                        p.recipient.short_hex()
-                                    ))
-                                    .detail("It comes back to your available balance.")
-                                    .line("Window left", time_left_label(p.cancel_secs_left)),
-                                );
+                                review::request(ui.ctx(), cancel_review(p));
                             }
                         });
                     }
@@ -231,4 +215,21 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx, st: &mut CancellableUi) {
             });
         }
     });
+}
+
+/// The review for cancelling a payment this wallet sent with a cancel window: from Pending
+/// payments, and from the toast's Undo right after sending.
+pub(crate) fn cancel_review(p: &xcr_cli::cancellable::PendingSend) -> Review {
+    Review::new(
+        "You're cancelling a payment",
+        "Cancel payment",
+        UserCommand::Cancellable(CancellableCommand::Cancel { send_id: p.send_id }),
+    )
+    .summary(format!(
+        "You cancel the {} you sent to {}.",
+        p.amount.format_display(),
+        p.recipient.short_hex()
+    ))
+    .detail("It comes back to your available balance.")
+    .line("Window left", time_left_label(p.cancel_secs_left))
 }

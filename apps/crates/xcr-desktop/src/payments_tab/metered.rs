@@ -328,7 +328,9 @@ fn cheque_row(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState, c: &WrittenCheque,
     ui.add_space(space::XS);
 }
 
-fn cancel_review(snap: &UiSnapshot, c: &WrittenCheque) -> Review {
+/// The review for cancelling a cheque this wallet wrote: from the cheque, and from the toast's
+/// Undo right after writing it.
+pub(crate) fn cancel_review(snap: &UiSnapshot, c: &WrittenCheque) -> Review {
     Review::new(
         "You're cancelling a metered cheque",
         "Cancel cheque",

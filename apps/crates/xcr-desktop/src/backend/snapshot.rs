@@ -159,6 +159,8 @@ pub struct UiSnapshot {
     /// Deeds, endorsements and the deposit filter.
     pub ownership: ownership::OwnershipSnapshot,
     pub toast: Option<(String, bool, Instant)>,
+    /// What the toast's one action undoes, and the toast (by its time) it belongs to.
+    pub undo: Option<(Instant, Undo)>,
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices.
     pub payments: xcr_cli::payments::PaymentsView,
     /// Offline allowances and payments, and relayed payments (`offline_tab`).
@@ -254,6 +256,7 @@ impl Default for UiSnapshot {
             wallet_move: WalletMove::Idle,
             ownership: ownership::OwnershipSnapshot::default(),
             toast: None,
+            undo: None,
             payments: Default::default(),
             offline: Default::default(),
             together: Default::default(),
@@ -354,6 +357,25 @@ pub(crate) fn mode_net_tag(mode: ActiveNetworkMode) -> &'static str {
         ActiveNetworkMode::PracticeTestnet => "practice",
         ActiveNetworkMode::MainnetLiveOrStandby => "mainnet",
     }
+}
+
+/// An action a toast can offer to undo at once (`docs/DESIGN.md` §6: the snackbar has "Undo
+/// where an undo exists"). Each one brings the person's own money back or closes what they
+/// just opened; it still goes through the review, like every action that signs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undo {
+    /// Cancels a payment still in its cancel window.
+    CancelSend(Hash32),
+    /// Cancels a metered cheque before anyone cashes it.
+    CancelCheque(Hash32),
+}
+
+/// [`set_toast`] for a success, with the toast offering to undo it. Loss aversion: the moment
+/// right after an action is when a mistake is noticed, so the way back is offered there (it
+/// also stays where the feature lists it).
+pub(crate) fn set_toast_with_undo(st: &mut UiSnapshot, msg: impl Into<String>, undo: Undo) {
+    set_toast(st, msg, true);
+    st.undo = st.toast.as_ref().map(|t| (t.2, undo));
 }
 
 pub(crate) fn set_toast(st: &mut UiSnapshot, msg: impl Into<String>, ok: bool) {
