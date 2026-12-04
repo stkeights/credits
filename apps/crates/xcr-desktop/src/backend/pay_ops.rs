@@ -382,7 +382,7 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
             mutate_state(state, |st| {
                 set_toast(
                     st,
-                    "Insufficient spendable XCR for fee — enable 'Pay network fee in token'.",
+                    "Not enough XCR for the network fee. Turn on \"Pay the network fee in this token\" to pay it in the token instead.",
                     false,
                 );
             });

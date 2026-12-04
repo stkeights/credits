@@ -202,7 +202,7 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
                 &th,
                 &mut w_ui.fee_in_token,
                 "Pay the network fee in this token",
-                "Useful when you have no XCR.",
+                "For when you have no XCR. They receive the token itself.",
             );
             ui.add_space(space::SM);
             let units = w_ui.send_units_str.trim().parse::<u64>().unwrap_or(0);

@@ -190,9 +190,14 @@ pub fn render_send_option(
     };
     let out_ticker = out.map_or("XCR", |(_, t)| t);
     ui.label(
+        // Said before the amount is typed, not after the button refuses (Nielsen 5): the fee is
+        // taken in XCR before anything converts, so a payer with no XCR can't pay this way.
         RichText::new(format!(
-            "Your {} is converted through the order book in the same step as the payment.",
-            pay.ticker
+            "Your {t} is converted through the order book in the same step as the payment. The \
+             network fee is paid in XCR, so you need a little XCR too. With none, send them \
+             {t} itself and pay the fee in {t}, if they take {t}. It goes to their public \
+             address or @handle, so anyone can see this payment.",
+            t = pay.ticker
         ))
         .small()
         .color(pal.text_muted),
@@ -252,7 +257,7 @@ pub fn render_send_option(
     } else if q.is_some_and(|q| q.max_in_units > pay.owner_balance) {
         (format!("Not enough {}", pay.ticker), false)
     } else if fee > snap.available_wallet_balance() {
-        (String::from("Needs a little XCR for the fee"), false)
+        (format!("Needs {} for the fee", fee.format_display()), false)
     } else {
         (String::from("Review payment"), true)
     };

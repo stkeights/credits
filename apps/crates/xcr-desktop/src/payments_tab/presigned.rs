@@ -74,8 +74,9 @@ pub(super) fn presigned_card(
         ui.label(
             RichText::new(
                 "Prepare a transfer on an online device, sign it on the device that holds the \
-                 key (it can stay offline), and send it whenever you like. Each one uses its own \
-                 payment lane, so it stays valid while you keep paying as usual.",
+                 key (it can stay offline), and send it whenever you like. Each one is numbered on \
+                 its own payment lane, apart from your everyday payments, so it stays valid while \
+                 you keep paying as usual.",
             )
             .small()
             .color(pal.text_muted),
