@@ -18,6 +18,8 @@ use crate::shell::Cx;
 pub struct GrowUi {
     pub segment: usize,
     amount: String,
+    /// Where a withdrawal goes when it shouldn't come back to this wallet (under Details).
+    elsewhere: String,
 }
 
 pub fn show(
@@ -161,8 +163,95 @@ fn vault_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut GrowUi) {
                     );
                 }
             });
+            ui.add_space(space::XS);
+            // What most people never need stays folded away, so the main path is the amount
+            // and two buttons (progressive disclosure, Nielsen 8).
+            egui::CollapsingHeader::new("Details")
+                .id_salt("vault-details")
+                .show(ui, |ui| vault_details(ui, cx, st, amount));
         });
     });
+}
+
+/// Who can cancel a withdrawal, how long this vault makes one wait, and a withdrawal to
+/// another address. Plain words first; the key names only for those who look for them.
+fn vault_details(ui: &mut egui::Ui, cx: &Cx, st: &mut GrowUi, amount: Option<Amount>) {
+    let th = cx.th;
+    let snap = cx.snap;
+    let guardian = matches!(
+        snap.guardian.status,
+        xcr_cli::guardian::GuardianStatus::Ready { .. }
+    ) || snap.vault.guardian_threshold > 0;
+    let hours = (snap.vault.timelock_ms / 3_600_000).max(1);
+    kit::kv(ui, &th, "Waiting time", &format!("{hours} hours"));
+    kit::kv(
+        ui,
+        &th,
+        "Who can cancel",
+        if guardian {
+            "This wallet, or the guardian key on this computer"
+        } else {
+            "This wallet"
+        },
+    );
+    kit::note(
+        ui,
+        &th,
+        if guardian {
+            "The guardian key can still cancel a withdrawal if someone steals this wallet's key."
+        } else {
+            "Add a guardian key below, so a withdrawal can still be cancelled if someone steals \
+             this wallet's key."
+        },
+    );
+    kit::note(
+        ui,
+        &th,
+        "For the technically minded: the guardian key is a one-time WOTS+ signature key; the \
+         wallet cancels with its hybrid account key. Cancelling costs no fee.",
+    );
+    ui.add_space(space::SM);
+    kit::subheading(ui, &th, "Withdraw to another address");
+    xcr_ui::TextField::new("Address or name", &mut st.elsewhere)
+        .hint("Where the money goes after the 24 hours")
+        .show(ui, &th);
+    ui.add_space(space::XS);
+    let to = st.elsewhere.trim().to_owned();
+    let blocked = match amount {
+        _ if to.is_empty() => Some("Enter an address"),
+        None => Some("Enter an amount above"),
+        Some(a) if a > snap.vault.balance => Some("Not that much in the vault"),
+        _ => None,
+    };
+    if Button::secondary("Start a withdrawal to this address")
+        .icon(Icon::Pending)
+        .blocked(blocked)
+        .show(ui, &th)
+        .clicked()
+        && let Some(a) = amount
+    {
+        let shown = crate::untrusted::shown_or(&to, 64, "the address you typed");
+        review::request(
+            ui.ctx(),
+            Review::new(
+                "You're taking XCR out of the Safety Vault",
+                format!("Withdraw {}", a.format_display()),
+                UserCommand::Safety(crate::safety_tab::SafetyCommand::VaultQueueWithdrawTo {
+                    destination: to,
+                    amount_str: a.to_decimal_string(),
+                }),
+            )
+            .summary(format!(
+                "You start sending {} from your Safety Vault to another address.",
+                a.format_display()
+            ))
+            .detail("It leaves in 24 hours. Until then you can cancel it.")
+            .hero(a.format_display())
+            .line("To", shown)
+            .line("Leaves", "In 24 hours"),
+        );
+        st.elsewhere.clear();
+    }
 }
 
 fn withdrawals_card(ui: &mut egui::Ui, cx: &mut Cx) {

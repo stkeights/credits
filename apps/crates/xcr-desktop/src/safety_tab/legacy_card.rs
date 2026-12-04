@@ -19,7 +19,6 @@ use crate::state::{
 use crate::theme_qr::{ThemePalette, primary_button};
 
 use super::command::SafetyCommand;
-use super::vault_card::is_public_non_stealth_recipient;
 use super::view::SafetyUi;
 
 pub(super) fn legacy_split_card(
@@ -363,4 +362,17 @@ pub(super) fn legacy_split_card(
             }
         });
     });
+}
+
+/// Whether `raw` is a plain public address, not a stealth address, a name or an email-like
+/// handle.
+fn is_public_non_stealth_recipient(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    !(t.starts_with("xcrstealth2_")
+        || t.starts_with('@')
+        || t.starts_with("xcrsid1_")
+        || t.contains('@'))
 }

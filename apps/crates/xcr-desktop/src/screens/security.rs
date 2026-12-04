@@ -51,7 +51,8 @@ impl SecurityUi {
 
 /// One safeguard in the list on Checkup: its title (the card's), where it is, and one line on
 /// when to use it.
-type Safeguard = (&'static str, Icon, usize, &'static str);
+/// A safeguard's row: its card's title, icon, the screen and part the card is on, and one line.
+type Safeguard = (&'static str, Icon, Screen, usize, &'static str);
 
 /// Every safeguard, grouped by what a person is trying to do (recognition over recall: the
 /// choice is first "what for", then "which"). The same in every session: what is listed never
@@ -63,24 +64,28 @@ pub const SAFEGUARDS: [(&str, &[Safeguard]); 3] = [
             (
                 "Scam shield settings",
                 Icon::Security,
+                Screen::Security,
                 security::PAYMENTS,
                 "Holds big payments to new people; a co-pilot you trust can stop a scam",
             ),
             (
                 "Contacts",
                 Icon::Contacts,
+                Screen::Security,
                 security::PAYMENTS,
                 "People you pay, with words to check it's really them",
             ),
             (
                 "Budgets",
                 Icon::Coins,
+                Screen::Security,
                 security::PAYMENTS,
                 "Monthly limits for what you send",
             ),
             (
                 "Alerts",
                 Icon::Notifications,
+                Screen::Security,
                 security::PAYMENTS,
                 "What this wallet noticed and told you about",
             ),
@@ -92,26 +97,32 @@ pub const SAFEGUARDS: [(&str, &[Safeguard]); 3] = [
             (
                 "Legacy plan",
                 Icon::Family,
+                Screen::Security,
                 security::SAVINGS,
                 "Who receives your money if the wallet goes quiet for a long time",
             ),
             (
                 "Estate cards",
                 Icon::Deed,
+                Screen::Security,
                 security::SAVINGS,
                 "Cards your heirs bring together to claim",
             ),
             (
                 "Backup shares",
                 Icon::Phrase,
+                Screen::Security,
                 security::SAVINGS,
                 "Split your recovery phrase between people you trust",
             ),
+            // The vault itself is on Grow (`docs/DESIGN.md` §7); listed here too because it is
+            // a safeguard, and the row says where it leads.
             (
-                "Safety Vault controls",
+                "Safety Vault",
                 Icon::Vault,
-                security::SAVINGS,
-                "Savings that take 24 hours to leave, so a theft can be stopped",
+                Screen::Grow,
+                0,
+                "On Grow: savings that take 24 hours to leave, so a theft can be stopped",
             ),
         ],
     ),
@@ -121,24 +132,28 @@ pub const SAFEGUARDS: [(&str, &[Safeguard]); 3] = [
             (
                 "People I look after",
                 Icon::Together,
+                Screen::Security,
                 security::FAMILY,
                 "Their payments to new people, and their SOS if they send one",
             ),
             (
                 "Family pockets",
                 Icon::Family,
+                Screen::Security,
                 security::FAMILY,
                 "Money a child can spend within limits you set",
             ),
             (
                 "Duress PIN",
                 Icon::Lock,
+                Screen::Security,
                 security::FAMILY,
                 "A second PIN that opens a different, smaller wallet",
             ),
             (
                 "Silent SOS",
                 Icon::Support,
+                Screen::Security,
                 security::FAMILY,
                 "Quietly tells people you trust if that PIN is used to move money",
             ),
@@ -227,7 +242,7 @@ fn safeguards(ui: &mut egui::Ui, cx: &mut Cx) {
         let group =
             |ui: &mut egui::Ui, (title, rows): (&str, &[Safeguard]), go: &mut Option<Target>| {
                 kit::subheading(ui, &th, title);
-                for &(card, icon, segment, sub) in rows {
+                for &(card, icon, screen, segment, sub) in rows {
                     let r = ListRow::new(card)
                         .avatar(Avatar::Icon(icon, Tone::Info))
                         .subtitle(sub)
@@ -235,7 +250,7 @@ fn safeguards(ui: &mut egui::Ui, cx: &mut Cx) {
                         .show(ui, &th);
                     kit::name_row(&r, true, &[card, sub]);
                     if r.clicked() {
-                        *go = Some(Target::segment(Screen::Security, segment).card(card));
+                        *go = Some(Target::segment(screen, segment).card(card));
                     }
                 }
             };

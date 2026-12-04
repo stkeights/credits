@@ -33,7 +33,6 @@ mod shield_card;
 mod shield_sends;
 mod sos_card;
 mod sos_guard_card;
-mod vault_card;
 mod view;
 
 #[cfg(test)]

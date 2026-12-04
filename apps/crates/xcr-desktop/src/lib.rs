@@ -149,7 +149,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 94] = [
+    const SOURCES: [(&str, &str); 93] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -337,10 +337,6 @@ mod glyph_tests {
             include_str!("safety_tab/shamir_card.rs"),
         ),
         ("safety_tab/tests.rs", include_str!("safety_tab/tests.rs")),
-        (
-            "safety_tab/vault_card.rs",
-            include_str!("safety_tab/vault_card.rs"),
-        ),
         ("safety_tab/view.rs", include_str!("safety_tab/view.rs")),
         (
             "screens/onboarding.rs",

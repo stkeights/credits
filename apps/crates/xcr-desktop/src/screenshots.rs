@@ -449,6 +449,55 @@ fn together_draws_split_costs_and_pledges_in_stages() {
     }
 }
 
+/// The Safety Vault is on Grow, once: its main path is an amount and two buttons in plain
+/// words, and who can cancel, the waiting time, the key names and a withdrawal elsewhere sit
+/// under Details. No part of Security and recovery has a second copy of it.
+#[test]
+fn the_safety_vault_lives_on_grow_with_its_detail_folded_away() {
+    let mut h = harness(
+        Target::segment(Screen::Grow, 0),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    assert!(h.query_all_by_label_contains("WOTS").next().is_none());
+    assert!(
+        h.query_all_by_label_contains("Who can cancel")
+            .next()
+            .is_none()
+    );
+    h.get_by_label("Details").click();
+    h.run();
+    for label in [
+        "Who can cancel",
+        "Waiting time",
+        "WOTS+",
+        "Withdraw to another address",
+        "Enter an address",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "Grow's vault Details: nothing labelled {label:?}"
+        );
+    }
+    for seg in 0..crate::nav::SECURITY_SEGMENTS.len() {
+        let h = harness(
+            Target::segment(Screen::Security, seg),
+            Vec2::new(1440.0, 900.0),
+            false,
+            false,
+            false,
+        );
+        for label in ["WOTS", "Safety Vault controls", "Queue withdrawal"] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_none(),
+                "Security part {seg} still shows {label:?}"
+            );
+        }
+    }
+}
+
 /// Progress bars speak in words: a screen reader hears what the bar shows ("40.00 XCR of
 /// 100.00 XCR pledged", "1 of 5 in place"), not a bare indicator (WCAG 1.3.1, 4.1.2).
 #[test]
@@ -528,12 +577,7 @@ fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
         ),
         (
             security::SAVINGS,
-            &[
-                "Legacy plan",
-                "Estate cards",
-                "Backup shares",
-                "Safety Vault controls",
-            ],
+            &["Legacy plan", "Estate cards", "Backup shares"],
         ),
         (
             security::FAMILY,
@@ -568,7 +612,7 @@ fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
         }
     }
     for (_, rows) in crate::screens::security::SAFEGUARDS {
-        for &(card, _, seg, _) in rows {
+        for &(card, _, screen, seg, _) in rows {
             let mut h = harness(
                 Target::segment(Screen::Security, security::CHECKUP),
                 Vec2::new(1440.0, 900.0),
@@ -581,8 +625,13 @@ fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
                 .unwrap_or_else(|| panic!("no row for {card}"))
                 .click();
             h.run();
-            assert_eq!(h.state().ui.screen, Screen::Security, "{card}");
-            assert_eq!(h.state().ui.security.segment, seg, "{card}");
+            let ui = &h.state().ui;
+            assert_eq!(ui.screen, screen, "{card}");
+            let part = match screen {
+                Screen::Grow => ui.grow.segment,
+                _ => ui.security.segment,
+            };
+            assert_eq!(part, seg, "{card}");
             assert!(
                 h.query_all_by_label_contains(card).next().is_some(),
                 "{card} isn't drawn on its part"

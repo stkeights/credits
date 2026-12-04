@@ -22,7 +22,6 @@ use super::notebook_cards::{alerts_card, check_words_card, contacts_card, envelo
 use super::shamir_card::shamir_backup_card;
 use super::shield_card::{ShieldForm, shield_cards};
 use super::sos_card::{SosForm, sos_card};
-use super::vault_card::onchain_vault_card;
 
 /// Input boxes on the Safeguards tab.
 pub struct SafetyUi {
@@ -41,8 +40,6 @@ pub struct SafetyUi {
     pub(super) duress_words: String,
     pub(super) duress_off_password: String,
     // On-chain Safety Vault quick controls:
-    pub(super) vault_amount: String,
-    pub(super) vault_withdraw_dest: String,
     // Multi-recipient Heartbeat Legacy Split builder:
     pub legacy_rows: Vec<LegacyDraftRow>,
     pub legacy_batch_spec: String,
@@ -84,8 +81,6 @@ impl Default for SafetyUi {
             duress_pin_again: String::new(),
             duress_words: String::new(),
             duress_off_password: String::new(),
-            vault_amount: String::new(),
-            vault_withdraw_dest: String::new(),
             legacy_rows: vec![LegacyDraftRow {
                 recipient: String::new(),
                 percent: String::from("100"),
@@ -160,7 +155,7 @@ pub fn render_payments(
 }
 
 /// Security and recovery, Savings and heirs: the Legacy plan and estate cards (what happens to
-/// the money later), then backup shares and the vault's quick controls.
+/// the money later), then backup shares. The Safety Vault itself is on Grow.
 pub fn render_savings(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
@@ -181,7 +176,6 @@ pub fn render_savings(
         },
         |ui, st| {
             estate_card(ui, snap, &th, &mut st.estate, cmd_tx);
-            onchain_vault_card(ui, snap, pal, st, cmd_tx);
         },
     );
 }
