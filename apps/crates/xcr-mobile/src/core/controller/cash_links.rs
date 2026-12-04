@@ -42,11 +42,13 @@ use std::fmt;
 use std::path::PathBuf;
 
 use xcr_cli::cash_links::{
-    CashLinkState, CashLinkTerms, cash_link_claim_with_seed, cash_link_create_with_seed,
-    cash_link_state, cash_link_take_back_with_seed, read_cash_link,
+    CashLinkClaimError, CashLinkState, CashLinkTerms, cash_link_claim_with_seed,
+    cash_link_create_with_seed, cash_link_state, cash_link_take_back_with_seed, read_cash_link,
 };
 use xcr_cli::community::{CommunityBook, HeldPaymentView, held_payment_status};
-use xcr_sdk::{CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS, format_utc_minute};
+use xcr_sdk::{
+    CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS, CashLinkError, format_utc_minute,
+};
 use xcr_types::{Address, Amount, Hash32};
 
 use super::{Worker, fee, mutate, network_error, now_secs, read};
@@ -177,6 +179,18 @@ pub fn new_pin() -> String {
 }
 
 /// A node's or the wallet's reason as a sentence: it starts with a capital.
+/// Why a cash link can't be claimed, in this app's words. A link from an older version of Credits
+/// (its PIN protection is retired) is said plainly, with what happens to its money; everything
+/// else is core's own sentence.
+pub fn link_problem(e: &CashLinkClaimError) -> String {
+    match e {
+        CashLinkClaimError::Link(CashLinkError::RetiredVersion(_)) => String::from(
+            "This cash link was made by an older version of Credits and can't be claimed any more. Ask the sender for a new link. If nobody claims it, its money goes back to the sender when it expires.",
+        ),
+        other => other.to_string(),
+    }
+}
+
 fn sentence(why: &str) -> String {
     let mut c = why.chars();
     match c.next() {
@@ -310,7 +324,7 @@ impl Worker {
             CashLinkCommand::Claim { link, pin } => {
                 let parsed = match read_cash_link(&link) {
                     Ok(l) => l,
-                    Err(e) => return self.fail(e.to_string()),
+                    Err(e) => return self.fail(link_problem(&e)),
                 };
                 let pin = Some(pin.trim()).filter(|p| !p.is_empty());
                 match cash_link_claim_with_seed(&seed, &parsed, pin, ep) {
@@ -324,7 +338,7 @@ impl Worker {
                             shown(got.amount)
                         ));
                     }
-                    Err(e) => self.fail(e.to_string()),
+                    Err(e) => self.fail(link_problem(&e)),
                 }
             }
 
@@ -401,6 +415,17 @@ mod tests {
             !text.contains("482913") && !text.contains("SECRETLINK"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_retired_link_is_explained_plainly() {
+        let said = link_problem(&CashLinkClaimError::Link(CashLinkError::RetiredVersion(1)));
+        assert!(said.contains("older version of Credits"), "{said}");
+        assert!(said.contains("goes back to the sender"), "{said}");
+        assert!(!said.contains("version 1"), "{said}");
+        // Any other problem keeps core's sentence.
+        let other = CashLinkClaimError::AlreadyClaimed;
+        assert_eq!(link_problem(&other), other.to_string());
     }
 
     #[test]

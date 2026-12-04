@@ -85,6 +85,19 @@ pub(crate) fn session_decoy(pin: &str) -> Option<[u8; 32]> {
         .map(|d| *d.master.as_bytes())
 }
 
+/// Why the wallet file didn't open, in the app's words. A file saved by a newer version of
+/// Credits is left as it is and said so; a passcode that opens no slot is a wrong passcode,
+/// whichever wallet it might have been for.
+fn unlock_problem(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::Unsupported => String::from(
+            "This wallet was saved by a newer version of Credits. Update the app to open it. The wallet file was left as it is.",
+        ),
+        std::io::ErrorKind::PermissionDenied => String::from("Wrong passcode."),
+        _ => format!("Couldn't read or update the wallet file: {e}"),
+    }
+}
+
 impl Worker {
     /// Opens the wallet file with the passcode, bound to this device's key if it is, and says
     /// which wallet opened. An older one-slot file becomes two-slot on the way, and an older
@@ -110,7 +123,7 @@ impl Worker {
         if !read(&self.state).device_bound {
             return unlock_and_pair(&path, passcode)
                 .map(|o| (o, false))
-                .map_err(|_| "Wrong passcode.".into());
+                .map_err(|e| unlock_problem(&e));
         }
         let store = self.store().ok_or(
             "This wallet is tied to secure storage this app can't reach. \
@@ -127,7 +140,7 @@ impl Worker {
         unlock_and_pair(&path, &wallet_passphrase(passcode, Some(&key)))
             .map(|o| (o, false))
             .or_else(|_| unlock_and_pair(&path, passcode).map(|o| (o, true)))
-            .map_err(|_| "Wrong passcode.".into())
+            .map_err(|e| unlock_problem(&e))
     }
 
     /// Re-encrypts the wallet's own slot so it only opens on this device, leaving the other slot
@@ -266,9 +279,10 @@ impl Worker {
         if opened.seed.as_bytes() == &decoy {
             return Err(DuressError::SameWallet.to_string());
         }
-        let mine = opened.slot.unwrap_or(0);
-        let _ = reseal_slot(&raw, mine, opened.seed.as_bytes(), &pass, SlotRole::Guarded);
-        let _ = reseal_slot(&raw, 1 - mine, &decoy, &pin_pass, SlotRole::Decoy);
+        // Core seals both slots again in a new file whatever format the old one was in (an
+        // older file with a decoy can't be resealed slot by slot), so the same two seals here.
+        let _ = seal_paired_wallet(opened.seed.as_bytes(), &pass);
+        let _ = seal_paired_wallet(&decoy, &pin_pass);
         Ok(decoy)
     }
 
@@ -279,8 +293,8 @@ impl Worker {
         let raw = std::fs::read(self.paths.wallet())
             .map_err(|_| "No wallet on this device.".to_owned())?;
         let opened = self.own(open_paired_wallet(&raw, &pass))?;
-        let mine = opened.slot.unwrap_or(0);
-        let _ = reseal_slot(&raw, mine, opened.seed.as_bytes(), &pass, SlotRole::Alone);
+        // Core writes a new file with the wallet alone in it: one seal, as here.
+        let _ = seal_paired_wallet(opened.seed.as_bytes(), &pass);
         Ok(())
     }
 

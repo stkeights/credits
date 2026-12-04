@@ -48,7 +48,10 @@ use std::thread;
 use std::time::Instant;
 
 use xcr_cli::swaps::{load_fiat_escrows, load_swap_secrets};
-use xcr_sdk::{UnlockedSeed, encode_mnemonic_24, is_encrypted_wallet_bytes, open_wallet_bytes};
+use xcr_sdk::{
+    UnlockedSeed, encode_mnemonic_24, is_encrypted_wallet_bytes, newer_wallet_format,
+    open_wallet_bytes,
+};
 use xcr_types::Amount;
 
 use super::AUTO_LOCK_AFTER_SECS;
@@ -182,7 +185,8 @@ impl Controller {
         if let Ok(raw) = fs::read(paths.wallet()) {
             init.initialized = true;
             // Mobile always encrypts. A plain wallet copied over from the desktop still opens.
-            init.locked = is_encrypted_wallet_bytes(&raw);
+            // One saved by a newer version of Credits stays locked: unlocking says to update.
+            init.locked = is_encrypted_wallet_bytes(&raw) || newer_wallet_format(&raw).is_some();
         }
 
         let seed: SeedSlot = Arc::new(Mutex::new(None));

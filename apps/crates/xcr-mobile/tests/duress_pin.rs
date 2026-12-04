@@ -36,7 +36,7 @@
 //! the decoy, lock, and find the real wallet and its files untouched.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use xcr_cli::merchant::MerchantAction;
@@ -51,6 +51,13 @@ use xcr_types::Amount;
 
 const PASSCODE: &str = "correct horse";
 const PIN: &str = "135790";
+
+/// A duress PIN set inside a decoy lives in the app's process until the decoy locks (one app,
+/// one wallet open), so the tests that set one take turns.
+fn one_decoy_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-duress-{tag}-{}", std::process::id()));
@@ -92,6 +99,7 @@ fn files(dir: &Path) -> Vec<String> {
 
 #[test]
 fn the_duress_pin_opens_only_the_decoy() {
+    let _turn = one_decoy_at_a_time();
     let dir = temp_dir("flow");
     let store = Arc::new(MemoryStore::new(None));
     let ctrl = start(&dir, &store);
@@ -256,6 +264,7 @@ fn answer(ctrl: &Controller, cmd: Command) -> (String, bool) {
 
 #[test]
 fn a_decoy_takes_only_its_own_passcode_for_the_duress_pin_as_a_real_wallet_does() {
+    let _turn = one_decoy_at_a_time();
     let dir = temp_dir("own-passcode");
     let store = Arc::new(MemoryStore::new(None));
     let ctrl = start(&dir, &store);

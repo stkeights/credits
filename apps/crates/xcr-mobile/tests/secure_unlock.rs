@@ -161,7 +161,7 @@ fn an_older_passcode_only_wallet_is_bound_on_unlock() {
     let dir = temp_dir("migrate");
     std::fs::create_dir_all(&dir).unwrap();
     let seed = [0x42u8; 32];
-    let file = xcr_sdk::encrypt_wallet_seed(&seed, PASSCODE, [1; 16], 1).unwrap();
+    let file = xcr_sdk::seal_legacy_xcrenc03(&seed, PASSCODE, [1; 16], 1).unwrap();
     std::fs::write(dir.join("wallet.dat"), file).unwrap();
 
     let store = Arc::new(MemoryStore::new(None));
@@ -185,6 +185,30 @@ fn an_older_passcode_only_wallet_is_bound_on_unlock() {
         passcode: PASSCODE.into(),
     });
     assert_eq!(wait(&again, "unlock", |s| s.ready()).address, s.address);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wallet_from_a_newer_version_is_left_as_it_is() {
+    let dir = temp_dir("newer");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut file = xcr_sdk::seal_paired_wallet(&[0x43; 32], PASSCODE)
+        .unwrap()
+        .to_vec();
+    file[..8].copy_from_slice(b"XCRENC07");
+    std::fs::write(dir.join("wallet.dat"), &file).unwrap();
+
+    let store = Arc::new(MemoryStore::new(None));
+    let ctrl = start(&dir, &store);
+    ctrl.send(Command::Unlock {
+        passcode: PASSCODE.into(),
+    });
+    let s = wait(&ctrl, "refusal", |s| s.toast.is_some());
+    assert!(s.locked);
+    let said = last_toast(&s);
+    assert!(said.contains("newer version of Credits"), "{said}");
+    assert!(said.contains("left as it is"), "{said}");
+    assert_eq!(std::fs::read(dir.join("wallet.dat")).unwrap(), file);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

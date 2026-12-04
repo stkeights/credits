@@ -41,7 +41,7 @@ use xcr_sdk::cash_links::normalize_cash_link_pin;
 use xcr_sdk::format_utc_minute;
 
 use super::send;
-use crate::core::controller::cash_links::CashLinkCommand;
+use crate::core::controller::cash_links::{CashLinkCommand, link_problem};
 use crate::core::{Command, Controller, Snapshot, fee, now_secs};
 use crate::ui::Review;
 use crate::ui::payments::{PasteField, State};
@@ -87,7 +87,7 @@ pub(super) fn claim(
     let now = now_secs();
     let mut dead = false;
     match &link {
-        Some(Err(e)) => widgets::error(ui, pal, &e.to_string()),
+        Some(Err(e)) => widgets::error(ui, pal, &link_problem(e)),
         Some(Ok(l)) => {
             if st.cash.looked_for != Some(l.claim_id) {
                 st.cash.looked_for = Some(l.claim_id);
