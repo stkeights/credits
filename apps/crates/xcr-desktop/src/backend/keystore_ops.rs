@@ -293,9 +293,9 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         st.presigned_later = Default::default();
         // Estate cards are kept in memory only, and never past a lock.
         st.estate = Default::default();
-        if crate::safety_tab::end_session(real_app_dir, st) {
+        if let Some(real) = crate::safety_tab::end_session(real_app_dir, st) {
             // The decoy closed: show the real wallet's locked screen and data again.
-            restore_real_wallet_view(real_app_dir, pubkey_cache_file, st);
+            restore_real_wallet_view(real_app_dir, pubkey_cache_file, st, &real);
         }
         st.locked = true;
         set_toast(

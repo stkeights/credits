@@ -48,7 +48,7 @@ pub(crate) use handler::handle;
 pub use looked_after::render_looked_after;
 pub use send_review::{annotate_review, send_extras};
 pub(crate) use session::{
-    after_balance_change, after_send, begin_session, data_dir, end_session, real_dir,
+    RealView, after_balance_change, after_send, begin_session, data_dir, end_session, real_dir,
     reload_notebook,
 };
 pub use shield_card::{blocks as shield_blocks, held as shield_held, urgent_banners};

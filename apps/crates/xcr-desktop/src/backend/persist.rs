@@ -76,7 +76,7 @@ pub(super) fn apply_settings_text(cfg_txt: &str, st: &mut UiSnapshot) {
     };
 }
 
-pub(super) fn format_settings_body(st: &UiSnapshot) -> String {
+pub(crate) fn format_settings_body(st: &UiSnapshot) -> String {
     format!(
         "onboarding_done={}\nearning={}\narm_mainnet={}\nhandle_practice={}\nhandle_mainnet={}\npower_mode={}\ngpu_boost={}\ndark_mode={}\nhide_figures={}\nauto_update={}\n",
         st.onboarding_done as u8,

@@ -239,16 +239,18 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.sos = fresh.sos;
 }
 
-/// After a decoy session: the real wallet's files and cached identity, as at startup.
+/// After a decoy session: the real wallet's view as it was when the decoy opened (its network
+/// and settings), and its files and cached identity.
 pub(super) fn restore_real_wallet_view(
     app_dir: &Path,
     pubkey_cache_file: &Path,
     st: &mut UiSnapshot,
+    real: &crate::safety_tab::RealView,
 ) {
     clear_wallet_view(st);
-    if let Ok(cfg) = fs::read_to_string(app_dir.join("settings.txt")) {
-        apply_settings_text(&cfg, st);
-    }
+    // The network first: the handle shown and the vault loaded below are the network's.
+    st.active_mode = real.mode;
+    apply_settings_text(&real.settings, st);
     // The real wallet's network is back: core follows it.
     xcr_cli::set_cli_network(st.active_mode.network());
     load_vault_state_for_mode(app_dir, st.active_mode, &mut st.vault);

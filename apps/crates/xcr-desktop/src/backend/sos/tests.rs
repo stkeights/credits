@@ -361,8 +361,8 @@ fn core_is_told_the_network_whenever_the_app_chooses_one() {
     }
     app.run(UserCommand::LockWallet);
 
-    // The decoy switches network; when it locks, core is on the network the real wallet's view
-    // is shown on again.
+    // The decoy switches network; when it locks, the real wallet's view is back on its own
+    // network, and core with it.
     app.run(UserCommand::UnlockWallet {
         password: PIN.into(),
     });
@@ -378,6 +378,7 @@ fn core_is_told_the_network_whenever_the_app_chooses_one() {
     app.run(UserCommand::LockWallet);
     assert!(!in_decoy(&app));
     assert_eq!(xcr_cli::cli_network(), net(&app));
+    assert_eq!(net(&app), NetworkProfile::TestnetBeta);
 }
 
 #[test]
@@ -493,4 +494,48 @@ fn a_decoy_takes_only_its_own_password_for_the_duress_pin_as_a_real_wallet_does(
     assert_eq!(remove(PIN), "Duress PIN is off.");
     assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_none());
     app.run(UserCommand::LockWallet);
+}
+
+#[test]
+fn after_a_decoy_the_real_wallet_is_back_on_its_own_network_and_settings() {
+    let _guards = guards_test_lock();
+    let app = App::with_duress_pin("real-view", &xcr_sdk::new_master_seed());
+    let practice = ActiveNetworkMode::PracticeTestnet;
+    for settings_saved in [false, true] {
+        if settings_saved {
+            // The real wallet saves its settings once.
+            app.run(UserCommand::UnlockWallet {
+                password: PASSWORD.into(),
+            });
+            app.run(UserCommand::SetDarkMode(false));
+            app.run(UserCommand::LockWallet);
+        }
+        assert_eq!(app.dir.join("settings.txt").exists(), settings_saved);
+        assert_eq!(app.snap().active_mode, practice);
+
+        // The decoy moves to mainnet and changes a setting.
+        app.run(UserCommand::UnlockWallet {
+            password: PIN.into(),
+        });
+        assert!(in_decoy(&app));
+        super::super::session::switch_network(
+            &app.dir,
+            &app.state,
+            &app.unlocked,
+            &app.bot,
+            ActiveNetworkMode::MainnetLiveOrStandby,
+        );
+        app.run(UserCommand::SetDarkMode(true));
+        assert!(app.snap().dark_mode);
+        assert_eq!(xcr_cli::cli_network(), NetworkProfile::Mainnet);
+
+        app.run(UserCommand::LockWallet);
+        let snap = app.snap();
+        assert_eq!(
+            snap.active_mode, practice,
+            "settings saved: {settings_saved}"
+        );
+        assert!(!snap.dark_mode, "settings saved: {settings_saved}");
+        assert_eq!(xcr_cli::cli_network(), practice.network());
+    }
 }

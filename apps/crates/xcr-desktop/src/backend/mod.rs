@@ -95,6 +95,7 @@ pub use display::{
     format_countdown, format_vault_remaining, mask_figures_in_line, vault_unlock_progress,
 };
 pub(crate) use history::record_in_book;
+pub(crate) use persist::format_settings_body;
 pub use rpc_pool::{PollerRpcPool, rpc_call_prefer_primary_pooled};
 pub use snapshot::{ActiveNetworkMode, CpuPowerMode, SharedUiState, UiSnapshot, WalletMove};
 pub(crate) use snapshot::{mutate_state, read_state, set_toast};

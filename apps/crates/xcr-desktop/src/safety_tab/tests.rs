@@ -36,14 +36,14 @@ fn a_decoy_session_writes_to_its_own_folder_and_cleans_up() {
     assert!(scratch.exists());
     assert_eq!(real_dir(&scratch), app);
     assert!(!st.safety.duress_on, "the decoy shows the PIN as off");
-    assert!(end_session(&app, &mut st));
+    assert!(end_session(&app, &mut st).is_some());
     assert!(!scratch.exists());
     assert_eq!(data_dir(&app), app);
 
     begin_session(&app, &mut st, &[5; 32], SlotRole::Guarded);
     assert!(!decoy_open(&app));
     assert!(st.safety.duress_on);
-    assert!(!end_session(&app, &mut st));
+    assert!(end_session(&app, &mut st).is_none());
     let _ = std::fs::remove_dir_all(&app);
 }
 
@@ -78,9 +78,9 @@ fn a_decoy_session_belongs_to_its_own_app_folder() {
     assert_eq!(super::session_decoy(&b, "731905"), None);
 
     // Locking `b` leaves `a`'s session as it is; locking `a` ends it.
-    assert!(!end_session(&b, &mut sb));
+    assert!(end_session(&b, &mut sb).is_none());
     assert!(decoy_open(&a) && scratch.exists());
-    assert!(end_session(&a, &mut sa));
+    assert!(end_session(&a, &mut sa).is_some());
     assert!(!scratch.exists());
     assert_eq!(super::session_decoy(&a, "731905"), None);
     let _ = std::fs::remove_dir_all(&base);

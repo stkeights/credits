@@ -25,12 +25,22 @@ pub(super) struct SessionPin {
     pub(super) master: ZeroizingSeed,
 }
 
-/// An open decoy session: the app folder it stands in for, its throwaway folder, and a duress
-/// PIN set inside it.
+/// What the real wallet's view was when a decoy session opened: put back when it locks. The
+/// decoy may switch network or change settings; what it saves goes to its throwaway folder, and
+/// the network is saved nowhere, so neither the app's folder nor a missing settings file can
+/// say what the real wallet's view was.
+pub(crate) struct RealView {
+    pub(crate) mode: ActiveNetworkMode,
+    pub(crate) settings: String,
+}
+
+/// An open decoy session: the app folder it stands in for, its throwaway folder, a duress PIN
+/// set inside it, and the real wallet's view to put back.
 struct DecoySession {
     real: PathBuf,
     scratch: DecoyScratch,
     pin: Option<SessionPin>,
+    view: RealView,
 }
 
 /// The open decoy sessions, one at most per app folder. Everything a session holds belongs to
@@ -84,6 +94,10 @@ pub(crate) fn begin_session(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32]
             real: app_dir.to_path_buf(),
             scratch,
             pin: None,
+            view: RealView {
+                mode: st.active_mode,
+                settings: crate::backend::format_settings_body(st),
+            },
         });
     }
     let path = notebook_path(&data_dir(app_dir), st.pocket_address);
@@ -102,14 +116,13 @@ pub(crate) fn reload_notebook(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 3
 }
 
 /// Called on lock with the app's own folder. Ends its decoy session (deleting its folder and
-/// forgetting a PIN set in it) and returns `true` if one was open, so the backend can put the
-/// real wallet's view back.
-pub(crate) fn end_session(app_dir: &Path, st: &mut UiSnapshot) -> bool {
+/// forgetting a PIN set in it) and, if one was open, returns the real wallet's view to put
+/// back.
+pub(crate) fn end_session(app_dir: &Path, st: &mut UiSnapshot) -> Option<RealView> {
     st.safety = SafetyView::default();
     let mut all = DECOYS.lock().unwrap();
-    let before = all.len();
-    all.retain(|d| d.real != app_dir);
-    all.len() != before
+    let at = all.iter().position(|d| d.real == app_dir)?;
+    Some(all.remove(at).view)
 }
 
 pub(super) fn save_notebook(app_dir: &Path, st: &UiSnapshot, seed: &[u8; 32]) {
