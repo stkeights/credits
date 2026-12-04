@@ -171,7 +171,11 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
                     .selected_text(current.map_or("No tokens listed", |a| a.ticker.as_str()))
                     .show_ui(ui, |ui| {
                         for a in &ex.assets {
-                            let txt = format!("{} (you have {})", a.ticker, a.owner_balance);
+                            let txt = format!(
+                                "{} (you have {})",
+                                a.ticker,
+                                xcr_types::group_thousands(a.owner_balance)
+                            );
                             ui.selectable_value(&mut st.token, Some(a.asset_id), txt);
                         }
                     });

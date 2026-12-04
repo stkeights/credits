@@ -408,14 +408,9 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
             cli_send_token_with_seed(&seed, &asset_id.to_hex(), recipient.trim(), units, salt, ep)
         };
         match res {
-            Ok(NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                message,
-                ..
-            }) => {
-                mutate_state(state, |st| {
-                    set_toast(st, format!("Sent {units} {ticker}. ({message})"), true);
-                });
+            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                let done = format!("Sent {} {ticker}.", xcr_types::group_thousands(units));
+                mutate_state(state, |st| set_toast(st, done, true));
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {

@@ -171,8 +171,8 @@ fn render_p2p_fiat_left_card(
                         xcr_amount_str: f_ui.offer_xcr_str.clone(),
                     },
                 )
-                .hero(format!("{} XCR", f_ui.offer_xcr_str.trim()))
-                .line("You sell", format!("{} XCR", f_ui.offer_xcr_str.trim()))
+                .hero(kit::typed_xcr(&f_ui.offer_xcr_str))
+                .line("You sell", kit::typed_xcr(&f_ui.offer_xcr_str))
                 .line(
                     "You're paid",
                     format!("{} via {}", f_ui.offer_fiat_amount_str.trim(), rail.1),
@@ -264,7 +264,7 @@ fn render_p2p_fiat_left_card(
                         fiat_label: f_ui.lock_fiat_memo.clone(),
                     },
                 )
-                .hero(format!("{} XCR", f_ui.lock_trade_xcr_str.trim()))
+                .hero(kit::typed_xcr(&f_ui.lock_trade_xcr_str))
                 .address(
                     "Buyer's key",
                     f_ui.lock_buyer_pubkey_hex66.trim().to_owned(),

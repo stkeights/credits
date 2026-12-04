@@ -161,8 +161,8 @@ pub(super) fn render_spread_bot(
                                 "Spread each side",
                                 format!("{}.{:02}%", ex_ui.bot_half_spread_bps / 100, ex_ui.bot_half_spread_bps % 100),
                             )
-                            .line("Order size", format!("{} {}", ex_ui.bot_units_per_side, asset.ticker))
-                            .line("Most XCR it can use", format!("{} XCR", ex_ui.bot_max_xcr_str.trim()))
+                            .line("Order size", format!("{} {}", xcr_types::group_thousands(ex_ui.bot_units_per_side), asset.ticker))
+                            .line("Most XCR it can use", crate::kit::typed_xcr(&ex_ui.bot_max_xcr_str))
                             .warn("The bot trades on its own with a key that can trade but never withdraw. Stop it any time."),
                         );
                 }

@@ -94,7 +94,10 @@ pub(super) fn handle_pay_converting(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         mutate_state(state, |st| {
             set_toast(
                 st,
-                format!("Not enough {in_ticker}: this payment can use up to {max_in_units}."),
+                format!(
+                    "Not enough {in_ticker}: this payment can use up to {} {in_ticker}.",
+                    xcr_types::group_thousands(max_in_units)
+                ),
                 false,
             );
         });

@@ -873,7 +873,11 @@ fn burn_card(
                             if ui
                                 .selectable_label(
                                     on,
-                                    format!("{} (you hold {})", a.ticker, a.owner_balance),
+                                    format!(
+                                        "{} (you hold {})",
+                                        a.ticker,
+                                        xcr_types::group_thousands(a.owner_balance)
+                                    ),
                                 )
                                 .clicked()
                             {

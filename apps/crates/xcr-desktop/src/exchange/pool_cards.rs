@@ -72,7 +72,7 @@ pub(super) fn render_pool_add_card(
                         "In the pool: {} and {} · {} shares",
                         snap.display_amount(pool.reserve_xcr),
                         format_units(pool.reserve_asset, &asset.ticker, snap.hide_figures),
-                        pool.total_lp_shares
+                        xcr_types::group_thousands(pool.total_lp_shares)
                     ))
                     .small(),
                 );
@@ -120,8 +120,11 @@ pub(super) fn render_pool_add_card(
                         },
                     )
                     .hero(format!("XCR / {}", asset.ticker))
-                    .line("XCR", format!("{} XCR", ex_ui.amm_xcr_str.trim()))
-                    .line(asset.ticker.clone(), ex_ui.amm_units_str.trim().to_owned())
+                    .line("XCR", kit::typed_xcr(&ex_ui.amm_xcr_str))
+                    .line(
+                        asset.ticker.clone(),
+                        kit::typed_units(&ex_ui.amm_units_str, &asset.ticker),
+                    )
                     .warn("You can withdraw any time. You get back your share of the pool then, which can be less than you put in if the token's price moves."),
                 );
             }
@@ -169,7 +172,7 @@ pub(super) fn render_pool_withdraw_card(
                         units_or_lp_str: ex_ui.amm_burn_lp_str.clone(),
                     },
                 )
-                .hero(format!("{} pool shares", ex_ui.amm_burn_lp_str.trim()))
+                .hero(kit::typed_units(&ex_ui.amm_burn_lp_str, "pool shares"))
                 .line("Pool", format!("XCR / {}", asset.ticker))
                 .line("You get back", "Your share of both sides of the pool"),
             );

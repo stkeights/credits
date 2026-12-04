@@ -368,7 +368,11 @@ pub(super) fn render_compact_depth_ladder(
         let label = format!(
             "{} {} at {} XCR",
             if sell { "Sell" } else { "Buy" },
-            o.remaining_units,
+            if hide {
+                String::from("•••")
+            } else {
+                xcr_types::group_thousands(o.remaining_units)
+            },
             format_price_bits(o.price_bits_per_unit, hide)
         );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));

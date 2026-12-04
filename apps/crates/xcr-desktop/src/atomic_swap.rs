@@ -306,8 +306,8 @@ fn render_atomic_post_card(
                             timelock_secs: sw_ui.post_timelock_mins * 60,
                         },
                     )
-                    .hero(format!("{} XCR", sw_ui.post_xcr_str.trim()))
-                    .line("You give", format!("{} XCR", sw_ui.post_xcr_str.trim()))
+                    .hero(kit::typed_xcr(&sw_ui.post_xcr_str))
+                    .line("You give", kit::typed_xcr(&sw_ui.post_xcr_str))
                     .line(
                         "You get",
                         format!("{} {}", sw_ui.post_ext_amount_str.trim(), cur_rail.0),

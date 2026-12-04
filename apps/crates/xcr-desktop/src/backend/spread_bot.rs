@@ -243,10 +243,10 @@ pub(super) fn run_spread_bot_tick(
                 .quotes_placed
                 .saturating_add(placed_now);
             st.exchange.spread_bot.last_status = format!(
-                "Quoting around {:.4} XCR: buying at {:.4} XCR, selling at {:.4} XCR",
-                mid_bits as f64 / 1_000_000.0,
-                bid_price as f64 / 1_000_000.0,
-                ask_price as f64 / 1_000_000.0
+                "Quoting around {}: buying at {}, selling at {}",
+                Amount::from_bits(mid_bits).format_display(),
+                Amount::from_bits(bid_price).format_display(),
+                Amount::from_bits(ask_price).format_display()
             );
         });
     }

@@ -115,7 +115,7 @@ pub(super) fn format_units(units: u64, ticker: &str, hide: bool) -> String {
     if hide {
         format!("•••• {ticker}")
     } else {
-        format!("{units} {ticker}")
+        format!("{} {ticker}", xcr_types::group_thousands(units))
     }
 }
 

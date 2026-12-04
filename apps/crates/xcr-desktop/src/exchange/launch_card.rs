@@ -188,7 +188,7 @@ fn launch_review(
     );
     if pool_units > 0 {
         r = r
-            .line("Pool: XCR", format!("{} XCR", pool_xcr_str.trim()))
+            .line("Pool: XCR", kit::typed_xcr(&pool_xcr_str))
             .line(
                 format!("Pool: {ticker}"),
                 format!("{} {ticker}", xcr_types::group_thousands(pool_units)),

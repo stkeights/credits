@@ -995,6 +995,24 @@ pub fn count(n: u64) -> String {
     xcr_types::group_thousands(n)
 }
 
+/// An XCR amount as typed in a box, shown the way the rest of the app shows amounts
+/// (`10,400.00 XCR` for "10400"), for a review line. Text that isn't an amount is shown as typed,
+/// so the review never invents a figure.
+pub fn typed_xcr(typed: &str) -> String {
+    let t = typed.trim();
+    xcr_sdk::parse_decimal_xcr(t).map_or_else(|| format!("{t} XCR"), |a| a.format_display())
+}
+
+/// A whole number of token units as typed in a box, with its ticker and thousands grouped
+/// (`10,400 USDX`); text that isn't a whole number is shown as typed.
+pub fn typed_units(typed: &str, ticker: &str) -> String {
+    let t = typed.trim();
+    match t.parse::<u64>() {
+        Ok(n) => format!("{} {ticker}", count(n)),
+        Err(_) => format!("{t} {ticker}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use xcr_types::Amount;
@@ -1015,5 +1033,14 @@ mod tests {
         );
         assert_eq!(super::input_amount(Amount::from_bits(500_000)), "0.50");
         assert_eq!(super::input_amount(Amount::ZERO), "0.00");
+    }
+
+    #[test]
+    fn typed_amounts_are_shown_with_separators() {
+        assert_eq!(super::typed_xcr(" 10400 "), "10,400.00 XCR");
+        assert_eq!(super::typed_xcr("1284.5"), "1,284.50 XCR");
+        assert_eq!(super::typed_xcr("lots"), "lots XCR");
+        assert_eq!(super::typed_units("10400", "USDX"), "10,400 USDX");
+        assert_eq!(super::typed_units("1.5", "USDX"), "1.5 USDX");
     }
 }

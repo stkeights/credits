@@ -192,9 +192,17 @@ pub(super) fn render_orderbook_entry_card(
 
         ui.add_space(8.0);
         let btn_txt = if ex_ui.order_is_sell {
-            format!("Review order: sell {} {}", units, asset.ticker)
+            format!(
+                "Review order: sell {} {}",
+                xcr_types::group_thousands(units),
+                asset.ticker
+            )
         } else {
-            format!("Review order: buy {} {}", units, asset.ticker)
+            format!(
+                "Review order: buy {} {}",
+                xcr_types::group_thousands(units),
+                asset.ticker
+            )
         };
         if xcr_ui::Button::primary(btn_txt)
             .full_width()
