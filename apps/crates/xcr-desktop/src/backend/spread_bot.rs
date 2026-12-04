@@ -46,6 +46,8 @@ use crate::exchange::{bind_or_revoke_trade_key, derive_trade_key_seed, submit_pr
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;
 use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
+use super::trade_words::bot_key_refused;
+use super::worker::network_error;
 
 pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
@@ -85,14 +87,7 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
         let ep = ctx.wallet_rpc_endpoint(read_state(state).active_mode);
 
         match bind_or_revoke_trade_key(seed.as_bytes(), enable, ep) {
-            Ok((
-                proxy_pk,
-                NodeRpcResponse::ContractReceipt {
-                    accepted: true,
-                    message,
-                    ..
-                },
-            )) => {
+            Ok((proxy_pk, NodeRpcResponse::ContractReceipt { accepted: true, .. })) => {
                 if enable {
                     let p_seed = ZeroizingSeed::new(derive_trade_key_seed(seed.as_bytes()));
                     *bot_proxy_seed.lock().unwrap() = Some(p_seed);
@@ -104,8 +99,10 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
                         st.exchange.spread_bot.units_per_side = units_per_side.max(1);
                         st.exchange.spread_bot.max_xcr_budget = max_budget;
                         st.exchange.spread_bot.proxy_address_short = short_proxy;
-                        st.exchange.spread_bot.last_status = format!(
-                            "On ({message}). It updates its buy and sell orders around the price about every 12 seconds."
+                        // The node's receipt names the key's role for developers; the
+                        // status says what the bot does (DESIGN.md §6).
+                        st.exchange.spread_bot.last_status = String::from(
+                            "On. It updates its buy and sell orders around the price about every 12 seconds.",
                         );
                         set_toast(
                             st,
@@ -132,9 +129,10 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
                 }
             }
             Ok((_, NodeRpcResponse::ContractReceipt { message, .. })) => {
-                mutate_state(state, |st| set_toast(st, message, false));
+                let said = bot_key_refused(&message, enable);
+                mutate_state(state, |st| set_toast(st, said, false));
             }
-            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            Err(e) => mutate_state(state, |st| set_toast(st, network_error(&e), false)),
             _ => {}
         }
     }

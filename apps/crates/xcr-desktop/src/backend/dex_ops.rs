@@ -52,8 +52,9 @@ use super::fallback_rpc_endpoint;
 use super::rpc_pool::PollerRpcPool;
 use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
 use super::trade_words::{
-    cancel_refused, order_cancelled, order_placed, swap_done_words, swap_refused,
+    cancel_refused, order_cancelled, order_placed, order_refused, swap_done_words, swap_refused,
 };
+use super::worker::network_error;
 
 pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
@@ -122,7 +123,7 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
                 let said = swap_refused(&message, &ticker);
                 mutate_state(state, |st| set_toast(st, said, false));
             }
-            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            Err(e) => mutate_state(state, |st| set_toast(st, network_error(&e), false)),
             _ => {}
         }
     }
@@ -206,9 +207,10 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
-                mutate_state(state, |st| set_toast(st, message, false));
+                let said = order_refused(&message, &ticker);
+                mutate_state(state, |st| set_toast(st, said, false));
             }
-            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            Err(e) => mutate_state(state, |st| set_toast(st, network_error(&e), false)),
             _ => {}
         }
     }
@@ -252,7 +254,7 @@ pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) 
                 let said = cancel_refused(&message);
                 mutate_state(state, |st| set_toast(st, said, false));
             }
-            Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
+            Err(e) => mutate_state(state, |st| set_toast(st, network_error(&e), false)),
             _ => {}
         }
     }

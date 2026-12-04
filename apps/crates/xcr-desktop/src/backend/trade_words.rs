@@ -36,9 +36,10 @@
 //! developers ("best-price swap via pool: … (order book offered …)", "resting order cancelled
 //! and escrow refunded in 1-RTT"); a toast says what happened and what happens next in plain
 //! words instead (`docs/DESIGN.md` §6, snackbar), and names no route, protocol or field. The
-//! texts read here are the ones `xcr-node` (`pools_and_onboarding/best_price_swap.rs`) and
-//! `xcr-ops` (`orders.rs`) write; one this app doesn't know still gets a plain sentence, never
-//! the node's own words.
+//! texts read here are the ones `xcr-node` writes (`pools_and_onboarding/best_price_swap.rs`,
+//! `exchange_and_polls/orders.rs` and its staged ledger, `pools_and_onboarding/restricted_keys.rs`
+//! for the spread bot's key); one this app doesn't know still gets a plain sentence, never the
+//! node's own words.
 
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
@@ -106,6 +107,29 @@ pub(crate) fn swap_refused(reason: &str, ticker: &str) -> String {
     }
 }
 
+/// Why the network turned an order down, from the reasons `orders.rs` and its staged ledger
+/// give. A refused order changes nothing, so each says nothing was placed, and what to do.
+pub(crate) fn order_refused(reason: &str, ticker: &str) -> String {
+    let r = reason.to_ascii_lowercase();
+    if r.contains("insufficient token units") {
+        format!("Not enough {ticker} to sell. Nothing was placed.")
+    } else if r.contains("insufficient") {
+        String::from("Not enough XCR for this order and its fee. Nothing was placed.")
+    } else if r.contains("pocket not found") {
+        String::from(
+            "This wallet isn't on the network yet. Receive some XCR first, then place the order.",
+        )
+    } else if r.contains("overflow") {
+        String::from("That order is too large. Try fewer units or a lower price.")
+    } else if r.contains("unknown asset") {
+        format!(
+            "The network couldn't check this order, or doesn't list {ticker}. Nothing was placed."
+        )
+    } else {
+        String::from("The network turned this order down, so nothing was placed.")
+    }
+}
+
 /// A placed order in words: what it buys or sells, at what price, and what happens to the part
 /// that didn't fill at once.
 pub(crate) fn order_placed(
@@ -147,6 +171,36 @@ pub(crate) fn cancel_refused(reason: &str) -> String {
         String::from("Only the wallet that placed this order can cancel it. Nothing changed.")
     } else {
         String::from("The network didn't cancel this order. Nothing changed.")
+    }
+}
+
+/// Why the network turned down the spread bot's trading key, from the reasons
+/// `restricted_keys.rs` gives for a bind or a revoke. `starting` says which was asked; either
+/// way nothing was spent and the bot stays as it was.
+pub(crate) fn bot_key_refused(reason: &str, starting: bool) -> String {
+    let r = reason.to_ascii_lowercase();
+    let stays = if starting {
+        "The bot is still off"
+    } else {
+        "The bot is still on"
+    };
+    if r.contains("bound with its limits") || r.contains("no limits on record") {
+        format!(
+            "The network only accepts a bot's trading key with price and daily limits, and the \
+             spread bot doesn't set them. {stays} and nothing was spent."
+        )
+    } else if r.contains("pocket not found") {
+        String::from(
+            "This wallet isn't on the network yet. Receive some XCR first, then start the bot.",
+        )
+    } else if r.contains("insufficient") {
+        format!("Not enough XCR for the network fee. {stays} and nothing was spent.")
+    } else if r.contains("signature") {
+        format!(
+            "The network couldn't check this wallet's signature. {stays} and nothing was spent."
+        )
+    } else {
+        format!("The network turned this down. {stays} and nothing was spent.")
     }
 }
 
@@ -241,6 +295,37 @@ mod tests {
             .iter()
             .map(|r| cancel_refused(r)),
         );
+        said.extend(
+            [
+                "rejected: invalid LimitOrder or unknown asset",
+                "rejected: Pocket not found",
+                "rejected: recipient Pocket not found",
+                "rejected: insufficient XCR balance",
+                "rejected: insufficient token units",
+                "rejected: order quote overflow",
+                "rejected: XCR proceeds overflow",
+                "rejected: XCR balance overflow",
+                "rejected: corrupt bid escrow",
+                "something new",
+            ]
+            .iter()
+            .map(|r| order_refused(r, "USDX")),
+        );
+        said.extend(
+            [
+                "rejected: a trade-only key must be bound with its limits: the token it may \
+                 trade, its lowest sell price, its highest buy price and its daily caps \
+                 (`restricted-key-bind --role trade` with `--asset`)",
+                "rejected: this trade-only key has no limits on record: its owner must bind it \
+                 again with limits",
+                "rejected: invalid RestrictedKey bind signature",
+                "rejected: owner Pocket not found",
+                "rejected: insufficient owner XCR for fee",
+                "something new",
+            ]
+            .iter()
+            .flat_map(|r| [bot_key_refused(r, true), bot_key_refused(r, false)]),
+        );
         said.push(order_cancelled(
             "resting order cancelled and escrow refunded in 1-RTT",
         ));
@@ -260,6 +345,11 @@ mod tests {
                 "maker",
                 "overflow",
                 "signature verification",
+                "rejected",
+                "LimitOrder",
+                "RestrictedKey",
+                "trade-only",
+                "--",
             ] {
                 assert!(!s.contains(word), "{s:?} says {word:?}");
             }
@@ -270,6 +360,14 @@ mod tests {
             swap_refused("best-price swap: sell output below min_out", "USDX"),
             "The price moved further than your price room allows, so nothing was swapped. \
              Check the new price and try again."
+        );
+        assert_eq!(
+            order_refused("rejected: insufficient token units", "USDX"),
+            "Not enough USDX to sell. Nothing was placed."
+        );
+        assert!(
+            bot_key_refused("rejected: owner Pocket not found", false)
+                .starts_with("This wallet isn't on the network yet.")
         );
         assert_eq!(
             order_cancelled("resting order cancelled and escrow refunded in 1-RTT"),
