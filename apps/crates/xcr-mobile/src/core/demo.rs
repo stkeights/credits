@@ -321,7 +321,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         together: demo_together(me),
         group_tabs: together_more::demo_group_tabs(me),
         milestones: together_more::demo_milestones(me),
-        offline: demo_offline(),
+        offline: demo_offline(me),
         outbox: demo_outbox(me),
         family: demo_family(),
         guardian: xcr_cli::guardian::GuardianView {
@@ -436,7 +436,7 @@ fn demo_ownership(
 
 /// The Offline screen: 20 XCR set aside with 12.50 left, a payment received offline that
 /// settled and one waiting, and a payment signed for someone else to pass on.
-fn demo_offline() -> xcr_cli::offline::OfflineView {
+fn demo_offline(me: Address) -> xcr_cli::offline::OfflineView {
     use xcr_cli::offline::{
         AllowanceOnChain, AllowanceView, OfflineView, ReceivedStatus, ReceivedView, RelayStatus,
         RelayView,
@@ -479,11 +479,16 @@ fn demo_offline() -> xcr_cli::offline::OfflineView {
         ],
         outbox: vec![RelayView {
             tx_id: Hash32([0x31; 32]),
+            from: me,
             to: shop,
             amount: xcr(6, 0),
+            mine: true,
+            offline_payment: false,
             made_unix: now - 1_800,
             via: "text message".into(),
             status: RelayStatus::Waiting,
+            tries: 0,
+            next_try_unix: now - 1_800,
         }],
         accept_limit: xcr(25, 0),
         network_cap: xcr(100, 0),

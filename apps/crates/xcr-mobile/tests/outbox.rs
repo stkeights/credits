@@ -38,7 +38,7 @@
 //! its own that never lands in the app's folder.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
@@ -49,8 +49,9 @@ use xcr_mobile::core::controller::outbox::OutboxCommand;
 use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::outbox::{
-    ItemState, Kept, MAX_TRIES, OutboxItem, Outcome, Unreadable, Whose, decode, encode, forward,
-    keep, load, outbox_path, plain_reason, remove, save, track_own, try_again,
+    ItemState, Kept, MAX_TRIES, OutboxItem, Outcome, Round, Unreadable, Whose, decode, encode,
+    forward, keep, load, note_core_round, outbox_path, plain_reason, remove, save, track_own,
+    try_again,
 };
 use xcr_mobile::core::{
     Appearance, Command, Controller, MemoryStore, Network, SecureStore, Snapshot,
@@ -59,13 +60,23 @@ use xcr_mobile::ui::MobileApp;
 use xcr_net::NodeRpcRequest;
 use xcr_types::{Address, Amount, Hash32};
 
-/// A real signed payment code (`xcrrelay1_…`) from `seed`, on payment lane `lane`.
+/// Core checks a relay code's signature for the network the whole process is on
+/// (`xcr_cli::cli_network`, which a controller sets): tests that sign or read codes, or switch
+/// networks, take turns.
+fn one_network_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A real signed payment code (`xcrrelay1_…`) from `seed`, on payment lane `lane`, for the
+/// network the process is on now.
 fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
     let to = Address::from_bytes([0x5a; 32]);
     let amount = Amount::from_credits(credits).unwrap();
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
     let (sender, sender_pubkey, tx_id, sig65) =
-        xcr_sdk::sign_parallel_lane_pay(&seed, &to, lane, 0, amount, fee).unwrap();
+        xcr_sdk::sign_parallel_lane_pay(&xcr_cli::cli_chain(), &seed, &to, lane, 0, amount, fee)
+            .unwrap();
     let req = NodeRpcRequest::ParallelLanePay {
         tx_id,
         sender,
@@ -144,6 +155,7 @@ fn the_outbox_file_round_trips_and_only_opens_for_its_wallet() {
 
 #[test]
 fn a_code_is_kept_once_by_its_transaction_id_and_says_whose_it_is() {
+    let _turn = one_network_at_a_time();
     let their_seed = [0x11; 32];
     let (code, tx) = signed_code(their_seed, 7, 3);
     let me = Address::from_bytes([0x77; 32]);
@@ -255,11 +267,16 @@ fn remove_forgets_their_code_and_hides_my_own_payment() {
     let mut items = vec![waiting(1)];
     let own = vec![RelayView {
         tx_id: Hash32([9; 32]),
+        from: me,
         to: Address::from_bytes([3; 32]),
         amount: Amount::from_bits(5),
+        mine: true,
+        offline_payment: false,
         made_unix: 900,
         via: String::new(),
         status: RelayStatus::Waiting,
+        tries: 0,
+        next_try_unix: 900,
     }];
     assert!(track_own(&mut items, &own, &me));
     assert!(!track_own(&mut items, &own, &me), "listed twice");
@@ -276,6 +293,117 @@ fn remove_forgets_their_code_and_hides_my_own_payment() {
     track_own(&mut items, &settled, &me);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].state, ItemState::Removed);
+}
+
+/// One of this wallet's relayed payments as core's offline record lists it.
+fn in_core(tx: u8, me: Address, status: RelayStatus, tries: u32) -> RelayView {
+    RelayView {
+        tx_id: Hash32([tx; 32]),
+        from: me,
+        to: Address::from_bytes([3; 32]),
+        amount: Amount::from_bits(5),
+        mine: true,
+        offline_payment: true,
+        made_unix: 900,
+        via: String::new(),
+        status,
+        tries,
+        next_try_unix: 900 + u64::from(tries) * 120,
+    }
+}
+
+#[test]
+fn core_sends_its_own_record_and_the_outbox_shows_where_each_stands() {
+    let me = Address::from_bytes([0x77; 32]);
+    let mut items = vec![waiting(1)];
+    let own = vec![
+        in_core(9, me, RelayStatus::Waiting, 0),
+        in_core(8, me, RelayStatus::Waiting, 0),
+    ];
+    assert!(track_own(&mut items, &own, &me));
+    // Core lists newest first, and so does the outbox.
+    let order: Vec<Hash32> = items.iter().map(|i| i.tx_id).collect();
+    assert_eq!(
+        order,
+        vec![Hash32([9; 32]), Hash32([8; 32]), Hash32([1; 32])]
+    );
+    assert!(items[0].offline_payment && items[0].whose == Whose::Mine);
+
+    // A round here sends only the code kept on this phone: core sends its own record.
+    let mut sent = Vec::new();
+    forward(&mut items, 1_000, |i| {
+        sent.push(i.tx_id);
+        Outcome::Accepted
+    });
+    assert_eq!(sent, vec![Hash32([1; 32])]);
+
+    // Core's refresh: one held for a double spend, one that failed to reach the network.
+    let before = items.clone();
+    let after_refresh = vec![
+        in_core(9, me, RelayStatus::Held, 0),
+        in_core(8, me, RelayStatus::Waiting, 1),
+    ];
+    assert!(track_own(&mut items, &after_refresh, &me));
+    assert_eq!(items[0].state, ItemState::Held);
+    assert!(items[0].state.is_done());
+    assert_eq!((items[1].tries, items[1].next_try_unix), (1, 1_020));
+    let mut round = Round::default();
+    note_core_round(&before, &items, &mut round);
+    assert_eq!(round.held, vec![0]);
+    assert!(round.unreachable);
+
+    // Core stopped trying the other one; the outbox says so and counts it.
+    let before = items.clone();
+    let stopped = vec![
+        in_core(9, me, RelayStatus::Held, 0),
+        in_core(8, me, RelayStatus::GaveUp, MAX_TRIES),
+    ];
+    track_own(&mut items, &stopped, &me);
+    assert_eq!(items[1].state, ItemState::GaveUp);
+    let mut round = Round::default();
+    note_core_round(&before, &items, &mut round);
+    assert_eq!(round.gave_up, vec![1]);
+    assert!(round.held.is_empty(), "the held one was told already");
+
+    // A refusal from core is shown in the app's words, made safe to show.
+    let refused = vec![in_core(
+        8,
+        me,
+        RelayStatus::Refused("rejected: \u{202e}odd\nwords".into()),
+        MAX_TRIES,
+    )];
+    track_own(&mut items, &refused, &me);
+    assert_eq!(items[1].state, ItemState::Refused("Odd words.".into()));
+}
+
+#[test]
+fn pending_waits_without_a_failed_try_and_no_answer_counts_one_but_goes_on() {
+    let mut items = vec![waiting(1), waiting(2)];
+    let round = forward(&mut items, 1_000, |i| {
+        if i.tx_id == Hash32([1; 32]) {
+            Outcome::NoAnswer
+        } else {
+            Outcome::Pending
+        }
+    });
+    // The network was there, so the round went on to the second.
+    assert!(round.no_answer && !round.unreachable);
+    assert_eq!(items[0].tries, 1);
+    assert_eq!(items[0].state, ItemState::Waiting);
+    assert!(items[0].next_try_unix > 1_000);
+    // Pending: not a failure, looked at again soon.
+    assert_eq!(round.pending, vec![1]);
+    assert_eq!(items[1].tries, 0);
+    assert_eq!(items[1].state, ItemState::Waiting);
+    assert!(!items[1].is_due(1_000) && items[1].next_try_unix > 1_000);
+
+    // Held is final: the network has it.
+    let then = items[1].next_try_unix;
+    let round = forward(&mut items[1..], then, |_| Outcome::Held);
+    assert_eq!(round.held, vec![0]);
+    assert_eq!(items[1].state, ItemState::Held);
+    // It survives a save as it is.
+    assert_eq!(decode(&encode(&items)).unwrap(), items);
 }
 
 #[test]
@@ -315,6 +443,7 @@ fn outbox_files(dir: &std::path::Path) -> Vec<String> {
 
 #[test]
 fn the_decoy_keeps_its_own_outbox_and_never_writes_to_the_apps_folder() {
+    let _turn = one_network_at_a_time();
     const PASSCODE: &str = "correct horse";
     const PIN: &str = "135790";
     let dir = temp_dir("decoy");

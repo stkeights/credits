@@ -38,8 +38,9 @@
 //! Two kinds of item:
 //!
 //! - **This wallet's own** payments signed to send later (core's relayed payments,
-//!   `xcr_cli::offline`). Core keeps their codes in the wallet's offline record; the outbox
-//!   keeps how often this phone tried to send each one, and whether the person removed it here.
+//!   `xcr_cli::offline`). Core keeps their codes in the wallet's offline record, sends them
+//!   from it by itself (`OfflineAction::Refresh`, with its own tries and waits) and says where
+//!   each stands; the outbox shows that ([`track_own`]) and never sends them on its own.
 //! - **Someone else's** signed code (`xcrrelay1_…` or `xcroffline1_…`) this phone was given to
 //!   pass on. The code is kept here, in full, until the network has it.
 //!
@@ -56,7 +57,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::offline::{RelayStatus, RelayView, read_relay_code};
+use xcr_cli::offline::{RelayOutcome, RelayStatus, RelayView, read_relay_code};
 use xcr_net::NodeRpcRequest;
 use xcr_sdk::payment_receipts::{open_for_wallet, seal_for_wallet};
 use xcr_sdk::{hex_decode_array, hex_encode};
@@ -97,6 +98,9 @@ pub enum ItemState {
     /// The network has it. `already`: it was there before this phone sent it (someone else
     /// passed it on first), so nothing was sent twice.
     Accepted { already: bool },
+    /// An offline payment the network recorded but holds until the payer's allowance closes,
+    /// because the payer signed the same money twice. Nothing more to send.
+    Held,
     /// The network refused it, with its reason in the app's words.
     Refused(String),
     /// This phone tried [`MAX_TRIES`] times without reaching the network and stopped.
@@ -114,6 +118,7 @@ impl ItemState {
             Self::Waiting => "waiting".into(),
             Self::Accepted { already: false } => "accepted".into(),
             Self::Accepted { already: true } => "already".into(),
+            Self::Held => "held".into(),
             Self::Refused(_) => "refused".into(),
             Self::GaveUp => "gaveup".into(),
             Self::Cancelled => "cancelled".into(),
@@ -126,6 +131,7 @@ impl ItemState {
             "waiting" => Self::Waiting,
             "accepted" => Self::Accepted { already: false },
             "already" => Self::Accepted { already: true },
+            "held" => Self::Held,
             "refused" => Self::Refused(reason.to_owned()),
             "gaveup" => Self::GaveUp,
             "cancelled" => Self::Cancelled,
@@ -138,7 +144,7 @@ impl ItemState {
     pub fn is_done(&self) -> bool {
         matches!(
             self,
-            Self::Accepted { .. } | Self::Refused(_) | Self::Cancelled | Self::Removed
+            Self::Accepted { .. } | Self::Held | Self::Refused(_) | Self::Cancelled | Self::Removed
         )
     }
 }
@@ -165,6 +171,14 @@ pub struct OutboxItem {
     pub via: String,
     /// The signed code. Empty for this wallet's own relayed payments, whose code core keeps.
     pub code: String,
+}
+
+impl OutboxItem {
+    /// A payment in core's offline record, which core sends and tracks ([`track_own`]): this
+    /// phone's outbox only shows it.
+    pub fn in_core_record(&self) -> bool {
+        self.code.is_empty()
+    }
 }
 
 impl OutboxItem {
@@ -375,33 +389,48 @@ pub fn keep(
     Ok(Kept::New(0))
 }
 
-/// Brings this wallet's own relayed payments (core's record, `xcr_cli::offline`) into the
-/// outbox: new ones are listed as waiting, and what core learned (settled, refused, cancelled)
-/// is copied over. Returns whether anything changed.
+/// Brings the payments in core's offline record (`xcr_cli::offline`: this wallet's relayed
+/// payments) into the outbox: new ones are listed, and where core says each stands (waiting
+/// with its tries and next try, settled, held, refused, cancelled, or given up) is copied
+/// over, because core sends them and counts their tries. Returns whether anything changed.
 pub fn track_own(items: &mut Vec<OutboxItem>, own: &[RelayView], me: &Address) -> bool {
     let mut changed = false;
     // Core lists newest first; insert oldest first so the newest ends up on top.
     for r in own.iter().rev() {
         let from_core = match &r.status {
-            RelayStatus::Waiting => None,
-            RelayStatus::Settled => Some(ItemState::Accepted { already: false }),
-            RelayStatus::Refused(m) => Some(ItemState::Refused(plain_reason(m))),
-            RelayStatus::Cancelled => Some(ItemState::Cancelled),
+            RelayStatus::Waiting => ItemState::Waiting,
+            RelayStatus::Settled => ItemState::Accepted { already: false },
+            RelayStatus::Held => ItemState::Held,
+            RelayStatus::Refused(m) => ItemState::Refused(plain_reason(m)),
+            RelayStatus::Cancelled => ItemState::Cancelled,
+            RelayStatus::GaveUp => ItemState::GaveUp,
+        };
+        let whose = if r.mine || r.from == *me {
+            Whose::Mine
+        } else {
+            Whose::Theirs
         };
         match items.iter_mut().find(|i| i.tx_id == r.tx_id) {
+            // The same payment kept here from its code (pasted before core had it): this
+            // phone sends that one itself.
+            Some(i) if !i.in_core_record() => {}
             Some(i) => {
                 if i.via != r.via {
                     i.via = r.via.clone();
                     changed = true;
                 }
-                // What the person removed stays removed; an answer this phone already has
-                // (e.g. "already on the network") is kept over core's plainer one.
-                if let Some(s) = from_core
-                    && i.state != ItemState::Removed
-                    && !(i.state.is_done() && matches!(s, ItemState::Accepted { .. }))
-                    && i.state != s
-                {
-                    i.state = s;
+                // What the person removed stays removed; "already on the network", an answer
+                // this phone may have had, is kept over core's plainer "settled".
+                let keep_ours = i.state == ItemState::Removed
+                    || (matches!(i.state, ItemState::Accepted { .. })
+                        && matches!(from_core, ItemState::Accepted { .. }));
+                if !keep_ours && i.state != from_core {
+                    i.state = from_core;
+                    changed = true;
+                }
+                if (i.tries, i.next_try_unix) != (r.tries, r.next_try_unix) {
+                    i.tries = r.tries;
+                    i.next_try_unix = r.next_try_unix;
                     changed = true;
                 }
             }
@@ -409,16 +438,16 @@ pub fn track_own(items: &mut Vec<OutboxItem>, own: &[RelayView], me: &Address) -
                 items.insert(
                     0,
                     OutboxItem {
-                        whose: Whose::Mine,
+                        whose,
                         tx_id: r.tx_id,
-                        from: *me,
+                        from: r.from,
                         to: r.to,
                         amount: r.amount,
-                        offline_payment: false,
+                        offline_payment: r.offline_payment,
                         kept_unix: r.made_unix,
-                        tries: 0,
-                        next_try_unix: r.made_unix,
-                        state: from_core.unwrap_or(ItemState::Waiting),
+                        tries: r.tries,
+                        next_try_unix: r.next_try_unix,
+                        state: from_core,
                         via: r.via.clone(),
                         code: String::new(),
                     },
@@ -436,10 +465,36 @@ pub enum Outcome {
     /// The network had it before this try: nothing was sent.
     AlreadyThere,
     Accepted,
+    /// The network recorded the offline payment but holds it until the payer's allowance
+    /// closes: the payer signed the same money twice.
+    Held,
+    /// The network holds it and runs it at its next seal: not settled yet, and not refused.
+    /// Looked at again after a short wait, without counting a failed try.
+    Pending,
     /// Refused, with the network's words.
     Refused(String),
     /// The network couldn't be reached.
     Unreachable,
+    /// The network was reached but said nothing about the payment (a reply this phone can't
+    /// read, or a node that couldn't handle it). Counts as a failed try, but the network is
+    /// there, so the round goes on.
+    NoAnswer,
+}
+
+impl From<RelayOutcome> for Outcome {
+    /// Core's answer to a code passed on. Core works it out from the kind of reply and from
+    /// where the payment stands on the network, never from the words of the reply.
+    fn from(o: RelayOutcome) -> Self {
+        match o {
+            RelayOutcome::Accepted { .. } => Self::Accepted,
+            RelayOutcome::Held { .. } => Self::Held,
+            RelayOutcome::AlreadySettled { .. } => Self::AlreadyThere,
+            RelayOutcome::Pending { .. } => Self::Pending,
+            RelayOutcome::Refused { message, .. } => Self::Refused(message),
+            RelayOutcome::Unreachable { .. } => Self::Unreachable,
+            RelayOutcome::NoAnswer { .. } => Self::NoAnswer,
+        }
+    }
 }
 
 /// What a round of sending did, for one short message afterwards.
@@ -447,11 +502,17 @@ pub enum Outcome {
 pub struct Round {
     /// Items the network now has (including those it had already).
     pub accepted: Vec<usize>,
+    /// Items the network has but holds until the payer's allowance closes.
+    pub held: Vec<usize>,
+    /// Items the network runs at its next seal.
+    pub pending: Vec<usize>,
     pub refused: Vec<usize>,
     /// Items this phone just stopped trying.
     pub gave_up: Vec<usize>,
     /// The network couldn't be reached; the rest waits for the next try.
     pub unreachable: bool,
+    /// The network was reached but said nothing about an item; it is tried again later.
+    pub no_answer: bool,
 }
 
 /// Records the outcome of one try on item `i`.
@@ -466,13 +527,27 @@ pub fn record(items: &mut [OutboxItem], i: usize, outcome: Outcome, now: u64, ro
             it.state = ItemState::Accepted { already: false };
             round.accepted.push(i);
         }
+        Outcome::Held => {
+            it.state = ItemState::Held;
+            round.held.push(i);
+        }
+        Outcome::Pending => {
+            // Not a failure: look again (and send again only if the network forgot it) soon.
+            it.state = ItemState::Waiting;
+            it.next_try_unix = now + BACKOFF_SECS[0];
+            round.pending.push(i);
+        }
         Outcome::Refused(m) => {
             it.state = ItemState::Refused(plain_reason(&m));
             round.refused.push(i);
         }
-        Outcome::Unreachable => {
+        Outcome::Unreachable | Outcome::NoAnswer => {
+            if outcome == Outcome::Unreachable {
+                round.unreachable = true;
+            } else {
+                round.no_answer = true;
+            }
             it.tries += 1;
-            round.unreachable = true;
             if it.tries >= MAX_TRIES {
                 it.state = ItemState::GaveUp;
                 round.gave_up.push(i);
@@ -485,7 +560,8 @@ pub fn record(items: &mut [OutboxItem], i: usize, outcome: Outcome, now: u64, ro
 }
 
 /// Sends every item due at `now`, once each, through `send`. Stops at the first try that
-/// can't reach the network: the others weren't tried, so they don't count a failure.
+/// can't reach the network: the others weren't tried, so they don't count a failure. Payments
+/// in core's offline record are left to core, which sends them by itself ([`track_own`]).
 pub fn forward(
     items: &mut [OutboxItem],
     now: u64,
@@ -493,7 +569,7 @@ pub fn forward(
 ) -> Round {
     let mut round = Round::default();
     for i in 0..items.len() {
-        if !items[i].is_due(now) {
+        if items[i].in_core_record() || !items[i].is_due(now) {
             continue;
         }
         let outcome = send(&items[i]);
@@ -504,6 +580,32 @@ pub fn forward(
         }
     }
     round
+}
+
+/// Adds to `round` what core's own refresh did to the payments in its record (`after`, as
+/// [`track_own`] copied them; `before`, as they were before the refresh): those that settled,
+/// are held, were refused or that core stopped trying, and whether a try failed to reach the
+/// network. Core sends them, so this is how the person hears about it.
+pub fn note_core_round(before: &[OutboxItem], after: &[OutboxItem], round: &mut Round) {
+    for (i, it) in after.iter().enumerate() {
+        if !it.in_core_record() || !it.is_shown() {
+            continue;
+        }
+        let Some(was) = before.iter().find(|b| b.tx_id == it.tx_id) else {
+            continue;
+        };
+        if was.state != ItemState::Waiting {
+            continue;
+        }
+        match &it.state {
+            ItemState::Accepted { .. } => round.accepted.push(i),
+            ItemState::Held => round.held.push(i),
+            ItemState::Refused(_) => round.refused.push(i),
+            ItemState::GaveUp => round.gave_up.push(i),
+            ItemState::Waiting if it.tries > was.tries => round.unreachable = true,
+            _ => {}
+        }
+    }
 }
 
 /// "Try again": the item waits to be sent at once, with a fresh count of tries.
@@ -519,13 +621,13 @@ pub fn try_again(items: &mut [OutboxItem], tx_id: &Hash32, now: u64) -> bool {
     }
 }
 
-/// "Remove": someone else's code is forgotten; this wallet's own payment stays in core's
-/// record, so here it is only marked removed (never listed or sent from here again).
+/// "Remove": someone else's code is forgotten; a payment in core's record (taken out of it by
+/// core's `RemoveRelayed`) is only marked removed here, so it is never listed again.
 pub fn remove(items: &mut Vec<OutboxItem>, tx_id: &Hash32) -> bool {
     let Some(i) = items.iter().position(|i| i.tx_id == *tx_id) else {
         return false;
     };
-    if items[i].whose == Whose::Mine && items[i].code.is_empty() {
+    if items[i].in_core_record() {
         items[i].state = ItemState::Removed;
     } else {
         items.remove(i);

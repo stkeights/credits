@@ -105,6 +105,7 @@ fn chip(it: &OutboxItem) -> StatusChip {
         ItemState::Accepted { .. } => {
             StatusChip::new(KitTone::Success, Icon::Confirmed, "Accepted")
         }
+        ItemState::Held => StatusChip::new(KitTone::Warning, Icon::Waiting, "Held"),
         ItemState::Refused(_) => StatusChip::new(KitTone::Danger, Icon::Failed, "Refused"),
         ItemState::GaveUp => StatusChip::new(KitTone::Warning, Icon::Alert, "Not sent"),
         ItemState::Cancelled | ItemState::Removed => {
@@ -131,6 +132,9 @@ pub fn state_line(it: &OutboxItem, online: bool) -> String {
             "Accepted. The network already had it (someone passed it on first), so nothing was sent twice.",
         ),
         ItemState::Accepted { already: false } => String::from("Accepted by the network."),
+        ItemState::Held => String::from(
+            "The network has it, but holds it until the payer's allowance closes, because the payer spent the same money twice. It's paid then: in full if enough is left, otherwise in part.",
+        ),
         ItemState::Refused(why) => format!("Refused by the network: {why}"),
         ItemState::GaveUp => format!(
             "Not sent: this phone tried {MAX_TRIES} times without reaching the network, so it stopped trying. Try again when you have a connection, or remove it."

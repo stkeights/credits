@@ -38,15 +38,16 @@
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers.
 //! This wallet's own payments signed to send later live in core's offline record
-//! (`xcr_cli::offline`) and are sent through it, so core's record and the outbox never
-//! disagree; codes from other people are checked and sent with core's relay functions.
+//! (`xcr_cli::offline`): core sends them by itself on each refresh, counts their tries, and is
+//! asked to send or remove one when the person does, so core's record and the outbox never
+//! disagree. Codes from other people are checked and sent with core's relay functions.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use xcr_cli::offline::{
-    OfflineAction, OfflineCtx, RelayOutcome, RelayStatus, is_settled, load_on_chain,
-    offline_book_path, read_relay_code, run, submit_relay,
+    OfflineAction, OfflineCtx, RelayStatus, load_on_chain, offline_book_path, read_relay_code, run,
+    submit_relay,
 };
 use xcr_types::{Address, Hash32};
 
@@ -169,6 +170,15 @@ fn round_message(
             false,
         ));
     }
+    if let Some(&i) = r.held.first() {
+        return Some((
+            format!(
+                "The network has {}, but holds it until the payer's allowance closes: the payer spent the same money twice.",
+                what(st, &items[i])
+            ),
+            false,
+        ));
+    }
     match r.accepted.as_slice() {
         [] => {}
         [i] => {
@@ -196,9 +206,26 @@ fn round_message(
             ));
         }
     }
-    (asked && r.unreachable).then(|| {
-        (
+    if let Some(&i) = r.pending.first() {
+        // What happens next, and when: the network settles it at its next seal.
+        return Some((
+            format!(
+                "Sent {}. It settles at the network's next seal; your outbox shows when.",
+                what(st, &items[i])
+            ),
+            true,
+        ));
+    }
+    if asked && r.unreachable {
+        return Some((
             "Couldn't reach the network. It stays in your outbox and goes out by itself later."
+                .to_owned(),
+            false,
+        ));
+    }
+    (asked && r.no_answer).then(|| {
+        (
+            "The network didn't answer about it. It stays in your outbox and goes out by itself later."
                 .to_owned(),
             false,
         )
@@ -230,7 +257,10 @@ impl Worker {
                 if self.store_outbox(&seed, &items).is_err() {
                     return;
                 }
-                if read(&self.state).online {
+                // Core's record starts its own payment over only by sending it (it then waits
+                // and goes out by itself if the network can't be reached).
+                let in_core = items.iter().any(|i| i.tx_id == tx && i.in_core_record());
+                if in_core || read(&self.state).online {
                     self.send_one_now(&seed, tx);
                 } else {
                     self.ok("It goes out by itself when this phone is back online.");
@@ -240,9 +270,18 @@ impl Worker {
                 let Ok(mut items) = self.outbox_items(&seed) else {
                     return self.fail(UNREADABLE);
                 };
-                let mine = items
-                    .iter()
-                    .any(|i| i.tx_id == tx && i.whose == Whose::Mine && i.code.is_empty());
+                let in_core = items.iter().any(|i| i.tx_id == tx && i.in_core_record());
+                let mine = in_core
+                    && items
+                        .iter()
+                        .any(|i| i.tx_id == tx && i.whose == Whose::Mine);
+                // Core sends what its record holds by itself, so it is taken out there too
+                // (and core never gives its payment lane to a new payment).
+                if in_core
+                    && let Err(e) = self.run_core(&seed, OfflineAction::RemoveRelayed { tx_id: tx })
+                {
+                    return self.fail(e);
+                }
                 if !outbox::remove(&mut items, &tx) || self.store_outbox(&seed, &items).is_err() {
                     return;
                 }
@@ -295,14 +334,11 @@ impl Worker {
             now_unix: now_secs(),
         };
         let mut view = read(&self.state).offline.clone();
-        // Core has no read-only "load" action. An empty code to pass on is refused before
-        // any network call and still brings the view up to date from the record.
+        // A refresh also sends what is due from core's record; a load only reads it.
         let action = if refresh {
             OfflineAction::Refresh
         } else {
-            OfflineAction::PassOn {
-                code: String::new(),
-            }
+            OfflineAction::Load
         };
         let _ = run(action, &ctx, &mut view);
         if refresh && view.online {
@@ -328,71 +364,71 @@ impl Worker {
         }
     }
 
+    /// Runs one action on core's offline record of the open wallet and shows the view it
+    /// leaves.
+    fn run_core(&self, seed: &[u8; 32], action: OfflineAction) -> Result<String, String> {
+        let dir = self.paths.data();
+        let ctx = OfflineCtx {
+            seed: Some(*seed),
+            node: self.endpoint(),
+            dir: &dir,
+            network: read(&self.state).network.tag(),
+            now_unix: now_secs(),
+        };
+        let mut view = read(&self.state).offline.clone();
+        let res = run(action, &ctx, &mut view);
+        mutate(&self.state, |st| st.offline = view);
+        res
+    }
+
     /// One try to send an item.
     fn send(&self, seed: &[u8; 32], item: &OutboxItem) -> Outcome {
-        let node = self.endpoint();
-        if item.code.is_empty() {
-            // This wallet's own payment: core sends it from its record and notes the answer.
-            let dir = self.paths.data();
-            let ctx = OfflineCtx {
-                seed: Some(*seed),
-                node,
-                dir: &dir,
-                network: read(&self.state).network.tag(),
-                now_unix: now_secs(),
+        if item.in_core_record() {
+            // This wallet's own payment: core sends it from its record and notes the answer
+            // (its count of tries starts over, as the person asked).
+            let res = self.run_core(seed, OfflineAction::SendNow { tx_id: item.tx_id });
+            let st = read(&self.state);
+            let Some(r) = st.offline.outbox.iter().find(|r| r.tx_id == item.tx_id) else {
+                return Outcome::Refused(res.err().unwrap_or_default());
             };
-            let mut view = read(&self.state).offline.clone();
-            let res = run(
-                OfflineAction::SendNow { tx_id: item.tx_id },
-                &ctx,
-                &mut view,
-            );
-            let status = view
-                .outbox
-                .iter()
-                .find(|r| r.tx_id == item.tx_id)
-                .map(|r| r.status.clone());
-            mutate(&self.state, |st| st.offline = view);
-            return match status {
-                Some(RelayStatus::Settled) if res.is_ok_and(|m| m.contains("already")) => {
+            return match &r.status {
+                RelayStatus::Settled if res.is_ok_and(|m| m.contains("already")) => {
                     Outcome::AlreadyThere
                 }
-                Some(RelayStatus::Settled) => Outcome::Accepted,
-                Some(RelayStatus::Refused(m)) => Outcome::Refused(m),
-                Some(RelayStatus::Cancelled) => Outcome::Refused("It was cancelled.".into()),
-                _ => Outcome::Unreachable,
+                RelayStatus::Settled => Outcome::Accepted,
+                RelayStatus::Held => Outcome::Held,
+                RelayStatus::Refused(m) => Outcome::Refused(m.clone()),
+                RelayStatus::Cancelled => Outcome::Refused("It was cancelled.".into()),
+                // Core counts a try only when the network wasn't reached or didn't answer;
+                // a payment the network runs at its next seal waits without one.
+                RelayStatus::Waiting if r.tries == 0 => Outcome::Pending,
+                RelayStatus::Waiting | RelayStatus::GaveUp => Outcome::Unreachable,
             };
         }
         let r = match read_relay_code(&item.code) {
             Ok(r) => r,
             Err(e) => return Outcome::Refused(e),
         };
-        // Dedupe by transaction id: one the network already has is never sent again.
-        match is_settled(node, &r.tx_id) {
-            None => return Outcome::Unreachable,
-            Some(true) => return Outcome::AlreadyThere,
-            Some(false) => {}
-        }
-        match submit_relay(node, &r, RPC_TIMEOUT) {
-            RelayOutcome::Accepted { .. } => Outcome::Accepted,
-            RelayOutcome::Refused { message, .. } if message.contains("already settled") => {
-                Outcome::AlreadyThere
-            }
-            RelayOutcome::Refused { message, .. } => Outcome::Refused(message),
-            RelayOutcome::Unreachable { .. } => Outcome::Unreachable,
-        }
+        // Core asks the network first where the payment stands (by its transaction, or for an
+        // offline payment by its claim on the allowance), so one the network already has is
+        // never sent again.
+        submit_relay(self.endpoint(), &r, RPC_TIMEOUT).into()
     }
 
     /// The round the poller asks for: core's record is brought up to date with the network
-    /// first (received payments handed in, settled ones noticed), then each due item is sent
-    /// once.
+    /// first (received payments handed in, what is due from its record sent, settled ones
+    /// noticed), then each other due item is sent once.
     fn forward_round(&self, seed: &[u8; 32]) {
+        let Ok(before) = self.outbox_items(seed) else {
+            return;
+        };
         self.core_offline_view(seed, true);
         self.sync_outbox(seed);
         let Ok(mut items) = self.outbox_items(seed) else {
             return;
         };
-        let round = outbox::forward(&mut items, now_secs(), |i| self.send(seed, i));
+        let mut round = outbox::forward(&mut items, now_secs(), |i| self.send(seed, i));
+        outbox::note_core_round(&before, &items, &mut round);
         if round == Round::default() || self.store_outbox(seed, &items).is_err() {
             return;
         }
@@ -413,6 +449,9 @@ impl Worker {
         let mut round = Round::default();
         let outcome = self.send(seed, &items[i]);
         outbox::record(&mut items, i, outcome, now_secs(), &mut round);
+        // Core's word on its own payment (tries, next try) wins over the count here.
+        let st = read(&self.state);
+        track_own(&mut items, &st.offline.outbox, &st.address);
         if self.store_outbox(seed, &items).is_err() {
             return;
         }

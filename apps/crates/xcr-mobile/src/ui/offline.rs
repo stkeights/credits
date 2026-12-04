@@ -54,6 +54,7 @@ use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S, SUBHEAD};
 use super::widgets::{self, Leading, Tone};
 use crate::core::controller::outbox::OutboxCommand;
+use crate::core::outbox;
 use crate::core::{Command, Controller, Network, Snapshot, now_secs};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
@@ -744,7 +745,12 @@ fn send_later(
                 RelayStatus::Settled => pal.success,
                 RelayStatus::Refused(_) => pal.danger,
                 RelayStatus::Cancelled => pal.text_muted,
-                RelayStatus::Waiting => pal.warning,
+                RelayStatus::Waiting | RelayStatus::Held | RelayStatus::GaveUp => pal.warning,
+            };
+            // A refusal's reason is the network's words: shown only made safe and plain.
+            let status = match &o.status {
+                RelayStatus::Refused(m) => format!("Refused: {}", outbox::plain_reason(m)),
+                other => other.label(),
             };
             let via = if o.via.is_empty() {
                 String::from("Not handed over yet")
@@ -761,11 +767,12 @@ fn send_later(
                 None,
             );
             ui.label(
-                RichText::new(format!("{} · {via}", o.status.label()))
+                RichText::new(format!("{status} · {via}"))
                     .size(SUBHEAD)
                     .color(color),
             );
-            if o.status == RelayStatus::Waiting {
+            // After the phone stopped trying by itself, the same actions start it over.
+            if matches!(o.status, RelayStatus::Waiting | RelayStatus::GaveUp) {
                 ui.horizontal_wrapped(|ui| {
                     if widgets::pill(ui, pal, "Show code").clicked() {
                         ctrl.send(Command::Offline(OfflineAction::ShowRelayCode {
