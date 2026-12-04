@@ -50,6 +50,7 @@ use crate::kit;
 use crate::review::{self, Review};
 use crate::shell::Cx;
 use crate::theme_qr::ThemePalette;
+use crate::warranty;
 
 /// How long a new endorsement stays in force: label and days (`0` for no end date).
 const VALIDITY: [(&str, u32); 4] = [
@@ -142,6 +143,55 @@ fn field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
             .hint_text(hint)
             .desired_width(ui.available_width() - 16.0),
     )
+}
+
+/// Whether `pasted` is the text `deed` stands for, and what to say about it.
+///
+/// The text is compared exactly first. A warranty card is then read the way the warranty
+/// screens read it ([`warranty::read_card`]): its fingerprint covers only the lines before its
+/// "Deed id" line, so the whole card as the shop handed it over checks too, and a card whose
+/// "Deed id" line names another deed is called out instead of reported as a typo.
+fn content_verdict(deed: &DeedView, pasted: &str) -> (bool, String) {
+    if deed.content_matches(pasted) {
+        return (true, String::from("Matches this deed."));
+    }
+    let is_warranty = deed.collection == warranty::COLLECTION;
+    let first = pasted.lines().map(str::trim).find(|l| !l.is_empty());
+    if !first.is_some_and(|l| l.starts_with("Credits warranty card")) {
+        return (
+            false,
+            String::from(if is_warranty {
+                "Doesn't match. Paste the whole warranty card, from its \"Credits warranty card\" \
+                 line down."
+            } else {
+                "Doesn't match. Check every character."
+            }),
+        );
+    }
+    let read = match warranty::read_card(pasted) {
+        Ok(read) => read,
+        Err(e) => return (false, e.to_string()),
+    };
+    if read.deed_id.is_some_and(|id| id != deed.id) {
+        return (
+            false,
+            String::from(
+                "This warranty card belongs to another deed: its \"Deed id\" line isn't this \
+                 deed's id.",
+            ),
+        );
+    }
+    match warranty::judge(&read.card, deed) {
+        warranty::Verdict::Genuine => (
+            true,
+            String::from("Matches this deed: it's the warranty card it was issued for."),
+        ),
+        warranty::Verdict::NotAWarranty => (
+            false,
+            String::from("Doesn't match: this is a warranty card, and this deed isn't one."),
+        ),
+        other => (false, other.words()),
+    }
 }
 
 fn hex(a: &Address) -> String {
@@ -336,18 +386,38 @@ fn render_deed_details(
                 .monospace()
                 .color(pal.text_muted),
         );
-        ui.label("Check the content: paste the exact text the deed stands for.");
-        field(
-            ui,
-            &mut st.content_check,
-            "e.g. Expo 2027, 3 March, Row A Seat 12",
+        // A warranty card is the one kind of deed whose text this app knows; say what to paste
+        // for it, so nobody has to guess whether the "Deed id" line belongs (Nielsen 5).
+        let (ask, hint) = if deed.collection == warranty::COLLECTION {
+            (
+                "Check the card: paste the warranty card's text, with or without its \"Deed id\" \
+                 line.",
+                "Credits warranty card 1 …",
+            )
+        } else {
+            (
+                "Check the content: paste the exact text the deed stands for.",
+                "e.g. Expo 2027, 3 March, Row A Seat 12",
+            )
+        };
+        ui.label(ask);
+        // Several lines: a card or a ticket is pasted whole, and a one-line box would hide all
+        // but its first line.
+        ui.add(
+            egui::TextEdit::multiline(&mut st.content_check)
+                .margin(egui::Margin::symmetric(8, 7))
+                .hint_text(hint)
+                .desired_rows(2)
+                .desired_width(ui.available_width() - 16.0),
         );
         if !st.content_check.is_empty() {
-            if deed.content_matches(&st.content_check) {
-                ui.label(RichText::new("Matches this deed.").color(pal.success));
+            let (matches, words) = content_verdict(deed, &st.content_check);
+            let (tone, icon) = if matches {
+                (xcr_ui::Tone::Success, xcr_ui::Icon::Confirmed)
             } else {
-                ui.label(RichText::new("Doesn't match. Check every character.").color(pal.danger));
-            }
+                (xcr_ui::Tone::Danger, xcr_ui::Icon::Warning)
+            };
+            kit::status_line(ui, &kit::theme(pal), tone, icon, &words);
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Your record of this deed").strong());
@@ -911,6 +981,72 @@ mod tests {
         crate::theme_qr::apply_credits_theme(&h.ctx, false);
         h.run();
         h
+    }
+
+    /// A warranty deed and the card it was issued for.
+    fn warranty_deed() -> (DeedView, crate::warranty::WarrantyCard) {
+        let card = crate::warranty::demo::card("Desk lamp", "Order 1043", 3, 1, "aa01bb02cc03");
+        let deed = DeedView {
+            id: Hash32::from_bytes([0xb1; 32]),
+            issuer: Address::from_bytes([0x5c; 32]),
+            holder: me(),
+            collection: crate::warranty::COLLECTION.into(),
+            title: card.item.clone(),
+            content_hash: card.fingerprint(),
+        };
+        (deed, card)
+    }
+
+    #[test]
+    fn a_warranty_card_checks_with_or_without_its_deed_id_line() {
+        let (deed, card) = warranty_deed();
+        // As the shop hands it over: the card, then its "Deed id" line.
+        let shared = crate::warranty::share_text(&card, &deed.id);
+        let (ok, words) = content_verdict(&deed, &shared);
+        assert!(ok, "{words}");
+        assert!(words.starts_with("Matches this deed"), "{words}");
+        // The card alone, and with the blank lines and Windows line ends of a paste.
+        assert!(content_verdict(&deed, &card.to_text()).0);
+        assert!(
+            content_verdict(
+                &deed,
+                &format!("\r\n{}\r\n\r\n", shared.replace('\n', "\r\n"))
+            )
+            .0
+        );
+    }
+
+    #[test]
+    fn a_warranty_card_for_another_deed_or_with_changed_words_doesnt_match() {
+        let (deed, card) = warranty_deed();
+        let other = crate::warranty::share_text(&card, &Hash32::from_bytes([0xb2; 32]));
+        let (ok, words) = content_verdict(&deed, &other);
+        assert!(!ok);
+        assert!(words.contains("another deed"), "{words}");
+
+        let mut changed = card.clone();
+        changed.until += 365;
+        let (ok, words) = content_verdict(&deed, &crate::warranty::share_text(&changed, &deed.id));
+        assert!(!ok);
+        assert!(words.contains("isn't what the shop issued"), "{words}");
+
+        let (ok, words) = content_verdict(&deed, "Desk lamp");
+        assert!(!ok);
+        assert!(words.contains("Paste the whole warranty card"), "{words}");
+    }
+
+    #[test]
+    fn other_deeds_are_checked_on_their_exact_text() {
+        let d = deed();
+        assert!(content_verdict(&d, "Expo 2027, Row A Seat 12").0);
+        let (ok, words) = content_verdict(&d, "Expo 2027, Row A Seat 13");
+        assert!(!ok);
+        assert_eq!(words, "Doesn't match. Check every character.");
+        // A warranty card pasted against a deed that isn't one says so.
+        let (_, card) = warranty_deed();
+        let (ok, words) = content_verdict(&d, &card.to_text());
+        assert!(!ok);
+        assert!(words.contains("this deed isn't one"), "{words}");
     }
 
     #[test]
