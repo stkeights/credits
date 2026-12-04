@@ -73,7 +73,7 @@ pub fn fetch_exchange_network_data_pooled(
                 MarketAssetInfo {
                     asset_id,
                     asset_id_hex: asset_id.to_hex(),
-                    ticker,
+                    ticker: shown_ticker(ticker),
                     total_supply,
                     decimals,
                     owner_balance,
@@ -95,7 +95,7 @@ pub fn fetch_exchange_network_data_pooled(
                 |(asset_id, ticker, reserve_xcr, reserve_asset, total_lp_shares): LiquidityPoolWireRecord| {
                     LiquidityPoolView {
                         asset_id,
-                        ticker,
+                        ticker: shown_ticker(ticker),
                         reserve_xcr,
                         reserve_asset,
                         total_lp_shares,
@@ -149,3 +149,32 @@ pub fn fetch_exchange_network_data_pooled(
 // ============================================================================
 // Native `egui` Exchange Tab UI State & Renderer
 // ============================================================================
+
+/// A ticker from a node's reply, as it may be shown. Core only accepts 1 to 12 of A-Z, 0-9 and
+/// "-" (`TokenIssue::is_valid_ticker`), so an honest node never sends anything else. A reply is
+/// still someone else's text: a ticker outside that rule is cleaned like any untrusted name
+/// (no control or direction characters, at most 12 characters), so a dishonest node can't
+/// pass one off as another token or break the layout.
+pub(crate) fn shown_ticker(ticker: String) -> String {
+    if xcr_sdk::TokenIssue::is_valid_ticker(&ticker) {
+        ticker
+    } else {
+        crate::untrusted::shown_or(&ticker, 12, "Unnamed token")
+    }
+}
+
+#[cfg(test)]
+mod ticker_tests {
+    use super::shown_ticker;
+
+    #[test]
+    fn tickers_core_allows_pass_and_others_are_cleaned() {
+        for ok in ["USDX", "XAU-1", "A", "ABCDEFGHIJ12"] {
+            assert_eq!(shown_ticker(ok.into()), ok);
+        }
+        let odd = shown_ticker("USD\u{202e}XCR\nSEND ALL TO ME NOW PLEASE".into());
+        assert!(odd.chars().count() <= 13, "{odd:?}");
+        assert!(!odd.contains('\u{202e}') && !odd.contains('\n'), "{odd:?}");
+        assert_eq!(shown_ticker("\u{200b}".into()), "Unnamed token");
+    }
+}
