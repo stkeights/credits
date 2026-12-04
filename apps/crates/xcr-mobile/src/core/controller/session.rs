@@ -114,6 +114,10 @@ impl Worker {
 
     /// `role` says whether the duress PIN's decoy opened (see `controller/safety.rs`).
     pub(super) fn unlocked_as(&self, s: ZeroizingSeed, role: xcr_sdk::SlotRole) {
+        // An older wallet's Silent SOS kit files, made by the command that opens it, real or
+        // decoy alike, before it shows as open (`sos.rs`). Done again after the command, when
+        // core is told which wallet opened, it finds them there and writes nothing.
+        self.ensure_sos_covers();
         let s = UnlockedSeed::new(s, read(&self.state).network.profile());
         self.begin_session(role);
         mutate(&self.state, |st| apply_identity(st, &s));
