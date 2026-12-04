@@ -62,6 +62,8 @@ mod outbox;
 mod outbox_tab;
 mod ownership_ui;
 mod p2p_fiat;
+/// Payment links read as strictly as Credits Mobile reads them.
+mod pay_link;
 mod payments_tab;
 mod phone_link_tab;
 mod qr_sequence;

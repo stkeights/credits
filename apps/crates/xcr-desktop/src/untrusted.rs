@@ -92,6 +92,12 @@ pub fn shown(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// True when `text` has no control characters and nothing that hides or reorders text: what a
+/// payment link's note must be to be read at all (`crate::pay_link`).
+pub fn plain(text: &str) -> bool {
+    !text.chars().any(|c| hidden(c) || c.is_control())
+}
+
 /// [`shown`], or `fallback` when nothing printable is left.
 pub fn shown_or(text: &str, max_chars: usize, fallback: &str) -> String {
     let s = shown(text, max_chars);
