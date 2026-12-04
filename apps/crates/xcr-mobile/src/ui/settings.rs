@@ -78,60 +78,6 @@ impl State {
 // Security
 // ---------------------------------------------------------------------------------------------
 
-/// One line of the security checkup: what it is, whether it's done, and where to fix it.
-struct Check {
-    title: &'static str,
-    done_text: &'static str,
-    todo_text: &'static str,
-    done: bool,
-    fix: Option<Route>,
-}
-
-fn checkup(snap: &Snapshot) -> Vec<Check> {
-    let mut checks = vec![
-        Check {
-            title: "Phrase backed up",
-            done_text: "Written down and checked",
-            todo_text: "Write it down, then check",
-            done: snap.backup_confirmed,
-            fix: Some(Route::Backup),
-        },
-        Check {
-            title: "Locked to this phone",
-            done_text: "Copies won't open elsewhere",
-            todo_text: "No secure storage here",
-            done: snap.device_bound,
-            fix: None,
-        },
-        Check {
-            title: "Strong wallet keys",
-            done_text: "Made by this version",
-            todo_text: "Move to a new wallet",
-            done: !snap.seed_outdated,
-            fix: None,
-        },
-    ];
-    if let Some(b) = snap.biometric {
-        checks.push(Check {
-            title: match b.label() {
-                "Face ID" => "Face ID unlock",
-                _ => "Biometric unlock",
-            },
-            done_text: "On",
-            todo_text: "Turn it on below",
-            done: snap.biometric_unlock,
-            fix: None,
-        });
-    }
-    checks
-}
-
-/// How many checkup items are done, out of how many.
-pub fn checkup_score(snap: &Snapshot) -> (usize, usize) {
-    let c = checkup(snap);
-    (c.iter().filter(|c| c.done).count(), c.len())
-}
-
 pub fn security(
     ui: &mut Ui,
     pal: &Palette,
@@ -141,53 +87,9 @@ pub fn security(
     nav: &mut Option<Go>,
 ) {
     let theme = widgets::th(ui, pal);
-    let checks = checkup(snap);
-    let done = checks.iter().filter(|c| c.done).count();
-    let title = if done == checks.len() {
-        String::from("Checkup: everything's done")
-    } else {
-        format!("Checkup: {done} of {} done", checks.len())
-    };
-    let _ = Card::new().title(&title).show(ui, &theme, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for c in &checks {
-            let (chip, sub) = if c.done {
-                (
-                    StatusChip::new(Tone::Success, Icon::Check, "Done"),
-                    c.done_text,
-                )
-            } else {
-                (
-                    StatusChip::new(Tone::Warning, Icon::Warning, "To do"),
-                    c.todo_text,
-                )
-            };
-            let mut row = ListRow::new(c.title)
-                .avatar(Avatar::Icon(
-                    if c.done {
-                        Icon::Confirmed
-                    } else {
-                        Icon::Security
-                    },
-                    if c.done { Tone::Success } else { Tone::Warning },
-                ))
-                .subtitle(sub)
-                .chip(chip);
-            let fix = c.fix.filter(|_| !c.done);
-            row = if fix.is_some() {
-                row.chevron()
-            } else {
-                row.static_row()
-            };
-            if row.show(ui, &theme).clicked()
-                && let Some(r) = fix
-            {
-                *nav = Some(Go::Push(r));
-            }
-        }
-    });
-
-    // Every safeguard, grouped by what it's for, between the checkup and lock and the phrase.
+    // What's in place first, then every safeguard grouped by what it's for, then lock and the
+    // phrase: the order of what most people come here to check.
+    super::checkup::card(ui, pal, snap, nav);
     super::safety::hub(ui, pal, nav);
 
     let _ = Card::new().title("Unlock and lock").show(ui, &theme, |ui| {

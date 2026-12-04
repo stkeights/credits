@@ -402,6 +402,38 @@ pub fn status_row(
     row.show(ui, &th(ui, pal))
 }
 
+/// A thin progress bar whose accessible name says in words what it shows ("4 of 6 in place"),
+/// so a screen reader announces more than a bare "progress indicator". Callers also put those
+/// words on screen: the bar never carries meaning by colour or length alone (WCAG 1.4.1).
+pub fn meter(ui: &mut Ui, fraction: f32, fill: Color32, words: &str) -> Response {
+    let r = ui.add(
+        egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+            .desired_height(8.0)
+            .fill(fill),
+    );
+    let words = words.to_owned();
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, &words));
+    r
+}
+
+/// Gives a list row the accessible name it reads as on screen: its title, then its status word
+/// and its subtitle. The kit's row announces only its title and value, so a status chip
+/// ("Done", "Urgent") would otherwise be seen but not heard (WCAG 1.3.1, 4.1.2).
+pub fn name_row(r: &Response, clickable: bool, parts: &[&str]) {
+    let name = parts
+        .iter()
+        .filter(|p| !p.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let kind = if clickable {
+        egui::WidgetType::Button
+    } else {
+        egui::WidgetType::Label
+    };
+    r.widget_info(|| egui::WidgetInfo::labeled(kind, true, &name));
+}
+
 /// A thin divider, indented past the leading avatar in lists.
 pub fn row_divider(ui: &mut Ui, pal: &Palette, indent: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());

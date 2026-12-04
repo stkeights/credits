@@ -10,7 +10,7 @@ use xcr_ui::{Avatar, Card, Icon, ListRow, Tone};
 
 use super::theme::Palette;
 use super::widgets::{self, Leading};
-use super::{Go, Route, settings};
+use super::{Go, Route};
 use crate::core::{Command, Controller, Snapshot};
 
 pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
@@ -84,12 +84,12 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
         );
     });
 
-    let (done, total) = settings::checkup_score(snap);
-    let security_sub = if done == total {
-        String::from("Checkup: everything's done")
-    } else {
-        format!("Checkup: {done} of {total} done")
-    };
+    // The checkup's progress in words, then what else is there, so the row is findable by
+    // what people look for (a scam, savings, inheritance), not only by "Security".
+    let security_sub = format!(
+        "Checkup: {} · scam shield, vault, inheritance",
+        super::checkup::summary(snap).to_lowercase()
+    );
     let link = if snap.online {
         "Online"
     } else {

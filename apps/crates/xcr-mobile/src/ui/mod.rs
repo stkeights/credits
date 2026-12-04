@@ -12,6 +12,7 @@
 mod backup;
 mod bundle;
 mod cancellable;
+mod checkup;
 mod chrome;
 mod convert;
 mod external;
@@ -48,6 +49,7 @@ use std::time::Instant;
 use crate::core::{Appearance, Controller};
 use crate::runner::Haptic;
 
+pub use checkup::{CheckItem, checkup};
 pub use family::Section as FamilySection;
 pub use merchant::Section as MerchantScreen;
 pub use offline::Section as OfflineSection;
