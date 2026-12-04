@@ -2,7 +2,7 @@
 
 # Credits shared UI and mobile engine (`xcr-ui`)
 
-`xcr-ui` holds the Rust crates that the Credits apps share, so that Credits Desktop, Credits for iPhone and iPad, and Credits for Android use one design system and one wallet engine. The whole workspace forbids `unsafe` code.
+`xcr-ui` holds the Rust crates that the Credits apps share, so that Credits Desktop, Credits for iPhone and iPad, and Credits for Android (the mobile apps are coming soon) use one design system and one wallet engine. The whole workspace forbids `unsafe` code.
 
 | Crate | Used by | Purpose |
 | :--- | :--- | :--- |
@@ -63,9 +63,9 @@ cargo run -p xcr-ui --example gallery
 | [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Core protocol, node (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`) and protocol specifications |
 | [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, practice-network explorer feed and the EVM atomic-swap contract |
 | [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) (this repository) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and multi-chain wallet library (`xcr-multichain`) |
-| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop (`xcr-desktop`) for Windows, macOS and Linux, and its signed update manifests |
-| [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`) |
-| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`) |
+| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop (`xcr-desktop`) for Windows and Linux (macOS coming soon), and its signed update manifests |
+| [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`), coming soon |
+| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`), coming soon |
 | [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
 
 ## Contributing
