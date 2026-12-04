@@ -8,10 +8,12 @@ use xcr_net::LegacyOwnerStatusWire;
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
 use xcr_types::{Address, Amount, Hash32, VaultState};
 
-use super::poller::evaluate_auto_mainnet_rollover;
+use super::poller::{evaluate_auto_mainnet_rollover, mainnet_may_be_open, reply_says_mainnet_open};
 use super::session::switch_network;
 use super::{ActiveNetworkMode, UiSnapshot, mask_figures_in_line, read_state};
-use crate::state::MAINNET_GENESIS_UNLOCK_UNIX;
+use xcr_consensus::{MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX};
+use xcr_net::NodeRpcResponse;
+use xcr_types::EpochId;
 
 #[test]
 fn hides_every_amount_and_nothing_else() {
@@ -34,7 +36,7 @@ fn hides_every_amount_and_nothing_else() {
 }
 
 #[test]
-fn auto_mainnet_rollover_switches_across_midnight_and_disarms_for_manual_return() {
+fn auto_mainnet_rollover_waits_for_mainnet_to_open_and_disarms_for_manual_return() {
     let mut st = UiSnapshot {
         initialized: true,
         onboarding_done: true,
@@ -43,24 +45,69 @@ fn auto_mainnet_rollover_switches_across_midnight_and_disarms_for_manual_return(
         ..UiSnapshot::default()
     };
 
-    // 1 second before 2027-01-01T00:00:00Z: stays armed on PracticeTestnet.
-    let (go, saved) = evaluate_auto_mainnet_rollover(&mut st, MAINNET_GENESIS_UNLOCK_UNIX - 1);
+    // Mainnet not open yet: stays armed on the practice network, whatever the time.
+    let (go, saved) = evaluate_auto_mainnet_rollover(&mut st);
     assert!(!go);
     assert!(saved.is_none());
     assert!(st.auto_mainnet_armed);
 
-    // At/after 2027-01-01T00:00:00Z (any tick, even when left running overnight):
-    // triggers Mainnet switch AND immediately sets auto_mainnet_armed = false!
-    let (go, saved) = evaluate_auto_mainnet_rollover(&mut st, MAINNET_GENESIS_UNLOCK_UNIX + 42);
+    // A mainnet node said mainnet is open: the app moves over and disarms.
+    st.mainnet_open = true;
+    let (go, saved) = evaluate_auto_mainnet_rollover(&mut st);
     assert!(go);
     assert!(!st.auto_mainnet_armed);
     assert!(saved.unwrap().contains("arm_mainnet=0"));
 
-    // User manually switches back to PracticeTestnet afterwards -> never forced back!
+    // The user switches back to the practice network afterwards: never forced back.
     st.active_mode = ActiveNetworkMode::PracticeTestnet;
-    let (go_again, _) =
-        evaluate_auto_mainnet_rollover(&mut st, MAINNET_GENESIS_UNLOCK_UNIX + 1_000);
+    let (go_again, _) = evaluate_auto_mainnet_rollover(&mut st);
     assert!(!go_again);
+}
+
+#[test]
+fn auto_mainnet_rollover_never_moves_a_wallet_with_an_outdated_key() {
+    let mut st = UiSnapshot {
+        auto_mainnet_armed: true,
+        mainnet_open: true,
+        seed_outdated: true,
+        active_mode: ActiveNetworkMode::PracticeTestnet,
+        ..UiSnapshot::default()
+    };
+    let (go, saved) = evaluate_auto_mainnet_rollover(&mut st);
+    assert!(!go);
+    assert!(saved.is_some());
+}
+
+#[test]
+fn mainnet_open_follows_core_not_a_date_in_the_app() {
+    // Before core's genesis time, mainnet can't be open and nothing asks the network.
+    assert!(!mainnet_may_be_open(MAINNET_GENESIS_UNIX - 1));
+    assert!(!mainnet_may_be_open(0));
+    // After it, it depends on whether this build of core can accept mainnet's opening at all
+    // (the pinned Bitcoin checkpoint, set in the launch release).
+    assert_eq!(
+        mainnet_may_be_open(MAINNET_GENESIS_UNIX + 60),
+        MAINNET_BTC_GENESIS_CHECKPOINT.is_some()
+    );
+}
+
+#[test]
+fn only_a_node_taking_shares_says_mainnet_is_open() {
+    let job = |open: bool| NodeRpcResponse::MiningJob {
+        epoch: EpochId(0),
+        epoch_seed: Hash32::ZERO,
+        min_cpu_zero_bits: 0,
+        scratchpad_words: 0,
+        rounds: 0,
+        ms_left_in_epoch: 0,
+        mining_open: open,
+    };
+    assert!(reply_says_mainnet_open(&job(true)));
+    // A node in genesis standby (or still catching up) isn't taking shares.
+    assert!(!reply_says_mainnet_open(&job(false)));
+    assert!(!reply_says_mainnet_open(&NodeRpcResponse::Error(
+        "not offered".into()
+    )));
 }
 
 #[test]

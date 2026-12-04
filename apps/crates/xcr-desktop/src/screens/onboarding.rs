@@ -293,8 +293,8 @@ fn earning(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         ui,
         &th,
         &mut st.arm_mainnet,
-        "Move to mainnet when it starts",
-        "On 1 January 2027 at 00:00 UTC, earning switches to real XCR on its own.",
+        "Move to mainnet when it opens",
+        "Mainnet opens when the network is ready. Earning then moves to real XCR on its own.",
     );
     ui.add_space(space::MD);
     TextField::new("Drop code from a friend (optional)", &mut st.gift_code)

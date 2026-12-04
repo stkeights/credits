@@ -7,15 +7,11 @@ use xcr_cli::vault_and_legacy_cli::{
     DiscoveredFinalizedLegacy, LegacyRecipientSpec, parse_legacy_recipient_specs,
     parse_percent_to_bps,
 };
-use xcr_consensus::MAINNET_GENESIS_UNIX;
 use xcr_net::{LegacyOwnerStatusWire, VaultInfoWire};
 use xcr_sdk::MAX_LEGACY_NOTE_TEXT_BYTES;
 use xcr_types::{
     Address, Hash32, LEGACY_BPS_TOTAL, MAX_LEGACY_RECIPIENTS, PendingWithdrawal, VaultState,
 };
-
-/// Canonical Unix timestamp (`2027-01-01T00:00:00Z` = `1_798_761_600`) when Mainnet unlocks.
-pub const MAINNET_GENESIS_UNLOCK_UNIX: u64 = MAINNET_GENESIS_UNIX;
 
 /// Number of 60-second PoNC epochs per 24-hour UTC day (`24 * 60 = 1,440`).
 pub const EPOCHS_PER_DAY: u64 = 1_440;

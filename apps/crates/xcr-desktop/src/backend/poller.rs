@@ -5,11 +5,13 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use xcr_cli::cli_scan_and_claim_stealth_v2_with_seed;
-use xcr_consensus::{GenesisStandbyStatus, VerifiableGenesisBeacon};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse};
+use xcr_consensus::{
+    GenesisStandbyStatus, MAINNET_BTC_GENESIS_CHECKPOINT, VerifiableGenesisBeacon,
+};
+use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::{
     gpu_zk_device_name, is_gpu_zk_boost_enabled, local_gpu_zk_evals_per_sec,
     local_ponc_epoch_weight, local_ponc_hashrate_hps,
@@ -32,6 +34,7 @@ use super::snapshot::{
 use super::spread_bot::run_spread_bot_tick;
 use super::swap_ops::refresh_swaps_and_fiat_snapshot;
 use super::vault_ops::refresh_vault_and_legacy_from_node;
+use super::wallet_route::{PortSlot, fallback_answered};
 use super::{UnlockedSeed, cancellable, fallback_rpc_endpoint, wallet_route, wallet_rpc_endpoint};
 use super::{shield, sos};
 
@@ -39,14 +42,58 @@ use super::{shield, sos};
 /// watch run (each asks the network nothing for a wallet that has nothing to watch).
 const GUARD_EVERY_TICKS: u64 = 20;
 
-/// Checks whether `st.auto_mainnet_armed` should trigger the automatic `2027-01-01T00:00:00Z`
-/// rollover (`now_unix >= MAINNET_GENESIS_UNLOCK_UNIX`). Disarms `st.auto_mainnet_armed = false`
-/// immediately upon firing so the user can manually switch back to Testnet afterwards if desired.
-pub(crate) fn evaluate_auto_mainnet_rollover(
-    st: &mut UiSnapshot,
-    now_unix: u64,
-) -> (bool, Option<String>) {
-    if st.auto_mainnet_armed && now_unix >= crate::state::MAINNET_GENESIS_UNLOCK_UNIX {
+/// Once core says mainnet may be open, a mainnet node is asked whether it is this often (about
+/// every half minute), until one says it is.
+const MAINNET_CHECK_EVERY_TICKS: u64 = 20;
+
+/// How long a mainnet node gets to answer that question.
+const MAINNET_CHECK_TIMEOUT: Duration = Duration::from_millis(900);
+
+/// Whether mainnet could have opened by `now_unix`, by core's own rules: core's genesis time has
+/// come and this build of core carries the pinned Bitcoin checkpoint it needs to accept mainnet's
+/// opening at all. Both live in core and are set in the launch release, so the app follows them
+/// with no change of its own. Until this is true nothing asks the network.
+pub(crate) fn mainnet_may_be_open(now_unix: u64) -> bool {
+    MAINNET_BTC_GENESIS_CHECKPOINT.is_some()
+        && !matches!(
+            VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None),
+            GenesisStandbyStatus::StandbyCountdown { .. }
+        )
+}
+
+/// Whether a mainnet node's answer says mainnet is open: the node takes mining shares, which it
+/// does only once it has left genesis standby (and caught up).
+pub(crate) fn reply_says_mainnet_open(resp: &NodeRpcResponse) -> bool {
+    matches!(
+        resp,
+        NodeRpcResponse::MiningJob {
+            mining_open: true,
+            ..
+        }
+    )
+}
+
+/// Asks a mainnet node whether mainnet has opened: Desktop's own mainnet node when it runs (it
+/// checks the Bitcoin genesis proof itself), otherwise a node from Desktop's list for mainnet.
+fn ask_whether_mainnet_open(m_port: &PortSlot) -> bool {
+    let own = *m_port.lock().unwrap();
+    let target = match own {
+        Some(port) => std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        None => fallback_rpc_endpoint(ActiveNetworkMode::MainnetLiveOrStandby),
+    };
+    let res = rpc_call(target, &NodeRpcRequest::GetMiningJob, MAINNET_CHECK_TIMEOUT);
+    if own.is_none() {
+        fallback_answered(ActiveNetworkMode::MainnetLiveOrStandby, target, res.is_ok());
+    }
+    res.is_ok_and(|resp| reply_says_mainnet_open(&resp))
+}
+
+/// Checks whether `st.auto_mainnet_armed` should move the app to mainnet: it does once a mainnet
+/// node has said mainnet is open (`st.mainnet_open`), never at a set time. Disarms
+/// `st.auto_mainnet_armed` as it fires, so the user can switch back to the practice network
+/// afterwards and stay there.
+pub(crate) fn evaluate_auto_mainnet_rollover(st: &mut UiSnapshot) -> (bool, Option<String>) {
+    if st.auto_mainnet_armed && st.mainnet_open {
         st.auto_mainnet_armed = false;
         let should_switch =
             st.active_mode == ActiveNetworkMode::PracticeTestnet && !st.seed_outdated;
@@ -94,13 +141,10 @@ pub(super) fn poll_network_and_wallet(
     let app_dir = data_dir.as_path();
     let seed_here = || session_seed(real_app_dir, &data_dir, unlocked_seed);
     let now_unix = now_unix_secs();
-    let secs_to_mainnet =
-        match VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None) {
-            GenesisStandbyStatus::StandbyCountdown {
-                seconds_remaining, ..
-            } => seconds_remaining,
-            _ => 0,
-        };
+    let mainnet_opened = tick.is_multiple_of(MAINNET_CHECK_EVERY_TICKS)
+        && !read_state(state).mainnet_open
+        && mainnet_may_be_open(now_unix)
+        && ask_whether_mainnet_open(m_port);
     let hps = local_ponc_hashrate_hps();
     let weight = local_ponc_epoch_weight();
     let gpu_on = is_gpu_zk_boost_enabled();
@@ -111,7 +155,9 @@ pub(super) fn poll_network_and_wallet(
     let (initialized, go_mainnet, maybe_settings_body, maybe_vault_info, view_dir) = mutate_state(
         state,
         |st| {
-            st.seconds_to_mainnet = secs_to_mainnet;
+            if mainnet_opened {
+                st.mainnet_open = true;
+            }
             st.hashrate_hps = hps;
             st.local_epoch_weight = weight;
             st.gpu_boost_enabled = gpu_on;
@@ -143,9 +189,9 @@ pub(super) fn poll_network_and_wallet(
             } else {
                 None
             };
-            // Automatically switch to Mainnet whenever `2027-01-01T00:00:00Z` arrives if armed,
-            // and immediately disarm so the user can manually switch back to Testnet afterwards!
-            let (go_mainnet, settings_body) = evaluate_auto_mainnet_rollover(st, now_unix);
+            // Move to mainnet once it has opened, if armed, and disarm so the user can switch
+            // back to the practice network afterwards.
+            let (go_mainnet, settings_body) = evaluate_auto_mainnet_rollover(st);
             // The folder of the wallet this view is of, read with it: a session starts and ends
             // with the view, so the decoy's vault and settings never go to the app's folder.
             let view_dir = crate::safety_tab::data_dir(real_app_dir);

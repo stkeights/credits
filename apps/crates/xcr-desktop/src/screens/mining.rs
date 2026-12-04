@@ -6,7 +6,7 @@
 use eframe::egui;
 use xcr_ui::{Icon, StatTile, StatusChip, Tone, space};
 
-use crate::backend::{ActiveNetworkMode, CpuPowerMode, UserCommand, format_countdown};
+use crate::backend::{ActiveNetworkMode, CpuPowerMode, UserCommand};
 use crate::kit;
 use crate::nav::Screen;
 use crate::shell::Cx;
@@ -162,23 +162,38 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
             });
             kit::card(ui, &th, "Mainnet", |ui| {
                 if snap.active_mode == ActiveNetworkMode::MainnetLiveOrStandby {
-                    kit::status_line(
-                        ui,
-                        &th,
-                        Tone::Success,
-                        Icon::Confirmed,
-                        "You're earning on mainnet.",
-                    );
+                    if snap.mainnet_open {
+                        kit::status_line(
+                            ui,
+                            &th,
+                            Tone::Success,
+                            Icon::Confirmed,
+                            "You're earning on mainnet.",
+                        );
+                    } else {
+                        kit::status_line(
+                            ui,
+                            &th,
+                            Tone::Info,
+                            Icon::Timer,
+                            "You're on mainnet. Earning starts when it opens.",
+                        );
+                    }
                 } else if snap.auto_mainnet_armed {
                     kit::status_line(
                         ui,
                         &th,
                         Tone::Info,
                         Icon::Timer,
-                        &format!(
-                            "Switches to mainnet on its own in {}.",
-                            format_countdown(snap.seconds_to_mainnet)
-                        ),
+                        "Moves to mainnet on its own when mainnet opens.",
+                    );
+                } else if snap.mainnet_open {
+                    kit::status_line(
+                        ui,
+                        &th,
+                        Tone::Neutral,
+                        Icon::Info,
+                        "Mainnet is open. Switch networks in Node.",
                     );
                 } else {
                     kit::status_line(
@@ -186,10 +201,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                         &th,
                         Tone::Neutral,
                         Icon::Info,
-                        &format!(
-                            "Mainnet starts in {}. Switch networks in Node.",
-                            format_countdown(snap.seconds_to_mainnet)
-                        ),
+                        "Mainnet opens when the network is ready. Switch networks in Node.",
                     );
                 }
             });

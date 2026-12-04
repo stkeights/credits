@@ -131,7 +131,9 @@ pub struct UiSnapshot {
     pub connected_peers: u32,
     pub active_miners: u32,
     pub node_online: bool,
-    pub seconds_to_mainnet: u64,
+    /// A mainnet node has said mainnet is open (it has left genesis standby). Only asked once
+    /// core says mainnet may be open ([`super::poller::mainnet_may_be_open`]).
+    pub mainnet_open: bool,
     pub last_epoch_change: Instant,
     pub vault: VaultState,
     /// `true` once `vault` reflects live on-chain `GetVaultState` (separate from liquid `balance`).
@@ -228,7 +230,7 @@ impl Default for UiSnapshot {
             connected_peers: 0,
             active_miners: 0,
             node_online: false,
-            seconds_to_mainnet: 0,
+            mainnet_open: false,
             last_epoch_change: Instant::now(),
             vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
             vault_onchain: false,

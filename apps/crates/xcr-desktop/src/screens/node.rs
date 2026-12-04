@@ -5,7 +5,7 @@
 use eframe::egui;
 use xcr_ui::{Button, Icon, StatTile, StatusChip, TextField, Tone, space};
 
-use crate::backend::{ActiveNetworkMode, UserCommand, format_countdown};
+use crate::backend::{ActiveNetworkMode, UserCommand};
 use crate::kit;
 use crate::nav::Screen;
 use crate::shell::Cx;
@@ -75,7 +75,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
                 kit::para(
                     ui,
                     &th,
-                    "The practice network runs today so you can earn and try everything. Mainnet, with real XCR, starts on 1 January 2027.",
+                    "The practice network runs today so you can earn and try everything. Mainnet, with real XCR, opens when the network is ready.",
                 );
                 ui.add_space(space::SM);
                 let modes = [
@@ -90,14 +90,16 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
                     cx.send(UserCommand::SetActiveNetwork(modes[sel]));
                 }
                 ui.add_space(space::XS);
-                if snap.seconds_to_mainnet > 0 {
-                    kit::kv(
-                        ui,
-                        &th,
-                        "Mainnet starts in",
-                        &format_countdown(snap.seconds_to_mainnet),
-                    );
-                }
+                kit::kv(
+                    ui,
+                    &th,
+                    "Mainnet",
+                    if snap.mainnet_open {
+                        "Open"
+                    } else {
+                        "Not open yet"
+                    },
+                );
                 kit::kv(
                     ui,
                     &th,

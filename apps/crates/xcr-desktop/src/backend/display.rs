@@ -4,8 +4,6 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_consensus::MAINNET_GENESIS_ISO8601;
-
 pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -18,17 +16,6 @@ pub(super) fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-pub fn format_countdown(secs: u64) -> String {
-    if secs == 0 {
-        return format!("LIVE ({MAINNET_GENESIS_ISO8601})");
-    }
-    let d = secs / 86_400;
-    let h = (secs % 86_400) / 3_600;
-    let m = (secs % 3_600) / 60;
-    let s = secs % 60;
-    format!("{d}d {h:02}h {m:02}m {s:02}s")
 }
 
 /// Formats remaining time until `unlock_at_ms` for pending 24-hour Safety Vault withdrawals.

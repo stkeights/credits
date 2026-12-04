@@ -134,7 +134,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         connected_peers: 14,
         active_miners: 211,
         node_online: true,
-        seconds_to_mainnet: 30 * 86_400 + 4 * 3_600,
+        mainnet_open: false,
         last_epoch_change: Instant::now(),
         vault,
         exchange,
