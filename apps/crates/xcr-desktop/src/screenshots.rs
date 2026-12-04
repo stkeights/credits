@@ -449,6 +449,25 @@ fn together_draws_split_costs_and_pledges_in_stages() {
     }
 }
 
+/// Progress bars speak in words: a screen reader hears what the bar shows ("40.00 XCR of
+/// 100.00 XCR pledged", "1 of 5 in place"), not a bare indicator (WCAG 1.3.1, 4.1.2).
+#[test]
+fn progress_bars_have_names_a_screen_reader_can_say() {
+    let bar = |target: Target, words: &str| {
+        let h = harness(target, Vec2::new(1440.0, 900.0), false, false, false);
+        assert!(
+            h.query_all_by_label_contains(words)
+                .any(|n| n.role() == egui::accesskit::Role::ProgressIndicator),
+            "no progress bar named {words:?}"
+        );
+    };
+    bar(Target::segment(Screen::Together, 0), "pledged");
+    bar(
+        Target::segment(Screen::Security, crate::nav::security::CHECKUP),
+        "in place",
+    );
+}
+
 /// Pay, More: cash links, metered cheques and trading keys beside the older cards, in light
 /// and dark.
 #[test]

@@ -380,14 +380,19 @@ fn mine(ui: &mut egui::Ui, cx: &Cx) {
         let gift = r.amount.checked_sub(fee()).unwrap_or(r.amount);
         let title = format!("Link for {}", snap.display_amount(gift));
         let actionable = cash_link_needs_take_back(v, now);
+        let chip = row_chip(v, now);
+        let said = chip.text.clone();
         let mut row = ListRow::new(&title)
             .avatar(Avatar::Icon(Icon::Link, Tone::Info))
-            .chip(row_chip(v, now));
+            .chip(chip);
         // Only a row that does something looks pressable (Nielsen 4, consistency).
         if !actionable {
             row = row.static_row();
         }
-        if row.show(ui, th).clicked() && actionable {
+        let resp = row.show(ui, th);
+        // The chip says whether it was claimed; a screen reader hears that too (WCAG 1.3.1).
+        kit::name_row(&resp, actionable, &[&title, &said]);
+        if resp.clicked() && actionable {
             review::request(
                 ui.ctx(),
                 take_back_review(snap, r.claim_id, r.amount, r.expiry_unix, now),

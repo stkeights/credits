@@ -318,12 +318,16 @@ fn market_card(ui: &mut egui::Ui, cx: &mut Cx) {
                 .avatar(Avatar::Token(a.ticker.clone()))
                 .subtitle(&sub);
             let value = price.unwrap_or_default();
-            if value.is_empty() {
+            let said = if value.is_empty() {
                 row = row.chip(StatusChip::new(Tone::Neutral, Icon::Waiting, "No price"));
+                String::from("No price")
             } else {
                 row = row.value(&value).detail("per token");
-            }
-            if row.chevron().show(ui, &th).clicked() {
+                format!("{value} per token")
+            };
+            let r = row.chevron().show(ui, &th);
+            kit::name_row(&r, true, &[&a.ticker, &said, &sub]);
+            if r.clicked() {
                 cx.send(crate::backend::UserCommand::SelectExchangeAsset(a.asset_id));
                 go = Some(Target::segment(Screen::Trade, 0));
             }

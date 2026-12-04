@@ -221,31 +221,39 @@ pub(super) fn envelopes_card(
         );
         ui.add_space(xcr_ui::space::XS);
         for (name, spent, limit, status) in envelope_rows(&snap.safety, main) {
+            let text = match limit {
+                Some(l) => format!(
+                    "{} of {} this month",
+                    snap.display_amount(spent),
+                    snap.display_amount(l)
+                ),
+                None => format!("{} this month", snap.display_amount(spent)),
+            };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&name).strong());
-                let text = match limit {
-                    Some(l) => format!(
-                        "{} of {} this month",
-                        snap.display_amount(spent),
-                        snap.display_amount(l)
-                    ),
-                    None => format!("{} this month", snap.display_amount(spent)),
-                };
-                ui.label(RichText::new(text).color(pal.muted));
+                ui.label(RichText::new(&text).color(pal.muted));
                 if ui.small_button("Remove").clicked() {
                     send(cmd_tx, SafetyAction::RemoveEnvelope(name.clone()));
                 }
             });
             if let Some(l) = limit {
                 let frac = (spent.bits() as f32 / l.bits().max(1) as f32).min(1.0);
-                let color = match status {
-                    LimitStatus::Over { .. } | LimitStatus::Reached => pal.red,
-                    LimitStatus::Near { .. } => pal.gold,
-                    _ => pal.progress_green,
+                let tone = match status {
+                    LimitStatus::Over { .. } | LimitStatus::Reached => xcr_ui::Tone::Danger,
+                    LimitStatus::Near { .. } => xcr_ui::Tone::Warning,
+                    _ => xcr_ui::Tone::Success,
                 };
-                ui.add(egui::ProgressBar::new(frac).fill(color).desired_height(6.0));
+                let th = kit::theme(pal);
+                // The bar's name is the line above it ("Food: 40.00 of 50.00 this month"); a
+                // near or over limit also says so in words below, never by colour alone
+                // (WCAG 1.4.1).
+                kit::meter(ui, &th, frac, &format!("{name}: {text}"), tone);
                 if let Some(w) = status.warning(&name, limit) {
-                    ui.label(RichText::new(w.to_string()).small().color(color));
+                    ui.label(
+                        RichText::new(w.to_string())
+                            .small()
+                            .color(th.pal.tone(tone).0),
+                    );
                 }
             }
         }

@@ -213,19 +213,28 @@ fn groups_card(ui: &mut egui::Ui, cx: &Cx, st: &mut SplitUi) {
             };
             let subtitle = format!("{people} · {}", group::my_standing(snap, tab.my_net_bits));
             let waiting = tab.pending.iter().filter(|p| p.waits_for_me).count();
-            let mut row = ListRow::new(&tab.name)
+            // Already cleaned by the backend (`backend/group_tabs/view.rs`).
+            let name = &tab.name;
+            let mut row = ListRow::new(name)
                 .avatar(Avatar::Icon(Icon::Together, Tone::Info))
                 .subtitle(&subtitle);
-            if waiting > 0 {
-                row = row.chip(xcr_ui::StatusChip::new(
-                    Tone::Warning,
-                    Icon::Pending,
-                    "Waiting for you",
-                ));
+            let chip = if waiting > 0 {
+                "Waiting for you"
             } else if open == Some(tab.id) {
-                row = row.chip(xcr_ui::StatusChip::new(Tone::Info, Icon::Show, "Open"));
+                "Open"
+            } else {
+                ""
+            };
+            if waiting > 0 {
+                row = row.chip(xcr_ui::StatusChip::new(Tone::Warning, Icon::Pending, chip));
+            } else if !chip.is_empty() {
+                row = row.chip(xcr_ui::StatusChip::new(Tone::Info, Icon::Show, chip));
             }
-            if row.show(ui, &cx.th).clicked() {
+            let r = row.show(ui, &cx.th);
+            // A screen reader hears the chip and the line under the name too, not only the
+            // name (WCAG 1.3.1).
+            kit::name_row(&r, true, &[name, chip, &subtitle]);
+            if r.clicked() {
                 st.open = Some(tab.id);
                 st.history = false;
             }

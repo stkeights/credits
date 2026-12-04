@@ -105,12 +105,15 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx, st: &mut CancellableUi) {
                         ),
                     ),
                 };
-                ListRow::new(&snap.display_amount(p.amount))
+                let amount = snap.display_amount(p.amount);
+                let said = chip.text.clone();
+                let r = ListRow::new(&amount)
                     .avatar(Avatar::Icon(Icon::Receive, Tone::Success))
                     .subtitle(&sub)
                     .chip(chip)
                     .static_row()
                     .show(ui, &th);
+                kit::name_row(&r, false, &[&amount, &said, &sub]);
             }
         }
 
@@ -133,11 +136,13 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx, st: &mut CancellableUi) {
                     };
                     let w = ui.available_width() - 150.0;
                     ui.allocate_ui(egui::vec2(w.max(160.0), 0.0), |ui| {
-                        ListRow::new(&snap.display_amount(p.amount))
+                        let amount = snap.display_amount(p.amount);
+                        let r = ListRow::new(&amount)
                             .avatar(Avatar::Icon(Icon::Send, Tone::Neutral))
                             .subtitle(&sub)
                             .static_row()
                             .show(ui, &th);
+                        kit::name_row(&r, false, &[&amount, &sub]);
                     });
                     if p.status == CancellableStatus::Cancellable {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -158,15 +163,15 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx, st: &mut CancellableUi) {
             ui.add_space(space::XS);
             egui::CollapsingHeader::new("Recently ended").show(ui, |ui| {
                 for e in &view.ended {
-                    ListRow::new(&snap.display_amount(e.amount))
-                        .subtitle(&format!("To {}", e.recipient.short_hex()))
-                        .chip(StatusChip::new(
-                            Tone::Neutral,
-                            Icon::Check,
-                            e.status.sender_label(),
-                        ))
+                    let amount = snap.display_amount(e.amount);
+                    let to = format!("To {}", e.recipient.short_hex());
+                    let said = e.status.sender_label();
+                    let r = ListRow::new(&amount)
+                        .subtitle(&to)
+                        .chip(StatusChip::new(Tone::Neutral, Icon::Check, said))
                         .static_row()
                         .show(ui, &th);
+                    kit::name_row(&r, false, &[&amount, said, &to]);
                 }
             });
         }

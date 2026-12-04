@@ -9,9 +9,12 @@ Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows, macOS 
 - the built-in exchange: swaps, limit orders, cross-chain atomic swaps and peer-to-peer cash trades;
 - the 24-hour Safety Vault and liquidity pools;
 - Together: hold a payment for someone, pool money towards a goal (paid all at once, or in stages that backers can stop), split costs with friends and settle up, and burn with a receipt;
-- a scam shield (Security and recovery, Safeguards) that holds large payments to new recipients for a cancel window and can tell a co-pilot you choose, who can ask you to cancel, cancel with a code you give them, or cancel by themselves once you register their code on the network; and the co-pilot's side under Family and recovery;
-- estate cards (Safeguards): split what an heir needs into K-of-N cards to hand to people you trust, and, as an heir, add the cards you were given and claim;
-- Silent SOS (Safeguards): when your duress PIN is used, your guardians are quietly told and their app cancels a forced vault withdrawal; and the guardian's side under Family and recovery, with its alerts;
+- a scam shield (Security and recovery, Everyday payments) that holds large payments to new recipients for a cancel window and can tell a co-pilot you choose, who can ask you to cancel, cancel with a code you give them, or cancel by themselves once you register their code on the network; and the co-pilot's side under Family and emergencies, People I look after;
+- estate cards (Security and recovery, Savings and heirs): split what an heir needs into K-of-N cards to hand to people you trust, and, as an heir, add the cards you were given and claim;
+- Silent SOS (Security and recovery, Family and emergencies): when your duress PIN is used, your guardians are quietly told and their app cancels a forced vault withdrawal; and the guardian's side, with its alerts;
+- Home's "Needs you": one list, most urgent first, of everything waiting on you across these features, each row opening where it is done;
+- a calm security checkup (Security and recovery, Checkup): what is in place and what is left, including a check of your written recovery phrase by picking 3 words from a few choices, with every safeguard one click away and every feature findable from the command palette (Ctrl+K);
+- after each action, a message that says what happened and what happens next, with Undo (through the review) for a cancellable send or a metered cheque just written;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
 - Other assets, an optional wallet for Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP that is off until you turn it on;
 - an updater for Windows, macOS and Linux that asks before it installs anything, and installs only releases signed by the release authority.

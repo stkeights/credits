@@ -743,25 +743,27 @@ fn pledge_row(
                 ui.label(RichText::new(txt).small().color(col));
             });
         });
-        ui.add(
-            egui::ProgressBar::new(p.progress())
-                .desired_height(8.0)
-                .fill(if p.pledged >= p.goal {
-                    pal.btn_green
-                } else {
-                    pal.btn
-                }),
+        // The bar carries the same words as the line under it, so a screen reader hears
+        // "12.00 XCR of 50.00 XCR pledged" and nothing is told by colour alone (WCAG 1.4.1).
+        let words = format!(
+            "{} of {}",
+            snap.display_amount(p.pledged),
+            p.goal.format_display()
+        );
+        let tone = if p.pledged >= p.goal {
+            xcr_ui::Tone::Success
+        } else {
+            xcr_ui::Tone::Info
+        };
+        kit::meter(
+            ui,
+            &kit::theme(pal),
+            p.progress(),
+            &format!("{words} pledged"),
+            tone,
         );
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} of {}",
-                    snap.display_amount(p.pledged),
-                    p.goal.format_display()
-                ))
-                .small()
-                .color(pal.muted),
-            );
+            ui.label(RichText::new(words).small().color(pal.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if p.can_close(now) && ui.button("Close it").clicked() {
                     let cmd = UserCommand::Together(TogetherCommand::ClosePledge { id: p.id });
