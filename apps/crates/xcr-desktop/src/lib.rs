@@ -199,7 +199,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 189] = [
+    const SOURCES: [(&str, &str); 190] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -227,6 +227,10 @@ mod glyph_tests {
         ("backend/persist.rs", include_str!("backend/persist.rs")),
         ("backend/session.rs", include_str!("backend/session.rs")),
         ("backend/dex_ops.rs", include_str!("backend/dex_ops.rs")),
+        (
+            "backend/trade_words.rs",
+            include_str!("backend/trade_words.rs"),
+        ),
         ("backend/fiat_ops.rs", include_str!("backend/fiat_ops.rs")),
         (
             "backend/keystore_ops.rs",

@@ -70,6 +70,8 @@ mod pay_ops;
 mod settings_ops;
 mod spread_bot;
 mod swap_ops;
+// What the network says about a trade, in the app's words.
+mod trade_words;
 // Commands the tabs carry out themselves (`payments_tab`, `safety_tab`, ...).
 mod tab_ops;
 // Converting payments and bundles: their command handlers (`backend/trade_plans.rs`).
