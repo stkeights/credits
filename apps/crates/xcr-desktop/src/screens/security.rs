@@ -353,18 +353,13 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
             return;
         }
         match st.phrase.get(cx) {
-            Some((words, card)) => {
+            Some((words, _)) => {
                 super::onboarding::word_grid(ui, &th, words);
                 ui.add_space(space::SM);
+                // Shown to be written down, never copied: other programs can read the clipboard.
                 kit::button_row(ui, |ui| {
                     if kit::secondary(ui, &th, Icon::Hide, "Hide").clicked() {
                         st.show_words = false;
-                    }
-                    if kit::secondary(ui, &th, Icon::Copy, "Copy words").clicked() {
-                        ui.ctx().copy_text(words.clone());
-                    }
-                    if kit::secondary(ui, &th, Icon::Copy, "Copy printable card").clicked() {
-                        ui.ctx().copy_text(card.clone());
                     }
                 });
                 if !st.show_words {

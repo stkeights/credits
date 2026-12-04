@@ -53,7 +53,6 @@ pub struct OnboardingUi {
     enable_earning: bool,
     arm_mainnet: bool,
     gift_code: String,
-    copied_card: bool,
     unlock_password: String,
     /// The check of the written words, once the person says they saved them.
     check: super::phrase_check::PhraseCheck,
@@ -74,7 +73,6 @@ impl Default for OnboardingUi {
             enable_earning: true,
             arm_mainnet: true,
             gift_code: String::new(),
-            copied_card: false,
             unlock_password: String::new(),
             check: Default::default(),
             phrase: Default::default(),
@@ -328,29 +326,18 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         "These 24 words are your wallet. Write them down on paper or store them in an offline password manager. Anyone who has them can spend your money; nobody, including Credits, can restore them for you.",
     );
     ui.add_space(space::MD);
-    let mut copied_card = st.copied_card;
     match st.phrase.get(cx) {
-        Some((words, card)) => {
+        Some((words, _)) => {
             word_grid(ui, &th, words);
             ui.add_space(space::SM);
-            kit::button_row(ui, |ui| {
-                if kit::secondary(ui, &th, Icon::Copy, "Copy words").clicked() {
-                    ui.ctx().copy_text(words.clone());
-                }
-                if kit::secondary(ui, &th, Icon::Copy, "Copy printable card").clicked() {
-                    ui.ctx().copy_text(card.clone());
-                    copied_card = true;
-                }
-            });
-            if st.copied_card {
-                kit::status_line(
-                    ui,
-                    &th,
-                    Tone::Success,
-                    Icon::Check,
-                    "Copied the recovery card. Paste it into offline storage or print it, then clear your clipboard.",
-                );
-            }
+            // No copy button: any program on this computer can read the clipboard, and a
+            // clipboard manager or sync service may keep it for good (`DESIGN.md`, recovery
+            // phrase rule).
+            kit::note(
+                ui,
+                &th,
+                "Write the words down by hand. They can't be copied: other programs can read the clipboard.",
+            );
         }
         None => {
             let _ = Banner::info("Your words appear once the wallet is ready")
@@ -358,7 +345,6 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
                 .show(ui, &th);
         }
     }
-    st.copied_card = copied_card;
     ui.add_space(space::LG);
     let words = st.phrase.get(cx).map(|(w, _)| w);
     // Saying the words are saved starts a short check of the written copy; only a finished
@@ -421,6 +407,8 @@ pub fn word_grid(ui: &mut egui::Ui, th: &Theme, words: &str) {
     let list: Vec<&str> = words.split_whitespace().collect();
     pal.well().show(ui, |ui| {
         ui.set_width(ui.available_width());
+        // Not selectable, so the words can't be dragged over and copied with Ctrl+C either.
+        ui.style_mut().interaction.selectable_labels = false;
         egui::Grid::new("recovery_words")
             .num_columns(4)
             .spacing(Vec2::new(space::MD, space::XS))

@@ -172,11 +172,9 @@ pub(super) fn shamir_backup_card(
                             .strong()
                             .color(pal.success),
                     );
-                    ui.label(RichText::new(words).monospace());
+                    // Write them down; the recovery phrase is never put on the clipboard.
+                    crate::screens::onboarding::word_grid(ui, &th, words);
                     ui.horizontal(|ui| {
-                        if ui.button("Copy the words").clicked() {
-                            ui.ctx().copy_text(words.clone());
-                        }
                         if ui.button("Clear").clicked() {
                             let _ =
                                 cmd_tx.send(UserCommand::Safety(SafetyCommand::ClearShamirShares));
