@@ -172,6 +172,8 @@ pub struct DesktopUi {
     update_prompt: UpdatePrompt,
     /// The card the last [`Target`] named, and how many more frames to wait for it to be drawn.
     focus: Option<(&'static str, u8)>,
+    /// A payment link waiting for the wallet to be unlocked (`screens::pay::link`).
+    pub(crate) held_link: Option<crate::links::Incoming>,
 }
 
 impl DesktopUi {
@@ -202,6 +204,7 @@ impl DesktopUi {
             family: Default::default(),
             update_prompt: UpdatePrompt::default(),
             focus: None,
+            held_link: None,
         };
         ui.go(start);
         ui
@@ -256,6 +259,8 @@ impl DesktopUi {
             return;
         }
 
+        // A link that came while locked opens now, whichever password unlocked the wallet.
+        self.show_held_link(ctx);
         self.shortcuts(ctx, &cx);
         self.sidebar(ctx, &mut cx);
         self.top_bar(ctx, &mut cx);

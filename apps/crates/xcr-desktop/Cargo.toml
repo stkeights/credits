@@ -29,3 +29,8 @@ pollster = "0.4"
 
 [dev-dependencies]
 egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
+
+# Windows: the local socket through which a second start of the app hands a payment link to the
+# open window (`src/links/instance.rs`). The version Cargo.lock already had.
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2"

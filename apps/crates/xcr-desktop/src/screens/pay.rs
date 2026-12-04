@@ -50,6 +50,9 @@ use crate::review::{self, Review};
 use crate::shell::Cx;
 use crate::wallet_tab::WalletTabUiState;
 
+/// Payment links opened from outside the app fill in Send (`link.rs`).
+pub(crate) mod link;
+
 pub struct PayUi {
     pub segment: usize,
     send_to: String,
@@ -73,6 +76,8 @@ pub struct PayUi {
     pub group_code: Option<String>,
     /// Lightning invoices on More: an invoice or a payer's code pasted into Send opens it.
     pub lightning: crate::lightning_tab::LightningUi,
+    /// The payment link that filled in Send, or why one wasn't opened.
+    pub link: Option<link::Notice>,
 }
 
 impl Default for PayUi {
@@ -96,6 +101,7 @@ impl Default for PayUi {
             tills: Default::default(),
             group_code: None,
             lightning: Default::default(),
+            link: None,
         }
     }
 }
@@ -103,6 +109,8 @@ impl Default for PayUi {
 pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
     let th = cx.th;
     kit::page_header(ui, &th, "Pay", Screen::Pay.blurb(), |_| {});
+    // The website's payment link pasted into To opens as if it had been clicked.
+    st.take_web_link_from_send_box();
     // A code pasted into the Send box (a pre-signed transfer, an invoice, a pay button…) goes
     // to the place that handles it.
     if crate::split_tab::is_group_code(&st.send_to) {
@@ -176,6 +184,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
 fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
     let th = cx.th;
     let snap = cx.snap;
+    link::notice(ui, &th, st);
     kit::card(ui, &th, "Send XCR", |ui| {
         kit::form(ui, |ui| {
             // The recipient is checked as it's typed; the button says what's missing.
@@ -245,9 +254,10 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
 
             // The scam shield would refuse this payment: say so before the review, not after
             // signing (Nielsen 5, error prevention).
-            let shield_says = amount
-                .filter(|_| kind.is_some())
-                .and_then(|a| crate::safety_tab::shield_blocks(cx.snap, &st.send_to, a));
+            let shield_says = amount.filter(|_| kind.is_some()).and_then(|a| {
+                let named = crate::links::named_recipient(&st.send_to);
+                crate::safety_tab::shield_blocks(cx.snap, &named, a)
+            });
             if let Some(why) = shield_says.as_deref() {
                 kit::note(ui, &th, why);
                 ui.add_space(space::XS);
@@ -293,18 +303,23 @@ fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amo
     let snap = cx.snap;
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
     let to = st.send_to.trim().to_owned();
+    // A payment request (pasted, or opened from a link) is shown and checked by the recipient
+    // it names: the review shows "@maya.xcr" or the address, not the request's own text in
+    // groups of four, and the safeguards look that recipient up. The send still gets the whole
+    // request, which it reads the same way.
+    let named = crate::links::named_recipient(&to);
     let memo = st.send_memo.trim().to_owned();
     let shown = amount.format_display();
-    let is_handle = to.starts_with('@');
+    let is_handle = named.starts_with('@');
     let who = if is_handle {
-        to.clone()
+        named.clone()
     } else {
         String::from("this address")
     };
     let first = !snap
         .cancellable
         .known_recipients
-        .contains(&xcr_cli::cancellable::recipient_key(&to));
+        .contains(&xcr_cli::cancellable::recipient_key(&named));
     let mut r = Review::new(
         "You're sending",
         format!("Send {shown}"),
@@ -317,7 +332,7 @@ fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amo
     .summary(format!("You send {shown} to {who}."))
     .detail(format!("They receive {shown}."))
     .hero(shown.clone())
-    .address("To", to.clone())
+    .address("To", named.clone())
     .first_time(first)
     .line("Type", kind)
     .line("Network fee (at most)", fee.format_display())
@@ -326,19 +341,19 @@ fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amo
         amount.saturating_add(fee).format_display(),
     );
     if is_handle {
-        r = r.recipient(to.clone());
+        r = r.recipient(named.clone());
     }
     // Look-alike and first-payment checks from the wallet safeguards.
-    r = crate::safety_tab::annotate_review(r, snap, &to, amount);
+    r = crate::safety_tab::annotate_review(r, snap, &named, amount);
     if !memo.is_empty() {
         r = r.line("Note", memo);
     }
-    let held = crate::safety_tab::shield_held(snap, &to, amount);
-    let r = match cancellable_ui::window_option(snap, &to, amount) {
+    let held = crate::safety_tab::shield_held(snap, &named, amount);
+    let r = match cancellable_ui::window_option(snap, &named, amount) {
         // Public addresses and @handles can take a cancel window.
         Some((on, why)) => r.cancel_window(on, why, move |window_secs| {
             UserCommand::Cancellable(CancellableCommand::Send {
-                to: to.clone(),
+                to: named.clone(),
                 amount_str: amount.to_decimal_string(),
                 window_secs,
             })

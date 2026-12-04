@@ -93,6 +93,8 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
                 return;
             }
         };
+        // A payment request is remembered by the recipient it names, as a typed one is.
+        let named = crate::links::named_recipient(&to);
         // A payment request's amount and note win, as they always did for private sends.
         let Some(amount) = parsed
             .amount
@@ -160,11 +162,11 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
                 &seed,
                 xcr_sdk::KIND_SENT,
                 amount,
-                to.trim(),
+                &named,
                 &memo,
             );
-            crate::safety_tab::after_send(app_dir, state, &seed, to.trim(), amount);
-            cancellable::remember_paid(app_dir, state, &seed, to.trim());
+            crate::safety_tab::after_send(app_dir, state, &seed, &named, amount);
+            cancellable::remember_paid(app_dir, state, &seed, &named);
         }
         mutate_state(state, |st| match msg {
             Ok(m) => set_toast(st, m, true),

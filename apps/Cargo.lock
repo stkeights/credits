@@ -4544,6 +4544,7 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "pollster",
+ "uds_windows",
  "wgpu",
  "xcr-cli",
  "xcr-consensus",

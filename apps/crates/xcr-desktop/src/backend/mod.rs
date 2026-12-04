@@ -129,6 +129,8 @@ mod outbox_tests;
 #[cfg(test)]
 mod password_tests;
 #[cfg(test)]
+mod pay_link_decoy_tests;
+#[cfg(test)]
 mod test_app;
 #[cfg(test)]
 mod tick_tests;

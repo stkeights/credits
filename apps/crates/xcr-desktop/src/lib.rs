@@ -55,6 +55,8 @@ mod gpu_wgpu;
 mod kit;
 mod lightning;
 mod lightning_tab;
+/// Payment links the system asks the app to open, and one window per person.
+mod links;
 mod merchant_tab;
 mod nav;
 mod offline_tab;
@@ -100,22 +102,30 @@ struct CreditsDesktopApp {
     ctrl: DesktopController,
     ui: DesktopUi,
     applied_dark_mode: Option<bool>,
+    /// Payment links from the command line and from later starts of the app.
+    links: links::Inbox,
 }
 
 impl CreditsDesktopApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, links: links::Inbox) -> Self {
         let ctrl = DesktopController::start(cc.egui_ctx.clone());
         let initial_dark = ctrl.state.lock().unwrap().dark_mode;
         install_fonts(&cc.egui_ctx);
         apply_credits_theme(&cc.egui_ctx, initial_dark);
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        // A start with a link opens Pay, Send once unlocked; nothing else on its line counts.
+        if matches!(links::launch(&args), links::Launch::App { link: Some(_) }) {
+            args.clear();
+        }
         let env = std::env::var("XCR_DESKTOP_TAB").ok();
         let mut ui = DesktopUi::new(nav::initial_target(&args, env.as_deref()));
         ui.remember_update_answers_in(ctrl.app_dir.join("update-later"));
+        links.attach(&cc.egui_ctx);
         Self {
             ctrl,
             ui,
             applied_dark_mode: Some(initial_dark),
+            links,
         }
     }
 }
@@ -133,6 +143,9 @@ impl eframe::App for CreditsDesktopApp {
             app_dir: &self.ctrl.app_dir,
             secrets: &self.ctrl,
         };
+        if let Some(link) = self.links.take() {
+            self.ui.accept_link(link);
+        }
         self.ui.show(ctx, &snap, &host);
     }
 
@@ -146,20 +159,25 @@ impl eframe::App for CreditsDesktopApp {
 /// release carries beside the app ([`bundled_cli`]) and exits with its status.
 pub fn run_desktop_main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--version" | "-V" | "version"))
-    {
-        println!("xcr-desktop {APP_FULL_VERSION}");
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "--install-cli") {
-        let replace = args.iter().any(|a| a == "--replace");
-        std::process::exit(bundled_cli::install_command(
-            &backend::default_app_data_dir(),
-            replace,
-        ));
-    }
+    let link = match links::launch(&args) {
+        links::Launch::Version => {
+            println!("xcr-desktop {APP_FULL_VERSION}");
+            return Ok(());
+        }
+        links::Launch::InstallCli { replace } => {
+            std::process::exit(bundled_cli::install_command(
+                &backend::default_app_data_dir(),
+                replace,
+            ));
+        }
+        // Read at once: a cash link's secret is dropped here, before anything else runs.
+        links::Launch::App { link } => link.map(pay_link::parse_link),
+    };
+    let inbox = match links::instance::start(&backend::default_app_data_dir(), link) {
+        // The window that is already open has the link and comes to the front.
+        links::instance::Start::HandedOff => return Ok(()),
+        links::instance::Start::Here(inbox) => inbox,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Credits ({APP_FULL_VERSION})"))
@@ -171,7 +189,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
     eframe::run_native(
         "Credits (XCR)",
         options,
-        Box::new(|cc| Ok(Box::new(CreditsDesktopApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(CreditsDesktopApp::new(cc, inbox)))),
     )
 }
 

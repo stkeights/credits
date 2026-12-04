@@ -249,6 +249,12 @@ pub fn request(ctx: &egui::Context, review: Review) {
     ctx.data_mut(|d| d.insert_temp(slot(), review));
 }
 
+/// Drops the review waiting for the user, if any, without sending anything: a payment link
+/// opened from outside replaces what was half done.
+pub fn dismiss(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Review>(slot()));
+}
+
 /// Whether a review is waiting for the user.
 pub fn is_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Review>(slot()).is_some())
