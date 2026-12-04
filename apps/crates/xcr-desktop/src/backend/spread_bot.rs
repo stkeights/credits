@@ -105,11 +105,11 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
                         st.exchange.spread_bot.max_xcr_budget = max_budget;
                         st.exchange.spread_bot.proxy_address_short = short_proxy;
                         st.exchange.spread_bot.last_status = format!(
-                            "Active via {message} — quoting Bid & Ask around mid-price every ~12s."
+                            "On ({message}). It updates its buy and sell orders around the price about every 12 seconds."
                         );
                         set_toast(
                             st,
-                            "🔄 Spread Bot started with a trade-only key that can never withdraw.",
+                            "Spread bot started. Its key can trade but never withdraw.",
                             true,
                         );
                     });
@@ -119,8 +119,12 @@ pub(super) fn handle_configure_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>
                         st.exchange.spread_bot.enabled = false;
                         st.exchange.spread_bot.proxy_address_short.clear();
                         st.exchange.spread_bot.last_status =
-                            String::from("Stopped — on-chain trade-only key revoked.");
-                        set_toast(st, "⏹ Spread Bot stopped & trade-only key revoked.", true);
+                            String::from("Stopped. Its trading key no longer works.");
+                        set_toast(
+                            st,
+                            "Spread bot stopped. Its trading key no longer works.",
+                            true,
+                        );
                     });
                 }
                 if enable {
@@ -239,7 +243,7 @@ pub(super) fn run_spread_bot_tick(
                 .quotes_placed
                 .saturating_add(placed_now);
             st.exchange.spread_bot.last_status = format!(
-                "Quoted live spread around ∀ {:.4} XCR (Bid ∀ {:.4} / Ask ∀ {:.4})",
+                "Quoting around {:.4} XCR: buying at {:.4} XCR, selling at {:.4} XCR",
                 mid_bits as f64 / 1_000_000.0,
                 bid_price as f64 / 1_000_000.0,
                 ask_price as f64 / 1_000_000.0

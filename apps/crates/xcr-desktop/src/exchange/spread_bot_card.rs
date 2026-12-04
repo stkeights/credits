@@ -83,8 +83,9 @@ pub(super) fn render_spread_bot(
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "Technically, an on-chain TradeOnly restricted key with no transfer or \
-                         withdrawal power. The gap is set in basis points: 50 bps is 0.50% each side.",
+                        "It trades with a restricted key the network lets trade but never send or \
+                         withdraw. The gap is the same on both sides of the price: 0.50% means it \
+                         buys 0.50% below and sells 0.50% above.",
                     )
                     .small()
                     .color(pal.text_muted),
@@ -96,9 +97,7 @@ pub(super) fn render_spread_bot(
             ui.columns(3, |cols| {
                 cols[0].label("Gap from the price, each side");
                 cols[0].add(
-                    egui::DragValue::new(&mut ex_ui.bot_half_spread_bps)
-                        .range(10..=1_000)
-                        .suffix(" bps"),
+                    gap_field(&mut ex_ui.bot_half_spread_bps),
                 );
                 cols[0].label(
                     RichText::new(format!(
@@ -122,9 +121,7 @@ pub(super) fn render_spread_bot(
             ui.horizontal(|ui| {
                 ui.label("Gap from the price");
                 ui.add(
-                    egui::DragValue::new(&mut ex_ui.bot_half_spread_bps)
-                        .range(10..=1_000)
-                        .suffix(" bps"),
+                    gap_field(&mut ex_ui.bot_half_spread_bps),
                 );
                 ui.label(format!("{} in each order", asset.ticker));
                 ui.add(egui::DragValue::new(&mut ex_ui.bot_units_per_side).range(1..=10_000));
@@ -213,4 +210,20 @@ pub(super) fn render_spread_bot(
                 .color(pal.text_muted),
         );
     });
+}
+
+/// The gap from the price, shown and typed as a percentage ("0.50%") though it is kept in
+/// hundredths of a percent: no "basis points" on the main path (DESIGN.md §1.5).
+fn gap_field(bps: &mut u64) -> egui::DragValue<'_> {
+    egui::DragValue::new(bps)
+        .range(10..=1_000)
+        .custom_formatter(|v, _| format!("{:.2}%", v / 100.0))
+        .custom_parser(|t| {
+            t.trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|p| (p * 100.0).round())
+        })
 }

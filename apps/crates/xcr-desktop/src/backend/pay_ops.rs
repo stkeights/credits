@@ -116,7 +116,7 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             mutate_state(state, |st| {
                 set_toast(
                     st,
-                    "Exceeds Available Wallet Balance (funds in Safety Vault require a 24h withdrawal).",
+                    "That's more than your available balance. XCR in the Safety Vault takes 24 hours to come out.",
                     false,
                 );
             });
@@ -210,7 +210,7 @@ pub(super) fn handle_claim_handle(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                         }
                     }
                     let body = format_settings_body(st);
-                    set_toast(st, format!("✔ Username {disp} is now yours!"), true);
+                    set_toast(st, format!("{disp} is now yours."), true);
                     body
                 });
                 write_settings_body(app_dir, &settings_body);
@@ -281,7 +281,7 @@ pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                 );
                 mutate_state(state, |st| {
                     st.latest_drop = uri;
-                    set_toast(st, format!("✔ Drop ready to share! ({message})"), true);
+                    set_toast(st, format!("Drop ready to share. ({message})"), true);
                 });
             }
             Ok((_, NodeRpcResponse::ContractReceipt { message, .. })) => {
@@ -329,7 +329,7 @@ pub(super) fn handle_redeem_gift_or_held_payment(cmd: UserCommand, ctx: &Command
                 mutate_state(state, |st| {
                     set_toast(
                         st,
-                        format!("✔ Claimed +{}! ({message})", amount.format_display()),
+                        format!("Claimed +{}. ({message})", amount.format_display()),
                         true,
                     );
                 });
@@ -414,7 +414,7 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
                 ..
             }) => {
                 mutate_state(state, |st| {
-                    set_toast(st, format!("✔ Sent {units} {ticker}! ({message})"), true);
+                    set_toast(st, format!("Sent {units} {ticker}. ({message})"), true);
                 });
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }

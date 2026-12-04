@@ -329,7 +329,7 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         mutate_state(state, |st| {
             set_toast(
                 st,
-                "Enter an amount up to your Available Wallet Balance (plus network fee).",
+                "Enter an amount up to your available balance, less the network fee.",
                 false,
             );
         });

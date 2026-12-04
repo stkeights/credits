@@ -194,7 +194,7 @@ pub(super) fn poll_network_and_wallet(
                     set_toast(
                         st,
                         format!(
-                            "✔ 24h Safety Vault withdrawal matured: {} moved to Available Wallet Balance.",
+                            "Your Safety Vault withdrawal of {} has arrived in your available balance.",
                             released.format_display()
                         ),
                         true,

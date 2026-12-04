@@ -85,7 +85,7 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
                 mutate_state(state, |st| {
                     set_toast(
                         st,
-                        "Exceeds Available Wallet Balance (Safety Vault funds are protected).",
+                        "That's more than your available balance. XCR in the Safety Vault can't be used to trade.",
                         false,
                     );
                 });
@@ -169,7 +169,7 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                 mutate_state(state, |st| {
                     set_toast(
                         st,
-                        "Limit BUY exceeds Available Wallet Balance (Safety Vault funds are protected).",
+                        "That buy order is more than your available balance. XCR in the Safety Vault can't be used to trade.",
                         false,
                     );
                 });
@@ -292,7 +292,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
                 mutate_state(state, |st| {
                     set_toast(
                         st,
-                        "Exceeds Available Wallet Balance (Safety Vault funds are protected).",
+                        "That's more than your available balance. XCR in the Safety Vault can't be used to trade.",
                         false,
                     );
                 });
@@ -302,7 +302,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
         };
         let Ok(units_or_lp) = units_or_lp_str.trim().parse::<u64>() else {
             mutate_state(state, |st| {
-                set_toast(st, "Enter whole units/LP shares.", false);
+                set_toast(st, "Enter a whole number of shares.", false);
             });
             return;
         };
@@ -371,7 +371,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
             mutate_state(state, |st| {
                 set_toast(
                     st,
-                    "Initial pool XCR exceeds Available Wallet Balance (earn a few more practice XCR or enter 0).",
+                    "That's more XCR than your available balance. Enter less, or 0.",
                     false,
                 );
             });

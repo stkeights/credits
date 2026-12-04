@@ -84,7 +84,7 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
                 set_toast(
                     st,
                     format!(
-                        "Exceeds your current Zero-PII Reputation tier cap ({}). Complete a smaller P2P trade first to age your account!",
+                        "That's more than your cash trade limit of {} for now. The limit rises as you finish cash trades.",
                         cap_xcr.format_display()
                     ),
                     false,
@@ -102,7 +102,7 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
                     set_toast(
                         st,
                         format!(
-                            "🏦 Published P2P Fiat Offer: {} for {fiat_amount_str} ({fiat_rail_code})",
+                            "Cash offer posted: {} for {fiat_amount_str} by {fiat_rail_code}.",
                             xcr_amt.format_display()
                         ),
                         true,
@@ -166,7 +166,7 @@ pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>
             mutate_state(state, |st| {
                 set_toast(
                     st,
-                    "Trade + Security Bond exceeds Available Wallet Balance (Safety Vault is protected).",
+                    "The trade and its bond are more than your available balance. XCR in the Safety Vault can't be used to trade.",
                     false,
                 );
             });
@@ -188,7 +188,7 @@ pub(super) fn handle_lock_p2p_fiat_escrow(cmd: UserCommand, ctx: &CommandCtx<'_>
                     set_toast(
                         st,
                         format!(
-                            "🔒 Locked 2-of-3 Fiat Escrow + Bond! Share `📋 Ticket` with Buyer ({message})"
+                            "The XCR and your bond are in the shared lock. Send the buyer the trade code. ({message})"
                         ),
                         true,
                     );
@@ -216,7 +216,7 @@ pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'
             mutate_state(state, |st| {
                 set_toast(
                     st,
-                    "Invalid `xcrfiat1_` escrow ticket or tampered 2-of-3 script hash.",
+                    "That trade code isn't valid, or it was changed. Ask the seller to send it again.",
                     false,
                 );
             });
@@ -231,11 +231,7 @@ pub(super) fn handle_import_p2p_fiat_ticket(cmd: UserCommand, ctx: &CommandCtx<'
             {
                 st.p2p_fiat.escrows.push(esc);
                 let copy = st.p2p_fiat.escrows.clone();
-                set_toast(
-                    st,
-                    "✔ Verified & imported 2-of-3 P2P Fiat Escrow ticket!",
-                    true,
-                );
+                set_toast(st, "Checked the trade code and added the trade.", true);
                 Some(copy)
             } else {
                 None
@@ -358,7 +354,7 @@ pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandC
                     set_toast(
                         st,
                         format!(
-                            "✅ Released XCR to Buyer, reclaimed your Bond, & minted Zero-PII Reputation! ({message})"
+                            "Released the XCR to the buyer and got your bond back. ({message})"
                         ),
                         true,
                     );

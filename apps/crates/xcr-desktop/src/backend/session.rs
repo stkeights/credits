@@ -200,8 +200,9 @@ pub(crate) fn switch_network(
             ActiveNetworkMode::MainnetLiveOrStandby => st.mainnet_claimed_handle.clone(),
         };
         st.exchange = ExchangeSnapshot::default();
-        st.exchange.spread_bot.last_status =
-            String::from("Paused on network switch — enable on this network if desired.");
+        st.exchange.spread_bot.last_status = String::from(
+            "Paused when the network changed. Start it again here if you want it on this network.",
+        );
         st.atomic_swaps.offers.clear();
         st.atomic_swaps.htlcs.clear();
         st.p2p_fiat.fiat_offers.clear();

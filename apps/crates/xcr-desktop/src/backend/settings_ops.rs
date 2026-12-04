@@ -83,7 +83,7 @@ pub(super) fn set_cpu_power_mode(mode: CpuPowerMode, ctx: &CommandCtx<'_>) {
         st.cpu_power_mode = mode;
         st.active_threads = threads;
         Some(format!(
-            "⚡ CPU Power set to {threads} thread(s) — rewards scale with compute!"
+            "Processor power set: {threads} of this computer's threads earn for you."
         ))
     });
 }

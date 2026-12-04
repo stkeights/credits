@@ -106,7 +106,7 @@ pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'
                     set_toast(
                         st,
                         format!(
-                            "🔗 Published Cross-Chain Swap Offer: {} <-> {counter_amount} {counter_asset}",
+                            "Swap offered: your {} for {counter_amount} {counter_asset}.",
                             xcr_amt.format_display()
                         ),
                         true,
@@ -160,7 +160,7 @@ pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_
             mutate_state(state, |st| {
                 set_toast(
                     st,
-                    "HTLC lock exceeds Available Wallet Balance (Safety Vault is protected).",
+                    "That's more than your available balance. XCR in the Safety Vault can't be locked in a swap.",
                     false,
                 );
             });

@@ -101,7 +101,7 @@ impl Default for SpreadBotConfig {
             proxy_address_short: String::new(),
             quotes_placed: 0,
             last_status: String::from(
-                "Idle — toggle ON to quote automatic Bid/Ask spreads safely.",
+                "Off. Start it to keep a buy and a sell order around the price for you.",
             ),
         }
     }

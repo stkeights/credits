@@ -632,7 +632,7 @@ fn opened_ask(
                 .line(
                     "Note",
                     if a.note.is_empty() {
-                        "—".into()
+                        "None".into()
                     } else {
                         a.note.clone()
                     },
