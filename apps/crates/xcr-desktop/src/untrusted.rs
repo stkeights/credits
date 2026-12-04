@@ -122,7 +122,8 @@ mod tests {
     fn long_text_is_cut_on_a_character() {
         assert_eq!(shown("abcdef", 3), "abc…");
         assert_eq!(shown("abc", 3), "abc");
-        assert_eq!(shown("ééééé", 2), "éé…");
+        // "ééééé", written as escapes so the source stays plain (the glyph tests in lib.rs).
+        assert_eq!(shown("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", 2), "\u{e9}\u{e9}…");
         assert_eq!(shown("ab cd", 3), "ab…");
         assert_eq!(shown("anything", 0), "…");
     }

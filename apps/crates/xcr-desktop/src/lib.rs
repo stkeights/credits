@@ -199,7 +199,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 108] = [
+    const SOURCES: [(&str, &str); 189] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -422,37 +422,192 @@ mod glyph_tests {
             "screens/onboarding.rs",
             include_str!("screens/onboarding.rs"),
         ),
-    ];
-
-    /// Files whose text is backend messages rather than screens: they may still start lines
-    /// with an emoji, which the activity feed and toasts strip (`kit::clean`).
-    const MESSAGES_ONLY: [&str; 26] = [
-        "backend/mod.rs",
-        "backend/command.rs",
-        "backend/display.rs",
-        "backend/snapshot.rs",
-        "backend/controller.rs",
-        "backend/dispatch.rs",
-        "backend/node_supervisor.rs",
-        "backend/poller.rs",
-        "backend/rpc_pool.rs",
-        "backend/updates.rs",
-        "backend/history.rs",
-        "backend/persist.rs",
-        "backend/session.rs",
-        "backend/dex_ops.rs",
-        "backend/fiat_ops.rs",
-        "backend/keystore_ops.rs",
-        "backend/pay_ops.rs",
-        "backend/settings_ops.rs",
-        "backend/tab_ops.rs",
-        "backend/spread_bot.rs",
-        "backend/swap_ops.rs",
-        "backend/vault_ops.rs",
-        "backend/wallet_move_ops.rs",
-        "backend/mask_tests.rs",
-        "backend/trade_plans.rs",
-        "backend/together.rs",
+        ("backend/app_wide.rs", include_str!("backend/app_wide.rs")),
+        (
+            "backend/cancellable.rs",
+            include_str!("backend/cancellable.rs"),
+        ),
+        (
+            "backend/cash_links.rs",
+            include_str!("backend/cash_links.rs"),
+        ),
+        ("backend/estate.rs", include_str!("backend/estate.rs")),
+        ("backend/external.rs", include_str!("backend/external.rs")),
+        (
+            "backend/group_tabs.rs",
+            include_str!("backend/group_tabs.rs"),
+        ),
+        (
+            "backend/group_tabs/codes.rs",
+            include_str!("backend/group_tabs/codes.rs"),
+        ),
+        (
+            "backend/group_tabs/settle.rs",
+            include_str!("backend/group_tabs/settle.rs"),
+        ),
+        (
+            "backend/group_tabs/view.rs",
+            include_str!("backend/group_tabs/view.rs"),
+        ),
+        ("backend/metered.rs", include_str!("backend/metered.rs")),
+        (
+            "backend/metered/book.rs",
+            include_str!("backend/metered/book.rs"),
+        ),
+        (
+            "backend/milestones.rs",
+            include_str!("backend/milestones.rs"),
+        ),
+        ("backend/ownership.rs", include_str!("backend/ownership.rs")),
+        (
+            "backend/phrase_check.rs",
+            include_str!("backend/phrase_check.rs"),
+        ),
+        (
+            "backend/presigned_later.rs",
+            include_str!("backend/presigned_later.rs"),
+        ),
+        ("backend/shield.rs", include_str!("backend/shield.rs")),
+        (
+            "backend/shield/view.rs",
+            include_str!("backend/shield/view.rs"),
+        ),
+        ("backend/sos.rs", include_str!("backend/sos.rs")),
+        ("backend/sos/guard.rs", include_str!("backend/sos/guard.rs")),
+        ("backend/tax.rs", include_str!("backend/tax.rs")),
+        ("backend/tax/csv.rs", include_str!("backend/tax/csv.rs")),
+        (
+            "backend/tax/prices.rs",
+            include_str!("backend/tax/prices.rs"),
+        ),
+        (
+            "backend/tax/report.rs",
+            include_str!("backend/tax/report.rs"),
+        ),
+        (
+            "backend/tick_wallet.rs",
+            include_str!("backend/tick_wallet.rs"),
+        ),
+        ("backend/tills.rs", include_str!("backend/tills.rs")),
+        (
+            "backend/trade_keys.rs",
+            include_str!("backend/trade_keys.rs"),
+        ),
+        (
+            "backend/wallet_route.rs",
+            include_str!("backend/wallet_route.rs"),
+        ),
+        ("backend/warranty.rs", include_str!("backend/warranty.rs")),
+        ("backend/worker.rs", include_str!("backend/worker.rs")),
+        ("bundled_cli.rs", include_str!("bundled_cli.rs")),
+        ("gpu_wgpu.rs", include_str!("gpu_wgpu.rs")),
+        ("links.rs", include_str!("links.rs")),
+        ("links/instance.rs", include_str!("links/instance.rs")),
+        ("pay_link.rs", include_str!("pay_link.rs")),
+        (
+            "payments_tab/cash_claim.rs",
+            include_str!("payments_tab/cash_claim.rs"),
+        ),
+        (
+            "payments_tab/cash_links.rs",
+            include_str!("payments_tab/cash_links.rs"),
+        ),
+        (
+            "payments_tab/metered.rs",
+            include_str!("payments_tab/metered.rs"),
+        ),
+        (
+            "payments_tab/metered_cash.rs",
+            include_str!("payments_tab/metered_cash.rs"),
+        ),
+        (
+            "payments_tab/presigned_later.rs",
+            include_str!("payments_tab/presigned_later.rs"),
+        ),
+        (
+            "payments_tab/trade_keys.rs",
+            include_str!("payments_tab/trade_keys.rs"),
+        ),
+        ("qr_sequence.rs", include_str!("qr_sequence.rs")),
+        ("recovery/mod.rs", include_str!("recovery/mod.rs")),
+        ("recovery/phrase.rs", include_str!("recovery/phrase.rs")),
+        ("recovery/plate.rs", include_str!("recovery/plate.rs")),
+        ("recovery/search.rs", include_str!("recovery/search.rs")),
+        (
+            "safety_tab/estate_card.rs",
+            include_str!("safety_tab/estate_card.rs"),
+        ),
+        (
+            "safety_tab/looked_after.rs",
+            include_str!("safety_tab/looked_after.rs"),
+        ),
+        (
+            "safety_tab/shield_card.rs",
+            include_str!("safety_tab/shield_card.rs"),
+        ),
+        (
+            "safety_tab/shield_sends.rs",
+            include_str!("safety_tab/shield_sends.rs"),
+        ),
+        (
+            "safety_tab/sos_card.rs",
+            include_str!("safety_tab/sos_card.rs"),
+        ),
+        (
+            "safety_tab/sos_guard_card.rs",
+            include_str!("safety_tab/sos_guard_card.rs"),
+        ),
+        ("screens/advanced.rs", include_str!("screens/advanced.rs")),
+        ("screens/checkup.rs", include_str!("screens/checkup.rs")),
+        ("screens/external.rs", include_str!("screens/external.rs")),
+        ("screens/needs_you.rs", include_str!("screens/needs_you.rs")),
+        ("screens/pay/link.rs", include_str!("screens/pay/link.rs")),
+        (
+            "screens/phrase_check.rs",
+            include_str!("screens/phrase_check.rs"),
+        ),
+        ("screens/plate.rs", include_str!("screens/plate.rs")),
+        (
+            "screens/recover/mod.rs",
+            include_str!("screens/recover/mod.rs"),
+        ),
+        (
+            "screens/recover/phrase_fix.rs",
+            include_str!("screens/recover/phrase_fix.rs"),
+        ),
+        (
+            "screens/recover/phrase_found.rs",
+            include_str!("screens/recover/phrase_found.rs"),
+        ),
+        (
+            "screens/recover/plate_entry.rs",
+            include_str!("screens/recover/plate_entry.rs"),
+        ),
+        (
+            "screens/recover/plate_found.rs",
+            include_str!("screens/recover/plate_found.rs"),
+        ),
+        ("screens/tax.rs", include_str!("screens/tax.rs")),
+        ("split_tab/expense.rs", include_str!("split_tab/expense.rs")),
+        ("split_tab/group.rs", include_str!("split_tab/group.rs")),
+        ("split_tab/mod.rs", include_str!("split_tab/mod.rs")),
+        ("staged_tab/mod.rs", include_str!("staged_tab/mod.rs")),
+        (
+            "staged_tab/stages_form.rs",
+            include_str!("staged_tab/stages_form.rs"),
+        ),
+        ("tills.rs", include_str!("tills.rs")),
+        ("tills_tab.rs", include_str!("tills_tab.rs")),
+        ("tills_tab/refund.rs", include_str!("tills_tab/refund.rs")),
+        ("untrusted.rs", include_str!("untrusted.rs")),
+        ("updater.rs", include_str!("updater.rs")),
+        ("updater/install.rs", include_str!("updater/install.rs")),
+        ("updater/prompt.rs", include_str!("updater/prompt.rs")),
+        ("warranty.rs", include_str!("warranty.rs")),
+        ("warranty/book.rs", include_str!("warranty/book.rs")),
+        ("warranty/issue.rs", include_str!("warranty/issue.rs")),
+        ("warranty_tab.rs", include_str!("warranty_tab.rs")),
+        ("warranty_tab/held.rs", include_str!("warranty_tab/held.rs")),
     ];
 
     fn drawn_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -559,10 +714,8 @@ mod glyph_tests {
     fn screens_draw_no_emoji() {
         let allowed = "·…—–•≈→←“”‘’×±€£≥≤⇄∀↑↓−";
         let mut found = Vec::new();
+        // Backend messages too: a toast or feed line starts with words, not an emoji.
         for (name, src) in SOURCES {
-            if MESSAGES_ONLY.contains(&name) {
-                continue;
-            }
             for (n, line) in drawn_lines(src) {
                 for c in line.chars() {
                     if !c.is_ascii() && !allowed.contains(c) {
