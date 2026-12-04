@@ -577,6 +577,19 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         ("outbox::decode", reader(xcr_mobile::core::outbox::decode)),
         (
+            "home_node::parse",
+            reader(|t| {
+                // Only addresses on a local network ever come out of a code.
+                if let Ok(c) = xcr_mobile::core::home_node::parse(t) {
+                    assert!(
+                        c.addrs
+                            .iter()
+                            .all(|a| xcr_mobile::core::home_node::is_local_network(&a.ip()))
+                    );
+                }
+            }),
+        ),
+        (
             "outbox::plain_reason",
             reader(|t| {
                 // The network's words are one plain line, never longer than the app allows.

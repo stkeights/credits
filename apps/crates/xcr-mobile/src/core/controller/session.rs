@@ -95,6 +95,7 @@ impl Worker {
     pub(super) fn lock(&self) {
         *self.seed.lock().unwrap() = None;
         *PENDING_MOVE.lock().unwrap() = None;
+        self.forget_decoy_home_node();
         self.end_session();
         mutate(&self.state, |st| {
             st.locked = true;
@@ -106,6 +107,8 @@ impl Worker {
             st.metered.shown = None;
             // The tax report holds the decrypted history.
             st.tax = Default::default();
+            // Your computer is per wallet: the next wallet opened reads its own.
+            st.home_node = Default::default();
         });
     }
 
@@ -124,6 +127,7 @@ impl Worker {
         self.begin_session(role);
         mutate(&self.state, |st| apply_identity(st, &s));
         self.load_notebook(s.as_bytes(), role);
+        self.load_home_node();
         self.publish_stealth_address(*s.as_bytes());
         *self.seed.lock().unwrap() = Some(s);
         let _ = self.poke.send(());

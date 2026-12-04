@@ -84,6 +84,7 @@ pub(super) fn apply_identity(st: &mut Snapshot, unlocked: &UnlockedSeed) {
     st.stealth_uri = xcr_sdk::stealth_keypair(seed).meta_address().to_uri();
     st.stealth_code.clear();
     st.trade_key_hex = my_trade_pubkey_hex(seed);
+    st.watch_key_hex = crate::core::home_node::watch_key_hex(&kp.public_key());
     st.seed_outdated = !xcr_sdk::is_current_seed(unlocked.master());
     st.locked = false;
 }

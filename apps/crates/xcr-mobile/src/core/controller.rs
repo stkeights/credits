@@ -39,6 +39,8 @@ pub mod cancellable;
 pub mod cash_links;
 /// Splitting shared costs with friends (Together, "Split").
 pub mod group_tabs;
+/// Your own computer as this phone's node: adding it from its code, and removing it.
+pub mod home_node;
 /// Metered cheques: a ceiling, cashed for what a signed meter reading says.
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together, "Pledges").

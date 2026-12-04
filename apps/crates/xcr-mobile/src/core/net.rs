@@ -9,13 +9,18 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, PeerBook, PersistentRpcChannel, rpc_call};
+use xcr_net::{
+    NodeRpcRequest, NodeRpcResponse, PeerBook, PeerSource, PersistentRpcChannel, rpc_call,
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// How long your own computer's node has to answer on the local network before the phone uses
+/// another node for now.
+const HOME_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Network {
@@ -79,6 +84,23 @@ impl Network {
 pub struct Nodes {
     testnet: Arc<Mutex<PeerBook>>,
     mainnet: Arc<Mutex<PeerBook>>,
+    /// The folder the lists are saved in, if any.
+    dir: Option<PathBuf>,
+    /// Your own computer's node on each network (`core::home_node`): the first choice while
+    /// it answers.
+    home: Arc<Mutex<Home>>,
+}
+
+/// Your own computer's node addresses on each network (practice, mainnet), and the one that
+/// answered last.
+#[derive(Default)]
+struct Home {
+    addrs: [Vec<SocketAddr>; 2],
+    up: [Option<SocketAddr>; 2],
+}
+
+fn slot(network: Network) -> usize {
+    usize::from(network == Network::Mainnet)
 }
 
 impl Default for Nodes {
@@ -100,6 +122,8 @@ impl Nodes {
         Self {
             testnet: book(Network::Testnet),
             mainnet: book(Network::Mainnet),
+            dir: dir.map(Path::to_path_buf),
+            home: Arc::default(),
         }
     }
 
@@ -110,14 +134,119 @@ impl Nodes {
         })
     }
 
-    /// The node requests on `network` go to now.
+    /// The node requests on `network` go to now: your own computer's while it answers, else one
+    /// from the list.
     pub fn get(&self, network: Network) -> SocketAddr {
+        if let Some(home) = self.home_up(network) {
+            return home;
+        }
         let fallback = || network.seeds()[0];
         self.book(network)
             .lock()
             .unwrap()
             .current(&xcr_crypto::os_random_32())
             .unwrap_or_else(fallback)
+    }
+
+    /// Sets your own computer's node addresses on `network` (none: no computer). Called with the
+    /// open wallet's record, so a wallet opened next never uses another's.
+    pub fn set_home(&self, network: Network, addrs: &[SocketAddr]) {
+        let mut h = self.home.lock().unwrap();
+        let i = slot(network);
+        if h.addrs[i] != addrs {
+            h.addrs[i] = addrs.to_vec();
+            h.up[i] = None;
+        }
+    }
+
+    /// Your own computer's node addresses on `network`.
+    pub fn home(&self, network: Network) -> Vec<SocketAddr> {
+        self.home.lock().unwrap().addrs[slot(network)].clone()
+    }
+
+    /// Your own computer's node on `network`, if it answered last time.
+    pub fn home_up(&self, network: Network) -> Option<SocketAddr> {
+        self.home.lock().unwrap().up[slot(network)]
+    }
+
+    /// Asks your own computer's node on `network` whether it is there (only on the local
+    /// network, so the wait is short), and makes it the first choice if it answers. A node the
+    /// list had set aside after failing (the phone was away from home) is counted as working
+    /// again. Returns the address that answered.
+    pub fn check_home(&self, network: Network) -> Option<SocketAddr> {
+        let addrs = self.home(network);
+        let answered = addrs.iter().copied().find(|a| {
+            rpc_call(
+                *a,
+                &NodeRpcRequest::GetPeers { limit: 1 },
+                HOME_PROBE_TIMEOUT,
+            )
+            .is_ok()
+        });
+        if let Some(a) = answered {
+            self.book(network).lock().unwrap().worked(a);
+        }
+        let mut h = self.home.lock().unwrap();
+        // The computer may have been removed meanwhile.
+        let i = slot(network);
+        h.up[i] = answered.filter(|a| h.addrs[i].contains(a));
+        h.up[i]
+    }
+
+    /// Your own computer's node at `addr` didn't answer: use the list until it answers again.
+    fn home_down(&self, network: Network, addr: SocketAddr) {
+        let mut h = self.home.lock().unwrap();
+        let i = slot(network);
+        if h.up[i] == Some(addr) {
+            h.up[i] = None;
+        }
+    }
+
+    /// Takes `addr` off `network`'s list. `xcr_net::PeerBook` has no way to drop one node, so
+    /// the list is written out without it and read back.
+    pub fn forget(&self, network: Network, addr: SocketAddr) {
+        {
+            let mut h = self.home.lock().unwrap();
+            let i = slot(network);
+            h.addrs[i].retain(|a| *a != addr);
+            if h.up[i] == Some(addr) {
+                h.up[i] = None;
+            }
+        }
+        let book = self.book(network);
+        let mut b = book.lock().unwrap();
+        let keep: Vec<(SocketAddr, PeerSource)> = b
+            .known()
+            .into_iter()
+            .filter(|(a, s)| *a != addr && *s != PeerSource::BuiltIn)
+            .collect();
+        let seeds = network.seeds();
+        match &self.dir {
+            Some(dir) => {
+                let file = dir.join(format!("peers-{}.txt", network.code()));
+                let text: String = keep
+                    .iter()
+                    .map(|(a, s)| match s {
+                        PeerSource::AddedByHand => format!("{a} hand\n"),
+                        PeerSource::IntroducedBy(by) => format!("{a} via={by}\n"),
+                        PeerSource::Nearby | PeerSource::BuiltIn => format!("{a} nearby\n"),
+                    })
+                    .collect();
+                if super::storage::write_atomic(&file, text.as_bytes()).is_ok() {
+                    *b = PeerBook::open(Some(file), &seeds);
+                }
+            }
+            None => {
+                let mut fresh = PeerBook::open(None, &seeds);
+                for (a, s) in keep {
+                    match s {
+                        PeerSource::AddedByHand => fresh.add_by_hand(a),
+                        _ => fresh.add_nearby(a),
+                    }
+                }
+                *b = fresh;
+            }
+        }
     }
 
     /// Asks for introductions on `network` when its list is short. The network calls run on a
@@ -150,6 +279,7 @@ impl Nodes {
 /// a call fails.
 pub struct RpcPool {
     network: Network,
+    nodes: Nodes,
     book: Arc<Mutex<PeerBook>>,
     target: SocketAddr,
     channel: Option<PersistentRpcChannel>,
@@ -164,6 +294,7 @@ impl RpcPool {
         Self {
             network,
             book: nodes.book(network),
+            nodes,
             target,
             channel: None,
         }
@@ -200,9 +331,20 @@ impl RpcPool {
         Err(last_err)
     }
 
+    /// Moves to your own computer's node when it has answered and isn't the one in use.
+    pub fn prefer_home(&mut self) {
+        if let Some(home) = self.nodes.home_up(self.network)
+            && home != self.target
+        {
+            self.target = home;
+            self.channel = None;
+        }
+    }
+
     /// Stops using the current node (it failed, or disagreed with others) and picks another.
     pub fn move_off_current(&mut self) {
         self.channel = None;
+        self.nodes.home_down(self.network, self.target);
         let mut book = self.book.lock().unwrap();
         book.failed(self.target);
         if let Some(next) = book.current(&xcr_crypto::os_random_32()) {

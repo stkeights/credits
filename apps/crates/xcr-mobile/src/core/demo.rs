@@ -231,6 +231,10 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
     Snapshot {
         initialized: true,
         trade_key_hex: xcr_cli::swaps::my_trade_pubkey_hex(&seed),
+        watch_key_hex: super::home_node::watch_key_hex(
+            &xcr_sdk::pocket_keypair(&seed).public_key(),
+        ),
+        home_node: demo_home_node(me),
         swaps,
         fiat,
         locked: false,
@@ -275,6 +279,16 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         estate: demo_estate(other),
         sos: demo_sos(other),
         ..Snapshot::default()
+    }
+}
+
+/// Your computer: Credits Desktop on the home Wi-Fi, answering.
+fn demo_home_node(me: Address) -> super::home_node::HomeNodeView {
+    let addr: std::net::SocketAddr = "192.168.1.20:9501".parse().expect("a socket address");
+    super::home_node::HomeNodeView {
+        scope: Some((me, super::net::Network::Testnet)),
+        computer: vec![addr],
+        reachable: Some(addr),
     }
 }
 

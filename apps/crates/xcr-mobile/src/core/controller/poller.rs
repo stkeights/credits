@@ -97,6 +97,8 @@ impl Poller {
         let mut scope: Option<(Address, Network)> = None;
         // The outbox: loaded for each wallet, and sent once the phone is back online.
         let mut outbox = super::outbox::Trigger::default();
+        // Your own computer as the first choice of node, for the wallet that is open.
+        let mut home = super::home_node::Watch::default();
         // The queued Safety Vault withdrawals this poller last read, to see which ones the node
         // pays out.
         let mut vault_seen: Option<(Address, Vec<PendingWithdrawal>)> = None;
@@ -127,6 +129,7 @@ impl Poller {
                 continue;
             }
             let st = read(&self.state);
+            home.tick(&self.state, &self.paths, &self.nodes, &st, tick);
             if !st.ready() {
                 continue;
             }
@@ -138,6 +141,7 @@ impl Poller {
                 pool = Some(RpcPool::new(st.network, self.nodes.clone()));
             }
             let p = pool.as_mut().expect("pool set above");
+            p.prefer_home();
             if scope != Some((st.address, st.network)) {
                 not_mine.clear();
                 scope = Some((st.address, st.network));

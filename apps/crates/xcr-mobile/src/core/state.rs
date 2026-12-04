@@ -119,6 +119,11 @@ pub struct Snapshot {
     pub fiat: P2pFiatSnapshot,
     /// Our public key as the hex a fiat seller asks a buyer for.
     pub trade_key_hex: String,
+    /// This wallet's public key on the network in use as 66 hex characters, for a computer to
+    /// earn into (`core::home_node::watch_key_hex`).
+    pub watch_key_hex: String,
+    /// Your own computer as this phone's node, for the wallet and network it was read for.
+    pub home_node: super::home_node::HomeNodeView,
 
     pub online: bool,
     pub endpoint: String,
@@ -204,6 +209,8 @@ impl Default for Snapshot {
             swaps: AtomicSwapSnapshot::default(),
             fiat: P2pFiatSnapshot::default(),
             trade_key_hex: String::new(),
+            watch_key_hex: String::new(),
+            home_node: Default::default(),
             online: false,
             endpoint: String::new(),
             epoch: 0,

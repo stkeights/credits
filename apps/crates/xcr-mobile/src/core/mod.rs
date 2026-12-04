@@ -6,6 +6,8 @@ pub mod controller;
 // The demo wallet's made-up balances and payments are never compiled into a phone build.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod demo;
+/// Your own computer as this phone's node, and the key a computer can earn into.
+pub mod home_node;
 pub mod market;
 pub mod net;
 /// Payments waiting for a connection, sent by the phone itself when it reaches the network.
