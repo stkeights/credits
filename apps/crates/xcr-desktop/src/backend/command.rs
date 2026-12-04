@@ -223,6 +223,9 @@ pub enum UserCommand {
     /// Offline and relayed payments (`offline_tab`). Money-moving actions arrive here only
     /// after the review dialog.
     Offline(xcr_cli::offline::OfflineAction),
+    /// The outbox (`outbox_tab`): keeping someone's code to pass on, sending what waits, Try
+    /// again, Remove.
+    Outbox(super::outbox::OutboxCommand),
     /// Family Pockets (`family_tab`). Actions that sign arrive only after the review dialog.
     Family(xcr_cli::family::FamilyAction),
     /// The vault guardian key (`family_tab`).

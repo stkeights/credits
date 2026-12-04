@@ -42,6 +42,11 @@ pub(super) fn offline(action: OfflineAction, ctx: &CommandCtx<'_>) {
     crate::offline_tab::handle(action, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);
 }
 
+pub(super) fn outbox(cmd: super::outbox::OutboxCommand, ctx: &CommandCtx<'_>) {
+    let node = wallet_node(ctx);
+    super::outbox::handle(cmd, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);
+}
+
 pub(super) fn merchant(action: MerchantAction, ctx: &CommandCtx<'_>) {
     let node = wallet_node(ctx);
     crate::merchant_tab::handle(action, &ctx.data_dir(), ctx.state, ctx.unlocked_seed, node);

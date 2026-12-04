@@ -144,6 +144,7 @@ pub(crate) fn switch_network(
         st.family = Default::default();
         st.payments = Default::default();
         st.offline = Default::default();
+        st.outbox = Default::default();
         st.merchant = Default::default();
         st.together = Default::default();
         st.group_tabs = Default::default();
@@ -216,6 +217,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.guardian = fresh.guardian;
     st.family = fresh.family;
     st.offline = fresh.offline;
+    st.outbox = fresh.outbox;
     st.merchant = fresh.merchant;
     st.cancellable = fresh.cancellable;
     st.exchange = fresh.exchange;

@@ -215,6 +215,7 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::Family(action) => tab_ops::family(action, ctx),
         C::Guardian(action) => tab_ops::guardian(action, ctx),
         C::Offline(action) => tab_ops::offline(action, ctx),
+        C::Outbox(cmd) => tab_ops::outbox(cmd, ctx),
         C::Safety(cmd) => tab_ops::safety(cmd, ctx),
         C::Merchant(action) => tab_ops::merchant(action, ctx),
     }

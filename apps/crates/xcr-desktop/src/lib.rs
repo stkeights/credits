@@ -48,6 +48,8 @@ mod kit;
 mod merchant_tab;
 mod nav;
 mod offline_tab;
+mod outbox;
+mod outbox_tab;
 mod ownership_ui;
 mod p2p_fiat;
 mod payments_tab;
@@ -150,7 +152,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 95] = [
+    const SOURCES: [(&str, &str); 98] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -293,6 +295,9 @@ mod glyph_tests {
         ("family_tab.rs", include_str!("family_tab.rs")),
         ("merchant_tab.rs", include_str!("merchant_tab.rs")),
         ("offline_tab.rs", include_str!("offline_tab.rs")),
+        ("outbox.rs", include_str!("outbox.rs")),
+        ("outbox_tab.rs", include_str!("outbox_tab.rs")),
+        ("backend/outbox.rs", include_str!("backend/outbox.rs")),
         ("safety_tab/mod.rs", include_str!("safety_tab/mod.rs")),
         (
             "safety_tab/command.rs",

@@ -59,6 +59,8 @@ pub mod group_tabs;
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together).
 pub mod milestones;
+/// Payments waiting for a connection, sent once the app reaches the network (Node).
+pub mod outbox;
 /// Deeds, endorsements and the deposit filter (`ownership::OwnershipCommand`).
 pub mod ownership;
 /// Pre-signed sends that can only go out from a date, and cancelling a lane (Pay).
@@ -81,6 +83,8 @@ mod worker;
 mod checkup_decoy_tests;
 #[cfg(test)]
 mod mask_tests;
+#[cfg(test)]
+mod outbox_tests;
 #[cfg(test)]
 mod password_tests;
 #[cfg(test)]

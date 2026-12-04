@@ -542,6 +542,12 @@ pub const COMMANDS: &[Command] = &[
         Target::screen(Screen::Node),
     ),
     go(
+        "Outbox",
+        "offline waiting send later pass on relay forward queue retry",
+        Icon::Upload,
+        Target::screen(Screen::Node).card(crate::outbox_tab::TITLE),
+    ),
+    go(
         "Move to mainnet when it opens",
         "mainnet launch open automatic switch real xcr",
         Icon::Network,

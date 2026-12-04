@@ -231,6 +231,7 @@ impl DesktopController {
             let t_port_p = Arc::clone(&testnet_port);
             let m_port_p = Arc::clone(&mainnet_port);
             let ctx_p = egui_ctx;
+            let cmd_p = cmd_tx.clone();
 
             thread::spawn(move || {
                 let mut tick = 0u64;
@@ -258,6 +259,8 @@ impl DesktopController {
                         &mut scanned_non_mine,
                         &mut last_scan_scope,
                     );
+                    // The outbox: loaded for each wallet, and sent once the app is back online.
+                    super::outbox::tick(&state_p, &cmd_p);
                     ctx_p.request_repaint();
                 }
             });

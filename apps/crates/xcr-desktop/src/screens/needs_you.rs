@@ -403,6 +403,25 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
         );
     }
 
+    // Payments in the outbox the app stopped trying to send by itself.
+    let stuck = snap.outbox.gave_up();
+    if stuck > 0 {
+        add(
+            Urgency::Whenever,
+            0,
+            match stuck {
+                1 => String::from("A payment in your outbox wasn't sent"),
+                n => format!("{n} payments in your outbox weren't sent"),
+            },
+            String::from(
+                "The app couldn't reach the network after several tries and stopped. Try again or remove it.",
+            ),
+            Icon::Upload,
+            Tone::Warning,
+            Target::screen(Screen::Node).card(crate::outbox_tab::TITLE),
+        );
+    }
+
     // A newer signed release: the row opens the same "A new update is available." dialog as
     // the top bar's button (`updater/prompt.rs`), which always asks first. It stays here after
     // *Later* as a quiet place to pick it up again, never as a nag or a countdown.
