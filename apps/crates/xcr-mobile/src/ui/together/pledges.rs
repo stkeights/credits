@@ -55,7 +55,7 @@ pub(super) fn pledges(
         // stages and the veto.
         let in_stages = parse_id(&st.join_id, "id")
             .ok()
-            .and_then(|id| snap.milestones.pledge(&id));
+            .and_then(|id| snap.milestones.of((snap.address, snap.network)).pledge(&id));
         if let Some(p) = in_stages {
             widgets::kv(ui, pal, &p.title, format!("{} of {}, paid in stages", p.pledged.format_display(), p.goal.format_display()));
         }

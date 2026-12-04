@@ -24,6 +24,7 @@ use xcr_types::{Address, Amount, Hash32};
 
 use super::together::MAX_DAYS;
 use super::{Worker, fee, mutate, network_error, now_secs, read};
+use crate::core::net::Network;
 use crate::core::untrusted::shown_or;
 
 #[cfg(test)]
@@ -186,6 +187,8 @@ impl MilestoneCommand {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MilestonesView {
     pub loaded: bool,
+    /// The wallet and network everything here belongs to.
+    pub owner: Option<(Address, Network)>,
     /// Newest first. Titles are already cleaned for display.
     pub pledges: Vec<MilestonePledgeView>,
     /// Followed IDs the network no longer holds: finished more than a month ago.
@@ -196,9 +199,41 @@ pub struct MilestonesView {
     pub error: Option<String>,
 }
 
+/// What is shown for a wallet and network whose pledges haven't been read yet.
+static NOT_READ: MilestonesView = MilestonesView {
+    loaded: false,
+    owner: None,
+    pledges: Vec::new(),
+    gone: Vec::new(),
+    latest: None,
+    error: None,
+};
+
 impl MilestonesView {
     pub fn pledge(&self, id: &Hash32) -> Option<&MilestonePledgeView> {
         self.pledges.iter().find(|p| p.id == *id)
+    }
+
+    /// This view if it was read for `here`, otherwise an empty one: pledges followed by
+    /// another wallet or on another network are never shown.
+    pub fn of(&self, here: (Address, Network)) -> &Self {
+        if self.owner == Some(here) {
+            self
+        } else {
+            &NOT_READ
+        }
+    }
+
+    /// The view to change for `here`, emptied first if it was read for another wallet or
+    /// network.
+    pub fn here(&mut self, here: (Address, Network)) -> &mut Self {
+        if self.owner != Some(here) {
+            *self = Self {
+                owner: Some(here),
+                ..Self::default()
+            };
+        }
+        self
     }
 }
 
@@ -268,10 +303,14 @@ impl Worker {
     /// answer, the rest keep what was shown before rather than each waiting out a timeout.
     fn refresh_milestones(&self, seed: &[u8; 32]) {
         let st = read(&self.state);
+        let here = (st.address, st.network);
+        // What was shown carries over only if it was read for this wallet and network.
+        let shown = st.milestones.of(here);
         let ep = self.endpoint();
         let mut fresh = MilestonesView {
             loaded: true,
-            latest: st.milestones.latest,
+            owner: Some(here),
+            latest: shown.latest,
             ..MilestonesView::default()
         };
         for id in remembered(&self.milestone_book(), seed) {
@@ -287,9 +326,9 @@ impl Worker {
                     if fresh.error.is_none() {
                         fresh.error = Some(network_error(&e));
                     }
-                    if let Some(old) = st.milestones.pledge(&id) {
+                    if let Some(old) = shown.pledge(&id) {
                         fresh.pledges.push(old.clone());
-                    } else if st.milestones.gone.contains(&id) {
+                    } else if shown.gone.contains(&id) {
                         fresh.gone.push(id);
                     }
                 }
@@ -327,9 +366,11 @@ impl Worker {
 
             MilestoneCommand::Forget(id) => {
                 forget(&book, &seed, &id);
+                let here = self.here();
                 mutate(&self.state, |s| {
-                    if s.milestones.latest == Some(id) {
-                        s.milestones.latest = None;
+                    let view = s.milestones.here(here);
+                    if view.latest == Some(id) {
+                        view.latest = None;
                     }
                 });
                 self.refresh_milestones(&seed);
@@ -390,7 +431,8 @@ impl Worker {
                     Ok((id, resp)) => match receipt_result(Ok(resp)) {
                         Ok(_) => {
                             remember(&book, &seed, &id);
-                            mutate(&self.state, |s| s.milestones.latest = Some(id));
+                            let here = self.here();
+                            mutate(&self.state, |s| s.milestones.here(here).latest = Some(id));
                             self.finish_milestone(
                                 &seed,
                                 Ok(String::from("Pledge open. Share its ID with backers.")),
@@ -425,12 +467,16 @@ impl Worker {
                         let st = read(&self.state);
                         let shown = st.show(amount);
                         // What happens next, and when.
-                        let next = st.milestones.pledge(&id).map_or_else(String::new, |p| {
-                            format!(
-                                " If the goal isn't reached by {}, it comes back to you.",
-                                xcr_sdk::history::utc_date_string(p.deadline_unix)
-                            )
-                        });
+                        let next = st
+                            .milestones
+                            .of((st.address, st.network))
+                            .pledge(&id)
+                            .map_or_else(String::new, |p| {
+                                format!(
+                                    " If the goal isn't reached by {}, it comes back to you.",
+                                    xcr_sdk::history::utc_date_string(p.deadline_unix)
+                                )
+                            });
                         self.finish_milestone(&seed, Ok(format!("Pledged {shown}.{next}")));
                     }
                     Err(e) => self.fail(e),

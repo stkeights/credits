@@ -92,7 +92,7 @@ pub(super) fn staged(
     now: u64,
 ) -> Option<Review> {
     let mut review = None;
-    let m = &snap.milestones;
+    let m = snap.milestones.of((snap.address, snap.network));
     widgets::group_header(ui, pal, "Pledges paid in stages");
     pal.card().show(ui, |ui| {
         ui.set_width(ui.available_width());

@@ -388,6 +388,13 @@ impl Worker {
         self.nodes.get(read(&self.state).network)
     }
 
+    /// The wallet and network open now, which views read from this wallet's books record
+    /// as their owner.
+    fn here(&self) -> (xcr_types::Address, Network) {
+        let st = read(&self.state);
+        (st.address, st.network)
+    }
+
     fn save_settings(&self) {
         let st = read(&self.state);
         Settings {

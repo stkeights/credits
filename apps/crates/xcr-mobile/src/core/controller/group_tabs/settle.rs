@@ -14,7 +14,8 @@ use super::view::ShareCode;
 impl Worker {
     pub(super) fn settle(&self, seed: &[u8; 32], group: &Hash32) {
         let st = read(&self.state);
-        let Some(tab) = st.group_tabs.tab(group).cloned() else {
+        let here = (st.address, st.network);
+        let Some(tab) = st.group_tabs.of(here).tab(group).cloned() else {
             return self.fail("That group isn't on this phone.");
         };
         let fees = Amount::from_bits(

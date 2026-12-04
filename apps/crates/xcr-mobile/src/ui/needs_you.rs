@@ -88,7 +88,8 @@ fn first_sentence(text: &str) -> &str {
 /// Everything that needs the person now, most urgent first.
 pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
     let mut out = Vec::new();
-    let here = Some((snap.address, snap.network));
+    let me = (snap.address, snap.network);
+    let here = Some(me);
 
     // A guardian's SOS: before anything else.
     for a in snap.sos.urgent() {
@@ -147,7 +148,8 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
     }
 
     // Backers of a pledge I back are voting to stop its later stages.
-    for p in &snap.milestones.pledges {
+    // Each source counts only if it was read for this wallet and network.
+    for p in &snap.milestones.of(me).pledges {
         let next = p
             .tranches
             .iter()
@@ -207,7 +209,7 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
     }
 
     // Groups: a cost or payment to confirm, and a share I owe.
-    for t in &snap.group_tabs.tabs {
+    for t in &snap.group_tabs.of(me).tabs {
         let group = name(&t.name, "A group");
         let confirm = t.pending.iter().filter(|p| p.waits_for_me).count();
         if confirm > 0 {
@@ -447,5 +449,30 @@ mod tests {
         let p = prompts(&snap, now);
         assert!(!p.iter().any(|p| p.title.contains("cheque ends")));
         assert!(!p.iter().any(|p| p.title.contains("cash link")));
+    }
+
+    #[test]
+    fn groups_and_pledges_of_another_wallet_or_network_never_prompt() {
+        let mut snap = crate::core::demo::demo_snapshot(crate::core::Appearance::Light);
+        let now = now_secs();
+        let from = |snap: &Snapshot, s: TogetherSection| {
+            prompts(snap, now)
+                .into_iter()
+                .filter(|p| p.go == Go::Together(s))
+                .count()
+        };
+        assert!(from(&snap, TogetherSection::Split) > 0);
+        assert!(from(&snap, TogetherSection::Pledges) > 0);
+
+        // Another network: what was read on the first one says nothing here.
+        snap.network = Network::Mainnet;
+        assert_eq!(from(&snap, TogetherSection::Split), 0);
+        assert_eq!(from(&snap, TogetherSection::Pledges), 0);
+
+        // Another wallet on the same network: nor here.
+        snap.network = Network::Testnet;
+        snap.address = Address::default();
+        assert_eq!(from(&snap, TogetherSection::Split), 0);
+        assert_eq!(from(&snap, TogetherSection::Pledges), 0);
     }
 }

@@ -107,7 +107,7 @@ pub(super) fn split(
     st: &mut State,
 ) -> Option<Review> {
     let mut review = None;
-    let view = &snap.group_tabs;
+    let view = snap.group_tabs.of((snap.address, snap.network));
     if let Some(text) = st.split.incoming.take() {
         match invited_to(&text) {
             Some(id) if view.tab(&id).is_none() => {
@@ -237,7 +237,7 @@ fn add_codes(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
             let text = std::mem::take(&mut st.split.codes);
             st.split.take_codes(text);
         }
-        for line in &snap.group_tabs.imported {
+        for line in &snap.group_tabs.of((snap.address, snap.network)).imported {
             if line.ok {
                 widgets::ok_line(ui, pal, &line.text);
             } else {

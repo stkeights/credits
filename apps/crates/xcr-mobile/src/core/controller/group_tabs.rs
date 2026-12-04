@@ -136,8 +136,10 @@ impl Worker {
     /// Reads the book again; what is being shared and the last import's report stay. With
     /// `check_payments`, asks the network whether payments made to this wallet have arrived.
     fn refresh_group_tabs(&self, seed: &[u8; 32], check_payments: bool) {
+        let here = self.here();
         let mut fresh = view::build(&self.group_tab_book(), seed);
-        let old = read(&self.state).group_tabs.clone();
+        // What was shown carries over only if it was read for this wallet and network.
+        let old = read(&self.state).group_tabs.of(here).clone();
         let ep = self.endpoint();
         for tab in &mut fresh.tabs {
             let before = old.tab(&tab.id);
@@ -156,13 +158,20 @@ impl Worker {
                 };
             }
         }
+        fresh.owner = Some(here);
         fresh.share = old.share;
         fresh.imported = old.imported;
         mutate(&self.state, |s| s.group_tabs = fresh);
     }
 
     fn share(&self, code: Option<ShareCode>) {
-        mutate(&self.state, |s| s.group_tabs.share = code);
+        let here = self.here();
+        mutate(&self.state, |s| s.group_tabs.here(here).share = code);
+    }
+
+    fn imported(&self, lines: Vec<ImportLine>) {
+        let here = self.here();
+        mutate(&self.state, |s| s.group_tabs.here(here).imported = lines);
     }
 
     pub(super) fn handle_group_tabs(&self, cmd: GroupTabCommand) {
@@ -246,10 +255,10 @@ impl Worker {
                         } else {
                             self.ok("Added what could be read. See the rest under the code.");
                         }
-                        mutate(&self.state, |s| s.group_tabs.imported = lines);
+                        self.imported(lines);
                     }
                     Err(e) => {
-                        mutate(&self.state, |s| s.group_tabs.imported.clear());
+                        self.imported(Vec::new());
                         self.fail(format!("{}.", plain_refusal(&e).trim_end_matches('.')));
                     }
                 }

@@ -12,6 +12,7 @@ use crate::core::controller::group_tabs::view::{
     MemberRow, MyPayment, PendingRow, PlanRow, TabCard,
 };
 use crate::core::controller::milestones::MilestonesView;
+use crate::core::net::Network;
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -110,6 +111,7 @@ pub(super) fn demo_group_tabs(me: Address) -> GroupTabsView {
     };
     GroupTabsView {
         loaded: true,
+        owner: Some((me, Network::Testnet)),
         tabs: vec![lisbon, flat],
         ..GroupTabsView::default()
     }
@@ -177,6 +179,7 @@ pub(super) fn demo_milestones(me: Address) -> MilestonesView {
     };
     MilestonesView {
         loaded: true,
+        owner: Some((me, Network::Testnet)),
         pledges: vec![bridge, garden],
         ..MilestonesView::default()
     }

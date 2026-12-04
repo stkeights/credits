@@ -17,6 +17,7 @@ use xcr_sdk::group_tabs::{
 use xcr_sdk::text_parts::QR_PART_CHARS;
 use xcr_types::{Address, Amount, Hash32};
 
+use crate::core::net::Network;
 use crate::core::untrusted::shown_or;
 
 /// Longest name or memo shown, in characters (core stores at most 48 and 140 bytes).
@@ -154,6 +155,8 @@ pub struct ImportLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupTabsView {
     pub loaded: bool,
+    /// The wallet and network everything here belongs to.
+    pub owner: Option<(Address, Network)>,
     /// The saved groups can't be read.
     pub error: Option<String>,
     pub tabs: Vec<TabCard>,
@@ -161,9 +164,41 @@ pub struct GroupTabsView {
     pub imported: Vec<ImportLine>,
 }
 
+/// What is shown for a wallet and network whose groups haven't been read yet.
+static NOT_READ: GroupTabsView = GroupTabsView {
+    loaded: false,
+    owner: None,
+    error: None,
+    tabs: Vec::new(),
+    share: None,
+    imported: Vec::new(),
+};
+
 impl GroupTabsView {
     pub fn tab(&self, id: &Hash32) -> Option<&TabCard> {
         self.tabs.iter().find(|t| t.id == *id)
+    }
+
+    /// This view if it was read for `here`, otherwise an empty one: groups read for another
+    /// wallet or network are never shown.
+    pub fn of(&self, here: (Address, Network)) -> &Self {
+        if self.owner == Some(here) {
+            self
+        } else {
+            &NOT_READ
+        }
+    }
+
+    /// The view to change for `here`, emptied first if it was read for another wallet or
+    /// network.
+    pub fn here(&mut self, here: (Address, Network)) -> &mut Self {
+        if self.owner != Some(here) {
+            *self = Self {
+                owner: Some(here),
+                ..Self::default()
+            };
+        }
+        self
     }
 }
 
