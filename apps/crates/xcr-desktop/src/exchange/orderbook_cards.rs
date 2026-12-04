@@ -41,7 +41,7 @@ pub(super) fn render_orderbook_book_card(
 
             ui.add_space(10.0);
             ui.separator();
-            ui.label(RichText::new("My Open Limit Orders:").strong());
+            ui.label(RichText::new("Your open orders").strong());
             let my_orders: Vec<&OrderbookRow> = ex
                 .orders
                 .iter()
@@ -49,13 +49,13 @@ pub(super) fn render_orderbook_book_card(
                 .collect();
             if my_orders.is_empty() {
                 ui.label(
-                    RichText::new("You have no active open limit orders.")
+                    RichText::new("You have no open orders.")
                         .small()
                         .color(pal.text_muted),
                 );
             } else {
                 for ord in my_orders {
-                    let side_str = if ord.is_sell_asset { "SELL" } else { "BUY" };
+                    let side_str = if ord.is_sell_asset { "Sell" } else { "Buy" };
                     let side_col = if ord.is_sell_asset {
                         pal.danger
                     } else {
@@ -65,7 +65,7 @@ pub(super) fn render_orderbook_book_card(
                         ui.label(RichText::new(side_str).small().strong().color(side_col));
                         ui.label(
                             RichText::new(format!(
-                                "{} @ {} XCR",
+                                "{} at {} XCR each",
                                 format_units(ord.remaining_units, &asset.ticker, snap.hide_figures),
                                 format_price_bits(ord.price_bits_per_unit, snap.hide_figures)
                             ))
@@ -118,7 +118,7 @@ pub(super) fn render_orderbook_entry_card(
         }
 
         ui.add_space(6.0);
-        ui.label(format!("Quantity ({} whole units):", asset.ticker));
+        ui.label(format!("How many {}", asset.ticker));
         ui.add(
             egui::TextEdit::singleline(&mut ex_ui.order_units_str)
                 .margin(egui::Margin::symmetric(8, 7))
@@ -127,7 +127,7 @@ pub(super) fn render_orderbook_entry_card(
         );
 
         ui.add_space(4.0);
-        ui.label("Limit Price per Unit (XCR):");
+        ui.label("Price for each, in XCR");
         ui.add(
             egui::TextEdit::singleline(&mut ex_ui.order_price_xcr_str)
                 .margin(egui::Margin::symmetric(8, 7))
@@ -136,10 +136,11 @@ pub(super) fn render_orderbook_entry_card(
         );
 
         ui.add_space(4.0);
-        ui.checkbox(
-            &mut ex_ui.order_ioc,
-            "Immediate-Or-Cancel (IOC — fill now or cancel remainder)",
-        );
+        ui.checkbox(&mut ex_ui.order_ioc, "Only fill it now")
+            .on_hover_text(
+                "Whatever can't be matched straight away is cancelled instead of waiting. \
+                 Also called immediate-or-cancel.",
+            );
 
         let units = ex_ui.order_units_str.trim().parse::<u64>().unwrap_or(0);
         let price_bits = parse_decimal_xcr(&ex_ui.order_price_xcr_str)
@@ -150,7 +151,7 @@ pub(super) fn render_orderbook_entry_card(
         ui.add_space(6.0);
         ui.label(
             RichText::new(format!(
-                "Order Value: {}",
+                "Total: {}",
                 snap.display_amount(Amount::from_bits(total_quote_bits))
             ))
             .strong()
@@ -159,9 +160,9 @@ pub(super) fn render_orderbook_entry_card(
 
         ui.add_space(8.0);
         let btn_txt = if ex_ui.order_is_sell {
-            format!("Place Limit SELL ({} {})", units, asset.ticker)
+            format!("Review order: sell {} {}", units, asset.ticker)
         } else {
-            format!("Place Limit BUY ({} {})", units, asset.ticker)
+            format!("Review order: buy {} {}", units, asset.ticker)
         };
         if xcr_ui::Button::primary(btn_txt)
             .full_width()

@@ -87,7 +87,7 @@ pub(super) fn save_plan(cmd: SafetyCommand, ctx: &SafetyCtx<'_>) {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     if fee > snap.available_wallet_balance() {
         return ctx.toast(
-            "Insufficient available XCR to pay the network fee for saving your Legacy plan.",
+            "Not enough XCR available to pay the network fee for saving your Legacy plan.",
             false,
         );
     }
@@ -106,21 +106,26 @@ pub(super) fn save_plan(cmd: SafetyCommand, ctx: &SafetyCtx<'_>) {
         )
     }) {
         Ok(p) => p,
-        Err(e) => return ctx.toast(format!("Legacy plan error: {e}"), false),
+        Err(e) => return ctx.toast(format!("Couldn't save the Legacy plan: {e}"), false),
     };
     let count = policy.allocations.len();
     let res = ctx
         .ask_either_node(|node| set_legacy_policy_with_seed(seed, Some(policy.clone()), fee, node));
     let words = FailureWords {
-        refused: "Legacy plan refused",
-        unexpected: "Unexpected Legacy reply",
-        failed: "Couldn't save Legacy plan",
+        refused: "The network didn't take the Legacy plan",
+        unexpected: "The network gave an unexpected answer about the Legacy plan",
+        failed: "Couldn't save the Legacy plan",
     };
-    finish_request(res, target, &wallet, ctx, &words, |st, message| {
+    finish_request(res, target, &wallet, ctx, &words, |st, _| {
+        let people = if count == 1 {
+            String::from("1 person")
+        } else {
+            format!("{count} people")
+        };
         set_toast(
             st,
             format!(
-                "Saved Heartbeat Legacy Split plan ({count} recipient(s), private until finalized: {message})."
+                "Saved your Legacy plan for {people}. Nobody in it is told while you're alive; checking in keeps it waiting."
             ),
             true,
         );
@@ -137,15 +142,15 @@ pub(super) fn clear_plan(ctx: &SafetyCtx<'_>) {
     let res =
         ctx.ask_either_node(|node| set_legacy_policy_with_seed(&wallet.seed, None, fee, node));
     let words = FailureWords {
-        refused: "Clear plan refused",
-        unexpected: "Unexpected Legacy reply",
-        failed: "Couldn't clear Legacy plan",
+        refused: "The network didn't clear the Legacy plan",
+        unexpected: "The network gave an unexpected answer about the Legacy plan",
+        failed: "Couldn't clear the Legacy plan",
     };
-    finish_request(res, target, &wallet, ctx, &words, |st, message| {
+    finish_request(res, target, &wallet, ctx, &words, |st, _| {
         st.legacy.executor_card = None;
         set_toast(
             st,
-            format!("Cleared Heartbeat Legacy Split plan ({message})."),
+            "Cleared your Legacy plan. Nothing will pass on unless you save a new one.",
             true,
         );
     });
@@ -159,12 +164,16 @@ pub(super) fn heartbeat_ping(ctx: &SafetyCtx<'_>) {
     let target = (snap.active_mode, snap.pocket_address);
     let res = ctx.ask_either_node(|node| heartbeat_ping_with_seed(&wallet.seed, node));
     let words = FailureWords {
-        refused: "Heartbeat check-in",
-        unexpected: "Unexpected Heartbeat reply",
-        failed: "Heartbeat check-in failed",
+        refused: "The network didn't take the check-in",
+        unexpected: "The network gave an unexpected answer to the check-in",
+        failed: "Couldn't check in",
     };
-    finish_request(res, target, &wallet, ctx, &words, |st, message| {
-        set_toast(st, format!("Check-in complete ({message})."), true);
+    finish_request(res, target, &wallet, ctx, &words, |st, _| {
+        set_toast(
+            st,
+            "Checked in. The network knows this wallet is in use, so the quiet time starts again.",
+            true,
+        );
     });
 }
 
@@ -198,17 +207,17 @@ pub(super) fn cancel_claim(ctx: &SafetyCtx<'_>) {
         let _ = probe_device_wots_guardian(&wallet.data_dir, mode, seed, ctx.primary, ctx.state);
     }
     let words = FailureWords {
-        refused: "Cancel Legacy claim",
-        unexpected: "Unexpected veto reply",
-        failed: "Cancel Legacy claim failed",
+        refused: "The network didn't cancel the claim",
+        unexpected: "The network gave an unexpected answer about the claim",
+        failed: "Couldn't cancel the claim",
     };
-    finish_request(res, (mode, owner), &wallet, ctx, &words, |st, message| {
+    finish_request(res, (mode, owner), &wallet, ctx, &words, |st, _| {
         if let Some(os) = st.legacy.owner_status.as_mut() {
             os.claim_started_epoch = None;
         }
         set_toast(
             st,
-            format!("Legacy claim cancelled immediately ({message})."),
+            "Claim cancelled. Your plan stays as it is, and nothing was paid out.",
             true,
         );
     });
@@ -223,7 +232,7 @@ pub(super) fn show_executor_card(ctx: &SafetyCtx<'_>) {
         st.legacy.executor_card = Some((owner_addr, card_uri));
         set_toast(
             st,
-            "Exported Shielded Pool Executor Card (sweeps private pool notes into your Legacy Split without spend authority).",
+            "Here is your executor card. It can't spend anything: it only moves this wallet's private balance into the plan once the plan has been carried out.",
             true,
         );
     });
@@ -254,7 +263,7 @@ pub(super) fn scan_finalized(ctx: &SafetyCtx<'_>) {
     let found = match res {
         Ok(found) => found,
         Err(e) => {
-            return ctx.toast(format!("Couldn't check finalized Legacy gifts: {e}"), false);
+            return ctx.toast(format!("Couldn't check for gifts left to you: {e}"), false);
         }
     };
     let mut total_claimed = Amount::ZERO;
@@ -264,10 +273,12 @@ pub(super) fn scan_finalized(ctx: &SafetyCtx<'_>) {
     {
         total_claimed = total_claimed.saturating_add(item.claimed_amount);
         let share = format!("{}.{:02}%", item.share_bps / 100, item.share_bps % 100);
-        let memo = if item.personal_note.is_empty() {
-            format!("Finalized Legacy gift ({share})")
+        // The note was written by someone else: shown cleaned (`untrusted`).
+        let note = crate::untrusted::shown(&item.personal_note, 140);
+        let memo = if note.is_empty() {
+            format!("A gift left to you ({share})")
         } else {
-            format!("Finalized Legacy gift ({share}): {}", item.personal_note)
+            format!("A gift left to you ({share}): {note}")
         };
         record_in_book(
             &wallet.data_dir,
@@ -287,16 +298,12 @@ pub(super) fn scan_finalized(ctx: &SafetyCtx<'_>) {
             st.legacy.last_gift_scan_count = Some(count);
         }
         if count == 0 {
-            set_toast(
-                st,
-                "Checked finalized estates: no finalized Legacy gifts found for this wallet.",
-                true,
-            );
+            set_toast(st, "Checked: no gifts have been left to this wallet.", true);
         } else if !total_claimed.is_zero() {
             set_toast(
                 st,
                 format!(
-                    "Claimed {} from {count} finalized Legacy gift(s).",
+                    "Received {} from {count} gifts left to you. It's in your balance now.",
                     total_claimed.format_display()
                 ),
                 true,
@@ -304,7 +311,7 @@ pub(super) fn scan_finalized(ctx: &SafetyCtx<'_>) {
         } else {
             set_toast(
                 st,
-                format!("Found {count} finalized Legacy gift(s) addressed to this wallet."),
+                format!("Found {count} gifts left to this wallet."),
                 true,
             );
         }

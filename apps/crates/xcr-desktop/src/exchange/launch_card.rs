@@ -30,28 +30,28 @@ pub(super) fn render_launch_asset(
 
         if ui.available_width() >= 600.0 {
             ui.columns(2, |cols| {
-                cols[0].label("Ticker Symbol (e.g. USDX, BTCX, GOLD):");
+                cols[0].label("Short name, like USDX or GOLD");
                 cols[0].add(
                     egui::TextEdit::singleline(&mut ex_ui.launch_ticker)
                         .margin(egui::Margin::symmetric(8, 7))
                         .desired_width(f32::INFINITY),
                 );
                 cols[0].add_space(4.0);
-                cols[0].label("Fixed Total Supply (whole units):");
+                cols[0].label("How many there will ever be");
                 cols[0].add(
                     egui::TextEdit::singleline(&mut ex_ui.launch_supply_str)
                         .margin(egui::Margin::symmetric(8, 7))
                         .desired_width(f32::INFINITY),
                 );
 
-                cols[1].label("Optional starting pool XCR (0 to skip):");
+                cols[1].label("XCR for a starting pool (0 to skip)");
                 cols[1].add(
                     egui::TextEdit::singleline(&mut ex_ui.launch_pool_xcr_str)
                         .margin(egui::Margin::symmetric(8, 7))
                         .desired_width(f32::INFINITY),
                 );
                 cols[1].add_space(4.0);
-                cols[1].label("Optional starting pool token units:");
+                cols[1].label("Tokens for the starting pool");
                 cols[1].add(
                     egui::TextEdit::singleline(&mut ex_ui.launch_pool_units_str)
                         .margin(egui::Margin::symmetric(8, 7))
@@ -59,25 +59,25 @@ pub(super) fn render_launch_asset(
                 );
             });
         } else {
-            ui.label("Ticker Symbol (e.g. USDX, BTCX, GOLD):");
+            ui.label("Short name, like USDX or GOLD");
             ui.add(
                 egui::TextEdit::singleline(&mut ex_ui.launch_ticker)
                     .margin(egui::Margin::symmetric(8, 7))
                     .desired_width(ui.available_width() - 16.0),
             );
-            ui.label("Fixed Total Supply (whole units):");
+            ui.label("How many there will ever be");
             ui.add(
                 egui::TextEdit::singleline(&mut ex_ui.launch_supply_str)
                     .margin(egui::Margin::symmetric(8, 7))
                     .desired_width(ui.available_width() - 16.0),
             );
-            ui.label("Optional starting pool XCR (0 to skip):");
+            ui.label("XCR for a starting pool (0 to skip)");
             ui.add(
                 egui::TextEdit::singleline(&mut ex_ui.launch_pool_xcr_str)
                     .margin(egui::Margin::symmetric(8, 7))
                     .desired_width(ui.available_width() - 16.0),
             );
-            ui.label("Optional starting pool token units:");
+            ui.label("Tokens for the starting pool");
             ui.add(
                 egui::TextEdit::singleline(&mut ex_ui.launch_pool_units_str)
                     .margin(egui::Margin::symmetric(8, 7))
@@ -86,7 +86,7 @@ pub(super) fn render_launch_asset(
         }
 
         ui.add_space(12.0);
-        if xcr_ui::Button::primary("Mint Asset & Open Trading")
+        if xcr_ui::Button::primary("Create the token")
             .show(ui, &kit::theme(pal))
             .clicked()
         {
@@ -119,7 +119,7 @@ pub(super) fn render_empty_market_prompt(ui: &mut egui::Ui, pal: &ThemePalette) 
         );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            if xcr_ui::Button::primary("Seed Demo Market (USDX / XCR)")
+            if xcr_ui::Button::primary("Make a practice USDX market")
                 .show(ui, &kit::theme(pal))
                 .clicked()
             {

@@ -39,7 +39,7 @@ pub(super) fn render_simple_swap_ticket_card(
         kit::para(
             ui,
             &th,
-            "Uses the pool or the order book, whichever pays you more. Settles in about 200 ms.",
+            "Uses the pool or the order book, whichever pays you more.",
         );
         ui.add_space(xcr_ui::space::SM);
 

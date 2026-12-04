@@ -234,7 +234,7 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             kit::note(
                 ui,
                 &th,
-                "Your first 3 sends each day settle in about 200 ms with no fee.",
+                "Your first 3 sends each day (UTC) have no fee, while you keep at least 1 XCR that isn't locked.",
             );
         });
     });

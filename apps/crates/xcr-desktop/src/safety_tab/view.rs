@@ -210,15 +210,15 @@ fn live_veto_banner(
     pal: &ThemePalette,
     cmd_tx: &Sender<UserCommand>,
 ) {
-    let Some(started_epoch) = snap.legacy.pending_claim_epoch() else {
+    if snap.legacy.pending_claim_epoch().is_none() {
         return;
-    };
+    }
     let th = kit::theme(pal);
     let _ = Banner::danger("Someone started a Legacy claim on your wallet")
         .icon(Icon::Alert)
-        .message(&format!(
-            "The claim opened at epoch {started_epoch}. If you're here, cancel it: it stops at once and has no network fee. Checking in also shows the wallet is in use."
-        ))
+        .message(
+            "If you're here, cancel it: it stops at once and has no network fee. Checking in also shows the wallet is in use.",
+        )
         .show(ui, &th);
     ui.add_space(space::XS);
     ui.horizontal_wrapped(|ui| {

@@ -227,7 +227,7 @@ fn render_deeds_card(
                     .hint_text("64-character id")
                     .desired_width(w.max(120.0)),
             );
-            if ui.button("Look Up").clicked() {
+            if ui.button("Look up").clicked() {
                 st.content_check.clear();
                 send(
                     cmd_tx,
@@ -515,7 +515,7 @@ fn render_endorsements_card(
                 ui.label(RichText::new(format!("about {}", who(&e.subject, &me))).color(pal.text_muted));
                 ui.label(RichText::new(status).small().color(if good { pal.success } else { pal.danger }));
                 if let Some(p) = proof
-                    && ui.small_button("Copy Proof").clicked()
+                    && ui.small_button("Copy proof").clicked()
                 {
                     ui.ctx().copy_text(p.clone());
                 }
@@ -545,7 +545,7 @@ fn render_endorsements_card(
                         .color(pal.success),
                 );
                 ui.label(RichText::new(p).small().monospace());
-                if ui.button("Copy Proof").clicked() {
+                if ui.button("Copy proof").clicked() {
                     ui.ctx().copy_text(p.clone());
                 }
             });
@@ -785,7 +785,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
                     ),
                 );
             }
-            if current.is_some_and(|f| f.active) && ui.button("Turn Off").clicked() {
+            if current.is_some_and(|f| f.active) && ui.button("Turn off").clicked() {
                 review::request(
                     ui.ctx(),
                     Review::new(

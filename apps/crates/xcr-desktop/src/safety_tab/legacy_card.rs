@@ -16,7 +16,7 @@ use crate::kit;
 use crate::state::{
     LegacyDraftRow, compile_legacy_recipient_specs, format_epochs_window, sum_draft_rows_bps,
 };
-use crate::theme_qr::{ThemePalette, primary_button};
+use crate::theme_qr::ThemePalette;
 
 use super::command::SafetyCommand;
 use super::view::SafetyUi;
@@ -33,10 +33,10 @@ pub(super) fn legacy_split_card(
         kit::para(
             ui,
             &th,
-            "Pass your XCR, private shielded pool notes, and Deeds on to family, friends, or \
-             charities if your wallet goes inactive for your chosen window and a grace period \
-             passes without your veto. Strict privacy rule: beneficiaries are never informed and \
-             cannot detect your plan while you are alive.",
+            "Pass your XCR, your private balance and your deeds on to family, friends or \
+             charities if this wallet goes quiet for the time you choose, and a waiting time then \
+             passes without you stopping it. The people in your plan aren't told and can't see it \
+             while you're alive.",
         );
         ui.add_space(space::XS);
 
@@ -44,17 +44,22 @@ pub(super) fn legacy_split_card(
         ui.horizontal_wrapped(|ui| {
             match &snap.legacy.owner_status {
                 Some(os) if os.has_policy => {
-                    let state_txt = if let Some(fin_ep) = os.finalized_epoch {
-                        format!("Finalized at epoch #{fin_ep}")
-                    } else if let Some(cl_ep) = os.claim_started_epoch {
-                        format!("Claim in grace window since epoch #{cl_ep}")
+                    let people = if os.recipient_count == 1 {
+                        String::from("1 person")
+                    } else {
+                        format!("{} people", os.recipient_count)
+                    };
+                    let state_txt = if os.finalized_epoch.is_some() {
+                        String::from("Carried out: the plan has passed your money on")
+                    } else if os.claim_started_epoch.is_some() {
+                        String::from(
+                            "Someone started a claim. Check in or cancel it if you're here.",
+                        )
                     } else {
                         format!(
-                            "Active · {} recipient(s) · inactivity {} · grace {} · last active epoch #{}",
-                            os.recipient_count,
+                            "Set for {people} · after {} quiet, then {} for you to stop it",
                             format_epochs_window(os.inactivity_epochs),
                             format_epochs_window(os.grace_epochs),
-                            os.last_active_epoch
                         )
                     };
                     let col = if os.claim_started_epoch.is_some() && os.finalized_epoch.is_none() {
@@ -62,17 +67,22 @@ pub(super) fn legacy_split_card(
                     } else {
                         pal.success
                     };
-                    ui.label(RichText::new(state_txt).color(col).strong());
+                    // The exact network times are there for anyone who looks for them.
+                    ui.label(RichText::new(state_txt).color(col).strong())
+                        .on_hover_text(format!(
+                            "Last active at network epoch {}",
+                            os.last_active_epoch
+                        ));
                 }
                 Some(_) => {
                     ui.label(
-                        RichText::new("No Heartbeat Legacy Split plan saved on this network.")
+                        RichText::new("No Legacy plan saved on this network yet.")
                             .color(pal.text_muted),
                     );
                 }
                 None => {
                     ui.label(
-                        RichText::new("Connect to a node to view on-chain Legacy status.")
+                        RichText::new("Connect to the network to see your plan.")
                             .color(pal.text_muted),
                     );
                 }
@@ -83,6 +93,9 @@ pub(super) fn legacy_split_card(
             if Button::secondary("Check in")
                 .compact()
                 .show(ui, &th)
+                .on_hover_text(
+                    "Tells the network this wallet is in use, so the quiet time starts again.",
+                )
                 .clicked()
             {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::HeartbeatPing));
@@ -98,7 +111,7 @@ pub(super) fn legacy_split_card(
             if ui.button("Export executor card").clicked() {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::ExportExecutorCard));
             }
-            if ui.button("Check for Finalized Legacy Gifts").clicked() {
+            if ui.button("Check for gifts left to you").clicked() {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::ScanFinalizedLegacies));
             }
         });
@@ -110,16 +123,16 @@ pub(super) fn legacy_split_card(
                 ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new(format!(
-                        "Shielded Pool Executor Card for {} (holds zero spend authority; only sweeps private pool notes into your finalized Legacy Split):",
+                        "Executor card for {}. It can't spend anything: it only moves this wallet's private balance into the plan once the plan has been carried out.",
                         owner_addr.short_hex()
                     ))
                     .small()
                     .strong()
-                    .color(pal.warning),
+                    .color(pal.text),
                 );
                 ui.label(RichText::new(card_uri).monospace().small());
                 ui.horizontal(|ui| {
-                    if ui.button("Copy Executor Card").clicked() {
+                    if ui.button("Copy executor card").clicked() {
                         ui.ctx().copy_text(card_uri.clone());
                     }
                     if ui.button("Hide").clicked() {
@@ -137,39 +150,40 @@ pub(super) fn legacy_split_card(
                 ui.set_min_width(ui.available_width());
                 if snap.legacy.finalized_gifts.is_empty() || scan_count == 0 {
                     ui.label(
-                        RichText::new(
-                            "No finalized Legacy gifts addressed to this wallet were found.",
-                        )
-                        .small()
-                        .color(pal.text_muted),
+                        RichText::new("No gifts have been left to this wallet.")
+                            .small()
+                            .color(pal.text_muted),
                     );
                 } else {
                     ui.label(
-                        RichText::new(format!("Finalized Legacy gifts ({scan_count})"))
+                        RichText::new(format!("Gifts left to you ({scan_count})"))
                             .strong()
                             .color(pal.success),
                     );
                     for g in &snap.legacy.finalized_gifts {
                         ui.label(
                             RichText::new(format!(
-                                "From {} · Finalized epoch #{} · Share {}.{:02}% · {}",
+                                "From {} · your share {}.{:02}% · {}",
                                 g.deceased_owner.short_hex(),
-                                g.finalized_epoch,
                                 g.share_bps / 100,
                                 g.share_bps % 100,
                                 if g.claimed && !g.claimed_amount.is_zero() {
                                     format!("Claimed {}", snap.display_amount(g.claimed_amount))
                                 } else {
-                                    String::from("Already claimed or 0 XCR remaining")
+                                    String::from("Nothing left to claim")
                                 }
                             ))
                             .small(),
                         );
                         if !g.personal_note.is_empty() {
                             ui.label(
-                                RichText::new(format!("Personal message: “{}”", g.personal_note))
-                                    .italics()
-                                    .color(pal.text),
+                                // Someone else's words: shown cleaned (`untrusted`).
+                                RichText::new(format!(
+                                    "Their message: “{}”",
+                                    crate::untrusted::shown(&g.personal_note, 512)
+                                ))
+                                .italics()
+                                .color(pal.text),
                             );
                         }
                     }
@@ -178,7 +192,9 @@ pub(super) fn legacy_split_card(
         }
 
         ui.add_space(8.0);
-        ui.label(RichText::new("Beneficiaries & percentage split (must total 100.00%)").strong());
+        ui.label(
+            RichText::new("Who receives it, and their share (the shares add up to 100%)").strong(),
+        );
         let mut remove_idx = None;
         let row_count = st.legacy_rows.len();
         for (idx, row) in st.legacy_rows.iter_mut().enumerate() {
@@ -193,7 +209,7 @@ pub(super) fn legacy_split_card(
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut row.percent)
-                            .hint_text("Share % (e.g. 50)")
+                            .hint_text("Share, like 50")
                             .desired_width(95.0),
                     );
                     ui.label("%");
@@ -205,7 +221,7 @@ pub(super) fn legacy_split_card(
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut row.personal_note)
-                            .hint_text("Optional encrypted personal message (stealth/@handle only, up to 512 bytes)")
+                            .hint_text("A private message for them (optional, for an @handle or private address)")
                             .desired_width(ui.available_width().min(480.0)),
                     );
                     let byte_col = if note_bytes > MAX_LEGACY_NOTE_TEXT_BYTES {
@@ -224,7 +240,7 @@ pub(super) fn legacy_split_card(
                 {
                     ui.label(
                         RichText::new(
-                            "Public Pocket addresses cannot hold encrypted personal messages — use an xcrstealth2_… address or @handle, or clear the message.",
+                            "A message can't go to a public address. Use their @handle or private address (xcrstealth2_…), or clear the message.",
                         )
                         .small()
                         .color(pal.danger),
@@ -252,16 +268,16 @@ pub(super) fn legacy_split_card(
                 Some(bps) => {
                     ui.label(
                         RichText::new(format!(
-                            "Total: {}.{:02}% (must equal 100.00%)",
+                            "Total: {}.{:02}%. The shares need to add up to 100%.",
                             bps / 100,
                             bps % 100
                         ))
-                        .color(pal.warning),
+                        .color(pal.text_muted),
                     );
                 }
                 None => {
                     ui.label(
-                        RichText::new("Enter valid percentages (up to 2 decimals, e.g. 33.33).")
+                        RichText::new("Enter each share as a number, like 50 or 33.33.")
                             .small()
                             .color(pal.text_muted),
                     );
@@ -269,7 +285,7 @@ pub(super) fn legacy_split_card(
             }
         });
 
-        ui.collapsing("Import semicolon-separated recipient spec", |ui| {
+        ui.collapsing("Paste a list of people and shares", |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut st.legacy_batch_spec)
                     .hint_text("xcrstealth2_…:60:All my love; @charity.xcr:40")
@@ -297,20 +313,23 @@ pub(super) fn legacy_split_card(
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Inactivity days");
+            ui.label("Days of quiet before it starts")
+                .on_hover_text("From 30 days to 5 years (1,825 days).");
             ui.add(
                 egui::TextEdit::singleline(&mut st.legacy_inactivity_days)
                     .hint_text("365")
                     .desired_width(70.0),
             );
-            ui.label("Grace days");
+            ui.label("Days for you to stop it").on_hover_text(
+                "From 30 to 90 days. A claim waits this long, and you can cancel it at any point.",
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut st.legacy_grace_days)
                     .hint_text("30")
                     .desired_width(70.0),
             );
             if st.legacy_rows.len() > 1 {
-                ui.label("Deeds recipient");
+                ui.label("Who receives your deeds");
                 let max_idx = (st.legacy_rows.len() - 1) as u8;
                 st.legacy_deeds_index = st.legacy_deeds_index.min(max_idx);
                 egui::ComboBox::from_id_salt("legacy_deeds_recipient")
@@ -336,7 +355,7 @@ pub(super) fn legacy_split_card(
         if !windows_valid {
             ui.label(
                 RichText::new(
-                    "Inactivity window must be 30–1,825 days and live-veto grace window 30–90 days.",
+                    "Choose 30 to 1,825 days of quiet, and 30 to 90 days for you to stop it.",
                 )
                 .small()
                 .color(pal.text_muted),
@@ -345,8 +364,18 @@ pub(super) fn legacy_split_card(
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            let can_save = specs_valid && windows_valid;
-            if primary_button(ui, pal, "Save plan", can_save).clicked()
+            let blocked = if !specs_valid {
+                Some("Check the people and shares")
+            } else if !windows_valid {
+                Some("Check the number of days")
+            } else {
+                None
+            };
+            if Button::primary("Save plan")
+                .compact()
+                .blocked(blocked)
+                .show(ui, &th)
+                .clicked()
                 && let (Some(inact), Some(grace)) = (inact_days, grace_days)
             {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::SaveLegacyPlan {
@@ -357,7 +386,7 @@ pub(super) fn legacy_split_card(
                     deeds_recipient_index: st.legacy_deeds_index,
                 }));
             }
-            if ui.button("Clear Plan").clicked() {
+            if ui.button("Clear plan").clicked() {
                 let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::ClearLegacyPlan));
             }
         });

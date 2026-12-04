@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The cross-chain swap panel. The swap logic itself (secrets, HTLCs, offers) is shared with
+//! The swap with another coin panel. The swap logic itself (secrets, HTLCs, offers) is shared with
 //! the mobile app in [`xcr_cli::swaps`]; this file draws it, plus the desktop-only Bitcoin
 //! P2WSH builder and funding check.
 
@@ -89,21 +89,21 @@ const SECP256K1_FIELD_P: [u8; 32] = [
 pub fn validate_btc_compressed_pubkey_hex(hex_str: &str) -> Result<[u8; 33], &'static str> {
     let trimmed = hex_str.trim();
     if trimmed.is_empty() {
-        return Err("Enter a 33-byte compressed Bitcoin public key (66 hex characters)");
+        return Err("Enter a Bitcoin public key: 66 characters, starting with 02 or 03");
     }
     let Some(pk) = hex_decode_array::<33>(trimmed) else {
-        return Err("Compressed Bitcoin public key must be exactly 66 hex characters (33 bytes)");
+        return Err("A Bitcoin public key is 66 characters of 0-9 and a-f");
     };
     if pk[0] != 0x02 && pk[0] != 0x03 {
-        return Err("Compressed Bitcoin public key must start with 02 or 03");
+        return Err("A Bitcoin public key starts with 02 or 03");
     }
     let x: [u8; 32] = pk[1..].try_into().expect("32-byte x-coordinate");
     if x == [0u8; 32] || x >= SECP256K1_FIELD_P {
-        return Err("Compressed Bitcoin public key x-coordinate is out of secp256k1 field range");
+        return Err("This isn't a valid Bitcoin public key");
     }
     if x == SECP256K1_G_X || x == SECP256K1_TWO_G_X {
         return Err(
-            "Refusing insecure well-known test public key (G or 2*G) — enter your real Bitcoin public key",
+            "That's a well-known test key that anyone can spend from. Enter your own Bitcoin public key.",
         );
     }
     Ok(pk)
@@ -115,7 +115,7 @@ pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
     let clean = address.trim();
     if clean.len() > 96 || !clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(String::from(
-            "Enter a valid bc1q... or tb1q... SegWit P2WSH address",
+            "That isn't a Bitcoin lock address (bc1q… or tb1q…)",
         ));
     }
     let api_url = if clean.starts_with("tb1q") {
@@ -124,7 +124,7 @@ pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
         format!("https://mempool.space/api/address/{clean}/utxo")
     } else {
         return Err(String::from(
-            "Enter a valid bc1q... or tb1q... SegWit P2WSH address",
+            "That isn't a Bitcoin lock address (bc1q… or tb1q…)",
         ));
     };
 
@@ -143,16 +143,22 @@ pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| format!("curl error: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Couldn't run the check: {e}"))?;
     if !out.status.success() {
-        return Err(String::from("Esplora endpoint unreachable"));
+        return Err(String::from(
+            "Couldn't reach mempool.space to check. Try again in a moment.",
+        ));
     }
     let body = String::from_utf8_lossy(&out.stdout);
     if body.trim() == "[]" {
-        Ok(format!("0 funded UTXOs on {clean} (awaiting BTC deposit)"))
+        Ok(format!("No bitcoin at {clean} yet."))
     } else {
         let count = body.matches("\"txid\"").count();
-        Ok(format!("Detected {count} funded BTC UTXO(s) on {clean}!"))
+        Ok(format!(
+            "Bitcoin has arrived at {clean} ({count} payments)."
+        ))
     }
 }
 
@@ -193,32 +199,45 @@ fn render_atomic_post_card(
         |ui| {
             ui.label(
             RichText::new(
-                "Zero wrapped tokens or bridges. Persists a crash-safe SHA-256 HTLC secret on disk before broadcasting your signed `xcroffer1_` intent.",
+                "Swap XCR directly with someone who has another coin, with no go-between. Both sides lock their coins to the same secret, so either both are paid or both get their coins back.",
             )
             .small()
             .color(pal.text_muted),
         );
+            egui::CollapsingHeader::new("Details")
+                .id_salt("swap-details")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Technically, a hash time-locked contract (HTLC) on each chain. The \
+                             secret is saved on this computer before your offer is sent, so a \
+                             crash can't strand your coins.",
+                        )
+                        .small()
+                        .color(pal.text_muted),
+                    );
+                });
             ui.add_space(6.0);
 
             let cur_rail = EXTERNAL_RAILS[sw_ui.rail_idx.min(EXTERNAL_RAILS.len() - 1)];
             egui::ComboBox::from_id_salt("atomic_rail_combo")
                 .width(ui.available_width())
-                .selected_text(format!("{} — {}", cur_rail.0, cur_rail.1))
+                .selected_text(format!("{}: {}", cur_rail.0, cur_rail.1))
                 .show_ui(ui, |ui| {
                     for (idx, (code, desc)) in EXTERNAL_RAILS.iter().enumerate() {
-                        ui.selectable_value(&mut sw_ui.rail_idx, idx, format!("{code} — {desc}"));
+                        ui.selectable_value(&mut sw_ui.rail_idx, idx, format!("{code}: {desc}"));
                     }
                 });
 
             ui.add_space(4.0);
             ui.columns(2, |cols| {
-                cols[0].label("XCR Size:");
+                cols[0].label("XCR to give");
                 cols[0].add(
                     egui::TextEdit::singleline(&mut sw_ui.post_xcr_str)
                         .margin(egui::Margin::symmetric(8, 7))
                         .desired_width(f32::INFINITY),
                 );
-                cols[1].label(format!("For {} Amount:", cur_rail.0));
+                cols[1].label(format!("{} to get", cur_rail.0));
                 cols[1].add(
                     egui::TextEdit::singleline(&mut sw_ui.post_ext_amount_str)
                         .margin(egui::Margin::symmetric(8, 7))
@@ -228,15 +247,17 @@ fn render_atomic_post_card(
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("HTLC Timelock:");
+                ui.label("Time limit").on_hover_text(
+                    "If the swap hasn't finished by then, each side can take its coins back.",
+                );
                 ui.add(
                     egui::DragValue::new(&mut sw_ui.post_timelock_mins)
                         .range(15..=2_880)
-                        .suffix(" mins"),
+                        .suffix(" min"),
                 );
             });
             ui.add_space(4.0);
-            if xcr_ui::Button::primary("Publish Signed Offer")
+            if xcr_ui::Button::primary("Post offer")
                 .full_width()
                 .show(ui, &kit::theme(pal))
                 .clicked()
@@ -267,17 +288,16 @@ fn render_atomic_post_card(
             }
 
             ui.add_space(8.0);
-            ui.separator();
-            ui.label(
-                RichText::new("Lightning BOLT-11 Submarine Swap (`lnbc...` <-> `XCR`)")
-                    .strong()
-                    .color(pal.warning),
-            );
+            // The Lightning and Bitcoin tools are for people who already know they need them:
+            // folded away under plain names, so the main path stays one form (Nielsen 8).
+            egui::CollapsingHeader::new("Swap with a Lightning invoice")
+                .id_salt("swap-lightning")
+                .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut sw_ui.bolt11_input)
                     .margin(egui::Margin::symmetric(8, 7))
                     .hint_text(
-                        "Paste lnbc... / lntb... invoice to verify & extract SHA-256 payment_hash",
+                        "Paste a Lightning invoice (it starts with lnbc or lntb)",
                     )
                     .desired_width(ui.available_width() - 16.0),
             );
@@ -308,31 +328,31 @@ fn render_atomic_post_card(
                             let sats_txt = inv
                                 .amount_msat
                                 .map(|m| format!("{} sats", m / 1_000))
-                                .unwrap_or_else(|| String::from("any-amount"));
+                                .unwrap_or_else(|| String::from("any amount"));
                             ui.label(
                                 RichText::new(format!(
-                                    "Valid {} invoice ({sats_txt}) · hashlock: {short_hl}...",
+                                    "A valid {} invoice for {sats_txt}",
                                     inv.network,
                                 ))
                                 .small()
-                                .monospace()
                                 .color(pal.success),
-                            );
+                            )
+                            .on_hover_text(format!("Payment hash {short_hl}…"));
                             ui.columns(2, |cols| {
-                                cols[0].label("Recipient:");
+                                cols[0].label("Who gets the XCR");
                                 cols[0].add(
                                     egui::TextEdit::singleline(bolt11_recipient_str)
                                         .hint_text("@peer.xcr or xcr1_...")
                                         .desired_width(f32::INFINITY),
                                 );
-                                cols[1].label("XCR Amount:");
+                                cols[1].label("XCR to lock");
                                 cols[1].add(
                                     egui::TextEdit::singleline(bolt11_xcr_str)
                                         .desired_width(f32::INFINITY),
                                 );
                             });
                             ui.add_space(4.0);
-                            if xcr_ui::Button::primary("Lock XCR to Invoice Hash")
+                            if xcr_ui::Button::primary("Lock XCR to this invoice")
                                 .full_width()
                                 .show(ui, &kit::theme(pal))
                                 .clicked()
@@ -361,7 +381,7 @@ fn render_atomic_post_card(
                         }
                         Err(e) => {
                             ui.label(
-                                RichText::new(format!("BOLT-11: {e}"))
+                                RichText::new(format!("This invoice can't be read: {e}"))
                                     .small()
                                     .color(pal.danger),
                             );
@@ -370,23 +390,26 @@ fn render_atomic_post_card(
                 }
             }
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(
-                RichText::new("Bitcoin SegWit v0 `P2WSH` HTLC Generator (`bc1q...`)").strong(),
-            );
+                });
+            egui::CollapsingHeader::new("Make the Bitcoin side's lock address")
+                .id_salt("swap-bitcoin")
+                .show(ui, |ui| {
             if let Some(latest_sec) = sw.local_secrets.last() {
                 ui.columns(2, |cols| {
-                    cols[0].label("BTC Claim Pubkey (33B):");
+                    cols[0]
+                        .label("Bitcoin key that claims")
+                        .on_hover_text("The public key that can take the bitcoin with the secret.");
                     cols[0].add(
                         egui::TextEdit::singleline(&mut sw_ui.btc_claim_pub33_hex)
-                            .hint_text("02/03 + 64 hex chars")
+                            .hint_text("02 or 03, then 64 more characters")
                             .desired_width(f32::INFINITY),
                     );
-                    cols[1].label("BTC Refund Pubkey (33B):");
+                    cols[1]
+                        .label("Bitcoin key for the refund")
+                        .on_hover_text("The public key that gets the bitcoin back after the time limit.");
                     cols[1].add(
                         egui::TextEdit::singleline(&mut sw_ui.btc_refund_pub33_hex)
-                            .hint_text("02/03 + 64 hex chars")
+                            .hint_text("02 or 03, then 64 more characters")
                             .desired_width(f32::INFINITY),
                     );
                 });
@@ -410,9 +433,16 @@ fn render_atomic_post_card(
                     );
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let can_build = matches!((&claim_res, &refund_res), (Ok(c), Ok(r)) if c != r);
-                    if ui
-                        .add_enabled(can_build, egui::Button::new("Build BTC P2WSH"))
+                    // Says what's missing rather than greying out.
+                    let blocked = match (&claim_res, &refund_res) {
+                        (Ok(c), Ok(r)) if c == r => Some("Use two different keys"),
+                        (Ok(_), Ok(_)) => None,
+                        _ => Some("Enter both Bitcoin keys"),
+                    };
+                    if xcr_ui::Button::secondary("Make the address")
+                        .compact()
+                        .blocked(blocked)
+                        .show(ui, &kit::theme(pal))
                         .clicked()
                         && let (Ok(c_pk), Ok(r_pk)) = (claim_res, refund_res)
                     {
@@ -433,13 +463,21 @@ fn render_atomic_post_card(
                         }
                     }
                     if !sw_ui.generated_btc_p2wsh_addr.is_empty() {
-                        if ui.button("Copy P2WSH").clicked() {
+                        if ui.button("Copy address").clicked() {
                             ui.ctx().copy_text(sw_ui.generated_btc_p2wsh_addr.clone());
                         }
-                        if ui.button("Script").clicked() {
+                        if ui
+                            .button("Copy script")
+                            .on_hover_text("The full lock script, for Bitcoin software that asks for it.")
+                            .clicked()
+                        {
                             ui.ctx().copy_text(sw_ui.generated_btc_script_hex.clone());
                         }
-                        if ui.button("Check BTC UTXO").clicked() {
+                        if ui
+                            .button("Check if it's funded")
+                            .on_hover_text("Asks mempool.space whether bitcoin has arrived at this address.")
+                            .clicked()
+                        {
                             let _ = cmd_tx.send(UserCommand::ProbeBitcoinP2wshAddress {
                                 address: sw_ui.generated_btc_p2wsh_addr.clone(),
                             });
@@ -454,7 +492,7 @@ fn render_atomic_post_card(
                         addr.clone()
                     };
                     ui.label(
-                        RichText::new(format!("BTC HTLC: {short_addr}"))
+                        RichText::new(format!("Bitcoin lock address: {short_addr}"))
                             .small()
                             .monospace()
                             .color(pal.warning),
@@ -469,11 +507,12 @@ fn render_atomic_post_card(
                 }
             } else {
                 ui.label(
-                    RichText::new("Publish an offer first to generate a local SHA-256 hashlock.")
+                    RichText::new("Post an offer first: the Bitcoin lock uses its secret.")
                         .small()
                         .color(pal.text_muted),
                 );
             }
+                });
         },
     );
 }
@@ -495,18 +534,16 @@ fn render_atomic_board_card(
     kit::card(ui, &kit::theme(pal), &title, |ui| {
         if sw.offers.is_empty() {
             ui.label(
-                RichText::new(
-                    "No open cross-chain offers yet — publish the first BTC/USDT <-> XCR offer!",
-                )
-                .small()
-                .color(pal.text_muted),
+                RichText::new("No swap offers yet. Offers you or others post show here.")
+                    .small()
+                    .color(pal.text_muted),
             );
         } else {
             for off in sw.offers.iter().take(5) {
                 pal.well_frame(10, 8).show(ui, |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{}  <->  {} {}",
+                            "{} for {} {}",
                             snap.display_amount(off.xcr_amount),
                             if snap.hide_figures {
                                 "••••"
@@ -516,24 +553,24 @@ fn render_atomic_board_card(
                             off.counter_asset
                         ))
                         .strong()
-                        .color(pal.warning),
+                        .color(pal.text),
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "Maker {} · {}…",
-                                off.maker_address.short_hex(),
-                                &off.hashlock.to_hex()[..12]
-                            ))
-                            .small()
-                            .monospace()
-                            .color(pal.text_muted),
-                        );
-                        if ui.button("URI").clicked() {
+                            RichText::new(format!("From {}", off.maker_address.short_hex()))
+                                .small()
+                                .color(pal.text_muted),
+                        )
+                        .on_hover_text(format!("Secret's fingerprint {}…", &off.hashlock.to_hex()[..12]));
+                        if ui
+                            .button("Copy link")
+                            .on_hover_text("A link to this offer, to send to someone.")
+                            .clicked()
+                        {
                             ui.ctx().copy_text(off.to_uri());
                         }
                         if off.maker_address != snap.pocket_address
-                            && xcr_ui::Button::primary("Match HTLC")
+                            && xcr_ui::Button::primary("Take this offer")
                                 .compact()
                                 .show(ui, &kit::theme(pal))
                                 .clicked()
@@ -567,7 +604,7 @@ fn render_atomic_board_card(
 
         ui.add_space(8.0);
         ui.separator();
-        ui.label(RichText::new("My locked swaps:").strong());
+        ui.label(RichText::new("Your swaps in progress").strong());
 
         let my_htlcs: Vec<&HtlcView> = sw
             .htlcs
@@ -576,7 +613,7 @@ fn render_atomic_board_card(
             .collect();
         if my_htlcs.is_empty() {
             ui.label(
-                RichText::new("No active HTLC escrows for your address.")
+                RichText::new("No swaps in progress for this wallet.")
                     .small()
                     .color(pal.text_muted),
             );
@@ -586,13 +623,16 @@ fn render_atomic_board_card(
                     0 => {
                         let rem = h.expiry_unix.saturating_sub(now_unix);
                         if rem > 0 {
-                            format!("Locked ({}m left)", rem / 60)
+                            format!(
+                                "Locked · time limit ends in {}",
+                                crate::backend::coarse_span(rem)
+                            )
                         } else {
-                            String::from("Expired (Refundable)")
+                            String::from("Time limit passed")
                         }
                     }
-                    1 => String::from("Claimed (Secret Revealed)"),
-                    _ => String::from("Refunded"),
+                    1 => String::from("Claimed"),
+                    _ => String::from("Came back"),
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -605,20 +645,23 @@ fn render_atomic_board_card(
                         .strong(),
                     );
                     if let Some(pre) = h.revealed_preimage
-                        && ui.button("Copy Preimage").clicked()
+                        && ui
+                            .button("Copy the secret")
+                            .on_hover_text("Use it to claim the other coin on its own chain.")
+                            .clicked()
                     {
                         ui.ctx().copy_text(hex_encode_bytes(&pre));
                     }
                     if h.status == 0
                         && now_unix >= h.expiry_unix
                         && h.sender == snap.pocket_address
-                        && ui.button("Refund XCR").clicked()
+                        && ui.button("Take back").clicked()
                     {
                         review::request(
                             ui.ctx(),
                             Review::new(
                                 "You're taking back XCR from a swap that didn't finish",
-                                format!("Refund {}", h.amount.format_display()),
+                                format!("Take back {}", h.amount.format_display()),
                                 UserCommand::RefundCrossChainHtlc {
                                     escrow_id: h.escrow_id,
                                 },
@@ -638,31 +681,30 @@ fn render_atomic_board_card(
         }
 
         ui.add_space(6.0);
-        ui.label(
-            RichText::new("Manual Preimage Claim (if secret learned on external chain):")
-                .small()
-                .color(pal.text_muted),
-        );
+        egui::CollapsingHeader::new("Claim with a secret from the other chain")
+            .id_salt("swap-manual-claim")
+            .show(ui, |ui| {
         ui.columns(2, |cols| {
             cols[0].add(
                 egui::TextEdit::singleline(&mut sw_ui.manual_claim_escrow_hex)
                     .margin(egui::Margin::symmetric(8, 7))
-                    .hint_text("64-hex Escrow ID")
+                    .hint_text("Swap ID (64 characters)")
                     .desired_width(f32::INFINITY),
             );
             cols[1].add(
                 egui::TextEdit::singleline(&mut sw_ui.manual_claim_preimage_hex)
                     .margin(egui::Margin::symmetric(8, 7))
-                    .hint_text("64-hex Preimage")
+                    .hint_text("Secret (64 characters)")
                     .desired_width(f32::INFINITY),
             );
         });
         ui.add_space(4.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 30.0],
-                egui::Button::new("Claim HTLC with Preimage"),
-            )
+        let missing = sw_ui.manual_claim_escrow_hex.trim().is_empty()
+            || sw_ui.manual_claim_preimage_hex.trim().is_empty();
+        if xcr_ui::Button::secondary("Claim")
+            .compact()
+            .blocked(missing.then_some("Enter the swap ID and the secret"))
+            .show(ui, &kit::theme(pal))
             .clicked()
         {
             review::request(
@@ -680,6 +722,7 @@ fn render_atomic_board_card(
                 .warn("Claiming reveals the secret on Credits, so the other side can claim theirs too."),
             );
         }
+            });
     });
 }
 

@@ -483,7 +483,7 @@ fn set_up_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
         );
     } else if !st.join_in.trim().is_empty() {
         ui.label(
-            RichText::new("That isn't a Family Pocket join code.")
+            RichText::new("That isn't a family pocket join code.")
                 .small()
                 .color(pal.danger),
         );
@@ -695,7 +695,7 @@ fn my_pocket(
     pal.well_frame(10, 8).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Your Family Pocket").strong());
+            ui.label(RichText::new("Your family pocket").strong());
             ui.label(
                 RichText::new(status.label())
                     .small()

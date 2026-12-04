@@ -137,14 +137,12 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
     }
 
     // Someone started a claim on this wallet's Legacy plan.
-    if let Some(epoch) = snap.legacy.pending_claim_epoch() {
+    if snap.legacy.pending_claim_epoch().is_some() {
         add(
             Urgency::Window,
             0,
             String::from("Someone started a Legacy claim on your wallet"),
-            format!(
-                "It opened at epoch {epoch}. If you're here, cancel it: it stops at once and has no fee."
-            ),
+            String::from("If you're here, cancel it: it stops at once and has no fee."),
             Icon::Warning,
             Tone::Danger,
             Target::segment(Screen::Security, security::SAVINGS).card("Legacy plan"),

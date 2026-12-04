@@ -28,29 +28,41 @@ pub(super) fn render_spread_bot(
     pal.card_frame(18, 8).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("1-Click Automated Market-Maker (Zero-Withdrawal RestrictedKey)")
+                RichText::new("Spread bot: offers to buy and sell for you")
                     .size(17.0)
                     .strong(),
             );
             let badge = if ex.spread_bot.enabled {
-                RichText::new("ACTIVE").strong().color(pal.success)
+                RichText::new("On").strong().color(pal.success)
             } else {
-                RichText::new("STOPPED").color(pal.text_muted)
+                RichText::new("Off").color(pal.text_muted)
             };
             ui.label(badge);
         });
         ui.label(
             RichText::new(
-                "Two-sided spread quoting built into Credits Desktop. Binds an on-chain `TradeOnly` restricted key (`0` transfer/withdrawal power) and strictly excludes your 24-Hour Safety Vault.",
+                "It keeps an order to buy a little below the price and one to sell a little above, so others can trade with you and you earn the gap. It uses a key that can trade but never withdraw, and it never touches your Safety Vault.",
             )
             .small()
             .color(pal.text_muted),
         );
+        egui::CollapsingHeader::new("Details")
+            .id_salt("spread-bot-details")
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Technically, an on-chain TradeOnly restricted key with no transfer or \
+                         withdrawal power. The gap is set in basis points: 50 bps is 0.50% each side.",
+                    )
+                    .small()
+                    .color(pal.text_muted),
+                );
+            });
         ui.add_space(10.0);
 
         if ui.available_width() >= 640.0 {
             ui.columns(3, |cols| {
-                cols[0].label("Half-Spread (bps):");
+                cols[0].label("Gap from the price, each side");
                 cols[0].add(
                     egui::DragValue::new(&mut ex_ui.bot_half_spread_bps)
                         .range(10..=1_000)
@@ -58,17 +70,17 @@ pub(super) fn render_spread_bot(
                 );
                 cols[0].label(
                     RichText::new(format!(
-                        "Round-trip: {:.2}%",
+                        "Both sides together: {:.2}%",
                         (ex_ui.bot_half_spread_bps * 2) as f64 / 100.0
                     ))
                     .small()
-                    .color(pal.warning),
+                    .color(pal.text_muted),
                 );
 
-                cols[1].label(format!("Order Size ({} / side):", asset.ticker));
+                cols[1].label(format!("{} in each order", asset.ticker));
                 cols[1].add(egui::DragValue::new(&mut ex_ui.bot_units_per_side).range(1..=10_000));
 
-                cols[2].label("Max Pocket XCR Budget:");
+                cols[2].label("Most XCR it can use");
                 cols[2].add(
                     egui::TextEdit::singleline(&mut ex_ui.bot_max_xcr_str).margin(egui::Margin::symmetric(8, 7))
                         .desired_width(f32::INFINITY),
@@ -76,16 +88,16 @@ pub(super) fn render_spread_bot(
             });
         } else {
             ui.horizontal(|ui| {
-                ui.label("Half-Spread:");
+                ui.label("Gap from the price");
                 ui.add(
                     egui::DragValue::new(&mut ex_ui.bot_half_spread_bps)
                         .range(10..=1_000)
                         .suffix(" bps"),
                 );
-                ui.label(format!("Size ({}):", asset.ticker));
+                ui.label(format!("{} in each order", asset.ticker));
                 ui.add(egui::DragValue::new(&mut ex_ui.bot_units_per_side).range(1..=10_000));
             });
-            ui.label("Max Pocket XCR Budget:");
+            ui.label("Most XCR it can use");
             ui.add(
                 egui::TextEdit::singleline(&mut ex_ui.bot_max_xcr_str).margin(egui::Margin::symmetric(8, 7))
                     .desired_width(ui.available_width() - 16.0),
@@ -96,7 +108,7 @@ pub(super) fn render_spread_bot(
         ui.horizontal_wrapped(|ui| {
             if !ex.spread_bot.enabled {
                 if xcr_ui::Button::primary(format!(
-                    "Bind Trade Key & Start Quoting {}",
+                    "Start the bot for {}",
                     asset.ticker
                 ))
                     .show(ui, &crate::kit::theme(pal))
@@ -125,7 +137,7 @@ pub(super) fn render_spread_bot(
                             .warn("The bot trades on its own with a key that can trade but never withdraw. Stop it any time."),
                         );
                 }
-            } else if xcr_ui::Button::destructive("Stop Bot & Revoke Trade Key")
+            } else if xcr_ui::Button::destructive("Stop the bot")
                 .show(ui, &crate::kit::theme(pal))
                 .clicked()
             {
@@ -149,17 +161,16 @@ pub(super) fn render_spread_bot(
 
             ui.label(
                 RichText::new(format!(
-                    "Quotes Placed: {}   Delegate: {}",
+                    "Orders placed: {} · Trading key: {}",
                     ex.spread_bot.quotes_placed,
                     if ex.spread_bot.proxy_address_short.is_empty() {
-                        "Not bound"
+                        "none yet"
                     } else {
                         &ex.spread_bot.proxy_address_short
                     }
                 ))
                 .small()
-                .monospace()
-                .color(pal.info),
+                .color(pal.text_muted),
             );
         });
 

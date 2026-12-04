@@ -108,14 +108,14 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             Ok(GuardedSend::Shielded(o)) => {
                 return super::worker::Worker::new(ctx).shield_sent(&seed, to.trim(), &o);
             }
-            Ok(GuardedSend::Sent(SafeSendOutcome::FreeTransfer { message })) => Ok(format!(
-                "✔ Sent {} FREE! ({message})",
+            // What happened, in plain words: no timing figures, no exclamation marks.
+            Ok(GuardedSend::Sent(SafeSendOutcome::FreeTransfer { .. })) => Ok(format!(
+                "Sent {} with no fee: one of your 3 free sends today.",
                 amount.format_display()
             )),
-            Ok(GuardedSend::Sent(SafeSendOutcome::Private { latency_ms })) => Ok(format!(
-                "✔ Sent {} privately in {latency_ms} ms!",
-                amount.format_display()
-            )),
+            Ok(GuardedSend::Sent(SafeSendOutcome::Private { .. })) => {
+                Ok(format!("Sent {} privately.", amount.format_display()))
+            }
             Err(e) => {
                 let e = e.to_string();
                 Err(super::shield::plain_refusal(&e).unwrap_or(format!("Send failed: {e}")))

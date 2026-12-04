@@ -407,6 +407,35 @@ mod glyph_tests {
 
     /// Icons come from `xcr_ui::Icon`, not emoji: emoji render differently on every OS and
     /// look blurry next to text (`docs/DESIGN.md` §5). Typographic marks are fine.
+    /// No speed claims in what the app says: a time in milliseconds ("settles in about 200 ms",
+    /// "(<250ms)") is a promise the network can't always keep, so screens and messages say
+    /// what happens, not how fast.
+    #[test]
+    fn nothing_claims_a_speed_in_milliseconds() {
+        let mut found = Vec::new();
+        for (name, src) in SOURCES.iter().filter(|(name, _)| *name != "lib.rs") {
+            for (n, line) in drawn_lines(src) {
+                // Only text inside string literals.
+                for (i, part) in line.split('"').enumerate() {
+                    if i % 2 == 0 {
+                        continue;
+                    }
+                    let b = part.as_bytes();
+                    let hit = part.match_indices("ms").any(|(at, _)| {
+                        let before = part[..at].trim_end();
+                        let after = b.get(at + 2).copied();
+                        (before.ends_with(|c: char| c.is_ascii_digit()) || before.ends_with('}'))
+                            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+                    });
+                    if hit {
+                        found.push(format!("{name}:{}: {part}", n + 1));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "speed claims: {found:#?}");
+    }
+
     /// Screens colour text and fills with the theme's tokens (`success`, `warning`, `danger`,
     /// `info`, `text_muted` and the rest) or the kit's buttons, never the palette's earlier
     /// names (`red`, `green`, `gold`, `btn_green`...) or a fixed colour such as white text on a

@@ -28,7 +28,7 @@ pub(super) fn render_pool_add_card(
         |ui| {
             ui.label(
                 RichText::new(
-                    "Earn 0.30% LP fees, kept in the pool, on every swap (k_after >= k_before).",
+                    "Each swap through the pool pays a 0.30% fee. It stays in the pool, so it adds to the share of everyone who put money in.",
                 )
                 .small()
                 .color(pal.text_muted),
@@ -37,7 +37,7 @@ pub(super) fn render_pool_add_card(
             if let Some(pool) = ex.pool_for(&asset.asset_id) {
                 ui.label(
                     RichText::new(format!(
-                        "Reserves: {} + {}  (LP Shares: {})",
+                        "In the pool: {} and {} · {} shares",
                         snap.display_amount(pool.reserve_xcr),
                         format_units(pool.reserve_asset, &asset.ticker, snap.hide_figures),
                         pool.total_lp_shares
@@ -50,18 +50,18 @@ pub(super) fn render_pool_add_card(
                         "No liquidity pool yet. Your first deposit sets the starting price.",
                     )
                     .small()
-                    .color(pal.warning),
+                    .color(pal.text_muted),
                 );
             }
             ui.add_space(6.0);
             ui.columns(2, |cols| {
-                cols[0].label("Deposit XCR:");
+                cols[0].label("XCR to add");
                 cols[0].add(
                     egui::TextEdit::singleline(&mut ex_ui.amm_xcr_str)
                         .margin(egui::Margin::symmetric(8, 7))
                         .desired_width(f32::INFINITY),
                 );
-                cols[1].label(format!("Deposit {}:", asset.ticker));
+                cols[1].label(format!("{} to add", asset.ticker));
                 cols[1].add(
                     egui::TextEdit::singleline(&mut ex_ui.amm_units_str)
                         .margin(egui::Margin::symmetric(8, 7))
@@ -69,7 +69,7 @@ pub(super) fn render_pool_add_card(
                 );
             });
             ui.add_space(8.0);
-            if xcr_ui::Button::primary("Add Liquidity")
+            if xcr_ui::Button::primary("Add to the pool")
                 .full_width()
                 .show(ui, &kit::theme(pal))
                 .clicked()
@@ -77,8 +77,8 @@ pub(super) fn render_pool_add_card(
                 review::request(
                     ui.ctx(),
                     Review::new(
-                        "You're adding liquidity",
-                        "Add liquidity",
+                        "You're adding to the pool",
+                        "Add to pool",
                         UserCommand::ModifyPoolLiquidity {
                             asset_id: asset.asset_id,
                             ticker: asset.ticker.clone(),
@@ -106,20 +106,20 @@ pub(super) fn render_pool_withdraw_card(
     kit::card(ui, &kit::theme(pal), "Take money out of the pool", |ui| {
         ui.label(
             RichText::new(
-                "Redeem your LP shares at any time for your proportional share of XCR + Asset reserves.",
+                "Hand back your pool shares any time for your share of the XCR and tokens in the pool.",
             )
             .small()
             .color(pal.text_muted),
         );
         ui.add_space(12.0);
-        ui.label("LP Shares to Redeem:");
+        ui.label("Pool shares to hand back");
         ui.add(
             egui::TextEdit::singleline(&mut ex_ui.amm_burn_lp_str)
                 .margin(egui::Margin::symmetric(8, 7))
                 .desired_width(ui.available_width() - 16.0),
         );
         ui.add_space(10.0);
-        if xcr_ui::Button::primary("Withdraw Liquidity")
+        if xcr_ui::Button::primary("Take out of the pool")
             .full_width()
             .show(ui, &kit::theme(pal))
             .clicked()
@@ -127,7 +127,7 @@ pub(super) fn render_pool_withdraw_card(
             review::request(
                 ui.ctx(),
                 Review::new(
-                    "You're withdrawing liquidity",
+                    "You're taking money out of the pool",
                     "Withdraw",
                     UserCommand::ModifyPoolLiquidity {
                         asset_id: asset.asset_id,
