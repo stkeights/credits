@@ -293,6 +293,8 @@ impl DesktopController {
                     );
                     // The outbox: loaded for each wallet, and sent once the app is back online.
                     super::outbox::tick(&state_p, &cmd_p);
+                    // Lightning locks: loaded for each wallet, and taken back past their time limit.
+                    super::lightning::tick(&state_p, &cmd_p);
                     // Use this computer from your phone: the port, the code and the phone.
                     if tick % 4 == 1 {
                         super::home_node::refresh(&app_dir_p, &state_p);

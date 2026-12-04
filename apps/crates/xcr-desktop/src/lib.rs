@@ -52,6 +52,8 @@ mod exchange;
 mod family_tab;
 mod gpu_wgpu;
 mod kit;
+mod lightning;
+mod lightning_tab;
 mod merchant_tab;
 mod nav;
 mod offline_tab;
@@ -163,7 +165,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 100] = [
+    const SOURCES: [(&str, &str); 108] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -309,6 +311,26 @@ mod glyph_tests {
         ("outbox.rs", include_str!("outbox.rs")),
         ("outbox_tab.rs", include_str!("outbox_tab.rs")),
         ("backend/outbox.rs", include_str!("backend/outbox.rs")),
+        ("lightning/mod.rs", include_str!("lightning/mod.rs")),
+        ("lightning/code.rs", include_str!("lightning/code.rs")),
+        ("lightning/book.rs", include_str!("lightning/book.rs")),
+        ("lightning_tab/mod.rs", include_str!("lightning_tab/mod.rs")),
+        (
+            "lightning_tab/payer.rs",
+            include_str!("lightning_tab/payer.rs"),
+        ),
+        (
+            "lightning_tab/maker.rs",
+            include_str!("lightning_tab/maker.rs"),
+        ),
+        (
+            "backend/lightning/mod.rs",
+            include_str!("backend/lightning/mod.rs"),
+        ),
+        (
+            "backend/lightning/maker.rs",
+            include_str!("backend/lightning/maker.rs"),
+        ),
         ("phone_link_tab.rs", include_str!("phone_link_tab.rs")),
         ("backend/home_node.rs", include_str!("backend/home_node.rs")),
         ("safety_tab/mod.rs", include_str!("safety_tab/mod.rs")),

@@ -331,6 +331,8 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         st.tax = Default::default();
         // Payments in come from the decrypted history too.
         st.tills = Default::default();
+        // So does the list of Lightning payments; it is read again after the next unlock.
+        st.lightning = Default::default();
         let ended = crate::safety_tab::end_session(real_app_dir, st);
         if let Some(real) = &ended {
             // The decoy closed: show the real wallet's locked screen and data again.

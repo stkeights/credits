@@ -155,6 +155,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         amount: xcr(40.0),
         unlock_at_ms: now_ms() + 9 * 3_600_000,
     });
+    let (lightning, htlcs) = crate::lightning_tab::sample::sample(me);
     let history: Vec<f64> = (0..40)
         .map(|i| 1_520.0 + f64::from(i) * 1.6 + (f64::from(i) * 0.7).sin() * 4.0)
         .collect();
@@ -173,6 +174,11 @@ pub fn sample(dark: bool) -> UiSnapshot {
         pocket_address: me,
         tax: crate::backend::tax::demo::demo_tax(me, ActiveNetworkMode::PracticeTestnet),
         tills: crate::tills::demo_tills(me, ActiveNetworkMode::PracticeTestnet),
+        lightning,
+        atomic_swaps: xcr_cli::swaps::AtomicSwapSnapshot {
+            htlcs,
+            ..Default::default()
+        },
         home_node: sample_home_node(me),
         short_address: me.short_hex(),
         full_address_hex: "3a".repeat(32),

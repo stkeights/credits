@@ -245,6 +245,7 @@ impl DesktopUi {
         if !ready {
             self.external.scrub_secrets();
             self.pay.payments.scrub_secrets();
+            self.pay.lightning.scrub_secrets();
             self.security.scrub_secrets();
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(pal.bg))
@@ -331,6 +332,11 @@ impl DesktopUi {
         );
         if let Some(code) = self.pay.group_code.take() {
             self.together.accept_code(&code);
+        }
+        // A Lightning invoice pasted into Other assets is paid on Pay, More.
+        if let Some(invoice) = self.external.take_lightning() {
+            self.pay.lightning.open_invoice(&invoice);
+            self.go(Target::segment(Screen::Pay, 3).card(crate::lightning_tab::TITLE));
         }
     }
 

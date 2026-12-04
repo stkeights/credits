@@ -199,6 +199,8 @@ pub struct UiSnapshot {
     pub offline: xcr_cli::offline::OfflineView,
     /// Payments waiting for a connection: this wallet's and codes passed on for others.
     pub outbox: crate::outbox::OutboxView,
+    /// Lightning invoices this wallet is paying, or paying for others (`lightning_tab`).
+    pub lightning: crate::lightning::LightningView,
     /// Use this computer from your phone: the node's port, its code, and the phone it earns for.
     pub home_node: super::home_node::HomeNodeView,
     /// The Together tab: group pledges, polls, burn receipts and held payments.
@@ -300,6 +302,7 @@ impl Default for UiSnapshot {
             payments: Default::default(),
             offline: Default::default(),
             outbox: Default::default(),
+            lightning: Default::default(),
             home_node: Default::default(),
             together: Default::default(),
             group_tabs: Default::default(),

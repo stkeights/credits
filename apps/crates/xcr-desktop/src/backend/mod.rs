@@ -90,6 +90,8 @@ pub mod group_tabs;
 /// Use this computer from your phone: the node's fixed port, the code a phone reads, and
 /// rewards to a phone's wallet (Node).
 pub mod home_node;
+/// Paying a Lightning invoice with XCR through someone who has Lightning (Pay, More).
+pub mod lightning;
 /// Metered cheques: pay as a meter reading comes in, up to a cap (Pay, More ways to pay).
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together).
@@ -118,6 +120,8 @@ mod worker;
 
 #[cfg(test)]
 mod checkup_decoy_tests;
+#[cfg(test)]
+mod lightning_tests;
 #[cfg(test)]
 mod mask_tests;
 #[cfg(test)]

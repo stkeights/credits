@@ -453,6 +453,12 @@ pub const COMMANDS: &[Command] = &[
         Target::segment(Screen::Pay, 3).card("Cash links"),
     ),
     go(
+        "Pay a Lightning invoice",
+        "lightning bolt11 lnbc invoice bitcoin sats pay for someone preimage proof",
+        Icon::Fast,
+        Target::segment(Screen::Pay, 3).card(crate::lightning_tab::TITLE),
+    ),
+    go(
         "Metered cheques",
         "meter fuel charging taxi reading cheque cash",
         Icon::Timer,

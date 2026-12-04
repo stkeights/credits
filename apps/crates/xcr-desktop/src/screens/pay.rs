@@ -71,6 +71,8 @@ pub struct PayUi {
     pub tills: crate::tills_tab::TillsUi,
     /// A group code pasted into the Send box, on its way to Together, Split costs.
     pub group_code: Option<String>,
+    /// Lightning invoices on More: an invoice or a payer's code pasted into Send opens it.
+    pub lightning: crate::lightning_tab::LightningUi,
 }
 
 impl Default for PayUi {
@@ -93,6 +95,7 @@ impl Default for PayUi {
             merchant: Default::default(),
             tills: Default::default(),
             group_code: None,
+            lightning: Default::default(),
         }
     }
 }
@@ -121,6 +124,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
         if st.send_to.is_empty() {
             cx.go = Some(crate::nav::Target::screen(Screen::Node));
         }
+    }
+    if !st.send_to.is_empty() && st.lightning.take_code_from_send_box(&mut st.send_to) {
+        // A Lightning invoice, or a code from someone paying one: More, Lightning invoices.
+        cx.go = Some(crate::nav::Target::segment(Screen::Pay, 3).card(crate::lightning_tab::TITLE));
     }
     kit::segments(ui, &th, &mut st.segment, &PAY_SEGMENTS);
     ui.add_space(space::MD);
@@ -155,7 +162,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             }
             crate::merchant_tab::render(ui, cx.snap, &cx.th.pal, &mut st.merchant, cx.host.cmd_tx);
         }
-        _ => payments_tab::render_more(ui, cx, &mut st.payments),
+        _ => {
+            payments_tab::render_more(ui, cx, &mut st.payments);
+            crate::lightning_tab::render(ui, cx, &mut st.lightning);
+        }
     }
 }
 

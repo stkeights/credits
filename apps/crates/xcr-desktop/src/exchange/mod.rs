@@ -70,6 +70,9 @@ pub use xcr_sdk::{BestPriceQuote as BestPricePreview, SwapVenue as BestPriceVenu
 // Named only by tests elsewhere in the crate.
 #[cfg(test)]
 pub use model::LiquidityPoolView;
+/// Reference prices as the tests build them (`lightning_tab`'s rate warning).
+#[cfg(test)]
+pub use model::PriceFeedView;
 pub use model::{ExchangeSnapshot, MarketAssetInfo, OrderbookRow};
 pub use network::fetch_exchange_network_data_pooled;
 pub use trade_key::{bind_or_revoke_trade_key, derive_trade_key_seed, submit_proxy_dex_quote};
