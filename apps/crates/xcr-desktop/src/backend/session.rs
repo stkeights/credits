@@ -179,6 +179,7 @@ pub(crate) fn switch_network(
         st.outbox = Default::default();
         st.home_node = Default::default();
         st.merchant = Default::default();
+        st.tills = Default::default();
         st.together = Default::default();
         st.group_tabs = Default::default();
         st.milestones = Default::default();
@@ -253,6 +254,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.outbox = fresh.outbox;
     st.home_node = fresh.home_node;
     st.merchant = fresh.merchant;
+    st.tills = fresh.tills;
     st.cancellable = fresh.cancellable;
     st.exchange = fresh.exchange;
     st.atomic_swaps = fresh.atomic_swaps;

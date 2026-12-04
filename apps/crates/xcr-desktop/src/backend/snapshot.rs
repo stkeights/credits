@@ -225,6 +225,8 @@ pub struct UiSnapshot {
     pub safety: xcr_cli::wallet_safety::SafetyView,
     /// Receipts, refunds and reserves checks (`merchant_tab`).
     pub merchant: xcr_cli::merchant::MerchantView,
+    /// Tills: this computer's name and number, and the payments that came in (`tills_tab`).
+    pub tills: crate::tills::TillsView,
     /// Cancellable sends: pending payments both ways, and the new-recipient threshold.
     pub cancellable: cancellable::CancellableView,
     /// The scam shield, the co-pilot and the people this wallet looks after.
@@ -311,6 +313,7 @@ impl Default for UiSnapshot {
             guardian: Default::default(),
             safety: Default::default(),
             merchant: Default::default(),
+            tills: Default::default(),
             cancellable: Default::default(),
             shield: Default::default(),
             estate: Default::default(),

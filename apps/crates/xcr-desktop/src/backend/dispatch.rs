@@ -194,6 +194,7 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::TradeKeys(cmd) => Worker::new(ctx).handle_trade_keys(cmd),
         C::Tax(cmd) => Worker::new(ctx).handle_tax(cmd),
         C::PresignedLater(cmd) => Worker::new(ctx).handle_presigned_later(cmd),
+        C::Tills(cmd) => Worker::new(ctx).handle_tills(cmd),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Shield(cmd) => Worker::new(ctx).handle_shield(cmd),
         C::Estate(cmd) => Worker::new(ctx).handle_estate(cmd),

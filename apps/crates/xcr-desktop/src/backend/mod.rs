@@ -106,6 +106,8 @@ pub mod shield;
 pub mod sos;
 /// The tax report: a year's payments with prices, cost and gains (Activity, Tax report).
 pub mod tax;
+/// Tills: this computer's name and number, and refunds from a till (Pay, Request).
+pub mod tills;
 pub mod together;
 /// Limited keys that may only trade, inside a price band (Pay, More ways to pay).
 pub mod trade_keys;

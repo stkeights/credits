@@ -37,6 +37,7 @@
 use xcr_types::{Amount, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
+use super::tills::TillsCommand;
 use super::{cancellable, group_tabs, milestones, ownership, together};
 use super::{cash_links, metered, presigned_later, trade_keys};
 use super::{estate, shield, sos};
@@ -270,4 +271,7 @@ pub enum UserCommand {
     /// Receipts, travel-rule details, refunds and reserves checks (`merchant_tab`).
     /// Money-moving actions arrive here only after the review dialog.
     Merchant(xcr_cli::merchant::MerchantAction),
+    /// Tills (`tills_tab`): this computer's name and number, and refunds from a till. A
+    /// refund arrives here only after the review dialog.
+    Tills(TillsCommand),
 }

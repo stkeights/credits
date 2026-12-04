@@ -67,6 +67,8 @@ pub struct PayUi {
     /// Offline payments: codes pasted here open them on Node.
     pub offline: crate::offline_tab::OfflineUi,
     pub merchant: crate::merchant_tab::MerchantUi,
+    /// Tills: labelled requests, payments in and refunds (`tills_tab`).
+    pub tills: crate::tills_tab::TillsUi,
     /// A group code pasted into the Send box, on its way to Together, Split costs.
     pub group_code: Option<String>,
 }
@@ -89,6 +91,7 @@ impl Default for PayUi {
             token: WalletTabUiState::default(),
             offline: Default::default(),
             merchant: Default::default(),
+            tills: Default::default(),
             group_code: None,
         }
     }
@@ -146,6 +149,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
         ),
         2 => {
             payments_tab::render_requests(ui, cx, &mut st.payments);
+            crate::tills_tab::render(ui, cx, &mut st.tills);
+            if std::mem::take(&mut st.tills.go_receipts) {
+                crate::merchant_tab::open_receipts(&mut st.merchant);
+            }
             crate::merchant_tab::render(ui, cx.snap, &cx.th.pal, &mut st.merchant, cx.host.cmd_tx);
         }
         _ => payments_tab::render_more(ui, cx, &mut st.payments),

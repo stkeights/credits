@@ -172,6 +172,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         active_mode: ActiveNetworkMode::PracticeTestnet,
         pocket_address: me,
         tax: crate::backend::tax::demo::demo_tax(me, ActiveNetworkMode::PracticeTestnet),
+        tills: crate::tills::demo_tills(me, ActiveNetworkMode::PracticeTestnet),
         home_node: sample_home_node(me),
         short_address: me.short_hex(),
         full_address_hex: "3a".repeat(32),
@@ -1164,4 +1165,47 @@ fn desktop_snapshots() {
         }
     }
     assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// Pay, Request: the Tills card, in light and dark, with its refund form open on the newest
+/// payment, which opens the review dialog before anything is signed.
+#[test]
+fn tills_draw_and_a_refund_opens_the_review() {
+    for dark in [false, true] {
+        let mut h = harness(
+            Target::segment(Screen::Pay, 2),
+            Vec2::new(1440.0, 2400.0),
+            dark,
+            false,
+            false,
+        );
+        for label in [
+            "Tills",
+            "Ask for a payment",
+            "Payments in",
+            "Front counter",
+            "Order 17",
+            "This computer as a till",
+            "Front counter · till 2, refunds on its own lane",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Tills (dark={dark}): nothing labelled {label:?}"
+            );
+        }
+        let newest = h.state().snap.tills.paid_in.first().cloned();
+        h.state_mut().ui.pay.tills.open_refund(newest);
+        h.state_mut().ui.pay.tills.refund.as_mut().unwrap().to = String::from("@maya.xcr");
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("Goes on till 2's own payment lane")
+                .next()
+                .is_some(),
+            "Tills (dark={dark}): no lane note"
+        );
+        assert!(!review::is_open(&h.ctx));
+        h.get_by_label("Review refund").click();
+        h.run();
+        assert!(review::is_open(&h.ctx), "Tills (dark={dark}): no review");
+    }
 }

@@ -73,6 +73,7 @@ pub mod state;
 mod theme_qr;
 /// Tills: labelled payment requests, and refunds on a device's own payment lane.
 mod tills;
+mod tills_tab;
 mod together_tab;
 mod untrusted;
 mod updater;
