@@ -69,8 +69,8 @@ pub use fonts::{font_definitions, install_fonts};
 pub use icons::{FAMILY_ICONS, FAMILY_ICONS_FILL, Icon, IconStyle};
 pub use notices::{BUNDLED_ASSETS, BundledAsset};
 pub use tokens::{
-    ACCENT_YELLOW, BANNER_BLUE, BANNER_TEAL, BRAND_BLUE, BRAND_TEAL, DARK_TEXT, Density,
-    ON_ACCENT_YELLOW, ON_GRADIENT, Palette, Tone, YELLOW, motion, radius, space,
+    ACCENT_CTA, BANNER_BLUE, BANNER_TEAL, BRAND_BLUE, BRAND_TEAL, Density, ON_ACCENT_CTA,
+    ON_GRADIENT, Palette, Tone, motion, radius, space,
 };
 pub use typography::{FAMILY_MEDIUM, FAMILY_SEMIBOLD, TextRole, Weight, mono};
 

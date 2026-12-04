@@ -16,11 +16,11 @@ use egui::{Color32, CornerRadius, Margin, Shadow, Stroke};
 pub const BRAND_TEAL: Color32 = Color32::from_rgb(0x18, 0x88, 0xb8);
 /// `brand-blue` (`#094d8e`): the gradient's end, the bottom of the logo's outer shield.
 pub const BRAND_BLUE: Color32 = Color32::from_rgb(0x09, 0x4d, 0x8e);
-/// `accent-yellow` (`#ffffff`): the one call to action on a gradient, white since the palette
-/// was rebuilt from the logo (the name is kept so callers don't change).
-pub const ACCENT_YELLOW: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-/// `accent-yellow-text` (`#0b5eaa`): text on [`ACCENT_YELLOW`].
-pub const ON_ACCENT_YELLOW: Color32 = Color32::from_rgb(0x0b, 0x5e, 0xaa);
+/// `accent-cta` (`#ffffff`): the call-to-action accent, a white button that is the one call to
+/// action on a gradient.
+pub const ACCENT_CTA: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+/// `accent-cta-text` (`#0b5eaa`): text on [`ACCENT_CTA`].
+pub const ON_ACCENT_CTA: Color32 = Color32::from_rgb(0x0b, 0x5e, 0xaa);
 
 /// Text and icons drawn on the brand gradient. The gradient is darkened under text by
 /// [`crate::gradient`]'s `dim` so white keeps at least 3:1 for large text (see the tests).
@@ -31,10 +31,6 @@ pub const ON_GRADIENT: Color32 = Color32::WHITE;
 pub const BANNER_TEAL: Color32 = BRAND_TEAL;
 /// Old name of [`BRAND_BLUE`].
 pub const BANNER_BLUE: Color32 = BRAND_BLUE;
-/// Old name of [`ACCENT_YELLOW`].
-pub const YELLOW: Color32 = ACCENT_YELLOW;
-/// Old name of [`ON_ACCENT_YELLOW`].
-pub const DARK_TEXT: Color32 = ON_ACCENT_YELLOW;
 
 const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)

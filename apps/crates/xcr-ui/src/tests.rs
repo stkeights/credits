@@ -139,9 +139,9 @@ fn every_promised_pair_meets_its_contrast() {
     }
     // The one call to action on a gradient.
     check(
-        "accent-yellow-text on accent-yellow".into(),
-        ON_ACCENT_YELLOW,
-        ACCENT_YELLOW,
+        "accent-cta-text on accent-cta".into(),
+        ON_ACCENT_CTA,
+        ACCENT_CTA,
         AA_TEXT,
     );
     // White on the balance card's dimmed gradient, at both ends and the middle.
