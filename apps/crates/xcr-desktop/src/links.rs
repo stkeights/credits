@@ -200,3 +200,6 @@ fn refusal_from_code(code: &str) -> LinkError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registration_tests;

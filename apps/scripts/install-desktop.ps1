@@ -54,13 +54,27 @@
 #
 # - Or, with no tag and run from a checkout of this repository, your own build of the sources
 #   (`cargo build --release --locked -p xcr-desktop`).
+#
+# Payment links: the installer registers the `xcr` URL protocol for you alone
+# (HKCU\Software\Classes\xcr, no administrator rights), so `xcr:` links (the website's "Open in
+# Credits", links in emails and chats) start `"xcr-desktop.exe" "<link>"`, and the app hands the
+# link to its open window. `-NoLinks` leaves links to whatever opens them now, and removes the
+# registration an earlier install made.
+#
+# Uninstall: run a downloaded copy with `-Uninstall`. It removes what the installer added (the
+# app and xcr-cli in %LOCALAPPDATA%\Programs\Credits, the shortcuts, the PATH entry and the
+# `xcr` link registration) and never your wallet, which stays in %APPDATA%\Credits.
 
 param(
     [switch]$AutoStartOnLogin,
     [ValidatePattern('^(desktop-\d+\.\d+\.\d+)?$')]
     [string]$ReleaseTag = "",
     # Refuse to install unless the build-provenance attestation was checked.
-    [switch]$RequireAttestation
+    [switch]$RequireAttestation,
+    # Don't open xcr: payment links with Credits (and remove an earlier install's registration).
+    [switch]$NoLinks,
+    # Remove Credits Desktop (not your wallet) instead of installing it.
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,6 +92,88 @@ if ($ReleaseTag -ne "" -and $ReleaseTag -notmatch '^desktop-\d+\.\d+\.\d+$') {
 }
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Credits"
+$TargetExe = Join-Path $InstallDir "xcr-desktop.exe"
+$ShortcutName = "Credits Wallet & Miner.lnk"
+
+# The `xcr` URL protocol, for this user only. Windows runs the command with the link as %1.
+$LinkKeyPath = "Software\Classes\xcr"
+
+function Test-CreditsOwnsLinks([string]$Exe) {
+    $Key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$LinkKeyPath\shell\open\command")
+    if (-not $Key) { return $false }
+    try { $Command = [string]$Key.GetValue("") } finally { $Key.Close() }
+    return $Command.StartsWith("`"$Exe`"", [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Register-CreditsLinks([string]$Exe) {
+    $Root = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($LinkKeyPath)
+    try {
+        $Root.SetValue("", "URL:Credits payment request")
+        $Root.SetValue("URL Protocol", "")
+        $Icon = $Root.CreateSubKey("DefaultIcon")
+        try { $Icon.SetValue("", "`"$Exe`",0") } finally { $Icon.Close() }
+        $Command = $Root.CreateSubKey("shell\open\command")
+        try { $Command.SetValue("", "`"$Exe`" `"%1`"") } finally { $Command.Close() }
+    } finally {
+        $Root.Close()
+    }
+}
+
+# Removes the registration only if it opens this copy of Credits: another app's stays.
+function Unregister-CreditsLinks([string]$Exe) {
+    if (Test-CreditsOwnsLinks $Exe) {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($LinkKeyPath, $false)
+        return $true
+    }
+    return $false
+}
+
+if ($Uninstall) {
+    $Running = Get-Process -Name "xcr-desktop" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and ($_.Path -ieq $TargetExe) }
+    if ($Running) { throw "Credits is open. Close it (and stop earning if it is running in the background), then run the uninstaller again." }
+
+    $null = Unregister-CreditsLinks $TargetExe
+    foreach ($Lnk in @(
+        (Join-Path ([Environment]::GetFolderPath("Desktop")) $ShortcutName),
+        (Join-Path ([Environment]::GetFolderPath("Startup")) $ShortcutName)
+    )) {
+        Remove-Item -LiteralPath $Lnk -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs\Credits") -Recurse -Force -ErrorAction SilentlyContinue
+
+    # Take the app's folder off the user PATH, leaving every other entry as it was written.
+    $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    try {
+        $UserPath = [string]$EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $Entries = @($UserPath -split ';' | Where-Object { $_ -ne "" })
+        $Kept = @($Entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ine $InstallDir.TrimEnd('\') })
+        if ($Kept.Count -ne $Entries.Count) {
+            $EnvKey.SetValue("Path", ($Kept -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            [Environment]::SetEnvironmentVariable("CREDITS_INSTALLER_REFRESH", "1", "User")
+            [Environment]::SetEnvironmentVariable("CREDITS_INSTALLER_REFRESH", $null, "User")
+        }
+    } finally {
+        $EnvKey.Close()
+    }
+
+    if (Test-Path -LiteralPath $InstallDir) {
+        foreach ($Name in @("xcr-desktop.exe", "xcr-cli.exe")) {
+            Remove-Item -LiteralPath (Join-Path $InstallDir $Name) -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem -LiteralPath $InstallDir -Filter "*.old" -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host ""
+    Write-Host "Credits Desktop is uninstalled." -ForegroundColor Green
+    Write-Host "Your wallet is still in $(Join-Path $env:APPDATA 'Credits'). Keep it, or your recovery phrase, to open it again."
+    return
+}
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $DownloadDir = $null
@@ -180,7 +276,6 @@ if ($ReleaseTag -ne "") {
     }
 }
 
-$TargetExe = Join-Path $InstallDir "xcr-desktop.exe"
 Get-ChildItem -Path $InstallDir -Filter "*desktop*.old" -ErrorAction SilentlyContinue | ForEach-Object {
     Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
 }
@@ -235,7 +330,7 @@ $WshShell = New-Object -ComObject WScript.Shell
 
 # 1. Desktop Shortcut
 $DesktopPath = [Environment]::GetFolderPath("Desktop")
-$DesktopLnk = $WshShell.CreateShortcut((Join-Path $DesktopPath "Credits Wallet & Miner.lnk"))
+$DesktopLnk = $WshShell.CreateShortcut((Join-Path $DesktopPath $ShortcutName))
 $DesktopLnk.TargetPath = $TargetExe
 $DesktopLnk.WorkingDirectory = $InstallDir
 $DesktopLnk.Description = "Credits (XCR) - Wallet & Automatic Background Earner"
@@ -244,7 +339,7 @@ $DesktopLnk.Save()
 # 2. Start Menu Shortcut
 $StartMenuDir = Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs\Credits"
 New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
-$StartLnk = $WshShell.CreateShortcut((Join-Path $StartMenuDir "Credits Wallet & Miner.lnk"))
+$StartLnk = $WshShell.CreateShortcut((Join-Path $StartMenuDir $ShortcutName))
 $StartLnk.TargetPath = $TargetExe
 $StartLnk.WorkingDirectory = $InstallDir
 $StartLnk.Description = "Credits (XCR) - Wallet & Automatic Background Earner"
@@ -252,10 +347,18 @@ $StartLnk.Save()
 
 if ($AutoStartOnLogin) {
     $StartupDir = [Environment]::GetFolderPath("Startup")
-    $StartupLnk = $WshShell.CreateShortcut((Join-Path $StartupDir "Credits Wallet & Miner.lnk"))
+    $StartupLnk = $WshShell.CreateShortcut((Join-Path $StartupDir $ShortcutName))
     $StartupLnk.TargetPath = $TargetExe
     $StartupLnk.WorkingDirectory = $InstallDir
     $StartupLnk.Save()
+}
+
+# 4. Payment links (see the top of this script).
+if ($NoLinks) {
+    if (Unregister-CreditsLinks $TargetExe) { $LinkNote = "no longer open in Credits (-NoLinks)" } else { $LinkNote = "left as they are (-NoLinks)" }
+} else {
+    Register-CreditsLinks $TargetExe
+    $LinkNote = "xcr: links open in Credits (-NoLinks undoes this)"
 }
 
 Write-Host ""
@@ -264,6 +367,7 @@ Write-Host "  Credits Desktop Installed Successfully!" -ForegroundColor Green
 Write-Host "  App Binary : $TargetExe"
 Write-Host "  xcr-cli    : $CliNote"
 Write-Host "  PATH       : $PathNote"
+Write-Host "  Pay links  : $LinkNote"
 if ($ReleaseTag -ne "") { Write-Host "  Release    : $ReleaseTag" }
 Write-Host "  Shortcut   : Desktop -> 'Credits Wallet & Miner'"
 Write-Host "================================================================" -ForegroundColor Green

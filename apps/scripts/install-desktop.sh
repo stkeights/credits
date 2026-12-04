@@ -65,6 +65,9 @@
 #                             and, on Linux, xcr-cli
 #   XCR_APP_DIR               macOS: where to put Credits.app (default ~/Applications)
 #   XCR_REQUIRE_ATTESTATION   1 = refuse to install unless the attestation was checked
+#   XCR_OPEN_LINKS            0 = don't open xcr: payment links with Credits (Linux; by default
+#                             the installer adds a desktop entry that does, and puts Credits in
+#                             the applications menu)
 set -euo pipefail
 
 # Set by .github/workflows/release.yml in the copy attached to a release. Leave empty here.
@@ -182,6 +185,53 @@ else
     2) echo "Credits Desktop's own xcr-cli replaces it if you run: ${INSTALL_DIR}/xcr-desktop --install-cli --replace" ;;
     *) echo "The command line tool wasn't installed (exit code ${CLI_STATUS}). To add it, run: ${INSTALL_DIR}/xcr-desktop --install-cli" ;;
   esac
+
+  # Payment links: the desktop entry (packaging/linux/xcr-credits.desktop, with Exec naming the
+  # file just installed) puts Credits in the applications menu and opens `xcr:` links with it.
+  # XCR_OPEN_LINKS=0 leaves links to whatever opens them now, and removes the entry an earlier
+  # install made.
+  APPS_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
+  DESKTOP_ID="xcr-credits.desktop"
+  EXE="${INSTALL_DIR}/xcr-desktop"
+  if [ "${XCR_OPEN_LINKS:-1}" = 0 ]; then
+    if [ -f "${APPS_DIR}/${DESKTOP_ID}" ]; then
+      rm -f "${APPS_DIR}/${DESKTOP_ID}"
+      if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "${APPS_DIR}" >/dev/null 2>&1 || true
+      fi
+      echo "Removed Credits' desktop entry: payment links no longer open in Credits."
+    fi
+  elif ! printf '%s' "${EXE}" | LC_ALL=C grep -Eq '^/[A-Za-z0-9._/+@ -]+$'; then
+    # A desktop entry can quote a path with spaces, but not every character safely.
+    echo "Payment links weren't set up: ${INSTALL_DIR} has characters a desktop entry can't hold. Install to a plain folder to have xcr: links open in Credits."
+  else
+    mkdir -p "${APPS_DIR}"
+    ENTRY_TMP="$(mktemp "${APPS_DIR}/.${DESKTOP_ID}.XXXXXX")"
+    cat > "${ENTRY_TMP}" <<ENTRY
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Credits
+GenericName=Wallet
+Comment=Wallet, exchange and node for Credits (XCR)
+Exec="${EXE}" %u
+Terminal=false
+Categories=Office;Finance;
+Keywords=XCR;Credits;wallet;pay;
+MimeType=x-scheme-handler/xcr;
+StartupNotify=true
+ENTRY
+    chmod 0644 "${ENTRY_TMP}"
+    mv -f "${ENTRY_TMP}" "${APPS_DIR}/${DESKTOP_ID}"
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database "${APPS_DIR}" >/dev/null 2>&1 || true
+    fi
+    if command -v xdg-mime >/dev/null 2>&1 && xdg-mime default "${DESKTOP_ID}" x-scheme-handler/xcr; then
+      echo "xcr: payment links now open in Credits (XCR_OPEN_LINKS=0 undoes this)."
+    else
+      echo "Added Credits to the applications menu. To have xcr: payment links open in Credits, run: xdg-mime default ${DESKTOP_ID} x-scheme-handler/xcr"
+    fi
+  fi
 fi
 
 case ":${PATH}:" in

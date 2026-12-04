@@ -5,6 +5,7 @@
 Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows and Linux. Credits for macOS is coming soon. It includes:
 
 - the wallet: send, receive and request XCR and tokens, with a review step before anything is signed;
+- payment links: `xcr:` links (the **Open in Credits** button on the website's pay page, links in emails and chats) open Credits on Pay, Send, filled in for you to check and review; see [Payment links](#payment-links);
 - more ways to pay (Pay, More): cash links with a PIN told separately, metered cheques paid by the reading, pre-signed transfers that can wait for a date and be cancelled by their lane, limited keys for spending or for trading inside a price band, and covered fees;
 - tills for shops (Pay, Request, Tills): payment links and QR codes labelled with a till or order, payments in shown with their label, and refunds reviewed before they leave, on this computer's own payment lane when several devices refund from one wallet;
 - Lightning invoices (Pay, More): pay a shop's Lightning invoice with XCR through someone who has Lightning. You agree an amount with them and lock the XCR on the Credits chain to the invoice's payment hash; they pay the invoice from their own Lightning wallet and claim the XCR with the payment's proof, and if they don't before the time limit (always before the invoice runs out, at most a day) the app takes it back for you. The card shows the rate beside the network's reference price, and warns when it is more than 15% off. The person with Lightning pastes your code, and the app checks the lock on the network before they pay (for this wallet, this invoice, this amount, at least 10 minutes left) and checks the proof before claiming. The lock is public and carries the invoice's payment hash, which links the Lightning payment to your wallet; the card says so. The code is `xcrlnpay1_<lock ID, 64 hex>_<XCR in bits (1 XCR = 1,000,000 bits)>_<invoice, lower case>`, the same as Credits Mobile's. There is no way to find someone with Lightning in the app, and it doesn't talk to Lightning itself. The list is an encrypted file per wallet and network, and the duress PIN's decoy has its own;
@@ -53,9 +54,36 @@ What the installers check before they install anything:
 - On Windows, the SHA-256 and build number also match the signed `desktop-update.manifest`. If `xcr-cli` is installed (from an earlier install, or on your PATH), the installer verifies the release authority's signatures on that manifest.
 - If the GitHub CLI is installed and signed in, the installer verifies the binary's build-provenance attestation. To make this check mandatory, pass `-RequireAttestation` (PowerShell, when you run a downloaded copy of the script) or set `XCR_REQUIRE_ATTESTATION=1` (shell).
 
-The Windows installer puts `xcr-desktop.exe` and `xcr-cli.exe` in `%LOCALAPPDATA%\Programs\Credits`, adds that folder to your user PATH, and adds Desktop and Start Menu shortcuts. On Linux the shell installer puts `xcr-desktop` and `xcr-cli` in `~/.local/bin`. Set `XCR_INSTALL_DIR` to use another folder than `~/.local/bin`. The shell installer tells you if that folder is not on your PATH.
+The Windows installer puts `xcr-desktop.exe` and `xcr-cli.exe` in `%LOCALAPPDATA%\Programs\Credits`, adds that folder to your user PATH, adds Desktop and Start Menu shortcuts, and has `xcr:` payment links open in Credits (for you only, without administrator rights). On Linux the shell installer puts `xcr-desktop` and `xcr-cli` in `~/.local/bin`, and adds a desktop entry that puts Credits in the applications menu and opens `xcr:` payment links with it. Set `XCR_INSTALL_DIR` to use another folder than `~/.local/bin`. The shell installer tells you if that folder is not on your PATH. To leave payment links to whatever opens them now, pass `-NoLinks` (PowerShell) or set `XCR_OPEN_LINKS=0` (shell); see [Payment links](#payment-links).
+
+To uninstall on Windows, run a downloaded copy of the installer with `-Uninstall` (close Credits first): it removes the app, `xcr-cli`, the shortcuts, the PATH entry and the link registration, and leaves your wallet in `%APPDATA%\Credits`. On Linux, delete `~/.local/bin/xcr-desktop`, `~/.local/bin/xcr-cli` (if the app put it there) and `~/.local/share/applications/xcr-credits.desktop`; your wallet stays in `~/.credits-desktop`.
 
 The copies of the installers in `scripts/` carry no release tag. They need one from you (`-ReleaseTag <tag>` or `XCR_DESKTOP_TAG=<tag>`). Without a tag, `scripts\install-desktop.ps1` run from a checkout installs your own build of the source.
+
+## Payment links
+
+A payment request is an `xcr:` link: who to pay, and optionally how much and what for (`xcr:@coffee.xcr?chips=495&inv=ORDER-1001&memo=Flat+white`). Clicking one, for example **Open in Credits** on `https://xcr-credits.com/pay#…` or a link in an email, opens Credits Desktop on **Pay, Send** with the recipient, amount and note filled in, and a note that says it came from a link. Nothing is paid until you press **Review payment** and confirm the review, which shows the recipient the request names (an `@handle` or the full address), the amount, the fee and the note, with the same safeguards as a typed payment (first payment to someone, look-alike handles, the scam shield, a cancel window). Pasting the website's link (`https://xcr-credits.com/pay#…`) into **To** does the same.
+
+- **Read strictly, like Credits Mobile and the website.** Accepted: `xcr:<recipient>` with at most one amount (`chips=`, `bits=` or `amount=`), one invoice reference (`inv=`) and one note (`memo=`), and the same request URL-encoded after `#` on `https://xcr-credits.com/pay`. A link with an unknown or repeated field, a broken part, a note with hidden or control characters or over 64 characters, a recipient Credits doesn't recognise, another website, or more than 8 KB is refused as a whole. A cash link (`xcr://claim#…`) is never opened from a link: anyone who sees a link can claim it first. A refused link opens Pay, Send with a sentence saying why and that nothing was filled in or paid; it never repeats the link.
+- **Locked wallet.** A link that arrives while the wallet is locked, or before it is set up, waits and opens once you unlock. It opens the same way whichever password you use, including the duress PIN.
+- **One window.** If Credits is already open, clicking a link hands it to the open window, which comes to the front, and the second start exits. On Windows, and on most Wayland desktops, the system may not let an app take the focus by itself: the window then flashes in the taskbar instead. The hand-off goes over a local socket only your account can reach (in `$XDG_RUNTIME_DIR` or `~/.credits-desktop/run` on Linux, `%LOCALAPPDATA%\Credits\run` on Windows), and carries only the request, never a cash link's secret.
+- **Windows.** The installer registers the `xcr` URL protocol under `HKCU\Software\Classes\xcr`, with the command `"%LOCALAPPDATA%\Programs\Credits\xcr-desktop.exe" "%1"`. Browsers ask before they open an app from a link. `-NoLinks` removes Credits' registration, and so does `-Uninstall`; both leave another app's `xcr` registration alone.
+- **Linux.** The installer writes `~/.local/share/applications/xcr-credits.desktop` (`MimeType=x-scheme-handler/xcr;`, `Exec="…/xcr-desktop" %u`) and makes it the handler with `xdg-mime default xcr-credits.desktop x-scheme-handler/xcr`. Packages can install [`packaging/linux/xcr-credits.desktop`](packaging/linux/xcr-credits.desktop), which runs `xcr-desktop` from the PATH.
+- **macOS** doesn't open payment links yet.
+
+To try it, with Credits installed:
+
+```bash
+# Linux
+xdg-open 'xcr:@maya.xcr?chips=2500&memo=Lunch'
+```
+
+```powershell
+# Windows
+Start-Process 'xcr:@maya.xcr?chips=2500&memo=Lunch'
+```
+
+If you built Credits from source, run it with the link instead (`cargo run --release -p xcr-desktop -- 'xcr:@maya.xcr?chips=2500'`), or register your build by hand: on Linux, copy `packaging/linux/xcr-credits.desktop` to `~/.local/share/applications/` with `Exec` set to your build, then run the `xdg-mime` command above; on Windows, run `scripts\install-desktop.ps1` from the checkout.
 
 ## Command line tool
 
@@ -96,6 +124,9 @@ cargo run --release -p xcr-desktop -- --tab pay
 
 # Print the version and build number
 cargo run --release -p xcr-desktop -- --version
+
+# Open a payment link (or hand it to the Credits window that is already open)
+cargo run --release -p xcr-desktop -- 'xcr:@maya.xcr?chips=2500&memo=Lunch'
 ```
 
 The app keeps its data in `%APPDATA%\Credits` on Windows, `~/Library/Application Support/Credits` on macOS and `~/.credits-desktop` on Linux.
