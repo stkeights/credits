@@ -136,7 +136,7 @@ pub(super) fn render_spread_bot(
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             if !ex.spread_bot.enabled {
-                if xcr_ui::Button::primary(format!(
+                if xcr_ui::Button::secondary(format!(
                     "Start the bot for {}",
                     asset.ticker
                 ))

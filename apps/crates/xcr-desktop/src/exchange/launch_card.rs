@@ -96,7 +96,7 @@ pub(super) fn render_launch_asset(
         }
 
         ui.add_space(12.0);
-        if xcr_ui::Button::primary("Create the token")
+        if xcr_ui::Button::secondary("Create the token")
             .show(ui, &kit::theme(pal))
             .clicked()
         {

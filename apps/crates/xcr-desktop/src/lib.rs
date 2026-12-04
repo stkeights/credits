@@ -714,6 +714,38 @@ mod glyph_tests {
         assert!(found.is_empty(), "raw colours: {found:#?}");
     }
 
+    /// One primary button per screen (`docs/DESIGN.md` §6). Each Trade segment and Grow's
+    /// pools are drawn from these files; the count is of the calls that draw a primary. The
+    /// launch card's one is the empty market's "Make a practice USDX market", shown only when
+    /// there is no market and so no swap or order form beside it.
+    #[test]
+    fn trade_screens_have_one_primary_button() {
+        let screens: [(&str, &[&str]); 5] = [
+            ("Trade > Swap", &["exchange/swap_cards.rs", "bundles.rs"]),
+            (
+                "Trade > Orders",
+                &["exchange/orderbook_cards.rs", "exchange/spread_bot_card.rs"],
+            ),
+            ("Trade > Other coins", &["atomic_swap.rs"]),
+            ("Trade > Cash", &["p2p_fiat.rs"]),
+            ("Grow > Pools", &["exchange/pool_cards.rs"]),
+        ];
+        let primaries = |name: &str| {
+            let (_, src) = SOURCES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("{name} is not in SOURCES"));
+            drawn_lines(src)
+                .filter(|(_, l)| l.contains("Button::primary(") || l.contains("primary_button("))
+                .count()
+        };
+        for (screen, files) in screens {
+            let n: usize = files.iter().map(|f| primaries(f)).sum();
+            assert_eq!(n, 1, "{screen} draws {n} primary buttons");
+        }
+        assert_eq!(primaries("exchange/launch_card.rs"), 1);
+    }
+
     /// Text boxes come from `kit::input` and `kit::input_multiline`, which make them a full
     /// 32-pixel desktop target (`docs/DESIGN.md` §4). egui's own text edit is about 20 pixels
     /// tall, so a card that builds one directly would be a small target again.

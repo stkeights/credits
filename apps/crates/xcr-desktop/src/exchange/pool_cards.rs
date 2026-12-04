@@ -142,7 +142,7 @@ pub(super) fn render_pool_withdraw_card(
         ui.label("Pool shares to hand back");
         ui.add(kit::input(&mut ex_ui.amm_burn_lp_str).desired_width(ui.available_width() - 16.0));
         ui.add_space(10.0);
-        if xcr_ui::Button::primary("Take out of the pool")
+        if xcr_ui::Button::secondary("Take out of the pool")
             .full_width()
             .show(ui, &kit::theme(pal))
             .clicked()

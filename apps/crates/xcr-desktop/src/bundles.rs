@@ -217,7 +217,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
         } else {
             format!("Add step {}", st.steps.len() + 1)
         };
-        if crate::theme_qr::primary_button(ui, pal, &label, !full).clicked() {
+        if crate::theme_qr::secondary_button(ui, pal, &label, !full).clicked() {
             let token = st
                 .token
                 .filter(|_| st.kind != StepKind::PayXcr)
@@ -328,7 +328,7 @@ fn steps_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, pal:
             Ok(_) => (format!("Review bundle ({} steps)", st.steps.len()), true),
             Err(p) => (p.to_string(), false),
         };
-        if crate::theme_qr::primary_button(ui, pal, &label, can).clicked()
+        if crate::theme_qr::secondary_button(ui, pal, &label, can).clicked()
             && let Ok(most) = check
         {
             review::request(ui.ctx(), review(st.steps.clone(), most));

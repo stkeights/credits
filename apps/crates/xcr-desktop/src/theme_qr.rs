@@ -135,3 +135,19 @@ pub fn primary_button(
         .full_width()
         .show(ui, &th)
 }
+
+/// [`primary_button`] as a secondary action: for the other actions on a screen whose one
+/// primary is elsewhere (`docs/DESIGN.md` §6: one primary per screen). It says what's missing
+/// in the same way.
+pub fn secondary_button(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let th = crate::kit::theme(pal);
+    xcr_ui::Button::secondary(label)
+        .blocked((!enabled).then_some(label))
+        .full_width()
+        .show(ui, &th)
+}

@@ -376,7 +376,7 @@ fn render_atomic_post_card(
                                 );
                             });
                             ui.add_space(4.0);
-                            if xcr_ui::Button::primary("Lock XCR to this invoice")
+                            if xcr_ui::Button::secondary("Lock XCR to this invoice")
                                 .full_width()
                                 .show(ui, &kit::theme(pal))
                                 .clicked()
@@ -594,7 +594,7 @@ fn render_atomic_board_card(
                             ui.ctx().copy_text(off.to_uri());
                         }
                         if off.maker_address != snap.pocket_address
-                            && xcr_ui::Button::primary("Take this offer")
+                            && xcr_ui::Button::secondary("Take this offer")
                                 .compact()
                                 .show(ui, &kit::theme(pal))
                                 .clicked()
