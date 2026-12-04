@@ -145,8 +145,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                     &mut gpu_on,
                     "Prove with the graphics card",
                     &format!(
-                        "{}. Speeds up the proofs that earn rewards; idles at 0 W when not needed.",
-                        snap.gpu_device_name
+                        "{} Speeds up the proofs that earn rewards; idles at 0 W when not needed.",
+                        sentence(&snap.gpu_device_name)
                     ),
                 )
                 .changed()
@@ -265,4 +265,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
             });
         },
     );
+}
+
+/// `text` as a sentence: a full stop after it, unless it already ends in one or in "…"
+/// (still looking), which a stop after would only double.
+fn sentence(text: &str) -> String {
+    if text.ends_with(['.', '\u{2026}']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
+    }
 }

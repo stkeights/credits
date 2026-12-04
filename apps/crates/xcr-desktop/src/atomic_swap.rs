@@ -366,7 +366,7 @@ fn render_atomic_post_card(
                                 cols[0].label("Who gets the XCR");
                                 cols[0].add(
                                     kit::input(bolt11_recipient_str)
-                                        .hint_text("@peer.xcr or xcr1_...")
+                                        .hint_text("@peer.xcr or xcr1_…")
                                         .desired_width(f32::INFINITY),
                                 );
                                 cols[1].label("XCR to lock");

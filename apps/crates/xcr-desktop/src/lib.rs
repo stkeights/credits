@@ -746,6 +746,27 @@ mod glyph_tests {
         assert_eq!(primaries("exchange/launch_card.rs"), 1);
     }
 
+    /// "Loading…", never "Loading...": what the app is still doing ends in the one ellipsis
+    /// character, which reads as one mark and doesn't break across lines.
+    #[test]
+    fn waiting_words_end_in_one_ellipsis_character() {
+        let mut found = Vec::new();
+        for (name, src) in SOURCES.iter().filter(|(name, _)| *name != "lib.rs") {
+            for (n, line) in drawn_lines(src) {
+                // Only text inside string literals.
+                if line
+                    .split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .any(|t| t.contains("..."))
+                {
+                    found.push(format!("{name}:{}", n + 1));
+                }
+            }
+        }
+        assert!(found.is_empty(), "three dots for an ellipsis: {found:#?}");
+    }
+
     /// Text boxes come from `kit::input` and `kit::input_multiline`, which make them a full
     /// 32-pixel desktop target (`docs/DESIGN.md` §4). egui's own text edit is about 20 pixels
     /// tall, so a card that builds one directly would be a small target again.
