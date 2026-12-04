@@ -301,9 +301,38 @@ impl UiSnapshot {
 
 pub type SharedUiState = Arc<Mutex<Arc<UiSnapshot>>>;
 
+thread_local! {
+    /// The wallet view a background pass on this thread is for ([`pass_for_view`]).
+    static PASS_VIEW: std::cell::Cell<Option<(Address, ActiveNetworkMode)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// While held, this thread works for the view of `address` on `mode`: once another wallet or
+/// network is on screen, its changes to the view are made on a copy and dropped. A background
+/// pass takes one for its whole run, so what it finds for one wallet never shows on another's
+/// screen, the decoy's above all.
+pub(crate) struct ViewPass(());
+
+impl Drop for ViewPass {
+    fn drop(&mut self) {
+        PASS_VIEW.set(None);
+    }
+}
+
+pub(crate) fn pass_for_view(address: Address, mode: ActiveNetworkMode) -> ViewPass {
+    PASS_VIEW.set(Some((address, mode)));
+    ViewPass(())
+}
+
 #[inline]
 pub(crate) fn mutate_state<R>(state: &SharedUiState, f: impl FnOnce(&mut UiSnapshot) -> R) -> R {
     let mut guard = state.lock().unwrap();
+    if let Some((address, mode)) = PASS_VIEW.get()
+        && (guard.pocket_address != address || guard.active_mode != mode)
+    {
+        let mut elsewhere = UiSnapshot::clone(&guard);
+        return f(&mut elsewhere);
+    }
     f(Arc::make_mut(&mut *guard))
 }
 

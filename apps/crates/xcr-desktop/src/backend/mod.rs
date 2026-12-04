@@ -19,6 +19,8 @@ mod dispatch;
 mod node_supervisor;
 mod poller;
 mod rpc_pool;
+/// The wallet one poller tick works for, read once.
+mod tick_wallet;
 mod updates;
 
 // The wallet itself: its identity per network and its files.
@@ -75,6 +77,8 @@ mod worker;
 mod mask_tests;
 #[cfg(test)]
 mod test_app;
+#[cfg(test)]
+mod tick_tests;
 
 /// Tests that open a decoy session, switch network or arm core's guards change process-wide
 /// state (the decoy session, core's network and armed wallet): they hold this while they run.

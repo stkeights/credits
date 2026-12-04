@@ -29,10 +29,12 @@ use super::persist::{
 use super::rpc_pool::PollerRpcPool;
 use super::session::switch_network;
 use super::snapshot::{
-    ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, read_state, set_toast,
+    ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, pass_for_view, read_state,
+    set_toast,
 };
 use super::spread_bot::run_spread_bot_tick;
 use super::swap_ops::refresh_swaps_and_fiat_snapshot;
+use super::tick_wallet::TickWallet;
 use super::vault_ops::refresh_vault_and_legacy_from_node;
 use super::wallet_route::{PortSlot, fallback_answered};
 use super::{UnlockedSeed, cancellable, fallback_rpc_endpoint, wallet_route, wallet_rpc_endpoint};
@@ -103,24 +105,6 @@ pub(crate) fn evaluate_auto_mainnet_rollover(st: &mut UiSnapshot) -> (bool, Opti
     }
 }
 
-/// The unlocked wallet's seed, while `data_dir` is still where its data goes. A wallet can lock
-/// and another (the decoy, or the real one) open while a tick runs; a session is set before its
-/// seed is and ended after it is cleared, so a seed this returns is never paired with another
-/// wallet's folder: the decoy's data never lands in the app's folder, nor the real wallet's in
-/// a decoy's.
-pub(super) fn session_seed(
-    real_app_dir: &Path,
-    data_dir: &Path,
-    unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
-) -> Option<[u8; 32]> {
-    let seed = unlocked_seed
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|z| *z.as_bytes())?;
-    (crate::safety_tab::data_dir(real_app_dir) == data_dir).then_some(seed)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn poll_network_and_wallet(
     tick: u64,
@@ -136,10 +120,6 @@ pub(super) fn poll_network_and_wallet(
     last_scan_scope: &mut Option<(Address, ActiveNetworkMode)>,
 ) {
     let real_app_dir = app_dir;
-    // While the duress PIN's decoy is open, its history goes to its throwaway folder.
-    let data_dir = crate::safety_tab::data_dir(app_dir);
-    let app_dir = data_dir.as_path();
-    let seed_here = || session_seed(real_app_dir, &data_dir, unlocked_seed);
     let now_unix = now_unix_secs();
     let mainnet_opened = tick.is_multiple_of(MAINNET_CHECK_EVERY_TICKS)
         && !read_state(state).mainnet_open
@@ -230,10 +210,12 @@ pub(super) fn poll_network_and_wallet(
             ensure_node_running(real_app_dir, true, mainnet_pk, m_port);
         }
     }
-    let (active_mode, addr) = {
-        let snap = read_state(state);
-        (snap.active_mode, snap.pocket_address)
-    };
+    // From here on, one wallet for the whole tick: the one on screen now. If another opens while
+    // the tick runs, nothing the tick finds is shown for it, and no file is written for it.
+    let wallet = TickWallet::read(real_app_dir, state, unlocked_seed);
+    let _view = pass_for_view(wallet.addr, wallet.mode);
+    let (active_mode, addr, app_dir) = (wallet.mode, wallet.addr, wallet.dir.as_path());
+    let seed_here = || wallet.seed(real_app_dir, unlocked_seed);
     if !initialized {
         return;
     }

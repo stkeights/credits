@@ -294,38 +294,6 @@ fn a_command_context_follows_the_session_its_own_command_opens_and_closes() {
 }
 
 #[test]
-fn the_poller_never_pairs_a_seed_with_another_wallets_folder() {
-    let _guards = guards_test_lock();
-    let app = App::with_duress_pin("poller", &xcr_sdk::new_master_seed());
-    let seed = |dir: &Path| super::super::poller::session_seed(&app.dir, dir, &app.unlocked);
-    // A tick that began in the decoy's session.
-    app.run(UserCommand::UnlockWallet {
-        password: PIN.into(),
-    });
-    let scratch = crate::safety_tab::data_dir(&app.dir);
-    assert!(seed(&scratch).is_some());
-    assert!(seed(&app.dir).is_none());
-    // The decoy locks and the real wallet opens while that tick runs: it gets no seed.
-    app.run(UserCommand::LockWallet);
-    assert!(seed(&scratch).is_none());
-    app.run(UserCommand::UnlockWallet {
-        password: PASSWORD.into(),
-    });
-    assert!(seed(&scratch).is_none());
-    assert!(seed(&app.dir).is_some());
-    // And the other way round.
-    app.run(UserCommand::LockWallet);
-    app.run(UserCommand::UnlockWallet {
-        password: PIN.into(),
-    });
-    assert!(
-        seed(&app.dir).is_none(),
-        "the decoy's seed with the app's folder"
-    );
-    app.run(UserCommand::LockWallet);
-}
-
-#[test]
 fn a_decoy_takes_only_its_own_password_for_the_duress_pin_as_a_real_wallet_does() {
     let _guards = guards_test_lock();
     let app = App::with_duress_pin("own-password", &xcr_sdk::new_master_seed());
