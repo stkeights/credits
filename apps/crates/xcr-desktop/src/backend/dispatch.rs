@@ -176,6 +176,7 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         cmd @ C::ConfirmWalletMove => wallet_move_ops::handle_confirm_wallet_move(cmd, ctx),
         C::DismissWalletMove => wallet_move_ops::handle_dismiss_wallet_move(ctx),
         C::ConfirmPhraseChecked => super::phrase_check::confirm(ctx),
+        C::ConfirmPlateChecked => super::phrase_check::confirm_plate(ctx),
         cmd @ C::ChangeWalletPassword { .. } => {
             super::password_ops::handle_change_password(cmd, ctx)
         }

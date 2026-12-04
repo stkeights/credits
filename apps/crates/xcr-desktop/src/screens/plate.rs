@@ -297,7 +297,7 @@ fn check(ui: &mut egui::Ui, cx: &Cx, st: &mut PlateUi, plate: &str) {
             if st.step == st.asked.len() {
                 // A checked plate is a checked copy of the phrase's secret.
                 st.scrub();
-                cx.send(UserCommand::ConfirmPhraseChecked);
+                cx.send(UserCommand::ConfirmPlateChecked);
             }
         } else {
             st.wrong = true;

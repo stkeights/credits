@@ -65,6 +65,24 @@ pub(super) fn load(dir: &Path, st: &mut UiSnapshot) {
 
 /// The person picked every word asked for: remembers it and says so.
 pub(super) fn confirm(ctx: &CommandCtx<'_>) {
+    record(
+        ctx,
+        "Recovery phrase checked: your written copy is right. Keep it offline; it restores this wallet anywhere.",
+    );
+}
+
+/// The person read back every group asked for from their metal plate. A checked plate is a
+/// checked copy of the same secret, so it counts for the checkup too, but it is told as the
+/// plate it is.
+pub(super) fn confirm_plate(ctx: &CommandCtx<'_>) {
+    record(
+        ctx,
+        "Metal plate checked: the groups you read match this wallet. Keep the plate as safe as your words; it restores this wallet anywhere.",
+    );
+}
+
+/// Remembers the check for the wallet now open and shows `done`.
+fn record(ctx: &CommandCtx<'_>, done: &str) {
     if ctx.unlocked_seed.lock().unwrap().is_none() {
         return;
     }
@@ -80,10 +98,32 @@ pub(super) fn confirm(ctx: &CommandCtx<'_>) {
             return;
         }
         st.phrase_checked = true;
-        set_toast(
-            st,
-            "Recovery phrase checked: your written copy is right. Keep it offline; it restores this wallet anywhere.",
-            true,
-        );
+        set_toast(st, done, true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_app::App;
+    use super::super::{UserCommand, guards_test_lock};
+
+    /// The metal plate check counts for the checkup like the written copy, and says it was the
+    /// plate that was checked.
+    #[test]
+    fn a_checked_plate_is_told_as_the_plate() {
+        let _guards = guards_test_lock();
+        let app = App::new("plate-checked");
+        app.run(UserCommand::CreateOrSetupWallet {
+            password: None,
+            recovery_words: None,
+        });
+        let _ = app.toast();
+        assert!(!app.snap().phrase_checked);
+        app.run(UserCommand::ConfirmPlateChecked);
+        let said = app.toast();
+        assert!(said.starts_with("Metal plate checked"), "{said}");
+        assert!(!said.contains("written copy"), "{said}");
+        assert!(app.snap().phrase_checked, "the checkup step is done");
+        app.run(UserCommand::LockWallet);
+    }
 }

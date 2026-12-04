@@ -218,6 +218,8 @@ pub enum UserCommand {
     DismissWalletMove,
     /// The person picked every word of the recovery phrase check correctly.
     ConfirmPhraseChecked,
+    /// The person read back every group of the metal plate check correctly.
+    ConfirmPlateChecked,
     /// Adds a password to the open wallet (`current` is `None` when it has none) or changes it.
     ChangeWalletPassword {
         current: Option<String>,
