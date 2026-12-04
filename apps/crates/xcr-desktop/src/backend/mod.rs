@@ -67,6 +67,8 @@ pub mod presigned_later;
 pub mod shield;
 /// Silent SOS: the duress PIN owner's guardians, and the guardian's side (Security and recovery).
 pub mod sos;
+/// The tax report: a year's payments with prices, cost and gains (Activity, Tax report).
+pub mod tax;
 pub mod together;
 /// Limited keys that may only trade, inside a price band (Pay, More ways to pay).
 pub mod trade_keys;

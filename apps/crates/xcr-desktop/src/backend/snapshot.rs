@@ -177,6 +177,8 @@ pub struct UiSnapshot {
     pub metered: metered::MeteredView,
     /// Pay, More ways to pay: limited keys that may only trade.
     pub trade_keys: trade_keys::TradeKeysView,
+    /// The tax report for the year being looked at. Cleared on lock.
+    pub tax: super::tax::TaxView,
     /// Pay, pre-signed sends: dated ones being prepared, signed or sent.
     pub presigned_later: presigned_later::LaterView,
     /// Family Pockets, as parent and as child (`family_tab`).
@@ -265,6 +267,7 @@ impl Default for UiSnapshot {
             cash_links: Default::default(),
             metered: Default::default(),
             trade_keys: Default::default(),
+            tax: Default::default(),
             presigned_later: Default::default(),
             family: Default::default(),
             guardian: Default::default(),

@@ -106,12 +106,11 @@ pub fn fetch_exchange_network_data_pooled(
         price_feeds = raw_feeds
             .into_iter()
             .map(
-                |(feed_id, median_micros, reporter_count, _ts): PriceFeedWireRecord| {
-                    PriceFeedView {
-                        feed_id,
-                        median_micros,
-                        reporter_count,
-                    }
+                |(feed_id, median_micros, reporter_count, ts): PriceFeedWireRecord| PriceFeedView {
+                    feed_id,
+                    median_micros,
+                    reporter_count,
+                    updated_unix: ts,
                 },
             )
             .collect();

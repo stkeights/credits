@@ -58,7 +58,7 @@ pub(crate) fn record_in_book(
 }
 
 /// The user's Downloads folder, if there is one.
-fn downloads_dir() -> Option<PathBuf> {
+pub(super) fn downloads_dir() -> Option<PathBuf> {
     let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
     let d = PathBuf::from(home).join("Downloads");
     d.is_dir().then_some(d)
@@ -85,10 +85,8 @@ pub(super) fn handle_export_tax_records(cmd: UserCommand, ctx: &CommandCtx<'_>) 
             return;
         };
         let snap = read_state(state);
-        let entries = with_book(app_dir, snap.pocket_address, snap.active_mode, |b| {
-            b.entries(&seed)
-        });
-        let csv = xcr_sdk::tax_csv(&entries, year);
+        // A cash link's reference spends the money, so it never reaches the file.
+        let csv = super::tax::plain_csv(app_dir, state, &seed, year);
         let rows = csv.lines().count().saturating_sub(1);
         let practice = if snap.active_mode == ActiveNetworkMode::PracticeTestnet {
             "practice-"

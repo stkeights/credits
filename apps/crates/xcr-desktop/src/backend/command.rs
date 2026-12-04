@@ -204,6 +204,8 @@ pub enum UserCommand {
     Metered(metered::MeteredCommand),
     /// Limited keys that may only trade inside a price band.
     TradeKeys(trade_keys::TradeKeyCommand),
+    /// The tax report: working it out, the currency and method, prices typed in, saving it.
+    Tax(super::tax::TaxCommand),
     /// Pre-signed sends with a "can be sent from" date, and cancelling a lane.
     PresignedLater(presigned_later::LaterCommand),
     /// Sending with a cancel window, cancelling, and the new-recipient threshold.

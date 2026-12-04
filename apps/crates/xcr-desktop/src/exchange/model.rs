@@ -42,6 +42,8 @@ pub struct PriceFeedView {
     pub feed_id: String,
     pub median_micros: u64,
     pub reporter_count: u32,
+    /// When the newest report arrived, for the tax report's prices.
+    pub updated_unix: u64,
 }
 
 #[derive(Clone, Debug)]

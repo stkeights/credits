@@ -295,6 +295,8 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         st.presigned_later = Default::default();
         // Estate cards are kept in memory only, and never past a lock.
         st.estate = Default::default();
+        // The tax report holds the decrypted history.
+        st.tax = Default::default();
         let ended = crate::safety_tab::end_session(real_app_dir, st);
         if let Some(real) = &ended {
             // The decoy closed: show the real wallet's locked screen and data again.

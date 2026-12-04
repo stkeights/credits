@@ -363,6 +363,23 @@ pub(super) fn poll_network_and_wallet(
     if tick == 1 || tick.is_multiple_of(2) {
         refresh_exchange_snapshot(addr, primary, fallback, state, Some(rpc_pool));
         let seed = seed_here();
+        // The tax report's prices: the reference prices just fetched, beside new payments.
+        if let Some(seed) = &seed {
+            let feeds: Vec<_> = read_state(state)
+                .exchange
+                .price_feeds
+                .iter()
+                .map(|f| {
+                    (
+                        f.feed_id.clone(),
+                        f.median_micros,
+                        f.reporter_count,
+                        f.updated_unix,
+                    )
+                })
+                .collect();
+            super::tax::stamp_new_payments(app_dir, addr, active_mode, seed, &feeds);
+        }
         cancellable::poll(app_dir, state, seed, primary);
         if seed.is_some() && read_state(state).node_online {
             refresh_vault_and_legacy_from_node(
