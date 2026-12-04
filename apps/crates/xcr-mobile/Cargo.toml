@@ -16,12 +16,12 @@ default = []
 desktop-preview = ["dep:arboard", "winit/default"]
 
 [dependencies]
-xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
-xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
-xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
+xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
+xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
 xcr-ui = { path = "../xcr-ui" }
 xcr-multichain = { path = "../xcr-multichain" }
 

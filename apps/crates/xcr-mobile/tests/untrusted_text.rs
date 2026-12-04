@@ -362,12 +362,10 @@ fn look_alike_handles_are_refused() {
     );
 }
 
-/// A remote handle's port is whatever follows the first `:` and should be digits only. Today
-/// `xcr_sdk::recipient::is_remote_handle` checks the host name and accepts anything after it
-/// (`$pay.example.com:@evil.example`, a newline, look-alike letters). The fix belongs in
-/// xcr-core (`crates/xcr-sdk/src/recipient.rs`, `host_ok`); run this once the pin includes it.
+/// A remote handle's port is whatever follows the first `:` and must be digits only:
+/// `xcr_sdk::recipient` refuses anything else after the host name
+/// (`$pay.example.com:@evil.example`, a newline, look-alike letters).
 #[test]
-#[ignore = "needs the xcr-core fix to remote-handle port validation"]
 fn remote_handle_ports_are_digits_only() {
     for bad in [
         "$pay.example.com:@evil.example",
