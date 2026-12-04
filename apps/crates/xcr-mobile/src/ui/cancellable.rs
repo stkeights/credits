@@ -25,6 +25,9 @@ pub struct CancelWindow {
     pub why_on: Option<String>,
     /// The command to send instead, for the chosen window.
     pub make: Box<dyn Fn(u64) -> Command>,
+    /// The scam shield requires a window of at least this long: it can't be switched off or
+    /// made shorter here (core sends it that way whatever is chosen).
+    pub shield_min: Option<u64>,
 }
 
 impl CancelWindow {
@@ -45,17 +48,33 @@ pub fn offer(snap: &Snapshot, to: &Recipient, amount: Amount) -> Option<CancelWi
         return None;
     }
     let view = &snap.cancellable;
-    let enabled = view.window_on_by_default(to.as_str(), amount);
-    let why_on = enabled.then(|| {
+    let mut enabled = view.window_on_by_default(to.as_str(), amount);
+    let mut why_on = enabled.then(|| {
         format!(
             "On because this is your first payment to them, above {}. Change this in Settings.",
             snap.show(view.threshold)
         )
     });
+    let mut window_secs = xcr_cli::cancellable::DEFAULT_WINDOW_SECS;
+    // The scam shield's own window wins: showing a switch that core would overrule would
+    // mislead (Nielsen 1, visibility of system status).
+    let shield_min = super::safety::shield::held(snap, to, amount).map(|(min, why)| {
+        enabled = true;
+        window_secs = window_secs.max(min);
+        let told = match &snap.shield.co_pilot {
+            Some((name, _)) => format!(" {name}, your co-pilot, is told."),
+            None => String::new(),
+        };
+        why_on = Some(format!(
+            "Your scam shield keeps this on because {why}.{told}"
+        ));
+        min
+    });
     let to = to.as_str().to_owned();
     Some(CancelWindow {
         enabled,
-        window_secs: xcr_cli::cancellable::DEFAULT_WINDOW_SECS,
+        window_secs,
+        shield_min,
         why_on,
         make: Box::new(move |window_secs| {
             Command::Cancellable(CancellableCommand::Send {
@@ -78,12 +97,24 @@ pub fn window_choice(ui: &mut Ui, pal: &Palette, w: &mut CancelWindow) {
                     .color(pal.text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::switch(ui, pal, &mut w.enabled, "Let me cancel for a while");
+                if w.shield_min.is_some() {
+                    ui.label(RichText::new("Required").color(pal.text_muted));
+                } else {
+                    widgets::switch(ui, pal, &mut w.enabled, "Let me cancel for a while");
+                }
             });
         });
         if w.enabled {
+            let min = w.shield_min.unwrap_or(0);
+            let mut choices: Vec<u64> = WINDOW_CHOICES_SECS
+                .into_iter()
+                .chain(w.shield_min)
+                .filter(|s| *s >= min)
+                .collect();
+            choices.sort_unstable();
+            choices.dedup();
             ui.horizontal_wrapped(|ui| {
-                for secs in WINDOW_CHOICES_SECS {
+                for secs in choices {
                     if widgets::chip(ui, pal, &short_window(secs), w.window_secs == secs).clicked() {
                         w.window_secs = secs;
                     }

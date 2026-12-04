@@ -2,9 +2,9 @@
 
 //! Sending XCR and tokens, and recording what was sent.
 
+use xcr_cli::co_pilot::{GuardedSend, send_with_shield};
 use xcr_cli::{
-    SafeSendError, SafeSendOutcome, cli_send_to_recipient_with_seed, cli_send_token_with_seed,
-    cli_token_fee_transfer_with_seed,
+    SafeSendError, SafeSendOutcome, cli_send_token_with_seed, cli_token_fee_transfer_with_seed,
 };
 use xcr_sdk::{Recipient, random_salt16};
 use xcr_types::{Amount, Hash32};
@@ -20,29 +20,23 @@ impl Worker {
         self.safety_after_send(seed, to.as_str(), amount);
     }
 
-    /// Sends XCR through [`cli_send_to_recipient_with_seed`], which never falls back to a
-    /// hashed, unspendable address (see `xcr_sdk::recipient`).
+    /// Sends XCR through `cli_send_to_recipient_with_seed`, which never falls back to a
+    /// hashed, unspendable address (see `xcr_sdk::recipient`), behind the scam shield: a
+    /// payment the shield wants cancellable leaves with a cancel window instead.
     pub(super) fn send_xcr(&self, to: &Recipient, amount: Amount, memo: &str) {
         let Some(seed) = self.seed() else { return };
         if !self.spendable_check(amount.saturating_add(fee())) {
             return;
         }
         let shown = read(&self.state).show(amount);
-        match cli_send_to_recipient_with_seed(
-            &seed,
-            to,
-            amount,
-            fee(),
-            memo,
-            now_secs(),
-            self.endpoint(),
-        ) {
-            Ok(SafeSendOutcome::Private { .. }) => {
+        match send_with_shield(&seed, to, amount, fee(), memo, now_secs(), self.endpoint()) {
+            Ok(GuardedSend::Shielded(o)) => self.shield_sent(&seed, to.as_str(), &o),
+            Ok(GuardedSend::Sent(SafeSendOutcome::Private { .. })) => {
                 self.record_sent(&seed, to, amount, memo);
                 self.remember_paid(&seed, to.as_str());
                 self.ok(format!("Sent {shown} privately to {}", short(to.as_str())));
             }
-            Ok(SafeSendOutcome::FreeTransfer { .. }) => {
+            Ok(GuardedSend::Sent(SafeSendOutcome::FreeTransfer { .. })) => {
                 self.record_sent(&seed, to, amount, memo);
                 self.remember_paid(&seed, to.as_str());
                 self.ok(format!("Sent {shown} to {}", short(to.as_str())));

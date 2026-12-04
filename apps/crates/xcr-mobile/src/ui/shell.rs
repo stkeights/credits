@@ -324,13 +324,15 @@ impl MobileApp {
             }
             Some(Route::Family) => {
                 let f = family::show(ui, pal, snap, ctrl, &mut self.family);
+                let w = (self.family.section == family::Section::LookAfter)
+                    .then(|| safety::looked_after(ui, pal, snap, ctrl, &mut self.safety))
+                    .flatten();
                 let g = family::guardian(ui, pal, snap, ctrl, &mut self.family);
-                f.or(g)
+                f.or(w).or(g)
             }
             Some(Route::Security) => {
                 settings::security(ui, pal, snap, ctrl, &mut self.settings, nav);
-                safety::show(ui, pal, snap, ctrl, &mut self.safety);
-                None
+                safety::show(ui, pal, snap, ctrl, &mut self.safety)
             }
             Some(Route::Offline) => offline::show(ui, pal, snap, ctrl, &mut self.offline),
             Some(Route::Merchant) => merchant::show(ui, pal, snap, ctrl, &mut self.merchant),

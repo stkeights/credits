@@ -12,20 +12,25 @@ use egui::Ui;
 use xcr_cli::wallet_safety::SafetyAction;
 
 use super::theme::Palette;
-use super::widgets;
+use super::{Review, widgets};
 use crate::core::controller::safety::SafetyCommand;
 use crate::core::{Command, Controller, Network, Snapshot};
 
 mod alerts;
+/// The co-pilot's side: the people this wallet looks after.
+mod co_pilot;
 mod contacts;
 mod duress;
 mod envelopes;
 mod legacy;
 mod send;
 mod shamir;
+/// The scam shield and the co-pilot, owner's side.
+pub(super) mod shield;
 mod vault;
 
 use alerts::alerts;
+pub use co_pilot::looked_after;
 use contacts::contacts;
 use duress::duress;
 use envelopes::envelopes;
@@ -49,6 +54,8 @@ pub enum Section {
     Vault,
     Legacy,
     Shamir,
+    /// The scam shield and the co-pilot.
+    Shield,
 }
 
 /// Which input a Paste button in Safeguards fills.
@@ -57,6 +64,18 @@ pub enum PasteField {
     VaultDestination,
     LegacySpecs,
     ShamirShares,
+    /// Shield: the co-pilot's private address or @handle.
+    CoPilotTo,
+    /// Shield: the co-pilot's code, to register on the network.
+    CoPilotCode,
+    /// Shield: a recipient to trust.
+    TrustAddress,
+    /// Co-pilot side: who to look after.
+    WardWho,
+    /// Co-pilot side: their private address.
+    WardPrivate,
+    /// Co-pilot side: a cancel code they sent.
+    UndoCode,
 }
 
 pub struct State {
@@ -92,6 +111,8 @@ pub struct State {
     shamir_words_index: Option<u8>,
     shamir_combine_input: String,
     shamir_show_recovered_words: bool,
+    // The scam shield and the co-pilot:
+    shield: shield::Form,
 }
 
 impl Default for State {
@@ -126,6 +147,7 @@ impl Default for State {
             shamir_words_index: None,
             shamir_combine_input: String::new(),
             shamir_show_recovered_words: false,
+            shield: shield::Form::default(),
         }
     }
 }
@@ -151,6 +173,12 @@ impl State {
                     self.shamir_combine_input.push_str(&trimmed);
                 }
             }
+            PasteField::CoPilotTo => self.shield.co_pilot_to = trimmed,
+            PasteField::CoPilotCode => self.shield.co_pilot_code = trimmed,
+            PasteField::TrustAddress => self.shield.trust_address = trimmed,
+            PasteField::WardWho => self.shield.ward_who = trimmed,
+            PasteField::WardPrivate => self.shield.ward_private = trimmed,
+            PasteField::UndoCode => self.shield.cancel_code = trimmed,
         }
     }
 }
@@ -163,10 +191,16 @@ fn mainnet(snap: &Snapshot) -> bool {
     snap.network == Network::Mainnet
 }
 
-/// The Safeguards screen.
-pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mut State) {
+/// The Safeguards screen, and the review of anything in it that signs.
+pub fn show(
+    ui: &mut Ui,
+    pal: &Palette,
+    snap: &Snapshot,
+    ctrl: &Controller,
+    st: &mut State,
+) -> Option<Review> {
     if !snap.ready() {
-        return;
+        return None;
     }
     if matches!(st.section, Section::Vault | Section::Legacy) {
         let due = st
@@ -184,6 +218,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: 
 
     ui.horizontal_wrapped(|ui| {
         for (sec, label) in [
+            (Section::Shield, "Shield"),
             (Section::Vault, "Vault"),
             (Section::Legacy, "Legacy"),
             (Section::Shamir, "Shamir"),
@@ -197,6 +232,9 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: 
             }
         }
     });
+    if st.section == Section::Shield {
+        return shield::shield(ui, pal, snap, ctrl, st);
+    }
     match st.section {
         Section::Alerts => alerts(ui, pal, snap, ctrl),
         Section::Contacts => contacts(ui, pal, snap, ctrl, st),
@@ -205,7 +243,9 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: 
         Section::Vault => safety_vault(ui, pal, snap, ctrl, st),
         Section::Legacy => legacy_split(ui, pal, snap, ctrl, st),
         Section::Shamir => shamir_backup(ui, pal, snap, ctrl, st),
+        Section::Shield => {}
     }
+    None
 }
 
 #[cfg(test)]

@@ -86,6 +86,9 @@ const INTRODUCE_EVERY_TICKS: u64 = 150;
 /// About every half minute, the balance is checked against a second node.
 const CHECK_EVERY_TICKS: u64 = 8;
 
+/// About every half minute, a co-pilot's wallet looks for payments to watch.
+const GUARD_EVERY_TICKS: u64 = 8;
+
 impl Poller {
     pub(super) fn run(self, poke: mpsc::Receiver<()>) {
         let mut pool: Option<RpcPool> = None;
@@ -151,6 +154,9 @@ impl Poller {
             }
             if tick.is_multiple_of(4) {
                 self.sweep_incoming(p, &mut not_mine);
+            }
+            if tick.is_multiple_of(GUARD_EVERY_TICKS) {
+                self.poll_guards(p);
             }
             (self.repaint)();
         }
@@ -261,6 +267,14 @@ impl Poller {
         }
     }
 
+    /// The co-pilot's pass (`safety/shield.rs`), after the sweep so its notes are on file.
+    fn poll_guards(&self, p: &mut RpcPool) {
+        let Some(seed) = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes()) else {
+            return;
+        };
+        safety::shield::poll(&self.state, &self.paths.data(), &seed, p.endpoint());
+    }
+
     /// Finds and claims incoming private (stealth) payments.
     fn sweep_incoming(&self, p: &mut RpcPool, not_mine: &mut HashSet<Address>) {
         let Some(seed) = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes()) else {
@@ -269,6 +283,18 @@ impl Poller {
         if let Ok((_, matches)) =
             cli_scan_and_claim_stealth_v2_with_seed(&seed, p.endpoint(), true, Some(not_mine))
         {
+            // A co-pilot's or a guardian's message rides on a payment of a few bits: kept for
+            // the passes that read them, and not shown as money someone sent.
+            let st = read(&self.state);
+            let stub = safety::shield::notes_stub(&self.paths.data(), &st.address, st.network);
+            let is_note = |memo: &Option<String>| {
+                memo.as_deref()
+                    .is_some_and(safety::shield::is_protocol_note)
+            };
+            for m in matches.iter().filter(|m| m.2 && is_note(&m.4)) {
+                safety::shield::keep_note(&stub, &seed, m.4.as_deref().unwrap_or(""));
+            }
+            let matches: Vec<_> = matches.into_iter().filter(|m| !is_note(&m.4)).collect();
             for (_, amount, _, _, memo) in matches.iter().filter(|m| m.2) {
                 self.books.current(&self.paths.data(), &self.state, |b| {
                     b.record(

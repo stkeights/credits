@@ -56,6 +56,9 @@ impl Worker {
                 self.combine_shamir_shares(&raw_shares)
             }
             SafetyCommand::ClearShamir => self.clear_shamir(),
+
+            // The scam shield and the co-pilot (`shield.rs`).
+            SafetyCommand::Shield(c) => self.handle_shield(c),
         }
     }
 }

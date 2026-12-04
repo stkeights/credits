@@ -215,6 +215,15 @@ fn send_xcr(
         .and_then(|p| p.as_ref().ok())
         .map(|p| p.recipient.clone());
 
+    // The scam shield would refuse this payment (a private address can't take its cancel
+    // window): say so before the review, not after (Nielsen 5, error prevention).
+    let shield_blocks = recipient
+        .as_ref()
+        .zip(amount)
+        .and_then(|(to, a)| super::safety::shield::blocks(snap, to, a));
+    if let Some(why) = &shield_blocks {
+        widgets::error(ui, pal, why);
+    }
     // The button says what's missing instead of just greying out.
     let (label, can) = if st.to.trim().is_empty() {
         ("Enter a recipient", false)
@@ -228,6 +237,8 @@ fn send_xcr(
         ("Not enough XCR", false)
     } else if st.memo.len() > 64 {
         ("Shorten the note", false)
+    } else if shield_blocks.is_some() {
+        ("Ask for their @handle", false)
     } else if snap.busy.is_some() {
         ("Please wait…", false)
     } else {

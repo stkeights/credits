@@ -249,3 +249,33 @@ fn foreground_lifecycle_and_shamir_legacy_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_shields_refusal_is_said_in_the_apps_words() {
+    use xcr_cli::co_pilot::{ShieldTo, gate, register_shield_store, set_shield};
+    use xcr_sdk::co_pilot::ShieldPolicy;
+    let dir = std::env::temp_dir().join(format!("xcr-mobile-shield-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let seed = [0x7e; 32];
+    let book = dir.join("shield.dat");
+    register_shield_store(&seed, book.clone());
+    let on = ShieldPolicy {
+        enabled: true,
+        threshold: Amount::from_credits(10).unwrap(),
+        window_secs: 4 * 3_600,
+    };
+    set_shield(&book, &seed, on).unwrap();
+    let why = gate(
+        &seed,
+        &ShieldTo::nobody(),
+        Amount::from_credits(20).unwrap(),
+    )
+    .unwrap_err()
+    .to_string();
+    let plain = super::shield::plain_refusal(&why).expect("recognised");
+    assert!(plain.starts_with("Your scam shield stopped this payment: it names no recipient"));
+    assert!(!plain.contains("xcr-cli"), "{plain}");
+    assert!(super::shield::plain_refusal("Couldn't reach the network.").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

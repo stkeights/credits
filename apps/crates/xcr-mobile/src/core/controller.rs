@@ -182,11 +182,14 @@ impl Controller {
                 .name("xcr-commands".into())
                 .spawn(move || {
                     w.sync_external();
+                    w.sync_guards();
                     while let Ok(cmd) = cmd_rx.recv() {
                         w.run(cmd);
                         // Unlocking, locking, switching network and the decoy wallet all
                         // change which keys the other-chain engine may hold.
                         w.sync_external();
+                        // And which wallet core's scam shield checks payments for.
+                        w.sync_guards();
                         w.repaint();
                     }
                 })
@@ -338,6 +341,9 @@ impl Worker {
     }
 
     fn fail(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        // Core's refusal by the scam shield, in the app's words.
+        let msg = safety::shield::plain_refusal(&msg).unwrap_or(msg);
         mutate(&self.state, |st| toast(st, msg, false));
     }
 

@@ -86,6 +86,8 @@ const PREFIXES: &[&str] = &[
     "solana:",
     "xrpl:",
     "ripple:",
+    "xcrundo1_",
+    "xcrcopilot1_",
     "lightning:",
     "lnbc",
     "https://",
@@ -647,6 +649,14 @@ fn every_scannable_code_reader_survives_hostile_text() {
             reader(xcr_sdk::MeterReading::from_uri),
         ),
         ("metered_check_id_of", reader(xcr_cli::metered_check_id_of)),
+        (
+            "UndoCode::parse",
+            reader(|t| xcr_sdk::co_pilot::UndoCode::parse(t).map(|c| c.verify())),
+        ),
+        (
+            "parse_copilot_key_code",
+            reader(xcr_sdk::cancel_copilot::parse_copilot_key_code),
+        ),
     ];
     for (name, read) in &readers {
         never_panics(name, &inputs, read);

@@ -35,6 +35,8 @@ pub enum Section {
     Children,
     /// This wallet's own pocket from a parent.
     Mine,
+    /// People this wallet looks after as their co-pilot (`safety::looked_after`).
+    LookAfter,
 }
 
 /// Which field a Paste button fills.
@@ -246,11 +248,14 @@ pub fn show(
         &[
             (Section::Children, "My children"),
             (Section::Mine, "My pocket"),
+            (Section::LookAfter, "I look after"),
         ],
     );
     match st.section {
         Section::Children => children(ui, pal, snap, ctrl, st),
         Section::Mine => mine(ui, pal, snap, ctrl, st),
+        // Drawn by the shell from `safety::looked_after`, whose state it holds.
+        Section::LookAfter => None,
     }
 }
 

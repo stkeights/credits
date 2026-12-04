@@ -20,6 +20,8 @@ mod duress;
 mod legacy;
 /// Guardian Shares: splitting the seed and combining shares.
 mod shamir;
+/// The scam shield, the co-pilot and the people this wallet looks after.
+pub mod shield;
 /// Safety Vault transactions and the vault / Legacy sync.
 mod vault;
 /// The snapshot's view of the open wallet: network-scoped state, notebook, decoy session.
@@ -98,6 +100,8 @@ pub enum SafetyCommand {
     },
     /// Clears generated or reconstructed Shamir share material from memory.
     ClearShamir,
+    /// The scam shield and the co-pilot.
+    Shield(shield::ShieldCommand),
 }
 
 impl SafetyCommand {
@@ -111,6 +115,7 @@ impl SafetyCommand {
             Self::HeartbeatPing => Some("Checking in…"),
             Self::CancelLegacyClaim => Some("Cancelling Legacy claim…"),
             Self::CheckFinalizedLegacyGifts => Some("Checking finalized Legacy gifts…"),
+            Self::Shield(c) => c.busy_label(),
             _ => None,
         }
     }

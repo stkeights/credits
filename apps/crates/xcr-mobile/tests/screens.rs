@@ -100,6 +100,12 @@ const DEEPER: &[(&str, Setup)] = &[
     ("security-shamir", |a| {
         a.open_safeguards(SafeguardsSection::Shamir)
     }),
+    ("security-shield", |a| {
+        a.open_safeguards(SafeguardsSection::Shield)
+    }),
+    ("family-look-after", |a| {
+        a.open_family(FamilySection::LookAfter)
+    }),
     ("offline", |a| a.open_offline(OfflineSection::Pay)),
     ("offline-get-paid", |a| {
         a.open_offline(OfflineSection::GetPaid)

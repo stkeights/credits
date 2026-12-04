@@ -267,6 +267,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         cash_links: demo_cash_links(me),
         metered: demo_metered(me),
         trade_keys: demo_trade_keys(me),
+        shield: demo_shield(me, &seed),
         ..Snapshot::default()
     }
 }
@@ -627,6 +628,77 @@ fn demo_cancellable(me: Address) -> xcr_cli::cancellable::CancellableView {
             pending(2, me, shop, xcr(420, 0), 3 * 3_600 + 12 * 60),
         ],
         ..CancellableView::default()
+    }
+}
+
+/// The scam shield on, Maya as co-pilot (registered on the network too), one held payment she
+/// asked to cancel, and Dad, whom this wallet looks after, making a payment that can still be
+/// cancelled.
+fn demo_shield(
+    me: Address,
+    seed: &[u8; 32],
+) -> crate::core::controller::safety::shield::ShieldView {
+    use crate::core::controller::safety::shield::{
+        Registered, ShieldView, ShieldedRow, WardRow, WatchedRow,
+    };
+    use xcr_cli::co_pilot::WatchedStatus;
+    use xcr_sdk::co_pilot::{KnownParty, ShieldPolicy};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let maya = [0x4d; 32];
+    let dad = xcr_sdk::pocket_keypair(&[0x44; 32]).address();
+    let known = |address: &str, name: Option<&str>| KnownParty {
+        address: address.into(),
+        name: name.map(Into::into),
+        since_unix: now - 30 * 86_400,
+    };
+    let trusted = vec![known("@landlord.xcr", Some("Landlord"))];
+    let mut all = trusted.clone();
+    all.extend([known("@shop", None), known("@maya", None)]);
+    ShieldView {
+        owner: me,
+        loaded: true,
+        policy: ShieldPolicy {
+            enabled: true,
+            threshold: xcr(100, 0),
+            window_secs: 4 * 3_600,
+        },
+        co_pilot: Some((
+            "Maya".into(),
+            xcr_sdk::stealth_keypair(&maya).meta_address().to_uri(),
+        )),
+        trusted,
+        known: std::sync::Arc::new(all),
+        sends: vec![ShieldedRow {
+            send_id: Hash32([0x21; 32]),
+            to: "@quick-refund".into(),
+            amount: xcr(900, 0),
+            cancel_until_unix: now + 3 * 3_600,
+            told: true,
+            asked: true,
+            cancelled: false,
+        }],
+        registered: Registered::Code(xcr_cli::copilot_chain::my_copilot_key_code(&maya)),
+        register_delay_secs: 86_400,
+        my_code: xcr_cli::copilot_chain::my_copilot_key_code(seed),
+        wards: vec![WardRow {
+            name: "Dad".into(),
+            address: dad,
+        }],
+        watched: vec![WatchedRow {
+            send_id: Hash32([0x22; 32]),
+            from: Some("Dad".into()),
+            to: Some(Address::from_bytes([0x77; 32])),
+            amount: xcr(2_500, 0),
+            status: WatchedStatus::CanBeUndone {
+                secs_left: 2 * 3_600 + 40 * 60,
+            },
+            asked: false,
+            whole: true,
+        }],
+        window_limits: (600, 86_400),
+        ..ShieldView::default()
     }
 }
 
