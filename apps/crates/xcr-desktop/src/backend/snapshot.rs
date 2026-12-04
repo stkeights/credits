@@ -167,6 +167,8 @@ pub struct UiSnapshot {
     pub offline: xcr_cli::offline::OfflineView,
     /// Payments waiting for a connection: this wallet's and codes passed on for others.
     pub outbox: crate::outbox::OutboxView,
+    /// Use this computer from your phone: the node's port, its code, and the phone it earns for.
+    pub home_node: super::home_node::HomeNodeView,
     /// The Together tab: group pledges, polls, burn receipts and held payments.
     pub together: xcr_cli::community::CommunitySnapshot,
     /// Together, "Split costs": this wallet's groups, balances and the code to pass on.
@@ -264,6 +266,7 @@ impl Default for UiSnapshot {
             payments: Default::default(),
             offline: Default::default(),
             outbox: Default::default(),
+            home_node: Default::default(),
             together: Default::default(),
             group_tabs: Default::default(),
             milestones: Default::default(),

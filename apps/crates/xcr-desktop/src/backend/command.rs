@@ -226,6 +226,9 @@ pub enum UserCommand {
     /// The outbox (`outbox_tab`): keeping someone's code to pass on, sending what waits, Try
     /// again, Remove.
     Outbox(super::outbox::OutboxCommand),
+    /// Use this computer from your phone (`phone_link_tab`): the node's port, and rewards to a
+    /// phone's wallet after the person agreed on the card.
+    HomeNode(super::home_node::HomeNodeCommand),
     /// Family Pockets (`family_tab`). Actions that sign arrive only after the review dialog.
     Family(xcr_cli::family::FamilyAction),
     /// The vault guardian key (`family_tab`).

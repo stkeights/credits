@@ -55,6 +55,9 @@ pub mod estate;
 pub mod external;
 /// Splitting shared costs with friends (Together, "Split costs").
 pub mod group_tabs;
+/// Use this computer from your phone: the node's fixed port, the code a phone reads, and
+/// rewards to a phone's wallet (Node).
+pub mod home_node;
 /// Metered cheques: pay as a meter reading comes in, up to a cap (Pay, More ways to pay).
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together).

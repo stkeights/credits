@@ -81,7 +81,15 @@ pub(super) fn put_back(
     let now = running_rewards();
     for (i, slot) in [t_port, m_port].into_iter().enumerate() {
         let is_mainnet = i == 1;
-        let start = match node_step(saved.nodes[i], now[i]) {
+        let mut step = node_step(saved.nodes[i], now[i]);
+        // The decoy moved the node to another port (`home_node`): back to the real wallet's,
+        // where its phone looks for it.
+        if let (NodeStep::Keep, Some(k)) = (step, saved.nodes[i])
+            && super::home_node::moved_off_fixed_port(real_app_dir, is_mainnet)
+        {
+            step = NodeStep::Restart(k);
+        }
+        let start = match step {
             NodeStep::Keep => continue,
             NodeStep::Stop => {
                 stop_node_if_running(slot);
