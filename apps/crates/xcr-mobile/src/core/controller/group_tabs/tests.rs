@@ -66,7 +66,7 @@ impl Phone {
     }
 
     fn import(&self, text: &str) {
-        let results = import_codes(&self.book, &self.seed, text, false).unwrap();
+        let results = import_codes(&self.book, &self.seed, text, false, None).unwrap();
         assert!(results.iter().all(Result::is_ok), "{results:?}");
     }
 }
@@ -134,15 +134,15 @@ fn each_phone_shows_the_same_tab_and_agreeing_signs_one_entry() {
     );
 
     // Agreeing signs that entry only, and gives the short code to send back.
-    let from_sam = agree_to(&sam.book, &sam.seed, &group.id, &waiting.id).unwrap();
+    let from_sam = agree_to(&sam.book, &sam.seed, &group.id, &waiting.id, None).unwrap();
     assert_eq!(from_sam.title, "Send this back to Maya");
     assert!(Countersignature::from_code(&from_sam.text).is_ok());
     assert!(!from_sam.qr_parts.is_empty());
     assert_eq!(
-        agree_to(&sam.book, &sam.seed, &group.id, &waiting.id).unwrap_err(),
+        agree_to(&sam.book, &sam.seed, &group.id, &waiting.id, None).unwrap_err(),
         "That entry isn't waiting for you."
     );
-    let from_jon = agree_to(&jon.book, &jon.seed, &group.id, &waiting.id).unwrap();
+    let from_jon = agree_to(&jon.book, &jon.seed, &group.id, &waiting.id, None).unwrap();
     for phone in [&sam, &maya, &jon] {
         phone.import(&format!("{}\n{}", from_sam.text, from_jon.text));
     }
@@ -160,7 +160,7 @@ fn each_phone_shows_the_same_tab_and_agreeing_signs_one_entry() {
     .unwrap();
     sam.import(&taxi.to_code());
     let pending = build(&sam.book, &sam.seed).tab(&group.id).unwrap().pending[0].id;
-    agree_to(&sam.book, &sam.seed, &group.id, &pending).unwrap();
+    agree_to(&sam.book, &sam.seed, &group.id, &pending, None).unwrap();
 
     // Everyone exchanges everything; all three screens agree.
     let exports: Vec<String> = [&sam, &maya, &jon]

@@ -312,8 +312,8 @@ fn card(view: &TabView, history: Vec<String>) -> TabCard {
         .iter()
         .map(|p| {
             let e = &p.entry.expense;
-            let payment = match e.kind {
-                ExpenseKind::Settlement { bundle_id } => Some(bundle_id),
+            let payment = match &e.kind {
+                ExpenseKind::Settlement { bundle_id, .. } => Some(*bundle_id),
                 ExpenseKind::Expense => None,
             };
             PendingRow {

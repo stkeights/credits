@@ -136,18 +136,21 @@ pub(super) fn payment_of(
     entry: &Hash32,
 ) -> Option<Hash32> {
     let loaded = GroupTabBook::load(book, seed).ok()?;
-    match loaded.tab(group)?.entry(entry)?.expense.kind {
-        ExpenseKind::Settlement { bundle_id } => Some(bundle_id),
+    match &loaded.tab(group)?.entry(entry)?.expense.kind {
+        ExpenseKind::Settlement { bundle_id, .. } => Some(*bundle_id),
         ExpenseKind::Expense => None,
     }
 }
 
-/// Countersigns one entry that waits for this wallet, and returns the code to send back.
+/// Countersigns one entry that waits for this wallet, and returns the code to send back. A
+/// payment to this wallet is signed only once `node` finds it on the network (core checks that
+/// its Bundle pays this wallet what the entry says); without a node it is not signed.
 pub fn agree_to(
     book: &std::path::Path,
     seed: &[u8; 32],
     group: &Hash32,
     entry: &Hash32,
+    node: Option<std::net::SocketAddr>,
 ) -> Result<ShareCode, String> {
     let io = |e: std::io::Error| plain_refusal(&e);
     let loaded = GroupTabBook::load(book, seed).map_err(io)?;
@@ -162,14 +165,27 @@ pub fn agree_to(
         .cloned()
         .unwrap_or_else(|| found.expense.payer.short_hex());
     // Core signs every entry in the text that waits for this wallet: this text holds one.
-    let results = import_codes(book, seed, &found.to_code(), true).map_err(io)?;
+    let results = import_codes(book, seed, &found.to_code(), true, node).map_err(io)?;
+    let mut awaiting_payment = false;
     let signed = results.into_iter().find_map(|r| match r {
         Ok(Imported::Entry {
             countersignature: Some(c),
             ..
         }) => Some(c),
+        Ok(Imported::Entry {
+            awaiting_payment: true,
+            ..
+        }) => {
+            awaiting_payment = true;
+            None
+        }
         _ => None,
     });
+    if awaiting_payment {
+        return Err(String::from(
+            "That payment hasn't reached the network yet, so there's nothing to confirm. Try again later.",
+        ));
+    }
     let c = signed.ok_or("This phone couldn't sign that entry.")?;
     Ok(ShareCode::new(
         format!("Send this back to {payer}"),

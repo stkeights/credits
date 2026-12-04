@@ -274,7 +274,8 @@ impl Worker {
             }
 
             GroupTabCommand::Import(text) => {
-                match import_codes(&book, &seed, &text, false) {
+                // Nothing is signed on import, so no node is asked about payments.
+                match import_codes(&book, &seed, &text, false, None) {
                     Ok(results) => {
                         let after = GroupTabBook::load(&book, &seed).unwrap_or_default();
                         let lines: Vec<ImportLine> =
@@ -311,7 +312,7 @@ impl Worker {
                         Err(e) => return self.fail(network_error(&e)),
                     }
                 }
-                match agree_to(&book, &seed, &group, &entry) {
+                match agree_to(&book, &seed, &group, &entry, Some(self.endpoint())) {
                     Ok(share) => {
                         self.share(Some(share));
                         self.ok("Signed. Send the code back so everyone's phone knows.");
