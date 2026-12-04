@@ -83,7 +83,7 @@ fn with_receipt() -> Snapshot {
 fn a_shop_sees_travel_rule_details_and_refunds_through_the_review() {
     let mut h = harness(with_receipt(), MerchantScreen::Receipts);
     assert!(
-        h.query_by_label("Travel rule: Alice Citizen to Example Exchange")
+        h.query_by_label("Sender: Alice Citizen to Example Exchange")
             .is_some()
     );
     h.get_by_label("Refund").click();

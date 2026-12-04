@@ -218,8 +218,8 @@ fn pay(
         ui,
         pal,
         "Your wallet hands the shop or exchange an encrypted receipt, never on chain. It can \
-         carry a one-time return address for refunds, and the travel-rule details exchanges \
-         must collect.",
+         carry a one-time return address for refunds, and the sender details exchanges must \
+         record about who sends them money (the travel rule).",
     );
     if !snap.merchant.receipt_code.is_empty() {
         widgets::callout(
@@ -287,7 +287,7 @@ fn pay(
     widgets::switch_row(
         ui,
         pal,
-        "Travel-rule details",
+        "Add my sender details",
         if must {
             "This exchange asks for them"
         } else {
@@ -528,7 +528,7 @@ fn receipt_row(
         if !r.travel_rule.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("Travel rule: {}", r.travel_rule))
+                    RichText::new(format!("Sender: {}", r.travel_rule))
                         .size(SUBHEAD)
                         .color(pal.text),
                 );
