@@ -205,3 +205,6 @@ mod reach_tests;
 
 #[cfg(test)]
 mod pay_link_tests;
+
+#[cfg(test)]
+mod offline_tests;

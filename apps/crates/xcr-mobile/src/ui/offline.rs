@@ -91,6 +91,8 @@ pub struct State {
     relay_to: String,
     relay_amount: String,
     pass_on: String,
+    /// The code whose text messages were copied, until the person says they sent them all.
+    sms_copied: Option<Hash32>,
     qr: Vec<(String, QrCode)>,
     receive_qr: Option<(String, QrCode)>,
     last_refresh: Option<(Instant, Network)>,
@@ -116,6 +118,7 @@ impl Default for State {
             relay_to: String::new(),
             relay_amount: String::new(),
             pass_on: String::new(),
+            sms_copied: None,
             qr: Vec::new(),
             receive_qr: None,
             last_refresh: None,
@@ -665,25 +668,11 @@ fn send_later(
             // Say the cost of the text route up front, in numbers (no hidden costs): a signed
             // payment is about 5.5 KB, which is dozens of messages.
             widgets::note(ui, pal, &sms_count_text(code.sms_parts.len()));
-            ui.horizontal(|ui| {
-                if widgets::pill(ui, pal, "Copy code").clicked() {
-                    ui.ctx().copy_text(code.text.clone());
-                }
-                if widgets::pill(
-                    ui,
-                    pal,
-                    &format!("Copy {} text messages", code.sms_parts.len()),
-                )
-                .clicked()
-                {
-                    ui.ctx().copy_text(code.sms_parts.join("\n"));
-                    ctrl.send(Command::Offline(OfflineAction::MarkHandedOver {
-                        tx_id: code.id,
-                        via: "text message".into(),
-                    }));
-                }
-            });
+            if let Some(action) = text_messages(ui, pal, &mut st.sms_copied, code) {
+                ctrl.send(Command::Offline(action));
+            }
             if widgets::primary(ui, pal, "Done", true).clicked() {
+                st.sms_copied = None;
                 ctrl.send(Command::Offline(OfflineAction::DismissRelayCode));
             }
         });
@@ -802,6 +791,63 @@ fn send_later(
         }
     });
     review
+}
+
+/// The copy buttons of a payment code, and the step after copying its text messages. Copying
+/// isn't sending: the payment is noted as handed over by text only when the person says every
+/// message went, so the Outbox never says "Sent" for messages still sitting in the clipboard
+/// (no false feedback, Nielsen 1). Returns the action to send, if any.
+pub(super) fn text_messages(
+    ui: &mut Ui,
+    pal: &Palette,
+    copied: &mut Option<Hash32>,
+    code: &ShowCode,
+) -> Option<OfflineAction> {
+    let n = code.sms_parts.len();
+    ui.horizontal(|ui| {
+        if widgets::pill(ui, pal, "Copy code").clicked() {
+            ui.ctx().copy_text(code.text.clone());
+        }
+        // A code too long for text messages doesn't offer them (error prevention, Nielsen 5).
+        let copy = if n == 1 {
+            String::from("Copy the text message")
+        } else {
+            format!("Copy {n} text messages")
+        };
+        if n > 0 && widgets::pill(ui, pal, &copy).clicked() {
+            ui.ctx().copy_text(code.sms_parts.join("\n"));
+            *copied = Some(code.id);
+        }
+    });
+    if *copied != Some(code.id) {
+        return None;
+    }
+    let (all, sent) = if n == 1 {
+        (String::from("the message"), String::from("I've sent it"))
+    } else {
+        (format!("all {n} messages"), format!("I've sent all {n}"))
+    };
+    widgets::note(
+        ui,
+        pal,
+        &format!(
+            "Copied. Send {all} to the gateway's number from your phone, then tell the app. Until then it keeps waiting here."
+        ),
+    );
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if widgets::pill(ui, pal, &sent).clicked() {
+            *copied = None;
+            action = Some(OfflineAction::MarkHandedOver {
+                tx_id: code.id,
+                via: "text message".into(),
+            });
+        }
+        if widgets::pill(ui, pal, "Not yet").clicked() {
+            *copied = None;
+        }
+    });
+    action
 }
 
 fn cancel_review(snap: &Snapshot, tx_id: Hash32, amount: Amount) -> Review {

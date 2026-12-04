@@ -129,3 +129,26 @@ fn waiting_payments_are_listed_with_their_status() {
     );
     assert!(h.query_by_label("Send it now").is_some());
 }
+
+#[test]
+fn copying_a_payments_text_messages_asks_before_calling_it_sent() {
+    let mut snap = demo_snapshot(Appearance::Light);
+    snap.offline.relay_code = Some(ShowCode {
+        id: Hash32([5; 32]),
+        to: Address::from_bytes([0x7c; 32]),
+        amount: Amount::from_credits(3).unwrap(),
+        text: "xcrrelay1_abc".into(),
+        qr_parts: vec!["xcrrelay1_abc".into()],
+        sms_parts: vec!["1/2 a".into(), "2/2 b".into()],
+    });
+    let mut h = harness(snap, OfflineSection::SendLater);
+    h.get_by_label("Copy 2 text messages").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label_contains("Until then it keeps waiting here")
+            .is_some()
+    );
+    h.get_by_label("Not yet").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("I've sent all 2").is_none());
+}
