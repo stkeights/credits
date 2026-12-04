@@ -1,16 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! "Things that need you" on Home (`docs/DESIGN.md` §7), for the features that ask the person
-//! to decide or act: an SOS for a guardian, a co-pilot's request to cancel, a payment by
-//! someone this wallet looks after, a vote to stop a pledge paid in stages, a metered cheque
-//! about to end, a group cost to confirm or a share to settle, and a cash link that expired
-//! unclaimed.
+//! "Things that need you" on Home (`docs/DESIGN.md` §7): everything that asks the person to
+//! decide or act, in one list in one order of urgency. In that order:
+//!
+//! 1. a guardian's SOS (a banner at the very top of Home);
+//! 2. being offline, which everything after it depends on;
+//! 3. a window that closes: a co-pilot's request to cancel, a payment by someone this wallet
+//!    looks after, a Safety Vault withdrawal not yet unlocked;
+//! 4. someone waiting on the person: a cash trade at their step;
+//! 5. a date: a vote to stop a pledge paid in stages, a metered cheque about to end;
+//! 6. the backup of the recovery phrase, not done yet;
+//! 7. whenever suits: a group cost to confirm or a share to settle, a cash link that expired
+//!    unclaimed, a held payment to take back;
+//! 8. news with nothing to decide: money on its way, a vault withdrawal that unlocked, practice
+//!    coins for a new practice wallet.
 //!
 //! Why it looks the way it does:
 //!
-//! - Most urgent first, a few at most (Hick's law; information overload is the first complaint
-//!   about banking apps, Markswebb). A guardian's SOS is a banner at the very top of Home;
-//!   three more show in a card; "See all" lists everything, so nothing is hidden or lost.
+//! - One list, most urgent first, a few at most (Hick's law; information overload is the first
+//!   complaint about banking apps, Markswebb). Before, Home stacked a banner per feature above
+//!   the list in no order, so a reminder could push a closing window off the screen. Now a
+//!   guardian's SOS is the only banner; three more show in a card; "See all" lists everything,
+//!   so nothing is hidden or lost.
 //! - Each prompt is specific (who, how much, until when) and says what doing nothing means, so
 //!   it can be read once and trusted (DESIGN.md §1.8: warnings specific and rare). Deadlines are
 //!   facts in words, never a ticking counter (no countdown pressure).
@@ -19,20 +30,23 @@
 //!   says it can wait.
 //! - Urgency is in words and an icon as well as colour ("Urgent"), never colour alone.
 //!
-//! Every source here is empty in the wallet the duress PIN opens (its folder is a fresh
-//! throwaway one), so it shows nothing there that an ordinary new wallet would not.
+//! In the wallet the duress PIN opens, every source is that wallet's own (its folder is a fresh
+//! throwaway one, and its backup counts as done), so it shows nothing there that an ordinary
+//! wallet would not.
 
 use egui::Ui;
 use xcr_cli::cancellable::time_left_label;
 use xcr_cli::co_pilot::WatchedStatus;
 use xcr_cli::milestone_pledges::MilestoneOutcome;
+use xcr_cli::swaps::FiatStep;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Address, Amount};
 use xcr_ui::{Avatar, Banner, Card, Icon, ListRow, StatusChip, Tone};
 
+use super::home::hours_minutes;
 use super::theme::Palette;
 use super::widgets;
-use super::{FamilySection, Go, Route, SafeguardsSection, TogetherSection, payments};
+use super::{FamilySection, Go, Route, SafeguardsSection, TogetherSection, TradeScreen, payments};
 use crate::core::controller::cash_links::CashLinkCommand;
 use crate::core::controller::group_tabs::GroupTabCommand;
 use crate::core::controller::metered::{ChequeState, MeteredCommand};
@@ -51,25 +65,56 @@ const CHEQUE_ENDING: u64 = 3_600;
 pub enum Urgency {
     /// Someone may be in danger now.
     Now,
+    /// Offline: balances are from the last update and nothing after this reaches the network,
+    /// so it is said before any of it.
+    Offline,
     /// A decision with a window that closes, after which it can't be undone.
     Window,
+    /// Someone is waiting on the person to take their step.
+    Waiting,
     /// A decision with a date.
     Dated,
+    /// Not done yet, and costly if never done: the backup.
+    Setup,
     /// Whenever suits the person.
     Whenever,
+    /// Nothing to decide: worth knowing.
+    News,
+}
+
+/// What tapping a prompt does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Opens where it is done.
+    Open(Go),
+    /// Asks for practice coins, there and then.
+    GetPracticeCoins,
 }
 
 /// One thing that needs the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
     pub urgency: Urgency,
-    /// When it stops mattering, for ordering within the same urgency (0 for none).
+    /// When it stops mattering, for ordering within the same urgency: the soonest first, and
+    /// those without one (0) after those with one.
     pub by_unix: u64,
     pub title: String,
     pub detail: String,
     icon: Icon,
     tone: Tone,
-    pub go: Go,
+    pub act: Act,
+}
+
+impl Prompt {
+    /// Where it goes in the list: by urgency, then the soonest first, then the undated.
+    fn rank(&self) -> (Urgency, u64) {
+        let by = if self.by_unix == 0 {
+            u64::MAX
+        } else {
+            self.by_unix
+        };
+        (self.urgency, by)
+    }
 }
 
 /// Someone else's or a typed name, as one short plain line.
@@ -101,7 +146,22 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
             detail: first_sentence(&what).to_owned(),
             icon: Icon::Alert,
             tone: Tone::Danger,
-            go: Go::Family(FamilySection::LookAfter),
+            act: Act::Open(Go::Family(FamilySection::LookAfter)),
+        });
+    }
+
+    // Offline: say so before anything that needs the network, and point at what still works.
+    if !snap.online {
+        out.push(Prompt {
+            urgency: Urgency::Offline,
+            by_unix: 0,
+            title: String::from("You're offline"),
+            detail: String::from(
+                "Balances are from the last update. You can still pay nearby from your offline allowance.",
+            ),
+            icon: Icon::Offline,
+            tone: Tone::Warning,
+            act: Act::Open(Go::Push(Route::Offline)),
         });
     }
 
@@ -123,7 +183,7 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
             ),
             icon: Icon::Security,
             tone: Tone::Warning,
-            go: Go::Safeguards(SafeguardsSection::Shield),
+            act: Act::Open(Go::Safeguards(SafeguardsSection::Shield)),
         });
     }
 
@@ -143,7 +203,71 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
             ),
             icon: Icon::Held,
             tone: Tone::Warning,
-            go: Go::Family(FamilySection::LookAfter),
+            act: Act::Open(Go::Family(FamilySection::LookAfter)),
+        });
+    }
+
+    // A Safety Vault withdrawal: while it is locked it can still be cancelled, which matters
+    // if the person didn't start it; once unlocked it is news.
+    let now_ms = now.saturating_mul(1000);
+    let mut pending: Vec<_> = snap.vault.pending.iter().collect();
+    pending.sort_by_key(|w| w.unlock_at_ms);
+    for w in pending {
+        let unlock_unix = w.unlock_at_ms / 1000;
+        out.push(if w.unlock_at_ms > now_ms {
+            Prompt {
+                urgency: Urgency::Window,
+                by_unix: unlock_unix,
+                title: format!(
+                    "Vault withdrawal of {} unlocks in {}",
+                    snap.show(w.amount),
+                    hours_minutes((w.unlock_at_ms - now_ms) / 1000)
+                ),
+                detail: String::from("Didn't start it? Cancel it in the Safety Vault before then."),
+                icon: Icon::Vault,
+                tone: Tone::Info,
+                act: Act::Open(Go::Vault),
+            }
+        } else {
+            Prompt {
+                urgency: Urgency::News,
+                by_unix: unlock_unix,
+                title: format!("{} is out of the vault", snap.show(w.amount)),
+                detail: String::from("Its wait in the Safety Vault is over."),
+                icon: Icon::Vault,
+                tone: Tone::Success,
+                act: Act::Open(Go::Vault),
+            }
+        });
+    }
+
+    // Cash trades where the other side waits for my step.
+    let me_addr = snap.address;
+    let cash_waiting = snap
+        .fiat
+        .escrows
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.step_for(&me_addr),
+                FiatStep::BuyerPays | FiatStep::SellerReleases
+            )
+        })
+        .count();
+    if cash_waiting > 0 {
+        out.push(Prompt {
+            urgency: Urgency::Waiting,
+            by_unix: 0,
+            title: match cash_waiting {
+                1 => String::from("A cash trade is waiting for you"),
+                n => format!("{n} cash trades are waiting for you"),
+            },
+            detail: String::from(
+                "Pay the seller, or release the XCR once their money has arrived.",
+            ),
+            icon: Icon::Bank,
+            tone: Tone::Info,
+            act: Act::Open(Go::Trade(TradeScreen::CashTrades)),
         });
     }
 
@@ -179,7 +303,7 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
             ),
             icon: Icon::Pledge,
             tone: Tone::Info,
-            go: Go::Together(TogetherSection::Pledges),
+            act: Act::Open(Go::Together(TogetherSection::Pledges)),
         });
     }
 
@@ -203,9 +327,24 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
                 ),
                 icon: Icon::Timer,
                 tone: Tone::Info,
-                go: Go::Metered(payments::MeterMode::Pay),
+                act: Act::Open(Go::Metered(payments::MeterMode::Pay)),
             });
         }
+    }
+
+    // The recovery phrase, not backed up yet.
+    if !snap.backup_confirmed {
+        out.push(Prompt {
+            urgency: Urgency::Setup,
+            by_unix: 0,
+            title: String::from("Back up your recovery phrase"),
+            detail: String::from(
+                "Without it, nobody can restore this wallet if you lose your phone.",
+            ),
+            icon: Icon::Phrase,
+            tone: Tone::Warning,
+            act: Act::Open(Go::Push(Route::Backup)),
+        });
     }
 
     // Groups: a cost or payment to confirm, and a share I owe.
@@ -223,7 +362,7 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
                 detail: String::from("Check it and agree, so the group's totals count it."),
                 icon: Icon::Together,
                 tone: Tone::Info,
-                go: Go::Together(TogetherSection::Split),
+                act: Act::Open(Go::Together(TogetherSection::Split)),
             });
         }
         if t.my_net_bits < 0 {
@@ -235,7 +374,7 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
                 detail: String::from("Settle up whenever suits you, in one step."),
                 icon: Icon::Together,
                 tone: Tone::Info,
-                go: Go::Together(TogetherSection::Split),
+                act: Act::Open(Go::Together(TogetherSection::Split)),
             });
         }
     }
@@ -266,12 +405,63 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
                 ),
                 icon: Icon::Link,
                 tone: Tone::Info,
-                go: Go::CashLinks(payments::CashMode::Mine),
+                act: Act::Open(Go::CashLinks(payments::CashMode::Mine)),
             });
         }
     }
 
-    out.sort_by_key(|p| (p.urgency, p.by_unix));
+    // Held payments nobody claimed in time.
+    let held: Vec<_> = snap
+        .together
+        .held
+        .iter()
+        .filter(|h| h.can_take_back(now))
+        .collect();
+    if let Some(first) = held.iter().map(|h| h.record.expiry_unix).min() {
+        out.push(Prompt {
+            urgency: Urgency::Whenever,
+            by_unix: first,
+            title: match held.len() {
+                1 => String::from("A held payment to take back"),
+                n => format!("{n} held payments to take back"),
+            },
+            detail: String::from("Nobody claimed it in time, so the money can come back to you."),
+            icon: Icon::Held,
+            tone: Tone::Info,
+            act: Act::Open(Go::Push(Route::Together)),
+        });
+    }
+
+    // Money on its way that the sender can still cancel.
+    let incoming = snap.cancellable.incoming_total();
+    if !incoming.is_zero() {
+        out.push(Prompt {
+            urgency: Urgency::News,
+            by_unix: 0,
+            title: format!("{} on its way to you", snap.show(incoming)),
+            detail: String::from("The sender can still cancel it, so it isn't yours yet."),
+            icon: Icon::Pending,
+            tone: Tone::Info,
+            act: Act::Open(Go::Send),
+        });
+    }
+
+    // A new practice wallet that never got its starter coins can ask again.
+    if snap.network == Network::Testnet && snap.last_sync.is_some() && snap.balance.is_zero() {
+        out.push(Prompt {
+            urgency: Urgency::News,
+            by_unix: 0,
+            title: String::from("Get 25 practice XCR"),
+            detail: String::from(
+                "Free coins for the practice network, to try sending and swapping.",
+            ),
+            icon: Icon::Coins,
+            tone: Tone::Info,
+            act: Act::GetPracticeCoins,
+        });
+    }
+
+    out.sort_by_key(Prompt::rank);
     out
 }
 
@@ -307,12 +497,24 @@ fn row(ui: &mut Ui, pal: &Palette, p: &Prompt) -> bool {
     let theme = widgets::th(ui, pal);
     let mut r = ListRow::new(&p.title)
         .avatar(Avatar::Icon(p.icon, p.tone))
-        .subtitle(&p.detail)
-        .chevron();
+        .subtitle(&p.detail);
+    r = match p.act {
+        // A chevron only where the row opens another screen.
+        Act::Open(_) => r.chevron(),
+        Act::GetPracticeCoins => r.value("Get").value_color(pal.primary),
+    };
     if p.urgency == Urgency::Now {
         r = r.chip(StatusChip::new(Tone::Danger, Icon::Alert, "Urgent"));
     }
     r.show(ui, &theme).clicked()
+}
+
+/// Does what tapping `p` does.
+fn act(p: &Prompt, ctrl: &Controller, nav: &mut Option<Go>) {
+    match p.act {
+        Act::Open(go) => *nav = Some(go),
+        Act::GetPracticeCoins => ctrl.send(Command::GetPracticeCoins),
+    }
 }
 
 /// The card on Home: the most urgent few, and "See all" when there are more.
@@ -333,7 +535,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, nav:
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, p) in rest.iter().take(ON_HOME).enumerate() {
             if ui.push_id(("needs-you", i), |ui| row(ui, pal, p)).inner {
-                *nav = Some(p.go);
+                act(p, ctrl, nav);
             }
         }
         if rest.len() > ON_HOME {
@@ -351,7 +553,13 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, nav:
 
 /// A guardian's SOS, as a banner at the very top of Home, above everything else: the one
 /// prompt that must not wait its turn in a list. Says what the app did and what to do.
-pub fn urgent(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
+pub fn urgent(
+    ui: &mut Ui,
+    pal: &Palette,
+    snap: &Snapshot,
+    ctrl: &Controller,
+    nav: &mut Option<Go>,
+) {
     let theme = widgets::th(ui, pal);
     let all = prompts(snap, now_secs());
     for (i, p) in all.iter().filter(|p| p.urgency == Urgency::Now).enumerate() {
@@ -365,13 +573,13 @@ pub fn urgent(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>)
             })
             .inner;
         if b.action_clicked {
-            *nav = Some(p.go);
+            act(p, ctrl, nav);
         }
     }
 }
 
 /// Everything that needs the person ("See all").
-pub fn all(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
+pub fn all(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, nav: &mut Option<Go>) {
     let theme = widgets::th(ui, pal);
     let all = prompts(snap, now_secs());
     let _ = Card::new().show(ui, &theme, |ui| {
@@ -387,14 +595,14 @@ pub fn all(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
         }
         for (i, p) in all.iter().enumerate() {
             if ui.push_id(("needs-you-all", i), |ui| row(ui, pal, p)).inner {
-                *nav = Some(p.go);
+                act(p, ctrl, nav);
             }
         }
     });
     widgets::note(
         ui,
         pal,
-        "Most urgent first. Held payments to take back, vault withdrawals and cash trades show on Home above this list.",
+        "Most urgent first: a window about to close before a date, a date before whatever can wait, and news last.",
     );
 }
 
@@ -417,12 +625,83 @@ mod tests {
     }
 
     #[test]
-    fn a_new_wallet_has_nothing_that_needs_it() {
+    fn a_wallet_online_and_backed_up_has_nothing_that_needs_it() {
+        let snap = Snapshot {
+            initialized: true,
+            online: true,
+            backup_confirmed: true,
+            ..Snapshot::default()
+        };
+        assert!(prompts(&snap, now_secs()).is_empty());
+    }
+
+    #[test]
+    fn a_new_wallet_offline_says_so_before_asking_for_its_backup() {
         let snap = Snapshot {
             initialized: true,
             ..Snapshot::default()
         };
-        assert!(prompts(&snap, now_secs()).is_empty());
+        let p = prompts(&snap, now_secs());
+        let titles: Vec<&str> = p.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(titles, ["You're offline", "Back up your recovery phrase"]);
+        assert_eq!(p[0].act, Act::Open(Go::Push(Route::Offline)));
+        assert_eq!(p[1].act, Act::Open(Go::Push(Route::Backup)));
+    }
+
+    #[test]
+    fn the_whole_of_home_follows_one_order_of_urgency() {
+        let mut snap = crate::core::demo::demo_snapshot(crate::core::Appearance::Light);
+        let now = now_secs();
+        snap.online = false;
+        snap.backup_confirmed = false;
+        // One withdrawal still locked, one unlocked.
+        let mut done = snap.vault.pending[0].clone();
+        done.unlock_at_ms = (now - 60) * 1000;
+        snap.vault.pending[0].unlock_at_ms = (now + 3 * 3_600) * 1000;
+        snap.vault.pending.push(done);
+        // A held payment nobody claimed.
+        if let Some(h) = snap.together.held.first_mut() {
+            h.record.expiry_unix = now - 60;
+        }
+        let p = prompts(&snap, now);
+        let at = |start: &str| {
+            p.iter()
+                .position(|x| x.title.starts_with(start))
+                .unwrap_or_else(|| panic!("no {start:?} in {p:#?}"))
+        };
+        let order = [
+            at("Mum"),
+            at("You're offline"),
+            at("Maya asks you to cancel"),
+            at("Vault withdrawal of"),
+            at("A cash trade is waiting"),
+            at("Backers want to stop"),
+            at("Back up your recovery phrase"),
+            at("A held payment to take back"),
+            at("You owe"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?} in {p:#?}");
+        // News last: nothing to decide.
+        assert_eq!(p.last().unwrap().urgency, Urgency::News, "{p:#?}");
+        assert!(p.iter().any(|x| x.title.ends_with("is out of the vault")));
+        assert!(p.windows(2).all(|w| w[0].rank() <= w[1].rank()));
+        // Only practice coins act without opening a screen, and only where they apply.
+        assert!(p.iter().all(|x| matches!(x.act, Act::Open(_))));
+    }
+
+    #[test]
+    fn a_new_practice_wallet_can_ask_for_coins_from_the_list() {
+        let snap = Snapshot {
+            initialized: true,
+            online: true,
+            backup_confirmed: true,
+            last_sync: Some(std::time::Instant::now()),
+            ..Snapshot::default()
+        };
+        let p = prompts(&snap, now_secs());
+        assert_eq!(p.len(), 1, "{p:#?}");
+        assert_eq!(p[0].act, Act::GetPracticeCoins);
+        assert_eq!(p[0].urgency, Urgency::News);
     }
 
     #[test]
@@ -451,7 +730,7 @@ mod tests {
         let from = |snap: &Snapshot, s: TogetherSection| {
             prompts(snap, now)
                 .into_iter()
-                .filter(|p| p.go == Go::Together(s))
+                .filter(|p| p.act == Act::Open(Go::Together(s)))
                 .count()
         };
         assert!(from(&snap, TogetherSection::Split) > 0);

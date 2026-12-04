@@ -350,7 +350,7 @@ impl MobileApp {
             }
             Some(Route::Safeguards) => safety::show(ui, pal, snap, ctrl, &mut self.safety),
             Some(Route::NeedsYou) => {
-                needs_you::all(ui, pal, snap, nav);
+                needs_you::all(ui, pal, snap, ctrl, nav);
                 None
             }
             Some(Route::Offline) => offline::show(ui, pal, snap, ctrl, &mut self.offline),

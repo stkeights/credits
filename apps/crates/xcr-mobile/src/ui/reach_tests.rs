@@ -8,6 +8,7 @@ use egui_kittest::kittest::Queryable;
 
 use super::MobileApp;
 use super::nav::{Route, Tab};
+use super::needs_you::Act;
 use super::{FamilySection, PaymentsScreen, SafeguardsSection, TogetherSection};
 use crate::core::demo::demo_snapshot;
 use crate::core::{Appearance, Controller, now_secs};
@@ -95,8 +96,8 @@ fn things_that_need_you_lead_to_where_they_are_done() {
     assert_eq!(h.state().route(), Some(Route::NeedsYou));
     // The guardian's SOS opens "I look after", where the alert and the people guarded are.
     assert_eq!(
-        prompts[0].go,
-        super::Go::Family(FamilySection::LookAfter),
+        prompts[0].act,
+        Act::Open(super::Go::Family(FamilySection::LookAfter)),
         "{:?}",
         prompts[0]
     );
@@ -115,7 +116,10 @@ fn things_that_need_you_lead_to_where_they_are_done() {
         .iter()
         .find(|p| p.title.contains("asks you to cancel"))
         .unwrap();
-    assert_eq!(ask.go, super::Go::Safeguards(SafeguardsSection::Shield));
+    assert_eq!(
+        ask.act,
+        Act::Open(super::Go::Safeguards(SafeguardsSection::Shield))
+    );
 }
 
 #[test]

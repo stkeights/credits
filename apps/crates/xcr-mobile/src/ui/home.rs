@@ -4,18 +4,16 @@
 //! holdings, and recent activity grouped by day.
 
 use egui::{Ui, Vec2};
-use xcr_cli::swaps::FiatStep;
 use xcr_ui::{
-    ActivityKind, ActivityRow, BalanceCard, Banner, Card, Icon, QuickAction, StatusChip,
-    day_header, skeleton_block,
+    ActivityKind, ActivityRow, BalanceCard, Card, Icon, QuickAction, StatusChip, day_header,
+    skeleton_block,
 };
 
 use super::theme::Palette;
 use super::widgets::{self, Leading};
-use super::{Go, Route, TradeScreen, wallet_move};
+use super::{Go, Route, wallet_move};
 use crate::core::{
-    Activity, Command, Controller, Network, Snapshot, format_units, format_xcr_bits, now_secs,
-    xcr_parts,
+    Activity, Command, Controller, Snapshot, format_units, format_xcr_bits, now_secs, xcr_parts,
 };
 
 /// Rows of activity on Home; "See all" opens the rest.
@@ -34,9 +32,10 @@ pub fn show(
     let theme = widgets::th(ui, pal);
     balance(ui, pal, snap, ctrl, can_scan, nav);
     // Someone this wallet guards sent an SOS: before anything else (`needs_you.rs`).
-    super::needs_you::urgent(ui, pal, snap, nav);
-    needs_you(ui, pal, snap, ctrl, nav);
-    // The newer features' prompts, most urgent first, a few at most (`needs_you.rs`).
+    super::needs_you::urgent(ui, pal, snap, ctrl, nav);
+    // A veto being decided now, with its own controls (`safety`).
+    super::safety::live_veto_banner(ui, pal, snap, ctrl);
+    // Everything else that needs the person, in one order of urgency, a few at most.
     super::needs_you::show(ui, pal, snap, ctrl, nav);
     wallet_move::show(ui, pal, snap, ctrl, wm);
 
@@ -158,143 +157,6 @@ fn balance(
             "Swap" => Go::Swap,
             _ => Go::Scan,
         });
-    }
-}
-
-/// Things that need you, most urgent first. Each is specific and has one action.
-fn needs_you(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, nav: &mut Option<Go>) {
-    let theme = widgets::th(ui, pal);
-    super::safety::live_veto_banner(ui, pal, snap, ctrl);
-    // Offline: say so where the money is, and point at paying without a connection.
-    if !snap.online {
-        let b = Banner::warning("You're offline")
-            .icon(Icon::Offline)
-            .message(
-                "Balances are from the last update. You can still pay nearby from your offline \
-                 allowance.",
-            )
-            .action("Pay offline")
-            .show(ui, &theme);
-        if b.action_clicked {
-            *nav = Some(Go::Push(Route::Offline));
-        }
-    }
-    if !snap.backup_confirmed {
-        let b = Banner::warning("Back up your recovery phrase")
-            .message("Without it, nobody can restore this wallet if you lose your phone.")
-            .action("Back up now")
-            .show(ui, &theme);
-        if b.action_clicked {
-            *nav = Some(Go::Push(Route::Backup));
-        }
-    }
-
-    let me = snap.address;
-    let cash_waiting = snap
-        .fiat
-        .escrows
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.step_for(&me),
-                FiatStep::BuyerPays | FiatStep::SellerReleases
-            )
-        })
-        .count();
-    if cash_waiting > 0 {
-        let title = if cash_waiting == 1 {
-            String::from("A cash trade is waiting for you")
-        } else {
-            format!("{cash_waiting} cash trades are waiting for you")
-        };
-        let b = Banner::info(&title)
-            .icon(Icon::Bank)
-            .message("Pay the seller, or release the XCR once their money has arrived.")
-            .action("Open trades")
-            .show(ui, &theme);
-        if b.action_clicked {
-            *nav = Some(Go::Trade(TradeScreen::CashTrades));
-        }
-    }
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    if let Some(w) = snap.vault.pending.iter().min_by_key(|w| w.unlock_at_ms) {
-        let left = w.unlock_at_ms.saturating_sub(now_ms) / 1000;
-        let (title, tone_ready) = if left == 0 {
-            (format!("{} is out of the vault", snap.show(w.amount)), true)
-        } else {
-            (
-                format!(
-                    "Vault withdrawal of {} unlocks in {}",
-                    snap.show(w.amount),
-                    hours_minutes(left)
-                ),
-                false,
-            )
-        };
-        let b = if tone_ready {
-            Banner::new(xcr_ui::Tone::Success, &title)
-        } else {
-            Banner::info(&title).icon(Icon::Vault)
-        };
-        let b = b
-            .message("Didn't start it? Cancel it in the Safety Vault.")
-            .action("Open the vault")
-            .show(ui, &theme);
-        if b.action_clicked {
-            *nav = Some(Go::Vault);
-        }
-    }
-
-    // Money on its way that the sender can still cancel.
-    let incoming = snap.cancellable.incoming_total();
-    if !incoming.is_zero() {
-        let title = format!("{} on its way to you", snap.show(incoming));
-        let b = Banner::info(&title)
-            .icon(Icon::Pending)
-            .message("The sender can still cancel it, so it isn't yours yet.")
-            .action("See when it's final")
-            .show(ui, &theme);
-        if b.action_clicked {
-            *nav = Some(Go::Send);
-        }
-    }
-
-    // Held payments nobody claimed in time.
-    let now = now_secs();
-    let take_back = snap
-        .together
-        .held
-        .iter()
-        .filter(|h| h.can_take_back(now))
-        .count();
-    if take_back > 0 {
-        let title = if take_back == 1 {
-            String::from("A held payment to take back")
-        } else {
-            format!("{take_back} held payments to take back")
-        };
-        let b = Banner::warning(&title)
-            .icon(Icon::Held)
-            .message("Nobody claimed it in time, so the money can come back to you.")
-            .action("Open Together")
-            .show(ui, &theme);
-        if b.action_clicked {
-            *nav = Some(Go::Push(Route::Together));
-        }
-    }
-
-    // A new practice wallet that never got its starter coins can ask again.
-    if snap.network == Network::Testnet && snap.last_sync.is_some() && snap.balance.is_zero() {
-        let b = Banner::info("Get 25 practice XCR")
-            .message("Free coins for the practice network, to try sending and swapping.")
-            .action("Get practice XCR")
-            .show(ui, &theme);
-        if b.action_clicked {
-            ctrl.send(Command::GetPracticeCoins);
-        }
     }
 }
 
