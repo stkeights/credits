@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Every feature within three taps of a tab (`docs/DESIGN.md` §7), tapped through the real
-//! screens.
+//! screens, and Home's "Things that need you" leading to where each thing is done.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use super::MobileApp;
 use super::nav::{Route, Tab};
-use super::{PaymentsScreen, TogetherSection};
+use super::{FamilySection, PaymentsScreen, SafeguardsSection, TogetherSection};
 use crate::core::demo::demo_snapshot;
-use crate::core::{Appearance, Controller};
+use crate::core::{Appearance, Controller, now_secs};
 use crate::runner::Insets;
 
 fn harness(setup: impl FnOnce(&mut MobileApp)) -> Harness<'static, MobileApp> {
@@ -78,4 +78,38 @@ fn together_has_four_segments_and_still_shows_polls() {
     let last = if polls { "Burn, polls" } else { "Burn" };
     assert!(h.query_by_label(last).is_some(), "no {last}");
     assert!(h.query_by_label("Polls").is_none() || polls);
+}
+
+#[test]
+fn things_that_need_you_lead_to_where_they_are_done() {
+    let snap = demo_snapshot(Appearance::Light);
+    let prompts = super::needs_you::prompts(&snap, now_secs());
+    // "See all" (the first one on Home; Recent activity has its own) lists every prompt.
+    let mut h = harness(|a| a.set_tab(Tab::Home));
+    h.query_all_by_label("See all").next().unwrap().click();
+    h.run_steps(2);
+    assert_eq!(h.state().route(), Some(Route::NeedsYou));
+    // The guardian's SOS opens "I look after", where the alert and the people guarded are.
+    assert_eq!(
+        prompts[0].go,
+        super::Go::Family(FamilySection::LookAfter),
+        "{:?}",
+        prompts[0]
+    );
+    let mut h = harness(|a| a.set_tab(Tab::Home));
+    assert!(
+        h.query_all_by_label_contains(&prompts[0].title)
+            .next()
+            .is_some(),
+        "no SOS on Home"
+    );
+    tap(&mut h, "See what to do");
+    assert_eq!(h.state().route(), Some(Route::Family));
+    assert_eq!(h.state().family.section, FamilySection::LookAfter);
+    // A co-pilot's request opens the shield, one tap back from Security.
+    let ask = prompts
+        .iter()
+        .find(|p| p.title.contains("asks you to cancel"))
+        .unwrap();
+    assert_eq!(ask.go, super::Go::Safeguards(SafeguardsSection::Shield));
 }

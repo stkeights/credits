@@ -94,12 +94,15 @@ pub enum Route {
     Merchant,
     /// Bitcoin, Ether, stablecoins and the other assets held on their own chains.
     OtherAssets,
+    /// Everything on Home that needs the person, most urgent first ("See all").
+    NeedsYou,
 }
 
 impl Route {
     pub(super) fn tab(self) -> Tab {
         match self {
             Route::Activity | Route::Backup | Route::OtherAssets => Tab::Home,
+            Route::NeedsYou => Tab::Home,
             Route::Payments | Route::Handle | Route::Offline | Route::Merchant => Tab::Pay,
             _ => Tab::You,
         }
@@ -119,8 +122,16 @@ pub(crate) enum Go {
     Trade(TradeScreen),
     /// Grow, on the Safety Vault.
     Vault,
+    /// Together, on one of its sections.
+    Together(together::Section),
+    /// Family and recovery, on one of its sections.
+    Family(family::Section),
     /// Security, on one safeguard (Back returns to Security).
     Safeguards(safety::Section),
+    /// Pay, Cash links, on one of its parts.
+    CashLinks(payments::CashMode),
+    /// Pay, Metered cheques, on the payer's or the payee's side.
+    Metered(payments::MeterMode),
 }
 
 /// Which Paste button asked for the clipboard.

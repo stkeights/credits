@@ -33,7 +33,11 @@ pub fn show(
 ) {
     let theme = widgets::th(ui, pal);
     balance(ui, pal, snap, ctrl, can_scan, nav);
+    // Someone this wallet guards sent an SOS: before anything else (`needs_you.rs`).
+    super::needs_you::urgent(ui, pal, snap, nav);
     needs_you(ui, pal, snap, ctrl, nav);
+    // The newer features' prompts, most urgent first, a few at most (`needs_you.rs`).
+    super::needs_you::show(ui, pal, snap, ctrl, nav);
     wallet_move::show(ui, pal, snap, ctrl, wm);
 
     // Holdings.

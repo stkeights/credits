@@ -21,6 +21,7 @@ mod grow;
 mod home;
 mod merchant;
 mod nav;
+mod needs_you;
 mod offline;
 mod onboarding;
 mod open;

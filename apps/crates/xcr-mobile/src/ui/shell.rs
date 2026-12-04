@@ -13,8 +13,8 @@ use super::nav::{Go, Route, Tab, TradeScreen};
 use super::sheet::Review;
 use super::theme::Palette;
 use super::{
-    MobileApp, backup, cancellable, external, family, grow, home, merchant, offline, onboarding,
-    ownership, pay, payments, receive, safety, settings, theme, together, trade, you,
+    MobileApp, backup, cancellable, external, family, grow, home, merchant, needs_you, offline,
+    onboarding, ownership, pay, payments, receive, safety, settings, theme, together, trade, you,
 };
 use crate::core::Snapshot;
 use crate::runner::{Haptic, Insets};
@@ -192,7 +192,11 @@ impl MobileApp {
                 self.set_tab(Tab::Grow);
                 self.grow.open_vault();
             }
+            Go::Together(s) => self.open_together(s),
+            Go::Family(s) => self.open_family(s),
             Go::Safeguards(s) => self.open_safeguards(s),
+            Go::CashLinks(part) => self.open_cash_links(part),
+            Go::Metered(part) => self.open_metered(part),
         }
     }
 
@@ -345,6 +349,10 @@ impl MobileApp {
                 None
             }
             Some(Route::Safeguards) => safety::show(ui, pal, snap, ctrl, &mut self.safety),
+            Some(Route::NeedsYou) => {
+                needs_you::all(ui, pal, snap, nav);
+                None
+            }
             Some(Route::Offline) => offline::show(ui, pal, snap, ctrl, &mut self.offline),
             Some(Route::Merchant) => merchant::show(ui, pal, snap, ctrl, &mut self.merchant),
             Some(Route::OtherAssets) => {
@@ -382,6 +390,7 @@ impl MobileApp {
             Route::Family => "Family and recovery",
             Route::Security => "Security",
             Route::Safeguards => self.safety.section.title(),
+            Route::NeedsYou => "Things that need you",
             Route::Connectivity => "Offline and connectivity",
             Route::Settings => "Settings",
             Route::Licences => "Open-source licences",
