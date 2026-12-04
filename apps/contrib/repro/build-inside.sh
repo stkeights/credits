@@ -43,11 +43,11 @@
 #   XCR_OUT        where results go (default /out); the files land in $XCR_OUT/dist
 #   XCR_REF        the tag or commit to build (default: HEAD of $XCR_SRC)
 #   XCR_TARGETS    which of linux-x86_64 windows-x86_64 (default: both)
-#   XCR_BUILD_DIR  where the source is checked out inside the container (default /build/xcr)
 #   XCR_JOBS       cargo's --jobs (default: all cores); the result must not depend on it
 #
-# The same rules as xcr-core's build: a fresh checkout of one commit, remapped paths, the commit's
-# time as SOURCE_DATE_EPOCH, no Windows link timestamp, --locked, no incremental state. Crates are
+# The same rules as xcr-core's build: a fresh checkout of one commit, fixed paths inside the
+# container (the MinGW linker orders import tables by input file path), remapped paths, the
+# commit's time as SOURCE_DATE_EPOCH, no Windows link timestamp, --locked, no incremental state. Crates are
 # downloaded by cargo and checked against the hashes in Cargo.lock; xcr-core comes from git at the
 # commit Cargo.lock names.
 #
@@ -60,7 +60,8 @@ set -eu
 
 SRC="${XCR_SRC:-/xcr}"
 OUT="${XCR_OUT:-/out}"
-BUILD="${XCR_BUILD_DIR:-/build/xcr}"
+# Fixed paths inside the container; see above.
+BUILD=/build/xcr
 TARGETS="${XCR_TARGETS:-linux-x86_64 windows-x86_64}"
 MAX_GLIBC=2.35
 
@@ -89,9 +90,8 @@ export SOURCE_DATE_EPOCH
 export XCR_GIT_SHA="$commit"
 say "Building $commit (commit time $SOURCE_DATE_EPOCH) with $(rustc --version)"
 
-export CARGO_HOME="$OUT/.cache/cargo"
-export CARGO_TARGET_DIR="$OUT/.cache/target"
-mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+export CARGO_HOME=/build/cargo CARGO_TARGET_DIR=/build/target TMPDIR=/build/tmp
+mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" "$TMPDIR"
 remap="--remap-path-prefix=$BUILD=/xcr --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$CARGO_TARGET_DIR=/target"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$remap"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-win32

@@ -96,7 +96,6 @@ echo "==> Preparing the build environment ($IMAGE)"
 echo "==> Building $REF"
 "$ENGINE" run --rm --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e XCR_REF="$REF" -e XCR_TARGETS="${XCR_TARGETS:-}" -e XCR_JOBS="${XCR_JOBS:-}" \
-    -e XCR_BUILD_DIR="${XCR_BUILD_DIR:-}" \
     -v "$ROOT:/xcr:ro" -v "$OUT:/out" \
     "$IMAGE" sh /xcr/contrib/repro/build-inside.sh
 
