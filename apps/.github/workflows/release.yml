@@ -8,7 +8,8 @@
 # Launch platforms are Windows and Linux (x86-64). Credits for macOS is coming soon: its
 # packaging is kept working in macos-build.yml, which is run by hand and publishes nothing.
 #
-# All are built from the tagged commit with --locked. Each file also gets a GitHub
+# All are built from the tagged commit with --locked, a fixed Rust version and reproducible
+# settings (paths remapped, no incremental state, deterministic Windows link). Each file also gets a GitHub
 # build-provenance attestation, which says which commit and which run of this workflow produced
 # it (`gh attestation verify <file> --repo xcr-org/xcr-desktop`).
 #
@@ -95,7 +96,7 @@ jobs:
       # An app accepts only updates signed with the release keys compiled into it. A build that
       # carries a placeholder key could never be updated again, so it must not be released.
       - name: The app pins the real release authority and verifies signed updates
-        run: "cargo test --locked -p xcr-desktop --lib updater::"
+        run: "cargo test --locked -p xcr-desktop --lib updater:: -- --include-ignored"
 
   build:
     name: Build (${{ matrix.artifact }})
@@ -121,12 +122,29 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      # A fixed compiler, not whatever "stable" is on the day: with the settings below, anyone can
+      # rebuild the tag with the same toolchain and get the same Linux binary, and the same Windows
+      # executable before its Authenticode signature is added.
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       # No build cache here: a release binary is built from the tagged sources and Cargo.lock
       # alone, not from anything an earlier run left behind.
+      - name: Reproducible build settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Paths in panic messages and debug info name /build and /cargo, not this runner's
+          # folders; no incremental state; the commit's time as the build time.
+          flags="--remap-path-prefix=$GITHUB_WORKSPACE=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+          # The MSVC linker otherwise writes the link time into the executable.
+          if [ "$RUNNER_OS" = Windows ]; then flags="$flags -C link-arg=/Brepro"; fi
+          {
+            echo "RUSTFLAGS=$flags"
+            echo "CARGO_INCREMENTAL=0"
+            echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
+          } >> "$GITHUB_ENV"
       - name: Install Linux GUI headers
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
