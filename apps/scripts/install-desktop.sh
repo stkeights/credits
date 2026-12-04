@@ -3,11 +3,16 @@
 
 # Credits Desktop installer for macOS (Apple Silicon & Intel) and Linux (x86_64).
 #
-# Installs one named release, never "the latest": the binary and its checksum come from
+# Installs one named release, never "the latest": the download and its checksum come from
 # https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/, over HTTPS (TLS 1.2+), and
-# the binary is installed only if its SHA-256 matches SHA256SUMS.txt from that release. Where
-# the GitHub CLI is signed in, the binary's build-provenance attestation is checked too: proof
-# that this repository's release workflow built it from the tagged commit.
+# it is installed only if its SHA-256 matches SHA256SUMS.txt from that release. Where the GitHub
+# CLI is signed in, its build-provenance attestation is checked too: proof that this
+# repository's release workflow built it from the tagged commit.
+#
+# On macOS the release is the signed Credits.app (zipped). It is installed in ~/Applications (or
+# XCR_APP_DIR), its code signature is checked, and `xcr-desktop` in the install directory links
+# to it. Keep the app there: the in-app updater replaces the whole Credits.app bundle.
+# On Linux the release is the `xcr-desktop` executable itself.
 #
 # The copy of this script published with each release carries that release's tag:
 #
@@ -17,7 +22,8 @@
 # The copy in the repository carries none and needs XCR_DESKTOP_TAG=<tag>.
 #
 #   XCR_DESKTOP_TAG           release to install, e.g. desktop-0.5.204 (overrides the script's own)
-#   XCR_INSTALL_DIR           where to put xcr-desktop (default ~/.local/bin)
+#   XCR_INSTALL_DIR           where to put xcr-desktop (default ~/.local/bin; on macOS a link)
+#   XCR_APP_DIR               macOS: where to put Credits.app (default ~/Applications)
 #   XCR_REQUIRE_ATTESTATION   1 = refuse to install unless the attestation was checked
 set -euo pipefail
 
@@ -26,6 +32,7 @@ PINNED_TAG=""
 
 REPO="xcr-org/xcr-desktop"
 INSTALL_DIR="${XCR_INSTALL_DIR:-$HOME/.local/bin}"
+APP_DIR="${XCR_APP_DIR:-$HOME/Applications}"
 TAG="${XCR_DESKTOP_TAG:-$PINNED_TAG}"
 
 fail() {
@@ -45,10 +52,10 @@ ARCH="$(uname -m)"
 
 case "${OS}:${ARCH}" in
   Darwin:arm64)
-    ARTIFACT="xcr-desktop-macos-aarch64"
+    ARTIFACT="Credits-macos-aarch64.app.zip"
     ;;
   Darwin:x86_64)
-    ARTIFACT="xcr-desktop-macos-x86_64"
+    ARTIFACT="Credits-macos-x86_64.app.zip"
     ;;
   Linux:x86_64)
     ARTIFACT="xcr-desktop-linux-x86_64"
@@ -101,10 +108,29 @@ if [ "${ATTESTED}" -ne 1 ]; then
   if [ "${XCR_REQUIRE_ATTESTATION:-0}" = 1 ]; then
     fail "XCR_REQUIRE_ATTESTATION=1 but the attestation couldn't be checked: install the GitHub CLI (https://cli.github.com) and run 'gh auth login'"
   fi
-  echo "Build provenance not checked (needs the GitHub CLI, signed in). To check it yourself:"
-  echo "  gh attestation verify ${INSTALL_DIR}/xcr-desktop --repo ${REPO}"
+  echo "Build provenance not checked (needs the GitHub CLI, signed in). To check it yourself,"
+  echo "download ${ARTIFACT} from the release and run:"
+  echo "  gh attestation verify ${ARTIFACT} --repo ${REPO}"
 fi
 
 mkdir -p "${INSTALL_DIR}"
-install -m 0755 "${TMP_DIR}/${ARTIFACT}" "${INSTALL_DIR}/xcr-desktop"
-echo "Installed Credits Desktop ${TAG} to ${INSTALL_DIR}/xcr-desktop"
+if [ "${OS}" = Darwin ]; then
+  # Unpack beside the destination, check the bundle's seal, then swap it in by rename.
+  mkdir -p "${APP_DIR}"
+  STAGE="$(mktemp -d "${APP_DIR}/.Credits.app.install-XXXXXX")"
+  trap 'rm -rf "${TMP_DIR}" "${STAGE}"' EXIT
+  ditto -x -k "${TMP_DIR}/${ARTIFACT}" "${STAGE}"
+  [ -x "${STAGE}/Credits.app/Contents/MacOS/xcr-desktop" ] || fail "${ARTIFACT} holds no Credits.app"
+  codesign --verify --deep --strict "${STAGE}/Credits.app" \
+    || fail "SECURITY ALERT: Credits.app's code signature doesn't verify; nothing was installed"
+  APP="${APP_DIR}/Credits.app"
+  if [ -e "${APP}" ]; then
+    mv "${APP}" "${STAGE}/previous.app"
+  fi
+  mv "${STAGE}/Credits.app" "${APP}"
+  ln -sfn "${APP}/Contents/MacOS/xcr-desktop" "${INSTALL_DIR}/xcr-desktop"
+  echo "Installed Credits Desktop ${TAG} to ${APP} (open it from ${APP_DIR}, or run ${INSTALL_DIR}/xcr-desktop)"
+else
+  install -m 0755 "${TMP_DIR}/${ARTIFACT}" "${INSTALL_DIR}/xcr-desktop"
+  echo "Installed Credits Desktop ${TAG} to ${INSTALL_DIR}/xcr-desktop"
+fi

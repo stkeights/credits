@@ -6,17 +6,21 @@
 #
 #   1. Bump BUILD_NUMBER (`-BumpBuild` does it), commit, and push the tag
 #      `desktop-<major>.<minor>.<BUILD_NUMBER>` (e.g. `desktop-0.5.204`).
-#   2. `.github/workflows/release.yml` builds the tag for Windows, macOS and Linux, attests each
-#      binary's build provenance, and stages a DRAFT GitHub Release with the binaries,
-#      SHA256SUMS.txt and the installers. Nobody is offered a draft.
+#   2. `.github/workflows/release.yml` builds the tag for Windows, macOS (Apple Silicon and Intel,
+#      each a zipped, signed Credits.app) and Linux, attests each file's build provenance, and
+#      stages a DRAFT GitHub Release with them, SHA256SUMS.txt and the installers. Nobody is
+#      offered a draft.
 #   3. This script, run with `-ReleaseTag desktop-X.Y.N` on the machine that holds the offline
 #      release keys (`.local-secrets\release-signing-v2.wallet`):
 #        a. downloads the draft's files and checks them against SHA256SUMS.txt and against
 #           their build-provenance attestations (built by this repository's release workflow,
 #           from this tag);
-#        b. signs `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures and the
-#           quantum-safe V3 signature) for the Windows binary, with its download address inside
-#           the release, and checks it the way an installed app will (`xcr-cli release-verify`);
+#        b. signs ONE `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures and
+#           the quantum-safe V3 signature) with an entry per platform: Windows x86-64, macOS
+#           Apple Silicon, macOS Intel and Linux x86-64, each with its download address inside
+#           the release and its SHA-256 (`xcr-cli release-sign --artifact`), and checks every
+#           file against it the way an installed app will (`xcr-cli release-verify --target`).
+#           Every platform's app reads this manifest and asks its user to update;
 #        c. attaches the manifest to the release and publishes it;
 #        d. only then commits the manifest to the `desktop-binaries` branch here and in
 #           xcr-org/xcr-core. Installed apps poll that file: builds since the repository split
@@ -134,15 +138,27 @@ $StageDir = Join-Path $RepoRoot "target\release\desktop-publish\$ReleaseTag"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-$Binaries = @(
-    "xcr-desktop-windows-x86_64.exe",
-    "xcr-desktop-macos-aarch64",
-    "xcr-desktop-macos-x86_64",
-    "xcr-desktop-linux-x86_64"
+# One entry per platform in the signed manifest. Windows is the manifest's primary entry (the
+# only one 0.4.x apps read); the others ride on `--artifact`. The manifest format has no entry
+# for Linux on ARM, so release.yml doesn't build one.
+$Platforms = @(
+    @{ Target = "windows-x86_64"; Key = "windows_x86_64"; File = "xcr-desktop-windows-x86_64.exe" },
+    @{ Target = "macos-aarch64"; Key = "macos_aarch64"; File = "Credits-macos-aarch64.app.zip" },
+    @{ Target = "macos-x86_64"; Key = "macos_x86_64"; File = "Credits-macos-x86_64.app.zip" },
+    @{ Target = "linux-x86_64"; Key = "linux_x86_64"; File = "xcr-desktop-linux-x86_64" }
 )
-$PublishedExeName = $Binaries[0]
-$PublishedExePath = Join-Path $StageDir $PublishedExeName
-$DownloadUrl = "https://github.com/$Repo/releases/download/$ReleaseTag/$PublishedExeName"
+$ReleaseBase = "https://github.com/$Repo/releases/download/$ReleaseTag"
+foreach ($P in $Platforms) {
+    $P.Path = Join-Path $StageDir $P.File
+    $P.Url = "$ReleaseBase/$($P.File)"
+}
+$Binaries = @($Platforms | ForEach-Object { $_.File })
+$PublishedExePath = $Platforms[0].Path
+$DownloadUrl = $Platforms[0].Url
+# What installed apps accept (crates/xcr-desktop/src/updater.rs): nothing smaller than this, and
+# no download larger than MAX_UPDATE_DOWNLOAD_BYTES.
+$MinUpdateBytes = 500000
+$MaxUpdateBytes = 512MB
 
 Write-Host "Downloading the CI-built files of $ReleaseTag..." -ForegroundColor Cyan
 Invoke-Checked "gh release download (has the release workflow finished staging $ReleaseTag?)" {
@@ -167,6 +183,16 @@ foreach ($Name in ($Binaries + @("install-desktop.sh", "install-desktop.ps1"))) 
 }
 Write-Host "All release files match SHA256SUMS.txt and their build-provenance attestations." -ForegroundColor Green
 
+# The manifest signs each file's SHA-256, which fixes its exact bytes and so its size. Apps also
+# refuse a download outside these bounds, so a file outside them could never be installed.
+foreach ($P in $Platforms) {
+    $P.Size = (Get-Item -LiteralPath $P.Path).Length
+    if ($P.Size -lt $MinUpdateBytes -or $P.Size -gt $MaxUpdateBytes) {
+        throw "$($P.File) is $($P.Size) bytes; installed apps only accept $MinUpdateBytes to $MaxUpdateBytes bytes"
+    }
+    Write-Host ("  {0,-16} {1,-34} {2,12:N0} bytes  sha256 {3}" -f $P.Target, $P.File, $P.Size, $Sums[$P.File])
+}
+
 # ---- b. Sign the manifest.
 $SiblingCore = if (Test-Path (Join-Path (Split-Path -Parent $RepoRoot) "xcr-core\Cargo.toml")) {
     Join-Path (Split-Path -Parent $RepoRoot) "xcr-core"
@@ -181,7 +207,7 @@ $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     (Get-Command xcr-cli.exe).Source
 } else {
     $ToolsDir = Join-Path $RepoRoot "target\release\core-cli"
-    & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git xcr-cli
+    & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git --branch main xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli failed" }
     Join-Path $ToolsDir "bin\xcr-cli.exe"
 }
@@ -217,17 +243,21 @@ if ($HandoverFromOldKey) {
 $ProtocolArgs = @()
 if ($ProtocolVersion -ne 1) { $ProtocolArgs += @("--protocol-version", "$ProtocolVersion") }
 if ($RequiredByEpoch -ne "") { $ProtocolArgs += @("--required-by-epoch", $RequiredByEpoch) }
-$ManifestText = (& $CliExe release-sign --wallet $SigningWallet --bundle $PublishedExePath --param $FullVersion --value $BuildNum --query $DownloadUrl --memo $Notes @ProtocolArgs) -join "`n"
+# Every platform other than Windows: `--artifact <target> <url> <file>`.
+$ArtifactArgs = @()
+foreach ($P in ($Platforms | Select-Object -Skip 1)) { $ArtifactArgs += @("--artifact", $P.Target, $P.Url, $P.Path) }
+$ManifestText = (& $CliExe release-sign --wallet $SigningWallet --bundle $PublishedExePath --param $FullVersion --value $BuildNum --query $DownloadUrl --memo $Notes @ProtocolArgs @ArtifactArgs) -join "`n"
 if ($LASTEXITCODE -ne 0) {
-    if ($ProtocolArgs.Count -gt 0) { throw "release-sign failed (does this xcr-cli take --protocol-version / --required-by-epoch?)" }
-    throw "release-sign failed"
+    throw "release-sign failed (this script needs an xcr-cli from xcr-core main as of 2026-12-04 or later, which takes --artifact; update the sibling xcr-core checkout)"
 }
 $FormattedManifest = ($ManifestText.Trim() + "`n")
 
 # The manifest must say exactly what was asked for: this build, this binary, this address, and
 # signed protocol lines, or the app couldn't warn anyone before an activation.
 $ManifestLines = $FormattedManifest -split "`n"
-foreach ($Need in @("version=$FullVersion", "build_number=$BuildNum", "windows_x86_64_url=$DownloadUrl", "windows_x86_64_sha256=$($Sums[$PublishedExeName])", "protocol_version=$ProtocolVersion")) {
+$Needs = @("version=$FullVersion", "build_number=$BuildNum", "protocol_version=$ProtocolVersion")
+foreach ($P in $Platforms) { $Needs += @("$($P.Key)_url=$($P.Url)", "$($P.Key)_sha256=$($Sums[$P.File])") }
+foreach ($Need in $Needs) {
     if ($ManifestLines -notcontains $Need) { throw "Signed manifest doesn't say $Need" }
 }
 $EpochLines = @($ManifestLines | Where-Object { $_ -like "required_by_epoch=*" })
@@ -248,8 +278,10 @@ if (-not ($ManifestLines | Where-Object { $_ -match '^hybrid_sig_v3=[0-9a-f]+$' 
 # retired wallet for apps that still pin the old classical key and check nothing else, so there
 # is no current authority to check it against.
 if (-not $HandoverFromOldKey) {
-    & $CliExe release-verify $ManifestPath $PublishedExePath
-    if ($LASTEXITCODE -ne 0) { throw "The signed manifest doesn't verify against the release authority; refusing to publish it" }
+    foreach ($P in $Platforms) {
+        & $CliExe release-verify $ManifestPath $P.Path --target $P.Target
+        if ($LASTEXITCODE -ne 0) { throw "The signed manifest doesn't verify against the release authority for $($P.Target); refusing to publish it" }
+    }
 }
 
 # ---- c. Attach the manifest and publish the release. From here on the release is public and
@@ -258,15 +290,17 @@ Write-Host "Publishing GitHub Release $ReleaseTag..." -ForegroundColor Cyan
 Invoke-Checked "Upload of desktop-update.manifest" { & gh.exe release upload $ReleaseTag $ManifestPath --repo $Repo --clobber }
 Invoke-Checked "Publishing the release" { & gh.exe release edit $ReleaseTag --repo $Repo --draft=false --latest }
 
-# An app that reads the manifest next will fetch this address, so it has to answer first.
-$Probe = Join-Path $StageDir "published-check.exe"
-Invoke-Checked "Download of the published binary from $DownloadUrl" {
-    & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --retry 5 --retry-delay 3 --max-time 300 $DownloadUrl -o $Probe
+# An app that reads the manifest next will fetch these addresses, so they have to answer first.
+$Probe = Join-Path $StageDir "published-check.bin"
+foreach ($P in $Platforms) {
+    Invoke-Checked "Download of the published file from $($P.Url)" {
+        & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --retry 5 --retry-delay 3 --max-time 300 $P.Url -o $Probe
+    }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Probe).Hash.ToLowerInvariant() -ne $Sums[$P.File]) {
+        throw "The published file at $($P.Url) isn't the one that was signed; not updating the manifest branch"
+    }
+    Remove-Item -Force $Probe
 }
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Probe).Hash.ToLowerInvariant() -ne $Sums[$PublishedExeName]) {
-    throw "The published binary at $DownloadUrl isn't the one that was signed; not updating the manifest branch"
-}
-Remove-Item -Force $Probe
 
 # ---- d. Point installed apps at it: commit the manifest, and only the manifest, on top of the
 # manifest branch. An ordinary commit and an ordinary push: nothing already on the branch is
@@ -308,6 +342,6 @@ Write-Host "================================================================" -F
 Write-Host "  Signed Credits Desktop Release Published ($FullVersion)!" -ForegroundColor Green
 Write-Host "  Release      : https://github.com/$Repo/releases/tag/$ReleaseTag"
 Write-Host "  Manifest     : $ManifestPath"
-Write-Host "  Download URL : $DownloadUrl"
+foreach ($P in $Platforms) { Write-Host ("  {0,-13}: {1}" -f $P.Target, $P.Url) }
 Write-Host "  Protocol     : $ProtocolVersion$(if ($RequiredByEpoch -ne '') { ", required before epoch $RequiredByEpoch" } else { '' })"
 Write-Host "================================================================" -ForegroundColor Green
