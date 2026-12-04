@@ -5,7 +5,7 @@
 use xcr_sdk::Recipient;
 use xcr_types::{Amount, Hash32};
 
-use super::{cancellable, safety, together};
+use super::{cancellable, group_tabs, milestones, safety, together};
 use crate::core::net::Network;
 use crate::core::state::Appearance;
 
@@ -167,6 +167,10 @@ pub enum Command {
 
     /// Held payments, group pledges, burn receipts and polls.
     Together(together::TogetherCommand),
+    /// Groups that split shared costs. Actions that sign come here only after a review.
+    GroupTabs(group_tabs::GroupTabCommand),
+    /// Pledges paid in stages. Actions that sign come here only after a review.
+    Milestones(milestones::MilestoneCommand),
     /// Family Pockets (`xcr_cli::family`). Actions that sign come here only after a review.
     Family(xcr_cli::family::FamilyAction),
     /// The vault guardian key (`xcr_cli::guardian`).

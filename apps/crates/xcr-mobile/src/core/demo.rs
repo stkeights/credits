@@ -16,6 +16,9 @@ use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use super::market::{MarketAsset, MarketSnapshot, OrderRow, PoolView};
 use super::state::{Activity, Appearance, Snapshot};
 
+/// A group splitting costs and pledges paid in stages.
+mod together_more;
+
 fn id(b: u8) -> Hash32 {
     Hash32([b; 32])
 }
@@ -249,6 +252,8 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         activity,
         ownership: demo_ownership(me),
         together: demo_together(me),
+        group_tabs: together_more::demo_group_tabs(me),
+        milestones: together_more::demo_milestones(me),
         offline: demo_offline(),
         family: demo_family(),
         guardian: xcr_cli::guardian::GuardianView {

@@ -259,6 +259,8 @@ impl Worker {
                         );
                         let shown = read(&self.state).show(amount);
                         self.finish(&seed, Ok(format!("Pledged {shown}")));
+                        // A pledge paid in stages also shows under "In stages".
+                        self.follow_if_staged(&seed, &id);
                     }
                     Err(e) => self.fail(e),
                 }

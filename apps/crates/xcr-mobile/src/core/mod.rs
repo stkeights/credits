@@ -12,6 +12,7 @@ pub mod scan;
 pub mod secure;
 pub mod state;
 pub mod storage;
+pub mod untrusted;
 
 pub use controller::{Command, Controller};
 pub use market::{MarketAsset, MarketSnapshot, OrderRow, PoolView};

@@ -35,6 +35,10 @@ mod ownership;
 // Converting payments and bundles: their command handlers (`controller/trade_plans.rs`).
 /// Cancellable sends: the cancel window on the send review, and pending payments both ways.
 pub mod cancellable;
+/// Splitting shared costs with friends (Together, "Split").
+pub mod group_tabs;
+/// Pledges paid in stages that their backers can stop (Together, "Pledges").
+pub mod milestones;
 /// Paying with no internet and sending with poor internet (`xcr_cli::offline`).
 mod offline;
 /// Alerts, contacts, envelopes and the duress PIN (the Safeguards screen).

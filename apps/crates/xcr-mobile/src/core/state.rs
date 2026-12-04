@@ -136,6 +136,10 @@ pub struct Snapshot {
     pub merchant: xcr_cli::merchant::MerchantView,
     /// The Together screen: held payments, group pledges, burn receipts and polls.
     pub together: xcr_cli::community::CommunitySnapshot,
+    /// Together, "Split": groups that share costs, their balances and codes to pass on.
+    pub group_tabs: super::controller::group_tabs::GroupTabsView,
+    /// Together, "Pledges": the pledges paid in stages that this wallet follows.
+    pub milestones: super::controller::milestones::MilestonesView,
     /// Offline allowances and payments, and relayed payments.
     pub offline: xcr_cli::offline::OfflineView,
     /// Family Pockets, as parent and as child.
@@ -189,6 +193,8 @@ impl Default for Snapshot {
             payments: Default::default(),
             merchant: Default::default(),
             together: Default::default(),
+            group_tabs: Default::default(),
+            milestones: Default::default(),
             offline: Default::default(),
             family: Default::default(),
             guardian: Default::default(),

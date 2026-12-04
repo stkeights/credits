@@ -57,6 +57,8 @@ pub(crate) fn reset_network_scoped_state(
     st.payments = Default::default();
     st.merchant = Default::default();
     st.together = Default::default();
+    st.group_tabs = Default::default();
+    st.milestones = Default::default();
     st.offline = Default::default();
     st.family = Default::default();
     st.guardian = Default::default();
@@ -112,6 +114,8 @@ pub(crate) fn clear_wallet_view(st: &mut Snapshot) {
     st.payments = fresh.payments;
     st.merchant = fresh.merchant;
     st.together = fresh.together;
+    st.group_tabs = fresh.group_tabs;
+    st.milestones = fresh.milestones;
     st.offline = fresh.offline;
     st.family = fresh.family;
     st.guardian = fresh.guardian;
