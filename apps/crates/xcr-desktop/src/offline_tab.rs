@@ -78,6 +78,8 @@ pub struct OfflineUi {
     aside_days: usize,
     relay_to: String,
     relay_amount: String,
+    /// The code whose text messages were copied, until the person says they sent them all.
+    sms_copied: Option<xcr_types::Hash32>,
     pass_on: String,
     qr: Vec<(String, QrCode)>,
     receive_qr: Option<(String, QrCode)>,
@@ -96,6 +98,7 @@ impl Default for OfflineUi {
             aside_days: 2,
             relay_to: String::new(),
             relay_amount: String::new(),
+            sms_copied: None,
             pass_on: String::new(),
             qr: Vec::new(),
             receive_qr: None,
@@ -564,23 +567,56 @@ fn send_later(
                 if ui.button("Copy code").clicked() {
                     ui.ctx().copy_text(code.text.clone());
                 }
-                if ui
-                    .button(format!("Copy {} text messages", code.sms_parts.len()))
-                    .clicked()
+                if !code.sms_parts.is_empty()
+                    && ui
+                        .button(format!("Copy {} text messages", code.sms_parts.len()))
+                        .clicked()
                 {
+                    // Copying isn't sending: the payment is noted as handed over only when
+                    // the person says the messages went (no false feedback, Nielsen 1).
                     ui.ctx().copy_text(code.sms_parts.join("\n"));
-                    send(
-                        cmd_tx,
-                        OfflineAction::MarkHandedOver {
-                            tx_id: code.id,
-                            via: "text message".into(),
-                        },
-                    );
+                    st.sms_copied = Some(code.id);
                 }
                 if ui.button("Done").clicked() {
+                    st.sms_copied = None;
                     send(cmd_tx, OfflineAction::DismissRelayCode);
                 }
             });
+            if st.sms_copied == Some(code.id) {
+                let n = code.sms_parts.len();
+                let all = if n == 1 {
+                    String::from("the message")
+                } else {
+                    format!("all {n} messages")
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Copied. Send {all} to the gateway's number from your phone, then tell the app. Until then it keeps waiting here."
+                    ))
+                    .small()
+                    .color(pal.text_muted),
+                );
+                let sent = if n == 1 {
+                    String::from("I've sent it")
+                } else {
+                    format!("I've sent all {n}")
+                };
+                ui.horizontal(|ui| {
+                    if ui.button(sent).clicked() {
+                        st.sms_copied = None;
+                        send(
+                            cmd_tx,
+                            OfflineAction::MarkHandedOver {
+                                tx_id: code.id,
+                                via: "text message".into(),
+                            },
+                        );
+                    }
+                    if ui.button("Not yet").clicked() {
+                        st.sms_copied = None;
+                    }
+                });
+            }
         });
     }
     ui.label("Their full address");
@@ -825,5 +861,44 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, OfflineAction::PassOn { .. }))
         );
+    }
+
+    /// Copying the text messages doesn't say the payment went: it stays waiting until the
+    /// person says they sent every message.
+    #[test]
+    fn copying_text_messages_is_not_sending_them() {
+        let (tx, rx) = mpsc::channel();
+        let mut snap = UiSnapshot {
+            initialized: true,
+            ..UiSnapshot::default()
+        };
+        let code = xcr_cli::offline::ShowCode {
+            id: xcr_types::Hash32([5; 32]),
+            to: Address::from_bytes([0x7c; 32]),
+            amount: Amount::from_credits(3).unwrap(),
+            text: String::from("xcrrelay1_abc"),
+            qr_parts: vec![String::from("xcrrelay1_abc")],
+            sms_parts: vec![
+                String::from("1/3 a"),
+                String::from("2/3 b"),
+                String::from("3/3 c"),
+            ],
+        };
+        snap.offline.relay_code = Some(code);
+        let mut h = harness(snap, tx, OfflineUi::default());
+        h.run_steps(4);
+        h.get_by_label("Send later, through someone else").click();
+        h.run_steps(4);
+        h.get_by_label("Copy 3 text messages").click();
+        h.run_steps(4);
+        let handed = |a: &[OfflineAction]| {
+            a.iter()
+                .any(|a| matches!(a, OfflineAction::MarkHandedOver { .. }))
+        };
+        assert!(!handed(&actions(&rx)), "copying marked it as sent");
+        assert!(h.query_by_label_contains("Send all 3 messages").is_some());
+        h.get_by_label("I've sent all 3").click();
+        h.run_steps(4);
+        assert!(handed(&actions(&rx)), "saying so marks it");
     }
 }
