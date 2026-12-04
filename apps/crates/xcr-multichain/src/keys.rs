@@ -59,6 +59,27 @@ use crate::hd::{Ed25519Node, ExtendedKey, HdError, h};
 use crate::utxo::UtxoParams;
 use crate::{base58, evm, hex, solana, utxo, xrpl};
 
+// The derivation paths below are frozen: a user's funds sit at these paths, so changing one
+// would show an empty wallet for the same recovery phrase. A new key type gets a new path
+// next to the old ones (`tests/frozen_seed_derivation.rs` pins every one of them).
+
+/// BIP-84 purpose: native SegWit accounts on Bitcoin and Litecoin.
+pub const BIP84_PURPOSE: u32 = h(84);
+/// `m/44'/60'/0'/0/0`: the Ethereum key, also used on Base and Arbitrum.
+pub const EVM_PATH: [u32; 5] = [h(44), h(60), h(0), 0, 0];
+/// `m/44'/501'/0'/0'`: the Solana key (SLIP-0010 Ed25519).
+pub const SOLANA_PATH: [u32; 4] = [h(44), h(501), h(0), h(0)];
+/// `m/44'/144'/0'/0'/0'`: the SLIP-0010 Ed25519 key whose first 16 bytes are the XRP Ledger
+/// family seed.
+pub const XRPL_PATH: [u32; 5] = [h(44), h(144), h(0), h(0), h(0)];
+
+/// `m/84'/coin'/0'`: the BIP-84 account of a UTXO chain on `network`, or `None` for a chain
+/// that is not UTXO-based.
+pub fn utxo_account_path(chain: ChainId, network: Network) -> Option<[u32; 3]> {
+    let params = UtxoParams::for_chain(chain, network)?;
+    Some([BIP84_PURPOSE, h(params.coin_type), h(0)])
+}
+
 /// Addresses looked at past the last used one before a chain is taken to hold nothing more
 /// (BIP-44's gap limit).
 pub const GAP_LIMIT: u32 = 20;
@@ -87,20 +108,18 @@ pub struct ExternalKeys {
 impl ExternalKeys {
     pub fn derive(master_seed: &[u8; 32], network: Network) -> Result<Self, HdError> {
         let root = ExtendedKey::master(master_seed)?;
-        let account = |chain| {
-            let params = UtxoParams::for_chain(chain, network).expect("a UTXO chain");
-            root.derive(&[h(84), h(params.coin_type), h(0)])
-        };
+        let account =
+            |chain| root.derive(&utxo_account_path(chain, network).expect("a UTXO chain"));
         let ed = Ed25519Node::master(master_seed);
-        let xrpl_node = ed.derive(&[h(44), h(144), h(0), h(0), h(0)])?;
+        let xrpl_node = ed.derive(&XRPL_PATH)?;
         let mut xrpl_seed = [0u8; 16];
         xrpl_seed.copy_from_slice(&xrpl_node.secret()[..16]);
         Ok(Self {
             network,
             bitcoin_account: account(ChainId::Bitcoin)?,
             litecoin_account: account(ChainId::Litecoin)?,
-            evm: root.derive(&[h(44), h(60), h(0), 0, 0])?,
-            solana: ed.derive(&[h(44), h(501), h(0), h(0)])?,
+            evm: root.derive(&EVM_PATH)?,
+            solana: ed.derive(&SOLANA_PATH)?,
             xrpl_seed,
         })
     }
@@ -196,14 +215,19 @@ impl ExternalKeys {
                     extra: Some(utxo::address::to_wif(&params, first.private_key())),
                 }
             }
-            ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => KeyExport {
-                format: "Private key (hex)",
-                secret: format!("0x{}", hex::encode(self.evm.private_key())),
-                note: "Import as a private key in any Ethereum wallet. The same key holds \
-                       your Ethereum, Base and Arbitrum balances.",
-                extra_label: "",
-                extra: None,
-            },
+            ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => {
+                let mut digits = hex::encode(self.evm.private_key());
+                let secret = format!("0x{digits}");
+                digits.zeroize();
+                KeyExport {
+                    format: "Private key (hex)",
+                    secret,
+                    note: "Import as a private key in any Ethereum wallet. The same key holds \
+                           your Ethereum, Base and Arbitrum balances.",
+                    extra_label: "",
+                    extra: None,
+                }
+            }
             ChainId::Solana => {
                 let mut pair = [0u8; 64];
                 pair[..32].copy_from_slice(self.solana.secret());
@@ -458,5 +482,33 @@ mod tests {
         for chain in ChainId::ALL {
             assert_ne!(a.address(chain), b.address(chain));
         }
+    }
+
+    /// None of the secret key types can be printed: they have no `Debug` at all, so a stray
+    /// `{:?}` or `dbg!` cannot leak them into a log (checked by autoref method resolution).
+    #[test]
+    #[allow(clippy::needless_borrow)] // the borrow is what selects the method
+    fn secret_key_types_have_no_debug() {
+        use core::marker::PhantomData;
+        struct Probe<T>(PhantomData<T>);
+        trait HasDebug {
+            fn has_debug(&self) -> bool {
+                true
+            }
+        }
+        impl<T: core::fmt::Debug> HasDebug for Probe<T> {}
+        trait NoDebug {
+            fn has_debug(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NoDebug for &Probe<T> {}
+
+        // The probe itself tells the two apart.
+        assert!((&Probe::<u8>(PhantomData)).has_debug());
+        assert!(!(&Probe::<ExtendedKey>(PhantomData)).has_debug());
+        assert!(!(&Probe::<Ed25519Node>(PhantomData)).has_debug());
+        assert!(!(&Probe::<ExternalKeys>(PhantomData)).has_debug());
+        assert!(!(&Probe::<KeyExport>(PhantomData)).has_debug());
     }
 }

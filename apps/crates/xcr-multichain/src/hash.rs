@@ -34,7 +34,7 @@
 
 //! The hash functions the supported chains are built on.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256, Sha512};
 use sha3::Keccak256;
@@ -60,7 +60,7 @@ pub fn sha512_half(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn ripemd160(data: &[u8]) -> [u8; 20] {
-    Ripemd160::digest(data).into()
+    <Ripemd160 as ripemd::Digest>::digest(data).into()
 }
 
 /// `RIPEMD160(SHA256(data))`: Bitcoin and Litecoin key hashes, XRP Ledger account ids.
@@ -70,7 +70,7 @@ pub fn hash160(data: &[u8]) -> [u8; 20] {
 
 /// Ethereum's Keccak-256. Not SHA3-256: the two differ in padding and give different digests.
 pub fn keccak256(data: &[u8]) -> [u8; 32] {
-    Keccak256::digest(data).into()
+    <Keccak256 as sha3::Digest>::digest(data).into()
 }
 
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {

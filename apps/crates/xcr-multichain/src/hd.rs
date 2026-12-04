@@ -67,6 +67,11 @@ pub enum HdError {
     TooDeep,
 }
 
+/// The HMAC-SHA512 key of BIP-32 master key generation (secp256k1). Frozen.
+pub const BIP32_HMAC_KEY: &[u8] = b"Bitcoin seed";
+/// The HMAC-SHA512 key of SLIP-0010 master key generation for Ed25519. Frozen.
+pub const SLIP10_ED25519_HMAC_KEY: &[u8] = b"ed25519 seed";
+
 /// A BIP-32 extended private key. Wiped when dropped.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ExtendedKey {
@@ -80,7 +85,7 @@ pub struct ExtendedKey {
 impl ExtendedKey {
     /// The root key for `seed` (BIP-32 "master key generation").
     pub fn master(seed: &[u8]) -> Result<Self, HdError> {
-        let mut i = hmac_sha512(b"Bitcoin seed", seed);
+        let mut i = hmac_sha512(BIP32_HMAC_KEY, seed);
         let mut key = [0u8; 32];
         let mut chain_code = [0u8; 32];
         key.copy_from_slice(&i[..32]);
@@ -94,6 +99,9 @@ impl ExtendedKey {
             parent_fingerprint: [0; 4],
             child_number: 0,
         };
+        // The arrays are `Copy`: wipe the stack copies the struct was built from.
+        key.zeroize();
+        chain_code.zeroize();
         if ok {
             Ok(out)
         } else {
@@ -103,7 +111,7 @@ impl ExtendedKey {
 
     /// The child at `index`; hardened when [`HARDENED`] is set.
     pub fn child(&self, index: u32) -> Result<Self, HdError> {
-        let parent = scalar(&self.key).ok_or(HdError::InvalidKey)?;
+        let mut parent = scalar(&self.key).ok_or(HdError::InvalidKey)?;
         let public = compressed_public(&parent);
         let mut data = Vec::with_capacity(37);
         if index & HARDENED != 0 {
@@ -125,20 +133,36 @@ impl ExtendedKey {
         // A tweak at or above the curve order, or a zero child key, is invalid.
         let tweak: Option<Scalar> = Scalar::from_repr(il.into()).into();
         il.zeroize();
-        let tweak = tweak.ok_or(HdError::InvalidKey)?;
-        let child = tweak + *parent;
-        let child: Option<NonZeroScalar> = NonZeroScalar::new(child).into();
-        let child = child.ok_or(HdError::InvalidKey)?;
+        let Some(mut tweak) = tweak else {
+            parent.zeroize();
+            chain_code.zeroize();
+            return Err(HdError::InvalidKey);
+        };
+        let mut sum = tweak + *parent;
+        tweak.zeroize();
+        parent.zeroize();
+        let child: Option<NonZeroScalar> = NonZeroScalar::new(sum).into();
+        sum.zeroize();
+        let Some(mut child) = child else {
+            chain_code.zeroize();
+            return Err(HdError::InvalidKey);
+        };
+        let mut key: [u8; 32] = child.to_bytes().into();
+        child.zeroize();
 
         let mut fingerprint = [0u8; 4];
         fingerprint.copy_from_slice(&hash160(&public)[..4]);
-        Ok(Self {
-            key: child.to_bytes().into(),
+        let depth = self.depth.checked_add(1).ok_or(HdError::TooDeep);
+        let out = depth.map(|depth| Self {
+            key,
             chain_code,
-            depth: self.depth.checked_add(1).ok_or(HdError::TooDeep)?,
+            depth,
             parent_fingerprint: fingerprint,
             child_number: index,
-        })
+        });
+        key.zeroize();
+        chain_code.zeroize();
+        out
     }
 
     /// Follows `path` from this key.
@@ -209,7 +233,7 @@ pub struct Ed25519Node {
 
 impl Ed25519Node {
     pub fn master(seed: &[u8]) -> Self {
-        Self::split(hmac_sha512(b"ed25519 seed", seed))
+        Self::split(hmac_sha512(SLIP10_ED25519_HMAC_KEY, seed))
     }
 
     /// The hardened child at `index`. Ed25519 has no other kind.
@@ -253,7 +277,10 @@ impl Ed25519Node {
         key.copy_from_slice(&i[..32]);
         chain_code.copy_from_slice(&i[32..]);
         i.zeroize();
-        Self { key, chain_code }
+        let out = Self { key, chain_code };
+        key.zeroize();
+        chain_code.zeroize();
+        out
     }
 }
 
