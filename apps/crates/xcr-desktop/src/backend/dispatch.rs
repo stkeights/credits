@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use xcr_sdk::ZeroizingSeed;
 
+use super::worker::Worker;
+
 use super::command::UserCommand;
 use super::snapshot::{ActiveNetworkMode, SharedUiState};
 use super::{
@@ -115,6 +117,8 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         }
         cmd @ C::ExportTaxRecords { .. } => history::handle_export_tax_records(cmd, ctx),
         C::Together(cmd) => together::handle(cmd, ctx),
+        C::GroupTabs(cmd) => Worker::new(ctx).handle_group_tabs(cmd),
+        C::Milestones(cmd) => Worker::new(ctx).handle_milestones(cmd),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Ownership(cmd) => ownership::handle(cmd, ctx),
 

@@ -157,6 +157,7 @@ impl DesktopUi {
                 Screen::Pay => self.pay.segment = seg,
                 Screen::Trade => self.trade_segment = seg,
                 Screen::Grow => self.grow.segment = seg,
+                Screen::Together => self.together.segment = seg,
                 _ => {}
             }
         }
@@ -223,6 +224,9 @@ impl DesktopUi {
 
         if let Some(t) = cx.go.take() {
             self.go(t);
+        }
+        if let Some(code) = self.pay.group_code.take() {
+            self.together.accept_code(&code);
         }
     }
 

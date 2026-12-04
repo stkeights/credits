@@ -7,6 +7,7 @@ Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows, macOS 
 - the wallet: send, receive and request XCR and tokens, with a review step before anything is signed;
 - the built-in exchange: swaps, limit orders, cross-chain atomic swaps and peer-to-peer cash trades;
 - the 24-hour Safety Vault and liquidity pools;
+- Together: hold a payment for someone, pool money towards a goal (paid all at once, or in stages that backers can stop), split costs with friends and settle up, and burn with a receipt;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
 - Other assets, an optional wallet for Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP that is off until you turn it on;
 - a self-updater that installs only releases signed by the release authority.
@@ -49,7 +50,7 @@ You need Rust 1.88 or later. On Linux, also install the GUI headers: `pkg-config
 cargo run --release -p xcr-desktop
 
 # Open on a particular screen (home, activity, pay, trade, grow, other-assets, together,
-# ownership, mining, node, security, settings, advanced)
+# split, ownership, mining, node, security, settings, advanced)
 cargo run --release -p xcr-desktop -- --tab pay
 
 # Print the version and build number

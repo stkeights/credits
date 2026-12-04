@@ -382,6 +382,72 @@ fn the_send_review_shows_the_whole_address_and_the_first_payment_note() {
     assert!(h.query_by_label("Send 25.00 XCR").is_some());
 }
 
+/// Together's second segment, Split costs, with a group open, and pledges paid in stages on the
+/// first, in light and dark.
+#[test]
+fn together_draws_split_costs_and_pledges_in_stages() {
+    use crate::backend::group_tabs::TabCard;
+    use crate::backend::group_tabs::view::{GroupTabsView, MemberRow};
+    for dark in [false, true] {
+        let mut h = harness(
+            Target::segment(Screen::Together, 1),
+            Vec2::new(1440.0, 900.0),
+            dark,
+            false,
+            false,
+        );
+        let member = |b: u8, name: &str, me: bool, net_bits: i128| MemberRow {
+            address: Address::from_bytes([b; 32]),
+            name: name.into(),
+            net_bits,
+            me,
+        };
+        h.state_mut().snap.group_tabs = GroupTabsView {
+            loaded: true,
+            tabs: vec![TabCard {
+                id: Hash32([0x44; 32]),
+                name: "Lisbon trip".into(),
+                members: vec![
+                    member(0x3a, "Sam", true, -12_000_000),
+                    member(2, "Maya", false, 12_000_000),
+                ],
+                counted: 2,
+                my_net_bits: -12_000_000,
+                plan: Vec::new(),
+                fewest: true,
+                my_payments: Vec::new(),
+                my_bundles: 0,
+                pending: Vec::new(),
+                history: vec!["Maya paid 24.00 XCR, split evenly between 2: dinner".into()],
+                error: None,
+            }],
+            ..GroupTabsView::default()
+        };
+        h.run();
+        for label in [
+            "Split costs",
+            "Your groups",
+            "Lisbon trip",
+            "You owe 12.00 XCR",
+            "Add what others sent",
+            "Add a cost you paid",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Split costs (dark={dark}): nothing labelled {label:?}"
+            );
+        }
+        h.get_by_label("Pledges and more").click();
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("Pledges paid in stages")
+                .next()
+                .is_some(),
+            "Together (dark={dark}): no pledges paid in stages"
+        );
+    }
+}
+
 /// (file name part, window size)
 const SIZES: [(&str, Vec2); 2] = [
     ("1440x900", Vec2::new(1440.0, 900.0)),

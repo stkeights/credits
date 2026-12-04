@@ -15,7 +15,7 @@ use xcr_types::{Address, Amount, Hash32, VaultState};
 use crate::exchange::ExchangeSnapshot;
 use crate::updater::AutoUpdateStatus;
 
-use super::{cancellable, ownership};
+use super::{cancellable, group_tabs, milestones, ownership};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveNetworkMode {
@@ -155,6 +155,10 @@ pub struct UiSnapshot {
     pub offline: xcr_cli::offline::OfflineView,
     /// The Together tab: group pledges, polls, burn receipts and held payments.
     pub together: xcr_cli::community::CommunitySnapshot,
+    /// Together, "Split costs": this wallet's groups, balances and the code to pass on.
+    pub group_tabs: group_tabs::GroupTabsView,
+    /// The pledges paid in stages this wallet follows on this network.
+    pub milestones: milestones::MilestonesView,
     /// Family Pockets, as parent and as child (`family_tab`).
     pub family: xcr_cli::family::FamilyView,
     /// The vault guardian key (`family_tab`).
@@ -227,6 +231,8 @@ impl Default for UiSnapshot {
             payments: Default::default(),
             offline: Default::default(),
             together: Default::default(),
+            group_tabs: Default::default(),
+            milestones: Default::default(),
             family: Default::default(),
             guardian: Default::default(),
             safety: Default::default(),

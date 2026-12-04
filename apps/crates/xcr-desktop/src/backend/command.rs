@@ -5,7 +5,7 @@
 use xcr_types::{Amount, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
-use super::{cancellable, ownership, together};
+use super::{cancellable, group_tabs, milestones, ownership, together};
 
 pub enum UserCommand {
     CreateOrSetupWallet {
@@ -185,6 +185,10 @@ pub enum UserCommand {
     Ownership(ownership::OwnershipCommand),
     /// Group pledges, polls, burn receipts and held payments.
     Together(together::TogetherCommand),
+    /// Splitting shared costs with friends (Together, "Split costs").
+    GroupTabs(group_tabs::GroupTabCommand),
+    /// Pledges paid in stages: open, back, look up, veto. Signing ones arrive after the review.
+    Milestones(milestones::MilestoneCommand),
     /// Sending with a cancel window, cancelling, and the new-recipient threshold.
     Cancellable(cancellable::CancellableCommand),
     ShutdownAll,

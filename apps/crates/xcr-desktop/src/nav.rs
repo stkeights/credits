@@ -92,7 +92,7 @@ impl Screen {
                 "Bitcoin, Ether, stablecoins, Solana, XRP and Litecoin, held by the same recovery phrase."
             }
             Screen::Together => {
-                "Hold a payment for someone, pool money towards a goal, vote, or burn with a receipt."
+                "Hold a payment for someone, pool money towards a goal, split costs with friends, vote, or burn with a receipt."
             }
             Screen::Ownership => {
                 "Deeds and endorsements you hold or gave, who may pay you, and proof this wallet is yours."
@@ -170,6 +170,8 @@ pub const GROUPS: [Group; 5] = [
 pub const PAY_SEGMENTS: [&str; 4] = ["Send", "Receive", "Request", "More"];
 /// Trade's segments (§6).
 pub const TRADE_SEGMENTS: [&str; 4] = ["Swap", "Orders", "Other coins", "Cash"];
+/// Together's segments.
+pub const TOGETHER_SEGMENTS: [&str; 2] = ["Pledges and more", "Split costs"];
 /// Grow's segments.
 pub const GROW_SEGMENTS: [&str; 2] = ["Safety Vault", "Pools"];
 
@@ -212,6 +214,7 @@ pub fn from_link(name: &str) -> Option<Target> {
         "cash" => Target::segment(Screen::Trade, 3),
         "vault" => Target::segment(Screen::Grow, 0),
         "pools" => Target::segment(Screen::Grow, 1),
+        "split" => Target::segment(Screen::Together, 1),
         "recovery" => Target::screen(Screen::Security),
         other => {
             return Screen::ALL
@@ -417,6 +420,18 @@ pub const COMMANDS: &[Command] = &[
         "pool goal crowdfund",
         Icon::Pledge,
         Target::screen(Screen::Together),
+    ),
+    go(
+        "Split costs with friends",
+        "group tab share bill settle owe",
+        Icon::Together,
+        Target::segment(Screen::Together, 1),
+    ),
+    go(
+        "Pledges paid in stages",
+        "milestone veto stages crowdfund",
+        Icon::Pledge,
+        Target::segment(Screen::Together, 0),
     ),
     go(
         "Burn with a receipt",

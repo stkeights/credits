@@ -10,6 +10,10 @@
 //!   anyone can check.
 //! - **Polls**: advisory only, and only on networks whose rules allow them (never mainnet). A
 //!   poll changes no rule.
+//! - **Pledges paid in stages** ([`crate::staged_tab`]): a group pledge paid out in stages that
+//!   backers holding more than half of it can stop.
+//! - **Split costs** ([`crate::split_tab`]), Together's second segment: share costs with friends
+//!   and settle up.
 //!
 //! Every action that signs goes through the review dialog (`docs/DESIGN.md`).
 
@@ -23,6 +27,7 @@ use xcr_cli::community::{
 };
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
+use crate::backend::milestones::MilestoneCommand;
 use crate::backend::together::{MAX_DAYS, TogetherCommand};
 use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};
 use crate::kit;
@@ -56,6 +61,12 @@ pub struct TogetherUi {
     poll_days: u32,
     poll_delegate: String,
     last_refresh: Option<(Instant, ActiveNetworkMode)>,
+    /// Which of Together's segments is open ([`crate::nav::TOGETHER_SEGMENTS`]).
+    pub segment: usize,
+    /// Split costs: the forms and the open group.
+    pub split: crate::split_tab::SplitUi,
+    /// Pledges paid in stages: the stages being written and the ID to look up.
+    staged: crate::staged_tab::StagedUi,
 }
 
 impl Default for TogetherUi {
@@ -82,7 +93,38 @@ impl Default for TogetherUi {
             poll_days: 7,
             poll_delegate: String::new(),
             last_refresh: None,
+            segment: 0,
+            split: Default::default(),
+            staged: Default::default(),
         }
+    }
+}
+
+impl TogetherUi {
+    /// Takes a pasted group code (an invitation, an entry, an agreement) to Split costs.
+    /// Returns true if it was one.
+    pub fn accept_code(&mut self, text: &str) -> bool {
+        let taken = self.split.accept_code(text);
+        if taken {
+            self.segment = 1;
+        }
+        taken
+    }
+}
+
+#[cfg(test)]
+impl TogetherUi {
+    /// As if everything had just been read, so a test sees only what the user does.
+    pub(crate) fn mark_refreshed(&mut self, at: Instant, mode: ActiveNetworkMode) {
+        self.last_refresh = Some((at, mode));
+        self.staged.last_refresh = Some((at, mode));
+    }
+
+    /// Fills "Start one" as a person would.
+    pub(crate) fn fill_pledge(&mut self, title: &str, to: &str, goal: &str) {
+        self.pledge_title = title.into();
+        self.pledge_for = to.into();
+        self.pledge_goal = goal.into();
     }
 }
 
@@ -117,7 +159,7 @@ pub fn when(unix: u64, now: u64) -> String {
 }
 
 /// A full address in the review groups of four; anything else (an @handle) on one line.
-fn who(r: Review, label: &str, text: &str) -> Review {
+pub(crate) fn who(r: Review, label: &str, text: &str) -> Review {
     let t = text.trim();
     let hex = t.strip_prefix("xcr1_").unwrap_or(t);
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -163,6 +205,14 @@ pub fn render(ui: &mut egui::Ui, cx: &Cx, st: &mut TogetherUi) {
         st.last_refresh = Some((Instant::now(), snap.active_mode));
         send(TogetherCommand::Refresh);
     }
+    let staged_due = st
+        .staged
+        .last_refresh
+        .is_none_or(|(t, m)| t.elapsed() >= REFRESH_EVERY || m != snap.active_mode);
+    if staged_due && !snap.locked {
+        st.staged.last_refresh = Some((Instant::now(), snap.active_mode));
+        let _ = cmd_tx.send(UserCommand::Milestones(MilestoneCommand::Refresh));
+    }
     ui.ctx().request_repaint_after(REFRESH_EVERY);
     let t = &snap.together;
     let now = now();
@@ -182,6 +232,8 @@ pub fn render(ui: &mut egui::Ui, cx: &Cx, st: &mut TogetherUi) {
             if kit::icon_action(ui, &kit::theme(pal), xcr_ui::Icon::Refresh, "Refresh").clicked() {
                 st.last_refresh = Some((Instant::now(), snap.active_mode));
                 send(TogetherCommand::Refresh);
+                st.staged.last_refresh = Some((Instant::now(), snap.active_mode));
+                let _ = cmd_tx.send(UserCommand::Milestones(MilestoneCommand::Refresh));
             }
         });
     });
@@ -193,6 +245,7 @@ pub fn render(ui: &mut egui::Ui, cx: &Cx, st: &mut TogetherUi) {
     };
     let right = |ui: &mut egui::Ui, st: &mut TogetherUi| {
         group_pledges_card(ui, snap, st, pal, now);
+        crate::staged_tab::card(ui, cx, &mut st.staged, &mut st.join_id, now);
         if t.polls_allowed {
             polls_card(ui, snap, st, pal, now);
         }
@@ -455,6 +508,36 @@ fn group_pledges_card(
                     &[7, 14, 30, 60, MAX_DAYS],
                 );
             });
+            // All at once is the default; stages are one click away for those who want them
+            // (progressive disclosure, and no option pre-chosen for the person).
+            ui.horizontal(|ui| {
+                ui.label("Pays out:");
+                if ui
+                    .selectable_label(!st.staged.in_stages, "All at once")
+                    .clicked()
+                {
+                    st.staged.in_stages = false;
+                }
+                if ui
+                    .selectable_label(st.staged.in_stages, "In stages")
+                    .on_hover_text(
+                        "Backers who pledged more than half can stop the stages not yet paid",
+                    )
+                    .clicked()
+                {
+                    st.staged.in_stages = true;
+                }
+            });
+            let stages = st.staged.in_stages.then(|| {
+                crate::staged_tab::stages_form::editor(
+                    ui,
+                    &kit::theme(pal),
+                    &mut st.staged.stages,
+                    st.pledge_days,
+                    now,
+                )
+            });
+            let stage_problem = stages.as_ref().and_then(|s| s.as_ref().err());
             let title = st.pledge_title.trim();
             let goal = xcr_sdk::parse_decimal_xcr(st.pledge_goal.trim()).filter(|a| !a.is_zero());
             let missing = if title.is_empty() {
@@ -466,15 +549,29 @@ fn group_pledges_card(
             } else if goal.is_none() {
                 Some("Enter a goal")
             } else {
-                None
+                stage_problem.map(String::as_str)
             };
-            if primary_button(
+            let clicked = primary_button(
                 ui,
                 pal,
                 missing.unwrap_or("Open the pledge"),
                 missing.is_none(),
             )
-            .clicked()
+            .clicked();
+            if clicked && let (Some(g), Some(Ok(stages))) = (goal, stages) {
+                review::request(
+                    ui.ctx(),
+                    crate::staged_tab::stages_form::review(
+                        title.to_owned(),
+                        &st.pledge_for,
+                        g,
+                        st.pledge_days,
+                        stages,
+                        now,
+                    ),
+                );
+            } else if clicked
+                && !st.staged.in_stages
                 && let Some(g) = goal
             {
                 let cmd = UserCommand::Together(TogetherCommand::CreatePledge {
@@ -525,8 +622,27 @@ fn group_pledges_card(
                     .color(pal.muted),
                 );
             }
+            // A pledge paid in stages this wallet follows: backed the same way, reviewed with
+            // its stages and the veto.
+            let in_stages = crate::staged_tab::followed(snap, join_id);
+            if let Some(p) = in_stages {
+                ui.label(
+                    RichText::new(format!(
+                        "“{}”: {} of {}, paid in stages",
+                        p.title,
+                        p.pledged.format_display(),
+                        p.goal.format_display()
+                    ))
+                    .small()
+                    .color(pal.muted),
+                );
+            }
             let amount = xcr_sdk::parse_decimal_xcr(join_amount.trim()).filter(|a| !a.is_zero());
-            let open = known.is_none_or(|p| p.outcome == PledgeOutcome::Open);
+            let open = known.is_none_or(|p| p.outcome == PledgeOutcome::Open)
+                && in_stages.is_none_or(|p| {
+                    p.outcome == xcr_cli::milestone_pledges::MilestoneOutcome::Open
+                        && now < p.deadline_unix
+                });
             let missing = if join_id.trim().len() != 64 {
                 Some("Enter a pledge ID")
             } else if !open {
@@ -536,9 +652,11 @@ fn group_pledges_card(
             } else {
                 None
             };
-            if primary_button(ui, pal, missing.unwrap_or("Pledge"), missing.is_none()).clicked()
-                && let Some(a) = amount
-            {
+            let clicked =
+                primary_button(ui, pal, missing.unwrap_or("Pledge"), missing.is_none()).clicked();
+            if clicked && let (Some(a), Some(p)) = (amount, in_stages) {
+                review::request(ui.ctx(), crate::staged_tab::back_review(snap, p, a, now));
+            } else if clicked && let Some(a) = amount {
                 let cmd = UserCommand::Together(TogetherCommand::JoinPledge {
                     id_hex: join_id.trim().to_owned(),
                     amount_str: join_amount.clone(),
@@ -1165,11 +1283,9 @@ mod tests {
         st: TogetherUi,
     ) -> Harness<'static> {
         let pal = xcr_ui::Palette::light();
-        let mut st = TogetherUi {
-            // Already refreshed, so the test sees only what the user does.
-            last_refresh: Some((Instant::now(), snap.active_mode)),
-            ..st
-        };
+        let mut st = st;
+        // Already refreshed, so the test sees only what the user does.
+        st.mark_refreshed(Instant::now(), snap.active_mode);
         let mut h = Harness::builder()
             .with_size(egui::vec2(1100.0, 2200.0))
             .build(move |ctx| {

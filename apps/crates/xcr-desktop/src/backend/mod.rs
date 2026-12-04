@@ -43,11 +43,17 @@ mod wallet_move_ops;
 pub mod cancellable;
 /// Other chains: the `xcr_multichain` engine and keeping it in step with the wallet.
 pub mod external;
+/// Splitting shared costs with friends (Together, "Split costs").
+pub mod group_tabs;
+/// Pledges paid in stages that their backers can stop (Together).
+pub mod milestones;
 /// Deeds, endorsements and the deposit filter (`ownership::OwnershipCommand`).
 pub mod ownership;
 pub mod together;
 /// Where wallet requests go: Desktop's own node once it has caught up, else the fallback.
 mod wallet_route;
+/// What the newer command handlers share on the command thread.
+mod worker;
 
 #[cfg(test)]
 mod mask_tests;

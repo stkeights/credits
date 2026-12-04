@@ -35,6 +35,8 @@ pub struct PayUi {
     /// Offline payments: codes pasted here open them on Node.
     pub offline: crate::offline_tab::OfflineUi,
     pub merchant: crate::merchant_tab::MerchantUi,
+    /// A group code pasted into the Send box, on its way to Together, Split costs.
+    pub group_code: Option<String>,
 }
 
 impl Default for PayUi {
@@ -55,6 +57,7 @@ impl Default for PayUi {
             token: WalletTabUiState::default(),
             offline: Default::default(),
             merchant: Default::default(),
+            group_code: None,
         }
     }
 }
@@ -64,6 +67,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
     kit::page_header(ui, &th, "Pay", Screen::Pay.blurb(), |_| {});
     // A code pasted into the Send box (a pre-signed transfer, an invoice, a pay button…) goes
     // to the place that handles it.
+    if crate::split_tab::is_group_code(&st.send_to) {
+        // A group's invitation or what its members send: Together, Split costs.
+        st.group_code = Some(std::mem::take(&mut st.send_to).trim().to_owned());
+        cx.go = Some(crate::nav::Target::segment(Screen::Together, 1));
+    }
     if let Some(seg) = payments_tab::take_code_from_send_box(&mut st.payments, &mut st.send_to) {
         st.segment = seg;
     }

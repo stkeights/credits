@@ -228,6 +228,8 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
                     );
                     mutate_state(state, |st| set_toast(st, format!("✔ Pledged: {msg}"), true));
                     refresh();
+                    // A pledge paid in stages also shows under "Pledges paid in stages".
+                    super::worker::Worker::new(ctx).follow_if_staged(&seed, &id);
                 }
                 Err(why) => fail(why),
             }
