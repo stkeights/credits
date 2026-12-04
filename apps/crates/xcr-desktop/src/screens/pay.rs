@@ -194,6 +194,15 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
                 .show(ui, &th);
             ui.add_space(space::MD);
 
+            // The scam shield would refuse this payment: say so before the review, not after
+            // signing (Nielsen 5, error prevention).
+            let shield_says = amount
+                .filter(|_| kind.is_some())
+                .and_then(|a| crate::safety_tab::shield_blocks(cx.snap, &st.send_to, a));
+            if let Some(why) = shield_says.as_deref() {
+                kit::note(ui, &th, why);
+                ui.add_space(space::XS);
+            }
             let blocked = if st.send_to.trim().is_empty() {
                 Some("Enter a recipient")
             } else if kind.is_none() {
@@ -202,6 +211,8 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
                 Some("Enter an amount")
             } else if too_much {
                 Some("Not enough XCR available")
+            } else if shield_says.is_some() {
+                Some("Ask for their @handle")
             } else {
                 None
             };
@@ -273,6 +284,7 @@ fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amo
     if !memo.is_empty() {
         r = r.line("Note", memo);
     }
+    let held = crate::safety_tab::shield_held(snap, &to, amount);
     let r = match cancellable_ui::window_option(snap, &to, amount) {
         // Public addresses and @handles can take a cancel window.
         Some((on, why)) => r.cancel_window(on, why, move |window_secs| {
@@ -283,6 +295,27 @@ fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amo
             })
         }),
         None => r.warn("Payments to a private address can't be undone."),
+    };
+    let r = match (held, r.has_cancel_window()) {
+        // The scam shield holds this payment: its window is on and can't be switched off.
+        (Some((min, why)), true) => {
+            let told = snap
+                .shield
+                .co_pilot
+                .as_ref()
+                .map(|(name, _)| {
+                    format!(
+                        " {}, your co-pilot, is told.",
+                        crate::untrusted::shown_or(name, 40, "Your co-pilot")
+                    )
+                })
+                .unwrap_or_default();
+            r.shield_window(
+                min,
+                format!("Your scam shield keeps this on because {why}.{told}"),
+            )
+        }
+        _ => r,
     };
     review::request(ctx, r);
 }

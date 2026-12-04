@@ -4,10 +4,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_cli::co_pilot::{GuardedSend, send_with_shield};
 use xcr_cli::{
     SafeSendOutcome, cli_drop_claim_with_seed, cli_drop_create_with_seed,
-    cli_held_payment_claim_with_seed, cli_register_handle_with_seed,
-    cli_send_to_recipient_with_seed, cli_send_token_with_seed, cli_token_fee_transfer_with_seed,
+    cli_held_payment_claim_with_seed, cli_register_handle_with_seed, cli_send_token_with_seed,
+    cli_token_fee_transfer_with_seed,
 };
 use xcr_crypto::domain_hash;
 use xcr_net::NodeRpcResponse;
@@ -93,7 +94,9 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let msg = match cli_send_to_recipient_with_seed(
+        // Behind the scam shield: a payment it wants cancellable leaves with a cancel window
+        // instead of at once, and the co-pilot is told (`backend/shield.rs`).
+        let msg = match send_with_shield(
             &seed,
             &parsed.recipient,
             amount,
@@ -102,15 +105,21 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             now_unix,
             ep,
         ) {
-            Ok(SafeSendOutcome::FreeTransfer { message }) => Ok(format!(
+            Ok(GuardedSend::Shielded(o)) => {
+                return super::worker::Worker::new(ctx).shield_sent(&seed, to.trim(), &o);
+            }
+            Ok(GuardedSend::Sent(SafeSendOutcome::FreeTransfer { message })) => Ok(format!(
                 "✔ Sent {} FREE! ({message})",
                 amount.format_display()
             )),
-            Ok(SafeSendOutcome::Private { latency_ms }) => Ok(format!(
+            Ok(GuardedSend::Sent(SafeSendOutcome::Private { latency_ms })) => Ok(format!(
                 "✔ Sent {} privately in {latency_ms} ms!",
                 amount.format_display()
             )),
-            Err(e) => Err(format!("Send failed: {e}")),
+            Err(e) => {
+                let e = e.to_string();
+                Err(super::shield::plain_refusal(&e).unwrap_or(format!("Send failed: {e}")))
+            }
         };
         if msg.is_ok() {
             record_in_book(

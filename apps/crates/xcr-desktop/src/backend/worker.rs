@@ -127,6 +127,8 @@ impl<'a> Worker<'a> {
 
     pub(super) fn fail(&self, msg: impl Into<String>) {
         let msg = msg.into();
+        // Core's refusal by the scam shield, in the app's words.
+        let msg = super::shield::plain_refusal(&msg).unwrap_or(msg);
         mutate_state(self.ctx.state, |st| set_toast(st, msg, false));
     }
 

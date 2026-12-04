@@ -43,7 +43,7 @@ fn net_code(mode: ActiveNetworkMode) -> &'static str {
     }
 }
 
-fn book_path(app_dir: &Path, me: &Address, mode: ActiveNetworkMode) -> PathBuf {
+pub(super) fn book_path(app_dir: &Path, me: &Address, mode: ActiveNetworkMode) -> PathBuf {
     cancellable_book_path(app_dir, me, net_code(mode))
 }
 
@@ -122,6 +122,19 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                     spendable.format_display()
                 ));
             }
+            // With the scam shield on, a payment it wants cancellable goes through it: the
+            // window is never shorter than the shield's, and the co-pilot is told.
+            match xcr_cli::co_pilot::shield_route_with_window(&seed, &to, amount, window_secs, ep) {
+                Ok(Some(o)) => {
+                    super::worker::Worker::new(ctx).shield_sent(&seed, &to, &o);
+                    return poll(ctx.app_dir, state, Some(seed), ep);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let e = e.to_string();
+                    return fail(super::shield::plain_refusal(&e).unwrap_or(e));
+                }
+            }
             let recipient = match cancellable_recipient(&to, ep) {
                 Ok(r) => r,
                 Err(e) => return fail(e.to_string()),
@@ -132,6 +145,11 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                 Ok((signed, Ok(_))) => {
                     CancellableBook::remember_made(&book, &seed, &signed);
                     remember_paid(ctx.app_dir, state, &seed, &to);
+                    // The scam shield knows them from now on, as after any payment.
+                    xcr_cli::co_pilot::remember_paid(
+                        &seed,
+                        &xcr_cli::co_pilot::ShieldTo::both(&to, recipient),
+                    );
                     record_in_book(
                         ctx.app_dir,
                         state,

@@ -71,10 +71,49 @@ pub(super) fn handle_command(
     };
     let closing = matches!(cmd, UserCommand::ShutdownAll);
     route(cmd, ctx);
+    // Unlocking, locking, switching network and the decoy wallet all change which wallet core's
+    // scam shield watches. Read the data folder again: the command may have
+    // opened or closed a decoy session.
+    sync_guards(
+        real_app_dir,
+        state,
+        unlocked_seed,
+        bot_proxy_seed,
+        t_port,
+        m_port,
+    );
     // Unlocking, locking, switching network and the decoy wallet all change which keys the
     // other-chain engine may hold.
     external::sync(real_app_dir, state, unlocked_seed);
     !closing
+}
+
+/// Tells core which network the app is on and which wallet is open, with the files of the
+/// active wallet's data folder (a decoy session's own, while one is open). At start and after
+/// every command ([`Worker::sync_guards`]).
+pub(super) fn sync_guards(
+    real_app_dir: &Path,
+    state: &SharedUiState,
+    unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
+    bot_proxy_seed: &Arc<Mutex<Option<ZeroizingSeed>>>,
+    t_port: &Arc<Mutex<Option<u16>>>,
+    m_port: &Arc<Mutex<Option<u16>>>,
+) {
+    let wallet_file = real_app_dir.join("wallet.dat");
+    let pubkey_cache_file = real_app_dir.join("public_identity.hex");
+    let data_dir = crate::safety_tab::data_dir(real_app_dir);
+    let ctx = CommandCtx {
+        app_dir: data_dir.as_path(),
+        real_app_dir,
+        state,
+        unlocked_seed,
+        bot_proxy_seed,
+        t_port,
+        m_port,
+        wallet_file: &wallet_file,
+        pubkey_cache_file: &pubkey_cache_file,
+    };
+    Worker::new(&ctx).sync_guards();
 }
 
 /// The routing table: one line per command, grouped as the handler modules are.
@@ -124,6 +163,7 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::TradeKeys(cmd) => Worker::new(ctx).handle_trade_keys(cmd),
         C::PresignedLater(cmd) => Worker::new(ctx).handle_presigned_later(cmd),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
+        C::Shield(cmd) => Worker::new(ctx).handle_shield(cmd),
         C::Ownership(cmd) => ownership::handle(cmd, ctx),
 
         // The Safety Vault.

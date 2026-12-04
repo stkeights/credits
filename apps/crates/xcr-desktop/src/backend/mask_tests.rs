@@ -65,6 +65,7 @@ fn auto_mainnet_rollover_switches_across_midnight_and_disarms_for_manual_return(
 
 #[test]
 fn switch_network_isolates_vault_legacy_handle_and_spread_bot() {
+    let _guards = super::guards_test_lock();
     let tmp = std::env::temp_dir().join(format!("xcr-desk-netiso-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::create_dir_all(&tmp);

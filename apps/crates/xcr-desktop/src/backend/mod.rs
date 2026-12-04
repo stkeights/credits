@@ -55,6 +55,8 @@ pub mod milestones;
 pub mod ownership;
 /// Pre-signed sends that can only go out from a date, and cancelling a lane (Pay).
 pub mod presigned_later;
+/// The scam shield and the co-pilot, both sides (Security and recovery).
+pub mod shield;
 pub mod together;
 /// Limited keys that may only trade, inside a price band (Pay, More ways to pay).
 pub mod trade_keys;
@@ -65,6 +67,15 @@ mod worker;
 
 #[cfg(test)]
 mod mask_tests;
+
+/// Tests that open a decoy session, switch network or arm core's guards change process-wide
+/// state (the decoy session, core's network and armed wallet): they hold this while they run.
+#[cfg(test)]
+pub(crate) fn guards_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 // Seed nodes have one home: `xcr_consensus`.
 use xcr_consensus::{MAINNET_SEED_NODES as MAINNET_SEEDS, TESTNET_SEED_NODES as TESTNET_SEEDS};

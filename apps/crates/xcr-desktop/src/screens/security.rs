@@ -45,6 +45,8 @@ pub fn show(
             }
         },
     );
+    // A co-pilot's request to cancel a payment can't wait: first.
+    crate::safety_tab::urgent_banners(ui, snap, &th);
     wallet_move::render(ui, cx, &mut st.move_ui);
     kit::split(
         ui,
@@ -69,6 +71,7 @@ pub fn show(
             .color(th.pal.text),
     );
     ui.add_space(space::XS);
+    crate::safety_tab::render_looked_after(ui, cx.snap, &th.pal, &mut st.safety, cx.host.cmd_tx);
     crate::family_tab::render(ui, cx.snap, family, cx.host.cmd_tx, &th.pal);
 }
 

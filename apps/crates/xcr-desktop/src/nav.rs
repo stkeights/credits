@@ -500,6 +500,18 @@ pub const COMMANDS: &[Command] = &[
         Target::screen(Screen::Security),
     ),
     go(
+        "Scam shield",
+        "co-pilot copilot hold new recipient cancel code trusted",
+        Icon::Security,
+        Target::screen(Screen::Security),
+    ),
+    go(
+        "People I look after",
+        "co-pilot copilot guardian ward family watch sos",
+        Icon::Security,
+        Target::screen(Screen::Security),
+    ),
+    go(
         "Licences",
         "open source fonts icons",
         Icon::Info,

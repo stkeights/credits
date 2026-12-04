@@ -15,6 +15,7 @@ use xcr_types::{Address, Amount, Hash32, VaultState};
 use crate::exchange::ExchangeSnapshot;
 use crate::updater::AutoUpdateStatus;
 
+use super::shield;
 use super::{cancellable, group_tabs, milestones, ownership};
 use super::{cash_links, metered, presigned_later, trade_keys};
 
@@ -178,6 +179,8 @@ pub struct UiSnapshot {
     pub merchant: xcr_cli::merchant::MerchantView,
     /// Cancellable sends: pending payments both ways, and the new-recipient threshold.
     pub cancellable: cancellable::CancellableView,
+    /// The scam shield, the co-pilot and the people this wallet looks after.
+    pub shield: shield::ShieldView,
 }
 
 impl Default for UiSnapshot {
@@ -251,6 +254,7 @@ impl Default for UiSnapshot {
             safety: Default::default(),
             merchant: Default::default(),
             cancellable: Default::default(),
+            shield: Default::default(),
         }
     }
 }

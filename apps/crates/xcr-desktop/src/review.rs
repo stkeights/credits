@@ -48,6 +48,9 @@ struct CancelWindow {
     why_on: Option<String>,
     /// The command to send instead, for the chosen window.
     make: Arc<dyn Fn(u64) -> UserCommand + Send + Sync>,
+    /// The scam shield requires a window of at least this long: it can't be switched off or
+    /// made shorter here (core sends it that way whatever is chosen).
+    shield_min: Option<u64>,
 }
 
 impl Review {
@@ -96,8 +99,27 @@ impl Review {
             window_secs: xcr_cli::cancellable::DEFAULT_WINDOW_SECS,
             why_on,
             make: Arc::new(make),
+            shield_min: None,
         });
         self
+    }
+
+    /// The scam shield holds this payment: the cancel window is on, at least `min_secs` long,
+    /// and can't be switched off. Showing a switch that core would overrule would mislead
+    /// (Nielsen 1, visibility of system status). Call after [`Self::cancel_window`].
+    pub fn shield_window(mut self, min_secs: u64, why: impl Into<String>) -> Self {
+        if let Some(w) = self.cancel_window.as_mut() {
+            w.enabled = true;
+            w.window_secs = w.window_secs.max(min_secs);
+            w.shield_min = Some(min_secs);
+            w.why_on = Some(why.into());
+        }
+        self
+    }
+
+    /// Whether the review offers a cancel window.
+    pub fn has_cancel_window(&self) -> bool {
+        self.cancel_window.is_some()
     }
 
     /// The headline figure, e.g. the amount being sent.
@@ -335,20 +357,33 @@ fn show_cancel_window(ui: &mut egui::Ui, th: &Theme, w: &mut CancelWindow) {
     let pal = &th.pal;
     pal.well().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        kit::toggle_row(
-            ui,
-            th,
-            &mut w.enabled,
-            "Let me cancel this payment for a while",
-            "",
-        );
+        if w.shield_min.is_some() {
+            w.enabled = true;
+            kit::kv(ui, th, "Cancel window", "Required by your scam shield");
+        } else {
+            kit::toggle_row(
+                ui,
+                th,
+                &mut w.enabled,
+                "Let me cancel this payment for a while",
+                "",
+            );
+        }
         if w.enabled {
+            let min = w.shield_min.unwrap_or(0);
+            let mut choices: Vec<u64> = xcr_cli::cancellable::WINDOW_CHOICES_SECS
+                .into_iter()
+                .chain(w.shield_min)
+                .filter(|s| *s >= min)
+                .collect();
+            choices.sort_unstable();
+            choices.dedup();
             ui.horizontal(|ui| {
                 ui.label(TextRole::Subhead.text("Cancel window").color(pal.text_muted));
                 egui::ComboBox::from_id_salt("cancel_window_secs")
                     .selected_text(xcr_cli::cancellable::window_label(w.window_secs))
                     .show_ui(ui, |ui| {
-                        for secs in xcr_cli::cancellable::WINDOW_CHOICES_SECS {
+                        for secs in choices {
                             ui.selectable_value(
                                 &mut w.window_secs,
                                 secs,
@@ -497,6 +532,47 @@ mod tests {
             .expect("render")
             .save(std::path::Path::new(&dir).join("desktop-review-cancel-window.png"))
             .unwrap();
+    }
+
+    #[test]
+    fn a_shield_held_payment_keeps_its_window_and_cannot_switch_it_off() {
+        let (tx, rx) = mpsc::channel();
+        let pal = ThemePalette::light();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(800.0, 760.0))
+            .build(move |ctx| show(ctx, &pal, &tx));
+        crate::theme_qr::install_fonts(&h.ctx);
+        crate::theme_qr::apply_credits_theme(&h.ctx, false);
+        let longer = xcr_cli::cancellable::DEFAULT_WINDOW_SECS * 2;
+        let r = sample()
+            .cancel_window(false, None, |window_secs| {
+                UserCommand::Cancellable(crate::backend::cancellable::CancellableCommand::Send {
+                    to: String::from("@maya"),
+                    amount_str: String::from("25.000000"),
+                    window_secs,
+                })
+            })
+            .shield_window(
+                longer,
+                "Your scam shield keeps this on because @maya is new.",
+            );
+        request(&h.ctx, r);
+        h.run();
+        assert!(
+            h.query_by_label("Let me cancel this payment for a while")
+                .is_none(),
+            "no switch the shield would overrule"
+        );
+        assert!(h.query_by_label("Required by your scam shield").is_some());
+        assert!(h.query_by_label_contains("keeps this on because").is_some());
+        h.get_by_label("Send 25.00 XCR").click();
+        h.run();
+        match rx.try_recv() {
+            Ok(UserCommand::Cancellable(
+                crate::backend::cancellable::CancellableCommand::Send { window_secs, .. },
+            )) => assert_eq!(window_secs, longer),
+            _ => panic!("expected a cancellable send"),
+        }
     }
 
     #[test]

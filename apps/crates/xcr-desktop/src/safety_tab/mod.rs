@@ -24,9 +24,12 @@ mod vault_ops;
 // The tab and its cards.
 mod duress_card;
 mod legacy_card;
+mod looked_after;
 mod notebook_cards;
 mod send_review;
 mod shamir_card;
+mod shield_card;
+mod shield_sends;
 mod vault_card;
 mod view;
 
@@ -35,9 +38,11 @@ mod tests;
 
 pub use command::SafetyCommand;
 pub(crate) use handler::handle;
+pub use looked_after::render_looked_after;
 pub use send_review::{annotate_review, send_extras};
 pub(crate) use session::{
     after_balance_change, after_send, begin_session, data_dir, end_session, real_dir,
     reload_notebook,
 };
+pub use shield_card::{blocks as shield_blocks, held as shield_held, urgent_banners};
 pub use view::{SafetyUi, render};

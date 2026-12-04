@@ -89,6 +89,8 @@ impl DesktopController {
         load_vault_state_for_mode(&app_dir, init_st.active_mode, &mut init_st.vault);
         init_st.atomic_swaps.local_secrets = load_swap_secrets(&app_dir);
         init_st.p2p_fiat.escrows = load_fiat_escrows(&app_dir);
+        // Core keeps one network per process, mainnet unless told: tell it the saved one first.
+        xcr_cli::set_cli_network(init_st.active_mode.network());
         set_ponc_miner_threads(init_st.cpu_power_mode.thread_count());
         set_gpu_zk_boost_enabled(init_st.gpu_boost_enabled);
         if wallet_file.exists()
@@ -176,6 +178,11 @@ impl DesktopController {
 
             thread::spawn(move || {
                 super::external::sync(&app_dir_c, &state_c, &seed_c);
+                // A wallet opened at start (one without a password) is shown to core as any
+                // unlock is.
+                super::dispatch::sync_guards(
+                    &app_dir_c, &state_c, &seed_c, &bot_c, &t_port_c, &m_port_c,
+                );
                 if initial_earning {
                     let snap = read_state(&state_c);
                     if let (Some(practice), Some(mainnet)) =

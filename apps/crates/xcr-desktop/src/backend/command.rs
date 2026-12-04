@@ -4,6 +4,7 @@
 
 use xcr_types::{Amount, Hash32};
 
+use super::shield;
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
 use super::{cancellable, group_tabs, milestones, ownership, together};
 use super::{cash_links, metered, presigned_later, trade_keys};
@@ -200,6 +201,8 @@ pub enum UserCommand {
     PresignedLater(presigned_later::LaterCommand),
     /// Sending with a cancel window, cancelling, and the new-recipient threshold.
     Cancellable(cancellable::CancellableCommand),
+    /// The scam shield and the co-pilot. Signing ones arrive after the review.
+    Shield(shield::ShieldCommand),
     ShutdownAll,
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices
     /// (`payments_tab`). Money-moving actions arrive here only after the review dialog.

@@ -112,6 +112,9 @@ pub(crate) fn switch_network(
 ) {
     // Pause and clear any active trade-only proxy seed so Testnet bot keys never cross networks.
     *bot_proxy_seed.lock().unwrap() = None;
+    // Core keeps one network per process: tell it before anything runs on the new one, so
+    // network-dependent limits (cancel windows) are the new network's.
+    xcr_cli::set_cli_network(mode.network());
 
     // The seed's lock is released before the UI state's is taken.
     let derived = unlocked_seed.lock().unwrap().as_mut().map(|seed| {
@@ -151,6 +154,7 @@ pub(crate) fn switch_network(
         st.presigned_later = Default::default();
         st.ownership = Default::default();
         st.cancellable = Default::default();
+        st.shield = Default::default();
         st.latest_drop.clear();
         st.claimed_handle = match mode {
             ActiveNetworkMode::PracticeTestnet => st.practice_claimed_handle.clone(),
@@ -228,6 +232,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.trade_keys = fresh.trade_keys;
     st.presigned_later = fresh.presigned_later;
     st.safety = fresh.safety;
+    st.shield = fresh.shield;
 }
 
 /// After a decoy session: the real wallet's files and cached identity, as at startup.
@@ -240,6 +245,8 @@ pub(super) fn restore_real_wallet_view(
     if let Ok(cfg) = fs::read_to_string(app_dir.join("settings.txt")) {
         apply_settings_text(&cfg, st);
     }
+    // The real wallet's network is back: core follows it.
+    xcr_cli::set_cli_network(st.active_mode.network());
     load_vault_state_for_mode(app_dir, st.active_mode, &mut st.vault);
     st.atomic_swaps.local_secrets = load_swap_secrets(app_dir);
     st.p2p_fiat.escrows = load_fiat_escrows(app_dir);

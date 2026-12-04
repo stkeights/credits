@@ -25,6 +25,7 @@ use super::view::{SafetyUi, render};
 
 #[test]
 fn a_decoy_session_writes_to_its_own_folder_and_cleans_up() {
+    let _guards = crate::backend::guards_test_lock();
     let app = std::env::temp_dir().join(format!("xcr-desk-safety-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&app);
     let mut st = UiSnapshot::default();

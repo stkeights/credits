@@ -18,6 +18,7 @@ use super::duress_card::duress_card;
 use super::legacy_card::legacy_split_card;
 use super::notebook_cards::{alerts_card, check_words_card, contacts_card, envelopes_card};
 use super::shamir_card::shamir_backup_card;
+use super::shield_card::{ShieldForm, shield_cards};
 use super::vault_card::onchain_vault_card;
 
 /// Input boxes on the Safeguards tab.
@@ -49,6 +50,15 @@ pub struct SafetyUi {
     pub shamir_threshold: u8,
     pub shamir_total: u8,
     pub shamir_combine_input: String,
+    // The scam shield and the co-pilot:
+    pub(super) shield: ShieldForm,
+}
+
+impl SafetyUi {
+    /// Drops what was typed that must not outlive the session: passwords, PINs, cards.
+    pub fn scrub_secrets(&mut self) {
+        self.shield.cancel_code.clear();
+    }
 }
 
 impl Default for SafetyUi {
@@ -81,6 +91,7 @@ impl Default for SafetyUi {
             shamir_threshold: 2,
             shamir_total: 3,
             shamir_combine_input: String::new(),
+            shield: ShieldForm::default(),
         }
     }
 }
@@ -107,6 +118,8 @@ pub fn render(
     contacts_card(ui, snap, pal, st, cmd_tx);
     check_words_card(ui, snap, pal, st, cmd_tx);
     envelopes_card(ui, snap, pal, st, cmd_tx);
+    let th = kit::theme(pal);
+    shield_cards(ui, snap, &th, &mut st.shield, cmd_tx);
     onchain_vault_card(ui, snap, pal, st, cmd_tx);
     legacy_split_card(ui, snap, pal, st, cmd_tx);
     shamir_backup_card(ui, snap, pal, st, cmd_tx);

@@ -26,6 +26,7 @@ use super::persist::{
 };
 use super::rpc_pool::PollerRpcPool;
 use super::session::switch_network;
+use super::shield;
 use super::snapshot::{
     ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, read_state, set_toast,
 };
@@ -33,6 +34,10 @@ use super::spread_bot::run_spread_bot_tick;
 use super::swap_ops::refresh_swaps_and_fiat_snapshot;
 use super::vault_ops::refresh_vault_and_legacy_from_node;
 use super::{UnlockedSeed, cancellable, fallback_rpc_endpoint, wallet_route, wallet_rpc_endpoint};
+
+/// About every half minute, the scam shield's co-pilot notes are read (the network is asked
+/// nothing for a wallet that has nothing to watch).
+const GUARD_EVERY_TICKS: u64 = 20;
 
 /// Checks whether `st.auto_mainnet_armed` should trigger the automatic `2027-01-01T00:00:00Z`
 /// rollover (`now_unix >= MAINNET_GENESIS_UNLOCK_UNIX`). Disarms `st.auto_mainnet_armed = false`
@@ -256,6 +261,14 @@ pub(super) fn poll_network_and_wallet(
         && let Ok((_, matches)) =
             cli_scan_and_claim_stealth_v2_with_seed(&seed, primary, true, Some(scanned_non_mine))
     {
+        // A co-pilot's or a guardian's message rides on a payment of a few bits: kept for the
+        // passes that read them, and not shown as money someone sent.
+        let stub = shield::notes_stub(app_dir, &addr, active_mode);
+        let is_note = |memo: &Option<String>| memo.as_deref().is_some_and(shield::is_protocol_note);
+        for m in matches.iter().filter(|m| m.2 && is_note(&m.4)) {
+            shield::keep_note(&stub, &seed, m.4.as_deref().unwrap_or(""));
+        }
+        let matches: Vec<_> = matches.into_iter().filter(|m| !is_note(&m.4)).collect();
         for (_, amount, _, _, memo) in matches.iter().filter(|m| m.2) {
             with_book(app_dir, addr, active_mode, |b| {
                 b.record(
@@ -285,6 +298,18 @@ pub(super) fn poll_network_and_wallet(
                 );
             });
         }
+    }
+
+    // The co-pilot's and the guardian's passes, after the sweep so their notes are on file.
+    // Every wallet runs them the same way, the decoy too.
+    if tick.is_multiple_of(GUARD_EVERY_TICKS)
+        && let Some(seed) = unlocked_seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|z| *z.as_bytes())
+    {
+        shield::poll(state, app_dir, &seed, primary);
     }
 
     // Refresh tokens, liquidity pools, open orders, and on-chain Safety Vault / Legacy status:
