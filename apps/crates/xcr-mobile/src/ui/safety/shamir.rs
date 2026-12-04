@@ -240,9 +240,6 @@ pub(super) fn shamir_backup(
                     if widgets::pill(ui, pal, toggle_lbl).clicked() {
                         st.shamir_show_recovered_words = !st.shamir_show_recovered_words;
                     }
-                    if widgets::pill_icon(ui, pal, Icon::Copy, "Copy 24 words").clicked() {
-                        ui.ctx().copy_text(out.recovery_words.clone());
-                    }
                 });
                 if st.shamir_show_recovered_words {
                     word_grid(ui, pal, &out.recovery_words);
