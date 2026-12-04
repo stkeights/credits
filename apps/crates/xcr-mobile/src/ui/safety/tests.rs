@@ -135,7 +135,13 @@ fn live_veto_banner_shows_on_active_claim_and_unfinalized_gifts_never_surface() 
     );
     assert!(
         h.query_by_label("Always proud of you").is_some(),
-        "finalized 512-byte personal note did not render"
+        "a carried-out plan's private message did not render"
+    );
+    // The plan counts people in plain words.
+    assert!(
+        h.query_by_label_contains("Active plan · 2 people")
+            .is_some(),
+        "the plan's people did not render in plain words"
     );
     assert!(
         h.query_by_label("UNFINALIZED_MUST_NOT_SHOW").is_none(),

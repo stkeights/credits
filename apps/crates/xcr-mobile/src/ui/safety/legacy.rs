@@ -95,7 +95,7 @@ pub(super) fn legacy_split(
         ui,
         pal,
         Tone::Info,
-        "Never Inform While Alive. Beneficiaries cannot detect or view your Legacy Split plan while you are alive. Stealth recipients receive quantum-encrypted 512-byte personal notes unlocked strictly after finalization.",
+        "Nobody is told while you're alive. The people in your Legacy plan can't see it or find out about it. Someone you name by @handle or private address can get a private message from you, which opens only once the plan has been carried out.",
     );
 
     let _ = Card::new()
@@ -107,10 +107,7 @@ pub(super) fn legacy_split(
                 widgets::ok_line(
                     ui,
                     pal,
-                    &format!(
-                        "Active plan · {} blinded recipient(s)",
-                        ls.recipient_count
-                    ),
+                    &format!("Active plan · {}", people(ls.recipient_count)),
                 );
                 widgets::kv(
                     ui,
@@ -179,7 +176,7 @@ pub(super) fn legacy_split(
             widgets::note(
                 ui,
                 pal,
-                "One beneficiary per line (or separated by ;): <recipient>:<percent>[:<personal note>]. Percentages must add up to 100%. Use a stealth address (xcrstealth2_… or @handle) to attach a private 512-byte note.",
+                "One person per line (or separated by ;): <who>:<share>[:<message>]. The shares must add up to 100%. To leave someone a short private message, use their @handle or private address (xcrstealth2_…).",
             );
             pal.well().show(ui, |ui| {
                 ui.add(
@@ -265,17 +262,17 @@ pub(super) fn legacy_split(
         });
 
     let _ = Card::new()
-        .title("Shielded-pool Executor Card")
+        .title("Executor card")
         .show(ui, &theme, |ui| {
             ui.spacing_mut().item_spacing.y = xcr_ui::space::SM;
             widgets::note(
                 ui,
                 pal,
-                "Exports an xcrlegacy1_… key that can't spend anything: once your Legacy Split has been carried out, an executor uses it only to move this wallet's private balance into the plan's shares.",
+                "A key for the person who carries out your plan. It can't spend anything: once your Legacy plan has been carried out, it only moves this wallet's private balance into the plan's shares. It can see your private balance, so give it only to someone you trust.",
             );
             match &snap.legacy.executor_card {
                 None => {
-                    if Button::secondary("Export Executor Card")
+                    if Button::secondary("Export executor card")
                         .icon(Icon::Phrase)
                         .full_width()
                         .show(ui, &theme)
@@ -288,7 +285,7 @@ pub(super) fn legacy_split(
                     widgets::kv(
                         ui,
                         pal,
-                        "Owner Pocket",
+                        "For wallet",
                         RichText::new(owner.short_hex()).monospace().color(pal.text),
                     );
                     let preview: String = uri.chars().take(44).collect();
@@ -299,7 +296,7 @@ pub(super) fn legacy_split(
                             .color(pal.text),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        if widgets::pill_icon(ui, pal, Icon::Copy, "Copy Executor Card").clicked() {
+                        if widgets::pill_icon(ui, pal, Icon::Copy, "Copy executor card").clicked() {
                             ui.ctx().copy_text(uri.clone());
                         }
                         let qr_label = if st.show_executor_qr {
@@ -385,6 +382,15 @@ pub(super) fn legacy_split(
                 }
             }
         });
+}
+
+/// How many people a plan names, as words: "1 person", "3 people" (desktop's Legacy plan card
+/// says the same).
+fn people(n: impl Into<u64>) -> String {
+    match n.into() {
+        1 => String::from("1 person"),
+        n => format!("{} people", crate::core::group_thousands(n)),
+    }
 }
 
 /// A span of network epochs as time: the network closes one a minute (`EPOCHS_PER_DAY`), so

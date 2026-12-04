@@ -127,6 +127,14 @@ fn screens_say_no_protocol_words() {
         ("1-RTT", true),
         ("escrow", true),
         ("wgpu", true),
+        // The Legacy plan's words, as GETTING_STARTED's estate section and desktop's Legacy
+        // plan card say them: the people in your plan, a private message, an executor card.
+        ("blinded recipient", true),
+        ("shielded-pool", true),
+        ("shielded pool", true),
+        ("quantum-encrypted", true),
+        ("quantum encrypted", true),
+        ("512-byte", true),
     ];
     // (file under src, word, why it may stay)
     let allowed: &[(&str, &str, &str)] = &[(
