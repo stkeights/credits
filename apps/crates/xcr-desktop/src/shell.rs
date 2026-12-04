@@ -123,11 +123,17 @@ pub struct DesktopUi {
     pub advanced: screens::advanced::AdvancedUi,
     /// Family pockets and recovery contacts (Security) and the vault guardian (Grow).
     pub family: crate::family_tab::FamilyUi,
-    /// The "Update Credits?" dialog: which releases the user has already answered.
+    /// The "A new update is available." dialog: when it may show (see [`UpdatePrompt`]).
     update_prompt: UpdatePrompt,
 }
 
 impl DesktopUi {
+    /// Keeps the update dialog's *Later* in `store`, so the reminder stays once a day across
+    /// restarts.
+    pub fn remember_update_answers_in(&mut self, store: std::path::PathBuf) {
+        self.update_prompt = UpdatePrompt::load(store);
+    }
+
     pub fn new(start: Target) -> Self {
         let mut ui = Self {
             screen: Screen::Home,
@@ -525,8 +531,9 @@ impl DesktopUi {
     // Update dialog
     // -----------------------------------------------------------------------------------------
 
-    /// Asks "Update Credits?" when a newer signed release has been found and the user hasn't
-    /// answered for it yet. Nothing is installed unless the user picks *Update now*.
+    /// Shows "A new update is available." when a newer signed release has been found, unless the
+    /// user chose *Later* less than 24 hours ago. Nothing is installed unless the user picks
+    /// *Update now*.
     fn update_dialog(&mut self, ctx: &egui::Context, cx: &Cx) {
         let Some(manifest) = self.update_prompt.pending(&cx.snap.update_status).cloned() else {
             return;
@@ -543,7 +550,11 @@ impl DesktopUi {
             .backdrop_color(pal.scrim)
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.label(TextRole::Title2.text("Update Credits?").color(pal.text));
+                ui.label(
+                    TextRole::Title2
+                        .text("A new update is available.")
+                        .color(pal.text),
+                );
                 ui.add_space(space::XS);
                 ui.label(
                     TextRole::Body

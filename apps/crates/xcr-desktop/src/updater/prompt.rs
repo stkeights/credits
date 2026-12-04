@@ -2,47 +2,98 @@
 
 //! Asking the user before an update is installed.
 //!
-//! When the app finds a newer signed release (on start, then every 30 minutes) it asks
-//! *Update now* or *Later*. The only way the update dialog leads to an install is the user's
-//! *Update now*: [`UpdatePrompt::answer`] returns [`UserCommand::ApplyUpdateAndRestart`] for that
-//! answer and nothing for any other. The background check itself never installs anything.
-//! *Later* puts the question away for that release until the app is next opened; a newer
-//! release asks again.
+//! When the app finds a newer signed release (on start, then every 30 minutes) it shows
+//! "A new update is available." with *Update now* and *Later*. The only way the update dialog
+//! leads to an install is the user's *Update now*: [`UpdatePrompt::answer`] returns
+//! [`UserCommand::ApplyUpdateAndRestart`] for that answer and nothing for any other. The
+//! background check itself never installs anything.
+//!
+//! *Later* puts the dialog away for 24 hours, so it is a daily reminder rather than a nag: the
+//! time is kept in a small file beside the wallet, so closing and reopening the app does not
+//! bring it back early, and the first time the app is open after the 24 hours it shows again
+//! (for whichever release is newest by then). The top bar's update button shows it at once.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_sdk::DesktopUpdateManifest;
 
 use super::AutoUpdateStatus;
 use crate::backend::UserCommand;
 
-/// The user's answer to "Update Credits?".
+/// How long *Later* puts the update dialog away.
+pub const REMIND_AFTER_SECS: u64 = 24 * 60 * 60;
+
+/// The user's answer to the "A new update is available." dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateChoice {
     UpdateNow,
     Later,
 }
 
-/// What the update dialog has already asked about in this run of the app.
+/// When the update dialog may show, and what it has already been answered for.
 #[derive(Clone, Debug, Default)]
 pub struct UpdatePrompt {
-    /// The newest build the user has answered for, either way.
-    answered_build: Option<u64>,
+    /// The newest build the user chose *Update now* for in this run.
+    installing_build: Option<u64>,
+    /// When the user last chose *Later* (seconds since 1970), kept across restarts.
+    later_at: Option<u64>,
+    /// The user asked for the dialog from the top bar, so *Later* is set aside until answered.
+    reopened: bool,
+    /// The file that keeps `later_at`, if any (none in tests and screenshots).
+    store: Option<PathBuf>,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl UpdatePrompt {
-    /// The release to ask the user about now: one found newer than this app (downloaded or not)
-    /// that the user hasn't answered for yet.
-    pub fn pending<'a>(&self, status: &'a AutoUpdateStatus) -> Option<&'a DesktopUpdateManifest> {
-        match status {
-            AutoUpdateStatus::Available { manifest }
-            | AutoUpdateStatus::StagedReady { manifest }
-                if self
-                    .answered_build
-                    .is_none_or(|b| manifest.build_number > b) =>
-            {
-                Some(manifest)
-            }
-            _ => None,
+    /// A prompt that remembers *Later* in `store`, reading what an earlier run left there. A
+    /// missing or unreadable file means the dialog may show.
+    pub fn load(store: PathBuf) -> Self {
+        let later_at = fs::read_to_string(&store)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        Self {
+            later_at,
+            store: Some(store),
+            ..Self::default()
         }
+    }
+
+    /// The release to show the dialog for now, if any.
+    pub fn pending<'a>(&self, status: &'a AutoUpdateStatus) -> Option<&'a DesktopUpdateManifest> {
+        self.pending_at(status, now_unix())
+    }
+
+    /// [`Self::pending`] at `now` (seconds since 1970): a release newer than this app
+    /// (downloaded or not) that the user has not chosen to install, unless *Later* was chosen
+    /// less than 24 hours before `now` and the dialog was not asked for since.
+    pub fn pending_at<'a>(
+        &self,
+        status: &'a AutoUpdateStatus,
+        now: u64,
+    ) -> Option<&'a DesktopUpdateManifest> {
+        let manifest = match status {
+            AutoUpdateStatus::Available { manifest }
+            | AutoUpdateStatus::StagedReady { manifest } => manifest,
+            _ => return None,
+        };
+        if self
+            .installing_build
+            .is_some_and(|b| manifest.build_number <= b)
+        {
+            return None;
+        }
+        // A clock set back before the answer counts as "not yet".
+        let snoozed = self
+            .later_at
+            .is_some_and(|at| now < at.saturating_add(REMIND_AFTER_SECS));
+        (self.reopened || !snoozed).then_some(manifest)
     }
 
     /// Records the user's answer about `manifest`. Returns the command to send: the install for
@@ -52,20 +103,49 @@ impl UpdatePrompt {
         manifest: &DesktopUpdateManifest,
         choice: UpdateChoice,
     ) -> Option<UserCommand> {
-        self.answered_build = Some(
-            self.answered_build
-                .map_or(manifest.build_number, |b| b.max(manifest.build_number)),
-        );
+        self.answer_at(manifest, choice, now_unix())
+    }
+
+    /// [`Self::answer`] at `now` (seconds since 1970).
+    pub fn answer_at(
+        &mut self,
+        manifest: &DesktopUpdateManifest,
+        choice: UpdateChoice,
+        now: u64,
+    ) -> Option<UserCommand> {
+        self.reopened = false;
         match choice {
-            UpdateChoice::UpdateNow => Some(UserCommand::ApplyUpdateAndRestart),
-            UpdateChoice::Later => None,
+            UpdateChoice::UpdateNow => {
+                self.installing_build = Some(
+                    self.installing_build
+                        .map_or(manifest.build_number, |b| b.max(manifest.build_number)),
+                );
+                Some(UserCommand::ApplyUpdateAndRestart)
+            }
+            UpdateChoice::Later => {
+                self.later_at = Some(now);
+                self.save();
+                None
+            }
         }
     }
 
-    /// Asks again about the release already answered *Later* (the user clicked the update
-    /// button in the top bar).
+    /// Shows the dialog again at once (the user clicked the update button in the top bar).
     pub fn reopen(&mut self) {
-        self.answered_build = None;
+        self.reopened = true;
+        self.installing_build = None;
+    }
+
+    /// Writes `later_at` to the store, through a temporary file so a crash leaves the old one.
+    /// Failing to write only means the reminder may come back sooner.
+    fn save(&self) {
+        let (Some(store), Some(at)) = (&self.store, self.later_at) else {
+            return;
+        };
+        let tmp = store.with_extension("tmp");
+        if fs::write(&tmp, format!("{at}\n")).is_ok() && fs::rename(&tmp, store).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -93,9 +173,10 @@ mod tests {
     fn nothing_is_installed_without_the_users_yes() {
         let mut prompt = UpdatePrompt::default();
         let r300 = release(300);
+        let t0 = 1_800_000_000;
 
         // Every state the background check can leave behind: none of them asks for an install
-        // by itself, and only a found release is asked about.
+        // by itself, and only a found release is shown.
         for status in [
             AutoUpdateStatus::UpToDate,
             AutoUpdateStatus::Checking,
@@ -105,7 +186,7 @@ mod tests {
             },
             AutoUpdateStatus::Error(String::from("offline")),
         ] {
-            assert!(prompt.pending(&status).is_none(), "{status:?}");
+            assert!(prompt.pending_at(&status, t0).is_none(), "{status:?}");
         }
         let available = AutoUpdateStatus::Available {
             manifest: r300.clone(),
@@ -113,31 +194,80 @@ mod tests {
         let staged = AutoUpdateStatus::StagedReady {
             manifest: r300.clone(),
         };
-        assert_eq!(prompt.pending(&available), Some(&r300));
-        assert_eq!(prompt.pending(&staged), Some(&r300));
+        assert_eq!(prompt.pending_at(&available, t0), Some(&r300));
+        assert_eq!(prompt.pending_at(&staged, t0), Some(&r300));
 
-        // Later: no install, and no asking again about this release in this run, even once it
-        // has been downloaded.
-        let cmd = prompt.answer(&r300, UpdateChoice::Later);
+        // Later installs nothing.
+        let cmd = prompt.answer_at(&r300, UpdateChoice::Later, t0);
         assert!(!installs(&cmd) && cmd.is_none());
-        assert!(prompt.pending(&available).is_none());
-        assert!(prompt.pending(&staged).is_none());
 
-        // A newer release asks again.
+        // Only Update now installs, and that release is then not shown again.
         let r301 = release(301);
         let available_301 = AutoUpdateStatus::Available {
             manifest: r301.clone(),
         };
-        assert_eq!(prompt.pending(&available_301), Some(&r301));
-
-        // The top bar's update button asks again about the one put off.
         prompt.reopen();
-        assert_eq!(prompt.pending(&staged), Some(&r300));
-
-        // Only Update now installs, and the question is then answered.
-        let cmd = prompt.answer(&r301, UpdateChoice::UpdateNow);
+        let cmd = prompt.answer_at(&r301, UpdateChoice::UpdateNow, t0 + 10);
         assert!(installs(&cmd));
-        assert!(prompt.pending(&available_301).is_none());
-        assert!(prompt.pending(&staged).is_none());
+        assert!(prompt.pending_at(&available_301, t0 + 10).is_none());
+        assert!(prompt.pending_at(&staged, t0 + 10).is_none());
+    }
+
+    #[test]
+    fn later_reminds_once_a_day_even_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("xcr_update_later_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("update-later");
+        let r300 = release(300);
+        let available = AutoUpdateStatus::Available {
+            manifest: r300.clone(),
+        };
+        let t0 = 1_800_000_000;
+
+        let mut prompt = UpdatePrompt::load(store.clone());
+        assert_eq!(prompt.pending_at(&available, t0), Some(&r300));
+        assert!(prompt.answer_at(&r300, UpdateChoice::Later, t0).is_none());
+
+        // Put away for the rest of the day, also for a newer release, and also after a restart.
+        assert!(prompt.pending_at(&available, t0 + 3_600).is_none());
+        let r301 = release(301);
+        let available_301 = AutoUpdateStatus::Available {
+            manifest: r301.clone(),
+        };
+        assert!(prompt.pending_at(&available_301, t0 + 3_600).is_none());
+        let reopened = UpdatePrompt::load(store.clone());
+        assert!(
+            reopened
+                .pending_at(&available, t0 + REMIND_AFTER_SECS - 1)
+                .is_none()
+        );
+
+        // The first look after 24 hours shows it again, for the newest release.
+        assert_eq!(
+            reopened.pending_at(&available_301, t0 + REMIND_AFTER_SECS),
+            Some(&r301)
+        );
+
+        // The top bar shows it at once, and answering Later again starts a new day.
+        let mut prompt = reopened;
+        prompt.reopen();
+        assert_eq!(prompt.pending_at(&available, t0 + 60), Some(&r300));
+        prompt.answer_at(&r300, UpdateChoice::Later, t0 + 60);
+        assert!(prompt.pending_at(&available, t0 + 120).is_none());
+        assert!(
+            UpdatePrompt::load(store.clone())
+                .pending_at(&available, t0 + 60 + REMIND_AFTER_SECS - 1)
+                .is_none()
+        );
+
+        // A missing or damaged file never hides the dialog.
+        fs::write(&store, "not a time").unwrap();
+        assert!(
+            UpdatePrompt::load(store)
+                .pending_at(&available, t0)
+                .is_some()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -91,9 +91,11 @@ impl CreditsDesktopApp {
         apply_credits_theme(&cc.egui_ctx, initial_dark);
         let args: Vec<String> = std::env::args().skip(1).collect();
         let env = std::env::var("XCR_DESKTOP_TAB").ok();
+        let mut ui = DesktopUi::new(nav::initial_target(&args, env.as_deref()));
+        ui.remember_update_answers_in(ctrl.app_dir.join("update-later"));
         Self {
             ctrl,
-            ui: DesktopUi::new(nav::initial_target(&args, env.as_deref())),
+            ui,
             applied_dark_mode: Some(initial_dark),
         }
     }
