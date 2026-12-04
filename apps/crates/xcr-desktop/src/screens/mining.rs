@@ -85,6 +85,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                 {
                     cx.send(UserCommand::SetEarningEnabled(on));
                 }
+                crate::phone_link_tab::mining_line(ui, &th, snap);
                 kit::divider(ui, &th);
                 kit::subheading(ui, &th, "Processor power");
                 let modes = [CpuPowerMode::Eco, CpuPowerMode::Balanced, CpuPowerMode::Max];

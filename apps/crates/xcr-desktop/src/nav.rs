@@ -542,6 +542,12 @@ pub const COMMANDS: &[Command] = &[
         Target::screen(Screen::Node),
     ),
     go(
+        "Use this computer from your phone",
+        "phone mobile pair qr code node port lan wifi rewards earn to phone wallet key",
+        Icon::Node,
+        Target::screen(Screen::Node).card(crate::phone_link_tab::TITLE),
+    ),
+    go(
         "Outbox",
         "offline waiting send later pass on relay forward queue retry",
         Icon::Upload,

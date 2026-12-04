@@ -53,6 +53,7 @@ mod outbox_tab;
 mod ownership_ui;
 mod p2p_fiat;
 mod payments_tab;
+mod phone_link_tab;
 mod qr_sequence;
 mod recovery;
 mod review;
@@ -152,7 +153,7 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 98] = [
+    const SOURCES: [(&str, &str); 100] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
@@ -298,6 +299,8 @@ mod glyph_tests {
         ("outbox.rs", include_str!("outbox.rs")),
         ("outbox_tab.rs", include_str!("outbox_tab.rs")),
         ("backend/outbox.rs", include_str!("backend/outbox.rs")),
+        ("phone_link_tab.rs", include_str!("phone_link_tab.rs")),
+        ("backend/home_node.rs", include_str!("backend/home_node.rs")),
         ("safety_tab/mod.rs", include_str!("safety_tab/mod.rs")),
         (
             "safety_tab/command.rs",

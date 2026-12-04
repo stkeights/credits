@@ -170,6 +170,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
             });
         },
     );
+    // Use this computer from your phone: the code for the phone, and rewards to a phone.
+    crate::phone_link_tab::render(ui, cx);
     // Offline and connectivity: paying and receiving without a connection.
     crate::offline_tab::render(ui, cx.snap, &cx.th.pal, offline, cx.host.cmd_tx);
 }
