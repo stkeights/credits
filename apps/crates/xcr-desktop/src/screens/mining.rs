@@ -157,19 +157,19 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
         },
         |ui, _| {
             kit::card(ui, &th, "Next payout", |ui| {
-                let elapsed = snap.last_epoch_change.elapsed().as_secs_f32();
+                // Still words, no bar filling up: a payout every minute is a fact, not
+                // something to watch or wait for (no countdown pressure, no variable-reward
+                // pull; DESIGN.md §1.8 and §4 motion). Home says the same.
                 if snap.earning_enabled {
-                    // The bar shows the minute passing; the words stay still (no ticking
-                    // seconds), as on Home.
-                    kit::progress(
+                    kit::status_line(
                         ui,
                         &th,
-                        (elapsed / 60.0).clamp(0.0, 1.0),
-                        &format!("Within a minute, at the end of epoch {}", snap.epoch),
                         Tone::Success,
+                        Icon::Pending,
+                        &format!("Within a minute, at the end of epoch {}", snap.epoch),
                     );
                 } else {
-                    kit::progress(ui, &th, 0.0, "Earning is paused", Tone::Neutral);
+                    kit::status_line(ui, &th, Tone::Neutral, Icon::Pending, "Earning is paused");
                 }
                 ui.add_space(space::SM);
                 kit::kv(

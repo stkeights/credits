@@ -539,7 +539,8 @@ fn mainnet_opening_is_told_in_days_not_ticking_seconds() {
     }
 }
 
-/// The next payout reads "Within a minute" on Home and Mining, never seconds counting down.
+/// The next payout reads "Within a minute" on Home and Mining, never seconds counting down
+/// and never a bar filling up.
 #[test]
 fn the_next_payout_is_told_without_a_seconds_counter() {
     for screen in [Screen::Home, Screen::Mining] {
@@ -559,6 +560,12 @@ fn the_next_payout_is_told_without_a_seconds_counter() {
         assert!(
             h.query_all_by_label_contains("In about").next().is_none(),
             "{screen:?}: a payout countdown"
+        );
+        // Nor a bar filling up toward it: still words only.
+        assert!(
+            !h.query_all_by_label_contains("Within a minute")
+                .any(|n| n.role() == egui::accesskit::Role::ProgressIndicator),
+            "{screen:?}: a moving payout bar"
         );
     }
 }
