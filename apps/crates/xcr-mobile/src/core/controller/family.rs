@@ -12,11 +12,13 @@ use super::{Worker, mutate, now_secs, read};
 use crate::core::net::Network;
 
 impl Worker {
-    fn wallet_ctx(&self, network: Network) -> PaymentsCtx<'_> {
+    /// `dir` is [`crate::core::storage::Paths::data`], so a decoy session's family files stay in
+    /// its throwaway folder.
+    fn wallet_ctx<'a>(&self, network: Network, dir: &'a std::path::Path) -> PaymentsCtx<'a> {
         PaymentsCtx {
             seed: self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes()),
             node: self.endpoint(),
-            dir: &self.paths.dir,
+            dir,
             network: network.tag(),
             now_unix: now_secs(),
         }
@@ -24,7 +26,8 @@ impl Worker {
 
     pub(super) fn family(&self, action: FamilyAction) {
         let snap = read(&self.state);
-        let ctx = self.wallet_ctx(snap.network);
+        let dir = self.paths.data();
+        let ctx = self.wallet_ctx(snap.network, &dir);
         // Background refreshes stay quiet when they fail; the screen keeps what it had.
         let quiet = action.is_background();
         let mut view = snap.family.clone();
@@ -39,7 +42,8 @@ impl Worker {
 
     pub(super) fn guardian(&self, action: GuardianAction) {
         let snap = read(&self.state);
-        let ctx = self.wallet_ctx(snap.network);
+        let dir = self.paths.data();
+        let ctx = self.wallet_ctx(snap.network, &dir);
         let quiet = action.is_background();
         let mut view = snap.guardian.clone();
         let res = xcr_cli::guardian::run(action, &ctx, &mut view);

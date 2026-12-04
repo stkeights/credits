@@ -18,7 +18,7 @@ impl Worker {
         let ctx = OfflineCtx {
             seed,
             node,
-            dir: &self.paths.dir,
+            dir: &self.paths.data(),
             network,
             now_unix: now_secs(),
         };

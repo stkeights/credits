@@ -94,8 +94,9 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 pub struct Controller {
     state: Shared,
     books: Books,
-    /// The data folder; `None` for an offline (screenshot) controller.
-    dir: Option<std::path::PathBuf>,
+    /// Where the app's files are; `None` for an offline (screenshot) controller. Wallet files
+    /// are read through [`Paths::data`], so a decoy session never opens one in the app's folder.
+    paths: Option<Arc<Paths>>,
     cmd_tx: mpsc::Sender<Command>,
     poke_tx: mpsc::Sender<()>,
     seed: SeedSlot,
@@ -131,8 +132,8 @@ impl Controller {
         };
         load_vault_for_network(&paths, init.network, &mut init.vault);
         init.balance = init.total_in_vault();
-        init.swaps.local_secrets = load_swap_secrets(&paths.dir);
-        init.fiat.escrows = load_fiat_escrows(&paths.dir);
+        init.swaps.local_secrets = load_swap_secrets(&paths.data());
+        init.fiat.escrows = load_fiat_escrows(&paths.data());
         if let Ok(raw) = fs::read(paths.wallet()) {
             init.initialized = true;
             // Mobile always encrypts. A plain wallet copied over from the desktop still opens.
@@ -216,7 +217,7 @@ impl Controller {
         Self {
             state,
             books,
-            dir: Some(paths.dir.clone()),
+            paths: Some(Arc::clone(&paths)),
             cmd_tx,
             poke_tx,
             seed,
@@ -242,7 +243,7 @@ impl Controller {
         Self {
             state: Arc::new(Mutex::new(Arc::new(snapshot))),
             books: Books::default(),
-            dir: None,
+            paths: None,
             cmd_tx,
             poke_tx,
             seed: Arc::new(Mutex::new(None)),
@@ -281,8 +282,8 @@ impl Controller {
     /// while locked.
     pub fn tax_csv(&self, year: Option<i64>) -> Option<(String, usize)> {
         let seed = *self.seed.lock().unwrap().as_ref()?.as_bytes();
-        let dir = self.dir.as_ref()?;
-        let entries = self.books.current(dir, &self.state, |b| b.entries(&seed));
+        let dir = self.paths.as_ref()?.data();
+        let entries = self.books.current(&dir, &self.state, |b| b.entries(&seed));
         let csv = xcr_sdk::tax_csv(&entries, year);
         let rows = csv.lines().count().saturating_sub(1);
         Some((csv, rows))

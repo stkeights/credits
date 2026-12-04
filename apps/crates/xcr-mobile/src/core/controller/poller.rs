@@ -146,7 +146,7 @@ impl Poller {
                 let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
                 cancellable::refresh(
                     &self.state,
-                    &self.paths.dir,
+                    &self.paths,
                     st.address,
                     seed.as_ref(),
                     p.endpoint(),

@@ -7,9 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use xcr_cli::merchant::MerchantAction;
+use xcr_cli::offline::OfflineAction;
 use xcr_cli::wallet_safety::SafetyAction;
+use xcr_mobile::core::controller::cancellable::CancellableCommand;
 use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
+use xcr_sdk::payment_receipts::TravelRuleParty;
+use xcr_types::Amount;
 
 const PASSCODE: &str = "correct horse";
 const PIN: &str = "135790";
@@ -116,6 +121,34 @@ fn the_duress_pin_opens_only_the_decoy() {
     });
     ctrl.send(Command::SetHideFigures(true));
     wait(&ctrl, "hide figures", |s| s.hide_figures);
+    // Per-wallet books kept by core go to the decoy's folder too: the cancel-window threshold,
+    // the offline limit and the travel-rule details each write a file for this wallet.
+    let threshold = Amount::from_credits(7).unwrap();
+    ctrl.send(Command::Cancellable(CancellableCommand::SetThreshold(
+        threshold,
+    )));
+    wait(&ctrl, "decoy threshold", |s| {
+        s.cancellable.threshold == threshold
+    });
+    let limit = Amount::from_credits(3).unwrap();
+    ctrl.send(Command::Offline(OfflineAction::SetLimit {
+        limit: Some(limit),
+    }));
+    wait(&ctrl, "decoy offline limit", |s| {
+        s.toast
+            .as_ref()
+            .is_some_and(|t| t.0.contains("offline payment"))
+    });
+    ctrl.send(Command::Merchant(MerchantAction::SaveTravelProfile(
+        Box::new(TravelRuleParty {
+            primary_name: "Decoy".into(),
+            ..Default::default()
+        }),
+    )));
+    wait(&ctrl, "decoy travel details", |s| {
+        s.merchant.travel_profile.is_some()
+    });
+    let _ = ctrl.tax_csv(None);
     assert_eq!(files(&dir), before, "the decoy wrote to the app's folder");
 
     // Inside the decoy, "setting a duress PIN" can't touch the real wallet.

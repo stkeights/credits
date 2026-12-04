@@ -8,7 +8,7 @@
 //! `xcr_cli::cancellable`.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use xcr_cli::cancellable::{
     CancellableBook, cancel_send_with_seed, cancellable_book_path, cancellable_recipient,
@@ -16,7 +16,7 @@ use xcr_cli::cancellable::{
 };
 use xcr_types::{Address, Amount, Hash32};
 
-use super::{Shared, Worker, fee, mutate, network_error, read, toast};
+use super::{Paths, Shared, Worker, fee, mutate, network_error, read, toast};
 
 /// What the send review and the pending list ask for. Amounts are parsed by the UI.
 #[derive(Debug)]
@@ -46,21 +46,25 @@ impl CancellableCommand {
 }
 
 /// The wallet's cancellable-send book for the wallet and network in `state`.
-pub(super) fn book_path(dir: &Path, state: &Shared) -> PathBuf {
+///
+/// It takes [`Paths`] rather than a folder so that it always lands where the open wallet's
+/// data goes ([`Paths::data`]): a decoy session's book stays in its throwaway folder, and the
+/// app's folder never gains a file that only a decoy session would write.
+pub(super) fn book_path(paths: &Paths, state: &Shared) -> PathBuf {
     let st = read(state);
-    cancellable_book_path(dir, &st.address, st.network.tag())
+    cancellable_book_path(&paths.data(), &st.address, st.network.tag())
 }
 
 /// Re-reads pending sends for `me`, and tells the user when one became final or was
 /// cancelled. Used by the poller and after each command.
 pub(super) fn refresh(
     state: &Shared,
-    dir: &Path,
+    paths: &Paths,
     me: Address,
     seed: Option<&[u8; 32]>,
     node: SocketAddr,
 ) {
-    let book = book_path(dir, state);
+    let book = book_path(paths, state);
     let before = read(state).cancellable.clone();
     let (view, mut news) = before.refreshed(&me, seed, &book, node);
     mutate(state, |st| {
@@ -74,7 +78,7 @@ pub(super) fn refresh(
 impl Worker {
     /// Remembers that this wallet has paid `to`, after any successful payment.
     pub(super) fn remember_paid(&self, seed: &[u8; 32], to: &str) {
-        CancellableBook::remember_paid(&book_path(&self.paths.dir, &self.state), seed, to);
+        CancellableBook::remember_paid(&book_path(&self.paths, &self.state), seed, to);
         let key = recipient_key(to);
         mutate(&self.state, |st| {
             if !st.cancellable.known_recipients.contains(&key) {
@@ -87,7 +91,7 @@ impl Worker {
         let Some(seed) = self.seed() else { return };
         let ep = self.endpoint();
         let me = read(&self.state).address;
-        let book = book_path(&self.paths.dir, &self.state);
+        let book = book_path(&self.paths, &self.state);
         match cmd {
             CancellableCommand::Refresh => {}
             CancellableCommand::Send {
@@ -109,7 +113,7 @@ impl Worker {
                 ) {
                     Ok(Some(o)) => {
                         self.shield_sent(&seed, &to, &o);
-                        return refresh(&self.state, &self.paths.dir, me, Some(&seed), ep);
+                        return refresh(&self.state, &self.paths, me, Some(&seed), ep);
                     }
                     Ok(None) => {}
                     Err(e) => return self.fail(network_error(&e)),
@@ -128,7 +132,7 @@ impl Worker {
                                 &seed,
                                 &xcr_cli::co_pilot::ShieldTo::both(&to, recipient),
                             );
-                            self.books.current(&self.paths.dir, &self.state, |b| {
+                            self.books.current(&self.paths.data(), &self.state, |b| {
                                 b.record(
                                     &seed,
                                     xcr_sdk::KIND_SENT,
@@ -163,6 +167,6 @@ impl Worker {
                 ));
             }
         }
-        refresh(&self.state, &self.paths.dir, me, Some(&seed), ep);
+        refresh(&self.state, &self.paths, me, Some(&seed), ep);
     }
 }

@@ -145,8 +145,8 @@ pub(crate) fn restore_real_view(paths: &Paths, st: &mut Snapshot) {
     st.handle = load_network_handle(paths, s.network, &s);
     load_vault_for_network(paths, s.network, &mut st.vault);
     st.balance = st.total_in_vault();
-    st.swaps.local_secrets = xcr_cli::swaps::load_swap_secrets(&paths.dir);
-    st.fiat.escrows = xcr_cli::swaps::load_fiat_escrows(&paths.dir);
+    st.swaps.local_secrets = xcr_cli::swaps::load_swap_secrets(&paths.data());
+    st.fiat.escrows = xcr_cli::swaps::load_fiat_escrows(&paths.data());
 }
 
 /// After the history noticed a balance change, or a private payment came in.

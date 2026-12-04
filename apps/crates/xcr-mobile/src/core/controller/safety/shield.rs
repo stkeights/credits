@@ -137,7 +137,7 @@ impl Worker {
         to: &str,
         o: &ShieldedOutcome,
     ) {
-        let book = super::super::cancellable::book_path(&self.paths.dir, &self.state);
+        let book = super::super::cancellable::book_path(&self.paths, &self.state);
         CancellableBook::remember_made(&book, seed, &o.send);
         self.remember_paid(seed, to);
         self.books.current(&self.paths.data(), &self.state, |b| {

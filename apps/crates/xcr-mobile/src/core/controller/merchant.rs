@@ -14,7 +14,7 @@ impl Worker {
         let ctx = MerchantCtx {
             seed,
             node: self.endpoint(),
-            dir: &self.paths.dir,
+            dir: &self.paths.data(),
             network,
             now_unix: now_secs(),
         };
