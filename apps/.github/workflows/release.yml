@@ -7,6 +7,12 @@
 #   SHA256SUMS.txt                     their SHA-256 digests
 #   install-desktop.sh / .ps1          the installers, fixed to this tag
 #
+# Every one of them carries the command line tool `xcr-cli`, built from this repository's
+# Cargo.lock, so it is the same xcr-core the app links. On Windows and Linux it is inside the
+# app's executable (build.rs, XCR_DESKTOP_BUNDLED_CLI), and the app puts it beside itself; on
+# macOS it is Credits.app/Contents/MacOS/xcr-cli, signed with the bundle. Either way the signed
+# manifest's SHA-256 for the app covers the tool too, and an app update brings the matching tool.
+#
 # All are built from the tagged commit with --locked. Each file also gets a GitHub
 # build-provenance attestation, which says which commit and which run of this workflow produced
 # it (`gh attestation verify <file> --repo xcr-org/xcr-desktop`).
@@ -116,19 +122,23 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: xcr-desktop.exe
+            cli: xcr-cli.exe
             artifact: xcr-desktop-windows-x86_64.exe
           # The macOS executables go into Credits.app in the `macos-bundle` job.
           - os: macos-14
             target: aarch64-apple-darwin
             bin: xcr-desktop
+            cli: xcr-cli
             artifact: xcr-desktop-macos-aarch64-bin
           - os: macos-15-intel
             target: x86_64-apple-darwin
             bin: xcr-desktop
+            cli: xcr-cli
             artifact: xcr-desktop-macos-x86_64-bin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin: xcr-desktop
+            cli: xcr-cli
             artifact: xcr-desktop-linux-x86_64
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -143,17 +153,42 @@ jobs:
       - name: Install Linux GUI headers
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      # The command line tool, from the xcr-core that Cargo.lock pins for the app.
+      - name: Build xcr-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-cli --bin xcr-cli
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p xcr-desktop
-      - name: Stage the binary under its release name
         shell: bash
         run: |
+          set -euo pipefail
+          # Windows and Linux carry xcr-cli inside the app; macOS puts it in Credits.app.
+          if [ "$RUNNER_OS" != macOS ]; then
+            export XCR_DESKTOP_BUNDLED_CLI="$PWD/target/${{ matrix.target }}/release/${{ matrix.cli }}"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }} -p xcr-desktop
+      - name: The app installs the xcr-cli it carries
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          check="$RUNNER_TEMP/cli-check"
+          mkdir -p "$check/data"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$check/"
+          APPDATA="$check/data" HOME="$check/data" "$check/${{ matrix.bin }}" --install-cli
+          cmp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "$check/${{ matrix.cli }}"
+          "$check/${{ matrix.cli }}" --version
+      - name: Stage the binaries under their release names
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          if [ "$RUNNER_OS" = macOS ]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.cli }}" "dist/${{ matrix.artifact }}-cli"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.target }}
-          path: dist/${{ matrix.artifact }}
+          path: dist/
           if-no-files-found: error
           retention-days: 7
 
@@ -196,10 +231,12 @@ jobs:
           app="Credits.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           install -m 0755 "bin/xcr-desktop-macos-${{ matrix.arch }}-bin" "$app/Contents/MacOS/xcr-desktop"
+          install -m 0755 "bin/xcr-desktop-macos-${{ matrix.arch }}-bin-cli" "$app/Contents/MacOS/xcr-cli"
           sed -e "s/@VERSION@/$series.$build/" -e "s/@BUILD@/$build/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           plutil -lint "$app/Contents/Info.plist"
           printf 'APPL????' > "$app/Contents/PkgInfo"
           lipo -info "$app/Contents/MacOS/xcr-desktop"
+          lipo -info "$app/Contents/MacOS/xcr-cli"
 
       - name: Sign Credits.app
         env:
@@ -219,15 +256,21 @@ jobs:
             rm -f "$RUNNER_TEMP/cert.p12"
             security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_pw" "$keychain" >/dev/null
             security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            # Inside out: the command line tool first, then the bundle that seals it.
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" --keychain "$keychain" Credits.app/Contents/MacOS/xcr-cli
             codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" --keychain "$keychain" Credits.app
             echo "SIGNED_BY_DEVELOPER_ID=1" >> "$GITHUB_ENV"
             echo "Signed with Developer ID: $MACOS_SIGNING_IDENTITY"
           else
+            codesign --force --sign - Credits.app/Contents/MacOS/xcr-cli
             codesign --force --sign - Credits.app
             echo "::warning::No Developer ID secrets: Credits.app is signed ad hoc and not notarized. In-app updates still work; a copy downloaded in a browser needs right-click > Open the first time."
           fi
           codesign --verify --deep --strict --verbose=2 Credits.app
+          codesign --verify --strict --verbose=2 Credits.app/Contents/MacOS/xcr-cli
           codesign --display --verbose=2 Credits.app
+          # This runner is Apple Silicon, so only that build of the tool can run here.
+          if [ "${{ matrix.arch }}" = aarch64 ]; then Credits.app/Contents/MacOS/xcr-cli --version; fi
 
       - name: Notarize and staple Credits.app
         env:
@@ -293,7 +336,8 @@ jobs:
           set -euo pipefail
           cd release
           # The bare macOS executables were only the input of Credits.app.
-          rm -f xcr-desktop-macos-aarch64-bin xcr-desktop-macos-x86_64-bin
+          rm -f xcr-desktop-macos-aarch64-bin xcr-desktop-macos-x86_64-bin \
+            xcr-desktop-macos-aarch64-bin-cli xcr-desktop-macos-x86_64-bin-cli
           for f in xcr-desktop-windows-x86_64.exe Credits-macos-aarch64.app.zip Credits-macos-x86_64.app.zip xcr-desktop-linux-x86_64; do
             [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
           done
@@ -320,6 +364,8 @@ jobs:
           set -euo pipefail
           cat > notes.md <<EOF
           Credits Desktop \`$TAG\`, built from commit \`$GITHUB_SHA\`.
+
+          Each download includes the command line tool \`xcr-cli\`, built from the same xcr-core as the app. On Windows and Linux the installers put it on your PATH; on macOS it is \`Credits.app/Contents/MacOS/xcr-cli\`. App updates keep it up to date.
 
           Verify a download before you run it:
 

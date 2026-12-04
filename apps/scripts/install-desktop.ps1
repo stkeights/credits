@@ -36,6 +36,10 @@
 # Puts `xcr-desktop.exe` into `%LOCALAPPDATA%\Programs\Credits` and creates Desktop & Start Menu
 # shortcuts (with optional Start-on-Login).
 #
+# Every release also carries the command line tool `xcr-cli.exe`, built from the same xcr-core as
+# the app. The app puts it beside itself (`xcr-desktop.exe --install-cli`), this installer adds
+# that folder to your user PATH, and app updates keep the tool up to date.
+#
 # Where the binary comes from:
 #
 # - A named release (`-ReleaseTag desktop-X.Y.N`, `$env:XCR_DESKTOP_TAG`, or the tag written into
@@ -117,10 +121,14 @@ if ($ReleaseTag -ne "") {
     Write-Host "SHA-256 matches SHA256SUMS.txt and the release manifest: $Actual"
 
     # 3. The release authority's signatures on that manifest (classical and quantum-safe), against
-    #    the keys compiled into xcr-cli. The installed app checks the same on every update.
-    $Cli = Get-Command xcr-cli.exe -ErrorAction SilentlyContinue
-    if ($Cli) {
-        & $Cli.Source release-verify $ManifestPath $BuiltExe
+    #    the keys compiled into xcr-cli: the one an earlier install put beside the app, else one on
+    #    PATH. The installed app checks the same on every update.
+    $CliPath = Join-Path $InstallDir "xcr-cli.exe"
+    if (-not (Test-Path -LiteralPath $CliPath)) {
+        $CliPath = (Get-Command xcr-cli.exe -ErrorAction SilentlyContinue).Source
+    }
+    if ($CliPath) {
+        & $CliPath release-verify $ManifestPath $BuiltExe
         if ($LASTEXITCODE -ne 0) { throw "SECURITY ALERT: desktop-update.manifest isn't signed by the release authority; nothing was installed" }
         Write-Host "Release authority signatures verified."
     } else {
@@ -190,6 +198,39 @@ if (Test-Path $TargetExe) {
 }
 if ($DownloadDir) { Remove-Item -Recurse -Force $DownloadDir -ErrorAction SilentlyContinue }
 
+# The command line tool: the app writes the copy it carries beside itself. It is a windowed app,
+# so Start-Process waits for it and reads its exit code.
+$CliExe = Join-Path $InstallDir "xcr-cli.exe"
+$CliRun = Start-Process -FilePath $TargetExe -ArgumentList "--install-cli" -Wait -PassThru -WindowStyle Hidden
+switch ($CliRun.ExitCode) {
+    0 { $CliNote = $CliExe }
+    2 { $CliNote = "left the existing $CliExe as it is (run 'xcr-desktop.exe --install-cli --replace' to replace it)" }
+    3 { $CliNote = "not in this build (release builds carry it)" }
+    default { $CliNote = "not installed (exit code $($CliRun.ExitCode)); run '$TargetExe --install-cli' to add it" }
+}
+
+# Put the app's folder on the user PATH, so `xcr-cli` works in any new terminal. The registry
+# value is read and written unexpanded, so entries such as %USERPROFILE%\bin stay as they are.
+$EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+try {
+    $UserPath = [string]$EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $Entries = @($UserPath -split ';' | Where-Object { $_ -ne "" })
+    $OnPath = $Entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $InstallDir.TrimEnd('\') }
+    if (-not $OnPath) {
+        $EnvKey.SetValue("Path", (($Entries + $InstallDir) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        # Setting any user variable through .NET tells open programs (Explorer, and so new
+        # terminals) that the environment changed; this one is set and removed straight away.
+        [Environment]::SetEnvironmentVariable("CREDITS_INSTALLER_REFRESH", "1", "User")
+        [Environment]::SetEnvironmentVariable("CREDITS_INSTALLER_REFRESH", $null, "User")
+        $PathNote = "added $InstallDir to your PATH (open a new terminal to use xcr-cli)"
+    } else {
+        $PathNote = "$InstallDir is on your PATH"
+    }
+} finally {
+    $EnvKey.Close()
+}
+if (-not (($env:Path -split ';') -contains $InstallDir)) { $env:Path = "$env:Path;$InstallDir" }
+
 $WshShell = New-Object -ComObject WScript.Shell
 
 # 1. Desktop Shortcut
@@ -221,6 +262,8 @@ Write-Host ""
 Write-Host "================================================================" -ForegroundColor Green
 Write-Host "  Credits Desktop Installed Successfully!" -ForegroundColor Green
 Write-Host "  App Binary : $TargetExe"
+Write-Host "  xcr-cli    : $CliNote"
+Write-Host "  PATH       : $PathNote"
 if ($ReleaseTag -ne "") { Write-Host "  Release    : $ReleaseTag" }
 Write-Host "  Shortcut   : Desktop -> 'Credits Wallet & Miner'"
 Write-Host "================================================================" -ForegroundColor Green
