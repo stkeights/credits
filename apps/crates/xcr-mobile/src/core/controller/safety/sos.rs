@@ -12,8 +12,10 @@
 //! - setup needs the passcode and the duress PIN and lives only in the real wallet: the decoy's
 //!   seed it opens is held on this thread, never in the snapshot, and forgotten on lock; in the
 //!   decoy every setup request gets core's one refusal, the same a wallet without a decoy gets;
-//! - the kit file is beside the wallet file, always the same size, made for every wallet the
-//!   first time it opens, so its presence says nothing.
+//! - the kit file is beside the wallet file, always the same size, made for every network
+//!   when the wallet file is made (or, for an older wallet, at its first opening, real or
+//!   decoy alike), so neither its presence nor its date says anything
+//!   ([`Worker::ensure_sos_covers`]).
 //!
 //! The guardian's side is in `sos/guard.rs`.
 
@@ -30,6 +32,7 @@ use xcr_sdk::ZeroizingSeed;
 use xcr_types::{Address, Amount};
 
 use crate::core::controller::{Worker, mutate, now_secs, read};
+use crate::core::net::Network;
 
 /// The guardian's side, the poller's pass and the view.
 mod guard;
@@ -124,6 +127,28 @@ impl Worker {
         silent_sos::sos_kit_path(&self.paths.wallet())
     }
 
+    /// Makes sure this wallet file has a kit file for every network the app offers: random
+    /// bytes of the kit's size where there is none, and nothing touched where there is one.
+    ///
+    /// Called when the wallet file is made (created or restored), and whenever a wallet opens,
+    /// before core is told which one. So a new wallet has all its kit files from the start and
+    /// no later opening, real or decoy, on any network, writes one; and a wallet made before
+    /// Silent SOS gets them all at its first opening, the same files at the same moment whether
+    /// that opening is the real wallet or the decoy. Switching network never creates one either.
+    pub(in crate::core::controller) fn ensure_sos_covers(&self) {
+        let wallet = self.paths.wallet();
+        if !wallet.exists() {
+            return;
+        }
+        for n in [Network::Mainnet, Network::Testnet] {
+            silent_sos::ensure_cover(&xcr_cli::sidecar_path_for_network(
+                &wallet,
+                n.profile(),
+                "sos",
+            ));
+        }
+    }
+
     /// Tells core which wallet is open, after every command: unlocking (real or decoy),
     /// switching network and locking all change it. Done the same way for every wallet.
     pub(in crate::core::controller) fn sync_sos(&self) {
@@ -134,6 +159,7 @@ impl Worker {
                 let me = xcr_sdk::pocket_keypair(&seed).address();
                 let kit = self.sos_kit();
                 if armed.as_ref() != Some(&(me, kit.clone())) {
+                    self.ensure_sos_covers();
                     silent_sos::arm(&kit, &seed);
                     *armed = Some((me, kit));
                     // A different wallet or network: the decoy key of another is no use.

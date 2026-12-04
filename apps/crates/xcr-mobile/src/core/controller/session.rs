@@ -174,6 +174,8 @@ impl Worker {
         if let Err(e) = write_atomic(&self.paths.wallet(), &file) {
             return self.fail(format!("Couldn't save wallet: {e}"));
         }
+        // Silent SOS's kit files, for every network, from the moment the wallet file exists.
+        self.ensure_sos_covers();
         // A biometric copy of an earlier wallet's seed must never unlock this one.
         if let Some(store) = self.store() {
             store.remove(BIOMETRIC_SEED);
