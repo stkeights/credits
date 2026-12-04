@@ -63,8 +63,8 @@ const INTRO: [(Icon, &str, &str); 3] = [
     ),
     (
         Icon::Security,
-        "Private by default",
-        "Payments can hide who you paid and how much. You choose what to share.",
+        "Privacy built in",
+        "A private address hides who gets paid. You choose which address to share.",
     ),
     (
         Icon::Phrase,

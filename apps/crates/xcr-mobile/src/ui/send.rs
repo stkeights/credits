@@ -112,7 +112,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Opti
     widgets::note(
         ui,
         pal,
-        "Private payments hide the amount and who you paid. Public addresses get 3 fee-free transfers a day.",
+        "A private payment hides who you paid. The amount and who sent it can still be seen. Public addresses get 3 fee-free transfers a day.",
     );
     review
 }
@@ -303,7 +303,9 @@ fn xcr_review(snap: &Snapshot, to: &Recipient, amount: Amount, memo: String) -> 
         r = r.line("Note", memo);
     }
     if matches!(to, Recipient::Pocket(_)) {
-        r = r.warn("Public payments are visible to anyone. Ask for an @handle to pay privately.");
+        r = r.warn(
+            "Anyone can see who this payment goes to. To hide that, ask for their private address.",
+        );
     }
     // The cancel window where it applies, then the contact and look-alike checks.
     let r = r.cancel_window(super::cancellable::offer(snap, to, amount));
