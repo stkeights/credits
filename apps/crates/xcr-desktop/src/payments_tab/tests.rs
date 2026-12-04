@@ -177,7 +177,10 @@ fn sending_a_presigned_transfer_reviews_it_and_offers_cancel_to_its_owner() {
     drain(&rx);
     h.get_by_label("3. Send").click();
     h.run();
-    assert!(h.query_by_label("Cancel it").is_some(), "owner can cancel");
+    assert!(
+        h.query_by_label("Cancel this transfer").is_some(),
+        "owner can cancel"
+    );
     h.get_by_label("Review").click();
     h.run();
     assert!(drain(&rx).is_empty());

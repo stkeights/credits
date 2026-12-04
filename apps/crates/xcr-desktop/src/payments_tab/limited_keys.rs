@@ -33,6 +33,13 @@ pub(super) fn limited_keys_card(
     cmd_tx: &Sender<UserCommand>,
 ) {
     kit::card(ui, &kit::theme(pal), "Limited keys", |ui| {
+        // Two kinds of key, one choice at the top (Hick's law); each shows only its own form.
+        super::view::choices(ui, &mut st.trade.kind, &["Spending key", "Trading key"]);
+        ui.add_space(4.0);
+        if st.trade.kind == super::trade_keys::TRADING {
+            super::trade_keys::trade_keys(ui, snap, &kit::theme(pal), st);
+            return;
+        }
         ui.label(
             RichText::new(
                 "Give an app or a script its own key with a spending limit, one place it can pay \

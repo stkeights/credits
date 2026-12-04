@@ -71,6 +71,7 @@ fn signed(rx: &Receiver<UserCommand>) -> Vec<UserCommand> {
                 UserCommand::Payments(_)
                     | UserCommand::CashLinks(CashLinkCommand::Refresh | CashLinkCommand::Look(_))
                     | UserCommand::Metered(MeteredCommand::Refresh | MeteredCommand::Look(_))
+                    | UserCommand::TradeKeys(_)
             )
         })
         .collect()

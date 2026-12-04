@@ -6,7 +6,7 @@ use xcr_types::{Amount, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
 use super::{cancellable, group_tabs, milestones, ownership, together};
-use super::{cash_links, metered};
+use super::{cash_links, metered, presigned_later, trade_keys};
 
 pub enum UserCommand {
     CreateOrSetupWallet {
@@ -194,6 +194,10 @@ pub enum UserCommand {
     CashLinks(cash_links::CashLinkCommand),
     /// Metered cheques, as payer and as payee. Signing ones arrive after the review.
     Metered(metered::MeteredCommand),
+    /// Limited keys that may only trade inside a price band.
+    TradeKeys(trade_keys::TradeKeyCommand),
+    /// Pre-signed sends with a "can be sent from" date, and cancelling a lane.
+    PresignedLater(presigned_later::LaterCommand),
     /// Sending with a cancel window, cancelling, and the new-recipient threshold.
     Cancellable(cancellable::CancellableCommand),
     ShutdownAll,

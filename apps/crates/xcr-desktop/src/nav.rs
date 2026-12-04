@@ -380,6 +380,12 @@ pub const COMMANDS: &[Command] = &[
         Target::segment(Screen::Pay, 3),
     ),
     go(
+        "Trading keys",
+        "trading app bot price band limited key",
+        Icon::Key,
+        Target::segment(Screen::Pay, 3),
+    ),
+    go(
         "Swap tokens",
         "exchange convert buy sell",
         Icon::Swap,

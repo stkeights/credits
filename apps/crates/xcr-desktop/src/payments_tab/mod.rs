@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! "More ways to pay" on the Send & Receive tab: limited keys, covered fees, pre-signed
-//! transfers, pay buttons, local-currency invoices, cash links and metered cheques.
+//! "More ways to pay" on the Send & Receive tab: limited keys (for spending or trading),
+//! covered fees, pre-signed transfers (with a date if wanted), pay buttons, local-currency
+//! invoices, cash links and metered cheques.
 //!
 //! The wallet logic is shared with Credits Mobile (`xcr_cli::payments`). This module draws the
 //! cards and runs actions on the backend thread. Anything that moves money or hands out
@@ -20,7 +21,11 @@ mod metered;
 mod metered_cash;
 mod pay_buttons;
 mod presigned;
+mod presigned_later;
+mod trade_keys;
 
+#[cfg(test)]
+mod keys_and_dates_tests;
 #[cfg(test)]
 mod links_and_cheques_tests;
 #[cfg(test)]

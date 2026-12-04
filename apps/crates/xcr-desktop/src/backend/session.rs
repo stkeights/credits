@@ -147,6 +147,8 @@ pub(crate) fn switch_network(
         st.milestones = Default::default();
         st.cash_links = Default::default();
         st.metered = Default::default();
+        st.trade_keys = Default::default();
+        st.presigned_later = Default::default();
         st.ownership = Default::default();
         st.cancellable = Default::default();
         st.latest_drop.clear();
@@ -223,6 +225,8 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.milestones = fresh.milestones;
     st.cash_links = fresh.cash_links;
     st.metered = fresh.metered;
+    st.trade_keys = fresh.trade_keys;
+    st.presigned_later = fresh.presigned_later;
     st.safety = fresh.safety;
 }
 

@@ -282,6 +282,7 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         // A new cash link's PIN and a cheque being shown go with the session.
         st.cash_links.latest = None;
         st.metered.shown = None;
+        st.presigned_later = Default::default();
         if crate::safety_tab::end_session(st) {
             // The decoy closed: show the real wallet's locked screen and data again.
             restore_real_wallet_view(real_app_dir, pubkey_cache_file, st);

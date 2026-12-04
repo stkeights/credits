@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pre-signed transfers: prepare, sign and send.
+//! Pre-signed transfers: prepare, sign and send. A transfer with a "can be sent from" date,
+//! and cancelling by moving the lane, are in `presigned_later.rs`.
 
 use std::sync::mpsc::Sender;
 
@@ -9,11 +10,13 @@ use eframe::egui::RichText;
 use xcr_cli::payments::PaymentsAction;
 use xcr_sdk::parse_decimal_xcr;
 
+use crate::backend::presigned_later::LaterCommand;
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;
 use crate::theme_qr::{ThemePalette, primary_button};
 use crate::{kit, review};
 
+use super::presigned_later as later;
 use super::view::{PaymentsUi, force_open, network_label, now_unix, send};
 
 /// Saves `text` to the Downloads folder (or the app folder), returning where.
@@ -67,7 +70,11 @@ fn presigned_prepare(
     st: &mut PaymentsUi,
     cmd_tx: &Sender<UserCommand>,
 ) {
-    let unsigned = &snap.payments.presigned_unsigned;
+    let unsigned = if snap.payments.presigned_unsigned.is_empty() {
+        &snap.presigned_later.unsigned
+    } else {
+        &snap.payments.presigned_unsigned
+    };
     if !unsigned.is_empty() {
         if st.qr_cache.as_ref().is_none_or(|(s, _)| s != unsigned) {
             st.qr_cache = xcr_sdk::QrCode::encode_str(unsigned)
@@ -97,6 +104,7 @@ fn presigned_prepare(
             }
             if ui.button("Done").clicked() {
                 send(cmd_tx, PaymentsAction::DismissPresigned);
+                let _ = cmd_tx.send(UserCommand::PresignedLater(LaterCommand::Dismiss));
             }
         });
         return;
@@ -126,12 +134,16 @@ fn presigned_prepare(
         Ok(xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_))
     );
     let amount = parse_decimal_xcr(st.pre_amount.trim()).filter(|a| !a.is_zero());
+    ui.add_space(4.0);
+    let when = later::when_picker(ui, &kit::theme(pal), &mut st.pre_later);
     let (label, can) = if st.pre_to.trim().is_empty() {
         ("Enter a recipient", false)
     } else if !to_ok {
         ("Use an @handle or xcr1_ address", false)
     } else if amount.is_none() {
         ("Enter an amount", false)
+    } else if let Err(missing) = when {
+        (missing, false)
     } else {
         ("Prepare transfer", true)
     };
@@ -144,14 +156,18 @@ fn presigned_prepare(
         } else {
             st.pre_from.trim().to_owned()
         };
-        send(
-            cmd_tx,
-            PaymentsAction::PreparePresigned {
-                from,
-                to: st.pre_to.trim().to_owned(),
-                amount,
-            },
-        );
+        let to = st.pre_to.trim().to_owned();
+        let _ = cmd_tx.send(match when {
+            Ok(not_before_unix) if not_before_unix > 0 => {
+                UserCommand::PresignedLater(LaterCommand::Prepare {
+                    from,
+                    to,
+                    amount,
+                    not_before_unix,
+                })
+            }
+            _ => UserCommand::Payments(PaymentsAction::PreparePresigned { from, to, amount }),
+        });
     }
 }
 
@@ -162,7 +178,11 @@ fn presigned_sign(
     st: &mut PaymentsUi,
     cmd_tx: &Sender<UserCommand>,
 ) {
-    let signed = &snap.payments.presigned_signed;
+    let signed = if snap.payments.presigned_signed.is_empty() {
+        &snap.presigned_later.signed
+    } else {
+        &snap.payments.presigned_signed
+    };
     if !signed.is_empty() {
         ui.label(
             RichText::new(format!(
@@ -189,6 +209,7 @@ fn presigned_sign(
             if ui.button("Done").clicked() {
                 st.pre_saved = None;
                 send(cmd_tx, PaymentsAction::DismissPresigned);
+                let _ = cmd_tx.send(UserCommand::PresignedLater(LaterCommand::Dismiss));
             }
         });
         match &st.pre_saved {
@@ -202,13 +223,16 @@ fn presigned_sign(
         }
         return;
     }
-    ui.label("Prepared transfer (xcrpresigned1_…)");
+    ui.label("Prepared transfer (xcrpresigned1_… or xcrpresigned2_…)");
     ui.add(
         egui::TextEdit::singleline(&mut st.pre_unsigned_in)
             .hint_text("xcrpresigned1_…")
             .desired_width(ui.available_width() - 16.0),
     );
     let code = st.pre_unsigned_in.trim().to_owned();
+    if code.starts_with(xcr_sdk::PresignedTransferV2::PREFIX) {
+        return later::sign_step(ui, &kit::theme(pal), snap, code);
+    }
     let t = (!code.is_empty()).then(|| xcr_cli::payments::read_presigned_unsigned(&code));
     let mine = matches!(&t, Some(Ok(t)) if t.sender == snap.pocket_address);
     match &t {
@@ -260,6 +284,9 @@ fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
             .desired_width(ui.available_width() - 16.0),
     );
     let code = st.pre_signed_in.trim().to_owned();
+    if code.starts_with(xcr_sdk::PresignedTransferV2::PREFIX) {
+        return later::send_step(ui, &kit::theme(pal), snap, code);
+    }
     let s = (!code.is_empty()).then(|| xcr_cli::payments::read_presigned_signed(&code));
     if let Some(Err(e)) = &s {
         ui.label(RichText::new(e.to_string()).small().color(pal.red));
@@ -302,24 +329,25 @@ fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
                 .warn("Check the address. Payments can't be undone."),
             );
         }
+        // Cancelling moves the lane past the transfer (one way for both kinds), which also stops
+        // any earlier unsent transfer on that lane and sends nothing to anyone.
         if mine
             && ui
-                .add(egui::Button::new("Cancel it").min_size(egui::vec2(w, 36.0)))
+                .add(egui::Button::new("Cancel this transfer").min_size(egui::vec2(w, 36.0)))
                 .clicked()
             && let Some(Ok(s)) = &s
         {
             let t = &s.transfer;
             review::request(
                 ui.ctx(),
-                Review::new(
-                    "You're cancelling a pre-signed transfer",
-                    "Cancel transfer",
-                    UserCommand::Payments(PaymentsAction::CancelPresigned { code: code.clone() }),
-                )
-                .hero(format!("Cancel {}", snap.display_amount(t.amount)))
-                .address("It would have paid", xcr_types::Hash32(t.recipient.0).to_hex())
-                .line("Network fee", snap.display_amount(t.fee))
-                .warn("This uses the transfer's lane slot for a tiny payment to yourself, so the signed transfer can never be sent. It fails if it was already sent."),
+                later::cancel_review(
+                    snap,
+                    code.clone(),
+                    t.amount,
+                    t.recipient,
+                    t.lane_id,
+                    t.lane_seq,
+                ),
             );
         }
     });

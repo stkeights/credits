@@ -14,6 +14,7 @@ use xcr_types::Address;
 
 use crate::backend::cash_links::CashLinkCommand;
 use crate::backend::metered::MeteredCommand;
+use crate::backend::trade_keys::TradeKeyCommand;
 use crate::backend::{
     ActiveNetworkMode, SharedUiState, UserCommand, mutate_state, read_state, set_toast,
 };
@@ -27,6 +28,8 @@ use super::local_invoices::local_currency_card;
 use super::metered::{MeterState, metered_card};
 use super::pay_buttons::pay_buttons_card;
 use super::presigned::presigned_card;
+use super::presigned_later::LaterForm;
+use super::trade_keys::TradeKeyState;
 
 /// Input boxes and choices on the payments cards.
 pub struct PaymentsUi {
@@ -65,6 +68,10 @@ pub struct PaymentsUi {
     pub(super) cash: CashState,
     /// Metered cheques, as payer and as payee.
     pub(super) meter: MeterState,
+    /// Which kind of limited key is being set up, and a trading key's band.
+    pub(super) trade: TradeKeyState,
+    /// When a new pre-signed transfer can first be sent.
+    pub(super) pre_later: LaterForm,
 }
 
 impl Default for PaymentsUi {
@@ -101,6 +108,8 @@ impl Default for PaymentsUi {
             local_qr: None,
             cash: CashState::default(),
             meter: MeterState::default(),
+            trade: TradeKeyState::default(),
+            pre_later: LaterForm::default(),
         }
     }
 }
@@ -221,8 +230,8 @@ pub fn render_requests(ui: &mut egui::Ui, cx: &Cx, st: &mut PaymentsUi) {
     }
 }
 
-/// On Pay, More: pre-signed transfers on their payment lanes, cash links, limited keys,
-/// metered cheques and covered fees.
+/// On Pay, More: pre-signed transfers on their payment lanes, cash links, limited keys (for
+/// spending or trading), metered cheques and covered fees.
 pub fn render_more(ui: &mut egui::Ui, cx: &Cx, st: &mut PaymentsUi) {
     let (snap, cmd_tx, pal) = (cx.snap, cx.host.cmd_tx, &cx.th.pal);
     if !snap.initialized || snap.locked {
@@ -234,6 +243,7 @@ pub fn render_more(ui: &mut egui::Ui, cx: &Cx, st: &mut PaymentsUi) {
         send(cmd_tx, PaymentsAction::RefreshLimitedKeys);
         cx.send(UserCommand::CashLinks(CashLinkCommand::Refresh));
         cx.send(UserCommand::Metered(MeteredCommand::Refresh));
+        cx.send(UserCommand::TradeKeys(TradeKeyCommand::Refresh));
     }
     if kit::wide(ui) {
         kit::columns(ui, 2, |c| {
@@ -278,7 +288,9 @@ pub(super) fn force_open(st: &mut PaymentsUi, key: &str) -> Option<bool> {
 /// that card, and says which Pay segment it's on.
 pub fn take_code_from_send_box(st: &mut PaymentsUi, send_to: &mut String) -> Option<usize> {
     let t = send_to.trim();
-    let (field, key) = if t.starts_with(xcr_sdk::PresignedTransfer::PREFIX) {
+    let (field, key) = if t.starts_with(xcr_sdk::PresignedTransfer::PREFIX)
+        || t.starts_with(xcr_sdk::PresignedTransferV2::PREFIX)
+    {
         if t.contains(':') {
             (&mut st.pre_signed_in, "presigned_send")
         } else {

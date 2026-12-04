@@ -121,6 +121,8 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::Milestones(cmd) => Worker::new(ctx).handle_milestones(cmd),
         C::CashLinks(cmd) => Worker::new(ctx).handle_cash_links(cmd),
         C::Metered(cmd) => Worker::new(ctx).handle_metered(cmd),
+        C::TradeKeys(cmd) => Worker::new(ctx).handle_trade_keys(cmd),
+        C::PresignedLater(cmd) => Worker::new(ctx).handle_presigned_later(cmd),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Ownership(cmd) => ownership::handle(cmd, ctx),
 

@@ -53,7 +53,11 @@ pub mod metered;
 pub mod milestones;
 /// Deeds, endorsements and the deposit filter (`ownership::OwnershipCommand`).
 pub mod ownership;
+/// Pre-signed sends that can only go out from a date, and cancelling a lane (Pay).
+pub mod presigned_later;
 pub mod together;
+/// Limited keys that may only trade, inside a price band (Pay, More ways to pay).
+pub mod trade_keys;
 /// Where wallet requests go: Desktop's own node once it has caught up, else the fallback.
 mod wallet_route;
 /// What the newer command handlers share on the command thread.

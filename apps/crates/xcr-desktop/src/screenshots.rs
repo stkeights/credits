@@ -448,6 +448,43 @@ fn together_draws_split_costs_and_pledges_in_stages() {
     }
 }
 
+/// Pay, More: cash links, metered cheques and trading keys beside the older cards, in light
+/// and dark.
+#[test]
+fn pay_more_draws_cash_links_metered_cheques_and_trading_keys() {
+    for dark in [false, true] {
+        let mut h = harness(
+            Target::segment(Screen::Pay, 3),
+            Vec2::new(1440.0, 900.0),
+            dark,
+            false,
+            false,
+        );
+        for label in [
+            "Pre-signed transfers",
+            "Cash links",
+            "Make a link",
+            "Limited keys",
+            "Trading key",
+            "Metered cheques",
+            "Get paid",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Pay, More (dark={dark}): nothing labelled {label:?}"
+            );
+        }
+        h.get_by_label("Trading key").click();
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("The trading app's key code")
+                .next()
+                .is_some(),
+            "Pay, More (dark={dark}): no trading key form"
+        );
+    }
+}
+
 /// (file name part, window size)
 const SIZES: [(&str, Vec2); 2] = [
     ("1440x900", Vec2::new(1440.0, 900.0)),
