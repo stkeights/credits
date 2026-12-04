@@ -45,7 +45,9 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use super::Worker;
 use super::shared::{fee, receipt};
-use super::trade_words::{cancel_refused, order_cancelled, order_placed, swap_done, swap_refused};
+use super::trade_words::{
+    cancel_refused, order_cancelled, order_placed, order_refused, swap_done, swap_refused,
+};
 
 /// The node's answer to a trade: its receipt text, accepted or not, kept apart from a network
 /// failure, which `receipt` already words for people.
@@ -131,15 +133,16 @@ impl Worker {
             random_salt16("XCR.MOBILE.ORDER.V1"),
             self.endpoint(),
         );
-        match receipt(res) {
-            Ok(_) => self.ok(order_placed(
+        match answer(res) {
+            Answer::Accepted(_) => self.ok(order_placed(
                 sell_asset,
                 units,
                 price_bits,
                 ticker,
                 immediate_or_cancel,
             )),
-            Err(e) => self.fail(format!("{ticker} order failed: {e}")),
+            Answer::Refused(m) => self.fail(order_refused(&m, ticker)),
+            Answer::Failed(e) => self.fail(format!("{ticker} order failed: {e}")),
         }
     }
 

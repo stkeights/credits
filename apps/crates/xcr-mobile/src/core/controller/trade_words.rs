@@ -36,9 +36,9 @@
 //! developers ("best-price swap via pool: … (order book offered …)", "resting order cancelled
 //! and escrow refunded in 1-RTT"); a toast says what happened and what happens next in plain
 //! words instead (`docs/DESIGN.md` §6, snackbar), and names no route, protocol or field. The
-//! texts read here are the ones `xcr-node` (`pools_and_onboarding/best_price_swap.rs`) and
-//! `xcr-ops` (`orders.rs`) write; one this app doesn't know still gets a plain sentence, never
-//! the node's own words.
+//! texts read here are the ones `xcr-node` writes (`pools_and_onboarding/best_price_swap.rs`,
+//! `exchange_and_polls/orders.rs` and its staged ledger); one this app doesn't know still gets a
+//! plain sentence, never the node's own words.
 
 use xcr_types::Amount;
 
@@ -102,6 +102,29 @@ pub(crate) fn swap_refused(reason: &str, ticker: &str) -> String {
         String::from("The network couldn't check this swap's signature, so nothing was swapped.")
     } else {
         String::from("The network turned this swap down, so nothing was swapped.")
+    }
+}
+
+/// Why the network turned an order down, from the reasons `orders.rs` and its staged ledger
+/// give. A refused order changes nothing, so each says nothing was placed, and what to do.
+pub(crate) fn order_refused(reason: &str, ticker: &str) -> String {
+    let r = reason.to_ascii_lowercase();
+    if r.contains("insufficient token units") {
+        format!("Not enough {ticker} to sell. Nothing was placed.")
+    } else if r.contains("insufficient") {
+        String::from("Not enough XCR for this order and its fee. Nothing was placed.")
+    } else if r.contains("pocket not found") {
+        String::from(
+            "This wallet isn't on the network yet. Receive some XCR first, then place the order.",
+        )
+    } else if r.contains("overflow") {
+        String::from("That order is too large. Try fewer units or a lower price.")
+    } else if r.contains("unknown asset") {
+        format!(
+            "The network couldn't check this order, or doesn't list {ticker}. Nothing was placed."
+        )
+    } else {
+        String::from("The network turned this order down, so nothing was placed.")
     }
 }
 
@@ -226,6 +249,22 @@ mod tests {
             .iter()
             .map(|r| cancel_refused(r)),
         );
+        said.extend(
+            [
+                "rejected: invalid LimitOrder or unknown asset",
+                "rejected: Pocket not found",
+                "rejected: recipient Pocket not found",
+                "rejected: insufficient XCR balance",
+                "rejected: insufficient token units",
+                "rejected: order quote overflow",
+                "rejected: XCR proceeds overflow",
+                "rejected: XCR balance overflow",
+                "rejected: corrupt bid escrow",
+                "something new",
+            ]
+            .iter()
+            .map(|r| order_refused(r, "USDX")),
+        );
         said.push(order_cancelled(
             "resting order cancelled and escrow refunded in 1-RTT",
         ));
@@ -245,6 +284,11 @@ mod tests {
                 "maker",
                 "overflow",
                 "signature verification",
+                "rejected",
+                "LimitOrder",
+                "RestrictedKey",
+                "trade-only",
+                "--",
             ] {
                 assert!(!s.contains(word), "{s:?} says {word:?}");
             }
@@ -255,6 +299,10 @@ mod tests {
             swap_refused("best-price swap: sell output below min_out", "USDX"),
             "The price moved further than your price room allows, so nothing was swapped. \
              Check the new price and try again."
+        );
+        assert_eq!(
+            order_refused("rejected: insufficient token units", "USDX"),
+            "Not enough USDX to sell. Nothing was placed."
         );
         assert_eq!(
             order_cancelled("resting order cancelled and escrow refunded in 1-RTT"),
