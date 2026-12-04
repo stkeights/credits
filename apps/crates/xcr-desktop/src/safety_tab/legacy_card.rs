@@ -233,11 +233,11 @@ pub(super) fn legacy_split_card(
             ui.add_space(4.0);
             ui.push_id(("legacy_row", idx), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("#{}", idx + 1)).monospace());
+                    ui.label(RichText::new(format!("Person {}", idx + 1)).strong());
                     ui.add(
                         egui::TextEdit::singleline(&mut row.recipient)
-                            .hint_text("xcrstealth2_…, @handle, or charity xcr1_…")
-                            .desired_width(250.0),
+                            .hint_text("@handle, private address or charity's xcr1_ address")
+                            .desired_width(ui.available_width().clamp(160.0, 320.0)),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut row.percent)
@@ -262,7 +262,14 @@ pub(super) fn legacy_split_card(
                         pal.text_muted
                     };
                     ui.label(
-                        RichText::new(format!("{note_bytes}/{MAX_LEGACY_NOTE_TEXT_BYTES} B"))
+                        RichText::new(if note_bytes > MAX_LEGACY_NOTE_TEXT_BYTES {
+                            format!(
+                                "{} too long: shorten it",
+                                note_bytes - MAX_LEGACY_NOTE_TEXT_BYTES
+                            )
+                        } else {
+                            format!("{} left", MAX_LEGACY_NOTE_TEXT_BYTES - note_bytes)
+                        })
                             .small()
                             .color(byte_col),
                     );
@@ -344,7 +351,7 @@ pub(super) fn legacy_split_card(
         });
 
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label("Days of quiet before it starts")
                 .on_hover_text("From 30 days to 5 years (1,825 days).");
             ui.add(
@@ -352,6 +359,9 @@ pub(super) fn legacy_split_card(
                     .hint_text("365")
                     .desired_width(70.0),
             );
+        });
+        // One setting per line: side by side they wrapped mid-row on a narrow card.
+        ui.horizontal_wrapped(|ui| {
             ui.label("Days for you to stop it").on_hover_text(
                 "From 30 to 90 days. A claim waits this long, and you can cancel it at any point.",
             );
@@ -365,13 +375,13 @@ pub(super) fn legacy_split_card(
                 let max_idx = (st.legacy_rows.len() - 1) as u8;
                 st.legacy_deeds_index = st.legacy_deeds_index.min(max_idx);
                 egui::ComboBox::from_id_salt("legacy_deeds_recipient")
-                    .selected_text(format!("#{}", st.legacy_deeds_index + 1))
+                    .selected_text(format!("Person {}", st.legacy_deeds_index + 1))
                     .show_ui(ui, |ui| {
                         for idx in 0..=max_idx {
                             ui.selectable_value(
                                 &mut st.legacy_deeds_index,
                                 idx,
-                                format!("#{}", idx + 1),
+                                format!("Person {}", idx + 1),
                             );
                         }
                     });

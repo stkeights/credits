@@ -147,7 +147,9 @@ pub fn card(ui: &mut egui::Ui, cx: &Cx, st: &mut StagedUi, join_id: &mut String,
         );
         ui.add_space(space::XS);
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 140.0).max(160.0);
+            // Room for the button's longest words ("Enter a pledge ID"), so it never runs
+            // past the card's edge.
+            let w = (ui.available_width() - 190.0).max(160.0);
             ui.allocate_ui(egui::vec2(w, 0.0), |ui| {
                 TextField::new("Look one up", &mut st.lookup)
                     .hint("The pledge ID someone shared")
@@ -158,7 +160,7 @@ pub fn card(ui: &mut egui::Ui, cx: &Cx, st: &mut StagedUi, join_id: &mut String,
             let missing = if st.lookup.trim().is_empty() {
                 Some("Enter a pledge ID")
             } else if id.is_none() {
-                Some("A pledge ID is 64 letters and digits")
+                Some("Check the pledge ID")
             } else {
                 None
             };
@@ -174,8 +176,12 @@ pub fn card(ui: &mut egui::Ui, cx: &Cx, st: &mut StagedUi, join_id: &mut String,
                     send(cx, MilestoneCommand::Lookup(st.lookup.trim().to_owned()));
                     st.lookup.clear();
                 }
-                if let Some(why) = missing.filter(|_| !st.lookup.trim().is_empty()) {
-                    ui.label(TextRole::Caption.text(why).color(cx.th.pal.text_muted));
+                if missing.is_some() && !st.lookup.trim().is_empty() {
+                    ui.label(
+                        TextRole::Caption
+                            .text("A pledge ID is 64 letters and digits")
+                            .color(cx.th.pal.text_muted),
+                    );
                 }
             });
         });

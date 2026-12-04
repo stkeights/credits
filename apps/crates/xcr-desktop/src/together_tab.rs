@@ -288,6 +288,11 @@ pub fn render(ui: &mut egui::Ui, cx: &Cx, st: &mut TogetherUi) {
     }
 }
 
+/// Narrowest card that puts its two small forms side by side. Each form has a row of a label,
+/// an amount box, words and a days picker (about 400 px), so below this they stack instead of
+/// overlapping each other and running off the card.
+const TWO_FORMS_MIN: f32 = 820.0;
+
 // ---------------------------------------------------------------------------------------------
 // Held payments
 // ---------------------------------------------------------------------------------------------
@@ -388,7 +393,7 @@ fn held_payments_card(
                 .wrap(),
             );
         };
-        if ui.available_width() >= 640.0 {
+        if ui.available_width() >= TWO_FORMS_MIN {
             ui.columns(2, |cols| {
                 make(&mut cols[0]);
                 claim(&mut cols[1]);
@@ -714,7 +719,7 @@ fn group_pledges_card(
                 review::request(ui.ctx(), r);
             }
         };
-        if ui.available_width() >= 640.0 {
+        if ui.available_width() >= TWO_FORMS_MIN {
             ui.columns(2, |cols| {
                 open(&mut cols[0]);
                 join(&mut cols[1]);
@@ -978,7 +983,7 @@ fn burn_card(
                 None => {}
             }
         };
-        if ui.available_width() >= 640.0 {
+        if ui.available_width() >= TWO_FORMS_MIN {
             ui.columns(2, |cols| {
                 burn(&mut cols[0]);
                 check(&mut cols[1]);
@@ -1149,7 +1154,7 @@ fn polls_card(
                     .color(pal.text_muted),
             );
         };
-        if ui.available_width() >= 640.0 {
+        if ui.available_width() >= TWO_FORMS_MIN {
             ui.columns(2, |cols| {
                 make(&mut cols[0]);
                 deleg(&mut cols[1]);

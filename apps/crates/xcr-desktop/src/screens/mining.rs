@@ -68,7 +68,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
     let hashrate = kit::count(snap.hashrate_hps);
     let threads = format!("{}", snap.active_threads);
     let gpu = kit::count(snap.gpu_evals_per_sec);
-    let cols = if ui.available_width() >= 900.0 { 4 } else { 2 };
+    let cols = kit::stat_columns(ui);
     let tiles: [(&str, &str, Option<&str>, Icon, Tone); 4] = [
         (
             "Earned this session",

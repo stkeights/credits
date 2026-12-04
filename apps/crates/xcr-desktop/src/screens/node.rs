@@ -61,7 +61,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
     // Whole XCR: the decimals of a supply in the millions only make the tile overflow.
     let supply = kit::count(snap.circulating_supply.bits() / 1_000_000);
     let unit = "XCR";
-    let cols = if ui.available_width() >= 900.0 { 4 } else { 2 };
+    let cols = kit::stat_columns(ui);
     let tiles: [(&str, &str, Option<&str>, Icon, Tone); 4] = [
         ("Epoch", &epoch, None, Icon::Timer, Tone::Info),
         (

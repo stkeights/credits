@@ -249,6 +249,18 @@ pub fn plain_card<R>(ui: &mut Ui, th: &Theme, add: impl FnOnce(&mut Ui) -> R) ->
     out
 }
 
+/// How many stat tiles go across: four where each gets about 250 px (a seven-figure number in
+/// the Display size, its unit and its icon), else two. A tile can't shrink below its content,
+/// so a row of four too narrow pushes the page wider than the window and the cards under it
+/// run off its right edge.
+pub fn stat_columns(ui: &Ui) -> usize {
+    if ui.available_width() >= 4.0 * 250.0 + 3.0 * space::CARD_GAP {
+        4
+    } else {
+        2
+    }
+}
+
 /// `n` equal columns with the card gap between them.
 pub fn columns<R>(ui: &mut Ui, n: usize, add: impl FnOnce(&mut [Ui]) -> R) -> R {
     ui.scope(|ui| {
@@ -502,7 +514,27 @@ pub fn toggle_row(ui: &mut Ui, th: &Theme, on: &mut bool, title: &str, detail: &
 
 /// A picker for a few peers (segmented control) that returns the chosen index.
 pub fn segments(ui: &mut Ui, th: &Theme, selected: &mut usize, options: &[&str]) -> Response {
-    xcr_ui::SegmentedControl::new(selected, options).show(ui, th)
+    // The control makes every segment as wide as the longest label. Where that is wider than
+    // the window allows (four long labels at 1024 px), it fits the width it has instead, each
+    // segment as wide as its own label, rather than pushing the page off the right edge.
+    let font = egui::FontId::new(14.0, xcr_ui::Weight::Semibold.family());
+    let widest = options
+        .iter()
+        .map(|o| {
+            ui.fonts(|f| {
+                f.layout_no_wrap((*o).to_owned(), font.clone(), th.pal.text)
+                    .size()
+                    .x
+            })
+        })
+        .fold(0.0, f32::max);
+    let natural = (widest + 2.0 * space::MD) * options.len() as f32 + 6.0;
+    let control = xcr_ui::SegmentedControl::new(selected, options);
+    if natural > ui.available_width() {
+        control.full_width().show(ui, th)
+    } else {
+        control.show(ui, th)
+    }
 }
 
 /// A progress bar in the tokens, with words beside it (never the bar alone).
@@ -946,3 +978,4 @@ pub fn group_figure(v: f64) -> String {
 pub fn count(n: u64) -> String {
     xcr_types::group_thousands(n)
 }
+

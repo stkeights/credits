@@ -173,7 +173,7 @@ fn stat_tiles(ui: &mut egui::Ui, cx: &mut Cx) {
             clicked = Some(i);
         }
     };
-    if ui.available_width() >= 900.0 {
+    if kit::stat_columns(ui) == 4 {
         kit::columns(ui, 4, |c| {
             for (i, col) in c.iter_mut().enumerate() {
                 let r = tiles(col, i);
