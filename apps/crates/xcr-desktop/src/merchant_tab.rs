@@ -166,6 +166,12 @@ pub fn take_code_from_send_box(st: &mut MerchantUi, send_to: &mut String) {
     send_to.clear();
 }
 
+/// Opens the customers' receipts on the next frame (from the Tills card's "Refund from a
+/// receipt").
+pub fn open_receipts(st: &mut MerchantUi) {
+    st.open_next = Some("receipts");
+}
+
 fn force_open(st: &mut MerchantUi, key: &str) -> Option<bool> {
     (st.open_next == Some(key)).then(|| {
         st.open_next = None;
@@ -291,8 +297,9 @@ fn pay_form(
     let info = link.as_ref().and_then(|l| l.as_ref().ok()).cloned();
     if let Some(i) = &info {
         let mut notes = Vec::new();
-        if !i.invoice.is_empty() {
-            notes.push(format!("Invoice {}", i.invoice));
+        // The invoice reference comes from the link: untrusted text.
+        if let Some(inv) = crate::tills::label_of(Some(&i.invoice)) {
+            notes.push(format!("Invoice {inv}"));
         }
         notes.push(match &i.post_to {
             Some(u) => format!("receipt goes to {}", host_of(u)),
@@ -399,8 +406,8 @@ fn pay_form(
                 "Not included"
             },
         );
-        if !i.invoice.is_empty() {
-            r = r.line("Invoice", i.invoice.clone());
+        if let Some(inv) = crate::tills::label_of(Some(&i.invoice)) {
+            r = r.line("Invoice", inv);
         }
         if let Some(d) = &details {
             r = r
@@ -626,11 +633,8 @@ fn receipt_row(
         RichText::new(format!(
             "{}  {}",
             snap.display_amount(r.amount),
-            if r.invoice.is_empty() {
-                "-"
-            } else {
-                &r.invoice
-            }
+            // The invoice reference came from the customer's payment link: untrusted text.
+            crate::tills::label_of(Some(&r.invoice)).unwrap_or_else(|| String::from("-"))
         ))
         .strong(),
     );
@@ -695,11 +699,8 @@ fn receipt_row(
                     .hero(snap.display_amount(amount))
                     .line(
                         "For",
-                        if r.invoice.is_empty() {
-                            "-".into()
-                        } else {
-                            r.invoice.clone()
-                        },
+                        crate::tills::label_of(Some(&r.invoice))
+                            .unwrap_or_else(|| String::from("-")),
                     )
                     .line("Paid", snap.display_amount(r.amount))
                     .line("To", "The customer's one-time return address")
