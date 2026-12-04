@@ -328,6 +328,12 @@ impl DesktopUi {
         {
             self.security.plate.scrub();
         }
+        // So is the recovery phrase, and any check of it.
+        if (self.screen != Screen::Security || self.security.segment != nav::security::CHECKUP)
+            && self.security.holds_phrase()
+        {
+            self.security.forget_phrase();
+        }
         // Estate cards live only while Security and recovery shows them.
         crate::safety_tab::forget_estate_unless_shown(
             snap,

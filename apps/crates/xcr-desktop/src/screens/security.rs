@@ -60,11 +60,14 @@ use crate::wallet_move::{self, MoveUi};
 
 use super::checkup;
 use super::password::{self, PasswordForm};
-use super::phrase_check::PhraseCheck;
+use super::phrase_check::{HeldPhrase, PhraseCheck};
 
 #[derive(Default)]
 pub struct SecurityUi {
     show_words: bool,
+    /// The words, fetched once when shown or checked, and forgotten when hidden, when the
+    /// check ends, on leaving Checkup and on lock.
+    phrase: HeldPhrase,
     /// Which part is open ([`SECURITY_SEGMENTS`]).
     pub segment: usize,
     check: PhraseCheck,
@@ -83,7 +86,19 @@ impl SecurityUi {
         self.check.scrub();
         self.password.scrub();
         self.plate.scrub();
+        self.forget_phrase();
+    }
+
+    /// True while the recovery phrase is on screen or held for a check.
+    pub fn holds_phrase(&self) -> bool {
+        self.show_words || self.check.active() || self.phrase.held()
+    }
+
+    /// Hides the phrase, stops a check and overwrites the words held for either.
+    pub fn forget_phrase(&mut self) {
         self.show_words = false;
+        self.check.scrub();
+        self.phrase.forget();
     }
 }
 
@@ -330,11 +345,14 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
                 st.show_words = true;
             }
             ui.add_space(space::XS);
-            let words = cx.host.secrets.recovery_words().map(|(w, _)| w);
-            super::phrase_check::show(ui, cx, &mut st.check, words.as_deref());
+            super::phrase_check::show(ui, cx, &mut st.check, &mut st.phrase);
+            // Hidden and not being checked: nothing of the phrase stays in memory.
+            if !st.show_words && !st.check.active() {
+                st.phrase.forget();
+            }
             return;
         }
-        match cx.host.secrets.recovery_words() {
+        match st.phrase.get(cx) {
             Some((words, card)) => {
                 super::onboarding::word_grid(ui, &th, &words);
                 ui.add_space(space::SM);
@@ -346,9 +364,12 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
                         ui.ctx().copy_text(words.clone());
                     }
                     if kit::secondary(ui, &th, Icon::Copy, "Copy printable card").clicked() {
-                        ui.ctx().copy_text(card);
+                        ui.ctx().copy_text(card.clone());
                     }
                 });
+                if !st.show_words {
+                    st.phrase.forget();
+                }
                 kit::note(
                     ui,
                     &th,
@@ -363,4 +384,107 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
         }
     });
     super::plate::card(ui, cx, &mut st.plate);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A wallet that counts how often its words are asked for.
+    struct Counting(Rc<Cell<u32>>);
+
+    impl crate::shell::Secrets for Counting {
+        fn recovery_words(&self) -> Option<(String, String)> {
+            self.0.set(self.0.get() + 1);
+            let words: Vec<String> = (0..24).map(|i| format!("word{i}")).collect();
+            Some((words.join(" "), String::from("card")))
+        }
+
+        fn recovery_plate(&self) -> Option<String> {
+            None
+        }
+
+        fn prove_ownership(&self, _challenge: &str) -> Option<Result<String, String>> {
+            None
+        }
+    }
+
+    struct Scene {
+        ui: SecurityUi,
+        snap: crate::backend::UiSnapshot,
+        tx: std::sync::mpsc::Sender<UserCommand>,
+        secrets: Counting,
+        ready: bool,
+    }
+
+    fn card() -> (Harness<'static, Scene>, Rc<Cell<u32>>) {
+        let asked = Rc::new(Cell::new(0));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let h = Harness::builder()
+            .with_size(egui::vec2(900.0, 1200.0))
+            .build_state(
+                |ctx, s: &mut Scene| {
+                    if !s.ready {
+                        crate::theme_qr::install_fonts(ctx);
+                        s.ready = true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let host = crate::shell::Host {
+                        cmd_tx: &s.tx,
+                        app_dir: std::path::Path::new("."),
+                        secrets: &s.secrets,
+                    };
+                    let mut cx = Cx {
+                        th: kit::theme(&xcr_ui::Palette::light()),
+                        snap: &s.snap,
+                        host: &host,
+                        go: None,
+                        ask_update: false,
+                    };
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| phrase_card(ui, &mut cx, &mut s.ui));
+                },
+                Scene {
+                    ui: SecurityUi::default(),
+                    snap: crate::backend::UiSnapshot::default(),
+                    tx,
+                    secrets: Counting(asked.clone()),
+                    ready: false,
+                },
+            );
+        (h, asked)
+    }
+
+    /// The words are asked of the wallet once when shown, not on every frame, and nothing of
+    /// them is held once hidden or after a lock.
+    #[test]
+    fn the_phrase_is_fetched_once_when_shown_and_forgotten_when_hidden() {
+        let (mut h, asked) = card();
+        h.run();
+        h.run();
+        assert_eq!(asked.get(), 0, "nothing is fetched while hidden");
+        h.get_by_label("Show recovery phrase").click();
+        for _ in 0..5 {
+            h.run();
+        }
+        assert!(h.query_by_label("word23").is_some(), "the words show");
+        assert_eq!(asked.get(), 1, "fetched once, not every frame");
+        h.get_by_label("Hide").click();
+        h.run();
+        assert!(!h.state().ui.holds_phrase(), "hidden means forgotten");
+
+        // A check holds the words while it runs; a lock forgets them.
+        h.get_by_label("Check my written copy").click();
+        h.run();
+        h.run();
+        assert_eq!(asked.get(), 2);
+        assert!(h.state().ui.holds_phrase());
+        h.state_mut().ui.scrub_secrets();
+        assert!(!h.state().ui.holds_phrase(), "a lock forgets them");
+    }
 }

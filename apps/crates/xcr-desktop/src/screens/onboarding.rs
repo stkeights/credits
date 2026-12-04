@@ -57,6 +57,8 @@ pub struct OnboardingUi {
     unlock_password: String,
     /// The check of the written words, once the person says they saved them.
     check: super::phrase_check::PhraseCheck,
+    /// The words, fetched once for the phrase step and forgotten when setup moves on.
+    phrase: super::phrase_check::HeldPhrase,
     /// Restoring from a metal plate or a damaged phrase.
     pub(crate) recover: super::recover::RecoverUi,
 }
@@ -75,6 +77,7 @@ impl Default for OnboardingUi {
             copied_card: false,
             unlock_password: String::new(),
             check: Default::default(),
+            phrase: Default::default(),
             recover: Default::default(),
         }
     }
@@ -124,11 +127,18 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
                                 2 => phrase(ui, cx, st),
                                 _ => earning(ui, cx, st),
                             }
+                            // The words are held only while the phrase step is on screen.
+                            if !snap.initialized || st.step.max(2) != 2 {
+                                st.check.scrub();
+                                st.phrase.forget();
+                            }
                         } else {
                             // Nothing typed while restoring outlives a lock.
                             if st.recover.is_open() || st.recover.holds_input() {
                                 st.recover.scrub();
                             }
+                            st.check.scrub();
+                            st.phrase.forget();
                             ui.label(TextRole::Title2.text("Unlock your wallet").color(th.pal.text));
                             kit::para(
                                 ui,
@@ -318,17 +328,18 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         "These 24 words are your wallet. Write them down on paper or store them in an offline password manager. Anyone who has them can spend your money; nobody, including Credits, can restore them for you.",
     );
     ui.add_space(space::MD);
-    match cx.host.secrets.recovery_words() {
+    let mut copied_card = st.copied_card;
+    match st.phrase.get(cx) {
         Some((words, card)) => {
-            word_grid(ui, &th, &words);
+            word_grid(ui, &th, words);
             ui.add_space(space::SM);
             kit::button_row(ui, |ui| {
                 if kit::secondary(ui, &th, Icon::Copy, "Copy words").clicked() {
                     ui.ctx().copy_text(words.clone());
                 }
                 if kit::secondary(ui, &th, Icon::Copy, "Copy printable card").clicked() {
-                    ui.ctx().copy_text(card);
-                    st.copied_card = true;
+                    ui.ctx().copy_text(card.clone());
+                    copied_card = true;
                 }
             });
             if st.copied_card {
@@ -347,8 +358,9 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
                 .show(ui, &th);
         }
     }
+    st.copied_card = copied_card;
     ui.add_space(space::LG);
-    let words = cx.host.secrets.recovery_words().map(|(w, _)| w);
+    let words = st.phrase.get(cx).map(|(w, _)| w);
     // Saying the words are saved starts a short check of the written copy; only a finished
     // check is recorded, never the click alone (`backend/phrase_check.rs`).
     if Button::primary("I've saved my words")
@@ -356,7 +368,7 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         .full_width()
         .show(ui, &th)
         .clicked()
-        && let Some(words) = &words
+        && let Some(words) = words
     {
         let list: Vec<&str> = words.split_whitespace().collect();
         st.check.start(&list, super::phrase_check::random_index);
@@ -379,7 +391,7 @@ fn check_copy(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         "With your copy beside you, pick each word it asks for. This makes sure the paper can restore this wallet.",
     );
     ui.add_space(space::MD);
-    let Some((words, _)) = cx.host.secrets.recovery_words() else {
+    let Some((words, _)) = st.phrase.get(cx) else {
         st.check.scrub();
         return;
     };

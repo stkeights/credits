@@ -128,18 +128,50 @@ impl PhraseCheck {
     }
 }
 
+/// The 24 words and the printable card, asked of the wallet once when they're needed (shown,
+/// or a check started) instead of on every frame, and held only while on screen.
+/// [`HeldPhrase::forget`] overwrites them before letting go; so does dropping it.
+#[derive(Default)]
+pub struct HeldPhrase(Option<(String, String)>);
+
+impl HeldPhrase {
+    /// The words and card, fetched now if not held yet. `None` while the wallet can't give them.
+    pub fn get(&mut self, cx: &Cx) -> Option<&(String, String)> {
+        if self.0.is_none() {
+            self.0 = cx.host.secrets.recovery_words();
+        }
+        self.0.as_ref()
+    }
+
+    pub fn held(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Overwrites the words and card and lets them go.
+    pub fn forget(&mut self) {
+        if let Some((mut words, mut card)) = self.0.take() {
+            crate::recovery::scrub(&mut words);
+            crate::recovery::scrub(&mut card);
+        }
+    }
+}
+
+impl Drop for HeldPhrase {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
 /// A random index for [`PhraseCheck::start`], from the operating system.
 pub fn random_index() -> usize {
     let r = xcr_crypto::os_random_32();
     usize::from_le_bytes(r[..8].try_into().unwrap_or([0; 8]))
 }
 
-/// The check, inside the Recovery phrase card. `words` is the phrase while the wallet is
-/// unlocked.
-pub fn show(ui: &mut egui::Ui, cx: &Cx, st: &mut PhraseCheck, words: Option<&str>) {
+/// The check, inside the Recovery phrase card. The words are asked of the wallet only when a
+/// check starts, and `phrase` holds them while it runs; the caller forgets them after.
+pub fn show(ui: &mut egui::Ui, cx: &Cx, st: &mut PhraseCheck, phrase: &mut HeldPhrase) {
     let th = cx.th;
-    let Some(words) = words else { return };
-    let list: Vec<&str> = words.split_whitespace().collect();
     if !st.active() {
         if cx.snap.phrase_checked {
             kit::status_line(
@@ -161,11 +193,18 @@ pub fn show(ui: &mut egui::Ui, cx: &Cx, st: &mut PhraseCheck, words: Option<&str
             .show(ui, &th)
             .on_hover_text("Have your written words ready: you pick 3 of them from a few choices.")
             .clicked()
+            && let Some((words, _)) = phrase.get(cx)
         {
+            let list: Vec<&str> = words.split_whitespace().collect();
             st.start(&list, random_index);
         }
         return;
     }
+    let Some((words, _)) = phrase.get(cx) else {
+        st.scrub();
+        return;
+    };
+    let list: Vec<&str> = words.split_whitespace().collect();
     ask(ui, cx, st, &list);
     if kit::tertiary(ui, &th, "Stop checking").clicked() {
         st.scrub();
