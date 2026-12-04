@@ -93,6 +93,8 @@ impl Search {
         let spawned = thread::Builder::new()
             .name("phrase-search".into())
             .spawn(move || {
+                // The known words are most of the phrase: wiped when the search ends.
+                let options = Wiped(options);
                 let out = run(&options, address.as_deref(), &networks, &s);
                 *s.outcome.lock().unwrap() = Some(out);
             });
@@ -141,6 +143,51 @@ impl Search {
 impl Drop for Search {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Word indices that are part of a phrase, zeroed when dropped (each word is 11 bits of the
+/// seed).
+struct Wiped<T: Zero>(T);
+
+trait Zero {
+    fn zero(&mut self);
+}
+
+impl Zero for Vec<Vec<u16>> {
+    fn zero(&mut self) {
+        for v in self.iter_mut() {
+            v.fill(0);
+        }
+        std::hint::black_box(&*self);
+    }
+}
+
+impl Zero for Vec<(bool, Vec<u16>)> {
+    fn zero(&mut self) {
+        for (_, v) in self.iter_mut() {
+            v.fill(0);
+        }
+        std::hint::black_box(&*self);
+    }
+}
+
+impl<T: Zero> Drop for Wiped<T> {
+    fn drop(&mut self) {
+        self.0.zero();
+    }
+}
+
+impl<T: Zero> std::ops::Deref for Wiped<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Zero> std::ops::DerefMut for Wiped<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
@@ -215,7 +262,7 @@ fn run(
 
     // 1. Narrow down by the checksum: cheap, one hash per possible phrase.
     let mut counter = vec![0usize; unknown.len()];
-    let mut fits: Vec<Vec<u16>> = Vec::new();
+    let mut fits: Wiped<Vec<Vec<u16>>> = Wiped(Vec::new());
     let mut done = 0u64;
     loop {
         if done.is_multiple_of(4096) {
@@ -264,15 +311,17 @@ fn run(
     }
 
     // Seeds made by recent versions carry a 16-bit mark: look at those first.
-    let mut ranked: Vec<(bool, Vec<u16>)> = fits
-        .into_iter()
-        .map(|pick| {
-            let mut seed = seed_of(&indices(options, &unknown, &pick));
-            let recent = xcr_sdk::is_current_seed(&seed);
-            wipe(&mut seed);
-            (recent, pick)
-        })
-        .collect();
+    let mut ranked: Wiped<Vec<(bool, Vec<u16>)>> = Wiped(
+        std::mem::take(&mut *fits)
+            .into_iter()
+            .map(|pick| {
+                let mut seed = seed_of(&indices(options, &unknown, &pick));
+                let recent = xcr_sdk::is_current_seed(&seed);
+                wipe(&mut seed);
+                (recent, pick)
+            })
+            .collect(),
+    );
     ranked.sort_by_key(|(recent, _)| !*recent);
 
     let Some(want) = address else {
@@ -298,7 +347,7 @@ fn run(
         if s.stop.load(Ordering::Relaxed) {
             return Outcome::Stopped;
         }
-        let idx = indices(options, &unknown, pick);
+        let mut idx = indices(options, &unknown, pick);
         let mut seed = seed_of(&idx);
         let hit = networks
             .iter()
@@ -309,6 +358,7 @@ fn run(
             s.compared.store(n as u64 + 1, Ordering::Relaxed);
             return Outcome::Matched(candidate(&idx, &unknown, *recent, net));
         }
+        idx.fill(0);
         s.compared.store(n as u64 + 1, Ordering::Relaxed);
     }
     Outcome::NoAddressMatch(ranked.len())
