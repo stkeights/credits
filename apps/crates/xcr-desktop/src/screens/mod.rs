@@ -22,6 +22,7 @@ pub mod plate;
 pub mod recover;
 pub mod security;
 pub mod settings;
+pub mod tax;
 pub mod together;
 pub mod trade;
 

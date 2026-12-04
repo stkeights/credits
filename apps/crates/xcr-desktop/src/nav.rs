@@ -175,6 +175,8 @@ pub const TRADE_SEGMENTS: [&str; 4] = ["Swap", "Orders", "Other coins", "Cash"];
 /// Together's segments. The first names what it holds instead of "and more", so the person
 /// recognises where held payments and burns are without opening it (Nielsen 6).
 pub const TOGETHER_SEGMENTS: [&str; 2] = ["Hold, pledge, burn", "Split costs"];
+/// Activity's segments: what this session saw, and the year's tax report.
+pub const ACTIVITY_SEGMENTS: [&str; 2] = ["This session", "Tax report"];
 /// Grow's segments.
 pub const GROW_SEGMENTS: [&str; 2] = ["Safety Vault", "Pools"];
 /// Security and recovery's segments: what is in place first, then the safeguards grouped by
@@ -250,6 +252,7 @@ pub fn from_link(name: &str) -> Option<Target> {
         "vault" => Target::segment(Screen::Grow, 0),
         "pools" => Target::segment(Screen::Grow, 1),
         "split" => Target::segment(Screen::Together, 1),
+        "tax" | "tax-report" => Target::segment(Screen::Activity, 1),
         "recovery" | "checkup" => Target::segment(Screen::Security, security::CHECKUP),
         "safeguards" | "shield" => Target::segment(Screen::Security, security::PAYMENTS),
         "heirs" | "estate" | "legacy" => Target::segment(Screen::Security, security::SAVINGS),
@@ -521,10 +524,10 @@ pub const COMMANDS: &[Command] = &[
         Target::screen(Screen::Ownership),
     ),
     go(
-        "Export for taxes",
-        "tax csv records spreadsheet",
+        "Tax report",
+        "tax csv records spreadsheet export gains cost basis fifo average",
         Icon::Report,
-        Target::screen(Screen::Activity),
+        Target::segment(Screen::Activity, 1),
     ),
     go(
         "Power and GPU",

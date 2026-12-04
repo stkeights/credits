@@ -1,21 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Activity: everything this session saw come in and go out, and the tax export of the full
-//! encrypted history.
+//! Activity: everything this session saw come in and go out, and the tax report of the full
+//! encrypted history (`screens/tax.rs`).
 
 use eframe::egui;
-use xcr_ui::{ActivityRow, EmptyState, Icon, Tone, space};
+use xcr_ui::{ActivityRow, EmptyState, Icon, space};
 
-use crate::backend::{ActiveNetworkMode, UserCommand};
 use crate::kit;
-use crate::nav::Screen;
+use crate::nav::{ACTIVITY_SEGMENTS, Screen};
 use crate::shell::Cx;
 
 use super::event_line;
+use super::tax::TaxUi;
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
+/// What Activity remembers between frames.
+#[derive(Default)]
+pub struct ActivityUi {
+    pub segment: usize,
+    pub tax: TaxUi,
+}
+
+pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut ActivityUi) {
     let th = cx.th;
     kit::page_header(ui, &th, "Activity", Screen::Activity.blurb(), |_| {});
+    if kit::segments(ui, &th, &mut st.segment, &ACTIVITY_SEGMENTS).changed() && st.segment == 1 {
+        // New payments may have come in since the report was last worked out.
+        st.tax.reopen();
+    }
+    ui.add_space(space::SM);
+    if st.segment == 1 {
+        super::tax::show(ui, cx, &mut st.tax);
+        return;
+    }
     kit::split_ratio(
         ui,
         0.62,
@@ -50,55 +66,24 @@ fn feed(ui: &mut egui::Ui, cx: &mut Cx) {
         kit::note(
             ui,
             &th,
-            "Shows the latest 25 events since Credits opened. Your full history is in the tax export.",
+            "Shows the latest 25 events since Credits opened. Your full history is in the tax report.",
         );
     });
 }
 
-/// "Export for taxes": saves a CSV of the wallet's encrypted history to Downloads.
+/// The way to the tax report beside the feed.
 fn tax_card(ui: &mut egui::Ui, cx: &mut Cx) {
     let th = cx.th;
-    let snap = cx.snap;
-    kit::card(ui, &th, "Export for taxes", |ui| {
+    kit::card(ui, &th, "Tax report", |ui| {
         kit::para(
             ui,
             &th,
-            "Save your payments in and out as a spreadsheet (CSV) for your tax return. It's built on this computer from your encrypted history and nothing is sent anywhere. Records start from when this version of the app first saw your balance.",
+            "A year's payments in and out with their prices, and the gain or loss on what left, \
+             worked out on this computer from your encrypted history. Nothing is sent anywhere.",
         );
-        if snap.active_mode == ActiveNetworkMode::PracticeTestnet {
-            ui.add_space(space::XS);
-            let _ = xcr_ui::Banner::info("This is the practice network")
-                .message("These records are for testing only.")
-                .show(ui, &th);
-        }
         ui.add_space(space::SM);
-        let this_year = xcr_sdk::current_utc_year();
-        let mut pick = None;
-        kit::button_row(ui, |ui| {
-            if kit::secondary(ui, &th, Icon::Download, &format!("Save {this_year}")).clicked() {
-                pick = Some(Some(this_year));
-            }
-            if kit::secondary(ui, &th, Icon::Download, &format!("Save {}", this_year - 1)).clicked()
-            {
-                pick = Some(Some(this_year - 1));
-            }
-            if kit::tertiary(ui, &th, "Save all years").clicked() {
-                pick = Some(None);
-            }
-        });
-        if let Some(year) = pick {
-            cx.send(UserCommand::ExportTaxRecords { year });
+        if kit::secondary(ui, &th, Icon::Report, "Open the tax report").clicked() {
+            cx.go = Some(crate::nav::Target::segment(Screen::Activity, 1));
         }
-        if !snap.last_tax_export.is_empty() {
-            ui.add_space(space::XS);
-            kit::status_line(ui, &th, Tone::Success, Icon::Check, "Saved");
-            kit::copy_field(ui, &th, "File", &snap.last_tax_export, true);
-        }
-        ui.add_space(space::XS);
-        kit::note(
-            ui,
-            &th,
-            "Money out is negative and times are UTC. Check your local rules for how to report it.",
-        );
     });
 }

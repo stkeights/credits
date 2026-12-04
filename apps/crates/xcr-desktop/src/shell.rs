@@ -123,6 +123,7 @@ pub struct DesktopUi {
     palette: CommandPalette,
     pub onboarding: screens::onboarding::OnboardingUi,
     pub home: screens::home::HomeUi,
+    pub activity: screens::activity::ActivityUi,
     pub external: screens::external::ExternalUi,
     pub pay: screens::pay::PayUi,
     pub trade: crate::exchange::ExchangeUiState,
@@ -155,6 +156,7 @@ impl DesktopUi {
             palette: CommandPalette::default(),
             onboarding: Default::default(),
             home: Default::default(),
+            activity: Default::default(),
             external: Default::default(),
             pay: Default::default(),
             trade: Default::default(),
@@ -179,6 +181,10 @@ impl DesktopUi {
         if let Some(seg) = t.segment {
             match t.screen {
                 Screen::Pay => self.pay.segment = seg,
+                Screen::Activity => {
+                    self.activity.segment = seg;
+                    self.activity.tax.reopen();
+                }
                 Screen::Trade => self.trade_segment = seg,
                 Screen::Grow => self.grow.segment = seg,
                 Screen::Together => self.together.segment = seg,
@@ -300,7 +306,7 @@ impl DesktopUi {
         use screens::*;
         match self.screen {
             Screen::Home => home::show(ui, cx, &mut self.home),
-            Screen::Activity => activity::show(ui, cx),
+            Screen::Activity => activity::show(ui, cx, &mut self.activity),
             Screen::Pay => pay::show(ui, cx, &mut self.pay),
             Screen::Trade => trade::show(ui, cx, &mut self.trade, &mut self.trade_segment),
             Screen::Grow => grow::show(ui, cx, &mut self.grow, &mut self.trade, &mut self.family),

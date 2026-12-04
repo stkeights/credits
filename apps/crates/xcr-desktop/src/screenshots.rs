@@ -121,6 +121,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         gpu_evals_per_sec: 1_250,
         active_mode: ActiveNetworkMode::PracticeTestnet,
         pocket_address: me,
+        tax: crate::backend::tax::demo::demo_tax(me, ActiveNetworkMode::PracticeTestnet),
         short_address: me.short_hex(),
         full_address_hex: "3a".repeat(32),
         stealth_uri: String::from("xcrstealth2_9f3k7m2h9x4c6t0w5n8r1y3j2l7p9d4s6"),
@@ -270,7 +271,7 @@ fn expect(screen: Screen) -> &'static [&'static str] {
             "Holdings",
             "Market",
         ],
-        Screen::Activity => &["This session", "Export for taxes"],
+        Screen::Activity => &["This session", "Tax report"],
         Screen::Pay => &[
             "Send XCR",
             "Enter a recipient",
@@ -731,6 +732,8 @@ fn the_newer_features_are_found_by_search() {
         ("mainnet", "Move to mainnet when it opens"),
         ("checkup", "Security checkup"),
         ("password", "Change password"),
+        ("tax", "Tax report"),
+        ("cost basis", "Tax report"),
     ] {
         assert!(
             COMMANDS
@@ -745,6 +748,7 @@ fn the_newer_features_are_found_by_search() {
         Screen::Grow => crate::nav::GROW_SEGMENTS.len(),
         Screen::Together => crate::nav::TOGETHER_SEGMENTS.len(),
         Screen::Security => crate::nav::SECURITY_SEGMENTS.len(),
+        Screen::Activity => crate::nav::ACTIVITY_SEGMENTS.len(),
         _ => 0,
     };
     for c in COMMANDS {
@@ -777,6 +781,55 @@ fn the_newer_features_are_found_by_search() {
             .next()
             .is_some()
     );
+}
+
+/// Activity's tax report: two clicks from the sidebar, says it isn't advice, lists the
+/// payments that still need a price first, and opens one to price above the table.
+#[test]
+fn the_tax_report_draws_and_asks_for_missing_prices() {
+    for dark in [false, true] {
+        let mut h = harness(
+            Target::segment(Screen::Activity, 1),
+            Vec2::new(1440.0, 900.0),
+            dark,
+            false,
+            false,
+        );
+        let says = |h: &Harness<'static, Scene>, text: &str| {
+            h.query_all_by_label_contains(text).next().is_some()
+        };
+        for text in [
+            "not tax advice",
+            "Tax rules differ by country",
+            "First in, first out",
+            "Average cost",
+            "Needs a price (2)",
+            "2 payments still need a price",
+            "Save as spreadsheet (CSV)",
+            "Save every year, without prices",
+            "No price yet",
+        ] {
+            assert!(says(&h, text), "dark={dark}: nothing says {text:?}");
+        }
+        h.query_all_by_label("Add price")
+            .next()
+            .expect("a payment to price")
+            .click();
+        h.run();
+        assert!(says(&h, "Price per XCR in USD"));
+        assert!(says(&h, "Enter a price"));
+    }
+    // The feed's side card leads there too.
+    let mut h = harness(
+        Target::screen(Screen::Activity),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    h.get_by_label("Open the tax report").click();
+    h.run();
+    assert_eq!(h.state().ui.activity.segment, 1);
 }
 
 /// Home's "Needs you" leads to where each thing is done, an SOS is at the very top, and
