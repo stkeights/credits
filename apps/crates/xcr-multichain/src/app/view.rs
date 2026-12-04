@@ -35,7 +35,7 @@
 //! What the apps draw: a plain snapshot of the other-chain wallet, replaced whenever
 //! something changes.
 
-use crate::asset::{ChainId, ExternalAsset, Network, format_units};
+use crate::asset::{ChainId, ExternalAsset, Network, display_units};
 use crate::fee_check::money;
 use crate::net::Endpoints;
 use crate::rates::RateSource;
@@ -192,11 +192,12 @@ impl View {
     }
 }
 
-/// An amount with its ticker, such as `0.015 BTC`.
+/// An amount with its ticker, as people read it: `0.015 BTC`, `0.00 LTC`, `1,250.00 USDC`
+/// ([`display_units`]).
 pub fn amount_text(asset: ExternalAsset, units: u128) -> String {
     format!(
         "{} {}",
-        format_units(units, asset.decimals()),
+        display_units(units, asset.decimals()),
         asset.ticker()
     )
 }
@@ -226,5 +227,20 @@ mod tests {
         assert_eq!(view.fiat(99_950), "$999.50 AUD");
         assert_eq!(view.fiat(315_520), "$3,155.20 AUD");
         assert_eq!(view.fiat(12_345_678_900), "$123,456,789.00 AUD");
+    }
+
+    /// Other assets' amounts read like every other amount in the apps: at least two decimals
+    /// and thousands separated, so an empty Litecoin wallet is "0.00 LTC", not "0 LTC".
+    #[test]
+    fn amounts_keep_two_decimals_and_every_digit() {
+        assert_eq!(amount_text(ExternalAsset::Ltc, 0), "0.00 LTC");
+        assert_eq!(amount_text(ExternalAsset::Btc, 1_500_000), "0.015 BTC");
+        assert_eq!(amount_text(ExternalAsset::Btc, 100_000_000), "1.00 BTC");
+        for asset in ExternalAsset::ALL {
+            let zero = amount_text(asset, 0);
+            assert!(zero.starts_with("0.00 "), "{zero}");
+            let big = amount_text(asset, 12_345 * 10u128.pow(u32::from(asset.decimals())));
+            assert!(big.starts_with("12,345.00 "), "{big}");
+        }
     }
 }

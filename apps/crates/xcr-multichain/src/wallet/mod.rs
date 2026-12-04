@@ -169,7 +169,7 @@ impl From<NetError> for SendError {
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use crate::asset::format_units;
+        use crate::asset::display_units;
         match self {
             SendError::Unsupported => f.write_str("This asset is not available on this network."),
             SendError::BadRecipient => f.write_str("That is not a valid address for this network."),
@@ -185,8 +185,8 @@ impl std::fmt::Display for SendError {
             } => write!(
                 f,
                 "The network fee is paid in {t}. You need about {} {t} and have {}.",
-                format_units(*needed, fee_asset.decimals()),
-                format_units(*have, fee_asset.decimals()),
+                display_units(*needed, fee_asset.decimals()),
+                display_units(*have, fee_asset.decimals()),
                 t = fee_asset.ticker(),
             ),
             SendError::DestinationRequiresTag => f.write_str(
@@ -195,7 +195,7 @@ impl std::fmt::Display for SendError {
             SendError::BelowMinimumForNewAccount { asset, minimum } => write!(
                 f,
                 "This address is new. The first payment to it must be at least {} {}.",
-                format_units(*minimum, asset.decimals()),
+                display_units(*minimum, asset.decimals()),
                 asset.ticker()
             ),
             SendError::TooLarge => f.write_str("The note is too long for this network."),

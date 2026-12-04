@@ -238,7 +238,7 @@ fn what_is_already_there_is_not_received_but_what_arrives_later_is() {
     assert_eq!(rig.kinds(), vec![(EntryKind::Received, 2_500_000)]);
     assert_eq!(
         rig.view().notice.as_ref().unwrap().text,
-        "Received 2.5 USDC"
+        "Received 2.50 USDC"
     );
     // The same balance again records nothing more, and the history survives a lock.
     rig.poll(70);

@@ -311,6 +311,29 @@ pub fn format_units(units: u128, decimals: u8) -> String {
     format!("{whole}.{}", frac.trim_end_matches('0'))
 }
 
+/// Writes `units` for a person to read, the way every amount in the apps is written
+/// (`docs/DESIGN.md` §3): thousands separated, every significant digit kept and at least two
+/// decimals, so `0` LTC is `"0.00"`, not `"0"`, and a balance doesn't change width as it
+/// moves between whole and part units. An asset with fewer than two decimal places shows the
+/// ones it has. For a text box to edit, use [`format_units`], which [`parse_units`] reads back.
+pub fn display_units(units: u128, decimals: u8) -> String {
+    let plain = format_units(units, decimals);
+    let (whole, frac) = plain.split_once('.').unwrap_or((&plain, ""));
+    let mut grouped = String::with_capacity(whole.len() + whole.len() / 3);
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    let shown = usize::from(decimals.min(2)).max(frac.len());
+    if shown == 0 {
+        grouped
+    } else {
+        format!("{grouped}.{frac:0<shown$}")
+    }
+}
+
 /// Reads a decimal number of whole units as smallest units. Exact: rejects more decimal
 /// places than the asset has, signs, exponents and anything that overflows.
 pub fn parse_units(text: &str, decimals: u8) -> Option<u128> {
@@ -395,6 +418,25 @@ mod tests {
         );
         assert_eq!(ChainId::from_evm_chain_id(137), None);
         assert_eq!(ChainId::Solana.evm_chain_id(Network::Mainnet), None);
+    }
+
+    #[test]
+    fn amounts_read_with_two_decimals_and_every_digit() {
+        assert_eq!(display_units(0, 8), "0.00");
+        assert_eq!(display_units(100_000_000, 8), "1.00");
+        assert_eq!(display_units(150_000_000, 8), "1.50");
+        assert_eq!(display_units(12_345, 8), "0.00012345");
+        assert_eq!(display_units(1_234_567_890_000, 6), "1,234,567.89");
+        assert_eq!(display_units(1, 18), "0.000000000000000001");
+        assert_eq!(display_units(5, 0), "5");
+        assert_eq!(display_units(1_234, 0), "1,234");
+        assert_eq!(display_units(15, 1), "1.5");
+        assert_eq!(display_units(u128::MAX, 38), format_units(u128::MAX, 38));
+        // What a person reads is what they would type, separators aside.
+        for (units, decimals) in [(0, 6), (1_500_000, 6), (123_456_789, 8), (7, 18)] {
+            let shown = display_units(units, decimals).replace(',', "");
+            assert_eq!(parse_units(&shown, decimals), Some(units), "{shown}");
+        }
     }
 
     #[test]

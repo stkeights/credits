@@ -43,7 +43,7 @@ pub mod hash;
 pub mod hd;
 pub mod hex;
 
-pub use asset::{ChainId, ExternalAsset, Network, format_units, parse_units};
+pub use asset::{ChainId, ExternalAsset, Network, display_units, format_units, parse_units};
 pub mod evm;
 pub mod keys;
 pub mod solana;
