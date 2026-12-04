@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Putting a verified update in place of the running app, one way per platform.
+//!
+//! - **Windows:** the running `.exe` is renamed to `<exe>.<pid>.old` and the new one written in
+//!   its place (or, when antivirus holds the file, a hidden helper swaps it after the app exits).
+//! - **Linux:** the new executable is written beside the old one as a hidden temporary file,
+//!   flushed, and renamed over it, so the path always holds one complete executable.
+//! - **macOS:** the release is a zipped, code-signed `Credits.app`. It is unpacked beside the
+//!   running bundle with `ditto`, checked (`codesign --verify --deep --strict`), and the two
+//!   bundle directories are swapped by rename. Nothing inside a bundle is ever rewritten, so its
+//!   `Contents/_CodeSignature` seal stays valid (XCR-26).
+//!
+//! Every path ends with a relaunch of the new app and an exit, or with an error and the old app
+//! left exactly where it was. Leftovers (`*.old`, unfinished temporaries, the previous bundle) are
+//! removed on the next start.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Replaces the app with the verified update in `bytes` (staged at `staged_path`) and relaunches.
+/// Returns only on failure.
+#[allow(unused_variables)]
+pub fn install_and_relaunch(
+    app_dir: &Path,
+    staged_path: &Path,
+    bytes: &[u8],
+    current_exe: &Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::install_and_relaunch(app_dir, staged_path, bytes, current_exe)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+        replace_executable_atomically(&target, bytes).map_err(|e| {
+            format!(
+                "couldn't replace {}: {e}. Install the new release with its installer.",
+                target.display()
+            )
+        })?;
+        let _ = fs::remove_file(staged_path);
+        let _ = std::process::Command::new(&target).spawn();
+        std::process::exit(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let exe = fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+        let Some(bundle) = enclosing_app_bundle(&exe) else {
+            return Err(String::from(
+                "Credits isn't running from Credits.app, so it can't update itself. Install the new release with its installer.",
+            ));
+        };
+        let exe_name = exe.file_name().unwrap_or_default();
+        macos::install_bundle(staged_path, &bundle, exe_name)?;
+        let _ = fs::remove_file(staged_path);
+        let opened = std::process::Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&bundle)
+            .spawn()
+            .is_ok();
+        if !opened {
+            let _ =
+                std::process::Command::new(bundle.join("Contents/MacOS").join(exe_name)).spawn();
+        }
+        std::process::exit(0);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Err(String::from(
+            "in-place self-update is not supported on this OS",
+        ))
+    }
+}
+
+/// Writes `bytes` to a hidden temporary file beside `target`, flushes it, makes it executable
+/// and renames it over `target`. A rename within one directory is atomic, so `target` is always
+/// either the old executable or the new one, never a partial file. The running process keeps its
+/// own copy, so replacing it while it runs is safe.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn replace_executable_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let (dir, name) = split_parent(target)?;
+    let tmp = dir.join(format!(
+        ".{}.update-{}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&tmp, target)?;
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The `.app` bundle whose `Contents/MacOS` holds `exe`, if it runs from one.
+pub fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.extension()? == "app")
+        .then(|| app.to_path_buf())
+}
+
+/// The one `.app` directory an update archive unpacked into `staging`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn find_unpacked_app(staging: &Path) -> Result<PathBuf, String> {
+    let mut apps = fs::read_dir(staging)
+        .map_err(|e| format!("couldn't read the unpacked update: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "app") && p.is_dir());
+    match (apps.next(), apps.next()) {
+        (Some(app), None) => Ok(app),
+        _ => Err(String::from(
+            "the update archive must hold exactly one .app bundle",
+        )),
+    }
+}
+
+/// Checks an unpacked bundle before it may replace the running one: it has an `Info.plist`, its
+/// executable has the running app's name and is a Mach-O file, and `verify_seal` (on a Mac,
+/// `codesign --verify --deep --strict`) accepts its code signature.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn check_unpacked_bundle(
+    app: &Path,
+    exe_name: &OsStr,
+    verify_seal: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let contents = app.join("Contents");
+    if !contents.join("Info.plist").is_file() {
+        return Err(String::from(
+            "the update's bundle has no Contents/Info.plist",
+        ));
+    }
+    let exe = contents.join("MacOS").join(exe_name);
+    let mut head = [0u8; 4];
+    let is_mach_o = fs::File::open(&exe)
+        .and_then(|mut f| io::Read::read_exact(&mut f, &mut head))
+        .is_ok()
+        && matches!(
+            head,
+            [0xcf, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xca, 0xfe, 0xba, 0xbe]
+        );
+    if !is_mach_o {
+        return Err(format!(
+            "the update's bundle has no Mach-O executable Contents/MacOS/{}",
+            exe_name.to_string_lossy()
+        ));
+    }
+    verify_seal(app)
+}
+
+/// Puts the bundle at `new` where `current` is: `current` is renamed to a hidden
+/// `.<name>.<pid>.old` beside it, then `new` is renamed to `current`. If the second rename fails
+/// the first is undone, so the running app's bundle is back in place. Both are renames of whole
+/// directories on one volume, so neither bundle's contents (its `_CodeSignature` seal included)
+/// is touched. Returns where the previous bundle went.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn swap_app_bundles(current: &Path, new: &Path, pid: u32) -> io::Result<PathBuf> {
+    let (dir, name) = split_parent(current)?;
+    let old = dir.join(format!(".{}.{pid}.old", name.to_string_lossy()));
+    if fs::symlink_metadata(&old).is_ok() {
+        fs::remove_dir_all(&old)?;
+    }
+    fs::rename(current, &old)?;
+    if let Err(e) = fs::rename(new, current) {
+        let _ = fs::rename(&old, current);
+        return Err(e);
+    }
+    Ok(old)
+}
+
+/// Removes `xcr-desktop*.old` / `credit-desktop*.old` files (Windows) and unfinished
+/// `.<exe>.update-*.tmp` files (Linux) in `dir`, never `current_exe` itself.
+pub fn cleanup_executable_leftovers(dir: &Path, current_exe: &Path) {
+    let exe_name = current_exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let old_exe = (name.starts_with("xcr-desktop") || name.starts_with("credit-desktop"))
+            && name.ends_with(".old");
+        let unfinished = !exe_name.is_empty()
+            && name
+                .strip_prefix('.')
+                .and_then(|n| n.strip_prefix(exe_name.as_str()))
+                .is_some_and(|n| n.starts_with(".update-") && n.ends_with(".tmp"));
+        if (old_exe || unfinished)
+            && p != current_exe
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Removes, beside `bundle`, the previous bundle (`.<name>.<pid>.old`) and any unpacked update
+/// that was never swapped in (`.<name>.update-<pid>`).
+pub fn cleanup_bundle_leftovers(bundle: &Path) {
+    let Ok((dir, name)) = split_parent(bundle) else {
+        return;
+    };
+    let prefix = format!(".{}.", name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(file) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(rest) = file.strip_prefix(&prefix) else {
+            continue;
+        };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let leftover = rest.strip_suffix(".old").is_some_and(digits)
+            || rest.strip_prefix("update-").is_some_and(digits);
+        if leftover {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn split_parent(path: &Path) -> io::Result<(&Path, &OsStr)> {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => Ok((dir, name)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::process::Command;
+
+    /// Unpacks the verified archive beside `bundle`, checks the bundle in it, and swaps it in.
+    pub(super) fn install_bundle(
+        zip: &Path,
+        bundle: &Path,
+        exe_name: &OsStr,
+    ) -> Result<(), String> {
+        let (dir, name) = split_parent(bundle).map_err(|e| e.to_string())?;
+        let pid = std::process::id();
+        let staging = dir.join(format!(".{}.update-{pid}", name.to_string_lossy()));
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir(&staging).map_err(|e| {
+            format!(
+                "couldn't write beside {}: {e}. Install the new release with its installer.",
+                bundle.display()
+            )
+        })?;
+        let result = (|| {
+            // `ditto` keeps the bundle's extended attributes and signature exactly as signed.
+            let status = Command::new("/usr/bin/ditto")
+                .args(["-x", "-k"])
+                .arg(zip)
+                .arg(&staging)
+                .status()
+                .map_err(|e| format!("couldn't unpack the update: {e}"))?;
+            if !status.success() {
+                return Err(format!("unpacking the update failed ({status})"));
+            }
+            let new_app = find_unpacked_app(&staging)?;
+            check_unpacked_bundle(&new_app, exe_name, codesign_verify)?;
+            swap_app_bundles(bundle, &new_app, pid)
+                .map_err(|e| format!("couldn't swap in the new Credits.app: {e}"))?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        result
+    }
+
+    /// `codesign --verify --deep --strict`, where the tool exists (it ships with macOS).
+    fn codesign_verify(app: &Path) -> Result<(), String> {
+        let codesign = Path::new("/usr/bin/codesign");
+        if !codesign.exists() {
+            return Ok(());
+        }
+        let out = Command::new(codesign)
+            .args(["--verify", "--deep", "--strict"])
+            .arg(app)
+            .output()
+            .map_err(|e| format!("couldn't run codesign: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the update's code signature doesn't verify: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::*;
+    use std::process::Command;
+
+    /// Normalizes `current_exe` back to its canonical `.exe` path even if the running binary was
+    /// renamed to `*.old` while open.
+    fn canonical_target_exe(current_exe: &Path) -> PathBuf {
+        if let (Some(dir), Some(name)) = (
+            current_exe.parent(),
+            current_exe.file_name().and_then(|n| n.to_str()),
+        ) && name.ends_with(".old")
+        {
+            if name.starts_with("xcr-desktop.exe") {
+                return dir.join("xcr-desktop.exe");
+            }
+            if name.starts_with("credit-desktop.exe") {
+                return dir.join("credit-desktop.exe");
+            }
+        }
+        current_exe.to_path_buf()
+    }
+
+    /// Swaps `<target_exe>` -> `<target_exe>.<pid>.old` and writes the new binary (or spawns a
+    /// post-exit swapper if the file is locked), then relaunches.
+    pub(super) fn install_and_relaunch(
+        app_dir: &Path,
+        staged_path: &Path,
+        bytes: &[u8],
+        current_exe: &Path,
+    ) -> Result<(), String> {
+        let target_exe = canonical_target_exe(current_exe);
+        let pid = std::process::id();
+        let mut old_os = target_exe.clone().into_os_string();
+        old_os.push(format!(".{pid}.old"));
+        let old_exe = PathBuf::from(old_os);
+        let _ = fs::remove_file(&old_exe);
+
+        // Fast path: NTFS rename `<target_exe>` -> `<target_exe>.<pid>.old`, then write.
+        let direct_ok = if target_exe.exists() {
+            if fs::rename(&target_exe, &old_exe).is_ok() {
+                if fs::write(&target_exe, bytes).is_ok() {
+                    true
+                } else {
+                    let _ = fs::rename(&old_exe, &target_exe);
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            fs::write(&target_exe, bytes).is_ok()
+        };
+
+        if direct_ok {
+            let _ = fs::remove_file(staged_path);
+            let _ = Command::new(&target_exe).spawn();
+            std::process::exit(0);
+        }
+
+        // Fallback: if antivirus or a previously renamed `.old` handle blocked the in-place
+        // rename (`os error 5`), spawn a silent post-exit PowerShell swapper that waits for `pid`
+        // to exit, copies the verified staged binary into place, and relaunches.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let helper_ps1 = app_dir.join("apply_staged_update.ps1");
+        let staged_esc = staged_path.to_string_lossy().replace('\'', "''");
+        let target_esc = target_exe.to_string_lossy().replace('\'', "''");
+        let old_esc = old_exe.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Wait-Process -Id {pid} -Timeout 12 -ErrorAction SilentlyContinue\r\n\
+             Start-Sleep -Milliseconds 350\r\n\
+             if (Test-Path -LiteralPath '{target_esc}') {{\r\n\
+                 Move-Item -Force -LiteralPath '{target_esc}' -Destination '{old_esc}' -ErrorAction SilentlyContinue\r\n\
+             }}\r\n\
+             Copy-Item -Force -LiteralPath '{staged_esc}' -Destination '{target_esc}'\r\n\
+             Remove-Item -Force -LiteralPath '{staged_esc}' -ErrorAction SilentlyContinue\r\n\
+             Start-Process -FilePath '{target_esc}'\r\n"
+        );
+        fs::write(&helper_ps1, script).map_err(|e| format!("helper script write failed: {e}"))?;
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&helper_ps1)
+        .creation_flags(CREATE_NO_WINDOW);
+
+        cmd.spawn()
+            .map_err(|e| format!("failed to launch post-exit updater: {e}"))?;
+        std::process::exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("xcr-desktop-install-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A minimal signed-looking bundle: Info.plist, a Mach-O executable and a code seal.
+    fn make_bundle(app: &Path, version: &str) {
+        let contents = app.join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::create_dir_all(contents.join("_CodeSignature")).unwrap();
+        fs::write(
+            contents.join("Info.plist"),
+            format!("<plist>{version}</plist>"),
+        )
+        .unwrap();
+        let mut exe = vec![0xcf, 0xfa, 0xed, 0xfe];
+        exe.extend_from_slice(version.as_bytes());
+        fs::write(contents.join("MacOS/xcr-desktop"), exe).unwrap();
+        fs::write(
+            contents.join("_CodeSignature/CodeResources"),
+            format!("seal of {version}"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_replace_swaps_the_executable_in_one_rename_and_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("linux");
+        let target = dir.join("xcr-desktop");
+        fs::write(&target, b"\x7fELF old build").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut old_handle = fs::File::open(&target).unwrap();
+
+        replace_executable_atomically(&target, b"\x7fELF new build").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"\x7fELF new build");
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        // A process that had the old file open (as the running app does) still reads it whole.
+        let mut seen = Vec::new();
+        io::Read::read_to_end(&mut old_handle, &mut seen).unwrap();
+        assert_eq!(seen, b"\x7fELF old build");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("xcr-desktop")]);
+
+        // A failed replacement leaves the old executable and no temporary.
+        let missing_dir = dir.join("gone").join("xcr-desktop");
+        assert!(replace_executable_atomically(&missing_dir, b"x").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"\x7fELF new build");
+
+        // An unfinished temporary from a crash is removed on the next start, the app is not.
+        let stale = dir.join(".xcr-desktop.update-4242.tmp");
+        fs::write(&stale, b"partial").unwrap();
+        fs::write(dir.join("xcr-desktop.exe.17.old"), b"old").unwrap();
+        fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        cleanup_executable_leftovers(&dir, &target);
+        assert!(!stale.exists());
+        assert!(!dir.join("xcr-desktop.exe.17.old").exists());
+        assert!(target.exists() && dir.join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_bundle_swap_keeps_each_bundle_and_its_code_seal_whole() {
+        let dir = temp_dir("macos");
+        let current = dir.join("Credits.app");
+        make_bundle(&current, "build 300");
+        let staging = dir.join(".Credits.app.update-77");
+        make_bundle(&staging.join("Credits.app"), "build 301");
+
+        let exe = current.join("Contents/MacOS/xcr-desktop");
+        assert_eq!(
+            enclosing_app_bundle(&exe).as_deref(),
+            Some(current.as_path())
+        );
+        assert_eq!(enclosing_app_bundle(&dir.join("xcr-desktop")), None);
+
+        let new_app = find_unpacked_app(&staging).unwrap();
+        check_unpacked_bundle(&new_app, OsStr::new("xcr-desktop"), |_| Ok(())).unwrap();
+        let old = swap_app_bundles(&current, &new_app, 77).unwrap();
+
+        assert_eq!(old, dir.join(".Credits.app.77.old"));
+        assert_eq!(
+            fs::read_to_string(current.join("Contents/_CodeSignature/CodeResources")).unwrap(),
+            "seal of build 301"
+        );
+        assert!(fs::read(&exe).unwrap().ends_with(b"build 301"));
+        assert_eq!(
+            fs::read_to_string(old.join("Contents/_CodeSignature/CodeResources")).unwrap(),
+            "seal of build 300"
+        );
+        assert!(!new_app.exists());
+
+        // The previous bundle and the empty staging folder go on the next start; the app stays.
+        cleanup_bundle_leftovers(&current);
+        assert!(!old.exists() && !staging.exists());
+        assert!(
+            current
+                .join("Contents/_CodeSignature/CodeResources")
+                .exists()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_bundle_swap_puts_the_running_bundle_back() {
+        let dir = temp_dir("macos-rollback");
+        let current = dir.join("Credits.app");
+        make_bundle(&current, "build 300");
+        let missing = dir.join(".Credits.app.update-5").join("Credits.app");
+        assert!(swap_app_bundles(&current, &missing, 5).is_err());
+        assert_eq!(
+            fs::read_to_string(current.join("Contents/_CodeSignature/CodeResources")).unwrap(),
+            "seal of build 300"
+        );
+        assert!(!dir.join(".Credits.app.5.old").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unpacked_bundle_that_fails_any_check_is_refused() {
+        let dir = temp_dir("macos-check");
+        let exe_name = OsStr::new("xcr-desktop");
+
+        let good = dir.join("good/Credits.app");
+        make_bundle(&good, "ok");
+        // The code-signature check has the last word.
+        let err = check_unpacked_bundle(&good, exe_name, |_| Err("seal broken".into()));
+        assert_eq!(err, Err(String::from("seal broken")));
+        // An executable with another name, or that isn't Mach-O.
+        assert!(check_unpacked_bundle(&good, OsStr::new("other"), |_| Ok(())).is_err());
+        fs::write(good.join("Contents/MacOS/xcr-desktop"), b"#!/bin/sh\n").unwrap();
+        assert!(check_unpacked_bundle(&good, exe_name, |_| Ok(())).is_err());
+        // No Info.plist.
+        let bare = dir.join("bare/Credits.app");
+        make_bundle(&bare, "ok");
+        fs::remove_file(bare.join("Contents/Info.plist")).unwrap();
+        assert!(check_unpacked_bundle(&bare, exe_name, |_| Ok(())).is_err());
+        // An archive with two bundles, or none.
+        let two = dir.join("two");
+        make_bundle(&two.join("A.app"), "a");
+        make_bundle(&two.join("B.app"), "b");
+        assert!(find_unpacked_app(&two).is_err());
+        fs::create_dir_all(dir.join("none")).unwrap();
+        assert!(find_unpacked_app(&dir.join("none")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

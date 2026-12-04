@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Signed updates: the background check, and applying a downloaded one.
+//! Signed updates: the background check, and installing one once the user says *Update now*.
+//!
+//! The background check only finds (and, when the user allows it, downloads and verifies) a
+//! newer release. Installing happens in [`handle_apply_update_and_restart`] alone, which runs only
+//! for [`super::UserCommand::ApplyUpdateAndRestart`]: the user's *Update now* in the update dialog
+//! or *Restart to update*.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -8,7 +13,7 @@ use std::thread;
 
 use crate::updater::{
     AutoUpdateStatus, apply_staged_update_and_relaunch, download_and_verify_staged_binary,
-    fetch_verified_newer_manifest,
+    fetch_verified_newer_manifest, staged_update_matches, staged_update_path,
 };
 
 use super::dispatch::CommandCtx;
@@ -25,8 +30,8 @@ pub(super) fn handle_check_for_updates_now(ctx: &CommandCtx<'_>) {
     });
 }
 
-/// Installs the update that is ready (downloading it first if it is only known about), stops
-/// both nodes and relaunches.
+/// Installs the update the user said yes to (downloading and verifying it first if it is only
+/// known about), stops both nodes and relaunches.
 pub(super) fn handle_apply_update_and_restart(ctx: &CommandCtx<'_>) {
     let CommandCtx {
         real_app_dir: app_dir,
@@ -43,20 +48,32 @@ pub(super) fn handle_apply_update_and_restart(ctx: &CommandCtx<'_>) {
     let Some(manifest) = maybe_manifest else {
         return;
     };
-    let staged_file = app_dir.join("staged-xcr-desktop.exe");
-    if !staged_file.exists()
-        && let Err(e) = download_and_verify_staged_binary(app_dir, &manifest)
-    {
+    if !staged_update_matches(app_dir, &manifest) {
         mutate_state(state, |st| {
-            set_toast(st, format!("Update error: {e}"), false)
+            st.update_status = AutoUpdateStatus::Downloading {
+                display_version: manifest.display_version(),
+                required_by_epoch: manifest.required_by_epoch,
+            };
         });
-        return;
+        if let Err(e) = download_and_verify_staged_binary(app_dir, &manifest) {
+            mutate_state(state, |st| {
+                st.update_status = AutoUpdateStatus::Available { manifest };
+                set_toast(st, format!("Update error: {e}"), false);
+            });
+            return;
+        }
     }
     stop_node_if_running(t_port);
     stop_node_if_running(m_port);
     if let Err(e) = apply_staged_update_and_relaunch(app_dir, &manifest) {
         mutate_state(state, |st| {
-            set_toast(st, format!("Update error: {e}"), false)
+            // The staged file is removed when it fails its check; offer a fresh download then.
+            st.update_status = if staged_update_path(app_dir).is_some_and(|p| p.exists()) {
+                AutoUpdateStatus::StagedReady { manifest }
+            } else {
+                AutoUpdateStatus::Available { manifest }
+            };
+            set_toast(st, format!("Update error: {e}"), false);
         });
     }
 }
@@ -89,9 +106,7 @@ pub(super) fn run_background_update_cycle(app_dir: &Path, state: &SharedUiState,
                             st.update_status = AutoUpdateStatus::StagedReady { manifest };
                             set_toast(
                                 st,
-                                format!(
-                                    "✨ Verified update {disp_ver} downloaded! Click 'Update Ready' in top bar to restart."
-                                ),
+                                format!("Verified update {disp_ver} is ready to install."),
                                 true,
                             );
                         });

@@ -24,7 +24,7 @@ use crate::kit;
 use crate::nav::{self, Action, GROUPS, Screen, Target};
 use crate::review;
 use crate::screens;
-use crate::updater::AutoUpdateStatus;
+use crate::updater::{APP_FULL_VERSION, AutoUpdateStatus, UpdateChoice, UpdatePrompt};
 
 /// Sidebar widths (§9).
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -123,6 +123,8 @@ pub struct DesktopUi {
     pub advanced: screens::advanced::AdvancedUi,
     /// Family pockets and recovery contacts (Security) and the vault guardian (Grow).
     pub family: crate::family_tab::FamilyUi,
+    /// The "Update Credits?" dialog: which releases the user has already answered.
+    update_prompt: UpdatePrompt,
 }
 
 impl DesktopUi {
@@ -144,6 +146,7 @@ impl DesktopUi {
             settings: Default::default(),
             advanced: Default::default(),
             family: Default::default(),
+            update_prompt: UpdatePrompt::default(),
         };
         ui.go(start);
         ui
@@ -221,6 +224,9 @@ impl DesktopUi {
             });
 
         review::show(ctx, &th.pal, host.cmd_tx);
+        if !review::is_open(ctx) && !self.palette.open {
+            self.update_dialog(ctx, &cx);
+        }
         self.command_palette(ctx, &mut cx);
         show_toast(ctx, &th, snap);
 
@@ -509,10 +515,82 @@ impl DesktopUi {
                             cx.go = Some(Target::screen(Screen::Node));
                         }
                         // Update
-                        update_control(ui, &th, snap, cx);
+                        update_control(ui, &th, snap, cx, &mut self.update_prompt);
                     });
                 });
             });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Update dialog
+    // -----------------------------------------------------------------------------------------
+
+    /// Asks "Update Credits?" when a newer signed release has been found and the user hasn't
+    /// answered for it yet. Nothing is installed unless the user picks *Update now*.
+    fn update_dialog(&mut self, ctx: &egui::Context, cx: &Cx) {
+        let Some(manifest) = self.update_prompt.pending(&cx.snap.update_status).cloned() else {
+            return;
+        };
+        let th = cx.th;
+        let pal = th.pal;
+        let mut choice = None;
+        let width = 460.0_f32.min(ctx.screen_rect().width() - 2.0 * space::XXL);
+        let modal = egui::Modal::new(Id::new("update_prompt_modal"))
+            .frame(
+                pal.sheet()
+                    .inner_margin(egui::Margin::same(space::XL as i8)),
+            )
+            .backdrop_color(pal.scrim)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.label(TextRole::Title2.text("Update Credits?").color(pal.text));
+                ui.add_space(space::XS);
+                ui.label(
+                    TextRole::Body
+                        .text(format!(
+                            "Credits {} is available. You have {APP_FULL_VERSION}.",
+                            manifest.display_version()
+                        ))
+                        .color(pal.text),
+                );
+                if !manifest.notes.is_empty() {
+                    ui.add_space(space::XXS);
+                    ui.label(TextRole::Body.text(&manifest.notes).color(pal.text_muted));
+                }
+                ui.add_space(space::XS);
+                ui.label(
+                    TextRole::Caption
+                        .text(
+                            "The update is signed with the Credits release key and checked \
+                             before it is installed. Credits restarts to finish; your wallet \
+                             and settings stay as they are.",
+                        )
+                        .color(pal.text_muted),
+                );
+                epoch_notice(ui, &th, manifest.required_by_epoch);
+                ui.add_space(space::MD);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = space::XS;
+                    if xcr_ui::Button::primary("Update now")
+                        .icon(Icon::Download)
+                        .show(ui, &th)
+                        .clicked()
+                    {
+                        choice = Some(UpdateChoice::UpdateNow);
+                    }
+                    if xcr_ui::Button::tertiary("Later").show(ui, &th).clicked() {
+                        choice = Some(UpdateChoice::Later);
+                    }
+                });
+            });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(UpdateChoice::Later);
+        }
+        if let Some(choice) = choice
+            && let Some(cmd) = self.update_prompt.answer(&manifest, choice)
+        {
+            cx.send(cmd);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -843,8 +921,9 @@ fn network_pill(ui: &mut Ui, th: &Theme, snap: &UiSnapshot) -> egui::Response {
     r.on_hover_text(tip)
 }
 
-/// The update button or status, when there's an update.
-fn update_control(ui: &mut Ui, th: &Theme, snap: &UiSnapshot, cx: &Cx) {
+/// The update button or status, when there's an update. The buttons only ask: they open the
+/// update dialog again, or install after the user chose to.
+fn update_control(ui: &mut Ui, th: &Theme, snap: &UiSnapshot, cx: &Cx, prompt: &mut UpdatePrompt) {
     match &snap.update_status {
         AutoUpdateStatus::StagedReady { manifest } => {
             let r = xcr_ui::Button::primary("Restart to update")
@@ -867,7 +946,7 @@ fn update_control(ui: &mut Ui, th: &Theme, snap: &UiSnapshot, cx: &Cx) {
                 .compact()
                 .show(ui, th);
             if r.clicked() {
-                cx.send(UserCommand::CheckForUpdatesNow);
+                prompt.reopen();
             }
             epoch_notice(ui, th, manifest.required_by_epoch);
         }

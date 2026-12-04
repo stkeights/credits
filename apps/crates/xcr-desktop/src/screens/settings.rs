@@ -87,7 +87,8 @@ fn updates(ui: &mut egui::Ui, cx: &mut Cx) {
             &th,
             &mut auto,
             "Download updates on their own",
-            "Only updates signed with the Credits release key are installed.",
+            "Credits always asks before it installs an update, and only installs ones signed \
+             with the Credits release key.",
         )
         .changed()
         {

@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cryptographically Verified **In-Place Self-Updater (`updater.rs`)** for Credits Desktop.
+//! Signed, user-approved self-updates for Credits Desktop on Windows, macOS and Linux.
 //!
-//! - **Pinned Release Authority (`xcr_sdk::ReleaseAuthority::official`):** Refuses any update
-//!   manifest that lacks a valid classical signature or a valid quantum-safe signature under the
-//!   pinned release keys, and any binary whose SHA-256 the manifest doesn't sign
-//!   (`docs/QUANTUM_READINESS.md` item 15). The quantum-safe signature is never optional.
-//! - **Cross-OS Safety Guard:** Only stages or applies `windows_x86_64_url` PE `.exe` binaries
-//!   when compiled for `windows` + `x86_64`, preventing cross-OS self-bricking on macOS/Linux.
-//! - **Zero-UAC Silent Staging:** Downloads updates silently in the background (`CREATE_NO_WINDOW`)
-//!   and swaps `<current_exe>` -> `<current_exe>.old` in place on NTFS before relaunching.
+//! - **Pinned release authority (`xcr_sdk::ReleaseAuthority::official`):** an update manifest is
+//!   used only if it carries a valid classical signature and a valid quantum-safe signature under
+//!   the pinned release keys, and a download is used only if its SHA-256 is the one that manifest
+//!   signs for this platform (`docs/QUANTUM_READINESS.md` item 15).
+//! - **One manifest, every platform:** `desktop-update.manifest` signs a build for
+//!   `windows-x86_64`, `macos-aarch64`, `macos-x86_64` and `linux-x86_64`. Each app takes only the
+//!   entry for its own OS and architecture, so no platform ever stages another's build.
+//! - **The user decides:** the app checks on start and then every 30 minutes, and asks
+//!   ([`UpdatePrompt`]: *Update now* / *Later*). Nothing is installed without *Update now*.
+//!   Updates that install themselves are for nodes only.
+//! - **Replacing itself** ([`install`]): Windows renames the running `.exe` aside and writes the
+//!   new one; Linux writes the new executable beside the old one and renames it over it; macOS
+//!   unpacks the signed `.app` bundle beside the running one, checks its code signature, and
+//!   swaps the bundle directories, so the bundle's code-signing seal stays intact (XCR-26).
 
 use std::env;
 use std::fs;
@@ -18,6 +24,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use xcr_sdk::{DesktopUpdateManifest, ReleaseAuthority};
+
+pub mod install;
+mod prompt;
+
+pub use prompt::{UpdateChoice, UpdatePrompt};
 
 include!(concat!(env!("OUT_DIR"), "/desktop_version_meta.rs"));
 pub const APP_GIT_SHA: &str = env!("XCR_DESKTOP_COMPUTED_GIT_SHA");
@@ -32,6 +43,13 @@ pub const UPDATE_MANIFEST_URLS: &[&str] = &[
 
 /// Alias for [`UPDATE_MANIFEST_URLS`].
 pub const MANIFEST_CANDIDATE_URLS: &[&str] = UPDATE_MANIFEST_URLS;
+
+/// The largest download the updater accepts. A release is a few tens of MiB; the signed SHA-256
+/// fixes the exact bytes, and this cap stops a hostile mirror from filling the disk first.
+pub const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A real release is never smaller than this; anything smaller is an error page or a truncation.
+const MIN_UPDATE_BYTES: usize = 500_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutoUpdateStatus {
@@ -66,7 +84,8 @@ pub fn pinned_release_authority() -> ReleaseAuthority {
     ReleaseAuthority::official()
 }
 
-/// `true` on 64-bit desktop targets (`windows-x86_64`, `macos-aarch64`, `macos-x86_64`, `linux-x86_64`).
+/// `true` on the desktop targets a release manifest carries a build for (`windows-x86_64`,
+/// `macos-aarch64`, `macos-x86_64`, `linux-x86_64`).
 #[inline]
 pub const fn is_supported_self_update_target() -> bool {
     cfg!(any(
@@ -77,52 +96,121 @@ pub const fn is_supported_self_update_target() -> bool {
     ))
 }
 
-/// Kept as an alias for compatibility with existing tests.
-#[cfg(test)]
-#[inline]
-pub const fn is_supported_windows_self_update_target() -> bool {
-    cfg!(all(target_os = "windows", target_arch = "x86_64"))
+/// How a platform's release is published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatePackage {
+    /// The executable itself (`xcr-desktop-windows-x86_64.exe`, `xcr-desktop-linux-x86_64`).
+    Executable,
+    /// A zipped, code-signed `Credits.app` bundle (`Credits-macos-<arch>.app.zip`).
+    MacAppZip,
 }
 
-fn has_valid_native_executable_header(bytes: &[u8]) -> bool {
-    if bytes.len() < 500_000 {
-        return false;
+impl UpdatePackage {
+    /// The package a release ships for `os`, or `None` where there is none.
+    pub fn for_os(os: &str) -> Option<Self> {
+        match os {
+            "windows" | "linux" => Some(Self::Executable),
+            "macos" => Some(Self::MacAppZip),
+            _ => None,
+        }
     }
-    #[cfg(target_os = "windows")]
-    {
-        bytes.starts_with(b"MZ")
+
+    /// Whether `bytes` start like this package for `os`: a PE `.exe` on Windows, an ELF on
+    /// Linux, a zip archive on macOS.
+    fn looks_like(self, os: &str, bytes: &[u8]) -> bool {
+        if bytes.len() < MIN_UPDATE_BYTES {
+            return false;
+        }
+        match (self, os) {
+            (Self::Executable, "windows") => bytes.starts_with(b"MZ"),
+            (Self::Executable, "linux") => bytes.starts_with(b"\x7fELF"),
+            (Self::MacAppZip, "macos") => bytes.starts_with(b"PK\x03\x04"),
+            _ => false,
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
-        // 64-bit Mach-O (`MH_MAGIC_64` / `MH_CIGAM_64`) or Universal fat binary (`FAT_MAGIC`).
-        bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
-            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
-            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
-    }
-    #[cfg(target_os = "linux")]
-    {
-        bytes.starts_with(b"\x7fELF")
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        false
+
+    /// The file a verified download is kept in until the user installs it.
+    fn staged_file_name(self, os: &str) -> &'static str {
+        match (self, os) {
+            (Self::MacAppZip, _) => "staged-xcr-desktop.app.zip",
+            (Self::Executable, "windows") => "staged-xcr-desktop.exe",
+            (Self::Executable, _) => "staged-xcr-desktop",
+        }
     }
 }
 
-fn staged_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "staged-xcr-desktop.exe"
-    } else {
-        "staged-xcr-desktop"
+/// Why an update was refused. Every refusal leaves the installed app exactly as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateRefusal {
+    /// The manifest lacks a valid classical or quantum-safe signature under the release authority.
+    BadSignature,
+    /// The manifest's build is not newer than this app.
+    NotNewer,
+    /// The manifest signs no build for this OS and architecture.
+    NoBuildForPlatform,
+    /// The download is not this platform's kind of package.
+    WrongPackage,
+    /// The download's SHA-256 is not the one the manifest signs for this platform.
+    HashMismatch,
+}
+
+impl std::fmt::Display for UpdateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BadSignature => {
+                "SECURITY ALERT: rejected update manifest with invalid release signature"
+            }
+            Self::NotNewer => "the update is not newer than this app",
+            Self::NoBuildForPlatform => "the update has no build for this OS and architecture",
+            Self::WrongPackage => "the download is not a Credits release for this OS",
+            Self::HashMismatch => {
+                "SECURITY ALERT: SHA-256 mismatch against signed manifest — update aborted"
+            }
+        })
     }
+}
+
+/// Checks `bytes` as the update for `(os, arch)`: the manifest's signatures under `authority`,
+/// that it is newer than `current_build`, that it signs a build for this platform, that the
+/// download is that platform's kind of package, and that its SHA-256 is the signed one.
+pub fn check_update_bytes(
+    manifest: &DesktopUpdateManifest,
+    os: &str,
+    arch: &str,
+    authority: &ReleaseAuthority,
+    current_build: u64,
+    bytes: &[u8],
+) -> Result<(), UpdateRefusal> {
+    if !manifest.verify(authority) {
+        return Err(UpdateRefusal::BadSignature);
+    }
+    if manifest.build_number <= current_build {
+        return Err(UpdateRefusal::NotNewer);
+    }
+    let (Some(package), Some(_)) = (
+        UpdatePackage::for_os(os),
+        manifest.artifact_for_os_arch(os, arch),
+    ) else {
+        return Err(UpdateRefusal::NoBuildForPlatform);
+    };
+    if !package.looks_like(os, bytes) {
+        return Err(UpdateRefusal::WrongPackage);
+    }
+    if !manifest.verify_downloaded_binary_for_os_arch(os, arch, authority, bytes) {
+        return Err(UpdateRefusal::HashMismatch);
+    }
+    Ok(())
 }
 
 /// Evaluates all candidate manifest fetch results and selects the cryptographically verified
-/// manifest with the **highest `build_number > current_build`**.
+/// manifest with the **highest `build_number > current_build`** that signs a build for
+/// `(os, arch)`. A newer release without a build for this platform is not an update for it.
 pub fn select_best_newer_manifest<I>(
     candidate_texts: I,
     current_build: u64,
     authority: &ReleaseAuthority,
+    os: &str,
+    arch: &str,
 ) -> Result<Option<DesktopUpdateManifest>, String>
 where
     I: IntoIterator<Item = Result<String, String>>,
@@ -144,13 +232,12 @@ where
             continue;
         };
         if !manifest.verify(authority) {
-            last_err = String::from(
-                "SECURITY ALERT: rejected update manifest with invalid release signature",
-            );
+            last_err = UpdateRefusal::BadSignature.to_string();
             continue;
         }
         any_valid_seen = true;
         if manifest.build_number > current_build
+            && manifest.artifact_for_os_arch(os, arch).is_some()
             && best_manifest
                 .as_ref()
                 .is_none_or(|b| manifest.build_number > b.build_number)
@@ -168,41 +255,20 @@ where
     }
 }
 
-/// Removes any leftover `xcr-desktop*.old` or legacy `credit-desktop*.old` binaries on startup.
+/// Removes what an earlier update left behind: `xcr-desktop*.old` executables (Windows), an
+/// unfinished Linux replacement, and on macOS the previous `.app` bundle and any unpacked one
+/// that was never swapped in.
 pub fn cleanup_old_binary_on_startup() {
-    if let Ok(cur) = env::current_exe()
-        && let Some(dir) = cur.parent()
-        && let Ok(entries) = fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && (name.starts_with("xcr-desktop") || name.starts_with("credit-desktop"))
-                && name.ends_with(".old")
-                && p != cur
-            {
-                let _ = fs::remove_file(p);
-            }
-        }
+    let Ok(cur) = env::current_exe() else {
+        return;
+    };
+    let cur = fs::canonicalize(&cur).unwrap_or(cur);
+    if let Some(dir) = cur.parent() {
+        install::cleanup_executable_leftovers(dir, &cur);
     }
-}
-
-/// Normalizes `current_exe` back to its canonical `.exe` path even if the running binary was renamed
-/// to `*.old` while open.
-fn canonical_target_exe(current_exe: &Path) -> PathBuf {
-    if let (Some(dir), Some(name)) = (
-        current_exe.parent(),
-        current_exe.file_name().and_then(|n| n.to_str()),
-    ) && name.ends_with(".old")
-    {
-        if name.starts_with("xcr-desktop.exe") {
-            return dir.join("xcr-desktop.exe");
-        }
-        if name.starts_with("credit-desktop.exe") {
-            return dir.join("credit-desktop.exe");
-        }
+    if let Some(bundle) = install::enclosing_app_bundle(&cur) {
+        install::cleanup_bundle_leftovers(&bundle);
     }
-    current_exe.to_path_buf()
 }
 
 fn silent_curl_download(url: &str, dest: &Path, max_secs: u32) -> io::Result<()> {
@@ -210,10 +276,14 @@ fn silent_curl_download(url: &str, dest: &Path, max_secs: u32) -> io::Result<()>
     cmd.args([
         "--proto",
         "=https",
+        "--proto-redir",
+        "=https",
         "--tlsv1.2",
         "-fsSL",
         "--max-time",
         &max_secs.to_string(),
+        "--max-filesize",
+        &MAX_UPDATE_DOWNLOAD_BYTES.to_string(),
         "-H",
         "Cache-Control: no-cache",
         url,
@@ -236,11 +306,33 @@ fn silent_curl_download(url: &str, dest: &Path, max_secs: u32) -> io::Result<()>
     }
 }
 
+/// The file a verified download for this platform is staged in.
+pub fn staged_update_path(app_dir: &Path) -> Option<PathBuf> {
+    UpdatePackage::for_os(env::consts::OS)
+        .map(|p| app_dir.join(p.staged_file_name(env::consts::OS)))
+}
+
+/// Whether a file is staged that passes [`check_update_bytes`] for `manifest`: one downloaded for
+/// an older release, or damaged since, doesn't count and is downloaded again.
+pub fn staged_update_matches(app_dir: &Path, manifest: &DesktopUpdateManifest) -> bool {
+    staged_update_path(app_dir)
+        .and_then(|p| fs::read(p).ok())
+        .is_some_and(|bytes| {
+            check_update_bytes(
+                manifest,
+                env::consts::OS,
+                env::consts::ARCH,
+                &pinned_release_authority(),
+                APP_BUILD_NUMBER,
+                &bytes,
+            )
+            .is_ok()
+        })
+}
+
 /// Fetches and cryptographically verifies all candidate `DesktopUpdateManifest` URLs, returning
-/// the verified manifest with the highest `build_number > APP_BUILD_NUMBER`.
-///
-/// On non-`windows-x86_64` platforms, returns `Ok(None)` immediately so a Unix/macOS binary never
-/// stages a Windows PE `.exe`.
+/// the verified manifest with the highest `build_number > APP_BUILD_NUMBER` that signs a build
+/// for this OS and architecture.
 pub fn fetch_verified_newer_manifest(
     app_dir: &Path,
 ) -> Result<Option<DesktopUpdateManifest>, String> {
@@ -261,68 +353,50 @@ pub fn fetch_verified_newer_manifest(
         }
         let _ = fs::remove_file(&tmp_manifest);
     }
-    let chosen = select_best_newer_manifest(results, APP_BUILD_NUMBER, &authority)?;
-    Ok(chosen.filter(|m| {
-        m.artifact_for_os_arch(env::consts::OS, env::consts::ARCH)
-            .is_some()
-    }))
+    select_best_newer_manifest(
+        results,
+        APP_BUILD_NUMBER,
+        &authority,
+        env::consts::OS,
+        env::consts::ARCH,
+    )
 }
 
-/// Downloads the signed executable into `app_dir` and verifies both its manifest signature(s)
-/// and full SHA-256 binary hash for the running OS + architecture.
+/// Downloads this platform's build into `app_dir` and checks it against the signed manifest
+/// ([`check_update_bytes`]). Downloading installs nothing.
 pub fn download_and_verify_staged_binary(
     app_dir: &Path,
     manifest: &DesktopUpdateManifest,
 ) -> Result<PathBuf, String> {
     if !is_supported_self_update_target() {
         return Err(String::from(
-            "binary self-updates are not supported on this OS/architecture",
+            "self-updates are not supported on this OS/architecture",
         ));
     }
+    let (os, arch) = (env::consts::OS, env::consts::ARCH);
     let authority = pinned_release_authority();
     if !manifest.verify(&authority) {
-        return Err(String::from("invalid manifest signature"));
+        return Err(UpdateRefusal::BadSignature.to_string());
     }
-    if manifest.build_number <= APP_BUILD_NUMBER {
-        return Err(String::from("manifest is not newer than this app"));
-    }
-    let Some((download_url, _)) = manifest.artifact_for_os_arch(env::consts::OS, env::consts::ARCH)
-    else {
-        return Err(String::from(
-            "manifest has no artifact for this OS/architecture",
-        ));
+    let Some((download_url, _)) = manifest.artifact_for_os_arch(os, arch) else {
+        return Err(UpdateRefusal::NoBuildForPlatform.to_string());
     };
-    let staged_name = staged_binary_name();
-    let dl_tmp = app_dir.join(format!("{staged_name}.part"));
-    let staged_final = app_dir.join(staged_name);
+    let staged_final =
+        staged_update_path(app_dir).ok_or_else(|| UpdateRefusal::NoBuildForPlatform.to_string())?;
+    let mut part = staged_final.clone().into_os_string();
+    part.push(".part");
+    let dl_tmp = PathBuf::from(part);
     let _ = fs::remove_file(&dl_tmp);
 
-    silent_curl_download(download_url, &dl_tmp, 120)
+    silent_curl_download(download_url, &dl_tmp, 300)
         .map_err(|e| format!("download failed: {e}"))?;
 
     let bytes = fs::read(&dl_tmp).map_err(|e| format!("read staged file failed: {e}"))?;
-    if !has_valid_native_executable_header(&bytes) {
-        let _ = fs::remove_file(&dl_tmp);
-        return Err(String::from(
-            "downloaded file is not a valid native executable for this OS",
-        ));
-    }
-    if !manifest.verify_downloaded_binary_for_os_arch(
-        env::consts::OS,
-        env::consts::ARCH,
-        &authority,
-        &bytes,
-    ) {
-        let _ = fs::remove_file(&dl_tmp);
-        return Err(String::from(
-            "SECURITY ALERT: SHA-256 mismatch against signed manifest — update aborted",
-        ));
-    }
-
-    #[cfg(unix)]
+    if let Err(refusal) =
+        check_update_bytes(manifest, os, arch, &authority, APP_BUILD_NUMBER, &bytes)
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dl_tmp, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_file(&dl_tmp);
+        return Err(refusal.to_string());
     }
 
     let _ = fs::remove_file(&staged_final);
@@ -330,24 +404,11 @@ pub fn download_and_verify_staged_binary(
     Ok(staged_final)
 }
 
-/// Checks all manifest candidate URLs and stages a verified silent update on supported 64-bit desktop OSes.
-#[allow(dead_code)]
-pub fn check_and_stage_silent_update(
-    app_dir: &Path,
-) -> Result<Option<(DesktopUpdateManifest, PathBuf)>, String> {
-    if !is_supported_self_update_target() {
-        return Ok(None);
-    }
-    let Some(manifest) = fetch_verified_newer_manifest(app_dir)? else {
-        return Ok(None);
-    };
-    let staged = download_and_verify_staged_binary(app_dir, &manifest)?;
-    Ok(Some((manifest, staged)))
-}
-
-/// Re-verifies the staged update right before installation (preventing TOCTOU tampering),
-/// swaps `<target_exe>` -> `<target_exe>.<pid>.old` (or spawns a post-exit swapper if locked),
-/// writes the new binary, and relaunches it.
+/// Installs the staged update and relaunches. Called only for the user's *Update now*.
+///
+/// The staged file is checked against the signed manifest again first (so nothing that changed
+/// on disk since the download is installed), then this platform's installer in [`install`]
+/// replaces the app. On success the process exits; on failure the installed app is unchanged.
 pub fn apply_staged_update_and_relaunch(
     app_dir: &Path,
     manifest: &DesktopUpdateManifest,
@@ -357,110 +418,89 @@ pub fn apply_staged_update_and_relaunch(
             "in-place self-update is not supported on this OS/architecture",
         ));
     }
+    let (os, arch) = (env::consts::OS, env::consts::ARCH);
     let authority = pinned_release_authority();
-    let staged_path = app_dir.join(staged_binary_name());
+    let staged_path =
+        staged_update_path(app_dir).ok_or_else(|| UpdateRefusal::NoBuildForPlatform.to_string())?;
     let bytes = fs::read(&staged_path).map_err(|e| format!("missing staged update: {e}"))?;
-    if manifest.build_number <= APP_BUILD_NUMBER
-        || !has_valid_native_executable_header(&bytes)
-        || !manifest.verify_downloaded_binary_for_os_arch(
-            env::consts::OS,
-            env::consts::ARCH,
-            &authority,
-            &bytes,
-        )
+    if let Err(refusal) =
+        check_update_bytes(manifest, os, arch, &authority, APP_BUILD_NUMBER, &bytes)
     {
         let _ = fs::remove_file(&staged_path);
-        return Err(String::from(
-            "staged binary failed pre-launch signature check",
+        return Err(format!(
+            "staged update failed its pre-install check: {refusal}"
         ));
     }
 
     let current_exe = env::current_exe().map_err(|e| format!("locate current_exe failed: {e}"))?;
-    let target_exe = canonical_target_exe(&current_exe);
-    let pid = std::process::id();
-    let mut old_os = target_exe.clone().into_os_string();
-    old_os.push(format!(".{pid}.old"));
-    let old_exe = PathBuf::from(old_os);
-    let _ = fs::remove_file(&old_exe);
-
-    // Fast Path: direct NTFS rename `<target_exe>` -> `<target_exe>.<pid>.old` + write:
-    let direct_ok = if target_exe.exists() {
-        if fs::rename(&target_exe, &old_exe).is_ok() {
-            if fs::write(&target_exe, &bytes).is_ok() {
-                true
-            } else {
-                let _ = fs::rename(&old_exe, &target_exe);
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        fs::write(&target_exe, &bytes).is_ok()
-    };
-
-    if direct_ok {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&target_exe, fs::Permissions::from_mode(0o755));
-        }
-        let _ = fs::remove_file(&staged_path);
-        let _ = Command::new(&target_exe).spawn();
-        std::process::exit(0);
-    }
-
-    // Fallback Path (Windows): if antivirus or a previously renamed `.old` handle blocked in-place
-    // rename (`os error 5`), spawn a silent post-exit PowerShell swapper that waits for `pid` to
-    // exit, copies the verified `staged-xcr-desktop.exe` into place, and relaunches cleanly!
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let helper_ps1 = app_dir.join("apply_staged_update.ps1");
-        let staged_esc = staged_path.to_string_lossy().replace('\'', "''");
-        let target_esc = target_exe.to_string_lossy().replace('\'', "''");
-        let old_esc = old_exe.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "Wait-Process -Id {pid} -Timeout 12 -ErrorAction SilentlyContinue\r\n\
-             Start-Sleep -Milliseconds 350\r\n\
-             if (Test-Path -LiteralPath '{target_esc}') {{\r\n\
-                 Move-Item -Force -LiteralPath '{target_esc}' -Destination '{old_esc}' -ErrorAction SilentlyContinue\r\n\
-             }}\r\n\
-             Copy-Item -Force -LiteralPath '{staged_esc}' -Destination '{target_esc}'\r\n\
-             Remove-Item -Force -LiteralPath '{staged_esc}' -ErrorAction SilentlyContinue\r\n\
-             Start-Process -FilePath '{target_esc}'\r\n"
-        );
-        fs::write(&helper_ps1, script).map_err(|e| format!("helper script write failed: {e}"))?;
-
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&helper_ps1)
-        .creation_flags(CREATE_NO_WINDOW);
-
-        cmd.spawn()
-            .map_err(|e| format!("failed to launch post-exit updater: {e}"))?;
-        std::process::exit(0);
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Err(String::from("live executable replacement failed"))
-    }
+    install::install_and_relaunch(app_dir, &staged_path, &bytes, &current_exe)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use xcr_sdk::desktop_update::ReleaseProtocol;
+
+    const SEED: [u8; 32] = [0x44; 32];
+    const BASE: &str = "https://github.com/xcr-org/xcr-desktop/releases/download/desktop-0.5.300/";
+
+    /// A release-sized payload that starts like `os`'s package.
+    fn package(os: &str, fill: u8) -> Vec<u8> {
+        let magic: &[u8] = match os {
+            "windows" => b"MZ",
+            "linux" => b"\x7fELF",
+            _ => b"PK\x03\x04",
+        };
+        let mut v = magic.to_vec();
+        v.resize(MIN_UPDATE_BYTES + 64, fill);
+        v
+    }
+
+    struct Release {
+        manifest: DesktopUpdateManifest,
+        authority: ReleaseAuthority,
+        windows: Vec<u8>,
+        mac_arm: Vec<u8>,
+        mac_intel: Vec<u8>,
+        linux: Vec<u8>,
+    }
+
+    /// A release signed by a test signer for all four platforms, as
+    /// `publish-desktop-release.ps1` signs one with `xcr-cli release-sign --artifact`.
+    fn multi_platform_release(build: u64) -> Release {
+        let windows = package("windows", 1);
+        let mac_arm = package("macos", 2);
+        let mac_intel = package("macos", 3);
+        let linux = package("linux", 4);
+        let (mut manifest, authority) = DesktopUpdateManifest::sign_for_binary_with_protocol(
+            &SEED,
+            format!("0.5.{build}.abcdef1"),
+            build,
+            format!("{BASE}xcr-desktop-windows-x86_64.exe"),
+            "multi-platform release",
+            &windows,
+            ReleaseProtocol::default(),
+        );
+        let sha = xcr_crypto::sha256;
+        manifest.macos_aarch64 = Some((
+            format!("{BASE}Credits-macos-aarch64.app.zip"),
+            sha(&mac_arm),
+        ));
+        manifest.macos_x86_64 = Some((
+            format!("{BASE}Credits-macos-x86_64.app.zip"),
+            sha(&mac_intel),
+        ));
+        manifest.linux_x86_64 = Some((format!("{BASE}xcr-desktop-linux-x86_64"), sha(&linux)));
+        manifest.resign_multi_os(&SEED);
+        Release {
+            manifest,
+            authority,
+            windows,
+            mac_arm,
+            mac_intel,
+            linux,
+        }
+    }
 
     #[test]
     fn pinned_release_authority_is_set_and_stale_v0_3_0_url_removed() {
@@ -489,14 +529,159 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_platform_manifest_parses_and_each_platform_takes_its_own_build() {
+        let r = multi_platform_release(300);
+        let text = r.manifest.to_manifest_text();
+        let parsed = DesktopUpdateManifest::from_manifest_text(&text).expect("parses");
+        assert_eq!(parsed, r.manifest);
+        assert!(parsed.verify(&r.authority));
+
+        for (os, arch, bytes, file) in [
+            (
+                "windows",
+                "x86_64",
+                &r.windows,
+                "xcr-desktop-windows-x86_64.exe",
+            ),
+            (
+                "macos",
+                "aarch64",
+                &r.mac_arm,
+                "Credits-macos-aarch64.app.zip",
+            ),
+            (
+                "macos",
+                "x86_64",
+                &r.mac_intel,
+                "Credits-macos-x86_64.app.zip",
+            ),
+            ("linux", "x86_64", &r.linux, "xcr-desktop-linux-x86_64"),
+        ] {
+            let (url, _) = parsed.artifact_for_os_arch(os, arch).expect("entry");
+            assert_eq!(url, format!("{BASE}{file}"), "{os}-{arch}");
+            assert_eq!(
+                check_update_bytes(&parsed, os, arch, &r.authority, 299, bytes),
+                Ok(()),
+                "{os}-{arch}"
+            );
+            let chosen =
+                select_best_newer_manifest([Ok(text.clone())], 299, &r.authority, os, arch)
+                    .unwrap()
+                    .expect("newer");
+            assert_eq!(chosen.build_number, 300);
+        }
+        // No build for a platform the release doesn't carry.
+        assert_eq!(
+            select_best_newer_manifest([Ok(text)], 299, &r.authority, "linux", "aarch64").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_newer_release_without_this_platform_does_not_hide_an_older_one_with_it() {
+        let with_linux = multi_platform_release(300);
+        let (windows_only, _) = DesktopUpdateManifest::sign_for_binary(
+            &SEED,
+            "0.5.310.abcdef1",
+            310,
+            format!("{BASE}xcr-desktop-windows-x86_64.exe"),
+            "windows only",
+            &package("windows", 9),
+        );
+        let texts = || {
+            [
+                Ok(windows_only.to_manifest_text()),
+                Ok(with_linux.manifest.to_manifest_text()),
+            ]
+        };
+        let auth = &with_linux.authority;
+        let linux = select_best_newer_manifest(texts(), 200, auth, "linux", "x86_64").unwrap();
+        assert_eq!(linux.map(|m| m.build_number), Some(300));
+        let win = select_best_newer_manifest(texts(), 200, auth, "windows", "x86_64").unwrap();
+        assert_eq!(win.map(|m| m.build_number), Some(310));
+    }
+
+    #[test]
+    fn wrong_signature_wrong_hash_and_wrong_platform_are_each_refused() {
+        let r = multi_platform_release(300);
+        let auth = &r.authority;
+        let m = &r.manifest;
+
+        // Wrong signature: a different release authority, and a tampered platform line.
+        let (_, other_authority) =
+            DesktopUpdateManifest::sign_for_binary(&[0x45; 32], "0.0.1.x", 1, BASE, "", b"x");
+        assert_eq!(
+            check_update_bytes(m, "linux", "x86_64", &other_authority, 299, &r.linux),
+            Err(UpdateRefusal::BadSignature)
+        );
+        let mut tampered = m.clone();
+        tampered.linux_x86_64 = Some((
+            format!("{BASE}evil"),
+            xcr_crypto::sha256(&package("linux", 7)),
+        ));
+        assert_eq!(
+            check_update_bytes(
+                &tampered,
+                "linux",
+                "x86_64",
+                auth,
+                299,
+                &package("linux", 7)
+            ),
+            Err(UpdateRefusal::BadSignature)
+        );
+        let err = select_best_newer_manifest(
+            [Ok(tampered.to_manifest_text())],
+            299,
+            auth,
+            "linux",
+            "x86_64",
+        )
+        .unwrap_err();
+        assert!(err.contains("SECURITY ALERT"), "{err}");
+
+        // Wrong hash: right kind of file, different bytes.
+        assert_eq!(
+            check_update_bytes(m, "linux", "x86_64", auth, 299, &package("linux", 8)),
+            Err(UpdateRefusal::HashMismatch)
+        );
+        // Another platform's build, though signed in the same manifest.
+        assert_eq!(
+            check_update_bytes(m, "macos", "x86_64", auth, 299, &r.mac_arm),
+            Err(UpdateRefusal::HashMismatch)
+        );
+        assert_eq!(
+            check_update_bytes(m, "linux", "x86_64", auth, 299, &r.windows),
+            Err(UpdateRefusal::WrongPackage)
+        );
+        assert_eq!(
+            check_update_bytes(m, "macos", "aarch64", auth, 299, &r.linux),
+            Err(UpdateRefusal::WrongPackage)
+        );
+        // A platform the manifest has no build for.
+        assert_eq!(
+            check_update_bytes(m, "linux", "aarch64", auth, 299, &r.linux),
+            Err(UpdateRefusal::NoBuildForPlatform)
+        );
+        assert_eq!(
+            check_update_bytes(m, "freebsd", "x86_64", auth, 299, &r.linux),
+            Err(UpdateRefusal::NoBuildForPlatform)
+        );
+        // Not newer.
+        assert_eq!(
+            check_update_bytes(m, "linux", "x86_64", auth, 300, &r.linux),
+            Err(UpdateRefusal::NotNewer)
+        );
+    }
+
+    #[test]
     fn manifest_selection_checks_all_candidates_and_picks_highest_verified_build() {
-        let seed = [0x44; 32];
         let url = "https://github.com/xcr-org/xcr-credits/releases/latest/download/xcr-desktop.exe";
         let exe = b"MZ\x90\x00-desktop-payload";
 
         let sign = |version: &str, build: u64, notes: &str| {
             DesktopUpdateManifest::sign_for_binary_with_protocol(
-                &seed,
+                &SEED,
                 version,
                 build,
                 url,
@@ -505,20 +690,22 @@ mod tests {
                 ReleaseProtocol::default(),
             )
         };
+        let select = |texts: Vec<Result<String, String>>, authority: &ReleaseAuthority| {
+            select_best_newer_manifest(texts, 118, authority, "windows", "x86_64")
+        };
         let (m_old, authority) = sign("0.4.115.aaaaaaa", 115, "older branch copy");
         let (m_mid, _) = sign("0.4.120.bbbbbbb", 120, "newer release");
         let (m_newest, _) = sign("0.4.125.ccccccc", 125, "newest release");
 
         // Regression test: URL #1 serves build 115 (<= current 118), URL #2 serves build 125.
         // Must NOT stop early at URL #1 with Ok(None)!
-        let chosen = select_best_newer_manifest(
-            [
+        let chosen = select(
+            vec![
                 Ok(m_old.to_manifest_text()),
                 Err("timeout".into()),
                 Ok(m_newest.to_manifest_text()),
                 Ok(m_mid.to_manifest_text()),
             ],
-            118,
             &authority,
         )
         .unwrap()
@@ -526,9 +713,8 @@ mod tests {
         assert_eq!(chosen.build_number, 125);
 
         // When all valid manifests are <= current_build, returns Ok(None):
-        let up_to_date = select_best_newer_manifest(
-            [Err("404".into()), Ok(m_old.to_manifest_text())],
-            118,
+        let up_to_date = select(
+            vec![Err("404".into()), Ok(m_old.to_manifest_text())],
             &authority,
         )
         .unwrap();
@@ -545,19 +731,16 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         assert!(DesktopUpdateManifest::from_manifest_text(&classical_only).is_some());
-        let err =
-            select_best_newer_manifest([Ok(classical_only.clone())], 118, &authority).unwrap_err();
+        let err = select(vec![Ok(classical_only.clone())], &authority).unwrap_err();
         assert!(err.contains("SECURITY ALERT"), "{err}");
         // So is one signed by the right classical key and someone else's quantum-safe key.
         let mut m_foreign = DesktopUpdateManifest::from_manifest_text(&classical_only).unwrap();
         m_foreign.attach_v3_hybrid(&[0x45; 32]);
-        let err = select_best_newer_manifest([Ok(m_foreign.to_manifest_text())], 118, &authority)
-            .unwrap_err();
+        let err = select(vec![Ok(m_foreign.to_manifest_text())], &authority).unwrap_err();
         assert!(err.contains("SECURITY ALERT"), "{err}");
         // A mirror serving a rejected manifest does NOT block a valid newer mirror:
-        let chosen_after_bad = select_best_newer_manifest(
-            [Ok(classical_only), Ok(m_newest.to_manifest_text())],
-            118,
+        let chosen_after_bad = select(
+            vec![Ok(classical_only), Ok(m_newest.to_manifest_text())],
             &authority,
         )
         .unwrap()
@@ -566,19 +749,42 @@ mod tests {
     }
 
     #[test]
+    fn staged_file_and_package_match_the_platform() {
+        assert_eq!(
+            UpdatePackage::for_os("macos"),
+            Some(UpdatePackage::MacAppZip)
+        );
+        assert_eq!(
+            UpdatePackage::for_os("linux"),
+            Some(UpdatePackage::Executable)
+        );
+        assert_eq!(UpdatePackage::for_os("freebsd"), None);
+        assert_eq!(
+            UpdatePackage::MacAppZip.staged_file_name("macos"),
+            "staged-xcr-desktop.app.zip"
+        );
+        assert_eq!(
+            UpdatePackage::Executable.staged_file_name("windows"),
+            "staged-xcr-desktop.exe"
+        );
+        assert_eq!(
+            staged_update_path(Path::new("/x")).is_some(),
+            UpdatePackage::for_os(env::consts::OS).is_some()
+        );
+        // A short download is an error page, not a release.
+        assert!(!UpdatePackage::Executable.looks_like("linux", b"\x7fELF tiny"));
+    }
+
+    #[test]
     fn target_guard_matches_compile_target() {
         assert_eq!(
-            is_supported_windows_self_update_target(),
-            cfg!(all(target_os = "windows", target_arch = "x86_64"))
-        );
-        assert!(
-            is_supported_self_update_target()
-                || !cfg!(any(
-                    all(target_os = "windows", target_arch = "x86_64"),
-                    all(target_os = "macos", target_arch = "aarch64"),
-                    all(target_os = "macos", target_arch = "x86_64"),
-                    all(target_os = "linux", target_arch = "x86_64"),
-                ))
+            is_supported_self_update_target(),
+            cfg!(any(
+                all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "macos", target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64"),
+            ))
         );
     }
 }
