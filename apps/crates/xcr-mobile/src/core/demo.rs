@@ -246,7 +246,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
     let now = now_ms / 1000;
     let activity: VecDeque<Activity> = [
         ("Received a private payment of 12.5 XCR", true, 12),
-        ("Swap filled: bought 200 SUN", true, 95),
+        ("Swapped 8.00 XCR for 200 SUN", true, 95),
         ("Sent 3 XCR to @maya", true, 26 * 60),
         (
             "Couldn't send to xcr1_9f2c41aa0b7e: isn't a registered address.",

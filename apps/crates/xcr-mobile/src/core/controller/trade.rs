@@ -39,11 +39,33 @@ use xcr_cli::{
     cli_best_price_swap_with_seed, cli_cancel_order_with_seed, cli_place_order_with_seed,
     cli_pool_liquidity_with_seed,
 };
+use xcr_net::NodeRpcResponse;
 use xcr_sdk::random_salt16;
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use super::Worker;
 use super::shared::{fee, receipt};
+use super::trade_words::{cancel_refused, order_cancelled, order_placed, swap_done, swap_refused};
+
+/// The node's answer to a trade: its receipt text, accepted or not, kept apart from a network
+/// failure, which `receipt` already words for people.
+enum Answer {
+    Accepted(String),
+    Refused(String),
+    Failed(String),
+}
+
+fn answer(res: std::io::Result<NodeRpcResponse>) -> Answer {
+    match res {
+        Ok(NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        }) => Answer::Accepted(message),
+        Ok(NodeRpcResponse::ContractReceipt { message, .. }) => Answer::Refused(message),
+        other => Answer::Failed(receipt(other).err().unwrap_or_default()),
+    }
+}
 
 impl Worker {
     pub(super) fn swap(
@@ -71,9 +93,12 @@ impl Worker {
             random_salt16("XCR.MOBILE.SWAP.V1"),
             self.endpoint(),
         );
-        match receipt(res) {
-            Ok(m) => self.ok(format!("Swap filled: {m}")),
-            Err(e) => self.fail(format!("{ticker} swap failed: {e}")),
+        // The node's receipt names the route and writes amounts its own way; the toast says
+        // what was swapped for what, as the rest of the app shows amounts (DESIGN.md §6).
+        match answer(res) {
+            Answer::Accepted(m) => self.ok(swap_done(&m, buy_asset, ticker)),
+            Answer::Refused(m) => self.fail(swap_refused(&m, ticker)),
+            Answer::Failed(e) => self.fail(format!("{ticker} swap failed: {e}")),
         }
     }
 
@@ -107,20 +132,27 @@ impl Worker {
             self.endpoint(),
         );
         match receipt(res) {
-            Ok(m) => self.ok(format!("{ticker} order placed: {m}")),
+            Ok(_) => self.ok(order_placed(
+                sell_asset,
+                units,
+                price_bits,
+                ticker,
+                immediate_or_cancel,
+            )),
             Err(e) => self.fail(format!("{ticker} order failed: {e}")),
         }
     }
 
     pub(super) fn cancel_order(&self, order_id: Hash32) {
         let Some(seed) = self.seed() else { return };
-        match receipt(cli_cancel_order_with_seed(
+        match answer(cli_cancel_order_with_seed(
             &seed,
             &order_id.to_hex(),
             self.endpoint(),
         )) {
-            Ok(_) => self.ok("Order cancelled"),
-            Err(e) => self.fail(format!("Cancel failed: {e}")),
+            Answer::Accepted(m) => self.ok(order_cancelled(&m)),
+            Answer::Refused(m) => self.fail(cancel_refused(&m)),
+            Answer::Failed(e) => self.fail(format!("Cancel failed: {e}")),
         }
     }
 
@@ -139,7 +171,11 @@ impl Worker {
             self.endpoint(),
         );
         match receipt(res) {
-            Ok(m) => self.ok(format!("Added liquidity to XCR/{ticker}: {m}")),
+            Ok(_) => self.ok(format!(
+                "Put {} and {} {ticker} into the {ticker} pool.",
+                xcr.format_display(),
+                xcr_types::group_thousands(units)
+            )),
             Err(e) => self.fail(format!("Couldn't add liquidity: {e}")),
         }
     }
@@ -156,7 +192,11 @@ impl Worker {
             self.endpoint(),
         );
         match receipt(res) {
-            Ok(m) => self.ok(format!("Withdrew from XCR/{ticker}: {m}")),
+            Ok(_) => self.ok(format!(
+                "Took {} pool shares out of the {ticker} pool. Your part of both sides is back in \
+                 your wallet.",
+                xcr_types::group_thousands(lp_shares)
+            )),
             Err(e) => self.fail(format!("Couldn't withdraw liquidity: {e}")),
         }
     }

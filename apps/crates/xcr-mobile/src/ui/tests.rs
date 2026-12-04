@@ -81,6 +81,7 @@ fn every_ui_glyph_is_in_the_bundled_fonts() {
         include_str!("../core/controller/metered/book.rs"),
         include_str!("../core/controller/presigned_later.rs"),
         include_str!("../core/controller/trade_keys.rs"),
+        include_str!("../core/controller/trade_words.rs"),
         include_str!("receive.rs"),
         include_str!("scan.rs"),
         include_str!("send.rs"),

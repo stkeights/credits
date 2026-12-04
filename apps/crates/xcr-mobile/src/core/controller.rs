@@ -121,6 +121,8 @@ mod shared;
 mod swaps;
 /// Token swaps, limit orders and pool liquidity.
 mod trade;
+/// What the network says about a trade, in the app's words.
+mod trade_words;
 /// Moving to a new wallet.
 mod wallet_move;
 
