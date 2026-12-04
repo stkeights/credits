@@ -55,6 +55,9 @@ use super::{UnlockedSeed, fallback_rpc_endpoint};
 /// What the history calls the Safety Vault.
 pub(crate) const VAULT_REFERENCE: &str = "Safety Vault";
 
+/// The session feed's words for a withdrawal home landing in the Pocket.
+pub(crate) const VAULT_RETURN_WORDS: &str = "Came back from the Safety Vault";
+
 /// Writes down the network fee of a Safety Vault transaction, and nothing else. The poller
 /// counts Pocket plus Safety Vault (queued withdrawals included), so moving XCR between them
 /// changes that total only by the fee. Writing the amount moved would leave the next reading to
@@ -79,6 +82,60 @@ pub(crate) fn paid_out<'a>(
             && w.unlock_at_ms <= after.now_ms
             && !after.pending.iter().any(|p| p.0 == w.id)
     })
+}
+
+/// XCR the Safety Vault paid back home since `before`: queued withdrawals to `owner` itself,
+/// gone from `after` with their cooling window over by the node's clock (as [`paid_out`]).
+pub(crate) fn returned_home(
+    before: &[PendingWithdrawal],
+    after: &VaultInfoWire,
+    owner: Address,
+) -> Amount {
+    before
+        .iter()
+        .filter(|w| {
+            w.destination == owner
+                && w.unlock_at_ms <= after.now_ms
+                && !after.pending.iter().any(|p| p.0 == w.id)
+        })
+        .fold(Amount::ZERO, |s, w| s.saturating_add(w.amount))
+}
+
+/// The queued withdrawals the session feed last saw, kept apart from the history's memory
+/// ([`VAULT_SEEN`]) because the feed reads the Safety Vault while locked too.
+static FEED_VAULT_SEEN: Mutex<SeenPending> = Mutex::new(None);
+
+/// How much of a Pocket increase read now came back from the Safety Vault, for the session
+/// feed, which then says so instead of "Earned / Received". `vault` is read in the same tick as
+/// the Pocket. Before the first reading this run, the withdrawals the screen shows stand in.
+pub(crate) fn feed_returned_home(
+    owner: Address,
+    mode: ActiveNetworkMode,
+    vault: &VaultInfoWire,
+    state: &SharedUiState,
+) -> Amount {
+    if vault.owner != owner {
+        return Amount::ZERO;
+    }
+    let mut seen = FEED_VAULT_SEEN.lock().unwrap();
+    let before = match seen.take() {
+        Some((a, m, pending)) if a == owner && m == mode => pending,
+        _ => {
+            let st = read_state(state);
+            if st.active_mode == mode && st.pocket_address == owner {
+                st.vault.pending.clone()
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    let home = returned_home(&before, vault, owner);
+    *seen = Some((
+        owner,
+        mode,
+        crate::state::vault_state_from_wire(vault).pending,
+    ));
+    home
 }
 
 /// Writes down XCR the Safety Vault paid out to another address: money out, like a payment.
@@ -581,7 +638,7 @@ mod tests {
     use xcr_sdk::{KIND_RECEIVED, PocketBook};
     use xcr_types::{Address, Amount, PendingWithdrawal};
 
-    use super::{SeenPending, observe_in, record_vault_fee};
+    use super::{SeenPending, observe_in, record_vault_fee, returned_home};
     use crate::backend::ActiveNetworkMode;
     use crate::backend::history::count_the_safety_vault_from_now;
     use crate::backend::tax::prices::PriceBook;
@@ -773,5 +830,30 @@ mod tests {
         count_the_safety_vault_from_now(&history);
         assert!(history.with_extension("balance").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a withdrawal home that the node paid out counts as money back from the Safety
+    /// Vault: not one still cooling, not a cancelled one, not one paid to someone else.
+    #[test]
+    fn money_back_home_is_only_a_withdrawal_home_that_was_paid() {
+        let me = Address::from_bytes([1; 32]);
+        let shop = Address::from_bytes([2; 32]);
+        let now_ms = now_secs() * 1_000;
+        let w = |id, destination, n, unlock_at_ms| PendingWithdrawal {
+            id,
+            destination,
+            amount: xcr(n),
+            unlock_at_ms,
+        };
+        let home = w(1, me, 40, now_ms - 10);
+        let cooling = w(2, me, 5, now_ms + 60_000);
+        let to_shop = w(3, shop, 7, now_ms - 10);
+        let before = [home.clone(), cooling.clone(), to_shop.clone()];
+        // Nothing paid yet: all three still queued.
+        let queued = wire(me, Amount::ZERO, &[&home, &cooling, &to_shop], now_ms);
+        assert_eq!(returned_home(&before, &queued, me), Amount::ZERO);
+        // The node paid out the one home and the shop's; the cooling one was cancelled.
+        let after = wire(me, xcr(5), &[], now_ms);
+        assert_eq!(returned_home(&before, &after, me), xcr(40));
     }
 }

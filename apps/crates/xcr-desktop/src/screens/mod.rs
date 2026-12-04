@@ -127,6 +127,9 @@ pub fn event_line(raw: &str, hide: bool) -> EventLine {
         ActivityKind::Failed
     } else if lower.contains("swap") || lower.contains("traded") || lower.contains("order") {
         ActivityKind::Swapped
+    } else if lower.contains("back from the safety vault") {
+        // Your own money coming home: in, but neither earned nor paid by anyone.
+        ActivityKind::Received
     } else if lower.contains("held") || lower.contains("vault") {
         ActivityKind::Held
     } else if lower.contains("earned") || lower.contains("received") || lower.contains("claimed") {
@@ -154,6 +157,7 @@ pub fn event_line(raw: &str, hide: bool) -> EventLine {
         ActivityKind::Swapped => "Trade",
         ActivityKind::Held if lower.contains("vault") => "Safety Vault",
         ActivityKind::Held => "Held payment",
+        ActivityKind::Received if lower.contains("safety vault") => "Safety Vault",
         ActivityKind::Received if lower.contains("earned") => "Earnings",
         ActivityKind::Received => "Payment in",
         ActivityKind::Sent => "Payment out",
@@ -178,6 +182,15 @@ mod tests {
         assert!(matches!(e.kind, ActivityKind::Received));
         assert_eq!(e.amount, "+0.40 XCR");
         assert_eq!(e.words, "Earned / Received (Epoch #12)");
+    }
+
+    #[test]
+    fn money_back_from_the_safety_vault_says_so() {
+        let e = event_line("Came back from the Safety Vault +25.00 XCR", false);
+        assert!(matches!(e.kind, ActivityKind::Received));
+        assert_eq!(e.amount, "+25.00 XCR");
+        assert_eq!(e.words, "Came back from the Safety Vault");
+        assert_eq!(e.what, "Safety Vault");
     }
 
     #[test]

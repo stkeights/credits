@@ -67,7 +67,9 @@ use super::snapshot::{
 use super::spread_bot::run_spread_bot_tick;
 use super::swap_ops::refresh_swaps_and_fiat_snapshot;
 use super::tick_wallet::TickWallet;
-use super::vault_ops::{observe_with_vault, refresh_vault_and_legacy_from_node};
+use super::vault_ops::{
+    VAULT_RETURN_WORDS, feed_returned_home, observe_with_vault, refresh_vault_and_legacy_from_node,
+};
 use super::wallet_route::{PortSlot, fallback_answered};
 use super::{UnlockedSeed, cancellable, fallback_rpc_endpoint, wallet_route, wallet_rpc_endpoint};
 use super::{shield, sos};
@@ -300,30 +302,47 @@ pub(super) fn poll_network_and_wallet(
         // with the seed). Changes while locked are picked up at the next unlocked reading.
         // It counts Pocket plus Safety Vault, both read now, so moving XCR into the Safety
         // Vault and back home is not taken for income (see `observe_with_vault`).
+        let vault = match rpc_pool.call_prefer_primary(
+            primary,
+            fallback,
+            &NodeRpcRequest::GetVaultState { owner: addr },
+        ) {
+            Ok(NodeRpcResponse::VaultInfo(vault)) => Some(vault),
+            _ => None,
+        };
         if let Some(seed) = seed_here()
-            && let Ok(NodeRpcResponse::VaultInfo(vault)) = rpc_pool.call_prefer_primary(
-                primary,
-                fallback,
-                &NodeRpcRequest::GetVaultState { owner: addr },
-            )
+            && let Some(vault) = &vault
         {
             let pocket = if found { balance } else { Amount::ZERO };
             if let Some((kind, amount)) =
-                observe_with_vault(app_dir, addr, active_mode, &seed, pocket, &vault, state)
+                observe_with_vault(app_dir, addr, active_mode, &seed, pocket, vault, state)
             {
                 crate::safety_tab::after_balance_change(state, kind, amount);
             }
         }
+        // A withdrawal home landing in the Pocket is the person's own money coming back, not
+        // something earned or received: the feed says so, as the history does.
+        let from_vault = vault.as_ref().map_or(Amount::ZERO, |v| {
+            feed_returned_home(addr, active_mode, v, state)
+        });
         mutate_state(state, |st| {
             let new_bal = if found { balance } else { Amount::ZERO };
             let start = *st.session_start_balance.get_or_insert(new_bal);
             if new_bal > st.balance && st.session_start_balance.is_some() && !st.balance.is_zero() {
                 let delta = new_bal.checked_sub(st.balance).unwrap_or(Amount::ZERO);
+                let home = from_vault.min(delta);
+                let rest = delta.checked_sub(home).unwrap_or(Amount::ZERO);
                 let ep_num = st.epoch;
-                st.recent_events.push_front(format!(
-                    "⚡ Earned / Received +{} (Epoch #{ep_num})",
-                    delta.format_display(),
-                ));
+                if !home.is_zero() {
+                    st.recent_events
+                        .push_front(format!("{VAULT_RETURN_WORDS} +{}", home.format_display(),));
+                }
+                if !rest.is_zero() {
+                    st.recent_events.push_front(format!(
+                        "⚡ Earned / Received +{} (Epoch #{ep_num})",
+                        rest.format_display(),
+                    ));
+                }
                 while st.recent_events.len() > 25 {
                     st.recent_events.pop_back();
                 }
