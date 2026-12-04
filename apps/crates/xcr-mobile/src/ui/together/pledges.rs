@@ -226,14 +226,20 @@ fn pledge_row(
             ui.label(RichText::new("yours").size(CAPTION).color(pal.primary));
         }
     });
-    ui.add(
-        egui::ProgressBar::new(p.progress())
-            .desired_height(8.0)
-            .fill(if p.pledged >= p.goal {
-                pal.success
-            } else {
-                pal.primary
-            }),
+    let words = format!(
+        "{} pledged of {}",
+        snap.show(p.pledged),
+        p.goal.format_display()
+    );
+    widgets::meter(
+        ui,
+        p.progress(),
+        if p.pledged >= p.goal {
+            pal.success
+        } else {
+            pal.primary
+        },
+        &words,
     );
     let status = match p.outcome {
         PledgeOutcome::Open if now >= p.deadline_unix => String::from("Deadline passed"),

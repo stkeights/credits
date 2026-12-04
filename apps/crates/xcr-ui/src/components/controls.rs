@@ -504,8 +504,14 @@ pub fn link_button(ui: &mut Ui, theme: &Theme, label: &str, color: Color32) -> R
     let font = TextRole::Subhead.font_weighted(Weight::Semibold);
     let g = line(ui, label, font, color, f32::INFINITY);
     let hit_h = theme.density.min_target();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x, hit_h), Sense::click());
-    let pos = Pos2::new(rect.left(), rect.center().y - g.size().y / 2.0);
+    // At least as wide as it is tall, so a short label ("Undo") is still a full-size target
+    // (WCAG 2.5.8; DESIGN.md §4); the text sits in the middle of it.
+    let hit_w = g.size().x.max(hit_h);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(hit_w, hit_h), Sense::click());
+    let pos = Pos2::new(
+        rect.center().x - g.size().x / 2.0,
+        rect.center().y - g.size().y / 2.0,
+    );
     let text_rect = Rect::from_min_size(pos, g.size());
     if resp.hovered() {
         let y = text_rect.bottom() - 1.0;

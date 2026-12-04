@@ -113,3 +113,24 @@ fn things_that_need_you_lead_to_where_they_are_done() {
         .unwrap();
     assert_eq!(ask.go, super::Go::Safeguards(SafeguardsSection::Shield));
 }
+
+#[test]
+fn progress_bars_say_in_words_what_they_show() {
+    for setup in [
+        (|a: &mut MobileApp| a.open(Route::Security)) as fn(&mut MobileApp),
+        |a| a.open_together(TogetherSection::Pledges),
+    ] {
+        let h = harness(setup);
+        let bars: Vec<_> = h
+            .query_all_by_role(egui::accesskit::Role::ProgressIndicator)
+            .collect();
+        assert!(!bars.is_empty(), "no progress bar");
+        for b in bars {
+            let name = b.label().unwrap_or_default();
+            assert!(
+                name.chars().any(char::is_alphabetic),
+                "unnamed bar: {name:?}"
+            );
+        }
+    }
+}

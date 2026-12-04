@@ -238,7 +238,12 @@ fn a_toast_with_an_undo_offers_it_and_stays_long_enough_to_use() {
     let ctx = egui::Context::default();
     let mut h = harness(MobileApp::new(&ctx, Controller::offline(snap)));
     h.run_steps(2);
-    assert!(h.query_by_label("Undo").is_some(), "no Undo on the toast");
+    let undo = h.get_by_label("Undo").raw_bounds().expect("bounds");
+    // A full-size target, though the word is short (WCAG 2.5.8).
+    assert!(
+        undo.x1 - undo.x0 >= 44.0 && undo.y1 - undo.y0 >= 44.0,
+        "{undo:?}"
+    );
     // Long enough to read and to reach: more than the plain 4 s, never forever.
     let d = super::chrome::toast_duration(text, true);
     assert!(

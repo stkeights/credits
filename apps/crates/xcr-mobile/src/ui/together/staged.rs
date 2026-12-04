@@ -201,11 +201,12 @@ fn pledge(
         } else {
             (p.pledged.bits() as f64 / p.goal.bits() as f64).min(1.0) as f32
         };
-        ui.add(
-            egui::ProgressBar::new(progress)
-                .desired_height(8.0)
-                .fill(pal.primary),
+        let words = format!(
+            "{} pledged of {}",
+            snap.show(p.pledged),
+            p.goal.format_display()
         );
+        widgets::meter(ui, progress, pal.primary, &words);
     }
     ui.add(
         egui::Label::new(
@@ -279,11 +280,12 @@ fn veto_meter(ui: &mut Ui, pal: &Palette, snap: &Snapshot, p: &MilestonePledgeVi
         (p.veto_weight.bits() as f64 / p.pledged.bits() as f64).min(1.0) as f32
     };
     widgets::label(ui, pal, "Backers who want to stop it");
-    ui.add(
-        egui::ProgressBar::new(share)
-            .desired_height(8.0)
-            .fill(pal.warning),
+    let words = format!(
+        "{} of {} wants to stop it",
+        snap.show(p.veto_weight),
+        snap.show(p.pledged)
     );
+    widgets::meter(ui, share, pal.warning, &words);
     let backers = match p.vetoes {
         1 => String::from("1 backer"),
         n => format!("{n} backers"),

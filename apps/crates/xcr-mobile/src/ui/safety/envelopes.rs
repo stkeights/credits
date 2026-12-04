@@ -33,7 +33,7 @@ pub(super) fn envelopes(
                 Some(l) => format!("{} of {} this month", snap.show(spent), snap.show(l)),
                 None => format!("{} this month", snap.show(spent)),
             };
-            widgets::kv(ui, pal, &name, RichText::new(text).color(pal.text));
+            widgets::kv(ui, pal, &name, RichText::new(&text).color(pal.text));
             if let Some(l) = limit {
                 let frac = (spent.bits() as f32 / l.bits().max(1) as f32).min(1.0);
                 let color = match status {
@@ -41,7 +41,7 @@ pub(super) fn envelopes(
                     LimitStatus::Near { .. } => pal.warning,
                     _ => pal.progress_green,
                 };
-                ui.add(egui::ProgressBar::new(frac).fill(color).desired_height(6.0));
+                widgets::meter(ui, frac, color, &format!("{name}: {text}"));
                 if let Some(w) = status.warning(&name, limit) {
                     widgets::error(ui, pal, &w);
                 }
