@@ -303,6 +303,9 @@ pub(crate) fn toast_colours(pal: &Palette) -> (Color32, Color32, Color32) {
     (pal.text, pal.surface, action)
 }
 
+/// Room kept beside a toast's message for its action ("Undo"), in points.
+const ACTION_RESERVE: f32 = 96.0;
+
 /// The result of an action, shown for 4 s above the tab bar, with Undo where an undo exists.
 /// Draws inline: the screen positions it (an `egui::Area` at the bottom) and times it out.
 #[must_use]
@@ -340,7 +343,24 @@ impl<'a> Toast<'a> {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.set_min_height(theme.density.min_target());
-                    ui.label(TextRole::Body.text(self.text).color(fg));
+                    // A long message wraps onto more lines instead of running under the action
+                    // or off the edge: every word of a result must be readable (WCAG 1.4.10).
+                    let reserve = if self.action.is_some() {
+                        ACTION_RESERVE
+                    } else {
+                        0.0
+                    };
+                    let text_width = (ui.available_width() - reserve).max(0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(text_width);
+                            ui.add(
+                                egui::Label::new(TextRole::Body.text(self.text).color(fg)).wrap(),
+                            );
+                        },
+                    );
                     if let Some(a) = self.action {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             clicked = link_button(ui, theme, a, action).clicked();

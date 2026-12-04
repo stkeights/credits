@@ -315,3 +315,33 @@ fn every_icon_renders_in_both_styles() {
         assert!(ctx.fonts(|f| f.has_glyph(&text, c)), "{icon:?} inline");
     }
 }
+
+/// A long toast wraps onto more lines inside its width, beside its action, instead of running
+/// under "Undo" or off the screen.
+#[test]
+fn a_long_toast_wraps_beside_its_action() {
+    let ctx = ctx_with_fonts();
+    let theme = Theme::new(Palette::light(), Density::Phone);
+    let long = "Sent 25.00 XCR to @maria. You can cancel it for the next 10 minutes; after that it is final and she can spend it.";
+    let mut heights = (0.0, 0.0);
+    let mut width = 0.0;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(360.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let short = ui.scope(|ui| Toast::new("Saved").show(ui, &theme)).response;
+            let wrapped = ui
+                .scope(|ui| Toast::new(long).action("Undo").show(ui, &theme))
+                .response;
+            heights = (short.rect.height(), wrapped.rect.height());
+            width = ui.available_width();
+            assert!(wrapped.rect.width() <= width + 0.5, "{:?}", wrapped.rect);
+        });
+    });
+    assert!(heights.1 > heights.0 * 1.5, "{heights:?}");
+}
