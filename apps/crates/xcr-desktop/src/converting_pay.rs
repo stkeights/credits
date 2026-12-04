@@ -133,7 +133,7 @@ pub fn render_send_option(
         st.payout = Payout::Same;
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new("They receive:").small().color(pal.muted));
+        ui.label(RichText::new("They receive:").small().color(pal.text_muted));
         egui::ComboBox::from_id_salt("convert_pay_payout")
             .selected_text(label_of(st.payout))
             .show_ui(ui, |ui| {
@@ -163,13 +163,13 @@ pub fn render_send_option(
             pay.ticker
         ))
         .small()
-        .color(pal.muted),
+        .color(pal.text_muted),
     );
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("They get ({out_ticker}):"))
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
         ui.add(
             egui::TextEdit::singleline(&mut st.out_amount)
@@ -177,7 +177,7 @@ pub fn render_send_option(
                 .hint_text(if out.is_some() { "10" } else { "2.50" })
                 .desired_width(140.0),
         );
-        ui.label(RichText::new("Price room:").small().color(pal.muted));
+        ui.label(RichText::new("Price room:").small().color(pal.text_muted));
         for (bps, lbl) in [(50u64, "0.5%"), (100, "1%"), (300, "3%")] {
             if ui.selectable_label(st.slippage_bps == bps, lbl).clicked() {
                 st.slippage_bps = bps;
@@ -197,7 +197,7 @@ pub fn render_send_option(
             ui.set_width(ui.available_width());
             for (k, v) in q.review_lines(&pay.ticker, out.map(|(_, t)| t)) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(k).small().color(pal.muted));
+                    ui.label(RichText::new(k).small().color(pal.text_muted));
                     ui.label(RichText::new(v).small().strong());
                 });
             }

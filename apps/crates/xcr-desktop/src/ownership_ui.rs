@@ -179,7 +179,7 @@ fn render_deeds_card(
             RichText::new(
                 "One-of-a-kind items you hold: a ticket, a warranty, a licence, a bill of lading. Only the holder can pass a deed on, and nobody else can move it for them.",
             )
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(6.0);
         if own.holdings.deeds.is_empty() {
@@ -188,14 +188,14 @@ fn render_deeds_card(
             } else {
                 "Loading your deeds…"
             };
-            ui.label(RichText::new(msg).color(pal.muted));
+            ui.label(RichText::new(msg).color(pal.text_muted));
         }
         for d in &own.holdings.deeds {
             pal.well_frame(10, 8).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&d.title).strong());
-                    ui.label(RichText::new(format!("· {}", d.collection)).color(pal.muted));
+                    ui.label(RichText::new(format!("· {}", d.collection)).color(pal.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Details").clicked() {
                             st.lookup_id = d.id.to_hex();
@@ -212,7 +212,7 @@ fn render_deeds_card(
                 ui.label(
                     RichText::new(format!("Issued by {}", who(&d.issuer, &me)))
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                 );
             });
         }
@@ -246,7 +246,7 @@ fn render_deeds_card(
                 render_endorsement_details(ui, pal, e, &me);
             }
             Some(LookupResult::NotFound(why)) => {
-                ui.label(RichText::new(why).color(pal.red));
+                ui.label(RichText::new(why).color(pal.danger));
             }
             None => {}
         }
@@ -279,12 +279,12 @@ fn render_deed_details(
             RichText::new(format!("Deed id {}", deed.id))
                 .small()
                 .monospace()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
         if ui.small_button("Copy ID").clicked() {
             ui.ctx().copy_text(deed.id.to_hex());
         }
-        ui.label(RichText::new("Issued by").small().color(pal.muted));
+        ui.label(RichText::new("Issued by").small().color(pal.text_muted));
         xcr_ui::address_groups(ui, pal, &hex(&deed.issuer), 13.0, 8);
         ui.label(
             RichText::new(if deed.holder == me {
@@ -293,7 +293,7 @@ fn render_deed_details(
                 "Held by"
             })
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         if deed.holder != me {
             xcr_ui::address_groups(ui, pal, &hex(&deed.holder), 13.0, 8);
@@ -302,7 +302,7 @@ fn render_deed_details(
             RichText::new(format!("Content fingerprint {}", deed.content_hash))
                 .small()
                 .monospace()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
         ui.label("Check the content: paste the exact text the deed stands for.");
         field(
@@ -312,9 +312,9 @@ fn render_deed_details(
         );
         if !st.content_check.is_empty() {
             if deed.content_matches(&st.content_check) {
-                ui.label(RichText::new("Matches this deed.").color(pal.green));
+                ui.label(RichText::new("Matches this deed.").color(pal.success));
             } else {
-                ui.label(RichText::new("Doesn't match. Check every character.").color(pal.red));
+                ui.label(RichText::new("Doesn't match. Check every character.").color(pal.danger));
             }
         }
         ui.add_space(4.0);
@@ -323,7 +323,7 @@ fn render_deed_details(
             ui.label(
                 RichText::new("This wallet hasn't held or issued it.")
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         }
         for (ts, line) in history {
@@ -447,12 +447,12 @@ fn render_endorsement_details(
     pal.well_frame(12, 8).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(RichText::new(format!("Endorsement · {}", e.schema)).strong());
-        ui.label(RichText::new(status).color(if good { pal.green } else { pal.red }));
+        ui.label(RichText::new(status).color(if good { pal.success } else { pal.danger }));
         ui.label(RichText::new(format!("By {} about {}", who(&e.endorser, me), who(&e.subject, me))).small());
         ui.label(
             RichText::new("Only a fingerprint of the claim is on-chain. Ask the person for their proof to see and check the claim.")
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
     });
 }
@@ -472,7 +472,7 @@ fn render_endorsements_card(
             RichText::new(
                 "A signed claim one person makes about another, such as \"passed our safety audit\". Only a fingerprint goes on-chain; the claim travels as a proof the person shows to whoever needs to check it.",
             )
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
 
         ui.add_space(6.0);
@@ -481,18 +481,20 @@ fn render_endorsements_card(
             ui.label(
                 RichText::new("No endorsements about you yet.")
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         }
         for e in &own.holdings.about_me {
             let (status, good) = endorsement_status(e, now);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&e.schema).strong());
-                ui.label(RichText::new(format!("from {}", who(&e.endorser, &me))).color(pal.muted));
+                ui.label(
+                    RichText::new(format!("from {}", who(&e.endorser, &me))).color(pal.text_muted),
+                );
                 ui.label(RichText::new(status).small().color(if good {
-                    pal.green
+                    pal.success
                 } else {
-                    pal.red
+                    pal.danger
                 }));
             });
         }
@@ -503,15 +505,15 @@ fn render_endorsements_card(
             ui.label(
                 RichText::new("You haven't endorsed anyone yet.")
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         }
         for (e, proof) in &own.holdings.issued {
             let (status, good) = endorsement_status(e, now);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&e.schema).strong());
-                ui.label(RichText::new(format!("about {}", who(&e.subject, &me))).color(pal.muted));
-                ui.label(RichText::new(status).small().color(if good { pal.green } else { pal.red }));
+                ui.label(RichText::new(format!("about {}", who(&e.subject, &me))).color(pal.text_muted));
+                ui.label(RichText::new(status).small().color(if good { pal.success } else { pal.danger }));
                 if let Some(p) = proof
                     && ui.small_button("Copy Proof").clicked()
                 {
@@ -540,7 +542,7 @@ fn render_endorsements_card(
                 ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Proof for the person you endorsed. Copy it and send it to them; it's the only copy of the claim.")
-                        .color(pal.green),
+                        .color(pal.success),
                 );
                 ui.label(RichText::new(p).small().monospace());
                 if ui.button("Copy Proof").clicked() {
@@ -574,22 +576,22 @@ fn render_endorsements_card(
                 pal.well_frame(10, 8).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
-                        RichText::new(c.verdict.describe()).color(if good { pal.green } else { pal.red }),
+                        RichText::new(c.verdict.describe()).color(if good { pal.success } else { pal.danger }),
                     );
                     ui.label(RichText::new(format!("[{}] {}", c.endorsement.schema, c.claim)).strong());
-                    ui.label(RichText::new("Endorsed by").small().color(pal.muted));
+                    ui.label(RichText::new("Endorsed by").small().color(pal.text_muted));
                     xcr_ui::address_groups(ui, pal, &hex(&c.endorsement.endorser), 13.0, 8);
-                    ui.label(RichText::new("About").small().color(pal.muted));
+                    ui.label(RichText::new("About").small().color(pal.text_muted));
                     xcr_ui::address_groups(ui, pal, &hex(&c.endorsement.subject), 13.0, 8);
                     ui.label(
                         RichText::new("Make sure the endorser is who you think: compare their address with one you trust.")
                             .small()
-                            .color(pal.muted),
+                            .color(pal.text_muted),
                     );
                 });
             }
             Some(Err(why)) => {
-                ui.label(RichText::new(why).color(pal.red));
+                ui.label(RichText::new(why).color(pal.danger));
             }
             None => {}
         }
@@ -692,7 +694,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
             RichText::new(
                 "Refuse tiny unwanted payments (dust) sent to your address or @handle. It's your own choice: only you can set, change or turn it off. A refused payment never leaves the sender's wallet.",
             )
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(6.0);
         let status = match current {
@@ -704,7 +706,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
             None => ("Checking…".to_owned(), false),
         };
         ui.label(RichText::new(status.0).strong().color(if status.1 {
-            pal.green
+            pal.success
         } else {
             pal.text
         }));

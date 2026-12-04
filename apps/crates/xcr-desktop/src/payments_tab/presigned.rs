@@ -46,7 +46,7 @@ pub(super) fn presigned_card(
                  payment lane, so it stays valid while you keep paying as usual.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(4.0);
         egui::CollapsingHeader::new("1. Prepare")
@@ -85,7 +85,7 @@ fn presigned_prepare(
             RichText::new("Scan or copy this into the signing device's step 2.")
                 .small()
                 .strong()
-                .color(pal.gold),
+                .color(pal.warning),
         );
         ui.vertical_centered(|ui| {
             crate::theme_qr::draw_qr_code(
@@ -192,7 +192,7 @@ fn presigned_sign(
             ))
             .small()
             .strong()
-            .color(pal.gold),
+            .color(pal.warning),
         );
         ui.horizontal(|ui| {
             if ui.button("Copy").clicked() {
@@ -214,10 +214,10 @@ fn presigned_sign(
         });
         match &st.pre_saved {
             Some(Ok(m)) => {
-                ui.label(RichText::new(m.to_string()).small().color(pal.green));
+                ui.label(RichText::new(m.to_string()).small().color(pal.success));
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(e.to_string()).small().color(pal.red));
+                ui.label(RichText::new(e.to_string()).small().color(pal.danger));
             }
             None => {}
         }
@@ -237,13 +237,13 @@ fn presigned_sign(
     let mine = matches!(&t, Some(Ok(t)) if t.sender == snap.pocket_address);
     match &t {
         Some(Err(e)) => {
-            ui.label(RichText::new(e.to_string()).small().color(pal.red));
+            ui.label(RichText::new(e.to_string()).small().color(pal.danger));
         }
         Some(Ok(_)) if !mine => {
             ui.label(
                 RichText::new("This transfer is from another wallet. Sign it on that wallet.")
                     .small()
-                    .color(pal.red),
+                    .color(pal.danger),
             );
         }
         _ => {}
@@ -289,7 +289,7 @@ fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
     }
     let s = (!code.is_empty()).then(|| xcr_cli::payments::read_presigned_signed(&code));
     if let Some(Err(e)) = &s {
-        ui.label(RichText::new(e.to_string()).small().color(pal.red));
+        ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
     let (label, can) = match &s {
         None => ("Paste a signed transfer", false),

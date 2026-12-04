@@ -3,7 +3,7 @@
 //! The Spread Bot card.
 
 use eframe::egui;
-use eframe::egui::{Color32, RichText};
+use eframe::egui::RichText;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review;
@@ -33,9 +33,9 @@ pub(super) fn render_spread_bot(
                     .strong(),
             );
             let badge = if ex.spread_bot.enabled {
-                RichText::new("ACTIVE").strong().color(pal.green)
+                RichText::new("ACTIVE").strong().color(pal.success)
             } else {
-                RichText::new("STOPPED").color(pal.muted)
+                RichText::new("STOPPED").color(pal.text_muted)
             };
             ui.label(badge);
         });
@@ -44,7 +44,7 @@ pub(super) fn render_spread_bot(
                 "Two-sided spread quoting built into Credits Desktop. Binds an on-chain `TradeOnly` restricted key (`0` transfer/withdrawal power) and strictly excludes your 24-Hour Safety Vault.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(10.0);
 
@@ -62,7 +62,7 @@ pub(super) fn render_spread_bot(
                         (ex_ui.bot_half_spread_bps * 2) as f64 / 100.0
                     ))
                     .small()
-                    .color(pal.gold),
+                    .color(pal.warning),
                 );
 
                 cols[1].label(format!("Order Size ({} / side):", asset.ticker));
@@ -94,21 +94,12 @@ pub(super) fn render_spread_bot(
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            let cta_w = 260.0_f32.min(ui.available_width());
             if !ex.spread_bot.enabled {
-                if ui
-                    .add_sized(
-                        [cta_w, 38.0],
-                        egui::Button::new(
-                            RichText::new(format!(
-                                "Bind Trade Key & Start Quoting {}",
-                                asset.ticker
-                            ))
-                            .strong()
-                            .color(Color32::WHITE),
-                        )
-                        .fill(pal.btn_green),
-                    )
+                if xcr_ui::Button::primary(format!(
+                    "Bind Trade Key & Start Quoting {}",
+                    asset.ticker
+                ))
+                    .show(ui, &crate::kit::theme(pal))
                     .clicked()
                 {
                     review::request(
@@ -134,16 +125,8 @@ pub(super) fn render_spread_bot(
                             .warn("The bot trades on its own with a key that can trade but never withdraw. Stop it any time."),
                         );
                 }
-            } else if ui
-                .add_sized(
-                    [cta_w, 38.0],
-                    egui::Button::new(
-                        RichText::new("Stop Bot & Revoke Trade Key")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(pal.btn_red),
-                )
+            } else if xcr_ui::Button::destructive("Stop Bot & Revoke Trade Key")
+                .show(ui, &crate::kit::theme(pal))
                 .clicked()
             {
                 review::request(
@@ -176,7 +159,7 @@ pub(super) fn render_spread_bot(
                 ))
                 .small()
                 .monospace()
-                .color(pal.blue),
+                .color(pal.info),
             );
         });
 
@@ -184,7 +167,7 @@ pub(super) fn render_spread_bot(
         ui.label(
             RichText::new(&ex.spread_bot.last_status)
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
     });
 }

@@ -31,7 +31,7 @@ pub(super) fn covered_fees_card(
                  nobody covers the fee, nothing is spent.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Pay a shop's link that covers the fee")
@@ -58,7 +58,7 @@ fn pay_covered_link(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st
     let link = st.cover_link.trim().to_owned();
     let info = (!link.is_empty()).then(|| xcr_cli::payments::read_covered_link(&link));
     if let Some(Err(e)) = &info {
-        ui.label(RichText::new(e.to_string()).small().color(pal.red));
+        ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
     let fixed = info
         .as_ref()
@@ -130,14 +130,14 @@ fn ask_for_cover(
                 )
                 .small()
                 .strong()
-                .color(pal.gold),
+                .color(pal.warning),
             );
             let head: String = code.chars().take(40).collect();
             ui.label(
                 RichText::new(format!("{head}… ({} characters)", code.len()))
                     .small()
                     .monospace()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
             ui.horizontal(|ui| {
                 if ui.button("Copy request").clicked() {
@@ -220,7 +220,7 @@ fn cover_someones_fee(
     let code = st.cover_code.trim().to_owned();
     let req = (!code.is_empty()).then(|| xcr_cli::payments::read_fee_cover_code(&code, now_unix()));
     if let Some(Err(e)) = &req {
-        ui.label(RichText::new(e.to_string()).small().color(pal.red));
+        ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let (label, can) = match &req {

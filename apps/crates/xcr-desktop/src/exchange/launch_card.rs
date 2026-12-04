@@ -3,7 +3,7 @@
 //! Launching an asset, and the prompt shown when there is no market yet.
 
 use eframe::egui;
-use eframe::egui::{Color32, RichText};
+use eframe::egui::RichText;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;
@@ -24,7 +24,7 @@ pub(super) fn render_launch_asset(
                 "Create a token with a fixed supply (no smart contract, no admin keys that could freeze it) and, if you like, open a pool so people can trade it straight away.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(10.0);
 
@@ -86,17 +86,8 @@ pub(super) fn render_launch_asset(
         }
 
         ui.add_space(12.0);
-        let cta_w = 280.0_f32.min(ui.available_width());
-        if ui
-            .add_sized(
-                [cta_w, 40.0],
-                egui::Button::new(
-                    RichText::new("Mint Asset & Open Trading")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(pal.btn),
-            )
+        if xcr_ui::Button::primary("Mint Asset & Open Trading")
+            .show(ui, &kit::theme(pal))
             .clicked()
         {
             let supply = ex_ui.launch_supply_str.trim().parse::<u64>().unwrap_or(0);
@@ -124,19 +115,12 @@ pub(super) fn render_empty_market_prompt(ui: &mut egui::Ui, pal: &ThemePalette) 
             RichText::new(
                 "Nothing is listed on this network yet. Make a practice USDX token with a pool in one step, or list your own token below.",
             )
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Seed Demo Market (USDX / XCR)")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(pal.btn_green),
-                )
+            if xcr_ui::Button::primary("Seed Demo Market (USDX / XCR)")
+                .show(ui, &kit::theme(pal))
                 .clicked()
             {
                 review::request(

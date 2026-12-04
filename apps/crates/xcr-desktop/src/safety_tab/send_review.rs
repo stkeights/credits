@@ -75,11 +75,11 @@ pub fn send_extras(
                     (Some(n), false) => format!("Contact: {n}"),
                     (None, _) => "You've paid this address before".to_owned(),
                 },
-                pal.green,
+                pal.success,
             ),
             RecipientCheck::New => (
                 "New recipient: check the whole address with them before sending.".to_owned(),
-                pal.muted,
+                pal.text_muted,
             ),
             RecipientCheck::LookAlike { like, .. } => (
                 format!(
@@ -87,7 +87,7 @@ pub fn send_extras(
                     like.name
                         .map_or_else(|| "an address you've paid".to_owned(), |n| format!("{n}'s"))
                 ),
-                pal.red,
+                pal.danger,
             ),
         };
         ui.label(RichText::new(text).small().color(color));

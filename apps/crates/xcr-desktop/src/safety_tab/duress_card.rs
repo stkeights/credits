@@ -46,7 +46,7 @@ pub(super) fn duress_card(
                     )
                     .small()
                     .strong()
-                    .color(pal.gold),
+                    .color(pal.warning),
                 );
                 ui.label(RichText::new(format!("Decoy address: {addr}")).monospace());
                 ui.label(RichText::new(words).monospace());
@@ -58,12 +58,12 @@ pub(super) fn duress_card(
         if !snap.encrypted_on_disk {
             ui.label(
                 RichText::new("Protect your wallet with a password first: a duress PIN needs one.")
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
             return;
         }
         if v.duress_on {
-            ui.label(RichText::new("Duress PIN is on.").color(pal.green));
+            ui.label(RichText::new("Duress PIN is on.").color(pal.success));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut st.duress_off_password)
@@ -136,7 +136,7 @@ pub(super) fn duress_card(
                  computer between unlocks. Read \"Duress PIN\" in the Getting Started guide.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
     });
 }

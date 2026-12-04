@@ -204,7 +204,7 @@ fn pay_with_receipt_card(
                  an address you use again, and the travel-rule details exchanges must collect.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         if !snap.merchant.receipt_code.is_empty() {
             let code = snap.merchant.receipt_code.clone();
@@ -212,14 +212,14 @@ fn pay_with_receipt_card(
                 RichText::new("Receipt ready: send it to the shop (it's encrypted for them only).")
                     .small()
                     .strong()
-                    .color(pal.gold),
+                    .color(pal.warning),
             );
             let head: String = code.chars().take(40).collect();
             ui.label(
                 RichText::new(format!("{head}… ({} characters)", code.len()))
                     .small()
                     .monospace()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
             ui.horizontal(|ui| {
                 if ui.button("Copy receipt").clicked() {
@@ -254,7 +254,7 @@ fn pay_form(
     let link: Option<Result<ReceiptLink, String>> =
         (!to.is_empty()).then(|| read_receipt_link(&to));
     if let Some(Err(e)) = &link {
-        ui.label(RichText::new(e.to_string()).small().color(pal.red));
+        ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
     let info = link.as_ref().and_then(|l| l.as_ref().ok()).cloned();
     if let Some(i) = &info {
@@ -269,7 +269,11 @@ fn pay_form(
         if i.wants_travel_rule {
             notes.push(String::from("asks for travel-rule details"));
         }
-        ui.label(RichText::new(notes.join(" · ")).small().color(pal.muted));
+        ui.label(
+            RichText::new(notes.join(" · "))
+                .small()
+                .color(pal.text_muted),
+        );
         if i.wants_travel_rule {
             st.travel_rule = true;
         }
@@ -307,7 +311,7 @@ fn pay_form(
         .as_ref()
         .and_then(|d| d.check().err().map(|e| e.to_string()));
     if let Some(e) = &details_err {
-        ui.label(RichText::new(e.to_string()).small().color(pal.red));
+        ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
     let fee = if info.as_ref().is_some_and(|i| i.public_pocket) {
         Amount::ZERO
@@ -411,7 +415,7 @@ fn travel_rule_form(
                  country, an id number, or your date and place of birth.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.columns(2, |c| {
             field(&mut c[0], "Given names", &mut st.me.secondary_name, "Alice");
@@ -541,7 +545,7 @@ fn shop_receipts_card(
                  to their one-time return address. You never learn an address they reuse.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
             egui::CollapsingHeader::new(format!("Receipts ({})", snap.merchant.receipts.len()))
                 .id_salt("receipts")
@@ -610,7 +614,7 @@ fn receipt_row(
             }
         ))
         .small()
-        .color(pal.muted),
+        .color(pal.text_muted),
     );
     if !r.travel_rule.is_empty() {
         ui.horizontal(|ui| {
@@ -624,7 +628,7 @@ fn receipt_row(
         ui.label(
             RichText::new(format!("Refunded {}", snap.display_amount(r.refunded)))
                 .small()
-                .color(pal.gold),
+                .color(pal.warning),
         );
     }
     if r.can_refund {
@@ -746,7 +750,7 @@ fn reserves_card(
                  balance is counted.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         egui::CollapsingHeader::new("Check a report")
             .id_salt("reserves")
@@ -773,7 +777,7 @@ fn reserves_card(
                              number), and the balance you expect from your own records.",
                         )
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                     );
                     field(
                         ui,
@@ -788,7 +792,7 @@ fn reserves_card(
                         "2.50",
                     );
                     if let Some(problem) = reserves_balance_problem(&st.reserves_balance) {
-                        ui.label(RichText::new(problem).small().color(pal.red));
+                        ui.label(RichText::new(problem).small().color(pal.danger));
                     }
                 }
                 let request = reserves_request(st);
@@ -810,7 +814,11 @@ fn reserves_card(
                             "Don't rely on this report"
                         })
                         .strong()
-                        .color(if c.ok { pal.green } else { pal.red }),
+                        .color(if c.ok {
+                            pal.success
+                        } else {
+                            pal.danger
+                        }),
                     );
                     ui.label(RichText::new(&c.message).small());
                     ui.label(
@@ -824,7 +832,7 @@ fn reserves_card(
                             c.addresses.join(", ")
                         ))
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                     );
                     if let Some(b) = c.your_balance {
                         ui.label(

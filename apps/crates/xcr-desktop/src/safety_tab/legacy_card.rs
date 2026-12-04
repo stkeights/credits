@@ -58,22 +58,22 @@ pub(super) fn legacy_split_card(
                         )
                     };
                     let col = if os.claim_started_epoch.is_some() && os.finalized_epoch.is_none() {
-                        pal.red
+                        pal.danger
                     } else {
-                        pal.green
+                        pal.success
                     };
                     ui.label(RichText::new(state_txt).color(col).strong());
                 }
                 Some(_) => {
                     ui.label(
                         RichText::new("No Heartbeat Legacy Split plan saved on this network.")
-                            .color(pal.muted),
+                            .color(pal.text_muted),
                     );
                 }
                 None => {
                     ui.label(
                         RichText::new("Connect to a node to view on-chain Legacy status.")
-                            .color(pal.muted),
+                            .color(pal.text_muted),
                     );
                 }
             }
@@ -115,7 +115,7 @@ pub(super) fn legacy_split_card(
                     ))
                     .small()
                     .strong()
-                    .color(pal.gold),
+                    .color(pal.warning),
                 );
                 ui.label(RichText::new(card_uri).monospace().small());
                 ui.horizontal(|ui| {
@@ -141,13 +141,13 @@ pub(super) fn legacy_split_card(
                             "No finalized Legacy gifts addressed to this wallet were found.",
                         )
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                     );
                 } else {
                     ui.label(
                         RichText::new(format!("Finalized Legacy gifts ({scan_count})"))
                             .strong()
-                            .color(pal.green),
+                            .color(pal.success),
                     );
                     for g in &snap.legacy.finalized_gifts {
                         ui.label(
@@ -209,9 +209,9 @@ pub(super) fn legacy_split_card(
                             .desired_width(ui.available_width().min(480.0)),
                     );
                     let byte_col = if note_bytes > MAX_LEGACY_NOTE_TEXT_BYTES {
-                        pal.red
+                        pal.danger
                     } else {
-                        pal.muted
+                        pal.text_muted
                     };
                     ui.label(
                         RichText::new(format!("{note_bytes}/{MAX_LEGACY_NOTE_TEXT_BYTES} B"))
@@ -227,7 +227,7 @@ pub(super) fn legacy_split_card(
                             "Public Pocket addresses cannot hold encrypted personal messages — use an xcrstealth2_… address or @handle, or clear the message.",
                         )
                         .small()
-                        .color(pal.red),
+                        .color(pal.danger),
                     );
                 }
             });
@@ -247,7 +247,7 @@ pub(super) fn legacy_split_card(
             }
             match sum_draft_rows_bps(&st.legacy_rows) {
                 Some(bps) if bps == u32::from(LEGACY_BPS_TOTAL) => {
-                    ui.label(RichText::new("Total: 100.00%").strong().color(pal.green));
+                    ui.label(RichText::new("Total: 100.00%").strong().color(pal.success));
                 }
                 Some(bps) => {
                     ui.label(
@@ -256,14 +256,14 @@ pub(super) fn legacy_split_card(
                             bps / 100,
                             bps % 100
                         ))
-                        .color(pal.gold),
+                        .color(pal.warning),
                     );
                 }
                 None => {
                     ui.label(
                         RichText::new("Enter valid percentages (up to 2 decimals, e.g. 33.33).")
                             .small()
-                            .color(pal.muted),
+                            .color(pal.text_muted),
                     );
                 }
             }
@@ -339,7 +339,7 @@ pub(super) fn legacy_split_card(
                     "Inactivity window must be 30–1,825 days and live-veto grace window 30–90 days.",
                 )
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
             );
         }
 

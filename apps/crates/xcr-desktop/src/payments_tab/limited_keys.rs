@@ -47,7 +47,7 @@ pub(super) fn limited_keys_card(
                  revoke a limited key at any time.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
 
         if let Some(new) = &snap.payments.new_limited_key {
@@ -62,14 +62,14 @@ pub(super) fn limited_keys_card(
                     ))
                     .small()
                     .strong()
-                    .color(pal.gold),
+                    .color(pal.warning),
                 );
                 let head: String = new.uri.chars().take(40).collect();
                 ui.label(
                     RichText::new(format!("{head}… ({} characters)", new.uri.len()))
                         .small()
                         .monospace()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Copy key").clicked() {
@@ -99,9 +99,9 @@ pub(super) fn limited_keys_card(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&k.label).strong());
                     let col = match status {
-                        KeyStatus::Active => pal.green,
-                        KeyStatus::UsedUp => pal.gold,
-                        KeyStatus::Expired | KeyStatus::Revoked => pal.muted,
+                        KeyStatus::Active => pal.success,
+                        KeyStatus::UsedUp => pal.warning,
+                        KeyStatus::Expired | KeyStatus::Revoked => pal.text_muted,
                     };
                     ui.label(RichText::new(status.label()).small().strong().color(col));
                     if matches!(status, KeyStatus::Active | KeyStatus::UsedUp) {
@@ -130,7 +130,7 @@ pub(super) fn limited_keys_card(
                         format_utc_minute(k.expiry_unix)
                     ))
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
                 );
             });
         }

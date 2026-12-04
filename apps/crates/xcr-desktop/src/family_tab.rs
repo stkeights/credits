@@ -170,14 +170,14 @@ pub(crate) fn handle_guardian(
 }
 
 fn muted(ui: &mut egui::Ui, pal: &ThemePalette, text: impl Into<String>) {
-    ui.add(egui::Label::new(RichText::new(text.into()).small().color(pal.muted)).wrap());
+    ui.add(egui::Label::new(RichText::new(text.into()).small().color(pal.text_muted)).wrap());
 }
 
 fn status_color(pal: &ThemePalette, s: KeyStatus) -> egui::Color32 {
     match s {
-        KeyStatus::Active => pal.green,
-        KeyStatus::UsedUp => pal.gold,
-        KeyStatus::Expired | KeyStatus::Revoked => pal.muted,
+        KeyStatus::Active => pal.success,
+        KeyStatus::UsedUp => pal.warning,
+        KeyStatus::Expired | KeyStatus::Revoked => pal.text_muted,
     }
 }
 
@@ -316,7 +316,7 @@ fn new_pocket_notice(
             ))
             .small()
             .strong()
-            .color(pal.gold),
+            .color(pal.warning),
         );
         muted(
             ui,
@@ -485,7 +485,7 @@ fn set_up_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
         ui.label(
             RichText::new("That isn't a Family Pocket join code.")
                 .small()
-                .color(pal.red),
+                .color(pal.danger),
         );
     }
     ui.columns(2, |c| {
@@ -582,7 +582,7 @@ fn opened_ask(
             ui.label(
                 RichText::new("You've already paid this request.")
                     .small()
-                    .color(pal.gold),
+                    .color(pal.warning),
             );
         }
         ui.horizontal(|ui| {
@@ -657,7 +657,7 @@ fn join_form(
             ui.label(
                 RichText::new(format!("Check with your parent: {}", j.fingerprint))
                     .strong()
-                    .color(pal.gold),
+                    .color(pal.warning),
             );
             if ui.button("Copy join code").clicked() {
                 ui.ctx().copy_text(j.code.clone());
@@ -858,7 +858,7 @@ pub fn render_guardian(
         );
         let (text, warn) = guardian_status_text(g.status);
         ui.add(
-            egui::Label::new(RichText::new(text).color(if warn { pal.gold } else { pal.text }))
+            egui::Label::new(RichText::new(text).color(if warn { pal.warning } else { pal.text }))
                 .wrap(),
         );
         if g.status.can_register()

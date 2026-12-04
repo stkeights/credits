@@ -3,7 +3,7 @@
 //! Adding and withdrawing pool liquidity.
 
 use eframe::egui;
-use eframe::egui::{Color32, RichText};
+use eframe::egui::RichText;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;
@@ -31,7 +31,7 @@ pub(super) fn render_pool_add_card(
                     "Earn 0.30% LP fees, kept in the pool, on every swap (k_after >= k_before).",
                 )
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
             );
             ui.add_space(8.0);
             if let Some(pool) = ex.pool_for(&asset.asset_id) {
@@ -50,7 +50,7 @@ pub(super) fn render_pool_add_card(
                         "No liquidity pool yet. Your first deposit sets the starting price.",
                     )
                     .small()
-                    .color(pal.gold),
+                    .color(pal.warning),
                 );
             }
             ui.add_space(6.0);
@@ -69,16 +69,9 @@ pub(super) fn render_pool_add_card(
                 );
             });
             ui.add_space(8.0);
-            if ui
-                .add_sized(
-                    [ui.available_width(), 38.0],
-                    egui::Button::new(
-                        RichText::new("Add Liquidity")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(pal.btn_green),
-                )
+            if xcr_ui::Button::primary("Add Liquidity")
+                .full_width()
+                .show(ui, &kit::theme(pal))
                 .clicked()
             {
                 review::request(
@@ -116,7 +109,7 @@ pub(super) fn render_pool_withdraw_card(
                 "Redeem your LP shares at any time for your proportional share of XCR + Asset reserves.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(12.0);
         ui.label("LP Shares to Redeem:");
@@ -126,16 +119,9 @@ pub(super) fn render_pool_withdraw_card(
                 .desired_width(ui.available_width() - 16.0),
         );
         ui.add_space(10.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 38.0],
-                egui::Button::new(
-                    RichText::new("Withdraw Liquidity")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(pal.btn),
-            )
+        if xcr_ui::Button::primary("Withdraw Liquidity")
+            .full_width()
+            .show(ui, &kit::theme(pal))
             .clicked()
         {
             review::request(

@@ -20,7 +20,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use xcr_cli::community::{
     GroupPledgeView, HeldPaymentView, MAX_TITLE_BYTES, POLL_TOPICS, POLLS_CHANGE_NO_RULE,
     PledgeOutcome, PollChoice, PollView, UPGRADES_DOC_URL, poll_topic_label,
@@ -215,12 +215,12 @@ pub fn render(ui: &mut egui::Ui, cx: &Cx, st: &mut TogetherUi) {
     ui.horizontal(|ui| {
         if !t.loaded {
             ui.spinner();
-            ui.label(RichText::new("Loading…").small().color(pal.muted));
+            ui.label(RichText::new("Loading…").small().color(pal.text_muted));
         } else if let Some(e) = &t.error {
             ui.label(
                 RichText::new(format!("Couldn't refresh everything: {e}"))
                     .small()
-                    .color(pal.red),
+                    .color(pal.danger),
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -351,7 +351,7 @@ fn held_payments_card(
                 egui::Label::new(
                     RichText::new("Claiming is free, and works even if this wallet is brand new.")
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                 )
                 .wrap(),
             );
@@ -614,7 +614,7 @@ fn group_pledges_card(
                         p.goal.format_display()
                     ))
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
                 );
             }
             // A pledge paid in stages this wallet follows: backed the same way, reviewed with
@@ -629,7 +629,7 @@ fn group_pledges_card(
                         p.goal.format_display()
                     ))
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
                 );
             }
             let amount = xcr_sdk::parse_decimal_xcr(join_amount.trim()).filter(|a| !a.is_zero());
@@ -703,7 +703,7 @@ fn group_pledges_card(
             ui.label(
                 RichText::new("No group pledges yet.")
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         }
     });
@@ -722,14 +722,14 @@ fn pledge_row(
         ui.horizontal(|ui| {
             ui.label(RichText::new(&p.title).strong());
             if snap.together.is_mine(&p.id) {
-                ui.label(RichText::new("yours").small().color(pal.blue));
+                ui.label(RichText::new("yours").small().color(pal.info));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (txt, col) = match p.outcome {
-                    PledgeOutcome::Funded => (p.outcome.label().to_owned(), pal.green),
-                    PledgeOutcome::Refunded => (p.outcome.label().to_owned(), pal.muted),
+                    PledgeOutcome::Funded => (p.outcome.label().to_owned(), pal.success),
+                    PledgeOutcome::Refunded => (p.outcome.label().to_owned(), pal.text_muted),
                     PledgeOutcome::Open if now >= p.deadline_unix => {
-                        (String::from("Deadline passed"), pal.gold)
+                        (String::from("Deadline passed"), pal.warning)
                     }
                     PledgeOutcome::Open => {
                         (format!("Ends {}", when(p.deadline_unix, now)), pal.text)
@@ -758,7 +758,7 @@ fn pledge_row(
             tone,
         );
         ui.horizontal(|ui| {
-            ui.label(RichText::new(words).small().color(pal.muted));
+            ui.label(RichText::new(words).small().color(pal.text_muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if p.can_close(now) && ui.button("Close it").clicked() {
                     let cmd = UserCommand::Together(TogetherCommand::ClosePledge { id: p.id });
@@ -888,31 +888,16 @@ fn burn_card(
             } else {
                 None
             };
-            let label = missing
-                .clone()
-                .unwrap_or_else(|| format!("Burn {} forever", what.clone().unwrap_or_default()));
-            let fill = if missing.is_none() {
-                pal.btn_red
-            } else {
-                pal.input
-            };
-            let fg = if missing.is_none() {
-                Color32::WHITE
-            } else {
-                pal.muted
-            };
-            let clicked = ui
-                .add_sized(
-                    [ui.available_width(), 40.0],
-                    egui::Button::new(RichText::new(&label).strong().color(fg))
-                        .fill(fill)
-                        .sense(if missing.is_none() {
-                            egui::Sense::click()
-                        } else {
-                            egui::Sense::hover()
-                        }),
-                )
-                .clicked();
+            // The kit's destructive button in theme tokens; while something is missing it
+            // says what, instead of only greying out.
+            let clicked = xcr_ui::Button::destructive(format!(
+                "Burn {} forever",
+                what.clone().unwrap_or_default()
+            ))
+            .blocked(missing.as_deref())
+            .full_width()
+            .show(ui, &kit::theme(pal))
+            .clicked();
             if clicked && let Some(w) = what {
                 let cmd = UserCommand::Together(TogetherCommand::Burn {
                     token: st.burn_token.clone(),
@@ -952,11 +937,11 @@ fn burn_card(
             }
             match &t.burn_check {
                 Some(Ok(c)) => {
-                    let col = if c.on_chain { pal.green } else { pal.red };
+                    let col = if c.on_chain { pal.success } else { pal.danger };
                     ui.add(egui::Label::new(RichText::new(c.summary()).color(col)).wrap());
                 }
                 Some(Err(e)) => {
-                    ui.add(egui::Label::new(RichText::new(e).color(pal.red)).wrap());
+                    ui.add(egui::Label::new(RichText::new(e).color(pal.danger)).wrap());
                 }
                 None => {}
             }
@@ -1011,8 +996,12 @@ fn polls_card(
         pal.well_frame(10, 6).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(RichText::new(POLLS_CHANGE_NO_RULE).strong().color(pal.gold))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new(POLLS_CHANGE_NO_RULE)
+                        .strong()
+                        .color(pal.warning),
+                )
+                .wrap(),
             );
             ui.hyperlink_to("How upgrades really happen →", UPGRADES_DOC_URL);
         });
@@ -1074,7 +1063,7 @@ fn polls_card(
                 ui.label(
                     RichText::new(missing.clone().unwrap_or_default())
                         .small()
-                        .color(pal.red),
+                        .color(pal.danger),
                 );
             }
             if primary_button(ui, pal, "Open the poll", missing.is_none()).clicked()
@@ -1125,7 +1114,7 @@ fn polls_card(
             ui.label(
                 RichText::new(format!("{} wallets have chosen someone.", t.poll_delegates))
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         };
         if ui.available_width() >= 640.0 {
@@ -1140,7 +1129,7 @@ fn polls_card(
         }
 
         if t.polls.is_empty() {
-            ui.label(RichText::new("No polls yet.").small().color(pal.muted));
+            ui.label(RichText::new("No polls yet.").small().color(pal.text_muted));
         }
         for p in t.polls.iter().take(30) {
             poll_row(ui, p, pal, now);
@@ -1159,7 +1148,7 @@ fn poll_row(ui: &mut egui::Ui, p: &PollView, pal: &ThemePalette, now: u64) {
                 } else {
                     String::from("Closed")
                 };
-                ui.label(RichText::new(txt).small().color(pal.muted));
+                ui.label(RichText::new(txt).small().color(pal.text_muted));
             });
         });
         let about = if p.topic == "public_goods_signal" {
@@ -1167,14 +1156,14 @@ fn poll_row(ui: &mut egui::Ui, p: &PollView, pal: &ThemePalette, now: u64) {
         } else {
             format!("{}: {}", poll_topic_label(&p.topic), p.value)
         };
-        ui.label(RichText::new(about).small().color(pal.muted));
+        ui.label(RichText::new(about).small().color(pal.text_muted));
         let total = p.yes.saturating_add(p.no).saturating_add(p.abstain).max(1);
         let pct = |v: u64| (v as f64 * 100.0 / total as f64).round() as u64;
         ui.horizontal(|ui| {
             for (label, v, col) in [
-                ("Yes", p.yes, pal.green),
-                ("No", p.no, pal.red),
-                ("Abstain", p.abstain, pal.muted),
+                ("Yes", p.yes, pal.success),
+                ("No", p.no, pal.danger),
+                ("Abstain", p.abstain, pal.text_muted),
             ] {
                 ui.label(
                     RichText::new(format!(

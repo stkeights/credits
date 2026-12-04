@@ -34,7 +34,7 @@ pub(super) fn local_currency_card(
                  the middle of what independent reporters say XCR is worth.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Pay an invoice")
@@ -63,7 +63,7 @@ fn pay_local_invoice(
     let link = st.local_link.trim().to_owned();
     let inv = (!link.is_empty()).then(|| xcr_cli::payments::read_local_invoice(&link));
     if let Some(Err(e)) = &inv {
-        ui.label(RichText::new(e.to_string()).small().color(pal.red));
+        ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
     let Some(Ok(inv)) = inv else {
         let label = if link.is_empty() {
@@ -112,7 +112,11 @@ fn pay_local_invoice(
             format_utc_minute(q.updated_unix)
         ))
         .small()
-        .color(if q.is_stale(now) { pal.gold } else { pal.muted }),
+        .color(if q.is_stale(now) {
+            pal.warning
+        } else {
+            pal.text_muted
+        }),
     );
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let (label, can) = if q.max_xcr.saturating_add(fee) > snap.available_wallet_balance() {
@@ -203,7 +207,7 @@ fn make_local_invoice(
         ui.label(
             RichText::new("Enter a price like 15 or 15.50.")
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
         return;
     };
@@ -227,7 +231,7 @@ fn make_local_invoice(
             inv.price_text()
         ))
         .small()
-        .color(pal.muted),
+        .color(pal.text_muted),
     );
     ui.vertical_centered(|ui| {
         crate::theme_qr::draw_qr_code(ui, st.local_qr.as_ref().map(|(_, q)| q), 150.0, pal.border);

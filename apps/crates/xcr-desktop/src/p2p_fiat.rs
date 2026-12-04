@@ -3,7 +3,7 @@
 //! The P2P fiat panel. The escrow logic (2-of-3 vaults, tickets, co-signatures, reputation)
 //! is shared with the mobile app in [`xcr_cli::swaps`]; this file only draws it.
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use xcr_types::Hash32;
 
 pub use xcr_cli::swaps::{
@@ -82,7 +82,7 @@ fn render_p2p_fiat_left_card(
                     pf.max_trade_limit_xcr()
                 ))
                 .small()
-                .color(pal.gold),
+                .color(pal.warning),
             );
         });
         ui.label(
@@ -90,7 +90,7 @@ fn render_p2p_fiat_left_card(
                 "Trade XCR for a bank transfer (PayID, Zelle, SEPA, Faster Payments, Revolut) directly with another person. The XCR waits in a shared lock until the seller confirms the money arrived.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(6.0);
 
@@ -120,16 +120,9 @@ fn render_p2p_fiat_left_card(
             );
         });
         ui.add_space(4.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 36.0],
-                egui::Button::new(
-                    RichText::new("Post Fiat Offer")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(pal.btn),
-            )
+        if xcr_ui::Button::primary("Post Fiat Offer")
+            .full_width()
+            .show(ui, &kit::theme(pal))
             .clicked()
         {
             review::request(
@@ -193,16 +186,9 @@ fn render_p2p_fiat_left_card(
             );
         });
         ui.add_space(4.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 36.0],
-                egui::Button::new(
-                    RichText::new("Lock 2-of-3 Vault (<250ms)")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(pal.btn_green),
-            )
+        if xcr_ui::Button::primary("Lock 2-of-3 Vault (<250ms)")
+            .full_width()
+            .show(ui, &kit::theme(pal))
             .clicked()
         {
             review::request(
@@ -273,7 +259,7 @@ fn render_p2p_fiat_right_card(
                     "No open fiat offers yet — post a PayID / Zelle / SEPA offer on the left!",
                 )
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
             );
         } else {
             for off in pf.fiat_offers.iter().take(4) {
@@ -294,7 +280,7 @@ fn render_p2p_fiat_right_card(
                             }
                         ))
                         .strong()
-                        .color(pal.green),
+                        .color(pal.success),
                     );
                     ui.horizontal(|ui| {
                         ui.label(
@@ -303,7 +289,7 @@ fn render_p2p_fiat_right_card(
                                 off.maker_address.short_hex()
                             ))
                             .small()
-                            .color(pal.gold),
+                            .color(pal.warning),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -332,7 +318,7 @@ fn render_p2p_fiat_right_card(
             ui.label(
                 RichText::new("No active fiat escrows stored on this device.")
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         } else {
             for esc in pf.escrows.iter().rev().take(4) {
@@ -362,16 +348,9 @@ fn render_p2p_fiat_right_card(
                         if esc.buyer_address == snap.pocket_address {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("I Sent Fiat — Sign Release")
-                                                .small()
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(pal.btn),
-                                    )
+                                if xcr_ui::Button::primary("I Sent Fiat — Sign Release")
+                                    .compact()
+                                    .show(ui, &kit::theme(pal))
                                     .clicked()
                                 {
                                     review::request(
@@ -404,17 +383,10 @@ fn render_p2p_fiat_right_card(
                                     .desired_width(ui.available_width() - 16.0),
                             );
                             ui.add_space(4.0);
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 32.0],
-                                    egui::Button::new(
-                                        RichText::new("Release XCR & Reclaim Bond")
-                                            .small()
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(pal.btn_green),
-                                )
+                            if xcr_ui::Button::primary("Release XCR & Reclaim Bond")
+                                .compact()
+                                .full_width()
+                                .show(ui, &kit::theme(pal))
                                 .clicked()
                             {
                                 let sig_in = if !f_ui.paste_buyer_cosig.trim().is_empty() {

@@ -3,7 +3,7 @@
 //! The order book and the order entry card.
 
 use eframe::egui;
-use eframe::egui::{Color32, RichText};
+use eframe::egui::RichText;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
 
@@ -51,15 +51,15 @@ pub(super) fn render_orderbook_book_card(
                 ui.label(
                     RichText::new("You have no active open limit orders.")
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                 );
             } else {
                 for ord in my_orders {
                     let side_str = if ord.is_sell_asset { "SELL" } else { "BUY" };
                     let side_col = if ord.is_sell_asset {
-                        pal.red
+                        pal.danger
                     } else {
-                        pal.green
+                        pal.success
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(side_str).small().strong().color(side_col));
@@ -105,32 +105,17 @@ pub(super) fn render_orderbook_entry_card(
     pal: &ThemePalette,
 ) {
     kit::card(ui, &kit::theme(pal), "Place an order", |ui| {
-        let buy_txt_col = if !ex_ui.order_is_sell {
-            Color32::WHITE
-        } else {
-            pal.green
-        };
-        let sell_txt_col = if ex_ui.order_is_sell {
-            Color32::WHITE
-        } else {
-            pal.red
-        };
-        ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut ex_ui.order_is_sell,
-                false,
-                RichText::new(format!("Buy {}", asset.ticker))
-                    .strong()
-                    .color(buy_txt_col),
-            );
-            ui.selectable_value(
-                &mut ex_ui.order_is_sell,
-                true,
-                RichText::new(format!("Sell {}", asset.ticker))
-                    .strong()
-                    .color(sell_txt_col),
-            );
-        });
+        // Buy or sell, chosen with the kit's segmented control: the words say which, and the
+        // selection shows in theme tokens rather than red and green (nothing by colour alone).
+        let sides = [
+            format!("Buy {}", asset.ticker),
+            format!("Sell {}", asset.ticker),
+        ];
+        let sides: [&str; 2] = [&sides[0], &sides[1]];
+        let mut side = usize::from(ex_ui.order_is_sell);
+        if kit::segments(ui, &kit::theme(pal), &mut side, &sides).changed() {
+            ex_ui.order_is_sell = side == 1;
+        }
 
         ui.add_space(6.0);
         ui.label(format!("Quantity ({} whole units):", asset.ticker));
@@ -169,26 +154,18 @@ pub(super) fn render_orderbook_entry_card(
                 snap.display_amount(Amount::from_bits(total_quote_bits))
             ))
             .strong()
-            .color(pal.gold),
+            .color(pal.warning),
         );
 
         ui.add_space(8.0);
-        let action_color = if ex_ui.order_is_sell {
-            pal.btn_red
-        } else {
-            pal.btn_green
-        };
         let btn_txt = if ex_ui.order_is_sell {
             format!("Place Limit SELL ({} {})", units, asset.ticker)
         } else {
             format!("Place Limit BUY ({} {})", units, asset.ticker)
         };
-        if ui
-            .add_sized(
-                [ui.available_width(), 40.0],
-                egui::Button::new(RichText::new(btn_txt).strong().color(Color32::WHITE))
-                    .fill(action_color),
-            )
+        if xcr_ui::Button::primary(btn_txt)
+            .full_width()
+            .show(ui, &kit::theme(pal))
             .clicked()
         {
             let sell = ex_ui.order_is_sell;

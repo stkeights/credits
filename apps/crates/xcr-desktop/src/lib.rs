@@ -407,6 +407,45 @@ mod glyph_tests {
 
     /// Icons come from `xcr_ui::Icon`, not emoji: emoji render differently on every OS and
     /// look blurry next to text (`docs/DESIGN.md` §5). Typographic marks are fine.
+    /// Screens colour text and fills with the theme's tokens (`success`, `warning`, `danger`,
+    /// `info`, `text_muted` and the rest) or the kit's buttons, never the palette's earlier
+    /// names (`red`, `green`, `gold`, `btn_green`...) or a fixed colour such as white text on a
+    /// hand-filled button: one set of tokens keeps contrast checked in both themes.
+    #[test]
+    fn screens_use_theme_tokens_not_raw_colours() {
+        let old = [
+            "pal.red",
+            "pal.green",
+            "pal.gold",
+            "pal.blue",
+            "pal.muted",
+            "pal.hero",
+            "pal.input",
+            "pal.btn",
+            "pal.progress_",
+            "Color32::WHITE",
+            "Color32::from_rgb",
+        ];
+        let mut found = Vec::new();
+        // This file lists the names it looks for.
+        for (name, src) in SOURCES.iter().filter(|(name, _)| *name != "lib.rs") {
+            for (n, line) in src.lines().enumerate() {
+                for o in old {
+                    let hit = line.match_indices(o).any(|(i, _)| {
+                        // `pal.red` but not `pal.red_soft`-style longer token names.
+                        !line[i + o.len()..]
+                            .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                            || o.ends_with('_')
+                    });
+                    if hit {
+                        found.push(format!("{name}:{}: {o}", n + 1));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "raw colours: {found:#?}");
+    }
+
     #[test]
     fn screens_draw_no_emoji() {
         let allowed = "·…—–•≈→←“”‘’×±€£≥≤⇄∀↑↓−";

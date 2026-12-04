@@ -40,7 +40,7 @@ pub(super) fn pay_buttons_card(
                  pays and to whom before you pay, or make one for your own site.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Open a pay button")
@@ -93,7 +93,7 @@ fn open_pay_button_ui(
             ui.label(&b.label);
         }
         if !b.description.is_empty() {
-            ui.label(RichText::new(&b.description).small().color(pal.muted));
+            ui.label(RichText::new(&b.description).small().color(pal.text_muted));
         }
         let from = if opened.from_host.is_empty() {
             String::from("pasted")
@@ -103,7 +103,7 @@ fn open_pay_button_ui(
         ui.label(
             RichText::new(format!("Pay button {from}"))
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
     });
     for action in &b.actions {
@@ -147,7 +147,7 @@ fn open_pay_button_ui(
                 ui.label(
                     RichText::new(format!("{}: {e}", action.label))
                         .small()
-                        .color(pal.red),
+                        .color(pal.danger),
                 );
             }
         });
@@ -232,7 +232,7 @@ fn make_pay_button_ui(
         ui.label(
             RichText::new("Enter an amount to make the button.")
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
         return;
     };
@@ -262,7 +262,7 @@ fn make_pay_button_ui(
             target
         ))
         .small()
-        .color(pal.muted),
+        .color(pal.text_muted),
     );
     ui.vertical_centered(|ui| {
         crate::theme_qr::draw_qr_code(ui, st.pb_qr.as_ref().map(|(_, q)| q), 150.0, pal.border);
@@ -281,7 +281,7 @@ fn make_pay_button_ui(
              /api/pay-button). If you run the gateway, this shows the button on any page:",
         )
         .small()
-        .color(pal.muted),
+        .color(pal.text_muted),
     );
     ui.add(
         egui::TextEdit::singleline(&mut st.pb_gateway)
@@ -294,7 +294,12 @@ fn make_pay_button_ui(
             &amount.to_decimal_string(),
             label,
         );
-        ui.label(RichText::new(&html).small().monospace().color(pal.muted));
+        ui.label(
+            RichText::new(&html)
+                .small()
+                .monospace()
+                .color(pal.text_muted),
+        );
         if ui.button("Copy web page code").clicked() {
             ui.ctx().copy_text(html);
         }

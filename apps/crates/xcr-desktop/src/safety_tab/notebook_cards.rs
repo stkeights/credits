@@ -44,7 +44,7 @@ pub(super) fn alerts_card(
             send(cmd_tx, SafetyAction::SetAlerts(a));
         }
         if v.alerts.is_empty() {
-            ui.label(RichText::new("No alerts yet.").color(pal.muted));
+            ui.label(RichText::new("No alerts yet.").color(pal.text_muted));
         } else {
             for line in v.alerts.iter().take(12) {
                 ui.label(RichText::new(line).color(pal.text));
@@ -75,9 +75,9 @@ pub(super) fn contacts_card(
         for c in &snap.safety.notebook.contacts {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&c.name).strong());
-                ui.label(RichText::new(&c.address).monospace().color(pal.muted));
+                ui.label(RichText::new(&c.address).monospace().color(pal.text_muted));
                 if c.confirmed {
-                    ui.label(RichText::new("confirmed").small().color(pal.green));
+                    ui.label(RichText::new("confirmed").small().color(pal.success));
                 } else if ui.small_button("Check words").clicked() {
                     st.check_their = c.address.clone();
                 }
@@ -172,10 +172,11 @@ pub(super) fn check_words_card(
                 );
                 if !st.check_typed.trim().is_empty() {
                     if check_words_match(&words, &st.check_typed) {
-                        ui.label(RichText::new("Same words").color(pal.green));
+                        ui.label(RichText::new("Same words").color(pal.success));
                     } else {
                         ui.label(
-                            RichText::new("Different words: don't pay this address").color(pal.red),
+                            RichText::new("Different words: don't pay this address")
+                                .color(pal.danger),
                         );
                     }
                 }
@@ -196,7 +197,7 @@ pub(super) fn check_words_card(
                 ui.label(
                     RichText::new("Save this address as a contact to mark it confirmed.")
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                 );
             }
         }
@@ -231,7 +232,7 @@ pub(super) fn envelopes_card(
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&name).strong());
-                ui.label(RichText::new(&text).color(pal.muted));
+                ui.label(RichText::new(&text).color(pal.text_muted));
                 if ui.small_button("Remove").clicked() {
                     send(cmd_tx, SafetyAction::RemoveEnvelope(name.clone()));
                 }

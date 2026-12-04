@@ -180,7 +180,7 @@ fn animated_qr(
     ui.label(
         RichText::new(format!("Code {} of {}", i + 1, cache.len()))
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
     );
     ui.ctx()
         .request_repaint_after(Duration::from_secs_f64(FRAME_SECS / 2.0));
@@ -218,7 +218,7 @@ pub fn render(
                  full, so nobody passing a payment on can change it.",
             )
             .small()
-            .color(pal.muted),
+            .color(pal.text_muted),
         );
         if snap.offline.book_unreadable {
             ui.label(
@@ -226,7 +226,7 @@ pub fn render(
                     "This computer's record of offline payments can't be read, so it won't pay \
                      or take payments offline (it could sign the same money twice).",
                 )
-                .color(pal.red),
+                .color(pal.danger),
             );
         }
         let take_open = force_open(st, "take");
@@ -252,7 +252,11 @@ fn take_payment(
     cmd_tx: &Sender<UserCommand>,
 ) {
     let v = &snap.offline;
-    ui.label(RichText::new(OFFLINE_RECEIVE_HINT).small().color(pal.muted));
+    ui.label(
+        RichText::new(OFFLINE_RECEIVE_HINT)
+            .small()
+            .color(pal.text_muted),
+    );
     let link = offline_receive_link(&snap.pocket_address, None);
     if st.receive_qr.as_ref().is_none_or(|(p, _)| *p != link) {
         st.receive_qr = QrCode::encode_str(&link).ok().map(|q| (link.clone(), q));
@@ -266,7 +270,12 @@ fn take_payment(
         );
         ui.vertical(|ui| {
             ui.label(RichText::new("Your offline code").strong());
-            ui.label(RichText::new(&link).small().monospace().color(pal.muted));
+            ui.label(
+                RichText::new(&link)
+                    .small()
+                    .monospace()
+                    .color(pal.text_muted),
+            );
             if ui.button("Copy").clicked() {
                 ui.ctx().copy_text(link.clone());
             }
@@ -313,7 +322,7 @@ fn take_payment(
                             format_utc_minute(r.claims_until_unix)
                         ),
                     ] {
-                        ui.label(RichText::new(line).color(pal.green));
+                        ui.label(RichText::new(line).color(pal.success));
                     }
                     ui.label(
                         RichText::new(
@@ -321,7 +330,7 @@ fn take_payment(
                              that they haven't given the same money to someone else. If they \
                              did, you're paid from what's left when their allowance closes.",
                         )
-                        .color(pal.gold),
+                        .color(pal.warning),
                     );
                     if primary_button(ui, pal, "Accept payment", true).clicked() {
                         send(cmd_tx, OfflineAction::AcceptIncoming);
@@ -329,7 +338,7 @@ fn take_payment(
                     }
                 }
                 Err(why) => {
-                    ui.label(RichText::new(why.to_string()).color(pal.red));
+                    ui.label(RichText::new(why.to_string()).color(pal.danger));
                 }
             }
             if ui.button("Turn it down").clicked() {
@@ -343,10 +352,10 @@ fn take_payment(
         ui.label(RichText::new("Received offline").strong());
         for r in &v.received {
             let color = match r.status {
-                ReceivedStatus::Paid | ReceivedStatus::SettledAtClose { .. } => pal.green,
-                ReceivedStatus::Refused(_) => pal.red,
-                ReceivedStatus::Held { .. } => pal.gold,
-                ReceivedStatus::Waiting => pal.muted,
+                ReceivedStatus::Paid | ReceivedStatus::SettledAtClose { .. } => pal.success,
+                ReceivedStatus::Refused(_) => pal.danger,
+                ReceivedStatus::Held { .. } => pal.warning,
+                ReceivedStatus::Waiting => pal.text_muted,
             };
             ui.label(format!(
                 "{} from {} · {}",
@@ -410,7 +419,7 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
             ui.label(
                 RichText::new("Payments from it were signed twice.")
                     .small()
-                    .color(pal.red),
+                    .color(pal.danger),
             );
         }
     }
@@ -420,7 +429,7 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
     ui.text_edit_singleline(&mut st.pay_amount);
     let parsed = parse_offline_recipient(&st.pay_to);
     if let (Err(e), false) = (&parsed, st.pay_to.trim().is_empty()) {
-        ui.label(RichText::new(e).small().color(pal.red));
+        ui.label(RichText::new(e).small().color(pal.danger));
     }
     let ready = parsed.is_ok() && amount_of(&st.pay_amount).is_some();
     if primary_button(ui, pal, "Review payment", ready).clicked()
@@ -484,7 +493,7 @@ fn pay_offline(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
         ui.label(
             RichText::new(format!("At most {} at a time.", cap.format_symbolic()))
                 .small()
-                .color(pal.muted),
+                .color(pal.text_muted),
         );
     }
 }
@@ -553,10 +562,10 @@ fn send_later(
     }
     for o in &v.outbox {
         let color = match o.status {
-            RelayStatus::Settled => pal.green,
-            RelayStatus::Refused(_) => pal.red,
-            RelayStatus::Cancelled => pal.muted,
-            RelayStatus::Waiting => pal.gold,
+            RelayStatus::Settled => pal.success,
+            RelayStatus::Refused(_) => pal.danger,
+            RelayStatus::Cancelled => pal.text_muted,
+            RelayStatus::Waiting => pal.warning,
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
@@ -569,7 +578,7 @@ fn send_later(
                 ui.label(
                     RichText::new(format!("(by {})", o.via))
                         .small()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                 );
             }
             if o.status == RelayStatus::Waiting {
@@ -618,7 +627,7 @@ fn pass_on(
              only who it says, you can't change it, and it costs you nothing.",
         )
         .small()
-        .color(pal.muted),
+        .color(pal.text_muted),
     );
     ui.add(
         egui::TextEdit::multiline(&mut st.pass_on)
@@ -630,7 +639,7 @@ fn pass_on(
     }
     match read_relay_code(&st.pass_on) {
         Ok(r) => {
-            ui.label(RichText::new(r.summary.to_string()).color(pal.green));
+            ui.label(RichText::new(r.summary.to_string()).color(pal.success));
             if primary_button(ui, pal, "Pass it on", true).clicked() {
                 send(
                     cmd_tx,
@@ -642,7 +651,7 @@ fn pass_on(
             }
         }
         Err(e) => {
-            ui.label(RichText::new(e.to_string()).color(pal.red));
+            ui.label(RichText::new(e.to_string()).color(pal.danger));
         }
     }
 }

@@ -115,7 +115,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
         });
         ui.add_space(4.0);
         if st.kind.pays_someone() {
-            ui.label(RichText::new("To:").small().color(pal.muted));
+            ui.label(RichText::new("To:").small().color(pal.text_muted));
             ui.add(
                 egui::TextEdit::singleline(&mut st.to)
                     .margin(egui::Margin::symmetric(8, 7))
@@ -134,7 +134,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
                 .token
                 .and_then(|id| ex.assets.iter().find(|a| a.asset_id == id));
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Token:").small().color(pal.muted));
+                ui.label(RichText::new("Token:").small().color(pal.text_muted));
                 egui::ComboBox::from_id_salt("bundle_step_token")
                     .selected_text(current.map_or("No tokens listed", |a| a.ticker.as_str()))
                     .show_ui(ui, |ui| {
@@ -150,7 +150,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
         } else {
             "Units:"
         };
-        ui.label(RichText::new(unit).small().color(pal.muted));
+        ui.label(RichText::new(unit).small().color(pal.text_muted));
         ui.add(
             egui::TextEdit::singleline(&mut st.amount)
                 .margin(egui::Margin::symmetric(8, 7))
@@ -163,7 +163,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
         );
         if matches!(st.kind, StepKind::Buy | StepKind::Sell) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Price room:").small().color(pal.muted));
+                ui.label(RichText::new("Price room:").small().color(pal.text_muted));
                 for (bps, lbl) in [(50u64, "0.5%"), (100, "1%"), (300, "3%")] {
                     if ui.selectable_label(st.slippage_bps == bps, lbl).clicked() {
                         st.slippage_bps = bps;
@@ -173,7 +173,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
             ui.label(
                 RichText::new("The price limit is set from the order book now, plus this room.")
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         }
         ui.add_space(6.0);
@@ -242,7 +242,7 @@ fn steps_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, pal:
             ui.label(
                 RichText::new("No steps yet. Steps run in the order you add them.")
                     .small()
-                    .color(pal.muted),
+                    .color(pal.text_muted),
             );
         }
         let (mut remove, mut raise) = (None, None);
@@ -251,7 +251,7 @@ fn steps_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, pal:
                 ui.label(
                     RichText::new(format!("{}.", i + 1))
                         .strong()
-                        .color(pal.muted),
+                        .color(pal.text_muted),
                 );
                 ui.add(egui::Label::new(s.describe()).wrap());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -287,7 +287,7 @@ fn steps_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, pal:
                     snap.display_amount(most)
                 ))
                 .small()
-                .color(pal.gold),
+                .color(pal.warning),
             );
         }
         let (label, can) = match &check {

@@ -70,12 +70,12 @@ pub(super) fn shamir_backup_card(
                     ))
                     .small()
                     .strong()
-                    .color(pal.gold),
+                    .color(pal.warning),
                 );
                 for (idx, uri, card_text) in &snap.shamir.generated_shares {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("Share #{idx}")).strong());
-                        ui.label(RichText::new(uri).monospace().small().color(pal.muted));
+                        ui.label(RichText::new(uri).monospace().small().color(pal.text_muted));
                         if ui.small_button("Copy URI").clicked() {
                             ui.ctx().copy_text(uri.clone());
                         }
@@ -130,7 +130,7 @@ pub(super) fn shamir_backup_card(
                     ui.label(
                         RichText::new(format!("Recovered 24-word phrase for wallet {short_addr}:"))
                             .strong()
-                            .color(pal.green),
+                            .color(pal.success),
                     );
                     ui.label(RichText::new(words).monospace());
                     ui.horizontal(|ui| {
