@@ -202,8 +202,11 @@ impl Poller {
                         p.endpoint(),
                     );
                 }
-                safety::poll_legacy_status(&self.state, st.address, p.endpoint());
                 let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
+                // A plan's status is told only to a query its owner signed.
+                if let Some(seed) = &seed {
+                    safety::poll_legacy_status(&self.state, seed, p.endpoint());
+                }
                 cancellable::refresh(
                     &self.state,
                     &self.paths,

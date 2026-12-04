@@ -34,7 +34,9 @@
 
 //! The estate seal, beside Legacy and Shamir: the owner splits their inheritance key into
 //! `K`-of-`N` cards for people they trust, and an heir brings `K` cards together to claim through
-//! the owner's Legacy plan once the network allows it.
+//! the owner's Legacy plan once the network has made it final. The network begins the claim and
+//! makes the plan final by itself, and tells nobody but the owner how a plan stands before
+//! then, so the heir sees only "not final yet" or "final".
 
 use egui::{RichText, Ui};
 use xcr_cli::cancellable::time_left_label;
@@ -343,6 +345,10 @@ fn hand_over(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st:
     });
 }
 
+/// Where the estate stands, and whether the heirs can claim now. The network tells the heirs
+/// only whether the plan is final ([`EstateStage::NotFinalized`] or
+/// [`EstateStage::Finalized`]); the other stages are the owner's own view of their plan and say
+/// what the network does next by itself.
 fn stage_text(stage: EstateStage) -> (String, bool) {
     match stage {
         EstateStage::NoPlan => (
@@ -351,33 +357,41 @@ fn stage_text(stage: EstateStage) -> (String, bool) {
             ),
             false,
         ),
+        EstateStage::NotFinalized => (
+            String::from(
+                "The owner's plan isn't final yet, or there is none. While the owner may be alive, the network tells nobody else more. If they have died, the network begins the claim once they have been inactive for their plan's full period and makes the plan final after a grace period, when they could still stop it. Check again later.",
+            ),
+            false,
+        ),
         EstateStage::OwnerActive { epochs_left } => (
             format!(
-                "The owner has been active recently. A claim can begin in {} if they stay inactive.",
+                "The owner has been active recently. If they stay inactive, the network begins a claim in {}.",
                 time_left_label(epochs_secs(epochs_left))
             ),
             false,
         ),
         EstateStage::ClaimCanBegin => (
             String::from(
-                "The owner has been inactive for their plan's full period. A claim can begin now.",
+                "The owner has been inactive for their plan's full period. The network begins the claim within a minute.",
             ),
-            true,
+            false,
         ),
         EstateStage::InGrace { epochs_left } => (
             format!(
-                "A claim has begun. The owner can still stop it for {}; after that it can be paid out.",
+                "A claim has begun. The owner can still stop it for {}; after that the network makes the plan final.",
                 time_left_label(epochs_secs(epochs_left))
             ),
             false,
         ),
         EstateStage::CanFinalize => (
-            String::from("The grace period has passed. The estate can be paid out now."),
-            true,
+            String::from(
+                "The grace period has passed. The network makes the plan final within a minute. Check again then.",
+            ),
+            false,
         ),
         EstateStage::Finalized { .. } => (
             String::from(
-                "The plan is final. Anything still in the owner's private funds can be paid out.",
+                "The plan is final, and the network has paid out the owner's public balance to the people in it. Anything still in their private funds can be paid out now.",
             ),
             true,
         ),
@@ -479,7 +493,7 @@ fn heir_card(
                         && widgets::primary(ui, pal, "Review the claim", snap.busy.is_none())
                             .clicked()
                     {
-                        review = Some(claim_review(stage));
+                        review = Some(claim_review());
                     }
                 }
             }
@@ -497,25 +511,21 @@ fn heir_card(
     review
 }
 
-fn claim_review(stage: EstateStage) -> Review {
-    let r = Review::new(
+/// The claim is offered only once the plan is final: the network paid the public balance out
+/// then, so what the heirs sign for is the private funds.
+fn claim_review() -> Review {
+    Review::new(
         "You're claiming an estate",
         "Claim",
         cmd(EstateCommand::Claim),
-    );
-    match stage {
-        EstateStage::ClaimCanBegin => r
-            .summary("The claim begins. Nothing is paid out yet.")
-            .detail("The owner's grace period starts now: if they are alive, they can stop it.")
-            .line("Paid to", "Nobody yet")
-            .warn("Only start a claim when you know the owner has died. Starting one tells their wallet."),
-        _ => r
-            .summary("The estate is paid out to the people in the owner's Legacy plan.")
-            .detail("Their public balance goes first, then their private funds.")
-            .line("Paid to", "The people in the owner's plan")
-            .line("Network fees", "Paid from the estate")
-            .warn("This can't be undone. You receive something only if the owner named you in their plan."),
-    }
+    )
+    .summary(
+        "What is left in the owner's private funds is paid out to the people in their Legacy plan.",
+    )
+    .detail("The network already paid out their public balance when the plan became final.")
+    .line("Paid to", "The people in the owner's plan")
+    .line("Network fees", "Paid from the estate")
+    .warn("This can't be undone. You receive something only if the owner named you in their plan.")
 }
 
 impl State {

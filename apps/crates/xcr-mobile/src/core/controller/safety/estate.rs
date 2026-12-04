@@ -33,8 +33,12 @@
 // ============================================================================================== //
 
 //! The estate seal (`xcr_cli::estate_seal`): the owner's inheritance kit split into `K`-of-`N`
-//! cards for the people they trust, and the heirs' side, who bring `K` cards together after the
-//! owner's inactivity period and claim through the owner's Legacy Split plan.
+//! cards for the people they trust, and the heirs' side, who bring `K` cards together and claim
+//! through the owner's Legacy Split plan. The network itself begins a claim once the owner has
+//! been inactive for the plan's period and makes the plan final once the grace period has
+//! passed, at its epoch seals, paying out the owner's public balance then; until the plan is
+//! final it tells nobody but the owner how it stands. The heirs' claim pays out what is left in
+//! the owner's private funds, once the plan is final.
 //!
 //! Neither side keeps a card on disk. The owner's cards live in the snapshot only while the
 //! screen that hands them over is open ([`EstateCommand::Forget`]); the heir's cards only until
@@ -47,7 +51,6 @@ use xcr_cli::estate_seal::{
     split_estate_seal_with_seed,
 };
 use xcr_crypto::{domain_hash, os_random_32};
-use xcr_net::NodeRpcResponse;
 use xcr_sdk::estate_seal::{EstateCard, EstateSealError, read_estate_cards};
 use xcr_types::Address;
 
@@ -66,7 +69,7 @@ pub enum EstateCommand {
     AddCards(String),
     /// Heir: asks the network where the estate stands.
     Stage,
-    /// Heir: takes the claim as far as the network allows today.
+    /// Heir: once the owner's plan is final, pays out what is left in their private funds.
     Claim,
     /// Forgets every card on both sides.
     Forget,
@@ -197,13 +200,6 @@ pub fn card_error(e: &EstateSealError) -> String {
 /// How long `epochs` of the network's one-minute epochs is, in seconds.
 pub fn epochs_secs(epochs: u64) -> u64 {
     epochs.saturating_mul(86_400 / EPOCHS_PER_DAY)
-}
-
-fn accepted(r: &Option<NodeRpcResponse>) -> bool {
-    matches!(
-        r,
-        Some(NodeRpcResponse::ContractReceipt { accepted: true, .. })
-    )
 }
 
 impl Worker {
@@ -354,16 +350,14 @@ impl Worker {
                         "{} was paid out from the estate's private funds to the people in the owner's plan.",
                         read(&self.state).show(swept)
                     )
-                } else if accepted(&r.finalize) {
+                } else if matches!(r.stage_after, EstateStage::Finalized { .. }) {
                     String::from(
-                        "The plan is final: its public balance was paid out to the people in it. No private funds were left to pay out.",
-                    )
-                } else if accepted(&r.begin_claim) {
-                    String::from(
-                        "The claim has begun. The owner can still stop it during their grace period; come back when it has passed.",
+                        "The plan is final and the network has paid out its public balance. No private funds were left to pay out.",
                     )
                 } else {
-                    String::from("Nothing could be done today. See where the estate stands.")
+                    String::from(
+                        "Nothing was paid out: the owner's plan isn't final yet. The network makes it final by itself; check again later.",
+                    )
                 };
                 mutate(&self.state, |st| {
                     st.estate.stage = Some(r.stage_after);

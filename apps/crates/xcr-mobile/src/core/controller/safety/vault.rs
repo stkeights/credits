@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use xcr_cli::guardian::{GuardianAction, GuardianStatus};
 use xcr_cli::payments::PaymentsCtx;
 use xcr_cli::vault_and_legacy_cli::{
-    fetch_legacy_owner_status, fetch_vault_state, vault_deposit_with_seed,
+    fetch_legacy_owner_status_with_seed, fetch_vault_state, vault_deposit_with_seed,
     vault_emergency_cancel_with_seed, vault_queue_withdrawal_with_seed,
 };
 use xcr_net::VaultInfoWire;
@@ -125,9 +125,11 @@ pub(crate) fn record_paid_out(book: &mut PocketBook, seed: &[u8; 32], w: &Pendin
     );
 }
 
-/// Background poller hook: queries metadata-only `LegacyOwnerStatusWire` for `owner`.
-pub(crate) fn poll_legacy_status(state: &Shared, owner: Address, node: SocketAddr) {
-    if let Ok(status) = fetch_legacy_owner_status(&owner, node) {
+/// Background poller hook: queries the metadata-only `LegacyOwnerStatusWire` of the wallet of
+/// `seed`, with a query the owner signs (a node tells nobody else whether a plan exists).
+pub(crate) fn poll_legacy_status(state: &Shared, seed: &[u8; 32], node: SocketAddr) {
+    let owner = xcr_sdk::pocket_keypair(seed).address();
+    if let Ok(status) = fetch_legacy_owner_status_with_seed(seed, node) {
         mutate(state, |st| {
             if st.address == owner {
                 st.legacy.status = status;
@@ -145,7 +147,7 @@ impl Worker {
         let vault_opt = fetch_vault_state(node, &owner)
             .ok()
             .map(|w| vault_state_from_wire(&w));
-        let legacy_opt = fetch_legacy_owner_status(&owner, node).ok();
+        let legacy_opt = fetch_legacy_owner_status_with_seed(seed, node).ok();
         mutate(&self.state, |st| {
             if st.address != owner {
                 return;

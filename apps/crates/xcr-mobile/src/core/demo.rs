@@ -883,9 +883,8 @@ fn demo_estate(owner: Address) -> crate::core::controller::safety::estate::Estat
             owner,
             letter: "The papers are in the blue folder. Call Mr Hale first.".into(),
         }),
-        stage: Some(xcr_cli::estate_seal::EstateStage::InGrace {
-            epochs_left: 3 * 1_440,
-        }),
+        // What an heir sees before the plan is final: the network tells them no more.
+        stage: Some(xcr_cli::estate_seal::EstateStage::NotFinalized),
         ..EstateView::default()
     }
 }
