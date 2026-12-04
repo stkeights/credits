@@ -38,6 +38,7 @@ use xcr_sdk::Recipient;
 use xcr_types::{Amount, Hash32};
 
 use super::home_node::HomeNodeCommand;
+use super::tills::TillsCommand;
 use super::{
     cancellable, cash_links, group_tabs, metered, milestones, presigned_later, safety, together,
     trade_keys,
@@ -202,6 +203,9 @@ pub enum Command {
     /// Receipts, travel-rule details, refunds and reserves checks (`xcr_cli::merchant`).
     /// Money-moving actions come here only after a review.
     Merchant(xcr_cli::merchant::MerchantAction),
+    /// Tills: this device's name and number, and refunds from a till. A refund comes here
+    /// only after a review.
+    Tills(TillsCommand),
 
     /// Held payments, group pledges, burn receipts and polls.
     Together(together::TogetherCommand),

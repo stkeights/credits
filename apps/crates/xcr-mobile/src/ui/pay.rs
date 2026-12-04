@@ -167,7 +167,7 @@ pub fn show(
                     Route::Merchant,
                     Icon::Receipt,
                     "Merchant tools",
-                    "Receipts, refunds and exchange reserves",
+                    "Tills, receipts, refunds and exchange reserves",
                 ),
             ] {
                 if widgets::list_row(

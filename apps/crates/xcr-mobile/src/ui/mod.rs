@@ -75,6 +75,8 @@ mod sheet;
 mod shell;
 mod tax;
 mod theme;
+/// Tills: labelled requests, payments in and refunds, inside the merchant tools.
+mod tills;
 mod together;
 mod trade;
 mod wallet_move;

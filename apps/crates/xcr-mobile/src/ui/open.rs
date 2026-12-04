@@ -118,6 +118,13 @@ impl MobileApp {
         }
     }
 
+    /// Opens a till's refund form for the newest payment in, e.g. for screenshots.
+    pub fn open_till_refund(&mut self) {
+        self.open_merchant(MerchantScreen::Tills);
+        let newest = self.ctrl.snapshot().tills.paid_in.first().cloned();
+        self.merchant.tills.open_refund(newest);
+    }
+
     /// Opens Cash links on one of its parts, e.g. for screenshots.
     pub fn open_cash_links(&mut self, part: payments::CashMode) {
         self.open_payments(payments::Section::CashLinks);

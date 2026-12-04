@@ -61,11 +61,14 @@ pub enum Section {
     Pay,
     Receipts,
     Reserves,
+    /// Labelled requests, payments in and refunds from a till (`super::tills`).
+    Tills,
 }
 
 const SECTIONS: &[(Section, &str)] = &[
     (Section::Pay, "Pay"),
     (Section::Receipts, "Receipts"),
+    (Section::Tills, "Tills"),
     (Section::Reserves, "Reserves"),
 ];
 
@@ -76,6 +79,7 @@ pub enum PasteField {
     Receipt,
     ReservesSource,
     ReservesEntry,
+    TillRefundTo,
 }
 
 #[derive(Default)]
@@ -100,6 +104,7 @@ pub struct State {
     reserves_customer_id: String,
     reserves_balance: String,
     pub(super) paste: Option<PasteField>,
+    pub(super) tills: super::tills::State,
 }
 
 impl State {
@@ -131,6 +136,7 @@ impl State {
             PasteField::Receipt => self.accept_code = t,
             PasteField::ReservesSource => self.reserves_source = t,
             PasteField::ReservesEntry => self.reserves_entry = t,
+            PasteField::TillRefundTo => self.tills.deliver_paste(&t),
         }
     }
 }
@@ -171,8 +177,15 @@ pub fn show(
             Section::Pay => review = pay(ui, pal, snap, ctrl, st),
             Section::Receipts => review = receipts(ui, pal, snap, ctrl, st),
             Section::Reserves => reserves(ui, pal, snap, ctrl, st),
+            Section::Tills => review = super::tills::show(ui, pal, snap, ctrl, &mut st.tills),
         }
     });
+    if std::mem::take(&mut st.tills.paste) {
+        st.paste = Some(PasteField::TillRefundTo);
+    }
+    if std::mem::take(&mut st.tills.go_receipts) {
+        st.section = Section::Receipts;
+    }
     review
 }
 
@@ -334,8 +347,8 @@ fn pay(
             },
         )
         .line("Network", snap.network.label());
-        if !i.invoice.is_empty() {
-            r = r.line("Invoice", i.invoice.clone());
+        if let Some(l) = crate::core::tills::label_of(Some(&i.invoice)) {
+            r = r.line("Invoice", l);
         }
         if let Some(d) = &details {
             r = r.line("Your details", d.originator.display_name()).warn(
@@ -479,10 +492,11 @@ fn receipt_row(
     pal.well().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
+            // The invoice reference came from the customer's payment link: untrusted text.
             RichText::new(format!(
                 "{}  {}",
                 snap.show(r.amount),
-                if r.invoice.is_empty() { "" } else { &r.invoice }
+                crate::core::tills::label_of(Some(&r.invoice)).unwrap_or_default()
             ))
             .size(BODY)
             .strong()

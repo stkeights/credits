@@ -70,6 +70,7 @@ impl Worker {
             Command::ConfirmWalletMove => Some("Moving your money…"),
             Command::Payments(a) => a.busy_label(),
             Command::Merchant(a) => a.busy_label(),
+            Command::Tills(c) => c.busy_label(),
             Command::Together(c) => c.busy_label(),
             Command::GroupTabs(c) => c.busy_label(),
             Command::Milestones(c) => c.busy_label(),
@@ -127,7 +128,9 @@ impl Worker {
             Command::Notify { text, ok } => mutate(&self.state, |st| toast(st, text, ok)),
 
             // Sending (`send.rs`).
-            Command::Send { to, amount, memo } => self.send_xcr(&to, amount, &memo),
+            Command::Send { to, amount, memo } => {
+                self.send_xcr(&to, amount, &memo);
+            }
             Command::SendAsset {
                 asset_id,
                 ticker,
@@ -234,6 +237,7 @@ impl Worker {
             Command::Ownership(c) => self.handle_ownership(c),
             Command::Payments(action) => self.payments(action),
             Command::Merchant(action) => self.merchant(action),
+            Command::Tills(c) => self.handle_tills(c),
             Command::Together(c) => self.handle_together(c),
             Command::GroupTabs(c) => self.handle_group_tabs(c),
             Command::Milestones(c) => self.handle_milestones(c),

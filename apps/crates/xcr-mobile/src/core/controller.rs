@@ -87,6 +87,8 @@ pub mod presigned_later;
 pub mod safety;
 /// The tax report: a year's payments with prices, cost and gains, worked out on the phone.
 pub mod tax;
+/// Tills: this device's name and number, and refunds from a till.
+pub mod tills;
 /// Held payments, group pledges, burn receipts and polls (the Together screen).
 pub mod together;
 /// Trading keys: orders for one token inside an owner-set price band.

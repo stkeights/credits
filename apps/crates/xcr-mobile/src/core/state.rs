@@ -173,6 +173,8 @@ pub struct Snapshot {
     pub payments: xcr_cli::payments::PaymentsView,
     /// Receipts, refunds and reserves checks.
     pub merchant: xcr_cli::merchant::MerchantView,
+    /// Tills: this device's name and number, and the payments that came in.
+    pub tills: super::tills::TillsView,
     /// The Together screen: held payments, group pledges, burn receipts and polls.
     pub together: xcr_cli::community::CommunitySnapshot,
     /// Together, "Split": groups that share costs, their balances and codes to pass on.
@@ -253,6 +255,7 @@ impl Default for Snapshot {
             activity: VecDeque::new(),
             payments: Default::default(),
             merchant: Default::default(),
+            tills: Default::default(),
             together: Default::default(),
             group_tabs: Default::default(),
             milestones: Default::default(),

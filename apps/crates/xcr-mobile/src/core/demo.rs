@@ -50,6 +50,7 @@ use super::state::{Activity, Appearance, Snapshot};
 
 /// The tax report.
 mod tax;
+mod tills;
 /// A group splitting costs and pledges paid in stages.
 mod together_more;
 
@@ -310,6 +311,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         shield: demo_shield(me, &seed),
         estate: demo_estate(other),
         sos: demo_sos(other),
+        tills: tills::demo_tills(me),
         ..Snapshot::default()
     }
 }

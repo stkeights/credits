@@ -54,27 +54,41 @@ impl Worker {
 
     /// Sends XCR through `cli_send_to_recipient_with_seed`, which never falls back to a
     /// hashed, unspendable address (see `xcr_sdk::recipient`), behind the scam shield: a
-    /// payment the shield wants cancellable leaves with a cancel window instead.
-    pub(super) fn send_xcr(&self, to: &Recipient, amount: Amount, memo: &str) {
-        let Some(seed) = self.seed() else { return };
+    /// payment the shield wants cancellable leaves with a cancel window instead. `true` once
+    /// it has left (with or without a cancel window).
+    pub(super) fn send_xcr(&self, to: &Recipient, amount: Amount, memo: &str) -> bool {
+        let Some(seed) = self.seed() else {
+            return false;
+        };
         if !self.spendable_check(amount.saturating_add(fee())) {
-            return;
+            return false;
         }
         let shown = read(&self.state).show(amount);
         match send_with_shield(&seed, to, amount, fee(), memo, now_secs(), self.endpoint()) {
-            Ok(GuardedSend::Shielded(o)) => self.shield_sent(&seed, to.as_str(), &o),
+            Ok(GuardedSend::Shielded(o)) => {
+                self.shield_sent(&seed, to.as_str(), &o);
+                true
+            }
             Ok(GuardedSend::Sent(SafeSendOutcome::Private { .. })) => {
                 self.record_sent(&seed, to, amount, memo);
                 self.remember_paid(&seed, to.as_str());
                 self.ok(format!("Sent {shown} privately to {}", short(to.as_str())));
+                true
             }
             Ok(GuardedSend::Sent(SafeSendOutcome::FreeTransfer { .. })) => {
                 self.record_sent(&seed, to, amount, memo);
                 self.remember_paid(&seed, to.as_str());
                 self.ok(format!("Sent {shown} to {}", short(to.as_str())));
+                true
             }
-            Err(SafeSendError::Network(e)) => self.fail(network_error(&e)),
-            Err(SafeSendError::Rejected(m)) => self.fail(m),
+            Err(SafeSendError::Network(e)) => {
+                self.fail(network_error(&e));
+                false
+            }
+            Err(SafeSendError::Rejected(m)) => {
+                self.fail(m);
+                false
+            }
         }
     }
 

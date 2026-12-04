@@ -164,6 +164,8 @@ const DEEPER: &[(&str, Setup)] = &[
     ("merchant-reserves", |a| {
         a.open_merchant(MerchantScreen::Reserves)
     }),
+    ("merchant-tills", |a| a.open_merchant(MerchantScreen::Tills)),
+    ("merchant-till-refund", |a| a.open_till_refund()),
     ("connectivity", |a| a.open(Route::Connectivity)),
     ("settings", |a| a.open(Route::Settings)),
     ("settings-your-computer", |a| a.open_home_node()),
