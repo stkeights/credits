@@ -23,13 +23,10 @@ version = 2
 yanked = "deny"
 # Each entry needs the advisory id and why it doesn't reach this app. An ignored advisory is a
 # decision someone has to revisit: remove the entry as soon as the fixed version can be used.
-# None of these can be fixed from this repository; each is held back by a dependency of
-# eframe 0.31 or of xcr-multichain (xcr-org/xcr-ui).
+# Neither can be fixed from this repository; both are held back by a dependency of eframe 0.31.
 ignore = [
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.30 is used only by zbus-lockstep's macros, which parse the D-Bus interface files shipped inside the atspi crates while compiling (Linux accessibility, via eframe 0.31); the app never parses XML from anyone. Goes away with an eframe/accesskit release whose atspi uses quick-xml >= 0.41." },
     { id = "RUSTSEC-2026-0195", reason = "Same quick-xml 0.30, same compile-time-only use as RUSTSEC-2026-0194." },
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 comes from k256 0.13 in xcr-multichain (secp256k1 keys for the other-chain wallets). The fix is crypto-bigint 0.7.6, which needs k256 0.14 in xcr-org/xcr-ui; nothing in this repository can select it. The leak needs an attacker timing this process on the user's own machine." },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via ed25519-dalek 2 in xcr-multichain) picks the faulty AVX-512 backend only when built with a nightly compiler; CI and releases build with stable. The fix is curve25519-dalek 5.1, which needs ed25519-dalek 3 in xcr-org/xcr-ui." },
 ]
 
 [bans]
