@@ -162,3 +162,50 @@ fn the_backup_screen_offers_the_plate_instead() {
     tap(&mut h, "Use a metal plate instead");
     assert_eq!(h.state().route(), Some(Route::Plate));
 }
+
+#[test]
+fn the_tax_report_is_three_taps_from_you_and_two_from_activity() {
+    // Tap 1: You. Tap 2: Advanced. Tap 3: Tax report.
+    let mut h = harness(|a| a.set_tab(Tab::You));
+    tap(&mut h, "Advanced");
+    tap(&mut h, "Tax report");
+    assert_eq!(h.state().route(), Some(Route::TaxReport));
+    // From all activity, one tap.
+    let mut h = harness(|a| a.open(Route::Activity));
+    tap(&mut h, "Tax report");
+    assert_eq!(h.state().route(), Some(Route::TaxReport));
+    let snap = h.state().ctrl.snapshot();
+    h.state_mut().go_back(&snap);
+    assert_eq!(h.state().route(), Some(Route::Activity));
+}
+
+#[test]
+fn the_tax_report_says_it_is_not_advice_and_what_still_needs_a_price() {
+    let mut h = harness(|a| a.open_tax_report());
+    let says = |h: &Harness<'static, MobileApp>, text: &str| {
+        h.query_all_by_label_contains(text).next().is_some()
+    };
+    assert!(says(&h, "not tax advice"));
+    assert!(says(&h, "Tax rules differ by country"));
+    assert!(says(&h, "First in, first out"));
+    assert!(says(&h, "Average cost"));
+    // The demo has one payment this year and one from last year without a price.
+    assert!(says(&h, "Needs a price (2)"));
+    assert!(says(&h, "2 payments still need a price"));
+    assert!(says(&h, "entered by you"));
+    assert!(says(&h, "Copy as spreadsheet (CSV)"));
+    // Opening a payment without a price asks for one, and the button says what is missing.
+    h.query_all_by(|n| {
+        n.label()
+            .is_some_and(|l| l.starts_with("Received, ") && l.contains("No price yet"))
+    })
+    .next()
+    .expect("a payment without a price")
+    .click();
+    h.run_steps(2);
+    assert!(says(&h, "Price per XCR in USD"));
+    assert!(says(&h, "Enter a price"));
+    // Copying works without the wallet: the spreadsheet is built from the report on screen.
+    tap(&mut h, "Copy as spreadsheet (CSV)");
+    assert!(says(&h, "keep it somewhere private"));
+}

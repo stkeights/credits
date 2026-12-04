@@ -180,12 +180,15 @@ impl MobileApp {
                 self.set_tab(t);
             }
             Go::Push(r) => {
-                if r.tab() != self.tab {
+                if r.tab() != self.tab && !r.over_any_tab() {
                     self.tab = r.tab();
                     self.stack.clear();
                 }
                 if self.route() != Some(r) {
                     self.stack.push(r);
+                }
+                if r == Route::TaxReport {
+                    self.tax.reopen();
                 }
             }
             Go::Send => self.open_send(),
@@ -325,6 +328,7 @@ impl MobileApp {
             },
             Some(Route::Activity) => {
                 home::activity(ui, pal, snap, usize::MAX, nav);
+                settings::tax_report_row(ui, pal, nav);
                 None
             }
             Some(Route::Backup) => {
@@ -388,7 +392,11 @@ impl MobileApp {
                 None
             }
             Some(Route::Advanced) => {
-                settings::advanced(ui, pal, snap, ctrl, &mut self.settings);
+                settings::advanced(ui, pal, snap, ctrl, &mut self.settings, nav);
+                None
+            }
+            Some(Route::TaxReport) => {
+                super::tax::show(ui, pal, snap, ctrl, &mut self.tax);
                 None
             }
         }
@@ -414,6 +422,7 @@ impl MobileApp {
             Route::Offline => "Offline",
             Route::Merchant => "Merchant tools",
             Route::OtherAssets => "Other assets",
+            Route::TaxReport => "Tax report",
         }
     }
 }

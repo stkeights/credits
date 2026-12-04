@@ -137,6 +137,7 @@ const DEEPER: &[(&str, Setup)] = &[
         a.open_ownership_proof("ExampleX withdrawal 4f1c")
     }),
     ("licences", |a| a.open_licences()),
+    ("tax-report", |a| a.open_tax_report()),
     ("trade-bundle", |a| a.open_trade(TradeScreen::Bundle)),
     ("coins", |a| a.open_trade(TradeScreen::CoinOffers)),
     ("coins-make", |a| a.open_trade(TradeScreen::MakeCoinOffer)),

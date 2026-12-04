@@ -161,6 +161,12 @@ impl MobileApp {
         self.settings.open_proof(challenge);
     }
 
+    /// Opens the tax report for this year, e.g. for screenshots.
+    pub fn open_tax_report(&mut self) {
+        self.open(Route::TaxReport);
+        self.tax.reopen();
+    }
+
     /// Opens "Open-source licences", e.g. for screenshots.
     pub fn open_licences(&mut self) {
         self.open(Route::Licences);

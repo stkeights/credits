@@ -16,6 +16,8 @@ use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use super::market::{MarketAsset, MarketSnapshot, OrderRow, PoolView};
 use super::state::{Activity, Appearance, Snapshot};
 
+/// The tax report.
+mod tax;
 /// A group splitting costs and pledges paid in stages.
 mod together_more;
 
@@ -267,6 +269,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         cash_links: demo_cash_links(me),
         metered: demo_metered(me),
         trade_keys: demo_trade_keys(me),
+        tax: tax::demo_tax(me, super::net::Network::Testnet),
         shield: demo_shield(me, &seed),
         estate: demo_estate(other),
         sos: demo_sos(other),

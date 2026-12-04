@@ -39,6 +39,7 @@ mod send;
 mod settings;
 mod sheet;
 mod shell;
+mod tax;
 mod theme;
 mod together;
 mod trade;
@@ -96,6 +97,7 @@ pub struct MobileApp {
     safety: safety::State,
     cancellable: cancellable::State,
     external: external::State,
+    tax: tax::State,
     /// The last toast seen, so each one gives one haptic.
     toast_seen: Option<Instant>,
     haptic: Option<Haptic>,
@@ -132,6 +134,7 @@ impl MobileApp {
             safety: Default::default(),
             cancellable: Default::default(),
             external: Default::default(),
+            tax: Default::default(),
             toast_seen: None,
             haptic: None,
         }

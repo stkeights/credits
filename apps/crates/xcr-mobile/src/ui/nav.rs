@@ -98,6 +98,8 @@ pub enum Route {
     OtherAssets,
     /// Everything on Home that needs the person, most urgent first ("See all").
     NeedsYou,
+    /// A year's payments with prices, cost and gains, and the spreadsheet of them.
+    TaxReport,
 }
 
 impl Route {
@@ -108,6 +110,14 @@ impl Route {
             Route::Payments | Route::Handle | Route::Offline | Route::Merchant => Tab::Pay,
             _ => Tab::You,
         }
+    }
+}
+
+impl Route {
+    /// Opened from more than one tab (the tax report: from You and from Activity), so it opens
+    /// over the tab in use and Back returns to where the person came from.
+    pub(super) fn over_any_tab(self) -> bool {
+        matches!(self, Route::TaxReport)
     }
 }
 
