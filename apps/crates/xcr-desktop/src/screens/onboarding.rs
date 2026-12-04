@@ -21,6 +21,8 @@ pub struct OnboardingUi {
     gift_code: String,
     copied_card: bool,
     unlock_password: String,
+    /// The check of the written words, once the person says they saved them.
+    check: super::phrase_check::PhraseCheck,
 }
 
 impl Default for OnboardingUi {
@@ -35,6 +37,7 @@ impl Default for OnboardingUi {
             gift_code: String::new(),
             copied_card: false,
             unlock_password: String::new(),
+            check: Default::default(),
         }
     }
 }
@@ -194,6 +197,10 @@ fn create(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
 fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
     let th = cx.th;
     let pal = th.pal;
+    if st.check.active() {
+        check_copy(ui, cx, st);
+        return;
+    }
     ui.label(
         TextRole::Title2
             .text("Save your recovery phrase")
@@ -224,7 +231,7 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
                     &th,
                     Tone::Success,
                     Icon::Check,
-                    "Copied recovery card — paste onto offline storage or print, then clear your clipboard.",
+                    "Copied the recovery card. Paste it into offline storage or print it, then clear your clipboard.",
                 );
             }
         }
@@ -235,13 +242,59 @@ fn phrase(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
         }
     }
     ui.add_space(space::LG);
+    let words = cx.host.secrets.recovery_words().map(|(w, _)| w);
+    // Saying the words are saved starts a short check of the written copy; only a finished
+    // check is recorded, never the click alone (`backend/phrase_check.rs`).
     if Button::primary("I've saved my words")
+        .blocked(words.is_none().then_some("Your words aren't ready yet"))
         .full_width()
         .show(ui, &th)
         .clicked()
+        && let Some(words) = &words
     {
-        st.step = 3;
+        let list: Vec<&str> = words.split_whitespace().collect();
+        st.check.start(&list, super::phrase_check::random_index);
     }
+}
+
+/// Three of the words, each picked from four, with the words hidden: recognition, not recall
+/// (WCAG 2.2, 3.3.8). Checking later is a calm choice, not a failure: the checkup shows "Not
+/// yet" until it is done on Security and recovery.
+fn check_copy(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OnboardingUi) {
+    let th = cx.th;
+    ui.label(
+        TextRole::Title2
+            .text("Check your written copy")
+            .color(th.pal.text),
+    );
+    kit::para(
+        ui,
+        &th,
+        "With your copy beside you, pick each word it asks for. This makes sure the paper can restore this wallet.",
+    );
+    ui.add_space(space::MD);
+    let Some((words, _)) = cx.host.secrets.recovery_words() else {
+        st.check.scrub();
+        return;
+    };
+    let list: Vec<&str> = words.split_whitespace().collect();
+    if super::phrase_check::ask(ui, cx, &mut st.check, &list) {
+        st.step = 3;
+        return;
+    }
+    ui.add_space(space::LG);
+    kit::button_row(ui, |ui| {
+        if kit::tertiary(ui, &th, "Show the words again").clicked() {
+            st.check.scrub();
+        }
+        if kit::tertiary(ui, &th, "Check it later")
+            .on_hover_text("Any time on Security and recovery, Checkup.")
+            .clicked()
+        {
+            st.check.scrub();
+            st.step = 3;
+        }
+    });
 }
 
 /// The 24 words, numbered, in four columns.
@@ -402,5 +455,137 @@ mod tests {
             h.get_by_role(egui::accesskit::Role::PasswordInput)
                 .is_focused()
         );
+    }
+
+    /// A wallet's 24 words, for the phrase step.
+    struct Words;
+
+    const WORDS: [&str; 24] = [
+        "apple", "brave", "cloud", "dance", "eagle", "flame", "grape", "house", "ivory", "jolly",
+        "koala", "lemon", "mango", "noble", "ocean", "piano", "quilt", "river", "solar", "tiger",
+        "urban", "vivid", "whale", "zebra",
+    ];
+
+    impl crate::shell::Secrets for Words {
+        fn recovery_words(&self) -> Option<(String, String)> {
+            Some((WORDS.join(" "), String::new()))
+        }
+
+        fn prove_ownership(&self, _challenge: &str) -> Option<Result<String, String>> {
+            None
+        }
+    }
+
+    struct Phrase {
+        ui: OnboardingUi,
+        snap: crate::backend::UiSnapshot,
+        tx: std::sync::mpsc::Sender<UserCommand>,
+        ready: bool,
+    }
+
+    /// The phrase step of a new wallet, and what it sends.
+    fn phrase_step() -> (
+        Harness<'static, Phrase>,
+        std::sync::mpsc::Receiver<UserCommand>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = Harness::builder()
+            .with_size(Vec2::new(900.0, 1000.0))
+            .build_state(
+                |ctx, s: &mut Phrase| {
+                    if !s.ready {
+                        crate::theme_qr::install_fonts(ctx);
+                        s.ready = true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let host = crate::shell::Host {
+                        cmd_tx: &s.tx,
+                        app_dir: std::path::Path::new("."),
+                        secrets: &Words,
+                    };
+                    let mut cx = Cx {
+                        th: kit::theme(&Palette::light()),
+                        snap: &s.snap,
+                        host: &host,
+                        go: None,
+                        ask_update: false,
+                    };
+                    egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut cx, &mut s.ui));
+                },
+                Phrase {
+                    ui: OnboardingUi {
+                        step: 2,
+                        ..OnboardingUi::default()
+                    },
+                    snap: crate::backend::UiSnapshot {
+                        initialized: true,
+                        ..Default::default()
+                    },
+                    tx,
+                    ready: false,
+                },
+            );
+        (h, rx)
+    }
+
+    fn checked(rx: &std::sync::mpsc::Receiver<UserCommand>) -> bool {
+        rx.try_iter()
+            .any(|c| matches!(c, UserCommand::ConfirmPhraseChecked))
+    }
+
+    #[test]
+    fn saved_words_are_recorded_only_after_the_three_word_check() {
+        let (mut h, rx) = phrase_step();
+        h.run();
+        assert!(
+            h.query_by_label("tiger").is_some(),
+            "the words are shown first"
+        );
+        h.get_by_label("I've saved my words").click();
+        h.run();
+        assert!(!checked(&rx), "the click alone records nothing");
+        assert_eq!(h.state().ui.step, 2);
+        assert!(
+            h.query_all_by_label_contains("which is word")
+                .next()
+                .is_some(),
+            "a check follows"
+        );
+        // The words are hidden while it asks: only the four choices are on screen.
+        let on_screen = WORDS
+            .iter()
+            .filter(|w| h.query_by_label(w).is_some())
+            .count();
+        assert_eq!(on_screen, 4, "only the choices show");
+        for _ in 0..3 {
+            let q = h
+                .query_all_by_label_contains("which is word")
+                .next()
+                .and_then(|n| n.label().or_else(|| n.value()))
+                .expect("a question");
+            let n: usize = q
+                .split("which is word ")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|d| d.parse().ok())
+                .expect("a word number");
+            h.get_by_label(WORDS[n - 1]).click();
+            h.run();
+        }
+        assert!(checked(&rx), "a finished check is recorded");
+        assert_eq!(h.state().ui.step, 3, "and setup moves on");
+    }
+
+    #[test]
+    fn checking_later_moves_on_without_recording_it() {
+        let (mut h, rx) = phrase_step();
+        h.run();
+        h.get_by_label("I've saved my words").click();
+        h.run();
+        h.get_by_label("Check it later").click();
+        h.run();
+        assert_eq!(h.state().ui.step, 3);
+        assert!(!checked(&rx), "nothing is recorded for a check not done");
     }
 }

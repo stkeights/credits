@@ -3,9 +3,11 @@
 //! Whether the person checked their written copy of the recovery phrase against the wallet, as
 //! the security checkup and Home show it.
 //!
-//! The check itself is on Security and recovery (`screens/phrase_check.rs`): the person picks
-//! each asked-for word from a few, by recognition rather than recall (WCAG 2.2, 3.3.8). Only
-//! the fact that it was done is kept, one small file per wallet in the data folder: no words,
+//! The check itself (`screens/phrase_check.rs`) follows "I've saved my words" at setup and is
+//! on Security and recovery any time after, which is where a wallet set up before it existed
+//! does it: the person picks each asked-for word from a few, by recognition rather than recall
+//! (WCAG 2.2, 3.3.8). It is recorded only once every word asked for was right, never on a
+//! click alone. Only the fact that it was done is kept, one small file per wallet in the data folder: no words,
 //! no positions. In the duress PIN's decoy the data folder is a throwaway one, so the decoy
 //! reads as a wallet whose phrase has not been checked yet, as any new wallet does.
 

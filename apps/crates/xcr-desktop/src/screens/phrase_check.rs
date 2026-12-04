@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Checking the written recovery phrase, on Security and recovery: the app asks for three of
-//! the 24 words by their number, and the person picks each one from four.
+//! Checking the written recovery phrase, after "I've saved my words" at setup and on Security
+//! and recovery: the app asks for three of the 24 words by their number, and the person picks
+//! each one from four.
 //!
 //! Why it works this way:
 //!
@@ -95,7 +96,8 @@ impl PhraseCheck {
     }
 }
 
-fn random_index() -> usize {
+/// A random index for [`PhraseCheck::start`], from the operating system.
+pub fn random_index() -> usize {
     let r = xcr_crypto::os_random_32();
     usize::from_le_bytes(r[..8].try_into().unwrap_or([0; 8]))
 }
@@ -132,9 +134,20 @@ pub fn show(ui: &mut egui::Ui, cx: &Cx, st: &mut PhraseCheck, words: Option<&str
         }
         return;
     }
+    ask(ui, cx, st, &list);
+    if kit::tertiary(ui, &th, "Stop checking").clicked() {
+        st.scrub();
+    }
+}
+
+/// The question now asked and its choices, while a check is active. `true` once the last
+/// word was right: the check is over and [`UserCommand::ConfirmPhraseChecked`] is sent, so
+/// only a finished check is ever recorded.
+pub fn ask(ui: &mut egui::Ui, cx: &Cx, st: &mut PhraseCheck, list: &[&str]) -> bool {
+    let th = cx.th;
     let Some((pos, choices)) = st.asked.get(st.step).cloned() else {
         st.scrub();
-        return;
+        return false;
     };
     kit::subheading(
         ui,
@@ -172,13 +185,12 @@ pub fn show(ui: &mut egui::Ui, cx: &Cx, st: &mut PhraseCheck, words: Option<&str
         );
     }
     if let Some(w) = picked
-        && st.pick(&list, &w) == Some(true)
+        && st.pick(list, &w) == Some(true)
     {
         cx.send(UserCommand::ConfirmPhraseChecked);
+        return true;
     }
-    if kit::tertiary(ui, &th, "Stop checking").clicked() {
-        st.scrub();
-    }
+    false
 }
 
 #[cfg(test)]
