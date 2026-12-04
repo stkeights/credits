@@ -4581,7 +4581,7 @@ source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803b
 
 [[package]]
 name = "xcr-mobile"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "arboard",
  "egui",
@@ -4605,7 +4605,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-multichain"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "ed25519-dalek",
  "hmac",
@@ -4698,7 +4698,7 @@ source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803b
 
 [[package]]
 name = "xcr-ui"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "eframe",
  "egui",
