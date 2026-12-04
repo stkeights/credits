@@ -448,3 +448,49 @@ fn the_poller_never_pairs_a_seed_with_another_wallets_folder() {
     );
     app.run(UserCommand::LockWallet);
 }
+
+#[test]
+fn a_decoy_takes_only_its_own_password_for_the_duress_pin_as_a_real_wallet_does() {
+    let _guards = guards_test_lock();
+    let app = App::with_duress_pin("own-password", &xcr_sdk::new_master_seed());
+    let set = |password: &str, pin: &str| {
+        app.run(UserCommand::Safety(SafetyCommand::SetDuressPin {
+            password: password.into(),
+            pin: pin.into(),
+            decoy_words: String::new(),
+        }));
+        app.toast()
+    };
+    let remove = |password: &str| {
+        app.run(UserCommand::Safety(SafetyCommand::RemoveDuressPin {
+            password: password.into(),
+        }));
+        app.toast()
+    };
+
+    // The real wallet refuses the other wallet's password (its duress PIN), and takes its own.
+    app.run(UserCommand::UnlockWallet {
+        password: PASSWORD.into(),
+    });
+    let refused = set(PIN, "731905");
+    assert_eq!(refused, xcr_sdk::DuressError::NotTheWallet.to_string());
+    assert_eq!(remove(PIN), refused);
+    app.run(UserCommand::LockWallet);
+
+    // The decoy refuses the other wallet's password (the real one) with the same words, and
+    // takes its own: the duress PIN that opened it.
+    app.run(UserCommand::UnlockWallet {
+        password: PIN.into(),
+    });
+    assert!(in_decoy(&app));
+    assert_eq!(set(PASSWORD, "731905"), refused);
+    assert_eq!(remove(PASSWORD), refused);
+    assert_eq!(set("not a password", "731905"), refused);
+    assert_eq!(set(PIN, "731905"), "Duress PIN is on.");
+    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_some());
+    assert_eq!(remove(PASSWORD), refused);
+    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_some());
+    assert_eq!(remove(PIN), "Duress PIN is off.");
+    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_none());
+    app.run(UserCommand::LockWallet);
+}
