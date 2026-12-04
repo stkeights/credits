@@ -9,7 +9,7 @@
 //! the app can export every external key in the format each chain's own wallets import.
 
 use k256::elliptic_curve::PrimeField;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::{NonZeroScalar, PublicKey, Scalar};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -130,7 +130,7 @@ impl ExtendedKey {
     /// The 65-byte uncompressed public key (`0x04 || X || Y`).
     pub fn public_key_uncompressed(&self) -> [u8; 65] {
         let nz = scalar(&self.key).expect("checked when derived");
-        let point = PublicKey::from_secret_scalar(&nz).to_encoded_point(false);
+        let point = PublicKey::from_secret_scalar(&nz).to_sec1_point(false);
         point.as_bytes().try_into().expect("65 bytes")
     }
 
@@ -163,7 +163,7 @@ fn scalar(key: &[u8; 32]) -> Option<NonZeroScalar> {
 }
 
 fn compressed_public(key: &NonZeroScalar) -> [u8; 33] {
-    let point = PublicKey::from_secret_scalar(key).to_encoded_point(true);
+    let point = PublicKey::from_secret_scalar(key).to_sec1_point(true);
     point.as_bytes().try_into().expect("33 bytes")
 }
 

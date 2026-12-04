@@ -75,7 +75,7 @@ pub fn sighash_all(
 /// The compressed public key of `private_key`.
 pub fn public_key(private_key: &[u8; 32]) -> Result<[u8; 33], SignError> {
     let key = SigningKey::from_bytes(private_key.into()).map_err(|_| SignError::InvalidKey)?;
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     point
         .as_bytes()
         .try_into()
@@ -96,14 +96,14 @@ pub fn sign_p2wpkh_input(
     let key = SigningKey::from_bytes(private_key.into()).map_err(|_| SignError::InvalidKey)?;
     let public: [u8; 33] = key
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .try_into()
         .map_err(|_| SignError::InvalidKey)?;
     let script_code = p2wpkh_script_code(&hash160(&public));
     let hash = sighash_all(tx, index, &script_code, value)?;
     let signature: Signature = key.sign_prehash(&hash).map_err(|_| SignError::Signing)?;
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     let mut der = signature.to_der().as_bytes().to_vec();
     der.push(SIGHASH_ALL);
     tx.inputs[index].witness = vec![der, public.to_vec()];

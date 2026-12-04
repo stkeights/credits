@@ -11,9 +11,9 @@ workspace = true
 
 [dependencies]
 # secp256k1 (Bitcoin, Litecoin, Ethereum): pure Rust, Apache-2.0 OR MIT.
-k256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic", "std"] }
+k256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic", "std"] }
 # RFC 8032 Ed25519 (Solana, XRP Ledger): pure Rust, BSD-3-Clause.
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 sha2 = "0.10"
 sha3 = "0.10"
 ripemd = "0.1"

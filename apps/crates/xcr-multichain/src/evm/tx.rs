@@ -130,9 +130,7 @@ pub fn sign_hash(
     hash: &[u8; 32],
 ) -> Result<([u8; 32], [u8; 32], u8), SignError> {
     let key = SigningKey::from_bytes(private_key.into()).map_err(|_| SignError::InvalidKey)?;
-    let (signature, recovery) = key
-        .sign_prehash_recoverable(hash)
-        .map_err(|_| SignError::Signing)?;
+    let (signature, recovery) = key.sign_prehash_recoverable(hash);
     let bytes = signature.to_bytes();
     let mut r = [0u8; 32];
     let mut s = [0u8; 32];
