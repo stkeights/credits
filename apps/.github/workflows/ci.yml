@@ -72,6 +72,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The release readiness gate (the app pins the real release authority) can only pass after
+      # the key ceremony. Here it is a warning; release.yml runs it as a hard gate and stages no
+      # release while it fails.
+      - name: Release readiness gate (warning until the release key is pinned)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          if ! cargo test -p xcr-desktop --lib -- --ignored --exact updater::tests::pinned_release_authority_is_set; then
+            echo "::warning title=Not ready to release::The release authority key is not pinned yet (xcr_sdk::OFFICIAL_RELEASE_AUTHORITY_KEY_HEX). release.yml refuses to stage a desktop release until it is."
+          fi
 
   # Known vulnerabilities, banned crates and where code may come from, against Cargo.lock
   # (rules in deny.toml). A job of its own, so a new advisory shows up as this job failing and

@@ -53,7 +53,13 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("xcr-links-{name}-{}", std::process::id()));
+        // Not `temp_dir()` on Unix: on macOS it is a long `/var/folders/...` path, and a socket
+        // path must fit in about 100 bytes (`MAX_SOCKET_PATH`).
+        #[cfg(unix)]
+        let base = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+        let d = base.join(format!("xcr-links-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         Self(d)

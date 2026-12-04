@@ -549,8 +549,13 @@ mod tests {
         }
     }
 
+    /// A release readiness gate, like xcr-core's `official_release_authority_is_pinned`: the
+    /// release keys are a placeholder until the key ceremony, so ordinary CI skips it, and
+    /// `.github/workflows/release.yml` runs it with `--include-ignored` and refuses to stage a
+    /// release while it fails (an app with the placeholder could never be updated).
     #[test]
-    fn pinned_release_authority_is_set_and_stale_v0_3_0_url_removed() {
+    #[ignore = "release readiness gate: run with --include-ignored (release.yml enforces it)"]
+    fn pinned_release_authority_is_set() {
         let authority = pinned_release_authority();
         assert_ne!(authority.classical_pubkey(), &[0u8; 32]);
         assert_ne!(
@@ -558,6 +563,10 @@ mod tests {
             &[0u8; 32],
             "pin xcr_sdk::OFFICIAL_RELEASE_AUTHORITY_KEY_HEX before shipping: no update verifies against the placeholder"
         );
+    }
+
+    #[test]
+    fn stale_v0_3_0_url_removed() {
         for url in UPDATE_MANIFEST_URLS {
             assert!(
                 !url.contains("v0.3.0-testnet"),
