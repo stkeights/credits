@@ -64,6 +64,7 @@ pub(crate) fn reset_network_scoped_state(
     st.guardian = Default::default();
     st.cancellable = Default::default();
     st.shield = Default::default();
+    st.estate = Default::default();
     st.safety.alerts.clear();
     st.safety.unseen = 0;
     st.safety.send_envelope = None;
@@ -125,6 +126,7 @@ pub(crate) fn clear_wallet_view(st: &mut Snapshot) {
     st.shamir = fresh.shamir;
     st.cancellable = fresh.cancellable;
     st.shield = fresh.shield;
+    st.estate = fresh.estate;
     st.last_sync = None;
     // A decoy made on this phone was never "backed up" here; don't nag about it.
     st.backup_confirmed = true;
@@ -180,6 +182,7 @@ impl Worker {
         mutate(&self.state, |st| {
             st.safety = SafetyView::default();
             st.shamir = ShamirView::default();
+            st.estate = Default::default();
             st.legacy.executor_card = None;
             if was_decoy {
                 restore_real_view(&self.paths, st);

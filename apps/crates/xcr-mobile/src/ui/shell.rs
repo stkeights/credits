@@ -49,6 +49,10 @@ impl MobileApp {
             self.payments.scrub_secrets();
         }
         self.external.forward_notice(&self.ctrl);
+        // Estate cards are kept only while their screen shows them.
+        let estate_shown =
+            self.route() == Some(Route::Security) && self.safety.section == safety::Section::Estate;
+        safety::forget_estate_unless_shown(&snap, estate_shown, &self.ctrl, &mut self.safety);
 
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if back || escape {
@@ -93,6 +97,9 @@ impl MobileApp {
             } else if self.together.accept_code(&text) {
                 // A group's invitation or what its members send: Together, Split.
                 self.open(Route::Together);
+            } else if self.safety.accept_code(&text) {
+                // An estate card, for an heir bringing the cards together.
+                self.open(Route::Security);
             } else if self.external.accept_code(&text, &snap) {
                 // An address or payment request on another chain (Bitcoin, Ethereum, Solana...).
                 self.open(Route::OtherAssets);

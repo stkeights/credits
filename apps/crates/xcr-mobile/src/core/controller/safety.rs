@@ -16,6 +16,8 @@ use xcr_types::Amount;
 mod commands;
 /// Opening the two-slot wallet file, device binding and the duress PIN.
 mod duress;
+/// The estate seal: inheritance cards for the owner, and claiming for the heirs.
+pub mod estate;
 /// Heartbeat Legacy Splits, the Live Veto and finalized gifts.
 mod legacy;
 /// Guardian Shares: splitting the seed and combining shares.
@@ -102,6 +104,8 @@ pub enum SafetyCommand {
     ClearShamir,
     /// The scam shield and the co-pilot.
     Shield(shield::ShieldCommand),
+    /// The estate seal.
+    Estate(estate::EstateCommand),
 }
 
 impl SafetyCommand {
@@ -116,6 +120,7 @@ impl SafetyCommand {
             Self::CancelLegacyClaim => Some("Cancelling Legacy claim…"),
             Self::CheckFinalizedLegacyGifts => Some("Checking finalized Legacy gifts…"),
             Self::Shield(c) => c.busy_label(),
+            Self::Estate(c) => c.busy_label(),
             _ => None,
         }
     }

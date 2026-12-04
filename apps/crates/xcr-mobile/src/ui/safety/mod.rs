@@ -22,6 +22,8 @@ mod co_pilot;
 mod contacts;
 mod duress;
 mod envelopes;
+/// The estate seal: inheritance cards and claiming them.
+mod estate;
 mod legacy;
 mod send;
 mod shamir;
@@ -34,6 +36,7 @@ pub use co_pilot::looked_after;
 use contacts::contacts;
 use duress::duress;
 use envelopes::envelopes;
+pub use estate::forget_unless_shown as forget_estate_unless_shown;
 use legacy::legacy_split;
 pub use legacy::live_veto_banner;
 pub(super) use send::annotate;
@@ -56,6 +59,8 @@ pub enum Section {
     Shamir,
     /// The scam shield and the co-pilot.
     Shield,
+    /// The estate seal.
+    Estate,
 }
 
 /// Which input a Paste button in Safeguards fills.
@@ -76,6 +81,8 @@ pub enum PasteField {
     WardPrivate,
     /// Co-pilot side: a cancel code they sent.
     UndoCode,
+    /// Estate: a card, or some of its parts.
+    EstateCard,
 }
 
 pub struct State {
@@ -113,6 +120,8 @@ pub struct State {
     shamir_show_recovered_words: bool,
     // The scam shield and the co-pilot:
     shield: shield::Form,
+    // The estate seal:
+    estate: estate::Form,
 }
 
 impl Default for State {
@@ -148,6 +157,7 @@ impl Default for State {
             shamir_combine_input: String::new(),
             shamir_show_recovered_words: false,
             shield: shield::Form::default(),
+            estate: estate::Form::default(),
         }
     }
 }
@@ -179,6 +189,12 @@ impl State {
             PasteField::WardWho => self.shield.ward_who = trimmed,
             PasteField::WardPrivate => self.shield.ward_private = trimmed,
             PasteField::UndoCode => self.shield.cancel_code = trimmed,
+            PasteField::EstateCard => {
+                if !self.estate.input.trim().is_empty() {
+                    self.estate.input.push('\n');
+                }
+                self.estate.input.push_str(&trimmed);
+            }
         }
     }
 }
@@ -202,7 +218,10 @@ pub fn show(
     if !snap.ready() {
         return None;
     }
-    if matches!(st.section, Section::Vault | Section::Legacy) {
+    if matches!(
+        st.section,
+        Section::Vault | Section::Legacy | Section::Estate
+    ) {
         let due = st
             .last_refresh
             .is_none_or(|(t, n)| t.elapsed() >= REFRESH_EVERY || n != snap.network);
@@ -222,6 +241,7 @@ pub fn show(
             (Section::Vault, "Vault"),
             (Section::Legacy, "Legacy"),
             (Section::Shamir, "Shamir"),
+            (Section::Estate, "Estate"),
             (Section::Alerts, "Alerts"),
             (Section::Contacts, "Contacts"),
             (Section::Envelopes, "Budget"),
@@ -235,6 +255,9 @@ pub fn show(
     if st.section == Section::Shield {
         return shield::shield(ui, pal, snap, ctrl, st);
     }
+    if st.section == Section::Estate {
+        return estate::estate(ui, pal, snap, ctrl, st);
+    }
     match st.section {
         Section::Alerts => alerts(ui, pal, snap, ctrl),
         Section::Contacts => contacts(ui, pal, snap, ctrl, st),
@@ -243,7 +266,7 @@ pub fn show(
         Section::Vault => safety_vault(ui, pal, snap, ctrl, st),
         Section::Legacy => legacy_split(ui, pal, snap, ctrl, st),
         Section::Shamir => shamir_backup(ui, pal, snap, ctrl, st),
-        Section::Shield => {}
+        Section::Shield | Section::Estate => {}
     }
     None
 }

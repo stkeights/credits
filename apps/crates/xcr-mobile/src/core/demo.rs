@@ -268,6 +268,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         metered: demo_metered(me),
         trade_keys: demo_trade_keys(me),
         shield: demo_shield(me, &seed),
+        estate: demo_estate(other),
         ..Snapshot::default()
     }
 }
@@ -699,6 +700,36 @@ fn demo_shield(
         }],
         window_limits: (600, 86_400),
         ..ShieldView::default()
+    }
+}
+
+/// Three estate cards being handed over (stand-in text: real cards are only made on request),
+/// and an estate an heir has opened, in its grace period.
+fn demo_estate(owner: Address) -> crate::core::controller::safety::estate::EstateView {
+    use crate::core::controller::safety::estate::{EstateView, MadeCard, OpenedEstate};
+    let made = (1..=3)
+        .map(|i| MadeCard {
+            index: i,
+            total: 3,
+            threshold: 2,
+            estate_id: "5e1d0c4b9a3f2e71".into(),
+            printable: format!("Demo estate card {i} of 3"),
+            parts: vec![
+                format!("xcrpart1_demo{i}_1_1_DEMO"),
+                format!("xcrpart1_demo{i}_2_2_DEMO"),
+            ],
+        })
+        .collect();
+    EstateView {
+        made,
+        opened: Some(OpenedEstate {
+            owner,
+            letter: "The papers are in the blue folder. Call Mr Hale first.".into(),
+        }),
+        stage: Some(xcr_cli::estate_seal::EstateStage::InGrace {
+            epochs_left: 3 * 1_440,
+        }),
+        ..EstateView::default()
     }
 }
 

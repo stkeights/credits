@@ -164,6 +164,8 @@ pub struct Snapshot {
     pub trade_keys: super::controller::trade_keys::TradeKeysView,
     /// The scam shield, the co-pilot and the people this wallet looks after.
     pub shield: super::controller::safety::shield::ShieldView,
+    /// Estate cards being handed over or brought together. Never saved.
+    pub estate: super::controller::safety::estate::EstateView,
 }
 
 impl Default for Snapshot {
@@ -217,6 +219,7 @@ impl Default for Snapshot {
             presigned_later: Default::default(),
             trade_keys: Default::default(),
             shield: Default::default(),
+            estate: Default::default(),
         }
     }
 }

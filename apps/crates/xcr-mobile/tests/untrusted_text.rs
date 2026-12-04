@@ -88,6 +88,7 @@ const PREFIXES: &[&str] = &[
     "ripple:",
     "xcrundo1_",
     "xcrcopilot1_",
+    "xcrestate1_",
     "lightning:",
     "lnbc",
     "https://",
@@ -652,6 +653,14 @@ fn every_scannable_code_reader_survives_hostile_text() {
         (
             "UndoCode::parse",
             reader(|t| xcr_sdk::co_pilot::UndoCode::parse(t).map(|c| c.verify())),
+        ),
+        (
+            "EstateCard::from_text",
+            reader(xcr_sdk::estate_seal::EstateCard::from_text),
+        ),
+        (
+            "read_estate_cards",
+            reader(xcr_sdk::estate_seal::read_estate_cards),
         ),
         (
             "parse_copilot_key_code",

@@ -59,6 +59,9 @@ impl Worker {
 
             // The scam shield and the co-pilot (`shield.rs`).
             SafetyCommand::Shield(c) => self.handle_shield(c),
+
+            // The estate seal (`estate.rs`).
+            SafetyCommand::Estate(c) => self.handle_estate(c),
         }
     }
 }
