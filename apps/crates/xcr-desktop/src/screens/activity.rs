@@ -50,6 +50,8 @@ use super::tax::TaxUi;
 pub struct ActivityUi {
     pub segment: usize,
     pub tax: TaxUi,
+    /// The warranty cards this wallet holds (`warranty_tab`).
+    pub warranty: crate::warranty_tab::HeldUi,
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut ActivityUi) {
@@ -71,6 +73,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut ActivityUi) {
         |ui, cx| feed(ui, cx),
         |ui, cx| tax_card(ui, cx),
     );
+    crate::warranty_tab::render_held(ui, cx, &mut st.warranty);
 }
 
 fn feed(ui: &mut egui::Ui, cx: &mut Cx) {

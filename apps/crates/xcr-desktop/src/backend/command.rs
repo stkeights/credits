@@ -38,6 +38,7 @@ use xcr_types::{Amount, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
 use super::tills::TillsCommand;
+use super::warranty::WarrantyCommand;
 use super::{cancellable, group_tabs, milestones, ownership, together};
 use super::{cash_links, metered, presigned_later, trade_keys};
 use super::{estate, shield, sos};
@@ -280,4 +281,7 @@ pub enum UserCommand {
     /// Tills (`tills_tab`): this computer's name and number, and refunds from a till. A
     /// refund arrives here only after the review dialog.
     Tills(TillsCommand),
+    /// Warranty cards (`warranty_tab`): issuing one as a deed (only after the review dialog),
+    /// keeping and checking a card's text, and the shop's void note.
+    Warranty(WarrantyCommand),
 }

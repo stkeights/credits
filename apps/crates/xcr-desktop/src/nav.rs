@@ -538,6 +538,18 @@ pub const COMMANDS: &[Command] = &[
         Target::segment(Screen::Together, 0).card("Pledges paid in stages"),
     ),
     go(
+        "Issue a warranty card",
+        "warranty guarantee deed shop sale customer claim void",
+        Icon::Deed,
+        Target::segment(Screen::Pay, 2).card(crate::warranty_tab::ISSUE_TITLE),
+    ),
+    go(
+        "Warranties you hold",
+        "warranty guarantee card check claim deed receipt",
+        Icon::Deed,
+        Target::segment(Screen::Activity, 0).card(crate::warranty_tab::HELD_TITLE),
+    ),
+    go(
         "Burn with a receipt",
         "burn destroy receipt",
         Icon::Receipt,

@@ -78,6 +78,8 @@ pub struct PayUi {
     pub lightning: crate::lightning_tab::LightningUi,
     /// The payment link that filled in Send, or why one wasn't opened.
     pub link: Option<link::Notice>,
+    /// Warranty cards a shop issues, on Request (`warranty_tab`).
+    pub warranty: crate::warranty_tab::IssueUi,
 }
 
 impl Default for PayUi {
@@ -102,6 +104,7 @@ impl Default for PayUi {
             group_code: None,
             lightning: Default::default(),
             link: None,
+            warranty: Default::default(),
         }
     }
 }
@@ -169,6 +172,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
                 crate::merchant_tab::open_receipts(&mut st.merchant);
             }
             crate::merchant_tab::render(ui, cx.snap, &cx.th.pal, &mut st.merchant, cx.host.cmd_tx);
+            crate::warranty_tab::render_issue(ui, cx, &mut st.warranty);
         }
         _ => {
             payments_tab::render_more(ui, cx, &mut st.payments);

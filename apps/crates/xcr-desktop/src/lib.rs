@@ -86,6 +86,9 @@ mod untrusted;
 mod updater;
 mod wallet_move;
 mod wallet_tab;
+/// Warranty cards: a shop's warranty for a sale, carried by a deed the customer holds.
+mod warranty;
+mod warranty_tab;
 
 #[cfg(test)]
 mod screenshots;

@@ -174,6 +174,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         pocket_address: me,
         tax: crate::backend::tax::demo::demo_tax(me, ActiveNetworkMode::PracticeTestnet),
         tills: crate::tills::demo_tills(me, ActiveNetworkMode::PracticeTestnet),
+        warranty: crate::warranty::demo::demo_warranties(me, ActiveNetworkMode::PracticeTestnet),
         lightning,
         atomic_swaps: xcr_cli::swaps::AtomicSwapSnapshot {
             htlcs,
@@ -1220,5 +1221,92 @@ fn tills_draw_and_a_refund_opens_the_review() {
         h.get_by_label("Review refund").click();
         h.run();
         assert!(review::is_open(&h.ctx), "Tills (dark={dark}): no review");
+    }
+}
+
+/// Pay, Request: the warranty cards a shop issues, with the card's exact text shown before the
+/// review dialog opens; and Activity: the cards this wallet holds, one open, and a deed whose
+/// card hasn't arrived. Light and dark.
+#[test]
+fn warranty_cards_draw_and_issuing_opens_the_review() {
+    for dark in [false, true] {
+        let mut h = harness(
+            Target::segment(Screen::Pay, 2),
+            Vec2::new(1440.0, 3600.0),
+            dark,
+            false,
+            false,
+        );
+        for label in [
+            "Warranty cards",
+            "Issue a card",
+            "Cards you issued",
+            "Desk lamp",
+            "Marked void here on",
+            "A customer is claiming",
+            "Pick how long it's covered",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Warranty cards (dark={dark}): nothing labelled {label:?}"
+            );
+        }
+        {
+            let st = &mut h.state_mut().ui.pay.warranty;
+            st.fill_for_test(
+                "@maya.xcr",
+                "Espresso machine EM-300",
+                "Repair or replacement.",
+            );
+        }
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("Credits warranty card 1")
+                .next()
+                .is_some(),
+            "Warranty cards (dark={dark}): no preview of the card's text"
+        );
+        assert!(!review::is_open(&h.ctx));
+        h.get_by_label("Review card").click();
+        h.run();
+        assert!(
+            review::is_open(&h.ctx),
+            "Warranty cards (dark={dark}): no review"
+        );
+
+        let mut h = harness(
+            Target::segment(Screen::Activity, 0),
+            Vec2::new(1440.0, 2400.0),
+            dark,
+            false,
+            false,
+        );
+        for label in [
+            "Warranties",
+            "Espresso machine EM-300",
+            "Bike lights",
+            "Warranty ended on",
+            "Kettle KX-2",
+            "Paste the card",
+            "Check a card",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Warranties (dark={dark}): nothing labelled {label:?}"
+            );
+        }
+        h.state_mut().ui.activity.warranty.open = Some(Hash32([0xa1; 32]));
+        h.run();
+        for label in [
+            "Show it at the shop",
+            "SN 4471-220",
+            "Terms",
+            "Shop's address",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Warranties (dark={dark}): open card has no {label:?}"
+            );
+        }
     }
 }

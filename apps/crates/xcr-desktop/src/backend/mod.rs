@@ -115,6 +115,8 @@ pub mod together;
 pub mod trade_keys;
 /// Where wallet requests go: Desktop's own node once it has caught up, else the fallback.
 mod wallet_route;
+/// Warranty cards issued as deeds, kept, checked and voided (Pay, Request; Activity).
+pub mod warranty;
 /// What the newer command handlers share on the command thread.
 mod worker;
 
