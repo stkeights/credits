@@ -154,7 +154,7 @@ fn recovery_words_are_never_put_on_the_clipboard() {
                 .next()
                 .expect("split yields at least one piece")
                 .to_lowercase();
-            for secret in ["words", "mnemonic", "phrase", "seed"] {
+            for secret in ["words", "mnemonic", "phrase", "seed", "plate", "century"] {
                 assert!(
                     !call.contains(secret),
                     "{file}: the recovery phrase must not be copyable, found: {line}"

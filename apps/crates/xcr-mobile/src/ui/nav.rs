@@ -65,6 +65,8 @@ pub enum Route {
     Activity,
     /// Writing down the recovery phrase, then checking it by choosing words.
     Backup,
+    /// The same secret as a metal plate of numbers to stamp, then checking three groups.
+    Plate,
     /// One of the "More ways to pay" (which one is in the payments state).
     Payments,
     /// Your `@handle`.

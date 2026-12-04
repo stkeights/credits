@@ -29,6 +29,7 @@ mod ownership;
 mod p2p;
 mod pay;
 mod payments;
+mod plate;
 mod platform;
 mod receive;
 mod safety;
@@ -75,6 +76,7 @@ pub struct MobileApp {
     paste_into: PasteTo,
     onboarding: onboarding::State,
     backup: backup::State,
+    plate: plate::State,
     pay: pay::State,
     send: send::State,
     receive: receive::State,
@@ -110,6 +112,7 @@ impl MobileApp {
             paste_into: PasteTo::Send,
             onboarding: Default::default(),
             backup: Default::default(),
+            plate: Default::default(),
             pay: Default::default(),
             send: Default::default(),
             receive: Default::default(),

@@ -142,3 +142,23 @@ fn progress_bars_say_in_words_what_they_show() {
         }
     }
 }
+
+#[test]
+fn the_metal_plate_is_three_taps_from_you_and_back_returns_to_security() {
+    // Tap 1: You. Tap 2: Security. Tap 3: Metal plate backup, next to the recovery phrase.
+    let mut h = harness(|a| a.set_tab(Tab::You));
+    tap(&mut h, "Security");
+    tap(&mut h, "Metal plate backup");
+    assert_eq!(h.state().route(), Some(Route::Plate));
+    assert!(h.query_by_label("Show my plate").is_some());
+    let snap = h.state().ctrl.snapshot();
+    h.state_mut().go_back(&snap);
+    assert_eq!(h.state().route(), Some(Route::Security));
+}
+
+#[test]
+fn the_backup_screen_offers_the_plate_instead() {
+    let mut h = harness(|a| a.open(Route::Backup));
+    tap(&mut h, "Use a metal plate instead");
+    assert_eq!(h.state().route(), Some(Route::Plate));
+}

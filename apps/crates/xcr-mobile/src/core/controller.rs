@@ -278,6 +278,16 @@ impl Controller {
             .map(|s| encode_mnemonic_24(s.master()))
     }
 
+    /// The same secret as the recovery words, as the 11 rows of a metal plate
+    /// (`xcr_sdk::format_century_backup_plate`), only while unlocked. Never saved.
+    pub fn recovery_plate(&self) -> Option<String> {
+        self.seed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| xcr_sdk::format_century_backup_plate(s.master()))
+    }
+
     /// A tax CSV of this wallet's history on the current network, for one UTC year or all,
     /// and how many payments it lists. Built on the phone; nothing is sent anywhere. `None`
     /// while locked.

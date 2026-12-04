@@ -25,6 +25,8 @@ pub struct State {
     quiz: Vec<(usize, Vec<String>)>,
     /// The choice picked for each question, if any.
     picked: Vec<Option<usize>>,
+    /// "Use a metal plate instead" was tapped; the shell opens the plate.
+    pub(super) want_plate: bool,
 }
 
 impl State {
@@ -130,6 +132,10 @@ fn write_down(ui: &mut Ui, pal: &Palette, st: &mut State, words: Option<&str>) {
         st.quiz = quiz(words, seed());
         st.picked = vec![None; st.quiz.len()];
     }
+    if widgets::tertiary(ui, pal, "Use a metal plate instead").clicked() {
+        st.scrub_secrets();
+        st.want_plate = true;
+    }
 }
 
 fn check(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, words: &str) -> bool {
@@ -180,7 +186,7 @@ fn check(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, words: &
     done
 }
 
-fn seed() -> u64 {
+pub(super) fn seed() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(0x5eed);
     h.finish()
@@ -188,7 +194,7 @@ fn seed() -> u64 {
 
 /// Picks [`QUESTIONS`] positions and, for each, four choices: the right word and three others
 /// from the phrase, in shuffled order.
-fn quiz(words: &str, mut seed: u64) -> Vec<(usize, Vec<String>)> {
+pub(super) fn quiz(words: &str, mut seed: u64) -> Vec<(usize, Vec<String>)> {
     let list: Vec<&str> = words.split_whitespace().collect();
     let mut next = move || {
         // xorshift64*

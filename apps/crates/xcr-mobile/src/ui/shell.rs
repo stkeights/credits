@@ -14,7 +14,8 @@ use super::sheet::Review;
 use super::theme::Palette;
 use super::{
     MobileApp, backup, cancellable, external, family, grow, home, merchant, needs_you, offline,
-    onboarding, ownership, pay, payments, receive, safety, settings, theme, together, trade, you,
+    onboarding, ownership, pay, payments, plate, receive, safety, settings, theme, together, trade,
+    you,
 };
 use crate::core::Snapshot;
 use crate::runner::{Haptic, Insets};
@@ -45,9 +46,14 @@ impl MobileApp {
             self.tab = Tab::Home;
             self.settings.scrub_secrets();
             self.backup.scrub_secrets();
+            self.plate.scrub_secrets();
             self.external.scrub_secrets();
             self.payments.scrub_secrets();
             self.safety.scrub_secrets();
+        }
+        // The plate is shown only while its screen is open.
+        if self.route() != Some(Route::Plate) && self.plate.holds_secrets() {
+            self.plate.scrub_secrets();
         }
         self.external.forward_notice(&self.ctrl);
         // Estate cards are kept only while their screen shows them.
@@ -325,6 +331,15 @@ impl MobileApp {
                 if backup::show(ui, pal, ctrl, &mut self.backup) {
                     *nav = Some(Go::Tab(Tab::Home));
                 }
+                if std::mem::take(&mut self.backup.want_plate) {
+                    *nav = Some(Go::Push(Route::Plate));
+                }
+                None
+            }
+            Some(Route::Plate) => {
+                if plate::show(ui, pal, ctrl, &mut self.plate) {
+                    *nav = Some(Go::Tab(Tab::Home));
+                }
                 None
             }
             Some(Route::Payments) => payments::show(ui, pal, snap, ctrl, &mut self.payments),
@@ -383,6 +398,7 @@ impl MobileApp {
         match route {
             Route::Activity => "Activity",
             Route::Backup => "Back up your phrase",
+            Route::Plate => "Metal plate backup",
             Route::Payments => self.payments.section.title(),
             Route::Handle => "Your handle",
             Route::Together => "Together",

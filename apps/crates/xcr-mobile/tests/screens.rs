@@ -64,6 +64,7 @@ const DEEPER: &[(&str, Setup)] = &[
     ("activity", |a| a.open(Route::Activity)),
     ("needs-you", |a| a.open(Route::NeedsYou)),
     ("backup", |a| a.open(Route::Backup)),
+    ("plate", |a| a.open(Route::Plate)),
     ("handle", |a| a.open(Route::Handle)),
     ("together", |a| a.open_together(TogetherSection::Held)),
     ("together-pledges", |a| {

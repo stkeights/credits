@@ -191,6 +191,16 @@ pub fn security(
                 word_grid(ui, pal, w);
             }
         }
+        // The plate sits next to the words it stands for: one more way to keep the same
+        // secret, not a separate feature to find (recognition over recall).
+        let r = ListRow::new("Metal plate backup")
+            .avatar(Avatar::Icon(Icon::Phrase, Tone::Info))
+            .subtitle("The same secret as numbers to stamp on metal. Survives fire and water.")
+            .chevron()
+            .show(ui, &theme);
+        if r.clicked() {
+            *nav = Some(Go::Push(Route::Plate));
+        }
     });
 }
 
