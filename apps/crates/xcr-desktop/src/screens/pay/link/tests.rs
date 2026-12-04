@@ -134,7 +134,7 @@ fn locked() -> UiSnapshot {
 }
 
 fn amount_25() -> String {
-    Amount::from_chips(2500).unwrap().to_decimal_string()
+    crate::kit::input_amount(Amount::from_chips(2500).unwrap())
 }
 
 #[test]
@@ -187,7 +187,10 @@ fn a_link_pays_only_after_review_payment_and_the_reviews_confirm() {
     } = &sent[0]
     {
         assert_eq!(to, REQUEST);
-        assert_eq!(amount_str, &amount_25());
+        assert_eq!(
+            amount_str,
+            &Amount::from_chips(2500).unwrap().to_decimal_string()
+        );
         assert_eq!(memo, "Lunch");
     }
 }

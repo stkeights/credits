@@ -103,7 +103,7 @@ impl PayUi {
         self.send_to = request.to_uri();
         self.send_amount = request
             .amount
-            .map(|a| a.to_decimal_string())
+            .map(crate::kit::input_amount)
             .unwrap_or_default();
         // The note as the send itself reads it from the request ("invoice: note").
         self.send_memo = xcr_sdk::parse_recipient(&self.send_to)
