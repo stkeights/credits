@@ -84,6 +84,29 @@ impl CommandCtx<'_> {
     }
 }
 
+fn with_command_ctx<R>(
+    real_app_dir: &Path,
+    state: &SharedUiState,
+    unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
+    bot_proxy_seed: &Arc<Mutex<Option<ZeroizingSeed>>>,
+    t_port: &Arc<Mutex<Option<u16>>>,
+    m_port: &Arc<Mutex<Option<u16>>>,
+    f: impl FnOnce(&CommandCtx<'_>) -> R,
+) -> R {
+    let wallet_file = real_app_dir.join("wallet.dat");
+    let pubkey_cache_file = real_app_dir.join("public_identity.hex");
+    f(&CommandCtx {
+        real_app_dir,
+        state,
+        unlocked_seed,
+        bot_proxy_seed,
+        t_port,
+        m_port,
+        wallet_file: &wallet_file,
+        pubkey_cache_file: &pubkey_cache_file,
+    })
+}
+
 /// Runs one command. Returns `false` once the worker should stop (the app is closing).
 pub(super) fn handle_command(
     cmd: UserCommand,
@@ -94,23 +117,21 @@ pub(super) fn handle_command(
     t_port: &Arc<Mutex<Option<u16>>>,
     m_port: &Arc<Mutex<Option<u16>>>,
 ) -> bool {
-    let wallet_file = real_app_dir.join("wallet.dat");
-    let pubkey_cache_file = real_app_dir.join("public_identity.hex");
-    let ctx = &CommandCtx {
+    let closing = matches!(cmd, UserCommand::ShutdownAll);
+    with_command_ctx(
         real_app_dir,
         state,
         unlocked_seed,
         bot_proxy_seed,
         t_port,
         m_port,
-        wallet_file: &wallet_file,
-        pubkey_cache_file: &pubkey_cache_file,
-    };
-    let closing = matches!(cmd, UserCommand::ShutdownAll);
-    route(cmd, ctx);
-    // Unlocking, locking, switching network and the decoy wallet all change which wallet core's
-    // scam shield and Silent SOS watch.
-    Worker::new(ctx).sync_guards();
+        |ctx| {
+            route(cmd, ctx);
+            // Unlocking, locking, switching network and the decoy wallet all change which wallet
+            // core's scam shield and Silent SOS watch.
+            Worker::new(ctx).sync_guards();
+        },
+    );
     // Unlocking, locking, switching network and the decoy wallet all change which keys the
     // other-chain engine may hold.
     external::sync(real_app_dir, state, unlocked_seed);
@@ -128,19 +149,15 @@ pub(super) fn sync_guards(
     t_port: &Arc<Mutex<Option<u16>>>,
     m_port: &Arc<Mutex<Option<u16>>>,
 ) {
-    let wallet_file = real_app_dir.join("wallet.dat");
-    let pubkey_cache_file = real_app_dir.join("public_identity.hex");
-    let ctx = CommandCtx {
+    with_command_ctx(
         real_app_dir,
         state,
         unlocked_seed,
         bot_proxy_seed,
         t_port,
         m_port,
-        wallet_file: &wallet_file,
-        pubkey_cache_file: &pubkey_cache_file,
-    };
-    Worker::new(&ctx).sync_guards();
+        |ctx| Worker::new(ctx).sync_guards(),
+    );
 }
 
 /// The routing table: one line per command, grouped as the handler modules are.
