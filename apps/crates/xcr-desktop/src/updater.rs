@@ -186,17 +186,23 @@ pub enum UpdateRefusal {
     HashMismatch,
 }
 
+/// Each refusal says what happened and what to do, calmly: the app is unchanged and nothing
+/// was installed, so there is nothing to fear and usually nothing to do (DESIGN.md §1.8).
 impl std::fmt::Display for UpdateRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::BadSignature => {
-                "SECURITY ALERT: rejected update manifest with invalid release signature"
+                "An update was offered that isn't signed by Credits, so it was ignored. Nothing was installed and this app is unchanged. You don't need to do anything: Credits checks again later."
             }
-            Self::NotNewer => "the update is not newer than this app",
-            Self::NoBuildForPlatform => "the update has no build for this OS and architecture",
-            Self::WrongPackage => "the download is not a Credits release for this OS",
+            Self::NotNewer => "That update isn't newer than this app, so there is nothing to install.",
+            Self::NoBuildForPlatform => {
+                "That update has no version for this computer, so there is nothing to install."
+            }
+            Self::WrongPackage => {
+                "The download wasn't a Credits app for this computer, so it was deleted and nothing was installed. Try again later."
+            }
             Self::HashMismatch => {
-                "SECURITY ALERT: SHA-256 mismatch against signed manifest — update aborted"
+                "The downloaded update didn't match the one Credits signed, so it was deleted and nothing was installed. This app is unchanged. Try again later; if it keeps happening, download Credits from its releases page."
             }
         })
     }
@@ -247,7 +253,8 @@ pub fn select_best_newer_manifest<I>(
 where
     I: IntoIterator<Item = Result<String, String>>,
 {
-    let mut last_err = String::from("manifest unreachable");
+    let mut last_err =
+        String::from("Couldn't reach the update server. Check your connection and try again.");
     let mut any_valid_seen = false;
     let mut best_manifest: Option<DesktopUpdateManifest> = None;
 
@@ -260,7 +267,7 @@ where
             }
         };
         let Some(manifest) = DesktopUpdateManifest::from_manifest_text(&txt) else {
-            last_err = String::from("malformed update manifest");
+            last_err = String::from("The update information couldn't be read. Try again later.");
             continue;
         };
         if !manifest.verify(authority) {
@@ -379,9 +386,13 @@ pub fn fetch_verified_newer_manifest(
         match silent_curl_download(url, &tmp_manifest, 12) {
             Ok(()) => match fs::read_to_string(&tmp_manifest) {
                 Ok(txt) => results.push(Ok(txt)),
-                Err(e) => results.push(Err(format!("read manifest failed: {e}"))),
+                Err(_) => results.push(Err(String::from(
+                    "The update information couldn't be read. Try again later.",
+                ))),
             },
-            Err(e) => results.push(Err(format!("{e}"))),
+            Err(_) => results.push(Err(String::from(
+                "Couldn't reach the update server. Check your connection and try again.",
+            ))),
         }
         let _ = fs::remove_file(&tmp_manifest);
     }
@@ -402,7 +413,7 @@ pub fn download_and_verify_staged_binary(
 ) -> Result<PathBuf, String> {
     if !is_supported_self_update_target() {
         return Err(String::from(
-            "self-updates are not supported on this OS/architecture",
+            "Credits can't update itself on this computer. Download the new version from its releases page.",
         ));
     }
     let (os, arch) = (env::consts::OS, env::consts::ARCH);
@@ -420,10 +431,12 @@ pub fn download_and_verify_staged_binary(
     let dl_tmp = PathBuf::from(part);
     let _ = fs::remove_file(&dl_tmp);
 
-    silent_curl_download(download_url, &dl_tmp, 300)
-        .map_err(|e| format!("download failed: {e}"))?;
+    silent_curl_download(download_url, &dl_tmp, 300).map_err(|_| {
+        String::from("The update didn't download. Check your connection and try again.")
+    })?;
 
-    let bytes = fs::read(&dl_tmp).map_err(|e| format!("read staged file failed: {e}"))?;
+    let bytes = fs::read(&dl_tmp)
+        .map_err(|e| format!("The downloaded update couldn't be read ({e}). Try again."))?;
     if let Err(refusal) =
         check_update_bytes(manifest, os, arch, &authority, APP_BUILD_NUMBER, &bytes)
     {
@@ -432,7 +445,8 @@ pub fn download_and_verify_staged_binary(
     }
 
     let _ = fs::remove_file(&staged_final);
-    fs::rename(&dl_tmp, &staged_final).map_err(|e| format!("stage rename failed: {e}"))?;
+    fs::rename(&dl_tmp, &staged_final)
+        .map_err(|e| format!("The downloaded update couldn't be kept ({e}). Try again."))?;
     Ok(staged_final)
 }
 
@@ -447,24 +461,25 @@ pub fn apply_staged_update_and_relaunch(
 ) -> Result<(), String> {
     if !is_supported_self_update_target() {
         return Err(String::from(
-            "in-place self-update is not supported on this OS/architecture",
+            "Credits can't update itself on this computer. Download the new version from its releases page.",
         ));
     }
     let (os, arch) = (env::consts::OS, env::consts::ARCH);
     let authority = pinned_release_authority();
     let staged_path =
         staged_update_path(app_dir).ok_or_else(|| UpdateRefusal::NoBuildForPlatform.to_string())?;
-    let bytes = fs::read(&staged_path).map_err(|e| format!("missing staged update: {e}"))?;
+    let bytes = fs::read(&staged_path).map_err(|_| {
+        String::from("The downloaded update is no longer there. Download it again.")
+    })?;
     if let Err(refusal) =
         check_update_bytes(manifest, os, arch, &authority, APP_BUILD_NUMBER, &bytes)
     {
         let _ = fs::remove_file(&staged_path);
-        return Err(format!(
-            "staged update failed its pre-install check: {refusal}"
-        ));
+        return Err(refusal.to_string());
     }
 
-    let current_exe = env::current_exe().map_err(|e| format!("locate current_exe failed: {e}"))?;
+    let current_exe = env::current_exe()
+        .map_err(|e| format!("Couldn't find this app's own file ({e}). Nothing was installed."))?;
     install::install_and_relaunch(app_dir, &staged_path, &bytes, &current_exe)
 }
 
@@ -670,7 +685,7 @@ mod tests {
             "x86_64",
         )
         .unwrap_err();
-        assert!(err.contains("SECURITY ALERT"), "{err}");
+        assert!(err.contains("isn't signed by Credits"), "{err}");
 
         // Wrong hash: right kind of file, different bytes.
         assert_eq!(
@@ -764,12 +779,12 @@ mod tests {
             .collect();
         assert!(DesktopUpdateManifest::from_manifest_text(&classical_only).is_some());
         let err = select(vec![Ok(classical_only.clone())], &authority).unwrap_err();
-        assert!(err.contains("SECURITY ALERT"), "{err}");
+        assert!(err.contains("isn't signed by Credits"), "{err}");
         // So is one signed by the right classical key and someone else's quantum-safe key.
         let mut m_foreign = DesktopUpdateManifest::from_manifest_text(&classical_only).unwrap();
         m_foreign.attach_v3_hybrid(&[0x45; 32]);
         let err = select(vec![Ok(m_foreign.to_manifest_text())], &authority).unwrap_err();
-        assert!(err.contains("SECURITY ALERT"), "{err}");
+        assert!(err.contains("isn't signed by Credits"), "{err}");
         // A mirror serving a rejected manifest does NOT block a valid newer mirror:
         let chosen_after_bad = select(
             vec![Ok(classical_only), Ok(m_newest.to_manifest_text())],

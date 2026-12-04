@@ -107,11 +107,21 @@ fn updates(ui: &mut egui::Ui, cx: &mut Cx) {
                 AutoUpdateStatus::Available { .. } | AutoUpdateStatus::Downloading { .. } => {
                     StatusChip::new(Tone::Info, Icon::Download, "Update available").show(ui, &th);
                 }
-                _ => {
+                AutoUpdateStatus::Checking => {
+                    StatusChip::new(Tone::Neutral, Icon::Refresh, "Checking").show(ui, &th);
+                }
+                // A check that failed is not "Up to date": say so, and why, below.
+                AutoUpdateStatus::Error(_) => {
+                    StatusChip::new(Tone::Warning, Icon::Alert, "Not checked").show(ui, &th);
+                }
+                AutoUpdateStatus::UpToDate => {
                     StatusChip::new(Tone::Success, Icon::Check, "Up to date").show(ui, &th);
                 }
             }
         });
+        if let AutoUpdateStatus::Error(why) = &snap.update_status {
+            kit::note(ui, &th, why);
+        }
         ui.add_space(space::XS);
         let mut auto = snap.auto_update_enabled;
         if kit::toggle_row(

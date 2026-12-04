@@ -90,7 +90,7 @@ pub(super) fn handle_apply_update_and_restart(ctx: &CommandCtx<'_>) {
         if let Err(e) = download_and_verify_staged_binary(app_dir, &manifest) {
             mutate_state(state, |st| {
                 st.update_status = AutoUpdateStatus::Available { manifest };
-                set_toast(st, format!("Update error: {e}"), false);
+                set_toast(st, e.clone(), false);
             });
             return;
         }
@@ -105,7 +105,7 @@ pub(super) fn handle_apply_update_and_restart(ctx: &CommandCtx<'_>) {
             } else {
                 AutoUpdateStatus::Available { manifest }
             };
-            set_toast(st, format!("Update error: {e}"), false);
+            set_toast(st, e.clone(), false);
         });
     }
 }
@@ -147,7 +147,7 @@ pub(super) fn run_background_update_cycle(app_dir: &Path, state: &SharedUiState,
                         mutate_state(state, |st| {
                             st.update_status = AutoUpdateStatus::Error(e.clone());
                             if manual {
-                                set_toast(st, format!("Update check: {e}"), false);
+                                set_toast(st, e.clone(), false);
                             }
                         });
                     }
@@ -162,11 +162,7 @@ pub(super) fn run_background_update_cycle(app_dir: &Path, state: &SharedUiState,
             mutate_state(state, |st| {
                 st.update_status = AutoUpdateStatus::UpToDate;
                 if manual {
-                    set_toast(
-                        st,
-                        "✔ Credits Desktop is up to date (signature verified).",
-                        true,
-                    );
+                    set_toast(st, "Credits Desktop is up to date.", true);
                 }
             });
         }
@@ -174,7 +170,7 @@ pub(super) fn run_background_update_cycle(app_dir: &Path, state: &SharedUiState,
             mutate_state(state, |st| {
                 if manual {
                     st.update_status = AutoUpdateStatus::Error(e.clone());
-                    set_toast(st, format!("Update check: {e}"), false);
+                    set_toast(st, e.clone(), false);
                 } else {
                     st.update_status = AutoUpdateStatus::UpToDate;
                 }
