@@ -313,6 +313,102 @@ mod tests {
         );
     }
 
+    /// BIP-32 test vector 3: a master key whose private key has a leading zero byte, which must
+    /// be kept in the hardened child's input.
+    #[test]
+    fn bip32_vector_3_keeps_leading_zeros() {
+        let seed = hex::decode(
+            "4b381541583be4423346c643850da4b320e46a87ae3d2a4e6da11eba819cd4acba45d239319ac14f863b8d5ab5a0d0c64d2e8a1e7d1457df2e5a3c51c73235be",
+        )
+        .unwrap();
+        let m = ExtendedKey::master(&seed).unwrap();
+        assert_eq!(
+            m.to_extended_private(VERSION_XPRV),
+            "xprv9s21ZrQH143K25QhxbucbDDuQ4naNntJRi4KUfWT7xo4EKsHt2QJDu7KXp1A3u7Bi1j8ph3EGsZ9Xvz9dGuVrtHHs7pXeTzjuxBrCmmhgC6"
+        );
+        assert_eq!(
+            m.derive(&[h(0)]).unwrap().to_extended_private(VERSION_XPRV),
+            "xprv9uPDJpEQgRQfDcW7BkF7eTya6RPxXeJCqCJGHuCJ4GiRVLzkTXBAJMu2qaMWPrS7AANYqdq6vcBcBUdJCVVFceUvJFjaPdGZ2y9WACViL4L"
+        );
+    }
+
+    /// BIP-32 test vector 4: leading zeros in a hardened child's private key, kept when it is
+    /// derived from further.
+    #[test]
+    fn bip32_vector_4_keeps_leading_zeros() {
+        let seed = hex::decode("3ddd5602285899a946114506157c7997e5444528f3003f6134712147db19b678")
+            .unwrap();
+        let m = ExtendedKey::master(&seed).unwrap();
+        let steps: [(&[u32], &str); 3] = [
+            (
+                &[],
+                "xprv9s21ZrQH143K48vGoLGRPxgo2JNkJ3J3fqkirQC2zVdk5Dgd5w14S7fRDyHH4dWNHUgkvsvNDCkvAwcSHNAQwhwgNMgZhLtQC63zxwhQmRv",
+            ),
+            (
+                &[h(0)],
+                "xprv9vB7xEWwNp9kh1wQRfCCQMnZUEG21LpbR9NPCNN1dwhiZkjjeGRnaALmPXCX7SgjFTiCTT6bXes17boXtjq3xLpcDjzEuGLQBM5ohqkao9G",
+            ),
+            (
+                &[h(0), h(1)],
+                "xprv9xJocDuwtYCMNAo3Zw76WENQeAS6WGXQ55RCy7tDJ8oALr4FWkuVoHJeHVAcAqiZLE7Je3vZJHxspZdFHfnBEjHqU5hG1Jaj32dVoS6XLT1",
+            ),
+        ];
+        for (path, xprv) in steps {
+            assert_eq!(
+                m.derive(path).unwrap().to_extended_private(VERSION_XPRV),
+                xprv
+            );
+        }
+    }
+
+    /// SLIP-0010 test vector 2 for Ed25519: a 64-byte seed and the largest hardened indexes.
+    #[test]
+    fn slip10_ed25519_vector_2() {
+        let seed = hex::decode(
+            "fffcf9f6f3f0edeae7e4e1dedbd8d5d2cfccc9c6c3c0bdbab7b4b1aeaba8a5a29f9c999693908d8a8784817e7b7875726f6c696663605d5a5754514e4b484542",
+        )
+        .unwrap();
+        let m = Ed25519Node::master(&seed);
+        // (path, private key, public key without SLIP-0010's leading 00 byte)
+        let steps: [(&[u32], &str, &str); 6] = [
+            (
+                &[],
+                "171cb88b1b3c1db25add599712e36245d75bc65a1a5c9e18d76f9f2b1eab4012",
+                "8fe9693f8fa62a4305a140b9764c5ee01e455963744fe18204b4fb948249308a",
+            ),
+            (
+                &[h(0)],
+                "1559eb2bbec5790b0c65d8693e4d0875b1747f4970ae8b650486ed7470845635",
+                "86fab68dcb57aa196c77c5f264f215a112c22a912c10d123b0d03c3c28ef1037",
+            ),
+            (
+                &[h(0), h(2_147_483_647)],
+                "ea4f5bfe8694d8bb74b7b59404632fd5968b774ed545e810de9c32a4fb4192f4",
+                "5ba3b9ac6e90e83effcd25ac4e58a1365a9e35a3d3ae5eb07b9e4d90bcf7506d",
+            ),
+            (
+                &[h(0), h(2_147_483_647), h(1)],
+                "3757c7577170179c7868353ada796c839135b3d30554bbb74a4b1e4a5a58505c",
+                "2e66aa57069c86cc18249aecf5cb5a9cebbfd6fadeab056254763874a9352b45",
+            ),
+            (
+                &[h(0), h(2_147_483_647), h(1), h(2_147_483_646)],
+                "5837736c89570de861ebc173b1086da4f505d4adb387c6a1b1342d5e4ac9ec72",
+                "e33c0f7d81d843c572275f287498e8d408654fdf0d1e065b84e2e6f157aab09b",
+            ),
+            (
+                &[h(0), h(2_147_483_647), h(1), h(2_147_483_646), h(2)],
+                "551d333177df541ad876a60ea71f00447931c0a9da16f227c11ea080d7391b8d",
+                "47150c75db263559a70d5778bf36abbab30fb061ad69f69ece61a72b0cfa4fc0",
+            ),
+        ];
+        for (path, private, public) in steps {
+            let node = m.derive(path).unwrap();
+            assert_eq!(hex::encode(node.secret()), private, "{path:?}");
+            assert_eq!(hex::encode(&node.public_key()), public, "{path:?}");
+        }
+    }
+
     /// SLIP-0010 test vector 1 for Ed25519.
     #[test]
     fn slip10_ed25519_vector_1() {

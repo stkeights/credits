@@ -376,6 +376,81 @@ mod tests {
         );
     }
 
+    /// Keys for other chains and Credits' own keys come from the same master seed by different
+    /// functions: BIP-32 and SLIP-0010 (HMAC-SHA512 keyed "Bitcoin seed" or "ed25519 seed") at
+    /// hardened purpose, coin-type and account levels here, and `xcr-core`'s length-prefixed
+    /// SHA-256 `domain_hash` under `XCR.WALLET.*` tags there. Neither tree contains a key of the
+    /// other, and no external key is the seed or a value Credits derives from it directly.
+    #[test]
+    fn external_keys_are_separate_from_credits_keys() {
+        let master = seed();
+        let keys = ExternalKeys::derive(&master, Network::Mainnet).unwrap();
+        let practice = ExternalKeys::derive(&master, Network::Practice).unwrap();
+        // What `xcr-core` derives from the master seed itself (`xcr-secrets` `network_seed`,
+        // `xcr-sdk` `wallet_keys`, `history`, `subscriptions`, guardian keys).
+        let mut credits: Vec<[u8; 32]> = vec![master];
+        for chain_id in ["xcr-mainnet-2027", "xcr-testnet-beta-2027"] {
+            credits.push(
+                xcr_crypto::domain_hash(
+                    "XCR.WALLET.NETWORK_SEED.V1",
+                    &[chain_id.as_bytes(), &master],
+                )
+                .0,
+            );
+        }
+        for tag in [
+            "XCR.WALLET.STEALTH_KEY.V1",
+            "XCR.WALLET.POCKET_KEY.V1",
+            "XCR.WALLET.HISTORY_KEY.V1",
+            "XCR.WALLET.SUBS_KEY.V1",
+            "XCR.WALLET.PQ_GUARDIAN.V1",
+        ] {
+            credits.push(xcr_crypto::domain_hash(tag, &[&master]).0);
+        }
+
+        let mut external: Vec<[u8; 32]> = Vec::new();
+        for k in [&keys, &practice] {
+            for chain in [ChainId::Bitcoin, ChainId::Litecoin] {
+                let (account, _) = k.utxo_account(chain).unwrap();
+                external.push(*account.private_key());
+                for branch in [Branch::Receive, Branch::Change] {
+                    external.push(*k.utxo_key(chain, branch, 0).unwrap().private_key());
+                }
+            }
+            external.push(*k.evm_key().private_key());
+            external.push(*k.solana.secret());
+            external.push(k.solana_signing_key().to_bytes());
+            external.push(k.xrpl_signing_key().to_bytes());
+        }
+        for e in &external {
+            assert!(
+                !credits.contains(e),
+                "an external key equals a Credits value"
+            );
+        }
+
+        // Every chain sits under its own hardened purpose and coin type; the account-based
+        // chains keep one key for all networks (chain ids and clusters tell those apart).
+        let distinct_mainnet = [
+            *keys.bitcoin_account.private_key(),
+            *keys.litecoin_account.private_key(),
+            *keys.evm.private_key(),
+            *keys.solana.secret(),
+            keys.xrpl_signing_key().to_bytes(),
+        ];
+        for (i, a) in distinct_mainnet.iter().enumerate() {
+            for b in &distinct_mainnet[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // On the test networks Bitcoin and Litecoin share BIP-44's testnet coin type 1, as other
+        // wallets do, so their practice keys are the same (test coins only).
+        assert_eq!(
+            practice.bitcoin_account.private_key(),
+            practice.litecoin_account.private_key()
+        );
+    }
+
     #[test]
     fn a_different_seed_gives_unrelated_keys() {
         let a = ExternalKeys::derive(&seed(), Network::Mainnet).unwrap();
