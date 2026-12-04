@@ -12,7 +12,7 @@ use super::display::{format_utc_moment, official_mainnet_date, seconds_to_offici
 use super::poller::{evaluate_auto_mainnet_rollover, mainnet_may_be_open, reply_says_mainnet_open};
 use super::session::switch_network;
 use super::{
-    ActiveNetworkMode, UiSnapshot, format_countdown, mainnet_opens_text, mask_figures_in_line,
+    ActiveNetworkMode, UiSnapshot, mainnet_opens_in, mainnet_opens_text, mask_figures_in_line,
     read_state,
 };
 use xcr_consensus::{MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX};
@@ -120,7 +120,10 @@ fn the_official_date_and_countdown_come_from_core() {
     assert_eq!(seconds_to_official_mainnet(MAINNET_GENESIS_UNIX - 90), 90);
     assert_eq!(seconds_to_official_mainnet(MAINNET_GENESIS_UNIX), 0);
     assert_eq!(seconds_to_official_mainnet(MAINNET_GENESIS_UNIX + 3_600), 0);
-    assert_eq!(format_countdown(86_400 + 3_600 + 61), "1d 01h 01m 01s");
+    // Shown coarsely, never as a ticking seconds counter.
+    assert_eq!(mainnet_opens_in(27 * 86_400 - 5), "in 27 days");
+    assert_eq!(mainnet_opens_in(86_400 + 3_600 + 61), "in 26 hours");
+    assert_eq!(mainnet_opens_in(30), "in a minute");
 }
 
 #[test]

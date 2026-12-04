@@ -6,7 +6,9 @@
 use eframe::egui;
 use xcr_ui::{Icon, StatTile, StatusChip, Tone, space};
 
-use crate::backend::{ActiveNetworkMode, CpuPowerMode, UserCommand, format_countdown};
+use crate::backend::{
+    ActiveNetworkMode, CpuPowerMode, UserCommand, mainnet_opens_in, mainnet_opens_text,
+};
 use crate::kit;
 use crate::nav::Screen;
 use crate::shell::Cx;
@@ -180,6 +182,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                         );
                     }
                 } else if snap.auto_mainnet_armed {
+                    // Coarse, with the exact date on hover: no ticking seconds.
                     kit::status_line(
                         ui,
                         &th,
@@ -187,13 +190,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                         Icon::Timer,
                         &if snap.seconds_to_mainnet > 0 {
                             format!(
-                                "Moves to mainnet on its own when it opens: in {}, or earlier if the network is ready.",
-                                format_countdown(snap.seconds_to_mainnet)
+                                "Moves to mainnet on its own when it opens: {}, or earlier if the network is ready.",
+                                mainnet_opens_in(snap.seconds_to_mainnet)
                             )
                         } else {
                             String::from("Moves to mainnet on its own when it opens.")
                         },
-                    );
+                    )
+                    .on_hover_text(mainnet_opens_text(snap.seconds_to_mainnet));
                 } else if snap.mainnet_open {
                     kit::status_line(
                         ui,
@@ -210,15 +214,16 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
                         Icon::Info,
                         &if snap.seconds_to_mainnet > 0 {
                             format!(
-                                "Mainnet opens in {}, or earlier if the network is ready. Switch networks in Node.",
-                                format_countdown(snap.seconds_to_mainnet)
+                                "Mainnet opens {}, or earlier if the network is ready. Switch networks in Node.",
+                                mainnet_opens_in(snap.seconds_to_mainnet)
                             )
                         } else {
                             String::from(
                                 "Mainnet opens when the network is ready. Switch networks in Node.",
                             )
                         },
-                    );
+                    )
+                    .on_hover_text(mainnet_opens_text(snap.seconds_to_mainnet));
                 }
             });
         },

@@ -5,7 +5,7 @@
 use eframe::egui;
 use xcr_ui::{Button, Icon, StatTile, StatusChip, TextField, Tone, space};
 
-use crate::backend::{ActiveNetworkMode, UserCommand, format_countdown, mainnet_opens_text};
+use crate::backend::{ActiveNetworkMode, UserCommand, mainnet_opens_in, mainnet_opens_text};
 use crate::kit;
 use crate::nav::Screen;
 use crate::shell::Cx;
@@ -116,12 +116,17 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
                 if snap.mainnet_open {
                     kit::kv(ui, &th, "Mainnet", "Open");
                 } else if snap.seconds_to_mainnet > 0 {
-                    kit::kv(
-                        ui,
-                        &th,
-                        "Mainnet opens in",
-                        &format_countdown(snap.seconds_to_mainnet),
-                    );
+                    // Coarse, with the exact date on hover: no ticking seconds.
+                    ui.scope(|ui| {
+                        kit::kv(
+                            ui,
+                            &th,
+                            "Mainnet opens",
+                            &mainnet_opens_in(snap.seconds_to_mainnet),
+                        );
+                    })
+                    .response
+                    .on_hover_text(mainnet_opens_text(snap.seconds_to_mainnet));
                 } else {
                     kit::kv(ui, &th, "Mainnet", "Not open yet");
                 }

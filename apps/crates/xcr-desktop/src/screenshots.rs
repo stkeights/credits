@@ -449,6 +449,33 @@ fn together_draws_split_costs_and_pledges_in_stages() {
     }
 }
 
+/// When mainnet opens reads coarsely everywhere ("in 31 days"), with the exact date on hover:
+/// Home, Node and Mining show no seconds counter.
+#[test]
+fn mainnet_opening_is_told_in_days_not_ticking_seconds() {
+    for screen in [Screen::Home, Screen::Node, Screen::Mining] {
+        let mut h = harness(
+            Target::screen(screen),
+            Vec2::new(1440.0, 900.0),
+            false,
+            false,
+            false,
+        );
+        h.state_mut().snap.auto_mainnet_armed = screen == Screen::Mining;
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("in 31 days").next().is_some(),
+            "{screen:?}: no coarse mainnet date"
+        );
+        for counter in ["00m", "04h", "30d "] {
+            assert!(
+                h.query_all_by_label_contains(counter).next().is_none(),
+                "{screen:?}: a countdown in seconds ({counter:?})"
+            );
+        }
+    }
+}
+
 /// The Safety Vault is on Grow, once: its main path is an amount and two buttons in plain
 /// words, and who can cancel, the waiting time, the key names and a withdrawal elsewhere sit
 /// under Details. No part of Security and recovery has a second copy of it.

@@ -368,19 +368,14 @@ fn earnings_card(ui: &mut egui::Ui, cx: &mut Cx) {
         }
         if snap.active_mode == ActiveNetworkMode::PracticeTestnet && !snap.mainnet_open {
             if snap.seconds_to_mainnet > 0 {
-                // In days or hours, not a seconds counter: Home is glanced at often, and a
-                // ticking clock on it reads as pressure to act when there is nothing to do.
-                // Node and Mining keep the exact countdown for those who look for it.
-                let now = kit::now_unix();
+                // In days or hours, not a seconds counter: a ticking clock reads as pressure to
+                // act when there is nothing to do. The exact date is on hover.
                 ui.scope(|ui| {
                     kit::kv(
                         ui,
                         &th,
                         "Mainnet opens",
-                        &crate::together_tab::when(
-                            now.saturating_add(snap.seconds_to_mainnet),
-                            now,
-                        ),
+                        &crate::backend::mainnet_opens_in(snap.seconds_to_mainnet),
                     );
                 })
                 .response

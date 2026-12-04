@@ -145,12 +145,7 @@ pub fn when(unix: u64, now: u64) -> String {
     } else {
         (now - unix, false)
     };
-    let span = match d {
-        0..=89 => String::from("a minute"),
-        90..=5_399 => format!("{} minutes", d.div_ceil(60)),
-        5_400..=129_599 => format!("{} hours", d.div_ceil(3_600)),
-        _ => format!("{} days", d.div_ceil(86_400)),
-    };
+    let span = crate::backend::coarse_span(d);
     if future {
         format!("in {span}")
     } else {

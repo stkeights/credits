@@ -32,13 +32,22 @@ pub(super) fn seconds_to_official_mainnet(now_unix: u64) -> u64 {
     }
 }
 
-/// Time left as `12d 04h 05m 06s`.
-pub fn format_countdown(secs: u64) -> String {
-    let d = secs / 86_400;
-    let h = (secs % 86_400) / 3_600;
-    let m = (secs % 3_600) / 60;
-    let s = secs % 60;
-    format!("{d}d {h:02}h {m:02}m {s:02}s")
+/// A span of time as people say it: "a minute", "40 minutes", "5 hours", "27 days". Rounded
+/// up, and never in seconds.
+pub fn coarse_span(secs: u64) -> String {
+    match secs {
+        0..=89 => String::from("a minute"),
+        90..=5_399 => format!("{} minutes", secs.div_ceil(60)),
+        5_400..=129_599 => format!("{} hours", secs.div_ceil(3_600)),
+        _ => format!("{} days", secs.div_ceil(86_400)),
+    }
+}
+
+/// When mainnet opens, coarsely: "in 27 days". The exact date is in [`mainnet_opens_text`],
+/// for a tooltip. A seconds counter that ticks reads as pressure to act when there is nothing
+/// to do, so none of the screens shows one.
+pub fn mainnet_opens_in(seconds_to_mainnet: u64) -> String {
+    format!("in {}", coarse_span(seconds_to_mainnet))
 }
 
 const MONTHS: [&str; 12] = [
