@@ -185,7 +185,7 @@ pub fn release_authority_is_ready(authority: &ReleaseAuthority) -> bool {
 
 /// What the updater says when this build has no such authority: it checks nothing and installs
 /// nothing, with no fallback to an unsigned checksum.
-pub const NO_RELEASE_AUTHORITY: &str = "This version of Credits has no pinned release keys, so it can't check updates and installs none. Download the newest version from https://github.com/xcr-org/xcr-desktop/releases.";
+pub const NO_RELEASE_AUTHORITY: &str = "This version of Credits has no pinned authentication key and release key, so it can't check an updated version and installs none. Download the newest updated version from https://github.com/xcr-org/xcr-desktop/releases.";
 
 /// The authority every update is checked under, or [`NO_RELEASE_AUTHORITY`] when
 /// [`release_authority_is_ready`] refuses the pinned one.

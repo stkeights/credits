@@ -140,7 +140,7 @@ impl Screen {
             }
             Screen::Settings => "Appearance, privacy of figures, updates and licences.",
             Screen::Advanced => {
-                "The details behind your wallet: its full id, the release key and where data lives."
+                "The details behind your wallet: its full id, the authentication key, the release key and where data lives."
             }
         }
     }

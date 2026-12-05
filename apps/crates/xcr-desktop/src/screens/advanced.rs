@@ -64,7 +64,7 @@ fn details(ui: &mut egui::Ui, cx: &mut Cx) {
         kit::copy_field(
             ui,
             &th,
-            "Pinned release key",
+            "Pinned authentication key",
             &authority.classical_pubkey_hex(),
             true,
         );
@@ -72,7 +72,7 @@ fn details(ui: &mut egui::Ui, cx: &mut Cx) {
         kit::copy_field(
             ui,
             &th,
-            "Pinned quantum-safe release key",
+            "Pinned release key",
             &authority.authority_key_hex(),
             true,
         );
@@ -88,7 +88,7 @@ fn details(ui: &mut egui::Ui, cx: &mut Cx) {
         kit::note(
             ui,
             &th,
-            "Updates are installed only when they're signed with the pinned release key.",
+            "An updated version is installed only when the pinned authentication key and the release key both approve it.",
         );
     });
 }

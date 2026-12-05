@@ -243,12 +243,12 @@ pub fn install_command(app_data_dir: &Path, replace_foreign: bool) -> i32 {
             0
         }
         Ok(CliInstall::AlreadyCurrent(p)) => {
-            println!("{} is already this release's xcr-cli", p.display());
+            println!("{} is already this updated version's xcr-cli", p.display());
             0
         }
         Ok(CliInstall::LeftAlone(p)) => {
             eprintln!(
-                "Left {} as it is: it is an xcr-cli this app didn't install. To replace it with this release's, run: xcr-desktop --install-cli --replace",
+                "Left {} as it is: it is an xcr-cli this app didn't install. To replace it with this updated version's, run: xcr-desktop --install-cli --replace",
                 p.display()
             );
             2

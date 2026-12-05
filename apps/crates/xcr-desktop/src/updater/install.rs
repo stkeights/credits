@@ -70,7 +70,7 @@ pub fn install_and_relaunch(
         let target = fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
         replace_executable_atomically(&target, bytes).map_err(|e| {
             format!(
-                "couldn't replace {}: {e}. Install the new release with its installer.",
+                "couldn't replace {}: {e}. Install the new updated version with its installer.",
                 target.display()
             )
         })?;
@@ -83,7 +83,7 @@ pub fn install_and_relaunch(
         let exe = fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
         let Some(bundle) = enclosing_app_bundle(&exe) else {
             return Err(String::from(
-                "Credits isn't running from Credits.app, so it can't update itself. Install the new release with its installer.",
+                "Credits isn't running from Credits.app, so it can't update itself. Install the new updated version with its installer.",
             ));
         };
         let exe_name = exe.file_name().unwrap_or_default();
@@ -323,7 +323,7 @@ mod macos {
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir(&staging).map_err(|e| {
             format!(
-                "couldn't write beside {}: {e}. Install the new release with its installer.",
+                "couldn't write beside {}: {e}. Install the new updated version with its installer.",
                 bundle.display()
             )
         })?;
