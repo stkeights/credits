@@ -182,7 +182,7 @@ impl State {
 }
 
 fn full(a: &Address) -> String {
-    format!("address:{}", hex_encode(a.as_bytes()))
+    format!("{}", hex_encode(a.as_bytes()))
 }
 
 fn amount_of(s: &str) -> Option<Amount> {

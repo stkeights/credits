@@ -192,7 +192,7 @@ fn balances(ui: &mut Ui, pal: &Palette, snap: &Snapshot, tab: &TabCard) {
 }
 
 fn full(a: &xcr_types::Address) -> String {
-    format!("address:{}", hex_encode(a.as_bytes()))
+    format!("{}", hex_encode(a.as_bytes()))
 }
 
 /// Settling up: what this wallet owes, paid in one all-or-nothing payment.
