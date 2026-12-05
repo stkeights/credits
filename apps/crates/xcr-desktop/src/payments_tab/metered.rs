@@ -182,7 +182,7 @@ fn pay(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState) {
     kit::subheading(ui, th, "Write a cheque");
     ui.columns(2, |c| {
         TextField::new("Payee", &mut m.payee)
-            .hint("@station or xcr1_…")
+            .hint("@station or address:…")
             .show(&mut c[0], th);
         TextField::new("The most they can take (XCR)", &mut m.ceiling)
             .hint("60.00")
@@ -201,7 +201,7 @@ fn pay(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState) {
     let (label, can) = if payee.is_empty() {
         ("Enter the payee", false)
     } else if !payee_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else if ceiling.is_none() {
         ("Enter the most they can take", false)
     } else {

@@ -154,7 +154,7 @@ impl Worker<'_> {
                 let Ok(recipient) = cli_resolve_pocket_address(&to, ep) else {
                     return self.fail(format!(
                         "Couldn't find `{}` on the network. A pre-signed transfer goes to a \
-                         public address (xcr1_…) or an @handle.",
+                         public address (address:…) or an @handle.",
                         to.trim()
                     ));
                 };

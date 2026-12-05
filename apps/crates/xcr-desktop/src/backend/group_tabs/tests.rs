@@ -221,7 +221,7 @@ fn a_split_names_members_by_address_so_shared_names_cannot_be_mixed_up() {
     // The screen tells the two apart as well.
     let names = super::view::member_names(&group);
     assert_ne!(names[&a], names[&b]);
-    assert!(names[&a].starts_with("Alex (xcr1_"));
+    assert!(names[&a].starts_with("Alex (address:"));
 }
 
 #[test]

@@ -313,7 +313,7 @@ mod tests {
             balance: Amount::from_credits(5).unwrap(),
             wallet_move: WalletMove::Ready {
                 words: xcr_sdk::encode_mnemonic_24(&[7u8; 32]),
-                new_short: "xcr1_5eed".into(),
+                new_short: "address:5eed".into(),
             },
             ..UiSnapshot::default()
         });

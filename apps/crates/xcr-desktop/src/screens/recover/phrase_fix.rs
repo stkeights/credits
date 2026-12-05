@@ -356,10 +356,10 @@ fn search_box(
             "Your public address (optional)"
         };
         let bad = (typed_address && address.is_none()).then_some(
-            "Enter it as the app shows it: xcr1_ and 12 letters and numbers, or the full address.",
+            "Enter it as the app shows it: address: and 12 letters and numbers, or the full address.",
         );
         if TextField::new(label, &mut st.address)
-            .hint("xcr1_…")
+            .hint("address:…")
             .mono()
             .helper("Compared on this computer, never sent. It can be from the practice network or mainnet.")
             .error(bad)

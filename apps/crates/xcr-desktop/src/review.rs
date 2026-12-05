@@ -468,7 +468,7 @@ mod tests {
             },
         )
         .hero("25.00 XCR")
-        .address("To", "xcr1_9f2c41aa0b7e")
+        .address("To", "address:9f2c41aa0b7e")
         .line("Network fee (at most)", "0.00001 XCR")
         .warn("Payments can't be undone.")
     }

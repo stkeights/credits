@@ -183,7 +183,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         home_node: sample_home_node(me),
         short_address: me.short_hex(),
         full_address_hex: "3a".repeat(32),
-        stealth_uri: String::from("xcrstealth2_9f3k7m2h9x4c6t0w5n8r1y3j2l7p9d4s6"),
+        stealth_uri: String::from("address/private:9f3k7m2h9x4c6t0w5n8r1y3j2l7p9d4s6"),
         claimed_handle: String::from("@sam.xcr"),
         balance: xcr(1_584.52),
         session_earned: xcr(18.40),
@@ -238,7 +238,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
 /// The send review a user sees after pressing "Review payment".
 fn send_review() -> Review {
     // A whole address, 64 hex characters, as the review shows it.
-    let to = format!("xcr1_{}", "9f3a7c2e".repeat(8));
+    let to = format!("address:{}", "9f3a7c2e".repeat(8));
     Review::new(
         "You're sending",
         "Send 25.00 XCR",

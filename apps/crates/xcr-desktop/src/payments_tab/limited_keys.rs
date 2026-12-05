@@ -187,10 +187,10 @@ fn issue_key_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
                 .desired_width(f32::INFINITY),
         );
     });
-    ui.label("Can pay (an @handle or xcr1_ address; leave empty for anyone)");
+    ui.label("Can pay (an @handle or address: string; leave empty for anyone)");
     ui.add(
         kit::input(&mut st.key_recipient)
-            .hint_text("@arcade or xcr1_…")
+            .hint_text("@arcade or address:…")
             .desired_width(ui.available_width() - 16.0),
     );
     ui.horizontal(|ui| {
@@ -209,7 +209,7 @@ fn issue_key_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
     let (label, can) = if limit.is_none() {
         ("Enter a spending limit", false)
     } else if !recipient_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else {
         ("Review key", true)
     };

@@ -114,7 +114,7 @@ fn form(ui: &mut egui::Ui, cx: &Cx, st: &mut LightningUi, inv: &ln::Invoice, exp
     let maker_error = match maker {
         _ if st.maker.trim().is_empty() => None,
         None => Some(
-            "That isn't a full Credits address. Ask them for their public address: xcr1_ and 64 letters and digits.",
+            "That isn't a full Credits address. Ask them for their public address: address: and 64 letters and digits.",
         ),
         Some(a) if a == snap.pocket_address => Some(
             "That's this wallet's own address. Enter the address of the person with Lightning.",
@@ -122,7 +122,7 @@ fn form(ui: &mut egui::Ui, cx: &Cx, st: &mut LightningUi, inv: &ln::Invoice, exp
         Some(_) => None,
     };
     let _ = TextField::new("Their Credits address", &mut st.maker)
-        .hint("xcr1_ and 64 characters")
+        .hint("address: and 64 characters")
         .helper("The public address of the person with Lightning.")
         .error(maker_error)
         .mono()

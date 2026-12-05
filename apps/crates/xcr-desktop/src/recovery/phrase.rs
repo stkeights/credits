@@ -260,12 +260,12 @@ pub fn checksum_fits(bytes33: &[u8; 33]) -> bool {
     ok
 }
 
-/// An address the person knows, as the bytes to compare: `xcr1_` and the 12 characters the
+/// An address the person knows, as the bytes to compare: `address:` and the 12 characters the
 /// app shows, or the full address, with or without spaces. `None` when it isn't one.
 pub fn parse_address(text: &str) -> Option<Vec<u8>> {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let lower = compact.to_ascii_lowercase();
-    let hex = lower.strip_prefix("xcr1_").unwrap_or(&lower);
+    let hex = lower.strip_prefix("address:").unwrap_or(&lower);
     if hex.len() < 12 || hex.len() > 64 || !hex.len().is_multiple_of(2) {
         return None;
     }

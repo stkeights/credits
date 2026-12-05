@@ -238,7 +238,7 @@ pub(super) fn legacy_split_card(
                     ui.label(RichText::new(format!("Person {}", idx + 1)).strong());
                     ui.add(
                         kit::input(&mut row.recipient)
-                            .hint_text("@handle, private address or charity's xcr1_ address")
+                            .hint_text("@handle, private address or charity's address: string")
                             // Room for the share, "%" and Remove after it, so the hint isn't
                             // cut off at 1024 px.
                             .desired_width((ui.available_width() - 200.0).clamp(160.0, 420.0)),
@@ -283,7 +283,7 @@ pub(super) fn legacy_split_card(
                 {
                     ui.label(
                         RichText::new(
-                            "A message can't go to a public address. Use their @handle or private address (xcrstealth2_…), or clear the message.",
+                            "A message can't go to a public address. Use their @handle or private address (address/private:…), or clear the message.",
                         )
                         .small()
                         .color(pal.danger),
@@ -331,7 +331,7 @@ pub(super) fn legacy_split_card(
         ui.collapsing("Paste a list of people and shares", |ui| {
             ui.add(
                 kit::input_multiline(&mut st.legacy_batch_spec)
-                    .hint_text("xcrstealth2_…:60:All my love; @charity.xcr:40")
+                    .hint_text("address/private:…:60:All my love; @charity.xcr:40")
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 16.0),
             );
@@ -446,7 +446,7 @@ fn is_public_non_stealth_recipient(raw: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    !(t.starts_with("xcrstealth2_")
+    !(t.starts_with("address/private:")
         || t.starts_with('@')
         || t.starts_with("xcrsid1_")
         || t.contains('@'))

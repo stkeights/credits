@@ -183,7 +183,7 @@ fn ask_for_cover(
         return;
     }
     ui.columns(2, |c| {
-        c[0].label("To (@handle or xcr1_ address)");
+        c[0].label("To (@handle or address: string)");
         c[0].add(
             kit::input(&mut st.ask_to)
                 .hint_text("@shop")
@@ -205,7 +205,7 @@ fn ask_for_cover(
     let (label, can) = if to.is_empty() {
         ("Enter a recipient", false)
     } else if !to_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else if amount.is_none() {
         ("Enter an amount", false)
     } else if amount.is_some_and(|a| a > snap.available_wallet_balance()) {

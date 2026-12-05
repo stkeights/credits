@@ -335,7 +335,7 @@ mod tests {
     fn legacy_draft_rows_enforce_100_percent_and_512_byte_note_cap() {
         let rows = vec![
             LegacyDraftRow {
-                recipient: String::from("xcrstealth2_spouse"),
+                recipient: String::from("address/private:spouse"),
                 percent: String::from("60"),
                 personal_note: String::from("For our family"),
             },
@@ -362,7 +362,7 @@ mod tests {
 
         // Rejects >512 byte personal message even with newlines/semicolons:
         let over = vec![LegacyDraftRow {
-            recipient: String::from("xcrstealth2_spouse"),
+            recipient: String::from("address/private:spouse"),
             percent: String::from("100"),
             personal_note: "a;\n".repeat(200),
         }];

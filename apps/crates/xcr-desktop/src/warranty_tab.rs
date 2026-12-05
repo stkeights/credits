@@ -169,7 +169,7 @@ fn form(ui: &mut egui::Ui, cx: &Cx, st: &mut IssueUi) {
     kit::form(ui, |ui| {
         let d = &mut st.draft;
         let _ = TextField::new("Customer", &mut d.customer)
-            .hint("@handle or xcr1_ address")
+            .hint("@handle or address: string")
             .helper("The card goes to their wallet. Ask them for it at the till.")
             .mono()
             .show(ui, &th);

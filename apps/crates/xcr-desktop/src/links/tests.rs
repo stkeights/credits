@@ -170,11 +170,11 @@ fn a_request_is_checked_by_the_recipient_it_names() {
         "@maya.xcr"
     );
     assert_eq!(
-        named_recipient(" xcr:xcr1_9f2c41aa0b7e "),
-        "xcr1_9f2c41aa0b7e"
+        named_recipient(" xcr:address:9f2c41aa0b7e "),
+        "address:9f2c41aa0b7e"
     );
     // Typed recipients are left exactly as they were.
     assert_eq!(named_recipient(" @maya.xcr "), "@maya.xcr");
     assert_eq!(named_recipient("@bob@shop.example"), "@bob@shop.example");
-    assert_eq!(named_recipient("xcr1_9f2c41aa0b7e"), "xcr1_9f2c41aa0b7e");
+    assert_eq!(named_recipient("address:9f2c41aa0b7e"), "address:9f2c41aa0b7e");
 }

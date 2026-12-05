@@ -36,7 +36,7 @@
 //!
 //! - Portfolio maths for Home's stat tiles and holdings: XCR available, in the Safety Vault, in
 //!   the private balance, reserved in orders and escrows, and tokens valued at their market price.
-//! - The "Send another token" card on Pay: send any owned token to an `@handle` or `xcr1_`
+//! - The "Send another token" card on Pay: send any owned token to an `@handle` or `address:`
 //!   address, with the network fee optionally paid in the token, or convert on the way
 //!   ([`crate::converting_pay`]).
 
@@ -178,7 +178,7 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
             ui.add_space(space::SM);
             ui.push_id("token_send", |ui| {
                 TextField::new("To", &mut w_ui.send_recipient)
-                    .hint("@handle or xcr1_ address")
+                    .hint("@handle or address: string")
                     .mono()
                     .show(ui, &th);
                 ui.add_space(space::SM);

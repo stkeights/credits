@@ -150,7 +150,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
             ui.label(RichText::new("To:").small().color(pal.text_muted));
             ui.add(
                 kit::input(&mut st.to)
-                    .hint_text("@alice.xcr or xcr1_…")
+                    .hint_text("@alice.xcr or address:…")
                     .desired_width(ui.available_width() - 16.0),
             );
         }

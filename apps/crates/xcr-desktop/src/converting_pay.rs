@@ -248,7 +248,7 @@ pub fn render_send_option(
     let (label, can) = if to.trim().is_empty() {
         (String::from("Enter a recipient"), false)
     } else if !recipient_ok {
-        (String::from("Use an @handle or xcr1_ address"), false)
+        (String::from("Use an @handle or address: string"), false)
     } else if out_amount.is_none() {
         (format!("Enter what they get in {out_ticker}"), false)
     } else if q.is_none() {

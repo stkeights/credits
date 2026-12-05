@@ -142,14 +142,14 @@ fn presigned_prepare(
         });
         return;
     }
-    ui.label("From (leave empty for this wallet, or a cold wallet's xcr1_ address)");
+    ui.label("From (leave empty for this wallet, or a cold wallet's address: string)");
     ui.add(
         kit::input(&mut st.pre_from)
             .hint_text(snap.short_address.as_str())
             .desired_width(ui.available_width() - 16.0),
     );
     ui.columns(2, |c| {
-        c[0].label("To (@handle or xcr1_ address)");
+        c[0].label("To (@handle or address: string)");
         c[0].add(
             kit::input(&mut st.pre_to)
                 .hint_text("@landlord")
@@ -172,7 +172,7 @@ fn presigned_prepare(
     let (label, can) = if st.pre_to.trim().is_empty() {
         ("Enter a recipient", false)
     } else if !to_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else if amount.is_none() {
         ("Enter an amount", false)
     } else if let Err(missing) = when {

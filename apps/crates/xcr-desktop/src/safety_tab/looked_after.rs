@@ -297,7 +297,7 @@ fn wards_card(
             "Their private address (only without an @handle)",
             &mut f.ward_private,
         )
-        .hint("Starts with xcrstealth2_")
+        .hint("Starts with address/private:")
         .mono()
         .show(ui, th);
         let handle = f.ward_who.trim().starts_with('@');

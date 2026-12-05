@@ -223,7 +223,7 @@ fn switch_network_isolates_vault_legacy_handle_and_spread_bot() {
         ..UiSnapshot::default()
     };
     init.exchange.spread_bot.enabled = true;
-    init.exchange.spread_bot.proxy_address_short = String::from("xcr1_testbot");
+    init.exchange.spread_bot.proxy_address_short = String::from("address:testbot");
     init.legacy.owner_status = Some(LegacyOwnerStatusWire {
         owner: Address::from_bytes([1; 32]),
         has_policy: true,

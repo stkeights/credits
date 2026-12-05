@@ -750,7 +750,7 @@ fn my_pocket(
         ui.columns(2, |c| {
             c[0].add(
                 kit::input(&mut st.pay_to)
-                    .hint_text("@shop or xcr1_…")
+                    .hint_text("@shop or address:…")
                     .desired_width(f32::INFINITY),
             );
             c[1].add(

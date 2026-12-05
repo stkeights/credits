@@ -95,9 +95,9 @@ fn only_whole_group_codes_are_taken() {
     assert!(is_group_code("xcrgroupiou1_abc"));
     assert!(is_group_code("xcrgroupsig1_abc"));
     assert!(!is_group_code("xcrpart1_abc"));
-    assert!(!is_group_code("xcr1_abc"));
+    assert!(!is_group_code("address:abc"));
     let mut st = crate::together_tab::TogetherUi::default();
-    assert!(!st.accept_code("xcr1_abc"));
+    assert!(!st.accept_code("address:abc"));
     assert_eq!(st.segment, 0);
     assert!(st.accept_code(" xcrgroupiou1_abc "));
     assert_eq!(st.segment, 1, "a group code opens Split costs");

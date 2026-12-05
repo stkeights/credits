@@ -179,7 +179,7 @@ fn one_missing_word_has_a_few_candidates_and_the_right_one_is_among_them() {
         assert!(decode_mnemonic_24(&c.words).is_ok(), "core disagrees");
         assert_eq!(c.filled.len(), 1);
         assert_eq!(c.filled[0].0, 6);
-        assert!(c.address.starts_with("xcr1_"));
+        assert!(c.address.starts_with("address:"));
     }
     let right = found.iter().find(|c| c.words == words).unwrap();
     assert_eq!(right.filled[0].1, list[6]);
@@ -347,7 +347,7 @@ fn every_word_known_is_just_a_check() {
 #[test]
 fn addresses_are_read_as_the_app_shows_them() {
     assert_eq!(
-        phrase::parse_address("xcr1_0123456789ab"),
+        phrase::parse_address("address:0123456789ab"),
         Some(vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab])
     );
     assert_eq!(
@@ -358,7 +358,7 @@ fn addresses_are_read_as_the_app_shows_them() {
         phrase::parse_address(&"ab".repeat(32)).map(|v| v.len()),
         Some(32)
     );
-    assert_eq!(phrase::parse_address("xcr1_0123"), None);
-    assert_eq!(phrase::parse_address("xcr1_0123456789ag"), None);
-    assert_eq!(phrase::parse_address("xcrstealth2_abc"), None);
+    assert_eq!(phrase::parse_address("address:0123"), None);
+    assert_eq!(phrase::parse_address("address:0123456789ag"), None);
+    assert_eq!(phrase::parse_address("address/private:abc"), None);
 }

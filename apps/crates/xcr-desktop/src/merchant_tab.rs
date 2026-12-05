@@ -287,7 +287,7 @@ fn pay_form(
         ui,
         "Payment link or address",
         &mut st.pay_to,
-        "xcr:…?receipt=http://… or xcrstealth2_…",
+        "xcr:…?receipt=http://… or address/private:…",
     );
     let to = st.pay_to.trim().to_owned();
     let link: Option<Result<ReceiptLink, String>> =

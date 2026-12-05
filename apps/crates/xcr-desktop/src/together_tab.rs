@@ -188,9 +188,9 @@ pub fn when(unix: u64, now: u64) -> String {
 /// A full address in the review groups of four; anything else (an @handle) on one line.
 pub(crate) fn who(r: Review, label: &str, text: &str) -> Review {
     let t = text.trim();
-    let hex = t.strip_prefix("xcr1_").unwrap_or(t);
+    let hex = t.strip_prefix("address:").unwrap_or(t);
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        r.address(label, format!("xcr1_{hex}"))
+        r.address(label, format!("address:{hex}"))
     } else {
         r.line(label, t)
     }
@@ -317,7 +317,7 @@ fn held_payments_card(
                 ui,
                 "Their address or @handle",
                 &mut st.held_to,
-                "xcr1_… (their full address) or @name",
+                "address:… (their full address) or @name",
             );
             ui.horizontal(|ui| {
                 ui.label("Amount:");

@@ -127,7 +127,7 @@ pub(super) fn contacts_card(
             );
             ui.add(
                 kit::input(&mut st.contact_address)
-                    .hint_text("@handle, xcr1_… or private address")
+                    .hint_text("@handle, address:… or private address")
                     .desired_width(260.0),
             );
             let ok = !st.contact_name.trim().is_empty()

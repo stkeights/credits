@@ -211,10 +211,10 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
                 }
                 Some("Public address") => "A public address.",
                 Some(_) => "A private address: nobody else sees who you paid.",
-                None => "An @handle, an xcr1_ address or a payment request. Paste, or type it.",
+                None => "An @handle, an address: string or a payment request. Paste, or type it.",
             };
             let to_resp = TextField::new("To", &mut st.send_to)
-                .hint("@handle, xcr1_ address or payment request")
+                .hint("@handle, address: string or payment request")
                 .helper(helper)
                 .error(err.as_deref())
                 .mono()
@@ -463,12 +463,12 @@ fn drop_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
 // Receive
 // ---------------------------------------------------------------------------------------------
 
-/// The address people pay: the full `xcr1_` address.
+/// The address people pay: the full `address:` address.
 pub fn full_address(snap: &crate::backend::UiSnapshot) -> String {
     if snap.full_address_hex.is_empty() {
         snap.short_address.clone()
     } else {
-        format!("xcr1_{}", snap.full_address_hex)
+        format!("address:{}", snap.full_address_hex)
     }
 }
 

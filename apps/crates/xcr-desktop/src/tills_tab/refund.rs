@@ -82,7 +82,7 @@ pub(super) fn refund_form(ui: &mut egui::Ui, cx: &Cx, view: &TillsView, st: &mut
     );
     ui.add_space(space::XS);
     let _ = TextField::new("Refund to", &mut form.to)
-        .hint("@handle or xcr1_ address")
+        .hint("@handle or address: string")
         .mono()
         .show(ui, &th);
     let _ = AmountInput::new("Amount", &mut form.amount, "XCR").show(ui, &th);
