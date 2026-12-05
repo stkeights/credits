@@ -967,7 +967,7 @@ pub fn demo_external() -> xcr_multichain::app::View {
     ];
     let holdings = ExternalAsset::ALL
         .into_iter()
-        .filter(|a| a.available_on(network))
+        .filter(|a| a.offered_at_launch() && a.available_on(network))
         .map(|asset| {
             let found = held.iter().find(|(a, ..)| *a == asset);
             Holding {
@@ -979,6 +979,7 @@ pub fn demo_external() -> xcr_multichain::app::View {
         .collect();
     let chains = ChainId::ALL
         .into_iter()
+        .filter(|chain| chain.offered_at_launch())
         .map(|chain| ChainView {
             chain,
             address: keys.address(chain),

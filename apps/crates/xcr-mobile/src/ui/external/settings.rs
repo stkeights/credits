@@ -88,7 +88,7 @@ pub(super) fn show(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State
             ui,
             pal,
             "Other assets",
-            "Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin",
+            "Bitcoin. Other coins are not available yet.",
             &mut on,
         ) {
             engine.act(Action::SetEnabled(on));
@@ -187,7 +187,7 @@ fn servers(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, view: 
         widgets::note(
             ui,
             pal,
-            "Balances and payments go through public servers for each chain. To keep your addresses to yourself, point a chain at your own node.",
+            "Balances and payments go through public Bitcoin servers. To keep your address to yourself, point Bitcoin at your own node.",
         );
         if chain_picker(ui, pal, "ext_node", view, &mut st.node_chain) {
             st.node_url = st
@@ -327,7 +327,7 @@ fn export(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, view: &
         widgets::note(
             ui,
             pal,
-            "Your recovery phrase restores everything in this app. Other apps can't read it, so each chain has a key in the form its own wallets import. You are never locked in.",
+            "Your recovery phrase restores everything in this app. Other apps can't read it, so Bitcoin has a key in the form other Bitcoin wallets import. You are never locked in.",
         );
         if chain_picker(ui, pal, "ext_export", view, &mut st.export_chain) {
             st.export = None;

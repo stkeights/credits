@@ -84,8 +84,8 @@ pub fn check_fee(amount_cents: u64, fee_cents: u64) -> FeeCheck {
 
 impl FeeCheck {
     /// The banner for a high fee, such as: "Network fee is $2.40 AUD (16% of your $15.00
-    /// payment). If the recipient accepts XCR, USDC on Solana or Base, XRP or Litecoin,
-    /// switching would save almost all of it." `None` unless the fee is high.
+    /// payment). If the recipient accepts XCR, switching would save almost all of it."
+    /// `None` unless the fee is high.
     pub fn warning(&self, currency: &str) -> Option<String> {
         if self.level != FeeLevel::High {
             return None;
@@ -97,8 +97,7 @@ impl FeeCheck {
         };
         Some(format!(
             "Network fee is {} {currency} ({percent} of your {} payment). If the recipient \
-             accepts XCR, USDC on Solana or Base, XRP or Litecoin, switching would save almost \
-             all of it.",
+             accepts XCR, switching would save almost all of it.",
             money(self.fee_cents),
             money(self.amount_cents),
         ))
@@ -137,7 +136,7 @@ mod tests {
         assert_eq!(
             c.warning("AUD").unwrap(),
             "Network fee is $2.40 AUD (16% of your $15.00 payment). If the recipient accepts \
-             XCR, USDC on Solana or Base, XRP or Litecoin, switching would save almost all of it."
+             XCR, switching would save almost all of it."
         );
         assert_eq!(check_fee(10_000, 50).warning("AUD"), None);
     }

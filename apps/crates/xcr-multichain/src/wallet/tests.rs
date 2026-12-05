@@ -89,7 +89,7 @@ fn usdc_on_base_from_quote_to_broadcast() {
     let e = Endpoints::default();
     let k = keys();
     let request = SendRequest::new(USDC_BASE, EVM_TO, Amount::Exact(12_500_000));
-    let q = quote(ctx(&t, &e), &k, None, &request, 1000).unwrap();
+    let q = quote_prepared(ctx(&t, &e), &k, None, &request, 1000).unwrap();
     assert_eq!(q.amount, 12_500_000);
     assert_eq!(q.recipient, EVM_TO);
     assert_eq!(
@@ -109,7 +109,7 @@ fn usdc_on_base_from_quote_to_broadcast() {
             .contains("0x420000000000000000000000000000000000000F")
     );
 
-    let sent = send(ctx(&t, &e), &k, &q).unwrap();
+    let sent = send_prepared(ctx(&t, &e), &k, &q).unwrap();
     assert_eq!(sent.fee, q.fee);
     // The broadcast transaction is exactly the reference one for these fields, except for
     // the fee fields quoted here; its recipient and amount are in the call data.
@@ -132,7 +132,7 @@ fn stablecoins_without_gas_are_explained_not_failed() {
     ]);
     let e = Endpoints::default();
     let request = SendRequest::new(USDC_BASE, EVM_TO, Amount::Exact(1_000_000));
-    let err = quote(ctx(&t, &e), &keys(), None, &request, 0).unwrap_err();
+    let err = quote_prepared(ctx(&t, &e), &keys(), None, &request, 0).unwrap_err();
     assert!(matches!(err, SendError::NeedsFeeBalance { have: 0, .. }));
     assert!(err.to_string().contains("paid in ETH"));
 }
@@ -153,7 +153,7 @@ fn send_all_ether_leaves_exactly_the_fee_ceiling() {
     ]);
     let e = Endpoints::default();
     let request = SendRequest::new(eth, EVM_TO, Amount::All);
-    let q = quote(ctx(&t, &e), &keys(), None, &request, 0).unwrap();
+    let q = quote_prepared(ctx(&t, &e), &keys(), None, &request, 0).unwrap();
     let max_fee = 20_971u128 * 21_000_000_000;
     assert_eq!(q.max_fee, max_fee);
     assert_eq!(q.amount, balance - max_fee);
@@ -169,7 +169,7 @@ fn send_all_ether_leaves_exactly_the_fee_ceiling() {
     ]);
     let request = SendRequest::new(eth, EVM_TO, Amount::Exact(1000));
     assert!(matches!(
-        quote(ctx(&t, &e), &keys(), None, &request, 0),
+        quote_prepared(ctx(&t, &e), &keys(), None, &request, 0),
         Err(SendError::InsufficientFunds { .. })
     ));
 }
@@ -189,7 +189,7 @@ fn evm_refusals_before_any_request() {
     ] {
         let t = script(&[rpc("\"0x1\"")]);
         assert_eq!(
-            quote(
+            quote_prepared(
                 ctx(&t, &e),
                 &k,
                 None,
@@ -204,7 +204,7 @@ fn evm_refusals_before_any_request() {
         chain: ChainId::Arbitrum,
     };
     assert_eq!(
-        quote(
+        quote_prepared(
             ctx(&t, &e),
             &k,
             None,
@@ -215,7 +215,7 @@ fn evm_refusals_before_any_request() {
         SendError::Unsupported
     );
     assert_eq!(
-        quote(
+        quote_prepared(
             ctx(&t, &e),
             &k,
             None,
@@ -259,12 +259,12 @@ fn xrp_payment_with_tag() {
     let k = keys();
     let mut request = SendRequest::new(ExternalAsset::Xrp, XRP_TO, Amount::Exact(2_500_000));
     request.destination_tag = Some(12345);
-    let q = quote(ctx(&t, &e), &k, None, &request, 0).unwrap();
+    let q = quote_prepared(ctx(&t, &e), &k, None, &request, 0).unwrap();
     assert_eq!(
         (q.amount, q.fee, q.destination_tag),
         (2_500_000, 12, Some(12345))
     );
-    let sent = send(ctx(&t, &e), &k, &q).unwrap();
+    let sent = send_prepared(ctx(&t, &e), &k, &q).unwrap();
     assert_eq!(sent.tx_id.len(), 64);
     let entry = sent_entry(&q, &sent, 77, None, None, "rent");
     assert_eq!(entry.counterparty, format!("{XRP_TO} (tag 12345)"));
@@ -280,7 +280,7 @@ fn xrp_guard_rails() {
         let t = script(&[state, fee, mine, theirs]);
         let mut request = SendRequest::new(ExternalAsset::Xrp, XRP_TO, amount);
         request.destination_tag = tag;
-        quote(ctx(&t, &e), &k, None, &request, 0)
+        quote_prepared(ctx(&t, &e), &k, None, &request, 0)
     };
     // No tag for an account that requires one.
     assert_eq!(
@@ -354,7 +354,7 @@ fn xrp_fee_from_a_dishonest_server_is_refused() {
     let e = Endpoints::default();
     let request = SendRequest::new(ExternalAsset::Xrp, XRP_TO, Amount::Exact(1_000_000));
     assert!(matches!(
-        quote(ctx(&t, &e), &keys(), None, &request, 0),
+        quote_prepared(ctx(&t, &e), &keys(), None, &request, 0),
         Err(SendError::Network(NetError::BadReply(_)))
     ));
 }
@@ -401,14 +401,14 @@ fn usdc_on_solana_to_someone_new_discloses_the_account_cost() {
     let mut request = SendRequest::new(asset, &sol_recipient(), Amount::Exact(12_500_000));
     request.memo = Some("Order 42".into());
     request.references = vec![[3u8; 32]];
-    let q = quote(ctx(&t, &e), &k, None, &request, 500).unwrap();
+    let q = quote_prepared(ctx(&t, &e), &k, None, &request, 500).unwrap();
     assert_eq!(q.amount, 12_500_000);
     assert_eq!(q.fee_asset, ExternalAsset::Sol);
     // One signature plus the priority fee on 65,000 units at 1,000 micro-lamports.
     assert_eq!(q.fee, 5000 + 65);
     assert_eq!(q.extra_cost.map(|c| c.0), Some(2_039_280));
     assert_eq!(q.expires_unix, 540);
-    let sent = send(ctx(&t, &e), &k, &q).unwrap();
+    let sent = send_prepared(ctx(&t, &e), &k, &q).unwrap();
     assert_eq!(
         crate::base58::decode(crate::base58::BITCOIN, &sent.tx_id)
             .unwrap()
@@ -440,7 +440,7 @@ fn solana_needs_sol_for_fees_and_respects_rent() {
     ]);
     let request = SendRequest::new(asset, &sol_recipient(), Amount::Exact(1_000_000));
     assert_eq!(
-        quote(ctx(&t, &e), &k, None, &request, 0).unwrap_err(),
+        quote_prepared(ctx(&t, &e), &k, None, &request, 0).unwrap_err(),
         SendError::NeedsFeeBalance {
             fee_asset: ExternalAsset::Sol,
             needed: 5000 + 2_039_280,
@@ -458,7 +458,7 @@ fn solana_needs_sol_for_fees_and_respects_rent() {
     ]);
     let request = SendRequest::new(ExternalAsset::Sol, &sol_recipient(), Amount::Exact(500_000));
     assert!(matches!(
-        quote(ctx(&t, &e), &k, None, &request, 0),
+        quote_prepared(ctx(&t, &e), &k, None, &request, 0),
         Err(SendError::BelowMinimumForNewAccount {
             minimum: 890_880,
             ..
@@ -478,7 +478,7 @@ fn solana_needs_sol_for_fees_and_respects_rent() {
         Amount::Exact(999_900_000),
     );
     assert!(matches!(
-        quote(ctx(&t, &e), &k, None, &request, 0),
+        quote_prepared(ctx(&t, &e), &k, None, &request, 0),
         Err(SendError::InsufficientFunds { .. })
     ));
 
@@ -486,7 +486,7 @@ fn solana_needs_sol_for_fees_and_respects_rent() {
     let t = script(&[rpc("\"EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG\"")]);
     let request = SendRequest::new(ExternalAsset::Sol, &sol_recipient(), Amount::All);
     assert!(matches!(
-        quote(ctx(&t, &e), &k, None, &request, 0),
+        quote_prepared(ctx(&t, &e), &k, None, &request, 0),
         Err(SendError::Network(_))
     ));
     assert_eq!(t.request_count(), 1);
@@ -542,7 +542,7 @@ fn bitcoin_payment_uses_confirmed_coins_and_the_next_change_address() {
     let to = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
     let request = SendRequest::new(ExternalAsset::Btc, to, Amount::Exact(50_000));
     let account = btc_account();
-    let q = quote(ctx(&router, &e), &k, Some(&account), &request, 0).unwrap();
+    let q = quote_prepared(ctx(&router, &e), &k, Some(&account), &request, 0).unwrap();
     assert_eq!(q.amount, 50_000);
     // One input, a Taproot output and change, at 5 units per virtual byte.
     assert!((700..=800).contains(&q.fee), "{}", q.fee);
@@ -552,7 +552,7 @@ fn bitcoin_payment_uses_confirmed_coins_and_the_next_change_address() {
     assert_eq!(plan.change.as_ref().unwrap().index, 3);
     assert_eq!(plan.selection.change, 150_000 - 50_000 - q.fee as u64);
 
-    let sent = send(ctx(&router, &e), &k, &q).unwrap();
+    let sent = send_prepared(ctx(&router, &e), &k, &q).unwrap();
     assert_eq!(sent.fee, q.fee);
     let raw = posted.lock().unwrap().clone();
     assert!(raw.starts_with("02000000000101"));
@@ -565,7 +565,7 @@ fn bitcoin_payment_uses_confirmed_coins_and_the_next_change_address() {
     // The unconfirmed coin from someone else does not count toward what can be sent.
     let request = SendRequest::new(ExternalAsset::Btc, to, Amount::Exact(500_000));
     assert!(matches!(
-        quote(ctx(&router, &e), &k, Some(&account), &request, 0),
+        quote_prepared(ctx(&router, &e), &k, Some(&account), &request, 0),
         Err(SendError::InsufficientFunds { .. })
     ));
     // A Litecoin address is not a Bitcoin recipient.
@@ -575,7 +575,7 @@ fn bitcoin_payment_uses_confirmed_coins_and_the_next_change_address() {
         Amount::Exact(50_000),
     );
     assert_eq!(
-        quote(ctx(&router, &e), &k, Some(&account), &request, 0).unwrap_err(),
+        quote_prepared(ctx(&router, &e), &k, Some(&account), &request, 0).unwrap_err(),
         SendError::BadRecipient
     );
 }
@@ -700,7 +700,29 @@ fn practice_keys_cannot_be_used_on_mainnet() {
     let e = Endpoints::default();
     let request = SendRequest::new(ExternalAsset::Xrp, XRP_TO, Amount::Exact(1));
     assert_eq!(
-        quote(ctx(&t, &e), &practice, None, &request, 0).unwrap_err(),
+        quote_prepared(ctx(&t, &e), &practice, None, &request, 0).unwrap_err(),
         SendError::Unsupported
     );
+}
+
+#[test]
+fn the_apps_can_price_bitcoin_and_refuse_every_other_coin() {
+    let t = script(&[]);
+    let e = Endpoints::default();
+    let keys = keys();
+    for asset in [
+        ExternalAsset::Ltc,
+        ExternalAsset::Eth {
+            chain: ChainId::Ethereum,
+        },
+        ExternalAsset::Sol,
+        ExternalAsset::Xrp,
+    ] {
+        let request = SendRequest::new(asset, "recipient", Amount::Exact(1));
+        assert_eq!(
+            quote(ctx(&t, &e), &keys, None, &request, 0).unwrap_err(),
+            SendError::Unsupported,
+            "{asset:?}"
+        );
+    }
 }

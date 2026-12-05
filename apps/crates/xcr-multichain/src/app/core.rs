@@ -261,7 +261,7 @@ impl Core {
         let saved = Saved::load(&store::state_path(&dir, network), &master_seed);
         let chains: Vec<ChainId> = ChainId::ALL
             .into_iter()
-            .filter(|c| c.native_asset().available_on(network))
+            .filter(|c| c.offered_at_launch() && c.native_asset().available_on(network))
             .collect();
         *self.shared.keys.lock().unwrap() = Some(Arc::clone(&keys));
         *self.shared.ledger.lock().unwrap() = ledger;
@@ -919,7 +919,7 @@ impl Core {
             Some(s) => {
                 let holdings = ExternalAsset::ALL
                     .into_iter()
-                    .filter(|a| a.available_on(s.network))
+                    .filter(|a| a.offered_at_launch() && a.available_on(s.network))
                     .map(|asset| {
                         let units = s.snapshots.get(&asset.chain()).map(|x| x.balance(asset));
                         let cents = units.and_then(|u| {

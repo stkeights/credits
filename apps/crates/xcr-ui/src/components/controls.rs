@@ -48,7 +48,7 @@ use crate::{Icon, IconStyle, Palette, TextRole, Weight, radius, space};
 // Segmented control
 // ---------------------------------------------------------------------------------------------
 
-/// A pill track for 2–4 peer views: "Swap / Orders / Other coins / Cash", "Week / Month / Year".
+/// A pill track for 2–4 peer views: "Swap / Orders / Bitcoin / Cash", "Week / Month / Year".
 #[must_use]
 pub struct SegmentedControl<'a> {
     selected: &'a mut usize,

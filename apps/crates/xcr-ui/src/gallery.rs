@@ -197,7 +197,7 @@ fn column_a(ui: &mut Ui, theme: &Theme, state: &mut GalleryState) {
     let _ = SegmentedControl::new(&mut state.period, &["Week", "Month", "Year"]).show(ui, theme);
     let _ = SegmentedControl::new(
         &mut state.trade_view,
-        &["Swap", "Orders", "Other coins", "Cash"],
+        &["Swap", "Orders", "Bitcoin", "Cash"],
     )
     .full_width()
     .show(ui, theme);

@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Trade (`docs/DESIGN.md` §7): Swap (the best of the pool and the order book), Orders (limit
-//! orders, the live book and your open orders), Other coins and Cash ([`super::p2p`]), plus
+//! orders, the live book and your open orders), Bitcoin and Cash ([`super::p2p`]), plus
 //! bundles of several steps that all happen or none do ([`super::bundle`]).
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
@@ -120,7 +120,7 @@ pub fn show(
         &[
             (View::Swap, "Swap"),
             (View::Orders, "Orders"),
-            (View::Coins, "Other coins"),
+            (View::Coins, "Bitcoin"),
             (View::Cash, "Cash"),
         ],
     );

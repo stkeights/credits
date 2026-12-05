@@ -32,7 +32,10 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The chains and assets the wallet holds, and the token registry.
+//! The chains and assets this crate can hold, and the token registry.
+//!
+//! Launch offers Bitcoin. The other chains stay here so a later review can turn one on without
+//! changing a key, and the apps do not show or spend them.
 //!
 //! Token contracts and mints are fixed in this file and were each checked against the issuer's
 //! own published list (Circle for USDC, Tether for USDT). They are never fetched: a wrong
@@ -67,6 +70,11 @@ impl ChainId {
         ChainId::Solana,
         ChainId::Xrpl,
     ];
+
+    /// Whether the apps offer this chain. Launch offers Bitcoin.
+    pub fn offered_at_launch(self) -> bool {
+        matches!(self, ChainId::Bitcoin)
+    }
 
     /// The short name stored in history records.
     pub fn slug(self) -> &'static str {
@@ -201,6 +209,11 @@ impl ExternalAsset {
         ExternalAsset::Sol,
         ExternalAsset::Xrp,
     ];
+
+    /// Whether the apps offer this asset. Launch offers Bitcoin.
+    pub fn offered_at_launch(self) -> bool {
+        matches!(self, ExternalAsset::Btc)
+    }
 
     /// False for a combination the wallet does not hold, such as USDT on Base.
     pub fn is_supported(self) -> bool {
@@ -494,5 +507,17 @@ mod tests {
             parse_units(&format_units(u128::MAX, 38), 38),
             Some(u128::MAX)
         );
+    }
+
+    #[test]
+    fn launch_offers_bitcoin_only() {
+        assert!(ChainId::Bitcoin.offered_at_launch());
+        assert!(ExternalAsset::Btc.offered_at_launch());
+        for chain in ChainId::ALL {
+            assert_eq!(chain.offered_at_launch(), chain == ChainId::Bitcoin);
+        }
+        for asset in ExternalAsset::ALL {
+            assert_eq!(asset.offered_at_launch(), asset == ExternalAsset::Btc);
+        }
     }
 }

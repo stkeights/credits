@@ -83,6 +83,19 @@ pub struct PaymentRequest {
     pub lightning: Option<String>,
 }
 
+impl PaymentRequest {
+    /// Whether the apps may pay this. Launch offers Bitcoin. A bare address that names no chain
+    /// is not offered.
+    pub fn offered_at_launch(&self) -> bool {
+        match (self.chain, self.asset) {
+            (Some(chain), Some(asset)) => chain.offered_at_launch() && asset.offered_at_launch(),
+            (Some(chain), None) => chain.offered_at_launch(),
+            (None, Some(asset)) => asset.offered_at_launch(),
+            (None, None) => false,
+        }
+    }
+}
+
 /// Classifies `text` for a wallet on `network`.
 pub fn classify(text: &str, network: Network) -> Scanned {
     let text = text.trim();

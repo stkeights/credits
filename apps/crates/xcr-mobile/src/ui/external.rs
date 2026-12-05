@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Other assets: Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP held by the same
+//! Other assets: Bitcoin, held by the same
 //! recovery phrase. The list of holdings, one asset's Receive and Send, and their settings.
 //!
 //! Everything here draws `xcr_multichain::app::View` and asks its engine to act; the engine
@@ -187,6 +187,14 @@ impl State {
 
     fn fill(&mut self, request: PaymentRequest) {
         self.message = None;
+        if !request.offered_at_launch() {
+            self.page = Page::List;
+            self.choosing = None;
+            self.message = Some(
+                "This wallet offers Bitcoin. Other coins are not available yet.".to_owned(),
+            );
+            return;
+        }
         let Some(asset) = request
             .asset
             .or_else(|| request.chain.map(ChainId::native_asset))
@@ -255,7 +263,7 @@ fn shown(snap: &Snapshot, text: String) -> String {
 pub fn home_summary(snap: &Snapshot, view: &View) -> (String, String) {
     if !view.enabled {
         return (
-            String::from("Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin"),
+            String::from("Bitcoin. Other coins are not available yet."),
             String::from("›"),
         );
     }
@@ -322,13 +330,13 @@ fn list(
             widgets::note(
                 ui,
                 pal,
-                "Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin. Only you hold the keys, and your recovery phrase restores them all.",
+                "Bitcoin. Only you hold the keys, and your recovery phrase restores them. Other coins are not available yet.",
             );
             widgets::callout(
                 ui,
                 pal,
                 Tone::Info,
-                "Turning this on asks public servers for your balances. They can see your addresses on those chains and where you connect from. You can use your own servers instead, in the settings here.",
+                "Turning this on asks public servers for your balance. They can see your Bitcoin address and where you connect from. You can use your own server instead, in the settings here.",
             );
             if widgets::primary(ui, pal, "Turn on", true).clicked() {
                 engine.act(Action::SetEnabled(true));
@@ -352,7 +360,7 @@ fn list(
             widgets::note(
                 ui,
                 pal,
-                "Practice network: these are test coins on each chain's test network. They have no value.",
+                "Practice network: these are test coins on Bitcoin's test network. They have no value.",
             );
         }
         ui.horizontal(|ui| {
@@ -371,7 +379,7 @@ fn list(
             pal,
             Tone::Info,
             &format!(
-                "Choose what to send to {}. That address works on Ethereum, Base and Arbitrum, so check which one the recipient asked for.",
+                "Choose what to send to {}.",
                 short(&request.recipient)
             ),
         );

@@ -262,7 +262,23 @@ pub enum Outcome {
 }
 
 /// Prices `request` and checks it against the network. `now_unix` stamps the quote's expiry.
+/// Launch prices Bitcoin. Any other asset is refused here, before a chain is asked.
 pub fn quote(
+    ctx: Ctx<'_>,
+    keys: &ExternalKeys,
+    account: Option<&UtxoAccount>,
+    request: &SendRequest,
+    now_unix: u64,
+) -> Result<Quote, SendError> {
+    if !request.asset.offered_at_launch() {
+        return Err(SendError::Unsupported);
+    }
+    quote_prepared(ctx, keys, account, request, now_unix)
+}
+
+/// Prices a payment the way the chain engines do, including coins the apps do not offer.
+/// The engines stay so a later review can turn one on. [`quote`] is what the apps call.
+pub(crate) fn quote_prepared(
     ctx: Ctx<'_>,
     keys: &ExternalKeys,
     account: Option<&UtxoAccount>,
@@ -300,8 +316,20 @@ pub(crate) fn broadcast_result<T>(
     }
 }
 
-/// Signs `quote` and broadcasts it.
+/// Signs `quote` and broadcasts it. Launch broadcasts Bitcoin.
 pub fn send(ctx: Ctx<'_>, keys: &ExternalKeys, quote: &Quote) -> Result<Sent, SendError> {
+    if !quote.asset.offered_at_launch() {
+        return Err(SendError::Unsupported);
+    }
+    send_prepared(ctx, keys, quote)
+}
+
+/// Broadcasts a quote the engines built, including a coin the apps do not offer.
+pub(crate) fn send_prepared(
+    ctx: Ctx<'_>,
+    keys: &ExternalKeys,
+    quote: &Quote,
+) -> Result<Sent, SendError> {
     if keys.network() != ctx.network {
         return Err(SendError::Unsupported);
     }
