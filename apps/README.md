@@ -188,7 +188,7 @@ xcr-cli release-verify desktop-update.manifest <file>
 | [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) (this repository) | Credits Desktop (`xcr-desktop`) for Windows and Linux (macOS coming soon), and its signed update manifests |
 | [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`) |
 | [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`) |
-| [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
+| [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
 
 ## Contributing
 
