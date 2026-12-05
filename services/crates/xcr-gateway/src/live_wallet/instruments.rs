@@ -153,25 +153,27 @@ impl CounterChain {
 
 /// Whether `swaps/CreditAtomicSwap.sol` has had its independent audit. It has not, so the
 /// project deploys it nowhere. Launch does not open other coins when this becomes true: Mainnet
-/// lists Bitcoin and Lightning only, the same rule as xcr-core's `swap_offer_open_on_mainnet`
+/// lists Bitcoin, Litecoin and Lightning, the same rule as xcr-core's `swap_offer_open_on_mainnet`
 /// (`docs/BITCOIN_ETHEREUM_XRP.md` section 5).
 pub(super) const EVM_SWAP_CONTRACT_AUDITED: bool = false;
 
-/// Why a Mainnet gateway refuses to start a swap that is not Bitcoin or Lightning.
-pub(super) const EVM_SWAPS_CLOSED_ON_MAINNET: &str = "At launch, Mainnet lists swaps with Bitcoin and Lightning. Other coins stay closed until they have been reviewed.";
+/// Why a Mainnet gateway refuses to start a swap that is not Bitcoin, Litecoin or Lightning.
+pub(super) const EVM_SWAPS_CLOSED_ON_MAINNET: &str = "At launch, Mainnet lists swaps with Bitcoin, Litecoin and Lightning. Other coins stay closed until they have been reviewed.";
 
-/// Whether `asset` is Bitcoin or Lightning.
+/// Whether `asset` is Bitcoin, Litecoin or Lightning.
 fn launch_bitcoin_swap(asset: &str) -> bool {
     let code = asset.trim().to_ascii_uppercase();
     let mut parts = code
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|p| !p.is_empty())
         .peekable();
-    parts.peek().is_some() && parts.all(|p| ["BTC", "LN", "BITCOIN", "LIGHTNING"].contains(&p))
+    parts.peek().is_some()
+        && parts.all(|p| ["BTC", "LN", "LTC", "BITCOIN", "LITECOIN", "LIGHTNING"].contains(&p))
 }
 
 /// Whether the gateway may start a swap against `asset` on `network`. Practice networks allow
-/// every chain so the other coins keep being exercised. Mainnet lists Bitcoin and Lightning.
+/// every chain so the other coins keep being exercised. Mainnet lists Bitcoin, Litecoin and
+/// Lightning.
 pub(super) fn swap_open_on(network: NetworkProfile, asset: &str) -> bool {
     network != NetworkProfile::Mainnet || launch_bitcoin_swap(asset)
 }
@@ -674,13 +676,13 @@ mod tests {
         assert_eq!(at(CounterChain::Unknown), 53 * 3_600);
     }
 
-    /// Launch lists Bitcoin and Lightning on Mainnet. The other coins stay open on a practice network.
+    /// Launch lists Bitcoin, Litecoin and Lightning on Mainnet. The other coins stay open on a practice network.
     #[test]
-    fn mainnet_lists_bitcoin_and_lightning_only() {
-        for asset in ["BTC", "BTC-LN", "LIGHTNING"] {
+    fn mainnet_lists_bitcoin_litecoin_and_lightning() {
+        for asset in ["BTC", "BTC-LN", "LIGHTNING", "LTC", "LITECOIN"] {
             assert!(swap_open_on(NetworkProfile::Mainnet, asset), "{asset}");
         }
-        for asset in ["LTC", "ETH", "USDC-ERC20", "USDC-BASE", "ETH-ARB", "XRP"] {
+        for asset in ["ETH", "USDC-ERC20", "USDC-BASE", "ETH-ARB", "XRP"] {
             assert!(!swap_open_on(NetworkProfile::Mainnet, asset), "{asset}");
             assert!(swap_open_on(NetworkProfile::TestnetBeta, asset), "{asset}");
         }
