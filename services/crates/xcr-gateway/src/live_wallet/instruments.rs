@@ -151,19 +151,29 @@ impl CounterChain {
     }
 }
 
-/// Whether `swaps/CreditAtomicSwap.sol` has had its independent audit. Until it has, the project
-/// deploys it nowhere and a Mainnet gateway starts no swap that needs it: only Bitcoin, Lightning
-/// and Litecoin swaps, which use script HTLCs. The same rule as xcr-core's
-/// `EVM_SWAP_CONTRACT_AUDITED` (`docs/BITCOIN_ETHEREUM_XRP.md` section 5).
+/// Whether `swaps/CreditAtomicSwap.sol` has had its independent audit. It has not, so the
+/// project deploys it nowhere. Launch does not open other coins when this becomes true: Mainnet
+/// lists Bitcoin and Lightning only, the same rule as xcr-core's `swap_offer_open_on_mainnet`
+/// (`docs/BITCOIN_ETHEREUM_XRP.md` section 5).
 pub(super) const EVM_SWAP_CONTRACT_AUDITED: bool = false;
 
-/// Why a Mainnet gateway refuses to start a swap against an EVM chain.
-pub(super) const EVM_SWAPS_CLOSED_ON_MAINNET: &str = "Swaps against Ethereum and other EVM chains open on Mainnet after the swap contract's independent audit; Bitcoin, Lightning and Litecoin swaps are open";
+/// Why a Mainnet gateway refuses to start a swap that is not Bitcoin or Lightning.
+pub(super) const EVM_SWAPS_CLOSED_ON_MAINNET: &str = "At launch, Mainnet lists swaps with Bitcoin and Lightning. Other coins stay closed until they have been reviewed.";
 
-/// Whether the gateway may start a swap against `counter` on `network`. Practice networks
-/// allow every chain so the contract keeps being exercised.
-pub(super) fn swap_open_on(network: NetworkProfile, counter: CounterChain) -> bool {
-    network != NetworkProfile::Mainnet || EVM_SWAP_CONTRACT_AUDITED || counter == CounterChain::Utxo
+/// Whether `asset` is Bitcoin or Lightning.
+fn launch_bitcoin_swap(asset: &str) -> bool {
+    let code = asset.trim().to_ascii_uppercase();
+    let mut parts = code
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .peekable();
+    parts.peek().is_some() && parts.all(|p| ["BTC", "LN", "BITCOIN", "LIGHTNING"].contains(&p))
+}
+
+/// Whether the gateway may start a swap against `asset` on `network`. Practice networks allow
+/// every chain so the other coins keep being exercised. Mainnet lists Bitcoin and Lightning.
+pub(super) fn swap_open_on(network: NetworkProfile, asset: &str) -> bool {
+    network != NetworkProfile::Mainnet || launch_bitcoin_swap(asset)
 }
 
 /// The deadlines of a swap the gateway starts at `now_unix`.
@@ -233,7 +243,7 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        if !swap_open_on(self.network, CounterChain::of_asset(asset)) {
+        if !swap_open_on(self.network, asset) {
             return format!(r#"{{"ok":false,"error":"{EVM_SWAPS_CLOSED_ON_MAINNET}"}}"#);
         }
         let Some(recipient) = self.resolve_pocket_target(to_str) else {
@@ -664,23 +674,17 @@ mod tests {
         assert_eq!(at(CounterChain::Unknown), 53 * 3_600);
     }
 
-    /// The contract's own notes must tell the same story as the code above.
+    /// Launch lists Bitcoin and Lightning on Mainnet. The other coins stay open on a practice network.
     #[test]
-    fn evm_swaps_stay_closed_on_mainnet_until_the_contract_is_audited() {
-        for asset in ["BTC", "BTC-LN", "LTC"] {
-            assert!(swap_open_on(
-                NetworkProfile::Mainnet,
-                CounterChain::of_asset(asset)
-            ));
+    fn mainnet_lists_bitcoin_and_lightning_only() {
+        for asset in ["BTC", "BTC-LN", "LIGHTNING"] {
+            assert!(swap_open_on(NetworkProfile::Mainnet, asset), "{asset}");
         }
-        for asset in ["ETH", "USDC-ERC20", "USDC-BASE", "ETH-ARB", "XRP"] {
-            let counter = CounterChain::of_asset(asset);
-            assert!(!swap_open_on(NetworkProfile::Mainnet, counter), "{asset}");
-            assert!(
-                swap_open_on(NetworkProfile::TestnetBeta, counter),
-                "{asset}"
-            );
+        for asset in ["LTC", "ETH", "USDC-ERC20", "USDC-BASE", "ETH-ARB", "XRP"] {
+            assert!(!swap_open_on(NetworkProfile::Mainnet, asset), "{asset}");
+            assert!(swap_open_on(NetworkProfile::TestnetBeta, asset), "{asset}");
         }
+        assert!(!EVM_SWAP_CONTRACT_AUDITED);
     }
 
     #[test]
