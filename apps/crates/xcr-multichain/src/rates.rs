@@ -125,11 +125,6 @@ fn coingecko_id(asset: ExternalAsset) -> &'static str {
     match asset {
         ExternalAsset::Btc => "bitcoin",
         ExternalAsset::Ltc => "litecoin",
-        ExternalAsset::Eth { .. } => "ethereum",
-        ExternalAsset::Usdc { .. } => "usd-coin",
-        ExternalAsset::Usdt { .. } => "tether",
-        ExternalAsset::Sol => "solana",
-        ExternalAsset::Xrp => "ripple",
     }
 }
 
@@ -225,14 +220,13 @@ fn decimal_to_micros(text: &str) -> Result<u64, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asset::ChainId;
     use crate::net::jsonrpc::testing::Script;
 
     #[test]
     fn coinbase_and_coingecko_replies() {
         let t = Script::new(vec![
             Ok(r#"{"data":{"currency":"BTC","rates":{"AUD":"153210.455","USD":"99000.1"}}}"#),
-            Ok(r#"{"solana":{"aud":312.4567891}}"#),
+            Ok(r#"{"litecoin":{"aud":312.4567891}}"#),
             Ok(r#"{"data":{"rates":{"AUD":"1.5"}}}"#),
             Ok(r#"{"data":{"rates":{"USD":"1"}}}"#),
         ]);
@@ -247,21 +241,23 @@ mod tests {
             t.request(0).0,
             "https://api.coinbase.com/v2/exchange-rates?currency=BTC"
         );
-        let r = fetch(&t, &RateSource::CoinGecko, ExternalAsset::Sol, "AUD", 100)
+        let r = fetch(&t, &RateSource::CoinGecko, ExternalAsset::Ltc, "AUD", 100)
             .unwrap()
             .unwrap();
         assert_eq!(r.unit_rate_micros, 312_456_789);
-        assert!(t.request(1).0.ends_with("ids=solana&vs_currencies=aud"));
+        assert!(t.request(1).0.ends_with("ids=litecoin&vs_currencies=aud"));
         let custom = RateSource::Custom("https://rates.example/v1".into());
-        let usdc = ExternalAsset::Usdc {
-            chain: ChainId::Base,
-        };
-        let r = fetch(&t, &custom, usdc, "AUD", 100).unwrap().unwrap();
+        let r = fetch(&t, &custom, ExternalAsset::Ltc, "AUD", 100)
+            .unwrap()
+            .unwrap();
         assert_eq!(r.unit_rate_micros, 1_500_000);
-        assert_eq!(t.request(2).0, "https://rates.example/v1?currency=USDC");
-        assert!(fetch(&t, &RateSource::Coinbase, usdc, "AUD", 100).is_err());
-        assert_eq!(fetch(&t, &RateSource::Off, usdc, "AUD", 100), Ok(None));
-        assert!(fetch(&t, &RateSource::Coinbase, usdc, "JPY", 100).is_err());
+        assert_eq!(t.request(2).0, "https://rates.example/v1?currency=LTC");
+        assert!(fetch(&t, &RateSource::Coinbase, ExternalAsset::Ltc, "AUD", 100).is_err());
+        assert_eq!(
+            fetch(&t, &RateSource::Off, ExternalAsset::Ltc, "AUD", 100),
+            Ok(None)
+        );
+        assert!(fetch(&t, &RateSource::Coinbase, ExternalAsset::Ltc, "JPY", 100).is_err());
     }
 
     #[test]

@@ -32,8 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Base58 and Base58Check for Bitcoin, Litecoin, Solana and the XRP Ledger, which uses the
-//! same scheme with its own alphabet.
+//! Base58 and Base58Check for Bitcoin and Litecoin.
 
 use crate::hash::sha256d;
 
@@ -67,7 +66,7 @@ pub fn encode(alphabet: &[u8; 58], data: &[u8]) -> String {
 }
 
 /// The longest text [`decode`] reads. Nothing this wallet decodes comes close: an address is
-/// at most 47 characters, a Solana signature 88 and an extended key 112.
+/// at most 47 characters and an extended key 112.
 pub const MAX_DECODE_CHARS: usize = 128;
 
 /// Decodes `text`, or `None` if it has a character outside `alphabet` or is longer than

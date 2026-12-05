@@ -88,7 +88,7 @@ pub(super) fn show(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State
             ui,
             pal,
             "Other assets",
-            "Bitcoin. Other coins are not available yet.",
+            "Bitcoin and Litecoin. Other coins are not available yet.",
             &mut on,
         ) {
             engine.act(Action::SetEnabled(on));
@@ -187,7 +187,7 @@ fn servers(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, view: 
         widgets::note(
             ui,
             pal,
-            "Balances and payments go through public Bitcoin servers. To keep your address to yourself, point Bitcoin at your own node.",
+            "Balances and payments go through public Bitcoin and Litecoin servers. To keep your address to yourself, point each coin at your own node.",
         );
         if chain_picker(ui, pal, "ext_node", view, &mut st.node_chain) {
             st.node_url = st
@@ -205,12 +205,8 @@ fn servers(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, view: 
             "In use",
             own.map_or(usual.clone(), str::to_owned),
         );
-        let kind = match chain {
-            ChainId::Bitcoin | ChainId::Litecoin => "An Esplora server address",
-            ChainId::Xrpl => "A rippled JSON-RPC address",
-            ChainId::Solana => "A Solana RPC address",
-            _ => "An Ethereum JSON-RPC address",
-        };
+        let _ = chain;
+        let kind = "An Esplora server address";
         let _ = TextField::new("Your own server", &mut st.node_url)
             .hint("https://")
             .helper(kind)

@@ -38,17 +38,12 @@ use super::Ctx;
 use crate::asset::{ChainId, ExternalAsset};
 use crate::keys::{Branch, ExternalKeys, GAP_LIMIT};
 use crate::ledger::{EntryKind, LedgerEntry, Valuation};
+use crate::hex;
 use crate::net::NetError;
 use crate::net::esplora::EsploraClient;
-use crate::net::evm::EvmClient;
-use crate::net::solana::SolanaClient;
-use crate::net::xrpl::XrplClient;
 use crate::rates::Rate;
-use crate::solana::associated_token_address;
 use crate::utxo::tx::txid_from_hex;
 use crate::utxo::{Utxo, UtxoParams};
-use crate::xrpl::guard::spendable_drops;
-use crate::{evm, hex, solana};
 
 /// The coins of a Bitcoin or Litecoin account and where its next addresses are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,7 +73,7 @@ pub struct ChainSnapshot {
     pub chain: ChainId,
     /// Every asset on this chain with its balance in smallest units, the chain's coin first.
     pub balances: Vec<(ExternalAsset, u128)>,
-    /// Part of the coin's balance that cannot be spent: the XRP Ledger's account reserve.
+    /// Part of the coin's balance that cannot be spent.
     pub locked: u128,
     /// Part of the coin's balance still waiting for its first confirmation.
     pub unconfirmed: u128,
@@ -108,9 +103,6 @@ pub fn refresh(
     now_unix: u64,
 ) -> Result<ChainSnapshot, NetError> {
     let native = chain.native_asset();
-    let tokens = ExternalAsset::ALL
-        .into_iter()
-        .filter(|a| a.chain() == chain && !a.is_native() && a.available_on(ctx.network));
     let mut snapshot = ChainSnapshot {
         chain,
         balances: Vec::new(),
@@ -139,72 +131,6 @@ pub fn refresh(
                 .utxo_address(chain, Branch::Receive, account.next_receive)
                 .unwrap_or(snapshot.receive_address);
             snapshot.account = Some(account);
-        }
-        ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => {
-            let chain_id = chain
-                .evm_chain_id(ctx.network)
-                .expect("an EVM chain has a chain id");
-            let client = EvmClient {
-                transport: ctx.transport,
-                urls: ctx.urls(chain),
-                chain_id,
-            };
-            client.check_chain()?;
-            let me = keys.evm_address();
-            snapshot.balances.push((native, client.balance(&me)?));
-            for token in tokens {
-                let contract = token
-                    .token_id(ctx.network)
-                    .and_then(|id| evm::address::parse(id).ok())
-                    .expect("registry contracts are valid");
-                snapshot
-                    .balances
-                    .push((token, client.token_balance(&contract, &me)?));
-            }
-        }
-        ChainId::Solana => {
-            let client = SolanaClient {
-                transport: ctx.transport,
-                urls: ctx.urls(chain),
-            };
-            client.check_cluster(ctx.network)?;
-            let me = keys.solana_pubkey();
-            snapshot
-                .balances
-                .push((native, client.balance(&me)? as u128));
-            for token in tokens {
-                let mint = token
-                    .token_id(ctx.network)
-                    .and_then(solana::address::parse)
-                    .expect("registry mints are valid");
-                let account = associated_token_address(&me, &mint)
-                    .ok_or_else(|| NetError::BadReply("no token account address".into()))?
-                    .0;
-                snapshot
-                    .balances
-                    .push((token, client.token_balance(&account, &mint)? as u128));
-            }
-        }
-        ChainId::Xrpl => {
-            let client = XrplClient {
-                transport: ctx.transport,
-                urls: ctx.urls(chain),
-            };
-            match client.account_info(&keys.xrpl_account())? {
-                Some(info) => {
-                    let ledger = client.ledger_state()?;
-                    let spendable = spendable_drops(
-                        info.balance_drops,
-                        info.owner_count,
-                        ledger.reserve_base_drops,
-                        ledger.reserve_inc_drops,
-                    );
-                    snapshot.locked = (info.balance_drops - spendable) as u128;
-                    snapshot.balances.push((native, info.balance_drops as u128));
-                }
-                // Never funded: the account does not exist yet.
-                None => snapshot.balances.push((native, 0)),
-            }
         }
     }
     Ok(snapshot)

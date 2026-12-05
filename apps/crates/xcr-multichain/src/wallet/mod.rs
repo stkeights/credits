@@ -39,12 +39,9 @@
 //! review screen shows. [`send`] signs exactly that quote. Nothing is signed that the user has
 //! not seen.
 
-mod evm;
 mod schedule;
 mod snapshot;
-mod solana;
 mod utxo;
-mod xrpl;
 
 pub use schedule::{FOREGROUND_INTERVAL_SECS, PollSchedule};
 pub use snapshot::{ChainSnapshot, ScanDepth, UtxoAccount, observe_received, refresh};
@@ -95,9 +92,9 @@ pub struct SendRequest {
     pub amount: Amount,
     /// XRP Ledger destination tag.
     pub destination_tag: Option<u32>,
-    /// A note carried on-chain where the chain supports one (Solana, XRP Ledger).
+    /// A note the sender keeps with the payment. Bitcoin and Litecoin do not put it on-chain.
     pub memo: Option<String>,
-    /// Solana Pay reference keys.
+    /// Reserved. The wallet does not attach reference keys.
     pub references: Vec<[u8; 32]>,
     pub speed: Speed,
 }
@@ -236,10 +233,7 @@ pub struct Quote {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Plan {
-    Evm(evm::EvmPlan),
     Utxo(utxo::UtxoPlan),
-    Solana(solana::SolanaPlan),
-    Xrpl(xrpl::XrplPlan),
 }
 
 /// A payment that was broadcast.
@@ -262,7 +256,7 @@ pub enum Outcome {
 }
 
 /// Prices `request` and checks it against the network. `now_unix` stamps the quote's expiry.
-/// Launch prices Bitcoin. Any other asset is refused here, before a chain is asked.
+/// The wallet prices Bitcoin and Litecoin.
 pub fn quote(
     ctx: Ctx<'_>,
     keys: &ExternalKeys,
@@ -276,8 +270,7 @@ pub fn quote(
     quote_prepared(ctx, keys, account, request, now_unix)
 }
 
-/// Prices a payment the way the chain engines do, including coins the apps do not offer.
-/// The engines stay so a later review can turn one on. [`quote`] is what the apps call.
+/// Prices a Bitcoin or Litecoin payment. [`quote`] is what the apps call.
 pub(crate) fn quote_prepared(
     ctx: Ctx<'_>,
     keys: &ExternalKeys,
@@ -291,14 +284,7 @@ pub(crate) fn quote_prepared(
     if request.amount == Amount::Exact(0) {
         return Err(SendError::BadAmount);
     }
-    match request.asset.chain() {
-        ChainId::Bitcoin | ChainId::Litecoin => utxo::quote(ctx, keys, account, request, now_unix),
-        ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => {
-            evm::quote(ctx, keys, request, now_unix)
-        }
-        ChainId::Solana => solana::quote(ctx, keys, request, now_unix),
-        ChainId::Xrpl => xrpl::quote(ctx, keys, request, now_unix),
-    }
+    utxo::quote(ctx, keys, account, request, now_unix)
 }
 
 /// The result of handing a signed payment to the network. A refusal is an error; silence or
@@ -316,7 +302,7 @@ pub(crate) fn broadcast_result<T>(
     }
 }
 
-/// Signs `quote` and broadcasts it. Launch broadcasts Bitcoin.
+/// Signs `quote` and broadcasts it.
 pub fn send(ctx: Ctx<'_>, keys: &ExternalKeys, quote: &Quote) -> Result<Sent, SendError> {
     if !quote.asset.offered_at_launch() {
         return Err(SendError::Unsupported);
@@ -324,7 +310,7 @@ pub fn send(ctx: Ctx<'_>, keys: &ExternalKeys, quote: &Quote) -> Result<Sent, Se
     send_prepared(ctx, keys, quote)
 }
 
-/// Broadcasts a quote the engines built, including a coin the apps do not offer.
+/// Broadcasts a quote the engine built.
 pub(crate) fn send_prepared(
     ctx: Ctx<'_>,
     keys: &ExternalKeys,
@@ -334,21 +320,13 @@ pub(crate) fn send_prepared(
         return Err(SendError::Unsupported);
     }
     match &quote.plan {
-        Plan::Evm(plan) => evm::send(ctx, keys, quote, plan),
         Plan::Utxo(plan) => utxo::send(ctx, keys, quote, plan),
-        Plan::Solana(plan) => solana::send(ctx, keys, quote, plan),
-        Plan::Xrpl(plan) => xrpl::send(ctx, keys, quote, plan),
     }
 }
 
 /// Looks up a payment made earlier by its id.
 pub fn outcome(ctx: Ctx<'_>, chain: ChainId, tx_id: &str) -> Result<Outcome, SendError> {
-    match chain {
-        ChainId::Bitcoin | ChainId::Litecoin => utxo::outcome(ctx, chain, tx_id),
-        ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => evm::outcome(ctx, chain, tx_id),
-        ChainId::Solana => solana::outcome(ctx, tx_id),
-        ChainId::Xrpl => xrpl::outcome(ctx, tx_id),
-    }
+    utxo::outcome(ctx, chain, tx_id)
 }
 
 /// The history entry for a payment just sent, valued at `rates` when they are fresh:

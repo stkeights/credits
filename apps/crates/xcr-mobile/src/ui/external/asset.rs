@@ -180,24 +180,11 @@ fn receive(
                 asset.ticker()
             ),
         );
-        match asset.chain() {
-            ChainId::Bitcoin | ChainId::Litecoin => widgets::note(
-                ui,
-                pal,
-                "A fresh address is shown after each payment arrives, for privacy. Earlier ones keep working.",
-            ),
-            ChainId::Xrpl => widgets::note(
-                ui,
-                pal,
-                "No destination tag is needed. A new XRP address must first receive at least the ledger's reserve before it can hold anything.",
-            ),
-            ChainId::Solana if !asset.is_native() => widgets::note(
-                ui,
-                pal,
-                "Senders use this same Solana address for your tokens.",
-            ),
-            _ => {}
-        }
+        widgets::note(
+            ui,
+            pal,
+            "A fresh address is shown after each payment arrives, for privacy. Earlier ones keep working.",
+        );
     });
 }
 
@@ -288,21 +275,7 @@ fn send(
             );
         }
 
-        let mut tag_error = None;
-        if chain == ChainId::Xrpl {
-            let t = st.tag.trim();
-            tag_error = (!t.is_empty() && t.parse::<u32>().is_err())
-                .then_some("A destination tag is a whole number");
-            let _ = TextField::new("Destination tag (if the recipient gave you one)", &mut st.tag)
-                .hint("Exchanges usually need one")
-                .error(tag_error)
-                .show(ui, &theme);
-        }
-        if matches!(chain, ChainId::Xrpl | ChainId::Solana) {
-            let _ = TextField::new("Note for the recipient (optional)", &mut st.memo)
-                .helper("Anyone can read it on the network.")
-                .show(ui, &theme);
-        }
+        let tag_error = None::<&str>;
 
         let key = form_key(st, asset);
         if !st.checked_form.is_empty()

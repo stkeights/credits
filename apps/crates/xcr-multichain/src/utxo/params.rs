@@ -59,7 +59,7 @@ pub struct UtxoParams {
 }
 
 impl UtxoParams {
-    /// `None` for a chain that is not Bitcoin or Litecoin.
+    /// Address and fee parameters for Bitcoin or Litecoin.
     pub fn for_chain(chain: ChainId, network: Network) -> Option<Self> {
         Some(match (chain, network) {
             (ChainId::Bitcoin, Network::Mainnet) => Self {
@@ -111,7 +111,6 @@ impl UtxoParams {
                 dust_limit: 5460,
                 uri_scheme: "litecoin",
             },
-            _ => return None,
         })
     }
 }

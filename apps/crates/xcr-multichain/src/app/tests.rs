@@ -32,8 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The engine step by step against a scripted Base server: turning on, money arriving,
-//! sending, a failed payment, a payment no server acknowledged, and a server that lags.
+//! The engine step by step against a scripted Bitcoin server: turning on, money arriving,
+//! sending, a payment still waiting for a block, a payment no server acknowledged, and a
+//! server that lags.
 
 use std::fs;
 use std::path::PathBuf;
@@ -50,61 +51,79 @@ use crate::net::NetError;
 use crate::net::jsonrpc::testing::Router;
 use crate::wallet::{Amount, SendRequest};
 
-const USDC: ExternalAsset = ExternalAsset::Usdc {
-    chain: ChainId::Base,
-};
-const ETH: ExternalAsset = ExternalAsset::Eth {
-    chain: ChainId::Base,
-};
-const TO: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+const COIN: ExternalAsset = ExternalAsset::Btc;
+const TO: &str = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
 const SEED: [u8; 32] = [9; 32];
+const START: u64 = 50_000_000;
+const FUNDING_TX: &str = "9caddcb50b760d61a1ce33a7b8484134cb634227f8537c706ff000c8a9f9285c";
 
-/// What the pretend Base server holds.
+/// What the pretend Bitcoin server holds.
 struct Chain {
-    eth: u128,
-    usdc: u128,
-    /// `None`: not included yet. `Some(ok)`: included, succeeded or reverted.
-    receipt: Option<bool>,
+    sats: u64,
+    /// The payment the wallet broadcast is in a block.
+    payment_confirmed: bool,
     broadcast: Result<(), NetError>,
     requests: u32,
+    prices: u32,
+    funded_address: String,
+}
+
+fn address_in(url: &str) -> Option<&str> {
+    let rest = url.split("/address/").nth(1)?;
+    Some(rest.split(['/', '?']).next().unwrap_or(rest))
+}
+
+fn stats(funded: u64, txs: u64) -> String {
+    format!(
+        r#"{{"chain_stats":{{"funded_txo_sum":{funded},"spent_txo_sum":0,"tx_count":{txs}}},"mempool_stats":{{"funded_txo_sum":0,"spent_txo_sum":0,"tx_count":0}}}}"#
+    )
 }
 
 fn server(chain: Arc<Mutex<Chain>>) -> Router<impl Fn(&str, &str) -> Result<String, NetError>> {
-    Router(move |url: &str, body: &str| {
+    Router(move |url: &str, _: &str| {
         let mut c = chain.lock().unwrap();
         c.requests += 1;
-        if !url.contains("base.org") {
-            return Err(NetError::Unreachable("not scripted".into()));
+        if url.contains("coinbase") || url.contains("coingecko") {
+            c.prices += 1;
+            return Ok(r#"{"data":{"rates":{"AUD":"5000"}}}"#.into());
         }
-        let ok = |result: String| Ok(format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#));
-        let has = |method: &str| body.contains(&format!("\"{method}\""));
-        if has("eth_chainId") {
-            ok("\"0x2105\"".into())
-        } else if has("eth_getBalance") {
-            ok(format!("\"0x{:x}\"", c.eth))
-        } else if has("eth_call") && body.contains("70a08231") {
-            ok(format!("\"0x{:064x}\"", c.usdc))
-        } else if has("eth_call") {
-            ok(format!("\"0x{:064x}\"", 1_000_000_000u64))
-        } else if has("eth_getBlockByNumber") {
-            ok(r#"{"baseFeePerGas":"0x989680"}"#.into())
-        } else if has("eth_maxPriorityFeePerGas") {
-            ok("\"0xf4240\"".into())
-        } else if has("eth_getTransactionCount") {
-            ok("\"0x1\"".into())
-        } else if has("eth_estimateGas") {
-            ok("\"0xfde8\"".into())
-        } else if has("eth_sendRawTransaction") {
+        if url.contains("/fee-estimates") {
+            return Ok(r#"{"2":12.0,"6":5.0,"144":1.0}"#.into());
+        }
+        if url.contains("/tx/") && url.contains("/status") {
+            return if c.payment_confirmed {
+                Ok(r#"{"confirmed":true}"#.into())
+            } else {
+                Err(NetError::Status(404))
+            };
+        }
+        if url.ends_with("/tx") {
             c.broadcast.clone()?;
-            ok(format!("\"0x{}\"", "ab".repeat(32)))
-        } else if has("eth_getTransactionReceipt") {
-            ok(match c.receipt {
-                None => "null".into(),
-                Some(good) => format!(r#"{{"status":"0x{}"}}"#, u8::from(good)),
-            })
-        } else {
-            Err(NetError::BadReply("unscripted".into()))
+            return Ok("ab".repeat(32));
         }
+        let Some(addr) = address_in(url) else {
+            return Err(NetError::Unreachable("not scripted".into()));
+        };
+        let bitcoin = url.contains("mempool.space") || url.contains("blockstream.info");
+        if bitcoin && c.funded_address.is_empty() {
+            c.funded_address = addr.to_owned();
+        }
+        let funded = bitcoin && c.funded_address == addr && c.sats > 0;
+        if url.contains("/utxo") {
+            return Ok(if funded {
+                format!(
+                    r#"[{{"txid":"{FUNDING_TX}","vout":0,"value":{},"status":{{"confirmed":true}}}}]"#,
+                    c.sats
+                )
+            } else {
+                "[]".into()
+            });
+        }
+        Ok(if funded {
+            stats(c.sats, 1)
+        } else {
+            stats(0, 0)
+        })
     })
 }
 
@@ -122,11 +141,12 @@ impl Rig {
         fs::create_dir_all(&dir).unwrap();
         fs::write(store::settings_path(&dir), "rates=off\n").unwrap();
         let chain = Arc::new(Mutex::new(Chain {
-            eth: 1_000_000_000_000_000,
-            usdc: 50_000_000,
-            receipt: None,
+            sats: START,
+            payment_confirmed: false,
             broadcast: Ok(()),
             requests: 0,
+            prices: 0,
+            funded_address: String::new(),
         }));
         let shared = Arc::new(Shared::default());
         let core = Core::new(
@@ -160,7 +180,7 @@ impl Rig {
     }
 
     fn poll(&mut self, now: u64) {
-        self.core.poll_chain(ChainId::Base, now);
+        self.core.poll_chain(ChainId::Bitcoin, now);
         self.core.publish();
     }
 
@@ -177,8 +197,8 @@ impl Rig {
             .collect()
     }
 
-    fn pay(&mut self, units: u128, now: u64) {
-        let request = SendRequest::new(USDC, TO, Amount::Exact(units));
+    fn pay(&mut self, units: u128, now: u64) -> u128 {
+        let request = SendRequest::new(COIN, TO, Amount::Exact(units));
         self.act(
             Action::Quote {
                 request,
@@ -186,12 +206,12 @@ impl Rig {
             },
             now,
         );
-        assert!(
-            matches!(self.view().quote, QuoteState::Ready(_)),
-            "{:?}",
-            self.view().quote
-        );
+        let fee = match &self.view().quote {
+            QuoteState::Ready(ready) => ready.quote.fee,
+            other => panic!("{other:?}"),
+        };
         self.act(Action::ConfirmSend, now + 1);
+        fee
     }
 }
 
@@ -212,10 +232,10 @@ fn nothing_is_asked_of_any_server_until_turned_on() {
     // The address to receive at needs no server.
     assert!(
         rig.view()
-            .chain(ChainId::Base)
+            .chain(ChainId::Bitcoin)
             .unwrap()
             .address
-            .starts_with("0x")
+            .starts_with("bc1")
     );
 
     rig.act(Action::SetEnabled(true), 120);
@@ -230,15 +250,15 @@ fn what_is_already_there_is_not_received_but_what_arrives_later_is() {
     let mut rig = Rig::new("receive");
     rig.act(Action::SetEnabled(true), 10);
     rig.poll(10);
-    assert_eq!(rig.view().holding(USDC).unwrap().units, Some(50_000_000));
+    assert_eq!(rig.view().holding(COIN).unwrap().units, Some(START as u128));
     assert!(rig.kinds().is_empty());
 
-    rig.chain.lock().unwrap().usdc += 2_500_000;
+    rig.chain.lock().unwrap().sats += 2_500_000;
     rig.poll(40);
     assert_eq!(rig.kinds(), vec![(EntryKind::Received, 2_500_000)]);
     assert_eq!(
         rig.view().notice.as_ref().unwrap().text,
-        "Received 2.50 USDC"
+        "Received 0.025 BTC"
     );
     // The same balance again records nothing more, and the history survives a lock.
     rig.poll(70);
@@ -255,7 +275,7 @@ fn money_that_arrived_while_the_wallet_was_closed_is_recorded_without_a_guessed_
     rig.act(Action::SetEnabled(true), 10);
     rig.poll(10);
     rig.core.handle(Msg::Lock, 20);
-    rig.chain.lock().unwrap().usdc += 1_000_000;
+    rig.chain.lock().unwrap().sats += 1_000_000;
     rig.unlock(500_000);
     rig.poll(500_000);
     let ledger = rig.shared.ledger.lock().unwrap();
@@ -274,13 +294,13 @@ fn a_payment_is_recorded_once_and_its_own_cost_is_never_counted_as_arriving() {
     let mut rig = Rig::new("send");
     rig.act(Action::SetEnabled(true), 10);
     rig.poll(10);
-    rig.pay(12_500_000, 20);
+    let fee = rig.pay(12_500_000, 20);
     assert_eq!(rig.kinds(), vec![(EntryKind::Sent, 12_500_000)]);
     assert_eq!(rig.view().pending.len(), 1);
     assert!(rig.view().notice.as_ref().unwrap().ok);
 
     // A second payment on the chain waits for the first.
-    let again = SendRequest::new(USDC, TO, Amount::Exact(1));
+    let again = SendRequest::new(COIN, TO, Amount::Exact(1));
     rig.act(
         Action::Quote {
             request: again,
@@ -296,12 +316,11 @@ fn a_payment_is_recorded_once_and_its_own_cost_is_never_counted_as_arriving() {
     rig.poll(30);
     assert_eq!(rig.view().pending.len(), 1);
 
-    // Included. The fee came in a little under the estimate, and 3 USDC arrived meanwhile.
+    // In a block. The fee is the one quoted, and 0.03 BTC arrived meanwhile.
     {
         let mut c = rig.chain.lock().unwrap();
-        c.receipt = Some(true);
-        c.usdc = 50_000_000 - 12_500_000 + 3_000_000;
-        c.eth -= 1_000_000_000;
+        c.payment_confirmed = true;
+        c.sats = START - 12_500_000 - fee as u64 + 3_000_000;
     }
     rig.poll(60);
     assert!(rig.view().pending.is_empty());
@@ -330,28 +349,22 @@ fn a_payment_is_recorded_once_and_its_own_cost_is_never_counted_as_arriving() {
 }
 
 #[test]
-fn a_reverted_payment_becomes_a_fee_only_record() {
-    let mut rig = Rig::new("revert");
+fn an_unconfirmed_payment_is_not_recorded_as_failed() {
+    let mut rig = Rig::new("pending");
     rig.act(Action::SetEnabled(true), 10);
     rig.poll(10);
     rig.pay(5_000_000, 20);
-    {
-        let mut c = rig.chain.lock().unwrap();
-        c.receipt = Some(false);
-        c.eth -= 2_000_000_000;
-    }
     rig.poll(60);
-    assert_eq!(rig.kinds(), vec![(EntryKind::FeeOnly, 0)]);
+    assert_eq!(rig.kinds(), vec![(EntryKind::Sent, 5_000_000)]);
+    assert_eq!(rig.view().pending.len(), 1);
     assert!(
-        rig.view()
+        !rig.view()
             .notice
             .as_ref()
             .unwrap()
             .text
             .contains("failed on the network")
     );
-    rig.poll(130);
-    assert_eq!(rig.kinds().len(), 1);
 }
 
 #[test]
@@ -392,14 +405,11 @@ fn a_refused_payment_is_not_recorded() {
     let mut rig = Rig::new("refused");
     rig.act(Action::SetEnabled(true), 10);
     rig.poll(10);
-    rig.chain.lock().unwrap().broadcast = Err(NetError::Rpc {
-        code: -32000,
-        message: "nonce too low".into(),
-    });
+    rig.chain.lock().unwrap().broadcast = Err(NetError::Status(400));
     rig.pay(5_000_000, 20);
     assert!(rig.kinds().is_empty());
     assert!(rig.view().pending.is_empty());
-    assert!(matches!(&rig.view().quote, QuoteState::Failed(why) if why.contains("nonce too low")));
+    assert!(matches!(&rig.view().quote, QuoteState::Failed(why) if why.contains("HTTP 400")));
 }
 
 #[test]
@@ -407,7 +417,7 @@ fn an_expired_quote_is_not_signed() {
     let mut rig = Rig::new("expired");
     rig.act(Action::SetEnabled(true), 10);
     rig.poll(10);
-    let request = SendRequest::new(USDC, TO, Amount::Exact(1_000_000));
+    let request = SendRequest::new(COIN, TO, Amount::Exact(1_000_000));
     rig.act(
         Action::Quote {
             request,
@@ -425,21 +435,21 @@ fn a_server_that_lags_cannot_make_money_arrive_twice() {
     let mut rig = Rig::new("lag");
     rig.act(Action::SetEnabled(true), 10);
     rig.poll(10);
-    rig.chain.lock().unwrap().usdc = 60_000_000;
+    rig.chain.lock().unwrap().sats = 60_000_000;
     rig.poll(40);
     assert_eq!(rig.kinds(), vec![(EntryKind::Received, 10_000_000)]);
     // One read from a server a block behind, then a current one again.
-    rig.chain.lock().unwrap().usdc = 50_000_000;
+    rig.chain.lock().unwrap().sats = 50_000_000;
     rig.poll(70);
-    rig.chain.lock().unwrap().usdc = 60_000_000;
+    rig.chain.lock().unwrap().sats = 60_000_000;
     rig.poll(100);
     assert_eq!(rig.kinds().len(), 1);
     // A lower balance seen twice running is real (spent from another wallet with the same
     // keys); money arriving after that counts from the lower balance.
-    rig.chain.lock().unwrap().usdc = 40_000_000;
+    rig.chain.lock().unwrap().sats = 40_000_000;
     rig.poll(130);
     rig.poll(160);
-    rig.chain.lock().unwrap().usdc = 41_000_000;
+    rig.chain.lock().unwrap().sats = 41_000_000;
     rig.poll(190);
     assert_eq!(
         rig.kinds(),
@@ -453,31 +463,60 @@ fn a_server_that_lags_cannot_make_money_arrive_twice() {
 #[test]
 fn reconcile_rules() {
     let r = reconcile(
-        &[(ETH, 100), (USDC, 50)],
-        &[(ETH, 104), (USDC, 50)],
-        &[(ETH, 5)],
+        &[(ExternalAsset::Btc, 100), (ExternalAsset::Ltc, 50)],
+        &[(ExternalAsset::Btc, 104), (ExternalAsset::Ltc, 50)],
+        &[(ExternalAsset::Btc, 5)],
         &[],
     );
     assert!(
         r.received.is_empty(),
         "a fee under its estimate is not income"
     );
-    assert_eq!(r.balances, vec![(ETH, 104), (USDC, 50)]);
+    assert_eq!(
+        r.balances,
+        vec![(ExternalAsset::Btc, 104), (ExternalAsset::Ltc, 50)]
+    );
 
-    let r = reconcile(&[(ETH, 100)], &[(ETH, 106)], &[(ETH, 5)], &[]);
-    assert_eq!(r.received, vec![(ETH, 100, 106)]);
+    let r = reconcile(
+        &[(ExternalAsset::Btc, 100)],
+        &[(ExternalAsset::Btc, 106)],
+        &[(ExternalAsset::Btc, 5)],
+        &[],
+    );
+    assert_eq!(r.received, vec![(ExternalAsset::Btc, 100, 106)]);
 
-    let r = reconcile(&[(ETH, 100)], &[(ETH, 90)], &[], &[]);
-    assert_eq!((r.balances, r.lower), (vec![(ETH, 100)], vec![(ETH, 90)]));
-    let r = reconcile(&[(ETH, 100)], &[(ETH, 90)], &[], &[(ETH, 90)]);
-    assert_eq!((r.balances, r.lower), (vec![(ETH, 90)], vec![]));
+    let r = reconcile(
+        &[(ExternalAsset::Btc, 100)],
+        &[(ExternalAsset::Btc, 90)],
+        &[],
+        &[],
+    );
+    assert_eq!(
+        (r.balances, r.lower),
+        (vec![(ExternalAsset::Btc, 100)], vec![(ExternalAsset::Btc, 90)])
+    );
+    let r = reconcile(
+        &[(ExternalAsset::Btc, 100)],
+        &[(ExternalAsset::Btc, 90)],
+        &[],
+        &[(ExternalAsset::Btc, 90)],
+    );
+    assert_eq!(
+        (r.balances, r.lower),
+        (vec![(ExternalAsset::Btc, 90)], vec![])
+    );
     // A different lower balance starts the wait again.
-    let r = reconcile(&[(ETH, 100)], &[(ETH, 80)], &[], &[(ETH, 90)]);
-    assert_eq!(r.balances, vec![(ETH, 100)]);
+    let r = reconcile(
+        &[(ExternalAsset::Btc, 100)],
+        &[(ExternalAsset::Btc, 80)],
+        &[],
+        &[(ExternalAsset::Btc, 90)],
+    );
+    assert_eq!(r.balances, vec![(ExternalAsset::Btc, 100)]);
 
     // An asset never seen before counts from zero.
-    let r = reconcile(&[], &[(USDC, 7)], &[], &[]);
-    assert_eq!(r.received, vec![(USDC, 0, 7)]);
+    let r = reconcile(&[], &[(ExternalAsset::Ltc, 7)], &[], &[]);
+    assert_eq!(r.received, vec![(ExternalAsset::Ltc, 0, 7)]);
 }
 
 #[test]
@@ -507,31 +546,20 @@ fn test_coins_are_never_priced() {
     let dir = std::env::temp_dir().join(format!("xcr-mc-app-practice-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    // Chain requests, price requests.
-    let asked = Arc::new(Mutex::new((0u32, 0u32)));
-    let seen = Arc::clone(&asked);
-    let transport = Router(move |url: &str, body: &str| {
-        let mut n = seen.lock().unwrap();
-        if url.contains("coinbase") || url.contains("coingecko") {
-            n.1 += 1;
-            return Ok(r#"{"data":{"rates":{"AUD":"5000"}}}"#.into());
-        }
-        n.0 += 1;
-        if url.contains("sepolia.base.org") && body.contains("\"eth_getBalance\"") {
-            Ok(r#"{"jsonrpc":"2.0","id":1,"result":"0xde0b6b3a7640000"}"#.into())
-        } else if url.contains("sepolia.base.org") && body.contains("\"eth_chainId\"") {
-            Ok(r#"{"jsonrpc":"2.0","id":1,"result":"0x14a34"}"#.into())
-        } else if url.contains("sepolia.base.org") {
-            Ok(format!(
-                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
-                0
-            ))
-        } else {
-            Err(NetError::Unreachable("not scripted".into()))
-        }
-    });
+    let chain = Arc::new(Mutex::new(Chain {
+        sats: 100_000_000,
+        payment_confirmed: false,
+        broadcast: Ok(()),
+        requests: 0,
+        prices: 0,
+        funded_address: String::new(),
+    }));
     let shared = Arc::new(Shared::default());
-    let mut core = Core::new(Arc::new(transport), Arc::clone(&shared), Arc::new(|| {}));
+    let mut core = Core::new(
+        Arc::new(server(Arc::clone(&chain))),
+        Arc::clone(&shared),
+        Arc::new(|| {}),
+    );
     core.handle(
         Msg::Unlock {
             master_seed: Zeroizing::new(SEED),
@@ -545,12 +573,14 @@ fn test_coins_are_never_priced() {
         core.tick(now);
     }
     let view = shared.view.lock().unwrap().clone();
-    let eth = view.holding(ETH).expect("Base Sepolia ETH is listed");
-    assert_eq!(eth.units, Some(1_000_000_000_000_000_000));
-    assert_eq!(eth.cents, None);
+    let btc = view
+        .holding(ExternalAsset::Btc)
+        .expect("Bitcoin Signet is listed");
+    assert_eq!(btc.units, Some(100_000_000));
+    assert_eq!(btc.cents, None);
     assert_eq!(view.total_cents(), None);
-    let (chain_requests, price_requests) = *asked.lock().unwrap();
-    assert!(chain_requests > 0);
-    assert_eq!(price_requests, 0);
+    let chain = chain.lock().unwrap();
+    assert!(chain.requests > 0);
+    assert_eq!(chain.prices, 0);
     let _ = fs::remove_dir_all(&dir);
 }

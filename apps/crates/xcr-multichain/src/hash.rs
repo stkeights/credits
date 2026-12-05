@@ -37,7 +37,6 @@
 use hmac::{Hmac, KeyInit, Mac};
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256, Sha512};
-use sha3::Keccak256;
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
@@ -52,25 +51,13 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     Sha512::digest(data).into()
 }
 
-/// The first half of SHA-512, the XRP Ledger's standard hash.
-pub fn sha512_half(data: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&sha512(data)[..32]);
-    out
-}
-
 pub fn ripemd160(data: &[u8]) -> [u8; 20] {
     <Ripemd160 as ripemd::Digest>::digest(data).into()
 }
 
-/// `RIPEMD160(SHA256(data))`: Bitcoin and Litecoin key hashes, XRP Ledger account ids.
+/// `RIPEMD160(SHA256(data))`: Bitcoin and Litecoin key hashes.
 pub fn hash160(data: &[u8]) -> [u8; 20] {
     ripemd160(&sha256(data))
-}
-
-/// Ethereum's Keccak-256. Not SHA3-256: the two differ in padding and give different digests.
-pub fn keccak256(data: &[u8]) -> [u8; 32] {
-    <Keccak256 as sha3::Digest>::digest(data).into()
 }
 
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
@@ -86,10 +73,6 @@ mod tests {
 
     #[test]
     fn known_digests() {
-        assert_eq!(
-            hex::encode(&keccak256(b"")),
-            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
-        );
         assert_eq!(
             hex::encode(&ripemd160(b"abc")),
             "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"

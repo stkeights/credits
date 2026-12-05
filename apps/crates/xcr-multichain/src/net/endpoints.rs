@@ -51,28 +51,6 @@ pub fn defaults(chain: ChainId, network: Network) -> &'static [&'static str] {
         (Bitcoin, Practice) => &["https://mempool.space/signet/api"],
         (Litecoin, Mainnet) => &["https://litecoinspace.org/api"],
         (Litecoin, Practice) => &["https://litecoinspace.org/testnet/api"],
-        // Ethereum JSON-RPC.
-        (Ethereum, Mainnet) => &[
-            "https://ethereum-rpc.publicnode.com",
-            "https://eth.drpc.org",
-        ],
-        (Ethereum, Practice) => &["https://ethereum-sepolia-rpc.publicnode.com"],
-        (Base, Mainnet) => &[
-            "https://mainnet.base.org",
-            "https://base-rpc.publicnode.com",
-        ],
-        (Base, Practice) => &["https://sepolia.base.org"],
-        (Arbitrum, Mainnet) => &[
-            "https://arb1.arbitrum.io/rpc",
-            "https://arbitrum-one-rpc.publicnode.com",
-        ],
-        (Arbitrum, Practice) => &["https://sepolia-rollup.arbitrum.io/rpc"],
-        // Solana JSON-RPC.
-        (Solana, Mainnet) => &["https://api.mainnet-beta.solana.com"],
-        (Solana, Practice) => &["https://api.devnet.solana.com"],
-        // rippled JSON-RPC.
-        (Xrpl, Mainnet) => &["https://xrplcluster.com", "https://s1.ripple.com:51234"],
-        (Xrpl, Practice) => &["https://s.altnet.rippletest.net:51234"],
     }
 }
 
@@ -198,7 +176,7 @@ mod tests {
         )
         .unwrap();
         e.set(
-            ChainId::Solana,
+            ChainId::Litecoin,
             Network::Practice,
             "https://my.node.example",
         )
@@ -208,11 +186,11 @@ mod tests {
             ["http://192.168.1.5:3002/api"]
         );
         assert_eq!(
-            e.set(ChainId::Xrpl, Network::Mainnet, "http://xrplcluster.com"),
+            e.set(ChainId::Litecoin, Network::Mainnet, "http://litecoinspace.org"),
             Err(EndpointError::Insecure)
         );
         assert_eq!(
-            e.set(ChainId::Xrpl, Network::Mainnet, "https://a b"),
+            e.set(ChainId::Litecoin, Network::Mainnet, "https://a b"),
             Err(EndpointError::Malformed)
         );
         let again = Endpoints::from_text(&e.to_text());

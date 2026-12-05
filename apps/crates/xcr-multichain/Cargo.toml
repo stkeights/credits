@@ -5,20 +5,17 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Self-custody keys, addresses and transaction signing for Bitcoin, Litecoin, Ethereum and its rollups, Solana and the XRP Ledger, derived from a Credits wallet seed"
+description = "Self-custody keys, addresses and transaction signing for Bitcoin and Litecoin, derived from a Credits wallet seed"
 
 [lints]
 workspace = true
 
 [dependencies]
-# secp256k1 (Bitcoin, Litecoin, Ethereum): pure Rust, Apache-2.0 OR MIT.
+# secp256k1 (Bitcoin, Litecoin): pure Rust, Apache-2.0 OR MIT.
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic", "std"] }
-# RFC 8032 Ed25519 (Solana, XRP Ledger): pure Rust, BSD-3-Clause.
-ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
-# `zeroize`: the SHA-256/SHA-512 and HMAC states wipe themselves when dropped (BIP-32 and
-# SLIP-0010 run HMAC-SHA512 over private keys and chain codes).
+# `zeroize`: the SHA-256/SHA-512 and HMAC states wipe themselves when dropped (BIP-32 runs
+# HMAC-SHA512 over private keys and chain codes).
 sha2 = { version = "0.11", features = ["zeroize"] }
-sha3 = "0.10"
 ripemd = "0.1"
 hmac = { version = "0.13", features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }

@@ -32,10 +32,10 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Frozen golden vectors for the seven other chains: one fixed, public test recovery phrase and
-//! the addresses and exported keys it gives on Bitcoin, Litecoin, Ethereum, Base, Arbitrum,
-//! Solana and the XRP Ledger, on mainnet and on the test networks (`xcr-core`
-//! `docs/UPGRADES.md` §8, CLAIM-REL-07).
+//! Frozen golden vectors for Bitcoin and Litecoin: one fixed, public test recovery phrase and
+//! the addresses and exported keys it gives on those two chains, on mainnet and on the test
+//! networks (`xcr-core` `docs/UPGRADES.md` §8, CLAIM-REL-07). The other chains' vectors live in
+//! `xcr-chain-review`, which the apps do not build.
 //!
 //! **These values must never change.** If one of these tests fails, the change would lose
 //! users' funds: the same 24 words would open a different, empty wallet on that chain. Undo the
@@ -44,11 +44,10 @@
 //! The phrase is public test data from the master seed `01 02 … 20`; never send money to it.
 //! Its XCR keys and addresses are frozen in `xcr-core`
 //! (`crates/xcr-wallet/tests/frozen_seed_derivation.rs`). Every value below was also produced
-//! by independent reference libraries, not by this crate: bip_utils (BIP-32, BIP-84, BIP-44,
-//! SLIP-0010, Base58) and xrpl-py (the XRP Ledger family seed and account).
+//! by independent reference libraries, not by this crate: bip_utils (BIP-32, BIP-84, Base58).
 
-use xcr_multichain::hd::{BIP32_HMAC_KEY, SLIP10_ED25519_HMAC_KEY, h};
-use xcr_multichain::keys::{BIP84_PURPOSE, EVM_PATH, SOLANA_PATH, XRPL_PATH, utxo_account_path};
+use xcr_multichain::hd::{BIP32_HMAC_KEY, h};
+use xcr_multichain::keys::{BIP84_PURPOSE, utxo_account_path};
 use xcr_multichain::{Branch, ChainId, ExternalKeys, Network};
 
 const LOSES_FUNDS: &str = "this would lose users' funds; add a new versioned derivation instead";
@@ -114,25 +113,6 @@ const PRACTICE_UTXO: Utxo = [
     ),
 ];
 
-/// The account-based chains: the same on mainnet and the test networks (the chain id or
-/// cluster tells those apart).
-const ACCOUNTS: [(ChainId, &str); 5] = [
-    (
-        ChainId::Ethereum,
-        "0x250Cd076687dbDB7b6B88E83aF5a5d8Eba850f6e",
-    ),
-    (ChainId::Base, "0x250Cd076687dbDB7b6B88E83aF5a5d8Eba850f6e"),
-    (
-        ChainId::Arbitrum,
-        "0x250Cd076687dbDB7b6B88E83aF5a5d8Eba850f6e",
-    ),
-    (
-        ChainId::Solana,
-        "DVEqKrqiNPB8XLN9UmgLuEjEbdEovS9qKiLfcENTo23F",
-    ),
-    (ChainId::Xrpl, "raH4GCtncpFBZHtxTsZAU5ieinSp9yCchk"),
-];
-
 fn check_addresses(network: Network, utxo: &Utxo) {
     let keys = ExternalKeys::derive(&master_seed(), network).unwrap();
     for (chain, want) in utxo {
@@ -150,13 +130,6 @@ fn check_addresses(network: Network, utxo: &Utxo) {
             );
         }
         assert_eq!(keys.address(*chain), want[0], "{LOSES_FUNDS}");
-    }
-    for (chain, want) in ACCOUNTS {
-        assert_eq!(
-            keys.address(chain),
-            want,
-            "{network:?} {chain:?} address changed: {LOSES_FUNDS}"
-        );
     }
 }
 
@@ -201,24 +174,6 @@ fn exported_keys_are_frozen() {
             "ttpv9BzQ7yKdMoGf7mDz4AcNC1q69DXcozDWdSKyccmyX3WHvpLbn4X4pm9v1CATN1N4s22pUxKQRpoKUGNRsMZriV4YskPC4Y8oMtHSi5LnLTv",
             Some("cP2BqaASYutrwVkT7TFi5SajmMTtarRJkFRnVLiKgPPHCfjG7Egb"),
         ),
-        (
-            &main,
-            ChainId::Ethereum,
-            "0x4f7efdb6f999e8f90d09f23c84c9c404f297c92d790dab48307959f3b9fc9cce",
-            None,
-        ),
-        (
-            &main,
-            ChainId::Solana,
-            "4tMvCfpxGWqtyyoo8mt6Vix1s5pKQCwKn2Zoy7LM7cvwPDSg3kpNHVjsY9UgGLm7aELkmLw5kZ3iSrwnCyHbLr1",
-            None,
-        ),
-        (
-            &main,
-            ChainId::Xrpl,
-            "sEdT5XZZwwbcxzpgRsvH7XGwPnGfYLZ",
-            None,
-        ),
     ];
     for (keys, chain, secret, extra) in cases {
         let export = keys.export(chain);
@@ -232,19 +187,11 @@ fn exported_keys_are_frozen() {
     }
 }
 
-/// Every path and HMAC key the other-chain keys come from.
+/// Every path and HMAC key the Bitcoin and Litecoin keys come from.
 #[test]
 fn derivation_paths_and_hmac_keys_are_frozen() {
     assert_eq!(BIP32_HMAC_KEY, b"Bitcoin seed", "{LOSES_FUNDS}");
-    assert_eq!(SLIP10_ED25519_HMAC_KEY, b"ed25519 seed", "{LOSES_FUNDS}");
     assert_eq!(BIP84_PURPOSE, h(84), "{LOSES_FUNDS}");
-    assert_eq!(EVM_PATH, [h(44), h(60), h(0), 0, 0], "{LOSES_FUNDS}");
-    assert_eq!(SOLANA_PATH, [h(44), h(501), h(0), h(0)], "{LOSES_FUNDS}");
-    assert_eq!(
-        XRPL_PATH,
-        [h(44), h(144), h(0), h(0), h(0)],
-        "{LOSES_FUNDS}"
-    );
     let utxo = [
         (ChainId::Bitcoin, Network::Mainnet, 0),
         (ChainId::Litecoin, Network::Mainnet, 2),

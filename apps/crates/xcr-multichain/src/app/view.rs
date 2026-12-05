@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! What the apps draw: a plain snapshot of the other-chain wallet, replaced whenever
+//! What the apps draw: a plain snapshot of the Bitcoin and Litecoin wallet, replaced whenever
 //! something changes.
 
 use crate::asset::{ChainId, ExternalAsset, Network, display_units};
@@ -192,7 +192,7 @@ impl View {
     }
 }
 
-/// An amount with its ticker, as people read it: `0.015 BTC`, `0.00 LTC`, `1,250.00 USDC`
+/// An amount with its ticker, as people read it: `0.015 BTC`, `0.00 LTC`
 /// ([`display_units`]).
 pub fn amount_text(asset: ExternalAsset, units: u128) -> String {
     format!(
@@ -202,18 +202,9 @@ pub fn amount_text(asset: ExternalAsset, units: u128) -> String {
     )
 }
 
-/// An asset's name with its chain where the ticker alone is ambiguous: `USDC on Base`.
-pub fn asset_label(asset: ExternalAsset, network: Network) -> String {
-    let plain = !asset.chain().is_evm() || asset.chain() == ChainId::Ethereum;
-    if asset.is_native() && plain {
-        asset.ticker().to_owned()
-    } else {
-        format!(
-            "{} on {}",
-            asset.ticker(),
-            asset.chain().display_name(network)
-        )
-    }
+/// An asset's ticker: `BTC`, `LTC`.
+pub fn asset_label(asset: ExternalAsset, _network: Network) -> String {
+    asset.ticker().to_owned()
 }
 
 #[cfg(test)]

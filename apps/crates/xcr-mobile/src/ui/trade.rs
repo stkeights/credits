@@ -120,7 +120,7 @@ pub fn show(
         &[
             (View::Swap, "Swap"),
             (View::Orders, "Orders"),
-            (View::Coins, "Bitcoin"),
+            (View::Coins, "BTC & LTC"),
             (View::Cash, "Cash"),
         ],
     );

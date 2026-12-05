@@ -949,21 +949,9 @@ pub fn demo_external() -> xcr_multichain::app::View {
     let network = Network::Mainnet;
     let keys = xcr_multichain::keys::ExternalKeys::derive(&[0x5a; 32], network)
         .expect("demo seed derives");
-    let usdc_base = ExternalAsset::Usdc {
-        chain: ChainId::Base,
-    };
     let held: &[(ExternalAsset, u128, u64)] = &[
         (ExternalAsset::Btc, 1_250_000, 132_480),
-        (
-            ExternalAsset::Eth {
-                chain: ChainId::Base,
-            },
-            40_000_000_000_000_000,
-            21_930,
-        ),
-        (usdc_base, 250_000_000, 38_150),
-        (ExternalAsset::Sol, 3_500_000_000, 81_200),
-        (ExternalAsset::Xrp, 120_000_000, 41_760),
+        (ExternalAsset::Ltc, 50_000_000, 6_400),
     ];
     let holdings = ExternalAsset::ALL
         .into_iter()
@@ -983,7 +971,7 @@ pub fn demo_external() -> xcr_multichain::app::View {
         .map(|chain| ChainView {
             chain,
             address: keys.address(chain),
-            locked: if chain == ChainId::Xrpl { 1_000_000 } else { 0 },
+            locked: 0,
             unconfirmed: 0,
             synced_unix: Some(crate::core::now_secs()),
             error: None,
@@ -996,10 +984,10 @@ pub fn demo_external() -> xcr_multichain::app::View {
         holdings,
         chains,
         pending: vec![PendingView {
-            asset: usdc_base,
+            asset: ExternalAsset::Btc,
             amount: 12_500_000,
-            recipient: "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed".into(),
-            tx_id: "0x61d8c11defd63395feb2cfbf0f649a7d502577a447269942b11fd862d5fc28df".into(),
+            recipient: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into(),
+            tx_id: "9caddcb50b760d61a1ce33a7b8484134cb634227f8537c706ff000c8a9f9285c".into(),
             sent_unix: crate::core::now_secs(),
             unacknowledged: false,
         }],

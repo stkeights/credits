@@ -191,7 +191,7 @@ impl State {
             self.page = Page::List;
             self.choosing = None;
             self.message = Some(
-                "This wallet offers Bitcoin. Other coins are not available yet.".to_owned(),
+                "This wallet offers Bitcoin and Litecoin. Other coins are not available yet.".to_owned(),
             );
             return;
         }
@@ -263,7 +263,7 @@ fn shown(snap: &Snapshot, text: String) -> String {
 pub fn home_summary(snap: &Snapshot, view: &View) -> (String, String) {
     if !view.enabled {
         return (
-            String::from("Bitcoin. Other coins are not available yet."),
+            String::from("Bitcoin and Litecoin. Other coins are not available yet."),
             String::from("›"),
         );
     }
@@ -330,7 +330,7 @@ fn list(
             widgets::note(
                 ui,
                 pal,
-                "Bitcoin. Only you hold the keys, and your recovery phrase restores them. Other coins are not available yet.",
+                "Bitcoin and Litecoin. Only you hold the keys, and your recovery phrase restores them. Other coins are not available yet.",
             );
             widgets::callout(
                 ui,
@@ -389,9 +389,6 @@ fn list(
     let _ = Card::new().title("Assets").show(ui, &theme, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for h in &view.holdings {
-            if st.choosing.is_some() && !h.asset.chain().is_evm() {
-                continue;
-            }
             let chain = view.chain(h.asset.chain());
             let failed = chain.and_then(|c| c.error.as_ref());
             let sub = match failed {

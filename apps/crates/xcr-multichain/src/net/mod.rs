@@ -37,11 +37,8 @@
 
 pub mod endpoints;
 pub mod esplora;
-pub mod evm;
 pub mod jsonrpc;
-pub mod solana;
 pub mod transport;
-pub mod xrpl;
 
 pub use endpoints::Endpoints;
 pub use transport::{HttpsTransport, NetError, Transport};

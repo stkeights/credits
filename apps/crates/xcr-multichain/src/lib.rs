@@ -32,9 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Self-custody keys, addresses and transaction signing, derived on the device from a Credits
-//! wallet's master seed. Launch offers Bitcoin. Litecoin, Ethereum and its rollups, Solana and
-//! the XRP Ledger stay in this crate and are not offered until they have been reviewed.
+//! Self-custody keys, addresses and transaction signing for Bitcoin and Litecoin, derived on
+//! the device from a Credits wallet's master seed.
 
 pub mod asset;
 pub mod base58;
@@ -44,11 +43,8 @@ pub mod hd;
 pub mod hex;
 
 pub use asset::{ChainId, ExternalAsset, Network, display_units, format_units, parse_units};
-pub mod evm;
 pub mod keys;
-pub mod solana;
 pub mod utxo;
-pub mod xrpl;
 
 pub use keys::{Branch, ExternalKeys, GAP_LIMIT, KeyExport};
 pub mod app;

@@ -91,8 +91,6 @@ const SETTLE_SECS: u64 = 60;
 /// A balance last accounted for longer ago than this means the wallet was not watching, so
 /// the moment something arrived (and its value then) is not known.
 const WATCH_GAP_SECS: u64 = 900;
-/// How long to look for a payment the network should have settled or dropped by then.
-const SHORT_LIVED_SECS: u64 = 180;
 /// How long to look for a payment no server confirmed receiving.
 const UNACKNOWLEDGED_SECS: u64 = 1800;
 
@@ -247,10 +245,10 @@ impl Core {
                 history_blocked = fs::rename(&history, &aside).is_err();
                 self.notify(
                     if history_blocked {
-                        "The history of your other assets could not be read. New payments \
+                        "The history of your Bitcoin and Litecoin could not be read. New payments \
                          will not be recorded until that file is moved away."
                     } else {
-                        "The history of your other assets could not be read. It was set \
+                        "The history of your Bitcoin and Litecoin could not be read. It was set \
                          aside and a new one started."
                     },
                     false,
@@ -418,7 +416,7 @@ impl Core {
             .is_err();
         if failed {
             self.notify(
-                "The history of your other assets could not be saved to this device.",
+                "The history of your Bitcoin and Litecoin could not be saved to this device.",
                 false,
             );
         }
@@ -755,7 +753,7 @@ impl Core {
         let Some(s) = &mut self.session else { return };
         s.quote = None;
         if !s.settings.enabled {
-            s.quote_state = QuoteState::Failed("Turn on other assets first.".into());
+            s.quote_state = QuoteState::Failed("Turn on Bitcoin and Litecoin first.".into());
             return;
         }
         let chain = request.asset.chain();
@@ -864,7 +862,6 @@ impl Core {
             ..sent
         };
         let chain = quote.asset.chain();
-        let short_lived = matches!(chain, ChainId::Solana | ChainId::Xrpl);
         s.saved.pending.push(Pending {
             asset: quote.asset,
             amount: quote.amount,
@@ -874,10 +871,10 @@ impl Core {
             tx_id: sent.tx_id.clone(),
             sent_unix: now,
             unacknowledged,
-            give_up_unix: match (short_lived, unacknowledged) {
-                (true, _) => now + SHORT_LIVED_SECS,
-                (false, true) => now + UNACKNOWLEDGED_SECS,
-                (false, false) => 0,
+            give_up_unix: if unacknowledged {
+                now + UNACKNOWLEDGED_SECS
+            } else {
+                0
             },
             state: PendingState::Waiting,
         });

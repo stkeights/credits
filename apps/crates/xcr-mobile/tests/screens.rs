@@ -236,10 +236,10 @@ const DEEPER: &[(&str, Setup)] = &[
         a.open_other_assets(Some(xcr_multichain::ExternalAsset::Btc), false)
     }),
     ("other-assets-send", |a| {
-        a.open_other_assets(Some(USDC_ON_BASE), true)
+        a.open_other_assets(Some(xcr_multichain::ExternalAsset::Btc), true)
     }),
-    ("other-assets-send-xrp", |a| {
-        a.open_other_assets(Some(xcr_multichain::ExternalAsset::Xrp), true)
+    ("other-assets-send-ltc", |a| {
+        a.open_other_assets(Some(xcr_multichain::ExternalAsset::Ltc), true)
     }),
     ("other-assets-settings", |a| a.open_other_assets_settings()),
 ];
@@ -251,10 +251,6 @@ const RESTORE: &[(&str, Setup)] = &[
         a.open_phrase_fix("amber ? maple? ?leaf orbitx")
     }),
 ];
-
-const USDC_ON_BASE: xcr_multichain::ExternalAsset = xcr_multichain::ExternalAsset::Usdc {
-    chain: xcr_multichain::ChainId::Base,
-};
 
 fn mode(appearance: Appearance) -> &'static str {
     match appearance {

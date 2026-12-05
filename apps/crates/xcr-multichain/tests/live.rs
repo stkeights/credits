@@ -89,17 +89,12 @@ fn every_default_server_answers_a_balance_read() {
                     }
                     Err(e) => {
                         // Tell a server that is down from one that tired of this machine.
-                        let alive = match chain {
-                            ChainId::Bitcoin | ChainId::Litecoin => {
-                                match transport.get(&format!("{url}/blocks/tip/height")) {
-                                    Ok(body) => format!(
-                                        " (answers a single request: block {})",
-                                        String::from_utf8_lossy(&body)
-                                    ),
-                                    Err(e) => format!(" (single request: {e:?})"),
-                                }
-                            }
-                            _ => String::new(),
+                        let alive = match transport.get(&format!("{url}/blocks/tip/height")) {
+                            Ok(body) => format!(
+                                " (answers a single request: block {})",
+                                String::from_utf8_lossy(&body)
+                            ),
+                            Err(e) => format!(" (single request: {e:?})"),
                         };
                         println!("FAIL  {network:?} {chain:?} {url}: {e:?}{alive}");
                         failures.push(format!("{network:?} {chain:?} {url}: {e:?}{alive}"));

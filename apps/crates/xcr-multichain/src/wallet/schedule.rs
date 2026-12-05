@@ -135,16 +135,17 @@ impl PollSchedule {
 mod tests {
     use super::*;
 
-    const CHAINS: [ChainId; 3] = [ChainId::Bitcoin, ChainId::Solana, ChainId::Xrpl];
+    const CHAINS: [ChainId; 2] = [ChainId::Bitcoin, ChainId::Litecoin];
 
     #[test]
     fn staggers_then_polls_every_half_minute() {
         let mut s = PollSchedule::new(&CHAINS, 1000);
         assert_eq!(s.due(1000, 9), [ChainId::Bitcoin]);
-        assert_eq!(s.due(1010, 9), [ChainId::Bitcoin, ChainId::Solana]);
+        assert_eq!(s.due(1014, 9), [ChainId::Bitcoin]);
+        assert_eq!(s.due(1015, 9), [ChainId::Bitcoin, ChainId::Litecoin]);
         assert_eq!(s.due(1020, 1), [ChainId::Bitcoin]);
         s.succeeded(ChainId::Bitcoin, 1000);
-        assert_eq!(s.due(1029, 9), [ChainId::Solana, ChainId::Xrpl]);
+        assert_eq!(s.due(1029, 9), [ChainId::Litecoin]);
         assert!(s.due(1030, 9).contains(&ChainId::Bitcoin));
     }
 
@@ -155,7 +156,7 @@ mod tests {
         assert!(s.due(5000, 9).is_empty());
         s.resume(5000);
         assert_eq!(s.due(5000, 9), [ChainId::Bitcoin]);
-        assert_eq!(s.due(5020, 9).len(), 3);
+        assert_eq!(s.due(5020, 9).len(), 2);
     }
 
     #[test]
@@ -183,9 +184,9 @@ mod tests {
         let silly = NetError::RateLimited {
             retry_after: Some(86_400),
         };
-        s.failed(ChainId::Solana, &silly, 0);
-        assert!(s.due(900, 9).contains(&ChainId::Solana));
-        s.poll_now(ChainId::Solana, 5);
-        assert!(s.due(5, 9).contains(&ChainId::Solana));
+        s.failed(ChainId::Litecoin, &silly, 0);
+        assert!(s.due(900, 9).contains(&ChainId::Litecoin));
+        s.poll_now(ChainId::Litecoin, 5);
+        assert!(s.due(5, 9).contains(&ChainId::Litecoin));
     }
 }

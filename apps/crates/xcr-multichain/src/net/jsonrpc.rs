@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! JSON-RPC 2.0 over HTTPS (Ethereum and Solana nodes), with fallback servers.
+//! HTTPS requests with fallback servers, and the scripted transport the tests use.
 
 use serde_json::{Value, json};
 

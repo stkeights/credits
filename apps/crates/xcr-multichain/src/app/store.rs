@@ -395,15 +395,13 @@ mod tests {
     #[test]
     fn state_round_trips_and_is_bound_to_the_wallet() {
         let dir = temp("state");
-        let usdc = ExternalAsset::Usdc {
-            chain: ChainId::Base,
-        };
-        let eth = ChainId::Base.native_asset();
+        let coin = ExternalAsset::Btc;
+        let fee_coin = ExternalAsset::Btc;
         let mut saved = Saved::default();
         saved.baselines.insert(
-            ChainId::Base,
+            ChainId::Bitcoin,
             Baseline {
-                balances: vec![(eth, 5), (usdc, u128::MAX)],
+                balances: vec![(coin, 5), (fee_coin, u128::MAX)],
                 seen_unix: 99,
                 next_receive: 3,
                 next_change: 1,
@@ -417,9 +415,9 @@ mod tests {
             },
         ] {
             saved.pending.push(Pending {
-                asset: usdc,
+                asset: coin,
                 amount: 12,
-                fee_asset: eth,
+                fee_asset: fee_coin,
                 fee: 3,
                 recipient: "0xabc".into(),
                 tx_id: "0xdef".into(),
