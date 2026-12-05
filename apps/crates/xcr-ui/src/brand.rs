@@ -407,7 +407,7 @@ pub fn token_color(name: &str) -> Color32 {
 
 /// Splits an address into its scheme prefix and groups of four characters.
 pub fn address_chunks(text: &str) -> (&str, Vec<&str>) {
-    let (prefix, body) = ["address/private:", "address:", "xcr:"]
+    let (prefix, body) = ["address/private:", "address/shielded:", "address:", "node:", "xcr:"]
         .iter()
         .find_map(|p| text.strip_prefix(p).map(|rest| (*p, rest)))
         .unwrap_or(("", text));
