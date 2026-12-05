@@ -57,9 +57,13 @@ mod presigned_later;
 mod trade_keys;
 
 #[cfg(test)]
-mod keys_and_dates_tests;
+mod keys_tests;
 #[cfg(test)]
-mod links_and_cheques_tests;
+mod dates_tests;
+#[cfg(test)]
+mod links_tests;
+#[cfg(test)]
+mod cheques_tests;
 #[cfg(test)]
 mod tests;
 
