@@ -119,11 +119,11 @@ impl Screen {
                 "Send, receive and request XCR; cash links, metered cheques, dated and pre-signed sends, and keys for apps and trading."
             }
             Screen::Trade => {
-                "Swap tokens at the best price, place orders, trade other coins or buy for cash."
+                "Swap tokens at the best price, place orders, trade Bitcoin or buy for cash."
             }
             Screen::Grow => "Savings that take 24 hours to leave, and pools that earn from trades.",
             Screen::OtherAssets => {
-                "Bitcoin, Ether, stablecoins, Solana, XRP and Litecoin, held by the same recovery phrase."
+                "Bitcoin, held by the same recovery phrase. Other coins are not available yet."
             }
             Screen::Together => {
                 "Hold a payment for someone, pool money towards a goal at once or in stages, split costs with friends, vote, or burn with a receipt."
@@ -203,7 +203,7 @@ pub const GROUPS: [Group; 5] = [
 /// Pay's segments.
 pub const PAY_SEGMENTS: [&str; 4] = ["Send", "Receive", "Request", "More"];
 /// Trade's segments (§6).
-pub const TRADE_SEGMENTS: [&str; 4] = ["Swap", "Orders", "Other coins", "Cash"];
+pub const TRADE_SEGMENTS: [&str; 4] = ["Swap", "Orders", "Bitcoin", "Cash"];
 /// Together's segments. The first names what it holds instead of "and more", so the person
 /// recognises where held payments and burns are without opening it (Nielsen 6).
 pub const TOGETHER_SEGMENTS: [&str; 2] = ["Hold, pledge, burn", "Split costs"];
@@ -489,7 +489,7 @@ pub const COMMANDS: &[Command] = &[
         Target::segment(Screen::Trade, 1),
     ),
     go(
-        "Trade other coins",
+        "Trade Bitcoin",
         "bitcoin cross-chain atomic htlc",
         Icon::Link,
         Target::segment(Screen::Trade, 2),

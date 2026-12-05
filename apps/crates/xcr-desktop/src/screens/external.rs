@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Other assets: Bitcoin, Litecoin, Ether, USDC, USDT, Solana and XRP held by the same
+//! Other assets: Bitcoin, held by the same
 //! recovery phrase. Holdings on the left, one asset's Receive and Send on the right, and the
 //! settings under them.
 //!
@@ -148,16 +148,19 @@ impl ExternalUi {
 
     fn fill(&mut self, request: PaymentRequest) {
         self.message = None;
-        // A bare `0x…` address is valid on Ethereum, Base and Arbitrum: keep the asset already
-        // chosen if it is on one of them, otherwise ask.
+        if !request.offered_at_launch() {
+            self.message = Some(
+                "This wallet offers Bitcoin. Other coins are not available yet.".to_owned(),
+            );
+            return;
+        }
         let asset = request
             .asset
             .or_else(|| request.chain.map(ChainId::native_asset))
             .or_else(|| self.asset.filter(|a| a.chain().is_evm()));
         let Some(asset) = asset else {
             self.message = Some(
-                "That address works on Ethereum, Base and Arbitrum. Choose the asset the \
-                 recipient asked for, then paste it again."
+                "This wallet offers Bitcoin. Other coins are not available yet."
                     .to_owned(),
             );
             return;
@@ -228,7 +231,7 @@ pub fn home_summary(hide: bool) -> (String, String) {
     if !view.enabled {
         return (
             String::from(
-                "Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin, off until you turn it on",
+                "Bitcoin, off until you turn it on. Other coins are not available yet.",
             ),
             String::new(),
         );
@@ -281,10 +284,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut ExternalUi) {
             kit::para(
                 ui,
                 &th,
-                "Bitcoin, Ether, USDC, USDT, Solana, XRP and Litecoin. Only you hold the keys, and your recovery phrase restores them all.",
+                "Bitcoin. Only you hold the keys, and your recovery phrase restores them. Other coins are not available yet.",
             );
             let _ = Banner::info("Turning this on asks public servers for your balances.")
-                .message("They can see your addresses on those chains and where you connect from. You can point each chain at your own server instead, below.")
+                .message("They can see your Bitcoin address and where you connect from. You can point Bitcoin at your own server instead, below.")
                 .show(ui, &th);
             ui.add_space(space::SM);
             if Button::primary("Turn on").show(ui, &th).clicked() {
@@ -360,7 +363,7 @@ fn holdings(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
             kit::note(
                 ui,
                 &th,
-                "These are test coins on each chain's test network. They have no value.",
+                "These are test coins on Bitcoin's test network. They have no value.",
             );
         }
         kit::button_row(ui, |ui| {
@@ -875,7 +878,7 @@ fn servers(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
         kit::note(
             ui,
             &th,
-            "Balances and payments go through public servers for each chain. To keep your addresses to yourself, point a chain at your own node.",
+            "Balances and payments go through public Bitcoin servers. To keep your address to yourself, point Bitcoin at your own node.",
         );
         if chain_picker(ui, "ext_node", view, &mut st.node_chain) {
             st.node_url = st
@@ -992,7 +995,7 @@ fn export(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
         kit::note(
             ui,
             &th,
-            "Your recovery phrase restores everything in this app. Other apps can't read it, so each chain has a key in the form its own wallets import. You are never locked in.",
+            "Your recovery phrase restores everything in this app. Other apps can't read it, so Bitcoin has a key in the form other Bitcoin wallets import. You are never locked in.",
         );
         if chain_picker(ui, "ext_export", view, &mut st.export_chain) {
             st.export = None;
