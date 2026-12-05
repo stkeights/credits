@@ -1166,7 +1166,7 @@ mod tests {
         );
         assert_eq!(sig, format!("t=1765000000,v1={}", hex(&mac)));
 
-        // The example on the developer site (xcr-web `dev/accept-payments`, secret
+        // The example on the developer site (xcr-websites `dev/accept-payments`, secret
         // `whsec_test`), computed there with Python's `hmac`.
         let body = r#"{"id":"evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1","event":"payment.settled","timestamp":1798761600,"invoice":"ORDER-1001","expected_bits":4950000,"received_bits":4950000,"paid":true,"amount":"∀ 4.950000 XCR","bits":4950000,"one_time_address":"address:abc","memo":"ORDER-1001: Flat white"}"#;
         let header =

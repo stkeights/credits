@@ -39,7 +39,7 @@
 //! zero-click stealth auto-sweeping, visual `@contacts`, QR checkout, and Bearer Cash Vouchers.
 //!
 //! This file keeps the gateway's state and its HTTP router; what each route does lives in the
-//! child modules. The router's `match (method, path)` must stay here: `xcr-web`'s
+//! child modules. The router's `match (method, path)` must stay here: `xcr-websites`'s
 //! `scripts/dev-site.rs` reads this file as text to build the endpoint reference.
 
 use std::borrow::Cow;

@@ -257,7 +257,7 @@ cargo test --workspace
 - **Browser test:** the web micropass has a Playwright test that is skipped unless you ask for it. See [`crates/xcr-gateway/tests/browser/README.md`](crates/xcr-gateway/tests/browser/README.md).
 - **Explorer feed:** `.github/workflows/explorer.yml` runs `xcr-gateway --snapshot` every 10 minutes and publishes the result as `explorer.json` on the `explorer-data` branch, which the practice-network explorer on `xcr-credits.net` reads.
 - **Updating the core pin:** change the `core-X.Y.Z` tag on every `xcr-*` dependency in `crates/xcr-gateway/Cargo.toml`, then run `cargo fetch`.
-- **Reference documentation:** when you add a JSON-RPC method (`src/jsonrpc.rs`) or an HTTP route (`src/live_wallet.rs`, `src/standalone.rs`), add the matching reference entry in [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) (`scripts/dev-site.rs`).
+- **Reference documentation:** when you add a JSON-RPC method (`src/jsonrpc.rs`) or an HTTP route (`src/live_wallet.rs`, `src/standalone.rs`), add the matching reference entry in [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) (`scripts/dev-site.rs`).
 - **Independent updates:** a gateway update never requires a chain reset or a validator upgrade.
 
 ## Related repositories
@@ -270,7 +270,7 @@ cargo test --workspace
 | [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop (`xcr-desktop`) for Windows and Linux (macOS coming soon), and its signed update manifests |
 | [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`), coming soon |
 | [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`), coming soon |
-| [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
+| [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
 
 ## Contributing
 
