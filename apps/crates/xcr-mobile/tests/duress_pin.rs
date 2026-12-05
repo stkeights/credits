@@ -117,7 +117,7 @@ fn the_duress_pin_opens_only_the_decoy() {
     ctrl.send(Command::Safety(SafetyCommand::Notebook(
         SafetyAction::AddContact {
             name: "Maya".into(),
-            address: "xcr1_9f2c41aa0b7e".into(),
+            address: "address:9f2c41aa0b7e".into(),
         },
     )));
     wait(&ctrl, "contact", |s| s.safety.notebook.contacts.len() == 1);

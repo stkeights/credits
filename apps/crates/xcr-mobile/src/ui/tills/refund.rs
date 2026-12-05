@@ -88,7 +88,7 @@ pub(super) fn refund_form(
         pal,
         "Refund to",
         &mut form.to,
-        "@handle or xcr1_ address",
+        "@handle or address: string",
         Some("Paste"),
     );
     if paste {

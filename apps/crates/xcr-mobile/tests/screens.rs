@@ -420,7 +420,7 @@ fn render_all_screens() {
                 seed_outdated: true,
                 wallet_move: xcr_mobile::core::WalletMove::Ready {
                     words: xcr_sdk::encode_mnemonic_24(&[7u8; 32]),
-                    new_short: String::from("xcr1_5eed9a2c"),
+                    new_short: String::from("address:5eed9a2c"),
                 },
                 ..demo_snapshot(appearance)
             },

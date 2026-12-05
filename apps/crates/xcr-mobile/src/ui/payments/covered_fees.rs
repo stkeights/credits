@@ -197,7 +197,7 @@ fn ask_for_cover(
         pal,
         "To",
         &mut st.ask_to,
-        "@shop or xcr1_…",
+        "@shop or address:…",
         Some("Paste"),
     );
     if paste {
@@ -213,7 +213,7 @@ fn ask_for_cover(
     let (label, can) = if to.is_empty() {
         ("Enter a recipient", false)
     } else if !to_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else if amount.is_none() {
         ("Enter an amount", false)
     } else if amount.is_some_and(|a| a > snap.available()) {

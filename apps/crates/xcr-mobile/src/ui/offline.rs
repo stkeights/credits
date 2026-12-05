@@ -182,7 +182,7 @@ impl State {
 }
 
 fn full(a: &Address) -> String {
-    format!("xcr1_{}", hex_encode(a.as_bytes()))
+    format!("address:{}", hex_encode(a.as_bytes()))
 }
 
 fn amount_of(s: &str) -> Option<Amount> {
@@ -388,7 +388,7 @@ fn pay(
             pal,
             "Their offline code or full address",
             &mut st.pay_to,
-            "xcr:xcr1_… or xcr1_…",
+            "xcr:address:… or address:…",
             PasteField::PayTo,
             &mut st.paste,
         );
@@ -694,7 +694,7 @@ fn send_later(
             pal,
             "Their full address",
             &mut st.relay_to,
-            "xcr1_… or xcr:xcr1_…",
+            "address:… or xcr:address:…",
             PasteField::RelayTo,
             &mut st.paste,
         );

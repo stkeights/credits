@@ -69,7 +69,7 @@ fn with_receipt() -> Snapshot {
         invoice: "POS-21".into(),
         amount: Amount::from_credits(5).unwrap(),
         received_unix: 1_800_000_000,
-        payer: "xcr1_0a0b0c0d0e0f".into(),
+        payer: "address:0a0b0c0d0e0f".into(),
         confirmed: true,
         can_refund: true,
         refunded: Amount::ZERO,
@@ -111,7 +111,7 @@ fn a_reserves_check_shows_its_verdict() {
         entries: 8,
         asset_total: Amount::from_credits(20).unwrap(),
         asset_total_now: Amount::from_credits(20).unwrap(),
-        addresses: vec!["xcr1_0a0b0c0d0e0f".into()],
+        addresses: vec!["address:0a0b0c0d0e0f".into()],
         your_balance: Some(Amount::from_credits(12).unwrap()),
         message: "Example Exchange holds at least what it owes its customers.".into(),
     });

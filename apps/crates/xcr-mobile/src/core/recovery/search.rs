@@ -58,7 +58,7 @@ pub struct Candidate {
     /// The seed carries the mark of wallets made by recent versions of Credits
     /// (`xcr_sdk::is_current_seed`), so it is much more likely to be the person's.
     pub recent: bool,
-    /// Its public address (`xcr1_…`) on `network`.
+    /// Its public address (`address:…`) on `network`.
     pub address: String,
     pub network: NetworkProfile,
 }

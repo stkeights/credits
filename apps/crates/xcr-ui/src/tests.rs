@@ -249,8 +249,8 @@ fn type_scale_lines_fit_their_text() {
 
 #[test]
 fn addresses_split_into_groups_of_four() {
-    let (prefix, chunks) = address_chunks("xcr1_abcdefghij");
-    assert_eq!(prefix, "xcr1_");
+    let (prefix, chunks) = address_chunks("address:abcdefghij");
+    assert_eq!(prefix, "address:");
     assert_eq!(chunks, ["abcd", "efgh", "ij"]);
     assert_eq!(address_chunks("").1.len(), 0);
 }

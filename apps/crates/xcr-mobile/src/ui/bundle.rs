@@ -111,7 +111,7 @@ fn add_step(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
             }
         });
         if st.kind.pays_someone() {
-            widgets::field(ui, pal, "To", &mut st.to, "@handle or xcr1_…");
+            widgets::field(ui, pal, "To", &mut st.to, "@handle or address:…");
         }
         if st.kind != StepKind::PayXcr {
             if st.token.is_none_or(|id| snap.market.asset(&id).is_none()) {

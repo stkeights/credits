@@ -217,7 +217,7 @@ fn pay(
         pal,
         "Payee",
         &mut st.meter.payee,
-        "@station or xcr1_…",
+        "@station or address:…",
         Some("Paste"),
     );
     if paste {
@@ -249,7 +249,7 @@ fn pay(
     let (label, can) = if payee.is_empty() {
         ("Enter the payee", false)
     } else if !payee_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else if ceiling.is_none() {
         ("Enter the most they can take", false)
     } else if snap.busy.is_some() {

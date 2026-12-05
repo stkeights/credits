@@ -70,7 +70,7 @@ fn a_parent_sees_the_spending_and_ending_needs_the_review() {
         h.query_by_label_contains("Spent 7.001 XCR of 20.00 XCR")
             .is_some()
     );
-    assert!(h.query_by_label_contains("4.50 XCR to xcr1_").is_some());
+    assert!(h.query_by_label_contains("4.50 XCR to address:").is_some());
     let mut h = h;
     h.get_by_label("End pocket").click();
     h.run();
@@ -84,7 +84,7 @@ fn a_parent_sees_the_spending_and_ending_needs_the_review() {
 fn a_child_sees_what_is_left_and_joins_when_it_has_no_pocket() {
     let mut snap = demo_snapshot(Appearance::Light);
     let mut mine: PocketView = snap.family.children[0].clone();
-    mine.name = "From xcr1_3d3d3d3d3d3d".into();
+    mine.name = "From address:3d3d3d3d3d3d".into();
     snap.family.my_pocket = Some(mine);
     let h = harness(snap.clone(), |app| app.open_family(FamilySection::Mine));
     assert!(h.query_by_label("Left to spend").is_some());

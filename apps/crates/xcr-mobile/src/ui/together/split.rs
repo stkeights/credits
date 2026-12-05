@@ -374,7 +374,7 @@ mod tests {
         assert!(is_group_code("xcrgroupiou1_abc"));
         assert!(is_group_code("xcrgroupsig1_abc"));
         assert!(!is_group_code("xcrpart1_abc"));
-        assert!(!is_group_code("xcr1_abc"));
+        assert!(!is_group_code("address:abc"));
     }
 
     #[test]

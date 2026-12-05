@@ -238,9 +238,9 @@ fn when(unix: u64, now: u64) -> String {
 /// A full address in groups of four; anything else (an @handle) on one line.
 fn who(r: Review, label: &str, text: &str) -> Review {
     let t = text.trim();
-    let hex = t.strip_prefix("xcr1_").unwrap_or(t);
+    let hex = t.strip_prefix("address:").unwrap_or(t);
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        r.address(label, format!("xcr1_{hex}"))
+        r.address(label, format!("address:{hex}"))
     } else {
         r.line(label, t)
     }
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn scanned_group_codes_open_split_and_others_pass_by() {
         let mut st = State::default();
-        assert!(!st.accept_code("xcr1_abc"));
+        assert!(!st.accept_code("address:abc"));
         assert_eq!(st.section, Section::Held);
         assert!(st.accept_code(" xcrgroupiou1_abc "));
         assert_eq!(st.section, Section::Split);

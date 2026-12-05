@@ -80,7 +80,7 @@ fn a_payment_request_opens_in_both_forms() {
     );
 
     // Bare recipients of every kind, with an invoice reference and other amount forms.
-    let shop = opens("xcr:xcr1_9f2c41aa0b7e?bits=1500&inv=POS-104");
+    let shop = opens("xcr:address:9f2c41aa0b7e?bits=1500&inv=POS-104");
     assert_eq!(shop.amount, Some(Amount::from_bits(1500)));
     assert_eq!(shop.invoice.as_deref(), Some("POS-104"));
     assert_eq!(
@@ -230,8 +230,8 @@ fn recipients_must_be_ones_credits_recognises() {
         "xcr:maya?chips=5",
         "xcr:%40maya.xcr?chips=5",
         "xcr:@maya.xcr/../x",
-        "xcr:xcr1_9f2c41aa0b7",
-        "xcr:xcrstealth2_00",
+        "xcr:address:9f2c41aa0b7",
+        "xcr:address/private:00",
         "https://xcr-credits.com/pay#xcr%3Amaya",
         "https://xcr-credits.com/pay#xcr%3A%2540maya.xcr",
     ] {

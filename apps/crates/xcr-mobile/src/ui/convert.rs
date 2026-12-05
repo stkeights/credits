@@ -113,7 +113,7 @@ pub fn payout_chips(
 }
 
 /// The conversion form: what they get, the quote, and the button to the review sheet.
-/// `to` is the recipient once it's an `@handle` or `xcr1_` address.
+/// `to` is the recipient once it's an `@handle` or `address:` address.
 pub fn show(
     ui: &mut Ui,
     pal: &Palette,
@@ -179,7 +179,7 @@ pub fn show(
     let (label, can) = if !to_typed {
         (String::from("Enter a recipient"), false)
     } else if to.is_none() {
-        (String::from("Use an @handle or xcr1_ address"), false)
+        (String::from("Use an @handle or address: string"), false)
     } else if st.amount.trim().is_empty() {
         (String::from("Enter what they get"), false)
     } else if out_amount.is_none() {

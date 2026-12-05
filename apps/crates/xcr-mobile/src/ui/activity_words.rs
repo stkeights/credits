@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn a_failed_line_keeps_its_words() {
         let a = Activity {
-            text: "Couldn't send to xcr1_9f2c41aa0b7e: isn't a registered address.".into(),
+            text: "Couldn't send to address:9f2c41aa0b7e: isn't a registered address.".into(),
             ok: false,
             at_unix: 0,
         };

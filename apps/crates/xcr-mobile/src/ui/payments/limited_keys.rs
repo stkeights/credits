@@ -111,7 +111,7 @@ pub(super) fn limited_keys(
         pal,
         "Can pay (empty for anyone)",
         &mut st.key_recipient,
-        "@arcade or xcr1_…",
+        "@arcade or address:…",
         Some("Paste"),
     );
     if paste {
@@ -136,7 +136,7 @@ pub(super) fn limited_keys(
     let (label, can) = if limit.is_none() {
         ("Enter a spending limit", false)
     } else if !recipient_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else if snap.busy.is_some() {
         ("Please wait…", false)
     } else {

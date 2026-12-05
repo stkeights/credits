@@ -279,7 +279,7 @@ fn the_form_says_what_is_missing_and_makes_the_card() {
     };
     assert_eq!(err(|d| d.customer.clear()), "Enter the customer");
     assert_eq!(
-        err(|d| d.customer = "xcrstealth2_abc".into()),
+        err(|d| d.customer = "address/private:abc".into()),
         "Use the customer's @handle or public address"
     );
     assert_eq!(
@@ -341,7 +341,7 @@ fn the_book_is_sealed_for_its_wallet() {
     let path = book_file(&dir, &me, "practice");
     assert_eq!(
         path.file_name().unwrap(),
-        "warranties-xcr1_010101010101-practice.dat"
+        "warranties-address:010101010101-practice.dat"
     );
     assert_eq!(
         WarrantyBook::load(&path, &seed).unwrap(),

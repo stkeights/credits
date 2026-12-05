@@ -106,7 +106,7 @@ pub(super) fn held(
             pal,
             "Their full address or @handle",
             &mut st.held_to,
-            "xcr1_… or @name",
+            "address:… or @name",
             PasteField::HeldTo,
             &mut st.paste,
         );

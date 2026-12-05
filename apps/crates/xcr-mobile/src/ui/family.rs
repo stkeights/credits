@@ -614,7 +614,7 @@ fn mine(
             pal,
             "To",
             &mut st.pay_to,
-            "@shop or xcr1_…",
+            "@shop or address:…",
             PasteField::PayTo,
             &mut st.paste,
         );

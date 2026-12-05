@@ -279,7 +279,7 @@ fn wards_card(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st
             pal,
             "Their private address (only without an @handle)",
             &mut f.ward_private,
-            "Starts with xcrstealth2_",
+            "Starts with address/private:",
             Some("Paste"),
         )
         .1;

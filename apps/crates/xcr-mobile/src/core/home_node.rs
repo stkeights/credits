@@ -159,7 +159,7 @@ pub fn ending(addr: &Address) -> String {
     hex[hex.len() - 8..].to_owned()
 }
 
-/// The short address and its ending in one line ("xcr1_3a3a3a3a3a3a, ending 5f0c19aa"), the
+/// The short address and its ending in one line ("address:3a3a3a3a3a3a, ending 5f0c19aa"), the
 /// same on the phone and on the computer.
 pub fn compare_line(addr: &Address) -> String {
     format!("{}, ending {}", addr.short_hex(), ending(addr))

@@ -176,7 +176,7 @@ pub(super) fn legacy_split(
             widgets::note(
                 ui,
                 pal,
-                "One person per line (or separated by ;): <who>:<share>[:<message>]. The shares must add up to 100%. To leave someone a short private message, use their @handle or private address (xcrstealth2_…).",
+                "One person per line (or separated by ;): <who>:<share>[:<message>]. The shares must add up to 100%. To leave someone a short private message, use their @handle or private address (address/private:…).",
             );
             pal.well().show(ui, |ui| {
                 ui.add(
@@ -186,7 +186,7 @@ pub(super) fn legacy_split(
                         .desired_rows(4)
                         .desired_width(f32::INFINITY)
                         .hint_text(
-                            "xcrstealth2_…:60:All my love forever\nxcrstealth2_…:40:Build the workshop",
+                            "address/private:…:60:All my love forever\naddress/private:…:40:Build the workshop",
                         ),
                 );
             });

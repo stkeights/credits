@@ -118,7 +118,7 @@ fn form(
         pal,
         "Their Credits address",
         &mut st.maker,
-        "xcr1_ and 64 characters: the person with Lightning",
+        "address: and 64 characters: the person with Lightning",
     );
     scan_paste(ui, pal, st, PasteField::Maker, false);
     let maker = ln::parse_address(&st.maker);
@@ -127,7 +127,7 @@ fn form(
             None => widgets::error(
                 ui,
                 pal,
-                "That isn't a full Credits address. Ask them for their public address: xcr1_ and 64 letters and digits.",
+                "That isn't a full Credits address. Ask them for their public address: address: and 64 letters and digits.",
             ),
             Some(a) if a == snap.address => widgets::error(
                 ui,

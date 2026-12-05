@@ -202,7 +202,7 @@ fn form(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut IssueState) -> Opt
         pal,
         "Customer",
         &mut d.customer,
-        "@handle or xcr1_ address",
+        "@handle or address: string",
         Some("Paste"),
     );
     if paste {

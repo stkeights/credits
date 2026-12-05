@@ -67,7 +67,7 @@ impl Default for GalleryState {
             amount: "25.00".into(),
             too_much: "5000".into(),
             recipient: String::new(),
-            bad_recipient: "xcr1_qq8v".into(),
+            bad_recipient: "address:qq8v".into(),
         }
     }
 }
@@ -296,7 +296,7 @@ fn column_a(ui: &mut Ui, theme: &Theme, state: &mut GalleryState) {
         .show(ui, theme);
         let _ = ActivityRow::new(
             ActivityKind::Failed,
-            "Sent to xcr1_9f3k…h2ma",
+            "Sent to address:9f3k…h2ma",
             "17:03",
             "−50.00 XCR",
         )
@@ -391,7 +391,7 @@ fn column_b(ui: &mut Ui, theme: &Theme, state: &mut GalleryState) {
                 summary: "You send 25.00 XCR to @maria.",
                 detail: Some("She receives 25.00 XCR."),
                 recipient: Some("@maria"),
-                address: "xcr1_qq8vf3k7m2h9x4c6t0w5n8r1y3j2l7p9d4s6a8z0e2uh2ma",
+                address: "address:qq8vf3k7m2h9x4c6t0w5n8r1y3j2l7p9d4s6a8z0e2uh2ma",
                 lines: &[("Amount", "25.00 XCR"), ("Network fee", "0.01 XCR")],
                 total: ("Total", "25.01 XCR"),
                 first_time: true,

@@ -57,9 +57,9 @@ fn unsupported(text: &str) -> String {
 #[test]
 fn credits_text_passes_through_untouched() {
     for text in [
-        "xcr1_abc",
-        "xcr:xcr1_abc?amount=5",
-        "xcrstealth2_abc",
+        "address:abc",
+        "xcr:address:abc?amount=5",
+        "address/private:abc",
         "@sam.xcr",
         "xcr://claim#abc",
         "XCR1_ABC",

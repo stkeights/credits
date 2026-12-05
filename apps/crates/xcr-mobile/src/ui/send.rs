@@ -450,7 +450,7 @@ fn send_asset(
         widgets::error(
             ui,
             pal,
-            "Tokens go to an @handle or xcr1_ address, not a private address, so anyone can see this payment.",
+            "Tokens go to an @handle or address: string, not a private address, so anyone can see this payment.",
         );
     }
     let (label, can) = if st.to.trim().is_empty() {

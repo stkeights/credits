@@ -154,7 +154,7 @@ fn presigned_prepare(
         pal,
         "To",
         &mut st.pre_to,
-        "@landlord or xcr1_…",
+        "@landlord or address:…",
         Some("Paste"),
     );
     if paste {
@@ -177,7 +177,7 @@ fn presigned_prepare(
     let (label, can) = if st.pre_to.trim().is_empty() {
         ("Enter a recipient", false)
     } else if !to_ok {
-        ("Use an @handle or xcr1_ address", false)
+        ("Use an @handle or address: string", false)
     } else if amount.is_none() {
         ("Enter an amount", false)
     } else if let Err(missing) = when {

@@ -105,7 +105,7 @@ pub(super) fn contacts(
             pal,
             "Address",
             &mut st.contact_address,
-            "@handle, xcr1_… or private address",
+            "@handle, address:… or private address",
         );
         let ok = !st.contact_name.trim().is_empty()
             && xcr_sdk::parse_recipient(&st.contact_address).is_ok();

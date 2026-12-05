@@ -303,19 +303,19 @@ impl RateCheck {
     }
 }
 
-/// A full Credits address, `xcr1_` and 64 hex characters (or the 64 alone).
+/// A full Credits address, `address:` and 64 hex characters (or the 64 alone).
 pub fn parse_address(text: &str) -> Option<Address> {
     let t = text.trim();
-    let hex = t.strip_prefix("xcr1_").unwrap_or(t);
+    let hex = t.strip_prefix("address:").unwrap_or(t);
     if hex.len() != 64 {
         return None;
     }
     hex_decode_array::<32>(hex).map(Address::from_bytes)
 }
 
-/// `xcr1_` and the address's 64 hex characters.
+/// `address:` and the address's 64 hex characters.
 pub fn full_address(a: &Address) -> String {
-    format!("xcr1_{}", hex_encode(a.as_bytes()))
+    format!("address:{}", hex_encode(a.as_bytes()))
 }
 
 // ------------------------------------------------------------------------------------------

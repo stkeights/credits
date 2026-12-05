@@ -343,11 +343,11 @@ fn search_card(ui: &mut Ui, pal: &Palette, st: &mut State, opts: &[Options], net
             } else {
                 "Your public address (optional)"
             };
-            if widgets::field(ui, pal, label, &mut st.address, "xcr1_…").changed() {
+            if widgets::field(ui, pal, label, &mut st.address, "address:…").changed() {
                 st.outcome = None;
             }
             if typed_address && address.is_none() {
-                widgets::error(ui, pal, "Enter it as the app shows it: xcr1_ and 12 letters and numbers, or the full address.");
+                widgets::error(ui, pal, "Enter it as the app shows it: address: and 12 letters and numbers, or the full address.");
             } else {
                 widgets::note(ui, pal, "Compared on this phone, never sent. It can be from the practice network or mainnet.");
             }

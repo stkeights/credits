@@ -50,14 +50,14 @@ fn a_look_alike_review_warns_first_and_renames_the_button() {
     let mut snap = Snapshot::default();
     snap.safety
         .notebook
-        .add_contact("Maya", "xcr1_9f2c41aa0b7e", 0)
+        .add_contact("Maya", "address:9f2c41aa0b7e", 0)
         .unwrap();
     let r = Review::new("You're sending", "Send 5.00 XCR", Command::Refresh)
         .warn("Payments can't be undone.");
     let r = annotate(
         r,
         &snap,
-        "xcr1_9f2000000b7e",
+        "address:9f2000000b7e",
         Amount::from_credits(5).unwrap(),
     );
     assert_eq!(r.confirm, "Send anyway");
@@ -69,7 +69,7 @@ fn a_look_alike_review_warns_first_and_renames_the_button() {
     let r = annotate(
         r,
         &snap,
-        "xcr1_9f2c41aa0b7e",
+        "address:9f2c41aa0b7e",
         Amount::from_credits(5).unwrap(),
     );
     assert!(r.warnings.is_empty());

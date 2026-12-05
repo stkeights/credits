@@ -160,7 +160,7 @@ fn paid(amount: &str, label: &str, refunded: &str) -> PaidIn {
 
 #[test]
 fn a_refund_uses_the_devices_lane_only_for_a_public_address() {
-    let public = format!("xcr1_{}", "ab12cd34ef56");
+    let public = format!("address:{}", "ab12cd34ef56");
     let p = paid("4.95", "Front counter", "");
     let plan = plan_refund(&public, "4.95", Some(&p), Some(2), xcr("100"), FEE).unwrap();
     assert_eq!(plan.route, RefundRoute::Lane(2));

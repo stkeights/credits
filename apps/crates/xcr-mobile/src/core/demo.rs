@@ -266,7 +266,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         ("Swapped 8.00 XCR for 200 SUN", true, 95),
         ("Sent 3 XCR to @maya", true, 26 * 60),
         (
-            "Couldn't send to xcr1_9f2c41aa0b7e: isn't a registered address.",
+            "Couldn't send to address:9f2c41aa0b7e: isn't a registered address.",
             false,
             27 * 60,
         ),
