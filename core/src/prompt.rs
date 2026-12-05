@@ -69,27 +69,36 @@ fn read_hidden(label: &str) -> io::Result<ZeroizingPassphrase> {
     Ok(ZeroizingPassphrase::new(line))
 }
 
+/// One hidden line, written to stdout as UTF-8 with no byte-order mark.
+///
+/// `-NonInteractive` is left out on purpose: it makes `Read-Host` fail at once.
+#[cfg(not(unix))]
+const HIDDEN_PROMPT: &str = "\
+$OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$s = Read-Host -AsSecureString
+$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
+try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+";
+
 #[cfg(not(unix))]
 fn read_hidden(label: &str) -> io::Result<ZeroizingPassphrase> {
     use std::process::{Command, Stdio};
     eprint!("{label}");
     let _ = io::stderr().flush();
-    let out = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$s = Read-Host -AsSecureString; [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))",
-        ])
+    let child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", HIDDEN_PROMPT])
         .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .output()
+        .spawn()
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "no hidden prompt is available; pipe the phrase in with --password-stdin",
             )
         })?;
+    let out = child.wait_with_output()?;
     eprintln!();
     if !out.status.success() {
         return Err(io::Error::other("the phrase prompt failed"));
@@ -97,4 +106,18 @@ fn read_hidden(label: &str) -> io::Result<ZeroizingPassphrase> {
     let text = String::from_utf8(out.stdout)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the phrase is not UTF-8"))?;
     Ok(ZeroizingPassphrase::new(text))
+}
+
+#[cfg(all(test, not(unix)))]
+mod windows_prompt {
+    use super::HIDDEN_PROMPT;
+
+    #[test]
+    fn the_console_prompt_is_allowed_to_read() {
+        let args = ["-NoProfile", "-Command", HIDDEN_PROMPT];
+        assert!(!args.contains(&"-NonInteractive"));
+        assert!(HIDDEN_PROMPT.contains("Read-Host -AsSecureString"));
+        assert!(HIDDEN_PROMPT.contains("UTF8Encoding $false"));
+        assert!(HIDDEN_PROMPT.contains("ZeroFreeBSTR"));
+    }
 }
