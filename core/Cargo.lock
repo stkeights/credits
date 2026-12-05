@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "xcr-consensus"
+version = "0.5.6"
+dependencies = [
+ "xcr-crypto",
+ "xcr-ponc",
+ "xcr-types",
+]
+
+[[package]]
 name = "xcr-crypto"
 version = "0.5.6"
 dependencies = [
@@ -11,15 +20,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcr-durable-fs"
+version = "0.5.6"
+
+[[package]]
 name = "xcr-keys"
 version = "0.1.0"
 dependencies = [
  "xcr-crypto",
+ "xcr-secrets",
 ]
 
 [[package]]
 name = "xcr-os-rng"
 version = "0.5.6"
+
+[[package]]
+name = "xcr-ponc"
+version = "0.5.6"
+dependencies = [
+ "xcr-crypto",
+ "xcr-types",
+]
+
+[[package]]
+name = "xcr-secrets"
+version = "0.5.6"
+dependencies = [
+ "xcr-consensus",
+ "xcr-crypto",
+ "xcr-durable-fs",
+ "xcr-os-rng",
+]
 
 [[package]]
 name = "xcr-types"

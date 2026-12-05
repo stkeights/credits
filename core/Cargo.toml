@@ -8,6 +8,7 @@ description = "Derive an operator's Credits keys from one remembered phrase, tie
 
 [dependencies]
 xcr-crypto = { path = "../xcr-core/crates/xcr-crypto" }
+xcr-secrets = { path = "../xcr-core/crates/xcr-secrets" }
 
 # Argon2 and the curve are slow without optimisation, including in tests.
 [profile.dev.package.xcr-crypto]
