@@ -7,7 +7,7 @@ publish = false
 description = "Derive Credits keys from one remembered phrase."
 
 [dependencies]
-xcr-crypto = { path = "../xcr-core/crates/xcr-crypto" }
+xcr-crypto = { path = "../xcr-immutable/crates/crypto/xcr-crypto" }
 xcr-release = { path = "../xcr-core/crates/xcr-release" }
 xcr-secrets = { path = "../xcr-core/crates/xcr-secrets" }
 
