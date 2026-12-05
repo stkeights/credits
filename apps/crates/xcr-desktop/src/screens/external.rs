@@ -150,17 +150,16 @@ impl ExternalUi {
         self.message = None;
         if !request.offered_at_launch() {
             self.message = Some(
-                "This wallet offers Bitcoin. Other coins are not available yet.".to_owned(),
+                "This wallet offers Bitcoin and Litecoin. Other coins are not available yet.".to_owned(),
             );
             return;
         }
         let asset = request
             .asset
-            .or_else(|| request.chain.map(ChainId::native_asset))
-            .or_else(|| self.asset.filter(|a| a.chain().is_evm()));
+            .or_else(|| request.chain.map(ChainId::native_asset));
         let Some(asset) = asset else {
             self.message = Some(
-                "This wallet offers Bitcoin. Other coins are not available yet."
+                "This wallet offers Bitcoin and Litecoin. Other coins are not available yet."
                     .to_owned(),
             );
             return;
@@ -231,7 +230,7 @@ pub fn home_summary(hide: bool) -> (String, String) {
     if !view.enabled {
         return (
             String::from(
-                "Bitcoin, off until you turn it on. Other coins are not available yet.",
+                "Bitcoin and Litecoin, off until you turn them on. Other coins are not available yet.",
             ),
             String::new(),
         );
@@ -284,7 +283,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut ExternalUi) {
             kit::para(
                 ui,
                 &th,
-                "Bitcoin. Only you hold the keys, and your recovery phrase restores them. Other coins are not available yet.",
+                "Bitcoin and Litecoin. Only you hold the keys, and your recovery phrase restores them. Other coins are not available yet.",
             );
             let _ = Banner::info("Turning this on asks public servers for your balances.")
                 .message("They can see your Bitcoin address and where you connect from. You can point Bitcoin at your own server instead, below.")
@@ -545,14 +544,6 @@ fn receive(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View, asset: 
                     "A fresh address is shown after each payment arrives, for privacy. Earlier ones keep working.",
                 );
             }
-            ChainId::Xrpl => {
-                kit::note(
-                    ui,
-                    &th,
-                    "No destination tag is needed. A new XRP address must first receive at least the ledger's reserve before it can hold anything.",
-                );
-            }
-            _ => {}
         }
     });
 }
@@ -626,25 +617,6 @@ fn send(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View, asset: Ext
                     "Sending everything: the exact amount is worked out after the fee and shown before you confirm.",
                 );
             }
-            let mut tag_error = None;
-            if chain == ChainId::Xrpl {
-                let t = st.tag.trim();
-                tag_error = (!t.is_empty() && t.parse::<u32>().is_err())
-                    .then_some("A destination tag is a whole number");
-                let _ = TextField::new(
-                    "Destination tag (if the recipient gave you one)",
-                    &mut st.tag,
-                )
-                .hint("Exchanges usually need one")
-                .error(tag_error)
-                .show(ui, &th);
-            }
-            if matches!(chain, ChainId::Xrpl | ChainId::Solana) {
-                let _ = TextField::new("Note for the recipient (optional)", &mut st.memo)
-                    .helper("Anyone can read it on the network.")
-                    .show(ui, &th);
-            }
-
             let key = st.form_key(asset);
             if !st.checked_form.is_empty()
                 && st.checked_form != key
@@ -657,7 +629,7 @@ fn send(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View, asset: Ext
             let waiting = matches!(view.quote, QuoteState::Working | QuoteState::Sending);
             let blocked = if st.to.trim().is_empty() {
                 Some("Enter who to pay")
-            } else if !(st.send_all || parsed.is_some_and(|u| u > 0)) || tag_error.is_some() {
+            } else if !(st.send_all || parsed.is_some_and(|u| u > 0)) {
                 Some("Enter an amount")
             } else if waiting {
                 Some("Please wait…")
@@ -878,7 +850,7 @@ fn servers(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
         kit::note(
             ui,
             &th,
-            "Balances and payments go through public Bitcoin servers. To keep your address to yourself, point Bitcoin at your own node.",
+            "Balances and payments go through public Bitcoin and Litecoin servers. To keep your address to yourself, point each coin at your own node.",
         );
         if chain_picker(ui, "ext_node", view, &mut st.node_chain) {
             st.node_url = st
@@ -891,12 +863,7 @@ fn servers(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
         let own = view.endpoints.override_for(chain, view.network);
         let usual = defaults(chain, view.network).join(", ");
         kit::kv(ui, &th, "In use", own.unwrap_or(&usual));
-        let kind = match chain {
-            ChainId::Bitcoin | ChainId::Litecoin => "An Esplora server address",
-            ChainId::Xrpl => "A rippled JSON-RPC address",
-            ChainId::Solana => "A Solana RPC address",
-            _ => "An Ethereum JSON-RPC address",
-        };
+        let kind = "An Esplora server address";
         let _ = TextField::new("Your own server", &mut st.node_url)
             .hint("https://")
             .helper(kind)

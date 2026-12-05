@@ -738,7 +738,7 @@ mod glyph_tests {
                 "Trade > Orders",
                 &["exchange/orderbook_cards.rs", "exchange/spread_bot_card.rs"],
             ),
-            ("Trade > Bitcoin", &["atomic_swap.rs"]),
+            ("Trade > BTC & LTC", &["atomic_swap.rs"]),
             ("Trade > Cash", &["p2p_fiat.rs"]),
             ("Grow > Pools", &["exchange/pool_cards.rs"]),
         ];

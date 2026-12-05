@@ -227,11 +227,11 @@ fn render_atomic_post_card(
     kit::card(
         ui,
         &kit::theme(pal),
-        "Offer a swap with Bitcoin",
+        "Offer a swap with Bitcoin or Litecoin",
         |ui| {
             ui.label(
             RichText::new(
-                "Swap XCR directly with someone who has Bitcoin, with no go-between. Both sides lock their coins to the same secret, so either both are paid or both get their coins back.",
+                "Swap XCR directly with someone who has Bitcoin or Litecoin, with no go-between. Both sides lock their coins to the same secret, so either both are paid or both get their coins back.",
             )
             .small()
             .color(pal.text_muted),

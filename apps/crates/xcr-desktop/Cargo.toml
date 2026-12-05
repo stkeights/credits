@@ -21,8 +21,8 @@ xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" 
 xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
 xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }
 xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.5.5" }
-# Other chains (Bitcoin, Ether, stablecoins, Solana, XRP, Litecoin).
-xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-0.5.5" }
+# Bitcoin and Litecoin. The sibling crate, so a published tag cannot pull the other chains back in.
+xcr-multichain = { path = "../../../xcr-ui/crates/xcr-multichain" }
 eframe = "0.31"
 wgpu = "24"
 pollster = "0.4"
