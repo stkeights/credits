@@ -167,7 +167,7 @@ fn the_button_says_whats_missing_then_the_review_says_what_happens() {
     });
     assert!(has(&h, "isn't a full Credits address"));
     assert!(has(&h, "Check their address"));
-    lightning(&mut h).maker = format!("address:{}", "4c".repeat(32));
+    lightning(&mut h).maker = format!("{}", "4c".repeat(32));
     h.run();
     assert!(has(&h, "Enter the XCR you agreed"));
     lightning(&mut h).xcr = String::from("999999999");
@@ -204,7 +204,7 @@ fn a_rate_far_from_the_reference_price_is_warned_about() {
     let (text, _, _) = invoice(0x53, 42_000, "Coffee", 60, 3_600);
     let h = harness(snap, false, |l| {
         l.open_invoice(&text);
-        l.maker = format!("address:{}", "4c".repeat(32));
+        l.maker = format!("{}", "4c".repeat(32));
         // 1,000 XCR for 42,000 sats: 42 sats per XCR.
         l.xcr = String::from("1000");
     });

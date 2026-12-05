@@ -190,7 +190,7 @@ pub(crate) fn who(r: Review, label: &str, text: &str) -> Review {
     let t = text.trim();
     let hex = t.strip_prefix("address:").unwrap_or(t);
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        r.address(label, format!("address:{hex}"))
+        r.address(label, hex.to_string())
     } else {
         r.line(label, t)
     }

@@ -126,7 +126,7 @@ fn send(cmd_tx: &Sender<UserCommand>, action: OfflineAction) {
 }
 
 fn full(a: &Address) -> String {
-    format!("address:{}", hex_encode(a.as_bytes()))
+    hex_encode(a.as_bytes())
 }
 
 fn amount_of(s: &str) -> Option<Amount> {

@@ -78,7 +78,7 @@ impl SplitChoice {
     /// The split as core reads it (`xcr_cli::group_tabs::parse_split`), naming every member by
     /// full address so two members with one name can't be mixed up.
     pub fn spec(&self) -> String {
-        let full = |a: &Address| format!("address:{}", hex_encode(a.as_bytes()));
+        let full = |a: &Address| hex_encode(a.as_bytes());
         match self {
             Self::Even(who) => who.iter().map(full).collect::<Vec<_>>().join(","),
             Self::Exact(shares) => shares

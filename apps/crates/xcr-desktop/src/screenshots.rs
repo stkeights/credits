@@ -238,7 +238,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
 /// The send review a user sees after pressing "Review payment".
 fn send_review() -> Review {
     // A whole address, 64 hex characters, as the review shows it.
-    let to = format!("address:{}", "9f3a7c2e".repeat(8));
+    let to = format!("{}", "9f3a7c2e".repeat(8));
     Review::new(
         "You're sending",
         "Send 25.00 XCR",
