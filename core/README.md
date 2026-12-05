@@ -2,7 +2,7 @@
 
 Turns one phrase you remember into the keys that run a Credits node and sign a release.
 
-The phrase is the only secret. The tool hashes it with SHA-256 and stretches those 32 bytes with Argon2id. Type the phrase. Typing the hash instead hashes it a second time and builds different keys. The hash does not make a short word harder to guess. The tool then derives:
+The phrase is the only secret. The tool hashes it with SHA-512 and stretches those 64 bytes with Argon2id. Type the phrase. Typing the hash instead hashes it a second time and builds different keys. The hash does not make a short word harder to guess. The tool then derives:
 
 - an SSH Ed25519 public key, the tie you can write down or publish (the private key is not stored)
 - a release-member key

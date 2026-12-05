@@ -1,4 +1,5 @@
-//! SHA-512 (FIPS 180-4). Used only to turn a 32-byte seed into an SSH Ed25519 public key.
+//! SHA-512 (FIPS 180-4). Hashes the remembered phrase before Argon2id, and turns a 32-byte
+//! seed into an SSH Ed25519 public key.
 
 const K: [u64; 80] = [
     0x428a2f98d728ae22,

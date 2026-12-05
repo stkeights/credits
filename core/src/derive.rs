@@ -1,6 +1,6 @@
 //! One remembered phrase becomes the operator's keys.
 //!
-//! The phrase is hashed with SHA-256. Those 32 bytes, not the phrase and not the hex of the
+//! The phrase is hashed with SHA-512. Those 64 bytes, not the phrase and not the hex of the
 //! hash, are the Argon2id password (RFC 9106's second recommendation: 64 MiB, 3 passes).
 //! Hashing does not add secrecy: a guessable phrase is still guessable, because a guess is
 //! hashed the same way.
@@ -12,10 +12,11 @@
 //! accept the file. It does not mean the seed was drawn from the operating system: anyone who
 //! knows the phrase can rebuild it. The phrase is the secret.
 
-use xcr_crypto::{Argon2Params, argon2id, domain_hash, sha256};
+use xcr_crypto::{Argon2Params, argon2id, domain_hash};
 use xcr_secrets::{ZeroizingSeed, is_current_seed, wipe_bytes};
 
 use crate::phrase::accepted_phrase;
+use crate::sha512::sha512;
 use crate::ssh_ed25519;
 
 /// Argon2id cost for a real phrase. Tests use a smaller cost through [`derive_with`].
@@ -66,9 +67,9 @@ pub fn derive(phrase: &str) -> Result<OperatorKeys, &'static str> {
     derive_with(phrase, PHRASE_KDF)
 }
 
-/// SHA-256 of the phrase the operator typed. This is the Argon2id password.
-pub fn phrase_digest(phrase: &str) -> [u8; 32] {
-    sha256(phrase.as_bytes())
+/// SHA-512 of the phrase the operator typed. These 64 bytes are the Argon2id password.
+pub fn phrase_digest(phrase: &str) -> [u8; 64] {
+    sha512(phrase.as_bytes())
 }
 
 /// Keys for `phrase` at `cost`. `cost` is the production parameters except in tests.
@@ -151,13 +152,14 @@ mod tests {
     }
 
     #[test]
-    fn the_argon2_password_is_the_sha256_of_the_phrase() {
-        // FIPS 180-4 SHA-256("abc"). The hash is of the phrase itself, not of its hex.
+    fn the_argon2_password_is_the_sha512_of_the_phrase() {
+        // FIPS 180-4 SHA-512("abc"). The hash is of the phrase itself, not of its hex.
         let digest = phrase_digest("abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
     }
 
