@@ -66,12 +66,9 @@
 #           them on the manifest and carries on with c. `-Signed` still publishes a manifest that
 #           was combined already.
 #        c. attaches the manifest to the release and publishes it;
-#        d. only then commits the manifest to the `desktop-binaries` branch here and in
-#           xcr-org/xcr-core. Installed apps poll that file: builds since the repository split
-#           read it from xcr-desktop, and 0.4.x builds read
-#           raw.githubusercontent.com/OctoKeights/credits/desktop-binaries/desktop-update.manifest,
-#           which GitHub serves from xcr-org/xcr-core. The branch gets a new commit with the
-#           manifest only; no binary is pushed to a branch any more, and history is not rewritten.
+#        d. does not commit an executable or a binaries branch. Pass -ManifestBranch only if a
+#           maintainer has deliberately named a branch that should receive the manifest. The
+#           default is to skip that step.
 #
 # -HandoverFromOldKey signs with the retired `.local-secrets\release-signing.wallet` instead. Use
 # it exactly once: for the first release that pins a new key, so apps that still trust the old
@@ -104,8 +101,8 @@ param(
     [string]$Signed = "",
     # The classical release wallet. Empty means .local-secrets\release-signing-v2.wallet.
     [string]$ClassicalWallet = "",
-    # The branch whose `desktop-update.manifest` installed apps poll. Empty skips step d.
-    [string]$ManifestBranch = "desktop-binaries",
+    # Empty skips committing a manifest branch. There is no binaries branch.
+    [string]$ManifestBranch = "",
     # Repositories that carry that branch. xcr-core's copy is the one 0.4.x apps read; keep it
     # until no 0.4.x installs remain.
     [string[]]$ManifestRepos = @("xcr-org/xcr-desktop", "xcr-org/xcr-core"),

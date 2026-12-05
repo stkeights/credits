@@ -30,30 +30,17 @@ Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the la
 - an updater that asks before it installs anything, and installs a release only when the pinned authentication key and the release key both approve it (an app whose release key is not a `k`-of-`n` record of keyholders checks and installs no update);
 - the command line tool `xcr-cli` (wallets, payments, cheques, cold signing, release checks and more), built from the same xcr-core as the app and kept up to date with it. See [Command line tool](#command-line-tool).
 
-The application forbids `unsafe` code. Its source is on the `main` branch. The `desktop-binaries` branch holds only the signed update manifest that installed apps read; if GitHub shows you that branch, switch to `main`.
+The application forbids `unsafe` code. Build it from this source. There is no executable branch.
 
 ## Install
 
-Releases are for Windows and Linux (x86-64). Credits for macOS is coming soon: its code is here and `.github/workflows/macos-build.yml` keeps its packaging working, but no macOS build is released until it has been tested. To try it today, build it from source.
-
-Each release has its own installer, which installs that release and no other. Replace `<tag>` with a tag from the [releases page](https://github.com/xcr-org/xcr-desktop/releases), for example `desktop-0.5.204`.
-
-**Windows (64-bit x86):**
-
-```powershell
-curl.exe --proto =https --tlsv1.2 -fsSLo install-desktop.ps1 https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.ps1
-notepad install-desktop.ps1   # read it first
-powershell -ExecutionPolicy Bypass -File .\install-desktop.ps1
-```
-
-**Linux (x86-64):**
+Build from source with Rust 1.88 or later. This checkout needs `xcr-core` the way `Cargo.toml` names it.
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSLo install-desktop.sh \
-  https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.sh
-less install-desktop.sh   # read it first
-bash install-desktop.sh
+cargo run --release -p xcr-desktop
 ```
+
+Credits for macOS is not released. `.github/workflows/macos-build.yml` keeps its packaging working. No executable is published for any system.
 
 What the installers check before they install anything:
 
@@ -176,7 +163,7 @@ Release binaries are built by CI, never on a developer machine. The signing keys
    1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations, and then that at least three independent builders reproduced them (their signed `SHA256SUMS` on the `build-attestations` branch must agree with both apps, the Windows one compared without its Authenticode signature). It signs nothing otherwise;
    2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows and Linux (`xcr-cli release-sign --policy --artifact`, from xcr-core `main`), and, once the keyholders have signed it, verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
    3. attaches the manifest to the release and publishes it;
-   4. commits the manifest, and no binary, to the `desktop-binaries` branch of this repository and of `xcr-org/xcr-core`, which is where installed apps look for it.
+   4. publishes the release. It does not commit an executable, or a binaries branch, in this repository or in `xcr-core`.
 
 To verify a downloaded binary yourself:
 
