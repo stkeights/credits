@@ -4,11 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Derive an operator's Credits keys from one remembered phrase, tied to an SSH key."
+description = "Derive Credits keys from one remembered phrase."
 
 [dependencies]
-xcr-consensus = { path = "../xcr-core/crates/xcr-consensus" }
-xcr-contracts = { path = "../xcr-core/crates/xcr-contracts" }
 xcr-crypto = { path = "../xcr-core/crates/xcr-crypto" }
 xcr-release = { path = "../xcr-core/crates/xcr-release" }
 xcr-secrets = { path = "../xcr-core/crates/xcr-secrets" }

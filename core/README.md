@@ -1,21 +1,14 @@
 # xcr-keys
 
-Turns one phrase you remember into the keys that run a Credits node and sign a release.
+Turns one phrase you remember into a Credits key.
 
-The phrase is the only secret. The tool hashes it with SHA-512 and stretches those 64 bytes with Argon2id. Type the phrase. Typing the hash instead hashes it a second time and builds different keys. The hash does not make a short word harder to guess. The tool then derives:
+The phrase is the only secret. The tool hashes it with SHA-512 and stretches those 64 bytes with Argon2id. Type the phrase. Typing the hash instead hashes it a second time and builds a different key. The hash does not make a short word harder to guess.
 
-- an SSH Ed25519 public key, the tie you can write down or publish (the private key is not stored)
-- a release-member key
-- a classical release key
-- a node identity
-- a miner wallet
-- a spending wallet
-
-Typing the phrase again rebuilds the same keys. There is no 24-word list and no private SSH key file to keep.
+Typing the phrase again rebuilds the same key. There is no 24-word list to keep.
 
 A single short word is refused, because it can be guessed. Use a phrase of at least four words, or one made-up word of 20 characters or more.
 
-The seeds carry the version mark `xcr-node` and `xcr-cli` expect, so those programs accept the files. The mark does not mean the seed came from the operating system. Anyone who knows the phrase can rebuild it.
+The seed carries the version mark `xcr-cli` expects, so that program accepts the file. The mark does not mean the seed came from the operating system. Anyone who knows the phrase can rebuild it.
 
 ## Build
 
@@ -25,26 +18,50 @@ Keep this directory beside `xcr-core` (that folder must be named `xcr-core`).
 cargo build --release
 ```
 
-## Show the public keys
+## Launch key
 
 ```
-xcr-keys
+xcr-keys launch-key
 ```
 
-The quantum-safe key under **Release member** is what you give to `xcr-cli release-policy --members`. The signing pubkey under **Classical release key** is pinned only for the coordinator's phrase.
-
-`--testnet` or `--devnet` prints the miner and spending addresses on that network. The files do not change with the network: the node applies the network when it loads them.
-
-## Write the files those programs already open
+It prints one line:
 
 ```
-xcr-keys --data-dir D:\node --release-wallet E:\release.wallet --classical-wallet E:\classical.wallet --spending-wallet D:\spending.wallet
+Authentication key : <64 hex characters>
 ```
 
-`--data-dir` writes `node_identity.bin` and `miner.wallet`. The wallet flags write plain `XCRSEED1` files. A path that already exists is left as it is.
+That line is the launch key. Copy it into `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX`.
 
-Each file is one key, unencrypted, and does not contain the phrase. A release wallet is the release key: keep it offline, or delete it and rebuild it from the phrase. You can seal it afterwards with `xcr-cli encrypt-wallet`.
+```
+xcr-keys launch-key --wallet E:\classical.wallet
+```
 
-Each person uses their own phrase. A keyholder hands over only their quantum-safe member key. The coordinator pins only the classical key from their own phrase.
+`--wallet` writes that key's seed as a plain `XCRSEED1` file. A path that already exists is left as it is. The file is unencrypted and does not contain the phrase. Keep it offline, or delete it and rebuild it from the phrase. You can seal it afterwards with `xcr-cli encrypt-wallet`.
 
 `--password-stdin` reads the phrase from one line, for a script. The phrase is never a command-line argument.
+
+## A keyholder's key
+
+Sam runs this once, from the same phrase as the launch key, and sends the line it prints:
+
+```
+xcr-keys enroll-key
+```
+
+```
+Public key : <66 hex characters starting with 04>
+```
+
+That public key is a different key from the launch key. The keyholder turns the network off and runs:
+
+```
+xcr-keys authentication-key --public-key <those 66 hex characters> --wallet E:\holder.wallet
+```
+
+Pasting the launch key stops the command. Their own phrase plus that public key prints one line:
+
+```
+Authentication key : <66 hex characters starting with 04>
+```
+
+They send that line back. It is the authentication key that goes into the release key. `--wallet` writes their seed the same way as the launch key.

@@ -12,6 +12,8 @@ pub fn write_wallet(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
 }
 
 /// Writes a node identity (`XCRNKEY1`) or refuses because `path` is already there.
+/// Later commands use this. `launch-key` does not.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn write_node_identity(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
     write_new(path, &NODE_MAGIC, seed)
 }
@@ -39,7 +41,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xcr-keys-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let wallet = dir.join("spending.wallet");
+        let wallet = dir.join("account.wallet");
         let seed = [7u8; 32];
         write_wallet(&wallet, &seed).unwrap();
         let raw = fs::read(&wallet).unwrap();

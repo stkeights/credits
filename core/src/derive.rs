@@ -4,8 +4,11 @@
 //! hash, are the Argon2id password (RFC 9106's second recommendation: 64 MiB, 3 passes).
 //! Hashing does not add secrecy: a guessable phrase is still guessable, because a guess is
 //! hashed the same way.
-//! From that root the tool derives an SSH Ed25519 seed and one master seed for each job:
-//! release member, classical release signer, node identity, miner wallet and spending wallet.
+//! `launch-key` derives only the pinned authentication key from that root.
+//! `enroll-key` derives the public key Sam gives someone while they make their own key.
+//! `authentication-key` derives that person's key from their phrase and that public key.
+//! The other domains (release member, SSH, node identity, node wallet, account) stay here
+//! for later commands.
 //!
 //! Each master seed is searched until it carries the version mark Credits uses to tell a current
 //! seed from a guessable one made by an earlier build. The mark lets `xcr-node` and `xcr-cli`
@@ -31,6 +34,8 @@ const SSH_SEED: &str = "XCR.KEYS.SSH_SEED.V1";
 const CANDIDATE: &str = "XCR.KEYS.CANDIDATE.V1";
 
 /// The public SSH key, and the master seeds the node and `xcr-cli` already know how to use.
+/// Later commands use this. `launch-key` does not.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct OperatorKeys {
     /// The raw public key. Tests compare it; the command prints `ssh_line` instead.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -40,10 +45,11 @@ pub struct OperatorKeys {
     release: ZeroizingSeed,
     classical: ZeroizingSeed,
     node: ZeroizingSeed,
-    miner: ZeroizingSeed,
-    wallet: ZeroizingSeed,
+    node_wallet: ZeroizingSeed,
+    account: ZeroizingSeed,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl OperatorKeys {
     pub fn release(&self) -> &[u8; 32] {
         self.release.as_bytes()
@@ -54,17 +60,66 @@ impl OperatorKeys {
     pub fn node(&self) -> &[u8; 32] {
         self.node.as_bytes()
     }
-    pub fn miner(&self) -> &[u8; 32] {
-        self.miner.as_bytes()
+    pub fn node_wallet(&self) -> &[u8; 32] {
+        self.node_wallet.as_bytes()
     }
-    pub fn wallet(&self) -> &[u8; 32] {
-        self.wallet.as_bytes()
+    pub fn account(&self) -> &[u8; 32] {
+        self.account.as_bytes()
     }
 }
 
-/// Keys for `phrase` at the production cost.
+/// Keys for `phrase` at the production cost. Later commands use this. `launch-key` does not.
+#[allow(dead_code)]
 pub fn derive(phrase: &str) -> Result<OperatorKeys, &'static str> {
     derive_with(phrase, PHRASE_KDF)
+}
+
+/// The pinned authentication key for `phrase` at the production cost.
+pub fn derive_classical(phrase: &str) -> Result<ZeroizingSeed, &'static str> {
+    derive_classical_with(phrase, PHRASE_KDF)
+}
+
+/// The pinned authentication key for `phrase` at `cost`. `cost` is the production parameters
+/// except in tests.
+pub fn derive_classical_with(raw: &str, cost: Argon2Params) -> Result<ZeroizingSeed, &'static str> {
+    let mut root = stretch(raw, cost)?;
+    let seed = marked(&root, "XCR.KEYS.CLASSICAL.V1");
+    wipe_bytes(&mut root);
+    Ok(seed)
+}
+
+/// The public key Sam gives a keyholder, from the same phrase as the launch key.
+pub fn derive_enroll(phrase: &str) -> Result<ZeroizingSeed, &'static str> {
+    derive_enroll_with(phrase, PHRASE_KDF)
+}
+
+/// The enrollment seed for `phrase` at `cost`. `cost` is the production parameters except in tests.
+pub fn derive_enroll_with(raw: &str, cost: Argon2Params) -> Result<ZeroizingSeed, &'static str> {
+    let mut root = stretch(raw, cost)?;
+    let seed = marked(&root, "XCR.KEYS.ENROLL.V1");
+    wipe_bytes(&mut root);
+    Ok(seed)
+}
+
+/// A keyholder's authentication key. `public_key` is the 33-byte key from `enroll-key`.
+pub fn derive_authentication(
+    phrase: &str,
+    public_key: &[u8],
+) -> Result<ZeroizingSeed, &'static str> {
+    derive_authentication_with(phrase, public_key, PHRASE_KDF)
+}
+
+/// A keyholder's seed at `cost`. The public key is part of the derivation, so a different
+/// public key makes a different authentication key.
+pub fn derive_authentication_with(
+    raw: &str,
+    public_key: &[u8],
+    cost: Argon2Params,
+) -> Result<ZeroizingSeed, &'static str> {
+    let mut root = stretch(raw, cost)?;
+    let seed = marked_with(&root, "XCR.KEYS.AUTHENTICATION.V1", public_key);
+    wipe_bytes(&mut root);
+    Ok(seed)
 }
 
 /// SHA-512 of the phrase the operator typed. These 64 bytes are the Argon2id password.
@@ -73,13 +128,9 @@ pub fn phrase_digest(phrase: &str) -> [u8; 64] {
 }
 
 /// Keys for `phrase` at `cost`. `cost` is the production parameters except in tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn derive_with(raw: &str, cost: Argon2Params) -> Result<OperatorKeys, &'static str> {
-    let phrase = accepted_phrase(raw)?;
-    let mut password = phrase_digest(phrase);
-    let mut root = argon2id::<64>(cost, &password, ROOT_SALT).unwrap_or_else(|e| {
-        panic!("the phrase KDF is called with fixed parameters: {e}");
-    });
-    wipe_bytes(&mut password);
+    let mut root = stretch(raw, cost)?;
     let ssh_seed = domain_hash(SSH_SEED, &[&root]).0;
     let ssh_public = ssh_ed25519::public_key(&ssh_seed);
     let keys = OperatorKeys {
@@ -89,15 +140,35 @@ pub fn derive_with(raw: &str, cost: Argon2Params) -> Result<OperatorKeys, &'stat
         release: marked(&root, "XCR.KEYS.RELEASE.V1"),
         classical: marked(&root, "XCR.KEYS.CLASSICAL.V1"),
         node: marked(&root, "XCR.KEYS.NODE.V1"),
-        miner: marked(&root, "XCR.KEYS.MINER.V1"),
-        wallet: marked(&root, "XCR.KEYS.WALLET.V1"),
+        // The domain tags stay fixed. Renaming them would derive different seeds from the same phrase.
+        node_wallet: marked(&root, "XCR.KEYS.MINER.V1"),
+        account: marked(&root, "XCR.KEYS.WALLET.V1"),
     };
     wipe_bytes(&mut root);
     Ok(keys)
 }
 
+fn stretch(raw: &str, cost: Argon2Params) -> Result<[u8; 64], &'static str> {
+    let phrase = accepted_phrase(raw)?;
+    let mut password = phrase_digest(phrase);
+    let root = argon2id::<64>(cost, &password, ROOT_SALT).unwrap_or_else(|e| {
+        panic!("the phrase KDF is called with fixed parameters: {e}");
+    });
+    wipe_bytes(&mut password);
+    Ok(root)
+}
+
 fn marked(root: &[u8], domain: &str) -> ZeroizingSeed {
     let base = domain_hash(domain, &[root]).0;
+    search_mark(base)
+}
+
+fn marked_with(root: &[u8], domain: &str, extra: &[u8]) -> ZeroizingSeed {
+    let base = domain_hash(domain, &[root, extra]).0;
+    search_mark(base)
+}
+
+fn search_mark(base: [u8; 32]) -> ZeroizingSeed {
     for counter in 0u64..(1 << 20) {
         let candidate = domain_hash(CANDIDATE, &[&base, &counter.to_le_bytes()]).0;
         if is_current_seed(&candidate) {
@@ -123,11 +194,51 @@ mod tests {
         let a = derive_with(phrase, FAST).unwrap();
         let b = derive_with(phrase, FAST).unwrap();
         assert_eq!(a.ssh_line, b.ssh_line);
+        assert_eq!(a.ssh_fingerprint, b.ssh_fingerprint);
         assert_eq!(a.release(), b.release());
         assert_eq!(a.node(), b.node());
         let other = derive_with("correct horse battery saddles", FAST).unwrap();
         assert_ne!(a.ssh_public, other.ssh_public);
         assert_ne!(a.release(), other.release());
+    }
+
+    #[test]
+    fn the_launch_seed_is_the_classical_seed_and_not_the_member_seed() {
+        let phrase = "correct horse battery staple";
+        let keys = derive_with(phrase, FAST).unwrap();
+        let launch = derive_classical_with(phrase, FAST).unwrap();
+        assert_eq!(launch.as_bytes(), keys.classical());
+        assert_ne!(launch.as_bytes(), keys.release());
+    }
+
+    #[test]
+    fn the_enroll_seed_is_a_different_key_from_the_launch_seed() {
+        let phrase = "correct horse battery staple";
+        let enroll = derive_enroll_with(phrase, FAST).unwrap();
+        let launch = derive_classical_with(phrase, FAST).unwrap();
+        assert_ne!(enroll.as_bytes(), launch.as_bytes());
+        assert_eq!(
+            enroll.as_bytes(),
+            derive_enroll_with(phrase, FAST).unwrap().as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_authentication_seed_follows_the_public_key() {
+        let phrase = "correct horse battery staple";
+        let left = derive_authentication_with(phrase, &[0x04; 33], FAST).unwrap();
+        let right = derive_authentication_with(phrase, &[0x14; 33], FAST).unwrap();
+        let again = derive_authentication_with(phrase, &[0x04; 33], FAST).unwrap();
+        assert_eq!(left.as_bytes(), again.as_bytes());
+        assert_ne!(left.as_bytes(), right.as_bytes());
+        assert_ne!(
+            left.as_bytes(),
+            derive_classical_with(phrase, FAST).unwrap().as_bytes()
+        );
+        assert_ne!(
+            left.as_bytes(),
+            derive_enroll_with(phrase, FAST).unwrap().as_bytes()
+        );
     }
 
     #[test]
@@ -137,8 +248,8 @@ mod tests {
             keys.release(),
             keys.classical(),
             keys.node(),
-            keys.miner(),
-            keys.wallet(),
+            keys.node_wallet(),
+            keys.account(),
         ];
         for seed in seeds {
             assert!(is_current_seed(seed));
