@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Trade-only keys end to end on a real daemon: a key without limits is refused,
 //! orders stay inside the band its owner set, and a revoke removes the key.
 
@@ -47,14 +46,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xcr_cli::WalletFile;
 use xcr_cli::{
     cli_bind_restricted_key, cli_bind_trade_key, cli_get_balance, cli_init_wallet,
-    cli_issue_token_with_seed, cli_order_book, cli_restricted_key_trade,
-    cli_shutdown_daemon,
+    cli_issue_token_with_seed, cli_order_book, cli_restricted_key_trade, cli_shutdown_daemon,
 };
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_node::run_node_daemon;
-use xcr_sdk::{
-    KEY_ROLE_TRADE_ONLY, TokenIssue, TradeKeyBand, sign_restricted_key_bind,
-};
+use xcr_sdk::{KEY_ROLE_TRADE_ONLY, TokenIssue, TradeKeyBand, sign_restricted_key_bind};
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_TRADE_KEYS_DAEMON_DATADIR";
@@ -345,7 +341,10 @@ fn trade_keys_on_a_real_daemon() {
     // A trade-only key without its limits: the command says what to add.
     let key2 = wallet(&dir, "key2", node);
     let key2_pubkey = xcr_sdk::pocket_keypair(&key2.seed).public_key();
-    let key2_hex = format!("{:02x}{}", key2_pubkey.scheme as u8, key2_pubkey.merkle_root);
+    let key2_hex = format!(
+        "{:02x}{}",
+        key2_pubkey.scheme as u8, key2_pubkey.merkle_root
+    );
     let bind = [
         "restricted-key-bind",
         "--role",

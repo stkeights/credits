@@ -7,7 +7,7 @@
 use xcr_types::BITS_PER_CREDIT;
 
 use crate::{
-    Economy, Scenario, YearRow, EPOCHS_PER_YEAR, run, run_with_supply_floor, to_csv, to_svg,
+    EPOCHS_PER_YEAR, Economy, Scenario, YearRow, run, run_with_supply_floor, to_csv, to_svg,
 };
 
 /// The simulator's pre-sign report. `Err` names the decision that came out the wrong way.
@@ -70,7 +70,10 @@ fn config_lines() -> Result<String, String> {
     demand(Scenario::BoomAndBust, 20, 50 * x)?;
     demand(Scenario::BurnOutrunsIssuance, 0, 100 * x)?;
     demand(Scenario::BurnOutrunsIssuance, u64::MAX, 100 * x)?;
-    Ok("xcr-sim.config five_scenarios year_bounds cap_at_1000_xcr boom_alternates_by_decade".to_owned())
+    Ok(
+        "xcr-sim.config five_scenarios year_bounds cap_at_1000_xcr boom_alternates_by_decade"
+            .to_owned(),
+    )
 }
 
 fn economy_lines() -> Result<String, String> {
@@ -104,12 +107,8 @@ fn economy_lines() -> Result<String, String> {
                 v.epoch, v.what
             )
         })?;
-        held.step(demand).map_err(|v| {
-            format!(
-                "xcr-sim.economy a full floor epoch {}: {}",
-                v.epoch, v.what
-            )
-        })?;
+        held.step(demand)
+            .map_err(|v| format!("xcr-sim.economy a full floor epoch {}: {}", v.epoch, v.what))?;
         wide.step(demand).map_err(|v| {
             format!(
                 "xcr-sim.economy the widest floor epoch {}: {}",
@@ -131,7 +130,10 @@ fn economy_lines() -> Result<String, String> {
     {
         return Err("xcr-sim.economy a zero-year run was refused or invented a year".to_owned());
     }
-    Ok("xcr-sim.economy three_epochs_accepted floor_off floor_on widest_floor_on zero_years_ok".to_owned())
+    Ok(
+        "xcr-sim.economy three_epochs_accepted floor_off floor_on widest_floor_on zero_years_ok"
+            .to_owned(),
+    )
 }
 
 fn report_lines() -> Result<String, String> {

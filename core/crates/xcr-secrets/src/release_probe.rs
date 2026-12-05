@@ -179,10 +179,7 @@ fn key_headers() -> Result<(), String> {
     {
         return fail("a guardian-key header took the wrong version decision");
     }
-    if key_file::WOTS_LEAF_COUNTER
-        .version(b"XCR_WOTS_NEXT_LEAF_V1 7\n")
-        != Some(1)
-    {
+    if key_file::WOTS_LEAF_COUNTER.version(b"XCR_WOTS_NEXT_LEAF_V1 7\n") != Some(1) {
         return fail("a leaf-counter header did not read its version");
     }
     let err = newer_format_error(Path::new("probe.sealed"), "wallet file", "XCRENC07");
@@ -322,7 +319,8 @@ fn files(dir: &Path) -> Result<(), String> {
         return fail("a private file did not read back");
     }
     write_owner_only_file(&secret, b"next").map_err(|e| io_fail("replacing a private file", e))?;
-    if read_owner_only_file(&secret).map_err(|e| io_fail("reading a replaced file", e))? != b"next" {
+    if read_owner_only_file(&secret).map_err(|e| io_fail("reading a replaced file", e))? != b"next"
+    {
         return fail("replacing a private file did not read back");
     }
     let empty = dir.join("empty.bin");
@@ -357,10 +355,10 @@ fn files(dir: &Path) -> Result<(), String> {
 fn cookies(dir: &Path) -> Result<(), String> {
     let home = dir.join("cookie-home");
     let other = dir.join("cookie-other");
-    let first = crate::load_or_create_admin_token(&home)
-        .map_err(|e| io_fail("creating a cookie", e))?;
-    let reloaded = crate::load_or_create_admin_token(&home)
-        .map_err(|e| io_fail("reloading a cookie", e))?;
+    let first =
+        crate::load_or_create_admin_token(&home).map_err(|e| io_fail("creating a cookie", e))?;
+    let reloaded =
+        crate::load_or_create_admin_token(&home).map_err(|e| io_fail("reloading a cookie", e))?;
     if first != reloaded {
         return fail("reloading a cookie changed it");
     }
@@ -382,7 +380,8 @@ fn cookies(dir: &Path) -> Result<(), String> {
 
     let known = dir.join("zero.cookie");
     let text = format!("  {}\n", "AB".repeat(32));
-    write_owner_only_file(&known, text.as_bytes()).map_err(|e| io_fail("writing a known cookie", e))?;
+    write_owner_only_file(&known, text.as_bytes())
+        .map_err(|e| io_fail("writing a known cookie", e))?;
     if read_admin_token(&known) != Some([0xab; 32]) {
         return fail("a private cookie of mixed-case hex did not read back");
     }
@@ -390,7 +389,8 @@ fn cookies(dir: &Path) -> Result<(), String> {
     if read_admin_token(&known).is_some() {
         return fail("a cookie with a bad digit was accepted");
     }
-    write_owner_only_file(&known, &b"ab".repeat(31)).map_err(|e| io_fail("writing a short cookie", e))?;
+    write_owner_only_file(&known, &b"ab".repeat(31))
+        .map_err(|e| io_fail("writing a short cookie", e))?;
     if read_admin_token(&known).is_some() {
         return fail("a short cookie was accepted");
     }
@@ -401,7 +401,8 @@ fn cookies(dir: &Path) -> Result<(), String> {
     let loose = dir.join("loose-cookie");
     fs::create_dir(&loose).map_err(|e| io_fail("making a loose cookie folder", e))?;
     let planted = loose.join(crate::ADMIN_COOKIE_FILE);
-    fs::write(&planted, format!("{}\n", "cd".repeat(32))).map_err(|e| io_fail("planting a cookie", e))?;
+    fs::write(&planted, format!("{}\n", "cd".repeat(32)))
+        .map_err(|e| io_fail("planting a cookie", e))?;
     if read_admin_token(&loose).is_some() {
         return fail("a cookie others can read was accepted");
     }
@@ -420,17 +421,27 @@ fn cookies(dir: &Path) -> Result<(), String> {
 fn migration(dir: &Path) -> Result<(), String> {
     let path = dir.join("probe.sealed");
     fs::write(&path, b"XCRENC03old bytes").map_err(|e| io_fail("writing an old header", e))?;
-    match replace_keeping_backup(&path, &key_file::SEALED_WALLET, b"XCRENC06same", b"XCRENC06new") {
+    match replace_keeping_backup(
+        &path,
+        &key_file::SEALED_WALLET,
+        b"XCRENC06same",
+        b"XCRENC06new",
+    ) {
         Err(e) if e.kind() == ErrorKind::InvalidInput => {}
         Err(e) => return Err(io_fail("a current header failed unexpectedly", e)),
         Ok(_) => return fail("a current header was migrated"),
     }
-    if fs::read(&path).map_err(|e| io_fail("reading an unmigrated file", e))? != b"XCRENC03old bytes"
+    if fs::read(&path).map_err(|e| io_fail("reading an unmigrated file", e))?
+        != b"XCRENC03old bytes"
     {
         return fail("refusing a current header changed the file");
     }
-    match replace_keeping_backup(&path, &key_file::SEALED_WALLET, b"XCRENC03other", b"XCRENC06new")
-    {
+    match replace_keeping_backup(
+        &path,
+        &key_file::SEALED_WALLET,
+        b"XCRENC03other",
+        b"XCRENC06new",
+    ) {
         Err(e) if e.kind() == ErrorKind::Interrupted => {}
         Err(e) => return Err(io_fail("a changed file failed unexpectedly", e)),
         Ok(_) => return fail("a file that changed during the open was overwritten"),
@@ -460,9 +471,12 @@ fn migration(dir: &Path) -> Result<(), String> {
         return fail("a migrated file or its backup was not owner-only");
     }
 
-    fs::write(dir.join("probe.sealed.vx.bak"), b"h").map_err(|e| io_fail("writing an unrelated backup", e))?;
-    fs::write(dir.join("other.sealed.v03.bak"), b"h").map_err(|e| io_fail("writing another family's backup", e))?;
-    fs::create_dir(dir.join("probe.sealed.v07.bak")).map_err(|e| io_fail("making a backup folder", e))?;
+    fs::write(dir.join("probe.sealed.vx.bak"), b"h")
+        .map_err(|e| io_fail("writing an unrelated backup", e))?;
+    fs::write(dir.join("other.sealed.v03.bak"), b"h")
+        .map_err(|e| io_fail("writing another family's backup", e))?;
+    fs::create_dir(dir.join("probe.sealed.v07.bak"))
+        .map_err(|e| io_fail("making a backup folder", e))?;
     let removed = remove_migration_backups(&path).map_err(|e| io_fail("removing backups", e))?;
     if removed != 1 || backup.exists() {
         return fail("migration cleanup did not remove exactly the old backup");
@@ -473,7 +487,8 @@ fn migration(dir: &Path) -> Result<(), String> {
     {
         return fail("migration cleanup removed a file that was not a backup");
     }
-    let again = remove_migration_backups(&path).map_err(|e| io_fail("removing backups again", e))?;
+    let again =
+        remove_migration_backups(&path).map_err(|e| io_fail("removing backups again", e))?;
     if again != 0 {
         return fail("migration cleanup removed a file on the second pass");
     }

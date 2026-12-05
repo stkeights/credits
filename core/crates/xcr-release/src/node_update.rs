@@ -286,8 +286,7 @@ pub fn verify_release_authority_at_epoch(
             }
             manifest.verify_signatures(authority)
                 && compute_attested.is_some_and(|(bundle, eligible, total_w)| {
-                    bundle.manifest.reproducible_build_hash()
-                        == manifest.reproducible_build_hash()
+                    bundle.manifest.reproducible_build_hash() == manifest.reproducible_build_hash()
                         && bundle.verify_compute_supermajority(eligible, total_w)
                 })
         }

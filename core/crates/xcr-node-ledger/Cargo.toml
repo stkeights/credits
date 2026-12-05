@@ -8,14 +8,14 @@ repository.workspace = true
 description = "The node's ledger: accounts, contracts, pools, vaults, and the other requests a seal applies."
 
 [dependencies]
-xcr-types = { path = "../xcr-types" }
-xcr-consensus = { path = "../xcr-consensus" }
-xcr-crypto = { path = "../xcr-crypto" }
+xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
+xcr-consensus = { path = "../../../xcr-immutable/crates/consensus/xcr-consensus" }
+xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
 xcr-net-link = { path = "../xcr-net-link" }
 xcr-storage = { path = "../xcr-storage" }
-xcr-contracts = { path = "../xcr-contracts" }
-xcr-request-handlers = { path = "../xcr-request-handlers" }
-xcr-stark = { path = "../xcr-stark" }
+xcr-contracts = { path = "../../../xcr-immutable/crates/contracts/xcr-contracts" }
+xcr-request-handlers = { path = "../../../xcr-immutable/crates/contracts/xcr-request-handlers" }
+xcr-stark = { path = "../../../xcr-immutable/crates/proofs/xcr-stark" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }

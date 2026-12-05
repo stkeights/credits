@@ -32,12 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Drop commands and burn-with-receipt.
 
-use xcr_cli::{
-    cli_burn_with_receipt, cli_drop_claim, cli_drop_create, cli_drop_reclaim,
-};
+use xcr_cli::{cli_burn_with_receipt, cli_drop_claim, cli_drop_create, cli_drop_reclaim};
 use xcr_crypto::domain_hash;
 use xcr_net_link::NodeRpcResponse;
 use xcr_types::Amount;

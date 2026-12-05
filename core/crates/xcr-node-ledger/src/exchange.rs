@@ -102,12 +102,22 @@ pub fn execute_exchange_rpc_at(
 ) -> io::Result<(NodeRpcResponse, bool)> {
     if crate::polls::is_polls_request(req) {
         return crate::polls::execute_polls_rpc_at(
-            chain, req, ledger, unsettled_fee_bits, rules, now_unix,
+            chain,
+            req,
+            ledger,
+            unsettled_fee_bits,
+            rules,
+            now_unix,
         );
     }
     if crate::pools::is_pools_request(req) || crate::onboarding::is_onboarding_request(req) {
         return crate::pools::execute_pools_rpc_at(
-            chain, req, ledger, unsettled_fee_bits, rules, now_unix,
+            chain,
+            req,
+            ledger,
+            unsettled_fee_bits,
+            rules,
+            now_unix,
         );
     }
     if let Some(outcome) = xcr_request_handlers::execute(

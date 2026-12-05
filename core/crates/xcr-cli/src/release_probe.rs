@@ -75,10 +75,7 @@ fn audit_bench() -> Result<String, String> {
     if crate::audit_bench::run_tps_benchmark(&[], 0, 0).is_ok() {
         return fail("audit_bench", "refuse_zero_streams");
     }
-    Ok(skipped(
-        "audit_bench",
-        "empty_nodes_refused",
-    ))
+    Ok(skipped("audit_bench", "empty_nodes_refused"))
 }
 
 fn node_update_cli(dir: &Path) -> Result<String, String> {
@@ -136,7 +133,8 @@ fn release_commands(dir: &Path) -> Result<String, String> {
         return fail("release_commands", "accept_keygen");
     }
     let manifest = dir.join("not-a-manifest.txt");
-    std::fs::write(&manifest, "not a manifest").map_err(|e| format!("release_commands write {e}"))?;
+    std::fs::write(&manifest, "not a manifest")
+        .map_err(|e| format!("release_commands write {e}"))?;
     if crate::release_commands::cli_release_verify_manifest(&manifest, None, None, None, None)
         .is_ok()
     {

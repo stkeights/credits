@@ -9,7 +9,7 @@ use std::time::Duration;
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::StealthMetaAddress;
 
-use crate::{Config, LinkConditions, DEFAULT_NODES, MAX_NODES, NETWORK, recipient};
+use crate::{Config, DEFAULT_NODES, LinkConditions, MAX_NODES, NETWORK, recipient};
 
 /// The test-network pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {

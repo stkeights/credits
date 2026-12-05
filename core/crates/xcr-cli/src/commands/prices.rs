@@ -32,12 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Price reports, local-currency payments and free transfers.
 
-use xcr_cli::{
-    cli_free_transfer, cli_local_currency_pay, cli_submit_price_report,
-};
+use xcr_cli::{cli_free_transfer, cli_local_currency_pay, cli_submit_price_report};
 use xcr_crypto::domain_hash;
 use xcr_net_link::NodeRpcResponse;
 use xcr_types::Amount;

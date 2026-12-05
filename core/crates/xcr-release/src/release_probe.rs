@@ -45,11 +45,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 }
 
 fn decision(name: &str, holds: bool) -> Result<(), String> {
-    if holds {
-        Ok(())
-    } else {
-        Err(name.to_owned())
-    }
+    if holds { Ok(()) } else { Err(name.to_owned()) }
 }
 
 fn need<T>(name: &str, value: Option<T>) -> Result<T, String> {
@@ -65,7 +61,11 @@ fn policy_of(threshold: u8, seeds: &[u8]) -> Result<MultisigPolicy, String> {
         "xcr-release.policy a k-of-n policy of hybrid keys was refused",
         MultisigPolicy::new(
             threshold,
-            seeds.iter().copied().map(|s| member(s).public_key()).collect(),
+            seeds
+                .iter()
+                .copied()
+                .map(|s| member(s).public_key())
+                .collect(),
         ),
     )
 }
@@ -159,7 +159,9 @@ fn chunks() -> Result<(), String> {
             !verify_binary_chunk(idx, 3, slice, &[], &tree.root()),
         )?;
     }
-    let last = tree.prove(2).ok_or("xcr-release.chunk_tree the last chunk had no proof")?;
+    let last = tree
+        .prove(2)
+        .ok_or("xcr-release.chunk_tree the last chunk had no proof")?;
     let mut wrong_sibling = last.clone();
     wrong_sibling[0] = Hash32([9; 32]);
     let start = 2 * NODE_RELEASE_CHUNK_BYTES;
@@ -183,7 +185,13 @@ fn chunks() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.verify_binary_chunk a one-byte tail was refused",
-        verify_binary_chunk(1, 2, &tail[NODE_RELEASE_CHUNK_BYTES..], &tail_proof, &tail_tree.root()),
+        verify_binary_chunk(
+            1,
+            2,
+            &tail[NODE_RELEASE_CHUNK_BYTES..],
+            &tail_proof,
+            &tail_tree.root(),
+        ),
     )?;
     let head_proof = need(
         "xcr-release.chunk_tree the first of two chunks had no proof",
@@ -374,18 +382,7 @@ fn node_manifest() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.manifest an empty artifact list was signed",
-        NodeReleaseManifest::sign(
-            &[0x11; 32],
-            "1.0.0",
-            7,
-            1,
-            1,
-            None,
-            0,
-            "",
-            Vec::new(),
-        )
-        .is_none(),
+        NodeReleaseManifest::sign(&[0x11; 32], "1.0.0", 7, 1, 1, None, 0, "", Vec::new()).is_none(),
     )?;
 
     let text = manifest.to_manifest_text();
@@ -435,8 +432,12 @@ fn node_manifest() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.manifest an http url was accepted",
-        NodeReleaseManifest::from_manifest_text(&rewrite_artifact(&text, Some("http://example.invalid/n"), None))
-            .is_none(),
+        NodeReleaseManifest::from_manifest_text(&rewrite_artifact(
+            &text,
+            Some("http://example.invalid/n"),
+            None,
+        ))
+        .is_none(),
     )?;
     let https = rewrite_artifact(&text, Some("https://example.invalid/n"), None);
     let parsed = need(
@@ -454,12 +455,14 @@ fn node_manifest() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.manifest a zero byte length was accepted",
-        NodeReleaseManifest::from_manifest_text(&rewrite_artifact(&text, None, Some("0"))).is_none(),
+        NodeReleaseManifest::from_manifest_text(&rewrite_artifact(&text, None, Some("0")))
+            .is_none(),
     )?;
     let over = (MAX_NODE_RELEASE_BINARY_BYTES as u64 + 1).to_string();
     decision(
         "xcr-release.manifest a byte length past the cap was accepted",
-        NodeReleaseManifest::from_manifest_text(&rewrite_artifact(&text, None, Some(&over))).is_none(),
+        NodeReleaseManifest::from_manifest_text(&rewrite_artifact(&text, None, Some(&over)))
+            .is_none(),
     )?;
     let artifact_line = text
         .lines()
@@ -511,7 +514,10 @@ fn rewrite_artifact(text: &str, url: Option<&str>, len: Option<&str>) -> String 
     out
 }
 
-fn authority_epoch(manifest: &NodeReleaseManifest, authority: &ReleaseAuthority) -> Result<(), String> {
+fn authority_epoch(
+    manifest: &NodeReleaseManifest,
+    authority: &ReleaseAuthority,
+) -> Result<(), String> {
     decision(
         "xcr-release.authority a founder signature before the sunset was refused",
         verify_release_authority_at_epoch(
@@ -552,7 +558,13 @@ fn authority_epoch(manifest: &NodeReleaseManifest, authority: &ReleaseAuthority)
     decision(
         "xcr-release.authority a network-phase release with a full attestation was refused",
         bundle.verify_compute_supermajority(&weights, 1)
-            && verify_release_authority_at_epoch(0, manifest, authority, phase, Some((&bundle, &weights, 1))),
+            && verify_release_authority_at_epoch(
+                0,
+                manifest,
+                authority,
+                phase,
+                Some((&bundle, &weights, 1)),
+            ),
     )?;
     decision(
         "xcr-release.authority a network-phase release with no attestation was accepted",
@@ -561,13 +573,25 @@ fn authority_epoch(manifest: &NodeReleaseManifest, authority: &ReleaseAuthority)
     decision(
         "xcr-release.authority an attestation with no weight was accepted",
         !bundle.verify_compute_supermajority(&BTreeMap::new(), 1)
-            && !verify_release_authority_at_epoch(0, manifest, authority, phase, Some((&bundle, &BTreeMap::new(), 0))),
+            && !verify_release_authority_at_epoch(
+                0,
+                manifest,
+                authority,
+                phase,
+                Some((&bundle, &BTreeMap::new(), 0)),
+            ),
     )?;
     let mut wrong = bundle.clone();
     wrong.manifest.notes = "changed".into();
     decision(
         "xcr-release.authority an attestation of a different manifest was accepted",
-        !verify_release_authority_at_epoch(0, manifest, authority, phase, Some((&wrong, &weights, 1))),
+        !verify_release_authority_at_epoch(
+            0,
+            manifest,
+            authority,
+            phase,
+            Some((&wrong, &weights, 1)),
+        ),
     )?;
     let mut skipped = bundle.clone();
     skipped.attestations[0].validator = Address([0; 32]);
@@ -589,7 +613,17 @@ fn authority_epoch(manifest: &NodeReleaseManifest, authority: &ReleaseAuthority)
     let seed = [0x31; 32];
     let (mut threshold_manifest, _) = need(
         "xcr-release.manifest a manifest for a threshold release was refused",
-        NodeReleaseManifest::sign(&seed, "1.0.0", 1, 1, 1, None, 0, "n", vec![node_artifact(b"n")?]),
+        NodeReleaseManifest::sign(
+            &seed,
+            "1.0.0",
+            1,
+            1,
+            1,
+            None,
+            0,
+            "n",
+            vec![node_artifact(b"n")?],
+        ),
     )?;
     let policy = policy_of(2, &[1, 2, 3])?;
     let threshold = need(
@@ -603,7 +637,9 @@ fn authority_epoch(manifest: &NodeReleaseManifest, authority: &ReleaseAuthority)
     )?;
     decision(
         "xcr-release.authority one share combined into a 2-of-3 signature",
-        policy.combine(std::slice::from_ref(&one), digest.as_bytes()).is_none(),
+        policy
+            .combine(std::slice::from_ref(&one), digest.as_bytes())
+            .is_none(),
     )?;
     let two = [
         one,
@@ -654,13 +690,7 @@ fn desktop() -> Result<(), String> {
         required_by_epoch: Some(0),
     };
     let (mut manifest, authority) = DesktopUpdateManifest::sign_for_binary_with_protocol(
-        &seed,
-        "1.2.3",
-        4,
-        url,
-        "notes",
-        bytes,
-        protocol,
+        &seed, "1.2.3", 4, url, "notes", bytes, protocol,
     );
     decision(
         "xcr-release.desktop a signature under its own key was refused",
@@ -751,13 +781,7 @@ fn desktop() -> Result<(), String> {
         !http_manifest.verify(&http_authority),
     )?;
     let (classical_only, _) = DesktopUpdateManifest::sign_classical_for_binary(
-        &seed,
-        "1.2.3",
-        4,
-        url,
-        "notes",
-        bytes,
-        protocol,
+        &seed, "1.2.3", 4, url, "notes", bytes, protocol,
     );
     decision(
         "xcr-release.desktop a manifest with no quantum-safe signature was accepted",
@@ -770,7 +794,12 @@ fn desktop() -> Result<(), String> {
     decision(
         "xcr-release.desktop a resigned linux artifact was refused",
         manifest.verify(&authority)
-            && manifest.verify_downloaded_binary_for_os_arch("linux", "x86_64", &authority, b"linux-bytes"),
+            && manifest.verify_downloaded_binary_for_os_arch(
+                "linux",
+                "x86_64",
+                &authority,
+                b"linux-bytes",
+            ),
     )?;
     decision(
         "xcr-release.desktop the wrong linux bytes were accepted",
@@ -779,7 +808,12 @@ fn desktop() -> Result<(), String> {
     decision(
         "xcr-release.desktop an unknown arch was accepted",
         manifest.artifact_for_os_arch("freebsd", "x86_64").is_none()
-            && !manifest.verify_downloaded_binary_for_os_arch("freebsd", "x86_64", &authority, b"linux-bytes"),
+            && !manifest.verify_downloaded_binary_for_os_arch(
+                "freebsd",
+                "x86_64",
+                &authority,
+                b"linux-bytes",
+            ),
     )?;
     decision(
         "xcr-release.desktop the windows artifact was dropped",
@@ -840,8 +874,12 @@ fn archives() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.archive a repeated target was accepted",
-        ReleaseArchiveManifest::new("v1", "testnet", vec![one_archive(bytes), one_archive(bytes)])
-            .is_none(),
+        ReleaseArchiveManifest::new(
+            "v1",
+            "testnet",
+            vec![one_archive(bytes), one_archive(bytes)],
+        )
+        .is_none(),
     )?;
     let mut same_file = one_archive(bytes);
     same_file.target = "windows-x86_64".into();
@@ -854,7 +892,8 @@ fn archives() -> Result<(), String> {
     decision(
         "xcr-release.archive a 128-byte name was refused or a 129-byte name was accepted",
         ReleaseArchiveManifest::new(&long_ok, "testnet", vec![one_archive(bytes)]).is_some()
-            && ReleaseArchiveManifest::new(&long_bad, "testnet", vec![one_archive(bytes)]).is_none(),
+            && ReleaseArchiveManifest::new(&long_bad, "testnet", vec![one_archive(bytes)])
+                .is_none(),
     )?;
     let many: Vec<_> = (0..MAX_RELEASE_ARCHIVES)
         .map(|i| ReleaseArchive {
@@ -893,7 +932,8 @@ fn archives() -> Result<(), String> {
     decision(
         "xcr-release.archive an unsigned manifest was accepted",
         !unsigned.verify(&authority)
-            && unsigned.check_archive(&authority, &expect, bytes) == Err(ArchiveCheckError::BadSignature),
+            && unsigned.check_archive(&authority, &expect, bytes)
+                == Err(ArchiveCheckError::BadSignature),
     )?;
     decision(
         "xcr-release.archive a signature under its own key was refused",
@@ -952,9 +992,10 @@ fn archives() -> Result<(), String> {
         ) == Err(ArchiveCheckError::NoSuchTarget),
     )?;
     let mut flipped = manifest.clone();
-    flipped.classical_sig.as_mut().ok_or(
-        "xcr-release.archive the signed manifest had no classical signature",
-    )?[0] ^= 1;
+    flipped
+        .classical_sig
+        .as_mut()
+        .ok_or("xcr-release.archive the signed manifest had no classical signature")?[0] ^= 1;
     decision(
         "xcr-release.archive a flipped classical signature was accepted",
         !flipped.verify(&authority),
@@ -976,7 +1017,8 @@ fn archives() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.archive a bad format was accepted",
-        ReleaseArchiveManifest::from_manifest_text("format=NOPE\ntag=v1\nchannel=testnet\n").is_none(),
+        ReleaseArchiveManifest::from_manifest_text("format=NOPE\ntag=v1\nchannel=testnet\n")
+            .is_none(),
     )?;
     decision(
         "xcr-release.archive its own text did not parse back",
@@ -1001,12 +1043,15 @@ fn authority_keys() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.authority the placeholder hex did not parse back",
-        ReleaseAuthority::from_hex(&official.classical_pubkey_hex(), &official.authority_key_hex())
-            == Some(official),
+        ReleaseAuthority::from_hex(
+            &official.classical_pubkey_hex(),
+            &official.authority_key_hex(),
+        ) == Some(official),
     )?;
     decision(
         "xcr-release.authority garbage hex was accepted",
-        ReleaseAuthority::from_hex("zz", "00").is_none() && ReleaseAuthority::from_hex("", "").is_none(),
+        ReleaseAuthority::from_hex("zz", "00").is_none()
+            && ReleaseAuthority::from_hex("", "").is_none(),
     )?;
 
     let seed = [0x61; 32];
@@ -1018,8 +1063,10 @@ fn authority_keys() -> Result<(), String> {
     decision(
         "xcr-release.authority a single signer did not parse back from hex",
         single.authority_key_hex().starts_with("04")
-            && ReleaseAuthority::from_hex(&single.classical_pubkey_hex(), &single.authority_key_hex())
-                == Some(single),
+            && ReleaseAuthority::from_hex(
+                &single.classical_pubkey_hex(),
+                &single.authority_key_hex(),
+            ) == Some(single),
     )?;
     let (secret, public) = derive_release_signing_keypair(&seed);
     let sig = schnorr_sign(&secret, &public, b"msg");
@@ -1112,9 +1159,8 @@ fn succession() -> Result<(), String> {
     decision(
         "xcr-release.succession a rotation to the same authority was drafted",
         ReleasePolicyRotation::draft(
-            ReleaseAuthority::threshold(classical_of(9), &next_policy).ok_or(
-                "xcr-release.succession a 2-of-3 root was refused",
-            )?,
+            ReleaseAuthority::threshold(classical_of(9), &next_policy)
+                .ok_or("xcr-release.succession a 2-of-3 root was refused")?,
             classical_of(9),
             next_policy.clone(),
             "same",
@@ -1123,8 +1169,13 @@ fn succession() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.succession a reason past 512 bytes was drafted",
-        ReleasePolicyRotation::draft(founder, classical_of(0x22), next_policy.clone(), &"a".repeat(513))
-            .is_none(),
+        ReleasePolicyRotation::draft(
+            founder,
+            classical_of(0x22),
+            next_policy.clone(),
+            &"a".repeat(513),
+        )
+        .is_none(),
     )?;
     let blank = need(
         "xcr-release.succession a blank reason was refused",
@@ -1225,7 +1276,10 @@ fn succession() -> Result<(), String> {
         "xcr-release.succession a rotation from outside the chain was added",
         chain.extend(stray.clone(), 0) == Err(RotationRefused::DoesNotExtend),
     )?;
-    let rebuilt = ReleaseAuthorityChain::rebuild(founder, ReleaseAuthorityChain::parse_stored(&chain.to_text()));
+    let rebuilt = ReleaseAuthorityChain::rebuild(
+        founder,
+        ReleaseAuthorityChain::parse_stored(&chain.to_text()),
+    );
     decision(
         "xcr-release.succession a chain did not rebuild from its text",
         rebuilt.head() == chain.head() && rebuilt.rotations().len() == chain.rotations().len(),
@@ -1314,7 +1368,12 @@ fn succession() -> Result<(), String> {
     )?;
     let mut back = need(
         "xcr-release.succession a rotation back to the root was refused",
-        ReleasePolicyRotation::draft(*threshold_chain.head(), classical_of(9), next_policy, "back"),
+        ReleasePolicyRotation::draft(
+            *threshold_chain.head(),
+            classical_of(9),
+            next_policy,
+            "back",
+        ),
     )?;
     let back_digest = back.signing_digest();
     let mut back_shares = Vec::new();
@@ -1416,18 +1475,27 @@ fn handover() -> Result<(), String> {
     let mut classical = Keypair::from_seed(SignatureScheme::Ed25519, [1; 32]);
     decision(
         "xcr-release.signal a classical key was allowed to sign a rebuild",
-        ReleaseBuildSignal::sign(&mut classical, Hash32([1; 32]), Hash32([1; 32]), Hash32([1; 32]))
-            .is_none(),
+        ReleaseBuildSignal::sign(
+            &mut classical,
+            Hash32([1; 32]),
+            Hash32([1; 32]),
+            Hash32([1; 32]),
+        )
+        .is_none(),
     )?;
     let mut miner = member(20);
     let signal = need(
         "xcr-release.signal a hybrid miner could not sign",
-        ReleaseBuildSignal::sign(&mut miner, Hash32([2; 32]), Hash32([8; 32]), Hash32([9; 32])),
+        ReleaseBuildSignal::sign(
+            &mut miner,
+            Hash32([2; 32]),
+            Hash32([8; 32]),
+            Hash32([9; 32]),
+        ),
     )?;
     decision(
         "xcr-release.signal a signed rebuild did not verify or parse back",
-        signal.verify()
-            && ReleaseBuildSignal::from_text(&signal.to_text()) == Some(signal.clone()),
+        signal.verify() && ReleaseBuildSignal::from_text(&signal.to_text()) == Some(signal.clone()),
     )?;
     decision(
         "xcr-release.signal empty text or a bad format was accepted",
@@ -1474,9 +1542,9 @@ fn handover() -> Result<(), String> {
     )?;
     let heavy = BTreeMap::from([(signal.signer_address(), 100u64)]);
     let mut backed = ReleaseSignalTally::default();
-    backed.add(&signal, &heavy, &mut None).map_err(|_| {
-        "xcr-release.tally a weighted signal was refused".to_owned()
-    })?;
+    backed
+        .add(&signal, &heavy, &mut None)
+        .map_err(|_| "xcr-release.tally a weighted signal was refused".to_owned())?;
     decision(
         "xcr-release.tally a signal of the whole window was not backed, or a tenth of it was",
         backed.is_backed(&Hash32([2; 32]), &heavy, 100)
@@ -1488,7 +1556,12 @@ fn handover() -> Result<(), String> {
     for build in 0..MAX_TRACKED_RELEASE_BUILDS as u8 {
         let one = need(
             "xcr-release.signal a tracked build could not be signed",
-            ReleaseBuildSignal::sign(&mut miner, Hash32([build; 32]), Hash32([8; 32]), Hash32([9; 32])),
+            ReleaseBuildSignal::sign(
+                &mut miner,
+                Hash32([build; 32]),
+                Hash32([8; 32]),
+                Hash32([9; 32]),
+            ),
         )?;
         crowd_weights.insert(one.signer_address(), 1u64);
         decision(
@@ -1512,7 +1585,12 @@ fn handover() -> Result<(), String> {
     let mut stronger = member(21);
     let strong = need(
         "xcr-release.signal a heavier signer could not sign",
-        ReleaseBuildSignal::sign(&mut stronger, Hash32([0xee; 32]), Hash32([8; 32]), Hash32([9; 32])),
+        ReleaseBuildSignal::sign(
+            &mut stronger,
+            Hash32([0xee; 32]),
+            Hash32([8; 32]),
+            Hash32([9; 32]),
+        ),
     )?;
     crowd_weights.insert(strong.signer_address(), 2);
     let mut evicted = None;
@@ -1548,7 +1626,11 @@ fn share_boundary(big: u64, ones: u16) -> SealedComputeWindow {
 }
 
 fn build_files() -> Result<(), String> {
-    for data in [b"".as_slice(), b"hello".as_slice(), b"MZ but too short".as_slice()] {
+    for data in [
+        b"".as_slice(),
+        b"hello".as_slice(),
+        b"MZ but too short".as_slice(),
+    ] {
         decision(
             "xcr-release.build_hash a non-PE file was not hashed as it stands",
             build_sha256(data) == Ok(sha256(data))
@@ -1559,7 +1641,8 @@ fn build_files() -> Result<(), String> {
     mz[..2].copy_from_slice(b"MZ");
     decision(
         "xcr-release.build_hash an MZ file with no PE header was refused",
-        unsigned_form(&mz).map(|f| f.into_owned()) == Ok(mz.clone()) && build_sha256(&mz) == Ok(sha256(&mz)),
+        unsigned_form(&mz).map(|f| f.into_owned()) == Ok(mz.clone())
+            && build_sha256(&mz) == Ok(sha256(&mz)),
     )?;
 
     let pe32 = pe_image(0x100, 0x10b, 0);

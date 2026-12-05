@@ -223,14 +223,19 @@ pub fn node_binary() -> &'static Path {
             build.arg("--release");
         }
         build.stderr(Stdio::inherit());
-        let out = build.output().expect("run cargo to build xcr-headless-node");
+        let out = build
+            .output()
+            .expect("run cargo to build xcr-headless-node");
         assert!(out.status.success(), "building xcr-headless-node failed");
         let report = String::from_utf8_lossy(&out.stdout);
         report
             .lines()
             .filter(|line| line.contains("\"reason\":\"compiler-artifact\""))
             .filter_map(executable_in)
-            .find(|path| path.file_stem().is_some_and(|stem| stem == "xcr-headless-node"))
+            .find(|path| {
+                path.file_stem()
+                    .is_some_and(|stem| stem == "xcr-headless-node")
+            })
             .expect("cargo reported where it built xcr-headless-node")
     })
 }

@@ -115,7 +115,12 @@ fn money_rule_broken(
             let checked = if before.is_empty() {
                 xcr_net_operator::money::check_restated_issuance(network, *epoch, *minted_emission)
             } else {
-                xcr_net_operator::money::check_settlement_mint(network, before, *epoch, *minted_emission)
+                xcr_net_operator::money::check_settlement_mint(
+                    network,
+                    before,
+                    *epoch,
+                    *minted_emission,
+                )
             };
             checked.err().map(|e| e.to_string())
         }

@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Payment-request invoices and their QR codes.
 
 use crate::wallet_file::WalletFile;

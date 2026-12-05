@@ -124,16 +124,18 @@ fn execute_pq_pool_rpc_full_unchecked(
 ) -> io::Result<Option<PoolRpcOutcome>> {
     let (outcome, estate) = match req {
         NodeRpcRequest::PqPoolTransact { tx_bytes } => {
-            let t = xcr_request_handlers::pq_pool::transact(chain, tx_bytes, ledger, ctx).map_err(corrupt)?;
+            let t = xcr_request_handlers::pq_pool::transact(chain, tx_bytes, ledger, ctx)
+                .map_err(corrupt)?;
             (t.outcome, t.estate)
         }
         NodeRpcRequest::GetPqPoolNotes { start_index } => (
             xcr_request_handlers::pq_pool::notes(*start_index, ledger).map_err(corrupt)?,
             None,
         ),
-        NodeRpcRequest::CheckPqNullifiers { nullifiers } => {
-            (xcr_request_handlers::pq_pool::nullifier_status(nullifiers, ledger), None)
-        }
+        NodeRpcRequest::CheckPqNullifiers { nullifiers } => (
+            xcr_request_handlers::pq_pool::nullifier_status(nullifiers, ledger),
+            None,
+        ),
         _ => return Ok(None),
     };
     write_outcome(
@@ -166,8 +168,15 @@ pub fn apply_decoded_pool_tx(
     proof_verified: bool,
 ) -> io::Result<PoolRpcOutcome> {
     let ctx = xcr_request_handlers::Ctx::new(rules, 0);
-    let t = xcr_request_handlers::pq_pool::transact_decoded(chain, tx, ledger, &ctx, roots, proof_verified)
-        .map_err(corrupt)?;
+    let t = xcr_request_handlers::pq_pool::transact_decoded(
+        chain,
+        tx,
+        ledger,
+        &ctx,
+        roots,
+        proof_verified,
+    )
+    .map_err(corrupt)?;
     write_outcome(
         t.outcome,
         t.estate,
@@ -188,7 +197,9 @@ fn write_outcome(
     unsettled_fee_bits: &mut i64,
 ) -> io::Result<PoolRpcOutcome> {
     let change = match outcome {
-        xcr_request_handlers::Outcome::Answer(response) => return Ok((response, false, Vec::new())),
+        xcr_request_handlers::Outcome::Answer(response) => {
+            return Ok((response, false, Vec::new()));
+        }
         xcr_request_handlers::Outcome::Write(change) => change,
     };
     for split in &change.fees {

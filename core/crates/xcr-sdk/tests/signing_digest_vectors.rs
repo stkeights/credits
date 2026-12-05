@@ -432,12 +432,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "legacy::heartbeat_ping_digest",
-            xcr_sdk::legacy::heartbeat_ping_digest(
-                &chain,
-                &addr(1),
-                EpochId(902),
-                &[163u8; 16],
-            ),
+            xcr_sdk::legacy::heartbeat_ping_digest(&chain, &addr(1), EpochId(902), &[163u8; 16]),
         ),
         (
             "legacy::legacy_status_query_digest",
@@ -636,12 +631,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "polls::poll_delegate_digest",
-            xcr_sdk::polls::poll_delegate_digest(
-                &chain,
-                &addr(1),
-                &addr(2),
-                &[163u8; 16],
-            ),
+            xcr_sdk::polls::poll_delegate_digest(&chain, &addr(1), &addr(2), &[163u8; 16]),
         ),
         (
             "polls::poll_vote_digest",
@@ -776,13 +766,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "lanes::lane_advance_digest",
-            xcr_sdk::lanes::lane_advance_digest(
-                &chain,
-                &addr(1),
-                2,
-                3,
-                Amount::from_bits(1028),
-            ),
+            xcr_sdk::lanes::lane_advance_digest(&chain, &addr(1), 2, 3, Amount::from_bits(1028)),
         ),
         (
             "restricted_keys::trade_key_bind_digest",

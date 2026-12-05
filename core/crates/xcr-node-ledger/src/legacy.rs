@@ -54,12 +54,13 @@ use xcr_types::{
 use crate::{StealthAnnouncement, append_stealth_announcement};
 
 #[cfg(test)]
-use xcr_contracts::vault::{
-    DEFAULT_SAFETY_VAULT_TIMELOCK_MS, vault_deposit_digest, vault_emergency_cancel_digest, vault_queue_withdrawal_digest,
-};
-#[cfg(test)]
 use xcr_contracts::legacy::{
     legacy_cancel_claim_digest, legacy_set_policy_digest, legacy_status_query_digest,
+};
+#[cfg(test)]
+use xcr_contracts::vault::{
+    DEFAULT_SAFETY_VAULT_TIMELOCK_MS, vault_deposit_digest, vault_emergency_cancel_digest,
+    vault_queue_withdrawal_digest,
 };
 #[cfg(test)]
 use xcr_crypto::PublicKey;
@@ -124,11 +125,19 @@ pub fn execute_legacy_rpc(
     crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         let ctx = xcr_request_handlers::Ctx::new(rules, now_unix);
         let Some(outcome) = xcr_request_handlers::legacy_policy::execute_at_epoch(
-            chain, req, ledger, &ctx, active_epoch,
+            chain,
+            req,
+            ledger,
+            &ctx,
+            active_epoch,
         )
         .or_else(|| {
             xcr_request_handlers::key_rotation::execute_at_epoch(
-                chain, req, ledger, &ctx, active_epoch,
+                chain,
+                req,
+                ledger,
+                &ctx,
+                active_epoch,
             )
         }) else {
             return Ok(None);

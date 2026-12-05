@@ -39,13 +39,13 @@
 //! to another node.
 
 pub mod account_ops;
+pub mod btc_genesis_fetch;
 pub mod cancel_copilot;
 pub mod cancellable_sends;
 pub mod contracts;
-pub mod btc_genesis_fetch;
 pub mod exchange;
-pub mod genesis_unlock;
 pub mod family;
+pub mod genesis_unlock;
 pub mod guardian;
 pub mod legacy;
 pub mod onboarding;

@@ -171,7 +171,11 @@ impl SealedComputeWindow {
         let window_start = (epoch + 1).saturating_sub(self.window_epochs);
         self.buckets
             .retain(|idx, _| (idx + 1).saturating_mul(width) > window_start);
-        self.first_epoch = self.buckets.keys().next().map(|idx| idx.saturating_mul(width));
+        self.first_epoch = self
+            .buckets
+            .keys()
+            .next()
+            .map(|idx| idx.saturating_mul(width));
         true
     }
 
@@ -651,7 +655,8 @@ mod tests {
             tally.add(&s3, &weights, ev),
             Err(SignalRefused::NotAComputeNode)
         );
-        let mut forged = ReleaseBuildSignal::sign(&mut m2, Hash32([8; 32]), source, toolchain).unwrap();
+        let mut forged =
+            ReleaseBuildSignal::sign(&mut m2, Hash32([8; 32]), source, toolchain).unwrap();
         forged.build_hash = build;
         assert_eq!(
             tally.add(&forged, &weights, ev),

@@ -38,8 +38,8 @@
 
 use super::*;
 
-use xcr_net_operator::seal::Verdict as SealVerdict;
 use xcr_net_link::{MAX_REQUESTED_POOL_SPENDS, SealPoolSpendList};
+use xcr_net_operator::seal::Verdict as SealVerdict;
 use xcr_stark::pool_tx::note_bytes;
 
 /// A pool spend this node is collecting votes for.

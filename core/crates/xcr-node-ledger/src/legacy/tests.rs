@@ -37,7 +37,8 @@ use std::collections::BTreeSet;
 use super::*;
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::legacy::{
-    build_direct_legacy_allocation, build_stealth_legacy_allocation, open_legacy_note_512, scan_finalized_legacy_allocation,
+    build_direct_legacy_allocation, build_stealth_legacy_allocation, open_legacy_note_512,
+    scan_finalized_legacy_allocation,
 };
 use xcr_crypto::{Keypair, SignatureScheme, StealthKeypair};
 use xcr_storage::{StoredPocket, StoredToken};

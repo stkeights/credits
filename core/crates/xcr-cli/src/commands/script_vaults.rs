@@ -32,14 +32,11 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! CredScript vault and limited-key commands.
 
 use xcr_cli::{
-    cli_build_inheritance_script,
-    cli_issue_limited_key,
-    cli_lock_script_vault, cli_session_revoke, cli_session_spend,
-    cli_spend_inheritance_vault,
+    cli_build_inheritance_script, cli_issue_limited_key, cli_lock_script_vault, cli_session_revoke,
+    cli_session_spend, cli_spend_inheritance_vault,
 };
 use xcr_crypto::domain_hash;
 use xcr_net_link::NodeRpcResponse;

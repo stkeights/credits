@@ -40,14 +40,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The crates whose sources run on a node and touch accounts.
-const SCANNED: &[&str] = &[
-    "xcr-request-handlers/src",
-    "xcr-node/src",
-    "xcr-state/src",
-    "xcr-storage/src",
-];
-
 /// The stateless forms that hash a key and compare it with an account (each has a ledger-aware
 /// `_in` twin in `xcr-contracts`). Wallets keep using these; a node must not.
 const STATELESS_CALLS: &[&str] = &[
@@ -180,17 +172,32 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// inline `#[cfg(test)] mod … {` block runs to the end of its file and is left out.
 fn node_source_lines() -> Vec<(String, usize, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let rules = crates.join("../../xcr-immutable/crates");
+    let roots = [
+        (
+            "xcr-request-handlers/src",
+            rules.join("contracts/xcr-request-handlers/src"),
+        ),
+        ("xcr-node/src", crates.join("xcr-node/src")),
+        ("xcr-state/src", rules.join("ledger/xcr-state/src")),
+        ("xcr-storage/src", crates.join("xcr-storage/src")),
+    ];
     let mut lines = Vec::new();
-    for root in SCANNED {
+    for (label, dir) in roots {
         let mut files = Vec::new();
-        rust_files(&crates.join(root), &mut files);
+        rust_files(&dir, &mut files);
         files.sort();
         for path in files {
-            let rel = path
-                .strip_prefix(crates)
+            let rest = path
+                .strip_prefix(&dir)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
+            let rel = if rest.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label}/{rest}")
+            };
             if is_test_source(&rel) {
                 continue;
             }
@@ -309,7 +316,15 @@ fn the_inventory_scan_catches_a_hashed_key_comparison() {
     assert!(problems_on(htlc, raw, true, &mut used).is_empty());
     // An exception excuses its own line in its own file only.
     let delegate = "let delegate = actor_pubkey.to_address();";
-    assert!(problems_on("xcr-request-handlers/src/restricted_keys.rs", delegate, false, &mut used).is_empty());
+    assert!(
+        problems_on(
+            "xcr-request-handlers/src/restricted_keys.rs",
+            delegate,
+            false,
+            &mut used
+        )
+        .is_empty()
+    );
     assert_eq!(problems_on(htlc, delegate, false, &mut used).len(), 1);
     assert!(is_test_source("xcr-node/src/key_rotation_tests.rs"));
     assert!(is_test_source("xcr-node/src/mesh_node/tests/seal.rs"));

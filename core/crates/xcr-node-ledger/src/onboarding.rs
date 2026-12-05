@@ -85,8 +85,12 @@ pub fn execute_onboarding_rpc_at(
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     if is_onboarding_request(req)
-        && let Some(outcome) =
-            xcr_request_handlers::execute(chain, req, ledger, &xcr_request_handlers::Ctx::new(rules, now_unix))
+        && let Some(outcome) = xcr_request_handlers::execute(
+            chain,
+            req,
+            ledger,
+            &xcr_request_handlers::Ctx::new(rules, now_unix),
+        )
     {
         return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);
     }

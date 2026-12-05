@@ -4,8 +4,8 @@
 //! simulation runs once. Nothing here opens a socket.
 
 use xcr_crypto::{
-    EdwardsPoint, HandshakeAuth, HandshakeInit, HandshakeResp, InitiatorHandshake, Keypair,
-    PeerIdentity, Scalar, SessionCipher, Signature, SignatureScheme, HANDSHAKE_VERSION,
+    EdwardsPoint, HANDSHAKE_VERSION, HandshakeAuth, HandshakeInit, HandshakeResp,
+    InitiatorHandshake, Keypair, PeerIdentity, Scalar, SessionCipher, Signature, SignatureScheme,
 };
 use xcr_net_link::{
     ChannelTag, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, QuicPacket,
@@ -139,7 +139,8 @@ fn rpc() -> Result<(), String> {
     if NodeRpcRequest::decode(&raw) != Some(NodeRpcRequest::GetStatus) {
         return fail("xcr-bench-fuzz.rpc a status request was refused");
     }
-    if NodeRpcRequest::decode(&[]).is_some() || NodeRpcRequest::decode(&raw[..raw.len() - 1]).is_some()
+    if NodeRpcRequest::decode(&[]).is_some()
+        || NodeRpcRequest::decode(&raw[..raw.len() - 1]).is_some()
     {
         return fail("xcr-bench-fuzz.rpc an empty or truncated request was accepted");
     }
@@ -363,9 +364,7 @@ fn zk() -> Result<(), String> {
 fn campaign_lines() -> Result<String, String> {
     match std::panic::catch_unwind(|| run_all_decoder_fuzz_campaigns(1, 1)) {
         Ok(1) => Ok("xcr-bench-fuzz.campaign one_iteration_accepted".to_owned()),
-        Ok(n) => Err(format!(
-            "xcr-bench-fuzz.campaign one iteration counted {n}"
-        )),
+        Ok(n) => Err(format!("xcr-bench-fuzz.campaign one iteration counted {n}")),
         Err(_) => fail("xcr-bench-fuzz.campaign one iteration panicked on a malformed frame"),
     }
 }

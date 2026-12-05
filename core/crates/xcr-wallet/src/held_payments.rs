@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Held payments: an amount kept for a recipient until they claim it or it expires.
 
 use crate::wallet_file::WalletFile;

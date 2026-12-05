@@ -149,7 +149,10 @@ impl Fixture {
         self.write("release/xcr-headless-node-linux-aarch64.tar.gz", &node_arm);
         self.write(&format!("release/credits-{TAG}-linux-x86_64.tar.gz"), &full);
         let win = format!("credits-{TAG}-windows-x86_64");
-        self.write(&format!("pack/{win}/xcr-headless-node.exe"), &signed(&node_exe));
+        self.write(
+            &format!("pack/{win}/xcr-headless-node.exe"),
+            &signed(&node_exe),
+        );
         self.write(&format!("pack/{win}/xcr-cli.exe"), &signed(&cli_exe));
         let (ok, out) = run(Command::new("tar")
             .arg("-czf")
@@ -288,7 +291,10 @@ fn a_release_file_that_is_not_the_reproduced_build_is_refused() {
     );
 
     // A Linux archive that differs by one byte.
-    f.write(&format!("pack/{win}/xcr-headless-node.exe"), &signed(&built_exe(1)));
+    f.write(
+        &format!("pack/{win}/xcr-headless-node.exe"),
+        &signed(&built_exe(1)),
+    );
     run(Command::new("tar")
         .arg("-czf")
         .arg(f.path(&format!("release/{win}.tar.gz")))

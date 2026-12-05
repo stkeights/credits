@@ -17,14 +17,14 @@ use crate::handshake::{
     INBOUND_HANDSHAKE_TTL, InboundHandshakes, MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP,
 };
 use crate::multi_transport::{
-    LocalityBridgeCommit, MultiTransportPeerRecord, PartitionModeController, SettlementConnectivityMode,
-    TransportLocator,
+    LocalityBridgeCommit, MultiTransportPeerRecord, PartitionModeController,
+    SettlementConnectivityMode, TransportLocator,
 };
 use crate::serverless_bootstrap::{
     HolePunchPlan, HolePunchRelay, LAN_RENDEZVOUS_MAGIC, LanRendezvousFrame, MainlineDhtNode,
-    MainlineDhtNode6, SECONDS_PER_UTC_DAY, active_rendezvous_info_hashes, decode_krpc_peers_and_nodes,
-    encode_announce_peer, encode_find_node, encode_get_peers, encode_get_peers_response,
-    encode_get_peers_response_v6, rendezvous_info_hash,
+    MainlineDhtNode6, SECONDS_PER_UTC_DAY, active_rendezvous_info_hashes,
+    decode_krpc_peers_and_nodes, encode_announce_peer, encode_find_node, encode_get_peers,
+    encode_get_peers_response, encode_get_peers_response_v6, rendezvous_info_hash,
 };
 
 use crate::transport::{
@@ -55,11 +55,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 }
 
 fn decision(name: &str, holds: bool) -> Result<(), String> {
-    if holds {
-        Ok(())
-    } else {
-        Err(name.to_owned())
-    }
+    if holds { Ok(()) } else { Err(name.to_owned()) }
 }
 
 fn ip(text: &str) -> IpAddr {
@@ -486,7 +482,9 @@ fn krpc() -> Result<(), String> {
         .ok_or("xcr-net-link.decode_krpc an announce_peer query was refused")?;
     decision(
         "xcr-net-link.decode_krpc port 0 or implied_port 0 was misread",
-        announce.announced_port == Some(0) && !announce.implied_port && announce.token.as_deref() == Some(b"tok".as_slice()),
+        announce.announced_port == Some(0)
+            && !announce.implied_port
+            && announce.token.as_deref() == Some(b"tok".as_slice()),
     )?;
     let announce = encode_announce_peer(b"a", &id, &info, u16::MAX, b"tok", true);
     let announce = decode_krpc_peers_and_nodes(&announce)
@@ -541,7 +539,8 @@ fn krpc() -> Result<(), String> {
         node_id: [0x45; 20],
         addr: multi,
     };
-    let v6_response = encode_get_peers_response_v6(b"6", &id, &[v6, none], &[node6, dropped], b"t6");
+    let v6_response =
+        encode_get_peers_response_v6(b"6", &id, &[v6, none], &[node6, dropped], b"t6");
     let v6_response = decode_krpc_peers_and_nodes(&v6_response)
         .ok_or("xcr-net-link.decode_krpc an IPv6 response was refused")?;
     decision(
@@ -639,7 +638,8 @@ fn lan_and_punch() -> Result<(), String> {
     let wire = frame.encode("chain", 1);
     decision(
         "xcr-net-link.lan one beacon did not round-trip",
-        wire[..4] == LAN_RENDEZVOUS_MAGIC && LanRendezvousFrame::decode(&wire, "chain", 1) == Some(frame),
+        wire[..4] == LAN_RENDEZVOUS_MAGIC
+            && LanRendezvousFrame::decode(&wire, "chain", 1) == Some(frame),
     )?;
     decision(
         "xcr-net-link.lan an empty or truncated beacon decoded",
@@ -745,7 +745,8 @@ fn lan_and_punch() -> Result<(), String> {
     decision(
         "xcr-net-link.hole_punch an empty, truncated or bad-magic probe verified",
         HolePunchPlan::verify_probe_payload(&[], &plan.target_peer, None).is_none()
-            && HolePunchPlan::verify_probe_payload(&payload[..10], &plan.target_peer, None).is_none()
+            && HolePunchPlan::verify_probe_payload(&payload[..10], &plan.target_peer, None)
+                .is_none()
             && {
                 let mut bad = payload;
                 bad[0] ^= 1;
@@ -754,13 +755,21 @@ fn lan_and_punch() -> Result<(), String> {
     )?;
     decision(
         "xcr-net-link.hole_punch a probe for another session or with a flipped tag verified",
-        HolePunchPlan::verify_probe_payload(&payload, &plan.target_peer, Some(plan.session_nonce + 1))
-            .is_none()
+        HolePunchPlan::verify_probe_payload(
+            &payload,
+            &plan.target_peer,
+            Some(plan.session_nonce + 1),
+        )
+        .is_none()
             && {
                 let mut bad = payload;
                 bad[50] ^= 1;
-                HolePunchPlan::verify_probe_payload(&bad, &plan.target_peer, Some(plan.session_nonce))
-                    .is_none()
+                HolePunchPlan::verify_probe_payload(
+                    &bad,
+                    &plan.target_peer,
+                    Some(plan.session_nonce),
+                )
+                .is_none()
             },
     )?;
 
@@ -790,10 +799,7 @@ fn lan_and_punch() -> Result<(), String> {
         "xcr-net-link.hole_punch a symmetric peer was given a plan",
         relay.coordinate_pair(&a, &b).is_none(),
     )?;
-    relay.register_peer(
-        peer(2, ext_b),
-        NatTopology::PublicDirect(ext_b),
-    );
+    relay.register_peer(peer(2, ext_b), NatTopology::PublicDirect(ext_b));
     let (for_a, for_b) = relay
         .coordinate_pair(&a, &b)
         .ok_or("xcr-net-link.hole_punch two reachable peers were not given a plan")?;
@@ -842,7 +848,8 @@ fn packets_and_fragments() -> Result<(), String> {
     )?;
     decision(
         "xcr-net-link.quic a truncated packet decoded",
-        QuicPacket::decode(&bytes[..21]).is_none() && QuicPacket::decode(&bytes[..bytes.len() - 1]).is_none(),
+        QuicPacket::decode(&bytes[..21]).is_none()
+            && QuicPacket::decode(&bytes[..bytes.len() - 1]).is_none(),
     )?;
 
     let echo = [1u8; 8];
@@ -907,8 +914,15 @@ fn packets_and_fragments() -> Result<(), String> {
         exact_out == vec![exact],
     )?;
     let over_one = vec![5u8; MAX_DATAGRAM_BYTES + 1];
-    let parts = fragment_packet(9, FragmentCookies { echo: [1; 8], ret: [2; 8] }, &over_one)
-        .map_err(|e| format!("xcr-net-link.fragment a two-datagram packet was refused: {e}"))?;
+    let parts = fragment_packet(
+        9,
+        FragmentCookies {
+            echo: [1; 8],
+            ret: [2; 8],
+        },
+        &over_one,
+    )
+    .map_err(|e| format!("xcr-net-link.fragment a two-datagram packet was refused: {e}"))?;
     decision(
         "xcr-net-link.fragment a packet one byte over the datagram was not split",
         parts.len() >= 2 && FragmentHeader::parse(&parts[0]).is_some(),
@@ -935,7 +949,12 @@ fn packets_and_fragments() -> Result<(), String> {
     )?;
 
     let v4 = sock("1.1.1.1:9");
-    let mapped = SocketAddr::V6(SocketAddrV6::new(Ipv4Addr::new(1, 1, 1, 1).to_ipv6_mapped(), 9, 0, 0));
+    let mapped = SocketAddr::V6(SocketAddrV6::new(
+        Ipv4Addr::new(1, 1, 1, 1).to_ipv6_mapped(),
+        9,
+        0,
+        0,
+    ));
     let v6 = sock("[2001:4860:4860::8888]:9");
     decision(
         "xcr-net-link.wire_peer_addr an IPv4 peer on an IPv6 socket was not mapped, or a mapped address was not unwrapped",
@@ -979,7 +998,8 @@ fn locators() -> Result<(), String> {
         let mut pos = 0;
         decision(
             "xcr-net-link.locator one locator did not round-trip",
-            TransportLocator::decode_from(&bytes, &mut pos) == Some(kind.clone()) && pos == bytes.len(),
+            TransportLocator::decode_from(&bytes, &mut pos) == Some(kind.clone())
+                && pos == bytes.len(),
         )?;
     }
     decision(
@@ -1103,28 +1123,33 @@ fn locators() -> Result<(), String> {
     }
     decision(
         "xcr-net-link.bridge two different bridges shared a nullifier",
-        ok_bridge.bridge_nullifier() != LocalityBridgeCommit {
-            source_epoch: EpochId(2),
-            ..ok_bridge
-        }
-        .bridge_nullifier(),
+        ok_bridge.bridge_nullifier()
+            != LocalityBridgeCommit {
+                source_epoch: EpochId(2),
+                ..ok_bridge
+            }
+            .bridge_nullifier(),
     )?;
 
     let mut grace = PartitionModeController::new(0);
     decision(
         "xcr-net-link.partition a grace of 0 did not become 3, or 6667 bps left fast quorum",
         grace.partition_grace_epochs == 3
-            && grace.observe_reachable_quorum_bps(6_667) == SettlementConnectivityMode::GlobalFastQuorum,
+            && grace.observe_reachable_quorum_bps(6_667)
+                == SettlementConnectivityMode::GlobalFastQuorum,
     )?;
     decision(
         "xcr-net-link.partition one or two epochs under 6667 bps switched immediately",
         grace.observe_reachable_quorum_bps(6_666) == SettlementConnectivityMode::GlobalFastQuorum
-            && grace.observe_reachable_quorum_bps(6_666) == SettlementConnectivityMode::GlobalFastQuorum,
+            && grace.observe_reachable_quorum_bps(6_666)
+                == SettlementConnectivityMode::GlobalFastQuorum,
     )?;
     decision(
         "xcr-net-link.partition the third degraded epoch did not switch, or a recovery did not switch back",
-        grace.observe_reachable_quorum_bps(6_666) == SettlementConnectivityMode::PartitionOfflineAllowance
-            && grace.observe_reachable_quorum_bps(6_667) == SettlementConnectivityMode::GlobalFastQuorum
+        grace.observe_reachable_quorum_bps(6_666)
+            == SettlementConnectivityMode::PartitionOfflineAllowance
+            && grace.observe_reachable_quorum_bps(6_667)
+                == SettlementConnectivityMode::GlobalFastQuorum
             && grace.degraded_epochs == 0,
     )?;
     let mut immediate = PartitionModeController::new(1);
@@ -1232,7 +1257,10 @@ fn peer_book() -> Result<(), String> {
     decision(
         "xcr-net-link.peer_book a hand-added peer was deleted, or still used, after three failures",
         hands.current(&[3; 32]) == Some(builtin)
-            && hands.known().iter().any(|(a, s)| *a == hand && *s == PeerSource::AddedByHand),
+            && hands
+                .known()
+                .iter()
+                .any(|(a, s)| *a == hand && *s == PeerSource::AddedByHand),
     )?;
     let mut opinions = PeerBook::open(None, &[]);
     let left = sock("9.9.9.9:1");
@@ -1252,8 +1280,14 @@ fn peer_book() -> Result<(), String> {
     )?;
 
     let dir = std::env::temp_dir();
-    let path = dir.join(format!("xcr-net-link-release-probe-{}.txt", std::process::id()));
-    let empty_path = dir.join(format!("xcr-net-link-release-probe-empty-{}.txt", std::process::id()));
+    let path = dir.join(format!(
+        "xcr-net-link-release-probe-{}.txt",
+        std::process::id()
+    ));
+    let empty_path = dir.join(format!(
+        "xcr-net-link-release-probe-empty-{}.txt",
+        std::process::id()
+    ));
     let write = (|| {
         std::fs::write(
             &path,
@@ -1263,7 +1297,9 @@ fn peer_book() -> Result<(), String> {
         Ok::<(), std::io::Error>(())
     })();
     let result = match write {
-        Err(e) => Err(format!("xcr-net-link.peer_book the list file could not be written: {e}")),
+        Err(e) => Err(format!(
+            "xcr-net-link.peer_book the list file could not be written: {e}"
+        )),
         Ok(()) => peer_book_files(&path, &empty_path),
     };
     let _ = std::fs::remove_file(&path);
@@ -1276,14 +1312,18 @@ fn peer_book_files(path: &std::path::Path, empty_path: &std::path::Path) -> Resu
     let known = book.known();
     decision(
         "xcr-net-link.peer_book one saved peer was dropped or a garbage line was kept",
-        known.iter().any(|(a, s)| *a == sock("9.9.9.9:9501") && *s == PeerSource::AddedByHand)
+        known
+            .iter()
+            .any(|(a, s)| *a == sock("9.9.9.9:9501") && *s == PeerSource::AddedByHand)
             && known.iter().any(|(a, s)| {
                 *a == sock("8.8.4.4:1") && *s == PeerSource::IntroducedBy(sock("1.1.1.1:1"))
             })
             && known
                 .iter()
                 .any(|(a, s)| *a == sock("1.0.0.1:9") && *s == PeerSource::Nearby)
-            && !known.iter().any(|(a, _)| a.to_string().contains("not-a-socket")),
+            && !known
+                .iter()
+                .any(|(a, _)| a.to_string().contains("not-a-socket")),
     )?;
     let empty = PeerBook::open(Some(empty_path.to_path_buf()), &[sock("127.0.0.1:1")]);
     decision(
@@ -1390,13 +1430,24 @@ fn handshakes() -> Result<(), String> {
     for port in 0..20u16 {
         let at = t0 + Duration::from_millis(u64::from(port));
         if limited
-            .on_init(&bob, v4([10, 1, 0, 1], 100 + port), &init, &[port as u8; 32], at)
+            .on_init(
+                &bob,
+                v4([10, 1, 0, 1], 100 + port),
+                &init,
+                &[port as u8; 32],
+                at,
+            )
             .is_none()
         {
-            return Err("xcr-net-link.handshake a flight under the per-address cap was refused".to_owned());
+            return Err(
+                "xcr-net-link.handshake a flight under the per-address cap was refused".to_owned(),
+            );
         }
         if limited.len() > MAX_INBOUND_HANDSHAKES_PER_IP {
-            return Err("xcr-net-link.handshake more than 8 handshakes were kept for one address".to_owned());
+            return Err(
+                "xcr-net-link.handshake more than 8 handshakes were kept for one address"
+                    .to_owned(),
+            );
         }
     }
     let now = t0 + Duration::from_millis(20);
@@ -1428,10 +1479,18 @@ fn handshakes() -> Result<(), String> {
         let ip = Ipv4Addr::from(0x0b00_0000 + i);
         let at = t0 + Duration::from_millis(u64::from(i));
         if full
-            .on_init(&bob, SocketAddr::new(IpAddr::V4(ip), 1), &init, &[(i & 0xff) as u8; 32], at)
+            .on_init(
+                &bob,
+                SocketAddr::new(IpAddr::V4(ip), 1),
+                &init,
+                &[(i & 0xff) as u8; 32],
+                at,
+            )
             .is_none()
         {
-            return Err("xcr-net-link.handshake a flight under the table cap was refused".to_owned());
+            return Err(
+                "xcr-net-link.handshake a flight under the table cap was refused".to_owned(),
+            );
         }
     }
     let oldest = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(0x0b00_0000)), 1);

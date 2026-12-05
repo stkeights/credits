@@ -11,8 +11,8 @@ use xcr_zk::{EpochStateHeader, SuccinctEpochProof};
 use crate::guardian_keys::DeviceGuardianKey;
 use crate::{
     Bolt11Invoice, CredOp, CredScript, DigitalCheck, EndorsementProof, EstateKit, FileLeafStore,
-    Keypair, LimitOrder, MeteredCheck, PublicKey, QrCode, ShamirShare, SignatureScheme,
-    SosMessage, SosReason, SubscriptionBook, TokenIssue, VaultState,
+    Keypair, LimitOrder, MeteredCheck, PublicKey, QrCode, ShamirShare, SignatureScheme, SosMessage,
+    SosReason, SubscriptionBook, TokenIssue, VaultState,
 };
 
 /// Mnemonic test vector already used by `mnemonic` tests. Not an invented phrase.
@@ -165,11 +165,7 @@ fn address_check() -> Result<String, String> {
     ) {
         return fail("address_check", "accept_known_recipient");
     }
-    Ok(row(
-        "address_check",
-        "well_formed_address",
-        "bad_checksum",
-    ))
+    Ok(row("address_check", "well_formed_address", "bad_checksum"))
 }
 
 fn admin_cookie(dir: &Path) -> Result<String, String> {
@@ -280,7 +276,8 @@ fn checkout() -> Result<String, String> {
     if crate::checkout::parse_cents("15.50") != Some(1_550) {
         return fail("checkout", "accept_cents");
     }
-    if crate::checkout::parse_cents("nope").is_some() || crate::checkout::parse_cents("15.555").is_some()
+    if crate::checkout::parse_cents("nope").is_some()
+        || crate::checkout::parse_cents("15.555").is_some()
     {
         return fail("checkout", "refuse_cents");
     }
@@ -314,7 +311,11 @@ fn co_pilot() -> Result<String, String> {
     if !matches!(large, crate::ShieldDecision::Shielded { .. }) {
         return fail("co_pilot", "refuse_at_threshold");
     }
-    Ok(row("co_pilot", "below_threshold", "new_recipient_at_threshold"))
+    Ok(row(
+        "co_pilot",
+        "below_threshold",
+        "new_recipient_at_threshold",
+    ))
 }
 
 fn cold_sign() -> Result<String, String> {
@@ -360,11 +361,7 @@ fn endorsements() -> Result<String, String> {
     ) {
         return fail("endorsements", "refuse_claim");
     }
-    Ok(row(
-        "endorsements",
-        "matching_claim",
-        "claim_mismatch",
-    ))
+    Ok(row("endorsements", "matching_claim", "claim_mismatch"))
 }
 
 fn desktop_update() -> Result<String, String> {
@@ -635,11 +632,7 @@ fn keystore() -> Result<String, String> {
     ) {
         return fail("keystore", "refuse_wrong_passphrase");
     }
-    Ok(row(
-        "keystore",
-        "xcrenc01_roundtrip",
-        "wrong_passphrase",
-    ))
+    Ok(row("keystore", "xcrenc01_roundtrip", "wrong_passphrase"))
 }
 
 fn lanes() -> Result<String, String> {
@@ -731,15 +724,7 @@ fn metered_checks() -> Result<String, String> {
     if meter.to_address() == payee {
         return fail("metered_checks", "meter_collided");
     }
-    match MeteredCheck::issue(
-        &chain(),
-        &SEED,
-        payee,
-        Amount::ZERO,
-        0,
-        meter,
-        [1; 16],
-    ) {
+    match MeteredCheck::issue(&chain(), &SEED, payee, Amount::ZERO, 0, meter, [1; 16]) {
         Err(crate::MeteredCheckError::ZeroCeiling) => {}
         _ => return fail("metered_checks", "refuse_zero"),
     }
@@ -839,7 +824,8 @@ fn node_update() -> Result<String, String> {
 fn offline_allowance() -> Result<String, String> {
     let bit = Amount::from_bits;
     let clear = crate::offline_allowance::slices_conflict((1, bit(0), bit(5)), (2, bit(5), bit(5)));
-    let clash = crate::offline_allowance::slices_conflict((1, bit(0), bit(5)), (1, bit(10), bit(5)));
+    let clash =
+        crate::offline_allowance::slices_conflict((1, bit(0), bit(5)), (1, bit(10), bit(5)));
     if clear || !clash {
         return fail("offline_allowance", "slice_decision");
     }
@@ -1008,11 +994,7 @@ fn polls() -> Result<String, String> {
     {
         return fail("polls", "refuse_param");
     }
-    Ok(row(
-        "polls",
-        "min_relay_fee_100",
-        "fee_1",
-    ))
+    Ok(row("polls", "min_relay_fee_100", "fee_1"))
 }
 
 fn restricted_keys() -> Result<String, String> {
@@ -1032,11 +1014,7 @@ fn restricted_keys() -> Result<String, String> {
     if crate::check_trade_key_order(&band, &asset, true, 0, 10).is_ok() {
         return fail("restricted_keys", "refuse_empty");
     }
-    Ok(row(
-        "restricted_keys",
-        "in_band",
-        "empty_order",
-    ))
+    Ok(row("restricted_keys", "in_band", "empty_order"))
 }
 
 fn price_feeds() -> Result<String, String> {
@@ -1088,7 +1066,8 @@ fn release_authority() -> Result<String, String> {
     if crate::release_approval_threshold(2) != Some(2) {
         return fail("release_authority", "accept_threshold");
     }
-    if crate::release_approval_threshold(1).is_some() || crate::release_approval_threshold(0).is_some()
+    if crate::release_approval_threshold(1).is_some()
+        || crate::release_approval_threshold(0).is_some()
     {
         return fail("release_authority", "refuse_threshold");
     }
@@ -1141,8 +1120,8 @@ fn shamir() -> Result<String, String> {
     }
     let shares = crate::split_secret_shamir(&SEED, 2, 2, &OTHER)
         .map_err(|_| "shamir accept_split".to_string())?;
-    let opened = crate::combine_secret_shamir(&shares)
-        .map_err(|_| "shamir accept_combine".to_string())?;
+    let opened =
+        crate::combine_secret_shamir(&shares).map_err(|_| "shamir accept_combine".to_string())?;
     if opened.as_bytes() != &SEED {
         return fail("shamir", "accept_secret");
     }
@@ -1158,13 +1137,7 @@ fn shamir() -> Result<String, String> {
 }
 
 fn silent_sos() -> Result<String, String> {
-    let msg = SosMessage::new(
-        SosReason::Drill,
-        &pocket(&SEED).address(),
-        1,
-        1,
-        [2; 8],
-    );
+    let msg = SosMessage::new(SosReason::Drill, &pocket(&SEED).address(), 1, 1, [2; 8]);
     let memo = msg.to_memo(&SEED);
     if !crate::looks_like_sos_memo(&memo) {
         return fail("silent_sos", "accept_memo");
@@ -1213,12 +1186,7 @@ fn tokens() -> Result<String, String> {
 }
 
 fn vault_ledger() -> Result<String, String> {
-    let vault = VaultState::new(
-        Amount::from_bits(1_000),
-        1,
-        1,
-        Hash32::from_bytes([1; 32]),
-    );
+    let vault = VaultState::new(Amount::from_bits(1_000), 1, 1, Hash32::from_bytes([1; 32]));
     let sealed = crate::seal_vault_ledger(&SEED, &vault);
     let mut opened = VaultState::new(Amount::ZERO, 1, 1, Hash32::ZERO);
     if !matches!(
@@ -1274,15 +1242,12 @@ fn wallet_notebook() -> Result<String, String> {
     if book.add_contact("", &good, now).is_ok() {
         return fail("wallet_notebook", "refuse_blank_name");
     }
-    Ok(row(
-        "wallet_notebook",
-        "under_limit",
-        "over_limit",
-    ))
+    Ok(row("wallet_notebook", "under_limit", "over_limit"))
 }
 
 fn wots_leaf_store(dir: &Path) -> Result<String, String> {
-    let store = FileLeafStore::open(dir.join("wots")).map_err(|e| format!("wots_leaf_store open {e}"))?;
+    let store =
+        FileLeafStore::open(dir.join("wots")).map_err(|e| format!("wots_leaf_store open {e}"))?;
     let root = Hash32::from_bytes([7; 32]);
     store
         .register_new_key(&root)

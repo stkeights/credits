@@ -37,8 +37,7 @@
 use super::*;
 
 /// The answer to the retired wallet-mining requests (`GetMiningJob`, `SubmitEarnOnlyShare`).
-pub(super) const NO_WALLET_MINING: &str =
-    "phones and wallets don't mine: mining is only for nodes (Credits Desktop or xcr-headless-node)";
+pub(super) const NO_WALLET_MINING: &str = "phones and wallets don't mine: mining is only for nodes (Credits Desktop or xcr-headless-node)";
 
 pub(super) fn send_rpc_reply(
     endpoint: &mut UdpQuicEndpoint,
@@ -331,12 +330,18 @@ impl NodeState {
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 NodeRpcRequest::ListOfflineAllowances { owner } => {
-                    let ids = xcr_request_handlers::offline_allowance::allowances_of(&self.ledger, &owner);
+                    let ids = xcr_request_handlers::offline_allowance::allowances_of(
+                        &self.ledger,
+                        &owner,
+                    );
                     let resp = xcr_request_handlers::offline_allowance::states(&self.ledger, &ids);
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 NodeRpcRequest::GetOfflineAllowances { allowance_ids } => {
-                    let resp = xcr_request_handlers::offline_allowance::states(&self.ledger, &allowance_ids);
+                    let resp = xcr_request_handlers::offline_allowance::states(
+                        &self.ledger,
+                        &allowance_ids,
+                    );
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 NodeRpcRequest::GetLimitedKeyStates { session_ids } => {

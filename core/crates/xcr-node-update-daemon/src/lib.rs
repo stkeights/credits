@@ -94,11 +94,11 @@ pub mod health;
 mod https_fallback;
 mod rollout;
 mod safeguards;
+mod self_check;
 mod settings;
 pub mod shadow;
 mod swarm;
 mod swarm_chunks;
-mod self_check;
 mod trial;
 
 pub use binary_swap::*;

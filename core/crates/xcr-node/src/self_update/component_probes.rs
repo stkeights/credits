@@ -11,10 +11,8 @@ use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_storage::PersistentLedger;
 use xcr_types::{Amount, EpochId, Hash32};
 
-use xcr_node_update_daemon::health::{
-    HealthMeter, HealthWatch, NO_SEAL_ROLLBACK, rollback_reason,
-};
 use xcr_node_update_daemon::auto_update_mode_from_env_value;
+use xcr_node_update_daemon::health::{HealthMeter, HealthWatch, NO_SEAL_ROLLBACK, rollback_reason};
 use xcr_node_update_daemon::shadow::required_shadow_seals;
 use xcr_node_update_daemon::{AutoUpdateMode, is_release_side_document};
 

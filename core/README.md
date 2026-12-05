@@ -62,24 +62,24 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 
 ## Core workspace (zero external dependencies)
 
-The workspace is kept in three layers. A crate may depend on the layers above it and never on one below; `crates/xcr-contracts/tests/layers.rs` enforces this ([Upgrades](docs/UPGRADES.md), section 10).
+The rules every node must compute identically live in [xcr-immutable](https://github.com/xcr-org/xcr-immutable). This workspace keeps the node, the wallets and the operating-system random source, and calls those crates by the same names. `xcr-immutable` checks that its crates stay on the rules layer.
 
 | Crate | Purpose |
 | :--- | :--- |
-| **Rules: what every node must compute identically** | |
-| `crates/xcr-types` | Amounts, the 70/15/15 fee split, the Security Endurance Pool, Pocket and Vault state |
-| `crates/xcr-codec` | Text and byte codecs (hex, base64url, wire encoding) with no access to the operating system |
-| `crates/xcr-os-rng` | Operating-system randomness for every key, nonce and salt |
-| `crates/xcr-crypto` | SHA-256, SHA-3/SHAKE, ML-DSA (FIPS 204), ML-KEM (FIPS 203), hybrid accounts and multisig, hybrid stealth addresses, Curve25519, the hybrid network handshake, WOTS+ |
-| `crates/xcr-ponc` | Proof of Network Compute: the CPU workload and the epoch reward ledger (Share-DAG) |
-| `crates/xcr-zk` | Pedersen commitments, Bulletproofs, epoch headers, Privacy Pools, ISO 20022 receipts |
-| `crates/xcr-stark` | Zero-knowledge STARKs, the RPO hash and the quantum-safe shielded pool |
-| `crates/xcr-consensus` | Committee election, the one-round-trip fast path, batched validator votes, committee-sealed epochs, the BFT DAG, 85% compute upgrade signalling, the sealed work-per-credit rate |
-| `crates/xcr-contracts` | Contract rules: the types, signing digests, signature checks and limits of every contract operation |
-| `crates/xcr-net-protocol` | The network protocol: the byte layout of every message nodes and wallets exchange, the `XCR1` frame, peer messages, and RPC requests and replies |
-| `crates/xcr-net-operator` | The network's rate regulator: epoch difficulty, seal judgment, the emission schedule, and the check that a new binary still follows it |
-| `crates/xcr-state` | The ledger state and the records that change it: every account and contract, how a record applies, the daily-limit and pool checks, and the state root |
-| `crates/xcr-request-handlers` | What each contract request does to the ledger, as a pure function that returns the records the node writes |
+| **Rules, in xcr-immutable** | |
+| `xcr-types` (Money) | Amounts, the 70/15/15 fee split, the Security Endurance Pool, Pocket and Vault state |
+| `xcr-codec` (Messages) | Text and byte codecs (hex, base64url, wire encoding) with no access to the operating system |
+| `crates/xcr-os-rng` | Operating-system randomness for every key, nonce and salt. Stays in this repository |
+| `xcr-crypto` (Crypto) | SHA-256, SHA-3/SHAKE, ML-DSA (FIPS 204), ML-KEM (FIPS 203), hybrid accounts and multisig, hybrid stealth addresses, Curve25519, the hybrid network handshake, WOTS+ |
+| `xcr-ponc` (Consensus) | Proof of Network Compute: the CPU workload and the epoch reward ledger (Share-DAG) |
+| `xcr-zk` (Proofs) | Pedersen commitments, Bulletproofs, epoch headers, Privacy Pools, ISO 20022 receipts |
+| `xcr-stark` (Proofs) | Zero-knowledge STARKs, the RPO hash and the quantum-safe shielded pool |
+| `xcr-consensus` (Consensus) | Committee election, the one-round-trip fast path, batched validator votes, committee-sealed epochs, the BFT DAG, 85% compute upgrade signalling, the sealed work-per-credit rate |
+| `xcr-contracts` (Contracts) | Contract rules: the types, signing digests, signature checks and limits of every contract operation |
+| `xcr-net-protocol` (Messages) | The network protocol: the byte layout of every message nodes and wallets exchange, the `XCR1` frame, peer messages, and RPC requests and replies |
+| `xcr-net-operator` (Seal) | The network's rate regulator: epoch difficulty, seal judgment, the emission schedule, and the check that a new binary still follows it |
+| `xcr-state` (Ledger) | The ledger state and the records that change it: every account and contract, how a record applies, the daily-limit and pool checks, and the state root |
+| `xcr-request-handlers` (Contracts) | What each contract request does to the ledger, as a pure function that returns the records the node writes |
 | **Node: how a node talks, stores and updates itself** | |
 | `crates/xcr-net-link` | The link a node opens and keeps: the UDP session, peer discovery, and the wallet's request caller |
 | `crates/xcr-durable-fs` | Crash-safe file replacement: temporary file, `fsync`, rename, then `fsync` of the folder |

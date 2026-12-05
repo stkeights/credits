@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Payment lanes end to end on a real daemon: a pre-signed payment waits for its time,
 //! and a lane advance cancels the rest of a pre-signed schedule.
 
@@ -47,15 +46,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xcr_cli::WalletFile;
 use xcr_cli::{
     cli_get_balance, cli_init_wallet, cli_lane_advance, cli_presigned_broadcast,
-    cli_presigned_prepare_not_before, cli_presigned_sign_offline,
-    cli_shutdown_daemon,
+    cli_presigned_prepare_not_before, cli_presigned_sign_offline, cli_shutdown_daemon,
 };
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_node::run_node_daemon;
-use xcr_sdk::{
-    PresignedTransferV2, SubscriptionTerms,
-    presign_subscription_schedule,
-};
+use xcr_sdk::{PresignedTransferV2, SubscriptionTerms, presign_subscription_schedule};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_LANES_DAEMON_DATADIR";

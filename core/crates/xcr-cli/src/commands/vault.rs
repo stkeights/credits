@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Safety-vault commands.
 
 use xcr_net_link::NodeRpcResponse;
@@ -49,12 +48,7 @@ pub(crate) fn cmd_vault_deposit(opts: &CliOpts) {
     } else {
         opts.timelock_secs.saturating_mul(1_000)
     };
-    match xcr_cli::vault_cli::cli_vault_deposit(
-        &opts.wallet_path,
-        amount,
-        tl_ms,
-        opts.node_addr,
-    ) {
+    match xcr_cli::vault_cli::cli_vault_deposit(&opts.wallet_path, amount, tl_ms, opts.node_addr) {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,

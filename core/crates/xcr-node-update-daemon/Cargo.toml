@@ -8,15 +8,15 @@ repository.workspace = true
 description = "The node's update daemon: the release swarm, the executable swap, and the rollback."
 
 [dependencies]
-xcr-types = { path = "../xcr-types" }
-xcr-consensus = { path = "../xcr-consensus" }
-xcr-crypto = { path = "../xcr-crypto" }
+xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
+xcr-consensus = { path = "../../../xcr-immutable/crates/consensus/xcr-consensus" }
+xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
 xcr-net-link = { path = "../xcr-net-link" }
-xcr-net-operator = { path = "../xcr-net-operator" }
-xcr-ponc = { path = "../xcr-ponc" }
+xcr-net-operator = { path = "../../../xcr-immutable/crates/seal/xcr-net-operator" }
+xcr-ponc = { path = "../../../xcr-immutable/crates/consensus/xcr-ponc" }
 xcr-release = { path = "../xcr-release" }
 xcr-storage = { path = "../xcr-storage" }
-xcr-zk = { path = "../xcr-zk" }
+xcr-zk = { path = "../../../xcr-immutable/crates/proofs/xcr-zk" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }

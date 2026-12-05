@@ -44,9 +44,7 @@ pub use xcr_request_handlers::limited_keys::effective_limits;
 #[cfg(test)]
 use xcr_contracts::limited_keys::LimitedKeyGrant;
 #[cfg(test)]
-use xcr_net_link::{
-    FamilyPocketWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse,
-};
+use xcr_net_link::{FamilyPocketWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
 use xcr_storage::{PersistentLedger, WalRecord};
 #[cfg(test)]

@@ -33,11 +33,11 @@
 // ============================================================================================== //
 
 use super::*;
-use xcr_storage::WalRecord;
-use xcr_types::{Amount, Hash32};
 use xcr_contracts::vault::sign_guardian_cancel;
 use xcr_crypto::{EphemeralLeafStore, Keypair, SignatureScheme};
 use xcr_storage::StoredGuardianKey;
+use xcr_storage::WalRecord;
+use xcr_types::{Amount, Hash32};
 use xcr_types::{MIN_BASE_FEE_BITS, PocketState};
 
 fn temp_ledger(tag: &str) -> (std::path::PathBuf, PersistentLedger) {

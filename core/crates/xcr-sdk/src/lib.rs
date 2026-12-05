@@ -131,6 +131,14 @@ pub use bundle_plans::{
     BUNDLE_ALL_OR_NOTHING_NOTE, BundleProblem, BundleStep, DraftToken, MAX_BUNDLE_STEPS, StepKind,
     bundle_review_lines, buy_price_limit, check_bundle, draft_step, sell_price_limit,
 };
+pub use bundles::{
+    BundleOp, SignedBundle, bundle_digest, decode_bundle_ops, encode_bundle_ops, sign_bundle,
+    verify_bundle_sig,
+};
+pub use burn_receipts::{
+    BURN_RECEIPT_PREFIX, BurnReceipt, burn_receipt_digest, burn_receipt_signing_digest,
+    sign_burn_receipt, sign_burn_receipt_with_fee,
+};
 pub use cash_links::{
     CASH_LINK_DEFAULT_EXPIRY_SECS, CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS,
     CASH_LINK_KDF_MEMORY_KIB, CASH_LINK_MAX_KDF_ROUNDS, CASH_LINK_MAX_PIN_BYTES,
@@ -173,21 +181,27 @@ pub use deeds::{
     deed_transfer_digest, journal_entries_for, journal_note_held, journal_record, sign_deed_issue,
     sign_deed_transfer, verify_deed_sig,
 };
-pub use endorsements::{
-    ENDORSEMENT_ISSUED, ENDORSEMENT_PROOF_PREFIX, EndorsementProof, EndorsementVerdict,
-    MAX_CLAIM_BYTES, check_endorsement_proof, compute_claim_commitment, endorsement_issue_digest,
-    endorsement_revoke_digest, sign_endorsement_issue, sign_endorsement_revoke,
-    verify_endorsement_sig,
-};
+pub use deposit_filter::{deposit_filter_digest, sign_deposit_filter, verify_shield_sig};
 pub use desktop_update::{
     DesktopUpdateManifest, ReleaseProtocol, UPDATE_MANIFEST_FORMAT, decode_hex_32, decode_hex_64,
     derive_hybrid_release_keypair, derive_release_signing_keypair,
+};
+pub use drops::{
+    SignedDrop, SignedDropClaim, decode_drop_uri, drop_claim_digest, drop_claim_key_root,
+    drop_claim_key_root_of_secret, drop_claim_keypair, drop_create_digest, drop_reclaim_digest,
+    encode_drop_uri, sign_drop_claim, sign_drop_create, sign_drop_reclaim, verify_drop_claim,
 };
 pub use duress::{
     DuressError, LEGACY_PAIRED_WALLET_LEN, MIN_DURESS_PIN_LEN, OpenedWallet,
     PAIRED_ARGON2_WALLET_MAGIC, PAIRED_HARDENED_WALLET_MAGIC, PAIRED_WALLET_LEN,
     PAIRED_WALLET_MAGIC, SlotRole, clear_decoy, is_paired_wallet_bytes, is_wallet_file_bytes,
     open_and_pair, open_any_wallet, open_paired_wallet, reseal_slot, seal_paired_wallet, set_decoy,
+};
+pub use endorsements::{
+    ENDORSEMENT_ISSUED, ENDORSEMENT_PROOF_PREFIX, EndorsementProof, EndorsementVerdict,
+    MAX_CLAIM_BYTES, check_endorsement_proof, compute_claim_commitment, endorsement_issue_digest,
+    endorsement_revoke_digest, sign_endorsement_issue, sign_endorsement_revoke,
+    verify_endorsement_sig,
 };
 pub use estate_seal::{
     ESTATE_CARD_PREFIX, ESTATE_CARD_VERSION, EstateCard, EstateKit, EstateSealError,
@@ -212,15 +226,6 @@ pub use group_tabs::{
 };
 pub use guardian_keys::StatelessGuardianKey;
 pub use handles::{LocalHandleBook, format_well_known_pay_json, resolve_remote_handle};
-pub use burn_receipts::{
-    BURN_RECEIPT_PREFIX, BurnReceipt, burn_receipt_digest, burn_receipt_signing_digest,
-    sign_burn_receipt, sign_burn_receipt_with_fee,
-};
-pub use drops::{
-    SignedDrop, SignedDropClaim, decode_drop_uri, drop_claim_digest, drop_claim_key_root,
-    drop_claim_key_root_of_secret, drop_claim_keypair, drop_create_digest, drop_reclaim_digest,
-    encode_drop_uri, sign_drop_claim, sign_drop_create, sign_drop_reclaim, verify_drop_claim,
-};
 pub use held_payments::{
     held_payment_claim_digest, held_payment_create_digest, sign_held_payment_claim,
     sign_held_payment_create, verify_gift_or_burn_sig,
@@ -246,10 +251,6 @@ pub use keystore::{
     is_one_slot_wallet_bytes, keystore_needs_upgrade, newer_wallet_format, open_wallet_bytes,
     seal_keystore, seal_legacy_xcrenc01, seal_legacy_xcrenc03,
 };
-pub use bundles::{
-    BundleOp, SignedBundle, bundle_digest, decode_bundle_ops, encode_bundle_ops, sign_bundle,
-    verify_bundle_sig,
-};
 pub use lanes::{
     LaneAdvanceError, LanePayTimeError, MAX_LANE_ADVANCE_SEQ, MAX_LANE_ID, check_lane_advance,
     check_lane_pay_not_before, lane_advance_digest, next_lane_seq, parallel_lane_pay_digest,
@@ -262,11 +263,6 @@ pub use legacy::{
     heir_escrow_claim_id, legacy_cancel_claim_digest, legacy_set_policy_digest,
     legacy_status_query_digest, open_legacy_note_512, policy_commitment_hash,
     scan_finalized_legacy_allocation, seal_legacy_note_512, sign_legacy_owner,
-};
-pub use vault::{
-    DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_guardian_cancel, sign_vault_owner, vault_deposit_digest,
-    vault_emergency_cancel_digest, vault_queue_withdrawal_digest, verify_guardian_sig,
-    verify_owner_sig,
 };
 pub use light_client::{LightClientError, MobileLightClient};
 pub use limited_keys::{
@@ -335,7 +331,6 @@ pub use pocket_registration::{
     pocket_registration_digest, sign_pocket_registration, sign_pocket_registration_with_key,
     verify_pocket_registration,
 };
-pub use deposit_filter::{deposit_filter_digest, sign_deposit_filter, verify_shield_sig};
 pub use polls::{
     check_poll_parameter, poll_create_digest, poll_delegate_digest, poll_vote_digest,
     sign_poll_create, sign_poll_delegate, sign_poll_vote, verify_gov_sig,
@@ -344,14 +339,6 @@ pub use presigned_keys::{
     MAX_SCHEDULE_PAYMENTS, PresignedTransfer, PresignedTransferV2, SignedPresignedTransfer,
     SignedPresignedTransferV2, SubscriptionSchedule, SubscriptionTerms, format_pay_button_json,
     presign_subscription_schedule, verify_subscription_schedule,
-};
-pub use restricted_keys::{
-    KEY_ROLE_POLL_ONLY, KEY_ROLE_REVOKE, KEY_ROLE_TRADE_ONLY, TRADE_KEY_DAY_SECS, TradeKeyBand,
-    TradeKeyBandError, TradeKeyBindError, TradeKeyOrderError, TradeKeyUsage, check_trade_key_order,
-    check_trade_key_order_with_caps, restricted_key_bind_digest, restricted_key_signing_digest,
-    restricted_key_use_digest, sign_restricted_key_bind, sign_restricted_key_bind_with_fee,
-    sign_restricted_key_use, sign_restricted_key_use_with_fee, sign_trade_key_bind,
-    trade_key_bind_digest, verify_restricted_key_sig, verify_trade_key_bind,
 };
 pub use price_feeds::{
     compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, local_currency_pay_digest,
@@ -369,6 +356,14 @@ pub use release_authority::{
     ReleaseArchiveManifest, ReleaseAuthority, ReleaseAuthorityChain, ReleasePolicyRotation,
     release_approval_threshold, release_group_change_threshold,
 };
+pub use restricted_keys::{
+    KEY_ROLE_POLL_ONLY, KEY_ROLE_REVOKE, KEY_ROLE_TRADE_ONLY, TRADE_KEY_DAY_SECS, TradeKeyBand,
+    TradeKeyBandError, TradeKeyBindError, TradeKeyOrderError, TradeKeyUsage, check_trade_key_order,
+    check_trade_key_order_with_caps, restricted_key_bind_digest, restricted_key_signing_digest,
+    restricted_key_use_digest, sign_restricted_key_bind, sign_restricted_key_bind_with_fee,
+    sign_restricted_key_use, sign_restricted_key_use_with_fee, sign_trade_key_bind,
+    trade_key_bind_digest, verify_restricted_key_sig, verify_trade_key_bind,
+};
 pub use seed_version::{
     MOVE_TO_NEW_WALLET_MEMO, SEED_MARK, is_current_seed, keystore_leaks_seed, new_master_seed,
 };
@@ -381,6 +376,11 @@ pub use silent_sos::{
 };
 pub use subscriptions::{SubscriptionBook, SubscriptionMandate};
 pub use tokens::{TokenIssue, sign_token_send, token_send_digest};
+pub use vault::{
+    DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_guardian_cancel, sign_vault_owner, vault_deposit_digest,
+    vault_emergency_cancel_digest, vault_queue_withdrawal_digest, verify_guardian_sig,
+    verify_owner_sig,
+};
 pub use vault_ledger::{
     VAULT_LEDGER_FILE, VAULT_LEDGER_PLAIN_LEN, VAULT_LEDGER_SEALED_LEN, VaultLedgerRead,
     apply_vault_ledger, format_vault_ledger, open_vault_ledger, seal_vault_ledger,

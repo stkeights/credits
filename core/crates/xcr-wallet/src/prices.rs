@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Reference prices, local-currency payments and free daily transfers.
 
 use crate::wallet_file::WalletFile;

@@ -36,12 +36,12 @@ use super::*;
 use std::env;
 use std::fs;
 
-use xcr_contracts::free_transfers::sign_free_transfer;
+use xcr_contracts::burn_receipts::sign_burn_receipt;
 use xcr_contracts::drops::{
     SignedDropClaim, decode_drop_uri, sign_drop_claim, sign_drop_create, sign_drop_reclaim,
 };
+use xcr_contracts::free_transfers::sign_free_transfer;
 use xcr_contracts::held_payments::{sign_held_payment_claim, sign_held_payment_create};
-use xcr_contracts::burn_receipts::sign_burn_receipt;
 use xcr_contracts::liquidity_pools::{sign_best_price_swap, sign_pool_liquidity};
 use xcr_contracts::polls::sign_poll_create;
 use xcr_contracts::price_feeds::{sign_local_currency_payment, sign_price_report};
@@ -588,14 +588,20 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
 
     // Before the expiry nothing is due.
     assert_eq!(
-        crate::onboarding::refund_expired_held_payments(&crate::test_chain(), &mut ledger, T0 + 99).unwrap(),
+        crate::onboarding::refund_expired_held_payments(&crate::test_chain(), &mut ledger, T0 + 99)
+            .unwrap(),
         0
     );
     assert_eq!(ledger.pockets[&akp.address()].state.balance, after_holds);
 
     // At the expiry exactly the one that expired comes back, and no money is made or lost.
     assert_eq!(
-        crate::onboarding::refund_expired_held_payments(&crate::test_chain(), &mut ledger, T0 + 100).unwrap(),
+        crate::onboarding::refund_expired_held_payments(
+            &crate::test_chain(),
+            &mut ledger,
+            T0 + 100
+        )
+        .unwrap(),
         1
     );
     let refunded = after_holds.checked_add(xcr(5)).unwrap();
@@ -608,7 +614,12 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
     // A second seal, and one far in the future, do not refund it again; the payment that
     // never expires is never due.
     assert_eq!(
-        crate::onboarding::refund_expired_held_payments(&crate::test_chain(), &mut ledger, T0 + 101).unwrap(),
+        crate::onboarding::refund_expired_held_payments(
+            &crate::test_chain(),
+            &mut ledger,
+            T0 + 101
+        )
+        .unwrap(),
         0
     );
     assert_eq!(ledger.pockets[&akp.address()].state.balance, refunded);
@@ -670,7 +681,12 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
     assert!(changed);
     assert_eq!(ledger.pockets[&ckp.address()].state.balance, xcr(7));
     assert_eq!(
-        crate::onboarding::refund_expired_held_payments(&crate::test_chain(), &mut ledger, T0 + 20_000).unwrap(),
+        crate::onboarding::refund_expired_held_payments(
+            &crate::test_chain(),
+            &mut ledger,
+            T0 + 20_000
+        )
+        .unwrap(),
         0
     );
     assert_eq!(ledger.total_live_accounted_bits(), accounted);

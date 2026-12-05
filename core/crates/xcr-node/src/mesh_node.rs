@@ -72,7 +72,6 @@ use xcr_crypto::{
     SpendSignatureError, StealthMetaAddress, domain_hash, handshake_network_id, stealth_address_id,
     verify_account_spend,
 };
-use xcr_net_operator::seal_chain::{SealLink, SealProof};
 #[cfg(test)]
 use xcr_net_link::MAX_EPOCH_SEAL_SHARES;
 use xcr_net_link::SealReserves;
@@ -82,10 +81,11 @@ use xcr_net_link::{
     NatDetector, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, PeerDescriptor,
     SyncItem, UdpQuicEndpoint, WireFrame, hello_chain_id_hash, paginate_sync_items,
 };
-#[cfg(test)]
-use xcr_ponc::MAX_CPU_SHARES_PER_WORKER;
+use xcr_net_operator::seal_chain::{SealLink, SealProof};
 #[cfg(test)]
 use xcr_ponc::DIFFICULTY_Q8_ONE_BIT;
+#[cfg(test)]
+use xcr_ponc::MAX_CPU_SHARES_PER_WORKER;
 use xcr_ponc::{
     ComputeShare, EpochShareDag, MIN_ZK_ZERO_BITS, PoncVmConfig, WorkProof,
     canonical_cpu_share_weight_at_q8, execute_ponc_vm, share_worker, zk_fold_context_hash,
@@ -119,7 +119,6 @@ mod handovers;
 mod identity;
 pub use identity::{PAY_TO_FILE, pay_to_bytes, pay_to_pubkey};
 mod compute;
-mod vote;
 mod payment_guards;
 mod payment_handlers;
 mod payment_verify;
@@ -137,6 +136,7 @@ mod side_log;
 mod startup;
 mod stealth_handlers;
 mod stealth_store;
+mod vote;
 
 pub(crate) use xcr_node_ledger::{
     STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES, StealthAnnouncement, append_stealth_announcement,

@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Legacy-split and estate-seal commands.
 
 use xcr_net_link::NodeRpcResponse;
@@ -61,12 +60,8 @@ pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
     )
     .unwrap_or_else(|e| fail(&format!("legacy-set failed building policy: {e}")));
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
-    match xcr_cli::legacy_cli::set_legacy_policy_with_seed(
-        &seed,
-        Some(policy),
-        fee,
-        opts.node_addr,
-    ) {
+    match xcr_cli::legacy_cli::set_legacy_policy_with_seed(&seed, Some(policy), fee, opts.node_addr)
+    {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,
@@ -90,12 +85,7 @@ pub(crate) fn cmd_legacy_clear(opts: &CliOpts) {
     let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
         .unwrap_or_else(|e| fail(&format!("legacy-clear failed loading wallet: {e}")));
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
-    match xcr_cli::legacy_cli::set_legacy_policy_with_seed(
-        &seed,
-        None,
-        fee,
-        opts.node_addr,
-    ) {
+    match xcr_cli::legacy_cli::set_legacy_policy_with_seed(&seed, None, fee, opts.node_addr) {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,
@@ -149,11 +139,7 @@ pub(crate) fn cmd_legacy_cancel_claim(opts: &CliOpts) {
             network: net_tag,
             now_unix: opts.now_unix,
         };
-        xcr_cli::legacy_cli::cancel_legacy_claim_with_seed(
-            &seed,
-            Some(&ctx),
-            opts.node_addr,
-        )
+        xcr_cli::legacy_cli::cancel_legacy_claim_with_seed(&seed, Some(&ctx), opts.node_addr)
     } else {
         xcr_cli::legacy_cli::cancel_legacy_claim_with_seed(&seed, None, opts.node_addr)
     };
@@ -175,8 +161,7 @@ pub(crate) fn cmd_legacy_cancel_claim(opts: &CliOpts) {
 pub(crate) fn cmd_legacy_status(opts: &CliOpts) {
     let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
         .unwrap_or_else(|e| fail(&format!("legacy-status failed loading wallet: {e}")));
-    match xcr_cli::legacy_cli::fetch_legacy_owner_status_with_seed(&seed, opts.node_addr)
-    {
+    match xcr_cli::legacy_cli::fetch_legacy_owner_status_with_seed(&seed, opts.node_addr) {
         Ok(st) => {
             println!("Owner Pocket        : {}", st.owner);
             println!("Active Plan         : {}", st.has_policy);

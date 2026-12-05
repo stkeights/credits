@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Paying on a parallel lane. Moving a lane forward is [`advance`].
 
 use crate::wallet_file::WalletFile;
@@ -110,4 +109,3 @@ pub fn cli_parallel_lane_pay(
 
 mod advance;
 pub use advance::cli_lane_advance;
-

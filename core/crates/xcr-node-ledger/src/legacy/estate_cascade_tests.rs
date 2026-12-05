@@ -42,7 +42,8 @@ use xcr_consensus::NetworkProfile;
 use xcr_contracts::held_payments::sign_held_payment_claim;
 use xcr_contracts::keys::pocket_keypair;
 use xcr_contracts::legacy::{
-    build_direct_legacy_allocation, build_stealth_legacy_allocation, scan_finalized_legacy_allocation,
+    build_direct_legacy_allocation, build_stealth_legacy_allocation,
+    scan_finalized_legacy_allocation,
 };
 use xcr_crypto::{Keypair, SignatureScheme, StealthKeypair};
 use xcr_types::{LegacySplitPolicy, MIN_BASE_FEE_BITS, PocketState};

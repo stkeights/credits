@@ -6,7 +6,10 @@
 use std::fs;
 use std::path::Path;
 
-use crate::{Ledger, Status, check, is_claim_id, launch_blockers, parse_ledger, readiness_report, claim_ids_in};
+use crate::{
+    Ledger, Status, check, claim_ids_in, is_claim_id, launch_blockers, parse_ledger,
+    readiness_report,
+};
 
 const GUIDE: &str = "\
 # Guide
@@ -60,7 +63,13 @@ fn id_lines() -> Result<String, String> {
             return Err(format!("xcr-claims.id refused `{id}`"));
         }
     }
-    for id in ["CLAIM-priv-01", "CLAIM-PRIV-1", "CLAIM-PRIV", "CLAIM-SAFE-09B", ""] {
+    for id in [
+        "CLAIM-priv-01",
+        "CLAIM-PRIV-1",
+        "CLAIM-PRIV",
+        "CLAIM-SAFE-09B",
+        "",
+    ] {
         if is_claim_id(id) {
             return Err(format!("xcr-claims.id accepted `{id}`"));
         }
@@ -85,7 +94,8 @@ fn id_lines() -> Result<String, String> {
 }
 
 fn parse_lines() -> Result<String, String> {
-    let ledger = parse_ledger(LEDGER).map_err(|p| format!("xcr-claims.parse a consistent ledger: {p:?}"))?;
+    let ledger =
+        parse_ledger(LEDGER).map_err(|p| format!("xcr-claims.parse a consistent ledger: {p:?}"))?;
     if ledger.get("CLAIM-SAFE-02").is_none() || ledger.get("CLAIM-NOPE-99").is_some() {
         return Err("xcr-claims.parse a claim was looked up the wrong way".to_owned());
     }
@@ -168,11 +178,19 @@ fn check_lines() -> Result<String, String> {
 
     let no_tests = LEDGER.replace("- test: crates/a/src/lib.rs::hedged\n", "");
     contain(
-        &hold("no-tests", &no_tests, "crates/a/src/lib.rs", "fn unused() {}\n")?,
+        &hold(
+            "no-tests",
+            &no_tests,
+            "crates/a/src/lib.rs",
+            "fn unused() {}\n",
+        )?,
         "must name its tests",
         "an active claim with no tests",
     )?;
-    let no_title = LEDGER.replace("## CLAIM-SAFE-01: Fees stay in the pool", "## CLAIM-SAFE-01:");
+    let no_title = LEDGER.replace(
+        "## CLAIM-SAFE-01: Fees stay in the pool",
+        "## CLAIM-SAFE-01:",
+    );
     contain(
         &hold("no-title", &no_title, "crates/a/src/lib.rs", TEST_OK)?,
         "the claim has no wording",
@@ -190,7 +208,12 @@ fn check_lines() -> Result<String, String> {
         1,
     );
     contain(
-        &hold("planned-tests", &planned_tests, "crates/a/src/lib.rs", TEST_OK)?,
+        &hold(
+            "planned-tests",
+            &planned_tests,
+            "crates/a/src/lib.rs",
+            TEST_OK,
+        )?,
         "a planned claim names no tests",
         "a planned claim that names a test",
     )?;
@@ -219,11 +242,7 @@ fn check_lines() -> Result<String, String> {
             "crates/xcr-testnet/tests/net.rs",
             "crates/a/src/lib.rs",
         ),
-        (
-            "attack",
-            "crates/a/tests/attack.rs",
-            "crates/a/src/lib.rs",
-        ),
+        ("attack", "crates/a/tests/attack.rs", "crates/a/src/lib.rs"),
         (
             "simulation",
             "crates/xcr-sim/tests/money.rs",
@@ -446,7 +465,8 @@ fn check_lines() -> Result<String, String> {
         "CLAIM-SAFE-99",
         "a test that names an unknown claim",
     )?;
-    let body = "/// Proves CLAIM-SAFE-02.\n#[test]\nfn hedged() {\n    let _ = \"CLAIM-SAFE-02\";\n}\n";
+    let body =
+        "/// Proves CLAIM-SAFE-02.\n#[test]\nfn hedged() {\n    let _ = \"CLAIM-SAFE-02\";\n}\n";
     clear(
         &hold("body", LEDGER, "crates/a/src/lib.rs", body)?,
         "a claim id in a function body",
@@ -463,7 +483,10 @@ fn check_lines() -> Result<String, String> {
         )?,
         "the word inactive next to an active claim",
     )?;
-    Ok("xcr-claims.check consistent_accepted empty_refused contradictory_refused layers_both_ways".to_owned())
+    Ok(
+        "xcr-claims.check consistent_accepted empty_refused contradictory_refused layers_both_ways"
+            .to_owned(),
+    )
 }
 
 fn ledger_proof(proof: &str, path: &str) -> String {
@@ -486,7 +509,10 @@ fn report_lines() -> Result<String, String> {
     if !report.contains("**Not ready:**") {
         return Err("xcr-claims.report a blocked launch was ready".to_owned());
     }
-    let ready = LEDGER.replace("## CLAIM-SAFE-01: Fees stay in the pool\n- status: planned\n- launch: required\n", "## CLAIM-SAFE-01: Fees stay in the pool\n- status: planned\n- launch: not required\n");
+    let ready = LEDGER.replace(
+        "## CLAIM-SAFE-01: Fees stay in the pool\n- status: planned\n- launch: required\n",
+        "## CLAIM-SAFE-01: Fees stay in the pool\n- status: planned\n- launch: not required\n",
+    );
     let ready = parse_ledger(&ready).map_err(|p| format!("xcr-claims.report {p:?}"))?;
     if !launch_blockers(&ready).is_empty() || !readiness_report(&ready).contains("**Ready:**") {
         return Err("xcr-claims.report a launch with nothing required was blocked".to_owned());
@@ -506,10 +532,7 @@ fn hold(tag: &str, ledger: &str, test_path: &str, test_body: &str) -> Result<Vec
 }
 
 fn checked(tag: &str, files: &[(&str, &str)]) -> Result<Vec<String>, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr-claims-probe-{tag}-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xcr-claims-probe-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("xcr-claims.check temp {tag}: {e}"))?;
     let result = write_and_check(&dir, tag, files);
@@ -530,10 +553,7 @@ fn write_and_check(dir: &Path, tag: &str, files: &[(&str, &str)]) -> Result<Vec<
 }
 
 fn missing_ledger() -> Result<Vec<String>, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr-claims-probe-missing-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xcr-claims-probe-missing-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("xcr-claims.check temp missing: {e}"))?;
     let problems = check(&dir);

@@ -52,10 +52,8 @@ fn hybrid_hex(tag: u8) -> String {
 
 /// Runs every module decision and returns one stable line per module.
 pub fn release_probe() -> Result<Vec<String>, String> {
-    let path = std::env::temp_dir().join(format!(
-        "xcr-wallet-release-probe-{}",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("xcr-wallet-release-probe-{}", std::process::id()));
     std::fs::create_dir_all(&path).map_err(|e| format!("release_probe temp_dir {e}"))?;
     let _scratch = Scratch(path.clone());
     let wallet_path = path.join("probe.xcr");
@@ -120,8 +118,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 
 fn backup(dir: &Path) -> Result<String, String> {
     let src = crate::wallet_file::WalletFile::new(dir.join("backup-src.xcr"));
-    crate::wallet_file::save_wallet_seed(&src, &SEED)
-        .map_err(|e| format!("backup save {e}"))?;
+    crate::wallet_file::save_wallet_seed(&src, &SEED).map_err(|e| format!("backup save {e}"))?;
     let shares = crate::backup::cli_split_shamir_backup(&src, 2, 2, [3; 32])
         .map_err(|e| format!("backup accept_split {e}"))?;
     if shares.len() != 2 {
@@ -139,16 +136,9 @@ fn bitcoin_swaps() -> Result<String, String> {
         return fail("bitcoin_swaps", "refuse_invoice");
     }
     let hash = Hash32::from_bytes([3; 32]);
-    let encoded = xcr_sdk::Bolt11Invoice::encode_with_sig(
-        "lnbc",
-        Some(1_000),
-        1,
-        &hash,
-        "hi",
-        60,
-        &[1; 65],
-    )
-    .map_err(|_| "bitcoin_swaps accept_encode".to_string())?;
+    let encoded =
+        xcr_sdk::Bolt11Invoice::encode_with_sig("lnbc", Some(1_000), 1, &hash, "hi", 60, &[1; 65])
+            .map_err(|_| "bitcoin_swaps accept_encode".to_string())?;
     if crate::bitcoin_swaps::cli_decode_bolt11(&encoded).is_err() {
         return fail("bitcoin_swaps", "accept_invoice");
     }
@@ -193,8 +183,12 @@ fn cash_links() -> Result<String, String> {
 }
 
 fn co_pilot(dir: &Path) -> Result<String, String> {
-    let off = crate::co_pilot::shield_decision(&SEED, &crate::co_pilot::ShieldTo::text("ada"), Amount::from_bits(1))
-        .map_err(|e| format!("co_pilot accept_off {e}"))?;
+    let off = crate::co_pilot::shield_decision(
+        &SEED,
+        &crate::co_pilot::ShieldTo::text("ada"),
+        Amount::from_bits(1),
+    )
+    .map_err(|e| format!("co_pilot accept_off {e}"))?;
     if !matches!(off, xcr_sdk::ShieldDecision::Instant(_)) {
         return fail("co_pilot", "accept_shield_off");
     }
@@ -272,11 +266,8 @@ fn deeds_and_polls() -> String {
 
 fn deposit_filter() -> Result<String, String> {
     let marker = xcr_types::DEPOSIT_FILTER_REFUSAL;
-    let explained = crate::deposit_filter::explain_refusal(
-        &format!("stopped {marker}"),
-        "ada",
-        None,
-    );
+    let explained =
+        crate::deposit_filter::explain_refusal(&format!("stopped {marker}"), "ada", None);
     if explained.is_none() {
         return fail("deposit_filter", "accept_explain");
     }
@@ -334,7 +325,11 @@ fn estate_seal() -> Result<String, String> {
     };
     let cards = xcr_sdk::split_estate_kit(&kit, 2, 2, &[5; 32])
         .map_err(|_| "estate_seal split".to_string())?;
-    let text = cards.iter().map(|c| c.to_text()).collect::<Vec<_>>().join(",");
+    let text = cards
+        .iter()
+        .map(|c| c.to_text())
+        .collect::<Vec<_>>()
+        .join(",");
     if crate::estate_seal::read_estate_cards_argument(&text).is_err() {
         return fail("estate_seal", "accept_cards");
     }
@@ -438,23 +433,14 @@ fn helpers() -> Result<String, String> {
 
 fn invoices_and_vouchers(dir: &Path) -> Result<String, String> {
     let wallet = crate::wallet_file::WalletFile::new(dir.join("voucher-unused.xcr"));
-    if crate::vouchers::cli_claim_bearer_voucher(
-        &wallet,
-        "not-a-voucher",
-        SEED,
-        nowhere(),
-    )
-    .is_ok()
+    if crate::vouchers::cli_claim_bearer_voucher(&wallet, "not-a-voucher", SEED, nowhere()).is_ok()
     {
         return fail("invoices_and_vouchers", "refuse_voucher");
     }
     if wallet.path().exists() {
         return fail("invoices_and_vouchers", "refuse_wrote_wallet");
     }
-    Ok(skipped(
-        "invoices_and_vouchers",
-        "bad_voucher_refused",
-    ))
+    Ok(skipped("invoices_and_vouchers", "bad_voucher_refused"))
 }
 
 fn key_change() -> String {
@@ -462,24 +448,15 @@ fn key_change() -> String {
 }
 
 fn lanes_and_bundles(wallet: &crate::wallet_file::WalletFile) -> Result<String, String> {
-    if crate::bundles::cli_execute_bundle(
-        wallet,
-        "nope",
-        Amount::from_bits(1),
-        [1; 16],
-        nowhere(),
-    )
-    .is_ok()
+    if crate::bundles::cli_execute_bundle(wallet, "nope", Amount::from_bits(1), [1; 16], nowhere())
+        .is_ok()
     {
         return fail("lanes_and_bundles", "refuse_op");
     }
     if crate::lanes::cli_lane_advance(wallet, 0, 1, nowhere()).is_ok() {
         return fail("lanes_and_bundles", "refuse_lane");
     }
-    Ok(skipped(
-        "lanes_and_bundles",
-        "unrecognized_op_refused",
-    ))
+    Ok(skipped("lanes_and_bundles", "unrecognized_op_refused"))
 }
 
 fn merchant() -> Result<String, String> {
@@ -490,7 +467,8 @@ fn merchant() -> Result<String, String> {
         return fail("merchant", "refuse_empty");
     }
     let id = "ef".repeat(32);
-    if crate::merchant::parse_receipt_id(&id).is_none() || crate::merchant::parse_receipt_id("no").is_some()
+    if crate::merchant::parse_receipt_id(&id).is_none()
+        || crate::merchant::parse_receipt_id("no").is_some()
     {
         return fail("merchant", "receipt_id");
     }
@@ -540,7 +518,8 @@ fn names() -> Result<String, String> {
 }
 
 fn node_rpc(wallet: &crate::wallet_file::WalletFile) -> Result<String, String> {
-    let missing = crate::wallet_file::WalletFile::new(wallet.path().with_file_name("missing-history.xcr"));
+    let missing =
+        crate::wallet_file::WalletFile::new(wallet.path().with_file_name("missing-history.xcr"));
     if crate::node_rpc::cli_tax_export(&missing, None).is_ok() {
         return fail("node_rpc", "refuse_missing_wallet");
     }
@@ -606,10 +585,7 @@ fn payouts(wallet: &crate::wallet_file::WalletFile) -> Result<String, String> {
 }
 
 fn pools_and_prices() -> String {
-    skipped(
-        "pools_and_prices",
-        "node_address_is_refused_by_transfers",
-    )
+    skipped("pools_and_prices", "node_address_is_refused_by_transfers")
 }
 
 fn pq_wallet() -> Result<String, String> {
@@ -638,13 +614,21 @@ fn presigned_and_restricted() -> Result<String, String> {
 
 fn private_default() -> Result<String, String> {
     let private = "address/shielded:probe";
-    if crate::private_default::route_payment(private, crate::private_default::PayChoice::Default, true)
-        .is_err()
+    if crate::private_default::route_payment(
+        private,
+        crate::private_default::PayChoice::Default,
+        true,
+    )
+    .is_err()
     {
         return fail("private_default", "accept_private");
     }
-    if crate::private_default::route_payment(private, crate::private_default::PayChoice::Public, true)
-        .is_ok()
+    if crate::private_default::route_payment(
+        private,
+        crate::private_default::PayChoice::Public,
+        true,
+    )
+    .is_ok()
     {
         return fail("private_default", "refuse_public_choice");
     }
@@ -679,15 +663,7 @@ fn script_vaults(wallet: &crate::wallet_file::WalletFile) -> Result<String, Stri
     if crate::script_vaults::cli_build_inheritance_script(wallet, &heir, 1).is_err() {
         return fail("script_vaults_and_tokens", "accept_script");
     }
-    if crate::tokens::cli_issue_token_with_seed(
-        &SEED,
-        "!!!",
-        1,
-        [1; 16],
-        nowhere(),
-    )
-    .is_ok()
-    {
+    if crate::tokens::cli_issue_token_with_seed(&SEED, "!!!", 1, [1; 16], nowhere()).is_ok() {
         return fail("script_vaults_and_tokens", "refuse_ticker");
     }
     Ok(row(
@@ -713,8 +689,8 @@ fn stealth(dir: &Path) -> Result<String, String> {
     let wallet = crate::wallet_file::WalletFile::new(dir.join("stealth.xcr"));
     crate::wallet_file::save_wallet_seed(&wallet, &SEED)
         .map_err(|e| format!("stealth save {e}"))?;
-    let (addr, uri) = crate::stealth::cli_stealth_address(&wallet)
-        .map_err(|e| format!("stealth accept {e}"))?;
+    let (addr, uri) =
+        crate::stealth::cli_stealth_address(&wallet).map_err(|e| format!("stealth accept {e}"))?;
     if uri.is_empty() || addr == Address::from_bytes([0; 32]) {
         return fail("stealth", "accept_address");
     }
@@ -833,8 +809,10 @@ fn wallet_safety() -> Result<String, String> {
     )
     .map_err(|_| "wallet_safety accept_envelope".to_string())?;
     view.send_envelope = Some("rent".into());
-    let under = crate::wallet_safety::review_notes(&view, &payable(), Amount::from_bits(100), false);
-    let over = crate::wallet_safety::review_notes(&view, &payable(), Amount::from_bits(1_001), false);
+    let under =
+        crate::wallet_safety::review_notes(&view, &payable(), Amount::from_bits(100), false);
+    let over =
+        crate::wallet_safety::review_notes(&view, &payable(), Amount::from_bits(1_001), false);
     let under_over = under.warnings.iter().any(|w| w.contains("over"));
     let over_over = over.warnings.iter().any(|w| w.contains("over"));
     if under_over || !over_over {

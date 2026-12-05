@@ -35,18 +35,16 @@
 use super::*;
 use std::env;
 use std::fs;
+use xcr_contracts::bundles::sign_bundle;
+use xcr_contracts::deeds::sign_deed_issue;
+use xcr_contracts::deposit_filter::sign_deposit_filter;
 use xcr_contracts::endorsements::{
     compute_claim_commitment, sign_endorsement_issue, sign_endorsement_revoke,
 };
-use xcr_contracts::deeds::sign_deed_issue;
-use xcr_contracts::bundles::sign_bundle;
 use xcr_contracts::lanes::sign_parallel_lane_pay;
 use xcr_contracts::onchain_names::sign_handle_register;
 use xcr_contracts::order_book::{sign_converting_payment, sign_token_fee_transfer};
-use xcr_contracts::deposit_filter::sign_deposit_filter;
-use xcr_contracts::polls::{
-    sign_poll_create, sign_poll_delegate, sign_poll_vote,
-};
+use xcr_contracts::polls::{sign_poll_create, sign_poll_delegate, sign_poll_vote};
 use xcr_contracts::tokens::TokenIssue;
 use xcr_crypto::domain_hash;
 use xcr_types::PocketState;
@@ -725,18 +723,17 @@ fn lane_pay_v2(
 ) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let recipient = lane_addr(&LANE_BOB_SEED);
-    let (sender, sender_pubkey, tx_id, sig65) =
-        xcr_contracts::lanes::sign_parallel_lane_pay_v2(
-            &crate::test_chain(),
-            &LANE_ALICE_SEED,
-            &recipient,
-            lane_id,
-            lane_seq,
-            amount,
-            fee,
-            not_before_unix,
-        )
-        .unwrap();
+    let (sender, sender_pubkey, tx_id, sig65) = xcr_contracts::lanes::sign_parallel_lane_pay_v2(
+        &crate::test_chain(),
+        &LANE_ALICE_SEED,
+        &recipient,
+        lane_id,
+        lane_seq,
+        amount,
+        fee,
+        not_before_unix,
+    )
+    .unwrap();
     NodeRpcRequest::ParallelLanePayV2 {
         tx_id,
         sender,
@@ -754,14 +751,8 @@ fn lane_pay_v2(
 fn lane_advance(seed: &[u8; 32], lane_id: u32, new_seq: u64) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let (sender, sender_pubkey, tx_id, sig65) =
-        xcr_contracts::lanes::sign_lane_advance(
-            &crate::test_chain(),
-            seed,
-            lane_id,
-            new_seq,
-            fee,
-        )
-        .unwrap();
+        xcr_contracts::lanes::sign_lane_advance(&crate::test_chain(), seed, lane_id, new_seq, fee)
+            .unwrap();
     NodeRpcRequest::LaneAdvance {
         tx_id,
         sender,
@@ -1094,15 +1085,14 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     for not_forward in [1, 2, 3] {
         // A fee of one bit more, so the request to stay at 3 is not the one that already ran.
         let more = Amount::from_bits(fee.bits() + 1);
-        let (sender, sender_pubkey, tx_id, sig65) =
-            xcr_contracts::lanes::sign_lane_advance(
-                &crate::test_chain(),
-                &LANE_ALICE_SEED,
-                7,
-                not_forward,
-                more,
-            )
-            .unwrap();
+        let (sender, sender_pubkey, tx_id, sig65) = xcr_contracts::lanes::sign_lane_advance(
+            &crate::test_chain(),
+            &LANE_ALICE_SEED,
+            7,
+            not_forward,
+            more,
+        )
+        .unwrap();
         let back = NodeRpcRequest::LaneAdvance {
             tx_id,
             sender,
@@ -1123,22 +1113,16 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
         &mut ledger,
         &mut fees,
         &{
-            let (sender, sender_pubkey, _, _) =
-                xcr_contracts::lanes::sign_lane_advance(
-                    &crate::test_chain(),
-                    &LANE_ALICE_SEED,
-                    7,
-                    9,
-                    fee,
-                )
-                .unwrap();
-            let tx_id = xcr_contracts::lanes::lane_advance_digest(
+            let (sender, sender_pubkey, _, _) = xcr_contracts::lanes::sign_lane_advance(
                 &crate::test_chain(),
-                &sender,
-                0,
+                &LANE_ALICE_SEED,
+                7,
                 9,
                 fee,
-            );
+            )
+            .unwrap();
+            let tx_id =
+                xcr_contracts::lanes::lane_advance_digest(&crate::test_chain(), &sender, 0, 9, fee);
             let mut kp = xcr_contracts::keys::pocket_keypair(&LANE_ALICE_SEED);
             NodeRpcRequest::LaneAdvance {
                 tx_id,

@@ -39,12 +39,12 @@
 use std::collections::BTreeMap;
 
 use xcr_consensus::{KeyRotationRules, NetworkProfile, ProtocolRules, RuleSchedule};
+use xcr_contracts::deposit_filter::deposit_filter_digest;
 use xcr_contracts::key_rotation::{
     KeyRecord, escape_keypair, key_record_commitment, sign_escape_root_register, sign_key_rotation,
     sign_key_rotation_with_escape,
 };
 use xcr_contracts::keys::{pocket_keypair, sign_self_contained};
-use xcr_contracts::deposit_filter::deposit_filter_digest;
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_net_link::{EscapeKeyRegistrationWire, KeyRotationWire, NodeRpcRequest, NodeRpcResponse};
 use xcr_storage::{PersistentLedger, StoredLegacyState, StoredOnchainHandle, WalRecord};
@@ -236,7 +236,10 @@ fn every_network_refuses_key_rotation_until_a_signalled_upgrade_switches_it_on()
                 assert!(!accepted && !mutated, "{network:?}: {message}");
                 assert_eq!(
                     message,
-                    format!("rejected: {}", xcr_request_handlers::key_rotation::NOT_ACTIVE)
+                    format!(
+                        "rejected: {}",
+                        xcr_request_handlers::key_rotation::NOT_ACTIVE
+                    )
                 );
             }
             assert_eq!(node.ledger.state_merkle_root(), root, "{network:?}");

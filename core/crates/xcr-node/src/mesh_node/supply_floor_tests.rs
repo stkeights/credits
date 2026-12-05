@@ -282,10 +282,11 @@ struct Charge {
 /// node's contract router under `rules`, and reports what each charge burned and left for the
 /// seal. Money is conserved at every step.
 fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
+    use xcr_contracts::legacy::legacy_set_policy_digest;
     use xcr_contracts::vault::{
-    DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_vault_owner, vault_deposit_digest, vault_queue_withdrawal_digest,
-};
-use xcr_contracts::legacy::legacy_set_policy_digest;
+        DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_vault_owner, vault_deposit_digest,
+        vault_queue_withdrawal_digest,
+    };
     use xcr_net_link::{LegacySetPolicyWire, VaultDepositWire, VaultQueueWire};
 
     let chain = crate::test_chain();
@@ -469,22 +470,26 @@ fn no_handler_splits_a_fee_outside_charge_split() {
             }
         }
     }
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let node_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let handlers = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../xcr-immutable/crates/contracts/xcr-request-handlers/src");
     let mut found = Vec::new();
-    scan(&crates.join("xcr-node/src"), &mut found);
-    scan(&crates.join("xcr-request-handlers/src"), &mut found);
+    scan(&node_src, &mut found);
+    scan(&handlers, &mut found);
     // `lib.rs` is the one allowed call. Compare the path with one slash direction:
     // `read_dir` on Windows keeps a `/` from the joined prefix and a `\` after it.
     found.retain(|f| {
         let path = f.rsplit_once(':').map(|(p, _)| p).unwrap_or(f.as_str());
-        !path.replace('\\', "/").ends_with("xcr-request-handlers/src/lib.rs")
+        !path
+            .replace('\\', "/")
+            .ends_with("xcr-request-handlers/src/lib.rs")
     });
     assert!(
         found.is_empty(),
         "fees split outside charge_split: {found:?}"
     );
     assert!(
-        fs::read_to_string(crates.join("xcr-request-handlers/src/lib.rs"))
+        fs::read_to_string(handlers.join("lib.rs"))
             .unwrap()
             .contains("FeeSplit::compute(fee)"),
         "the one rule is still in xcr-request-handlers"

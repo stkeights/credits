@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Endorsements: an issuer's signed claim, with only a commitment on-chain.
 
 use std::io;

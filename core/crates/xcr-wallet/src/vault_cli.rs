@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! On-chain safety vaults and the Bitcoin header-chain genesis proof.
 
 use std::io;
@@ -370,7 +369,6 @@ pub fn unlock_genesis_with_headers_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     #[test]
     fn genesis_header_chain_input_is_bounded_and_the_old_header_pair_is_refused() {

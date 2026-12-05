@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Presigned transfers prepared, signed offline and broadcast later.
 
 use crate::wallet_file::WalletFile;

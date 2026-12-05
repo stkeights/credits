@@ -8,9 +8,9 @@ repository.workspace = true
 description = "The link a node opens and keeps: the UDP session, peer discovery, and the wallet's request caller."
 
 [dependencies]
-xcr-types = { path = "../xcr-types" }
-xcr-crypto = { path = "../xcr-crypto" }
-xcr-net-protocol = { path = "../xcr-net-protocol" }
+xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
+xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
+xcr-net-protocol = { path = "../../../xcr-immutable/crates/messages/xcr-net-protocol" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 socket2 = "0.6"
 

@@ -93,10 +93,8 @@ use xcr_crypto::{
 };
 use xcr_types::{Address, Amount, Hash32};
 
-use crate::vault::{
-    sign_vault_owner, vault_emergency_cancel_digest, verify_owner_sig,
-};
 use crate::text_parts::{b64url_decode, b64url_encode};
+use crate::vault::{sign_vault_owner, vault_emergency_cancel_digest, verify_owner_sig};
 
 /// Bytes of an SOS message before base64.
 pub const SOS_MESSAGE_BYTES: usize = 48;

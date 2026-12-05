@@ -120,8 +120,7 @@ fn run(
 ) -> (bool, bool, String) {
     let mut fees = 0i64;
     let (resp, mutated) =
-        execute_exchange_rpc_at(&crate::test_chain(), req, ledger, &mut fees, rules, now)
-            .unwrap();
+        execute_exchange_rpc_at(&crate::test_chain(), req, ledger, &mut fees, rules, now).unwrap();
     let NodeRpcResponse::ContractReceipt {
         accepted, message, ..
     } = resp

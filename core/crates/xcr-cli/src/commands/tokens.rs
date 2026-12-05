@@ -32,11 +32,11 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Token and group-pledge commands.
 
 use xcr_cli::{
-    cli_create_group_pledge, cli_finalize_group_pledge, cli_issue_token, cli_join_group_pledge, cli_list_tokens, cli_send_token,
+    cli_create_group_pledge, cli_finalize_group_pledge, cli_issue_token, cli_join_group_pledge,
+    cli_list_tokens, cli_send_token,
 };
 use xcr_crypto::domain_hash;
 use xcr_net_link::NodeRpcResponse;

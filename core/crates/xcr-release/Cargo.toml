@@ -8,9 +8,9 @@ repository.workspace = true
 description = "Release manifests for Credits (XCR) nodes and apps: who may sign a release, and how a download is checked."
 
 [dependencies]
-xcr-types = { path = "../xcr-types" }
-xcr-crypto = { path = "../xcr-crypto" }
-xcr-codec = { path = "../xcr-codec" }
+xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
+xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
+xcr-codec = { path = "../../../xcr-immutable/crates/messages/xcr-codec" }
 
 [lints]
 workspace = true

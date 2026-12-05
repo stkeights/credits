@@ -142,8 +142,12 @@ fn execute_contract_rpc_unchecked(
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     let ctx = HandlerCtx { now_unix };
-    if let Some(outcome) = xcr_request_handlers::execute(chain, req, ledger, &xcr_request_handlers::Ctx::new(rules, now_unix))
-    {
+    if let Some(outcome) = xcr_request_handlers::execute(
+        chain,
+        req,
+        ledger,
+        &xcr_request_handlers::Ctx::new(rules, now_unix),
+    ) {
         return write_outcome(ledger, unsettled_fee_bits, outcome);
     }
     match req {

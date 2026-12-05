@@ -35,7 +35,10 @@
 use super::*;
 
 fn temp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("xcr-headless-node-keys-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "xcr-headless-node-keys-{tag}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
@@ -129,11 +132,7 @@ fn a_data_folder_from_another_network_or_run_is_refused() {
 #[test]
 fn an_old_node_wallet_is_refused_on_mainnet_only() {
     let dir = temp("miner");
-    fs::write(
-        dir.join("node.wallet"),
-        file(WALLET_FILE_MAGIC, [42u8; 32]),
-    )
-    .unwrap();
+    fs::write(dir.join("node.wallet"), file(WALLET_FILE_MAGIC, [42u8; 32])).unwrap();
     let err = load_or_create_node_wallet_pubkey(&dir, NetworkProfile::Mainnet).unwrap_err();
     assert!(err.to_string().contains("earlier build"), "{err}");
     assert!(load_or_create_node_wallet_pubkey(&dir, NetworkProfile::TestnetBeta).is_ok());
@@ -188,8 +187,7 @@ fn key_files_from_a_newer_version_are_refused_and_left_as_they_are() {
     for magic in [*b"XCRSEED2", *b"XCRENC07"] {
         let newer = file(magic, [42u8; 32]);
         fs::write(dir.join("node.wallet"), &newer).unwrap();
-        let err =
-            load_or_create_node_wallet_pubkey(&dir, NetworkProfile::TestnetBeta).unwrap_err();
+        let err = load_or_create_node_wallet_pubkey(&dir, NetworkProfile::TestnetBeta).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
         assert!(err.to_string().contains("upgrade"), "{err}");
         assert_eq!(fs::read(dir.join("node.wallet")).unwrap(), newer);

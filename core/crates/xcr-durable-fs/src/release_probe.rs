@@ -145,11 +145,13 @@ fn replaced(dir: &Path) -> Result<(), String> {
 
     let kept = dir.join("keep.bin");
     fs::write(&kept, b"keep").map_err(|e| io_fail("writing a file to keep", e))?;
-    fs::create_dir(sibling_tmp_path(&kept)).map_err(|e| io_fail("blocking the temporary name", e))?;
+    fs::create_dir(sibling_tmp_path(&kept))
+        .map_err(|e| io_fail("blocking the temporary name", e))?;
     if replace_file_durably(&kept, b"new").is_ok() {
         return fail("replace succeeded when its temporary name was a folder");
     }
-    if fs::read(&kept).map_err(|e| io_fail("reading a file that should have been kept", e))? != b"keep"
+    if fs::read(&kept).map_err(|e| io_fail("reading a file that should have been kept", e))?
+        != b"keep"
     {
         return fail("a failed temporary write changed the old file");
     }

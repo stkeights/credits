@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Multi-recipient payouts and split-bill invoices.
 
 use crate::wallet_file::WalletFile;

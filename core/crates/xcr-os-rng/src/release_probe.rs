@@ -78,7 +78,9 @@ fn wipes() -> Result<(), String> {
     let leftover = spare.spare_capacity_mut();
     // SAFETY: `wipe_vec` writes every byte of the capacity before it clears the length, so the
     // spare capacity is initialised.
-    let dirty = leftover.iter().any(|byte| unsafe { byte.assume_init() } != 0);
+    let dirty = leftover
+        .iter()
+        .any(|byte| unsafe { byte.assume_init() } != 0);
     if dirty {
         return fail("wipe_vec left spare capacity readable");
     }

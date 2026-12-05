@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Payment-lane commands.
 
 use xcr_cli::cli_parallel_lane_pay;
@@ -86,4 +85,3 @@ pub(crate) fn cmd_lane_pay(opts: &CliOpts) {
 
 mod advance;
 pub(crate) use advance::cmd_lane_advance;
-

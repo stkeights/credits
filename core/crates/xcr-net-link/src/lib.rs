@@ -55,7 +55,7 @@ mod release_probe;
 pub use release_probe::release_probe;
 // The hostile-input kit lives with the message formats in xcr-net-protocol; its tests and these share it.
 #[cfg(test)]
-#[path = "../../xcr-net-protocol/src/wire_test_kit.rs"]
+#[path = "../../../../xcr-immutable/crates/messages/xcr-net-protocol/src/wire_test_kit.rs"]
 #[allow(dead_code)] // xcr-net-link uses part of the kit; xcr-net-protocol uses the rest.
 mod wire_test_kit;
 
@@ -104,15 +104,18 @@ pub use rpc_family_guardian::{
     LimitedKeySpendWire, MAX_FAMILY_POCKET_SPENDS,
 };
 pub use rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
+pub use rpc_legacy::{
+    FinalizedLegacyEntryWire, HeartbeatPingWire, LegacyCancelClaimWire, LegacyOwnerStatusWire,
+    LegacySetPolicyWire, LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE,
+    MAX_FINALIZED_LEGACY_PAGE_BYTES,
+};
 pub use rpc_node_update::{
     MAX_RELEASE_CHUNK_WIRE_BYTES, MAX_RELEASE_MANIFEST_WIRE_BYTES, MAX_RELEASE_MERKLE_PROOF_LEN,
     NodeUpdateStatusWire, SeedNodeReleaseChunkWire,
 };
-pub use rpc_legacy::{
-    FinalizedLegacyEntryWire, HeartbeatPingWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire, LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, MAX_FINALIZED_LEGACY_PAGE_BYTES,
-};
 pub use rpc_vault::{
-    MAX_VAULT_OR_LEGACY_SIG_BYTES, MAX_VAULT_PENDING_WIRE, VaultCancelWire, VaultDepositWire, VaultInfoWire, VaultQueueWire,
+    MAX_VAULT_OR_LEGACY_SIG_BYTES, MAX_VAULT_PENDING_WIRE, VaultCancelWire, VaultDepositWire,
+    VaultInfoWire, VaultQueueWire,
 };
 pub use serverless_bootstrap::{
     HolePunchPlan, HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC,

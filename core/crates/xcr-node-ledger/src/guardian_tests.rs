@@ -120,8 +120,10 @@ fn a_restored_wallet_registers_a_fresh_guardian_key_and_a_stolen_guardian_key_ca
     let thief_key = DeviceGuardianKey::create(&[0x99; 32], &owner, 2);
     let start = now + GUARDIAN_ROTATION_DELAY_SECS;
     let tx_id = guardian_register_digest(&crate::test_chain(), &owner, 2, &thief_key.root, start);
-    let leaves =
-        std::env::temp_dir().join(format!("xcr-headless-node-guardian-leaves-{}", std::process::id()));
+    let leaves = std::env::temp_dir().join(format!(
+        "xcr-headless-node-guardian-leaves-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&leaves);
     let mut store = xcr_sdk::FileLeafStore::open(&leaves).unwrap();
     store.register_new_key(&first.root).unwrap();
@@ -176,4 +178,3 @@ fn a_restored_wallet_registers_a_fresh_guardian_key_and_a_stolen_guardian_key_ca
     assert_eq!(peer.state_merkle_root(), ledger.state_merkle_root());
     let _ = std::fs::remove_dir_all(&leaves);
 }
-

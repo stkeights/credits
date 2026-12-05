@@ -49,12 +49,11 @@ use crate::StealthAnnouncement;
 
 #[cfg(test)]
 use xcr_contracts::vault::{
-    DEFAULT_SAFETY_VAULT_TIMELOCK_MS, vault_deposit_digest, vault_emergency_cancel_digest, vault_queue_withdrawal_digest,
+    DEFAULT_SAFETY_VAULT_TIMELOCK_MS, vault_deposit_digest, vault_emergency_cancel_digest,
+    vault_queue_withdrawal_digest,
 };
 #[cfg(test)]
-use xcr_net_link::{
-    VaultCancelWire, VaultDepositWire, VaultQueueWire,
-};
+use xcr_net_link::{VaultCancelWire, VaultDepositWire, VaultQueueWire};
 
 pub use crate::btc_genesis_fetch::*;
 pub use xcr_request_handlers::vault::{
@@ -100,7 +99,11 @@ pub fn execute_vault_rpc(
     crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         let ctx = xcr_request_handlers::Ctx::new(rules, now_unix);
         let Some(outcome) = xcr_request_handlers::legacy_policy::execute_at_epoch(
-            chain, req, ledger, &ctx, active_epoch,
+            chain,
+            req,
+            ledger,
+            &ctx,
+            active_epoch,
         ) else {
             return Ok(None);
         };

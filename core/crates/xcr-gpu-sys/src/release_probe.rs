@@ -10,7 +10,9 @@ use crate::worker::{
     BatchSearch, MAX_DEVICE_NAME_BYTES, MAX_FRAME_BYTES, PROTOCOL_VERSION, SearchRequest,
     WORKER_COMMAND, WorkerMessage, read_message, serve, write_message,
 };
-use crate::{MAX_OPENCL_BATCH_THREADS, OPENCL_ZK_FOLD_KERNEL_SRC, clamp_work_sizes, unpack_opencl_winner};
+use crate::{
+    MAX_OPENCL_BATCH_THREADS, OPENCL_ZK_FOLD_KERNEL_SRC, clamp_work_sizes, unpack_opencl_winner,
+};
 
 /// The GPU bridge's pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {
@@ -25,11 +27,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 }
 
 fn decision(name: &str, holds: bool) -> Result<(), String> {
-    if holds {
-        Ok(())
-    } else {
-        Err(name.to_owned())
-    }
+    if holds { Ok(()) } else { Err(name.to_owned()) }
 }
 
 fn component_and_sizes() -> Result<(), String> {
@@ -190,8 +188,10 @@ fn protocol() -> Result<(), String> {
         version: 1,
         device_name: wide,
     };
-    let WorkerMessage::Ready { device_name, .. } = WorkerMessage::decode(&ready.encode())
-        .map_err(|_| "xcr-gpu-sys.worker a name cut on a character boundary was refused".to_owned())?
+    let WorkerMessage::Ready { device_name, .. } =
+        WorkerMessage::decode(&ready.encode()).map_err(|_| {
+            "xcr-gpu-sys.worker a name cut on a character boundary was refused".to_owned()
+        })?
     else {
         return Err("xcr-gpu-sys.worker a ready message decoded as something else".to_owned());
     };
@@ -289,8 +289,7 @@ impl BatchSearch for StandIn {
 
 fn worker_without_a_device() -> Result<(), String> {
     let mut output = Vec::new();
-    serve(None, &mut &[][..], &mut output)
-        .map_err(|e| format!("xcr-gpu-sys.worker serve: {e}"))?;
+    serve(None, &mut &[][..], &mut output).map_err(|e| format!("xcr-gpu-sys.worker serve: {e}"))?;
     let announced = read_message(&mut output.as_slice())
         .map_err(|e| format!("xcr-gpu-sys.worker serve: {e}"))?
         .ok_or("xcr-gpu-sys.worker a worker with no device said nothing")?;

@@ -242,7 +242,6 @@ pub fn split_allowlist(text: &str) -> Vec<String> {
         .collect()
 }
 
-
 /// Sets this wallet's deposit filter from the command line and the apps.
 pub fn cli_set_deposit_filter(
     wallet_path: &WalletFile,

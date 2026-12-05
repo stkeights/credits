@@ -283,11 +283,8 @@ pub(crate) fn cmd_endorse_verify(opts: &CliOpts) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    match xcr_cli::endorsements::check_endorsement_proof_text(
-        &opts.proof_arg,
-        now,
-        opts.node_addr,
-    ) {
+    match xcr_cli::endorsements::check_endorsement_proof_text(&opts.proof_arg, now, opts.node_addr)
+    {
         Ok(Ok(c)) => {
             println!("Endorsement : [{}] {}", c.endorsement.schema, c.claim);
             println!(

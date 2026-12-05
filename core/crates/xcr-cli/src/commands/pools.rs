@@ -32,13 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Liquidity-pool commands.
 
-use xcr_cli::{
-    cli_best_price_swap, cli_get_pools_and_prices,
-    cli_pool_liquidity,
-};
+use xcr_cli::{cli_best_price_swap, cli_get_pools_and_prices, cli_pool_liquidity};
 use xcr_crypto::domain_hash;
 use xcr_net_link::NodeRpcResponse;
 use xcr_types::Amount;

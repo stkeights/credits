@@ -52,7 +52,9 @@
 
 use super::*;
 use xcr_consensus::HandoverCertificate;
-use xcr_net_operator::seal_chain::{ChainTip, SealLink, SealProof, checkpoint_interval, is_checkpoint};
+use xcr_net_operator::seal_chain::{
+    ChainTip, SealLink, SealProof, checkpoint_interval, is_checkpoint,
+};
 
 /// The file holding the chain of applied seals.
 pub(super) const SEAL_CHAIN_FILE: &str = "seal_chain.bin";

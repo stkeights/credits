@@ -56,13 +56,13 @@ use xcr_cli::estate_seal::{
     EstateStage, claim_estate_seal, fetch_estate_stage, open_estate_seal,
     read_estate_cards_argument, write_estate_card_files,
 };
-use xcr_cli::pq_wallet::{cli_pool_scan, cli_pool_shield, cli_pool_unshield, scan_pool};
 use xcr_cli::legacy_cli::{
     LegacyRecipientSpec, build_legacy_policy_from_specs, cancel_legacy_claim_with_seed,
     export_executor_card, fetch_legacy_owner_status_with_seed,
     scan_and_optionally_claim_finalized_legacies_with_seed, set_legacy_policy_with_seed,
     sweep_legacy_pool,
 };
+use xcr_cli::pq_wallet::{cli_pool_scan, cli_pool_shield, cli_pool_unshield, scan_pool};
 use xcr_cli::{
     cli_get_balance, cli_get_status, cli_init_wallet, cli_shutdown_daemon, cli_stealth_address,
     load_wallet_seed, set_cli_network,

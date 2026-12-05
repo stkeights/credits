@@ -77,7 +77,12 @@ pub fn execute_cancellable_send_rpc(
         | NodeRpcRequest::CancelCancellableSend { .. }
         | NodeRpcRequest::RegisterCopilot { .. }
         | NodeRpcRequest::CopilotCancelSend { .. } => {
-            match xcr_request_handlers::execute(chain, req, ledger, &xcr_request_handlers::Ctx::new(rules, now_unix)) {
+            match xcr_request_handlers::execute(
+                chain,
+                req,
+                ledger,
+                &xcr_request_handlers::Ctx::new(rules, now_unix),
+            ) {
                 Some(outcome) => {
                     crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
                 }

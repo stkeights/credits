@@ -90,13 +90,19 @@ OUT="$(cd "$OUT" && pwd)"
 # The image is named after the Dockerfile's hash, so a changed environment is never confused
 # with an old one.
 IMAGE="xcr-core-repro:$(sha256sum "$ROOT/contrib/repro/Dockerfile" | cut -c1-16)"
+RULES="$(dirname "$ROOT")/xcr-immutable"
+if [ ! -f "$RULES/Cargo.toml" ]; then
+    echo "error: check out https://github.com/xcr-org/xcr-immutable next to xcr-core" >&2
+    exit 1
+fi
+
 echo "==> Preparing the build environment ($IMAGE)"
 "$ENGINE" build -t "$IMAGE" -f "$ROOT/contrib/repro/Dockerfile" "$ROOT/contrib/repro"
 
 echo "==> Building $REF"
 "$ENGINE" run --rm --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e XCR_REF="$REF" -e XCR_TARGETS="${XCR_TARGETS:-}" -e XCR_JOBS="${XCR_JOBS:-}" \
-    -v "$ROOT:/xcr:ro" -v "$OUT:/out" \
+    -v "$ROOT:/xcr:ro" -v "$(dirname "$ROOT")/xcr-immutable:/xcr-immutable:ro" -v "$OUT:/out" \
     "$IMAGE" sh /xcr/contrib/repro/build-inside.sh
 
 echo "==> $OUT/dist/SHA256SUMS"

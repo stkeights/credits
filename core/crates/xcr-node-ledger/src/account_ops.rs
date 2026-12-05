@@ -74,7 +74,8 @@ pub fn execute_account_rpc(
         NodeRpcRequest::RegisterPocket { .. } => {
             // The one operation that makes money: a test network's capped starting grant
             // (none on Mainnet). It charges no fee.
-            let outcome = xcr_request_handlers::account_ops::register(chain, req, ledger, &ctx, network);
+            let outcome =
+                xcr_request_handlers::account_ops::register(chain, req, ledger, &ctx, network);
             let (resp, mutated) =
                 crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
             Ok(Some((resp, mutated, Vec::new())))
@@ -85,7 +86,8 @@ pub fn execute_account_rpc(
             // At a seal a claim takes exactly what the seal reserved of the output, once.
             let take = reserved_stealth
                 .map(|reserved| reserved.remove(one_time_address).unwrap_or(Amount::ZERO));
-            let outcome = xcr_request_handlers::account_ops::claim_stealth(chain, req, ledger, &ctx, take);
+            let outcome =
+                xcr_request_handlers::account_ops::claim_stealth(chain, req, ledger, &ctx, take);
             let empties = matches!(&outcome, xcr_request_handlers::Outcome::Write(change)
                 if !change.records.iter().any(|r| matches!(r, WalRecord::KeepStealthRemainder { .. })));
             let (resp, mutated) =

@@ -9,26 +9,26 @@ description = "The node: peers, the epoch loop, payments, epoch seals, and the n
 autobins = false
 
 [dependencies]
-xcr-types = { path = "../xcr-types" }
-xcr-codec = { path = "../xcr-codec" }
+xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
+xcr-codec = { path = "../../../xcr-immutable/crates/messages/xcr-codec" }
 xcr-os-rng = { path = "../xcr-os-rng" }
-xcr-crypto = { path = "../xcr-crypto" }
-xcr-ponc = { path = "../xcr-ponc" }
-xcr-zk = { path = "../xcr-zk" }
-xcr-consensus = { path = "../xcr-consensus" }
+xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
+xcr-ponc = { path = "../../../xcr-immutable/crates/consensus/xcr-ponc" }
+xcr-zk = { path = "../../../xcr-immutable/crates/proofs/xcr-zk" }
+xcr-consensus = { path = "../../../xcr-immutable/crates/consensus/xcr-consensus" }
 xcr-net-link = { path = "../xcr-net-link" }
-xcr-net-protocol = { path = "../xcr-net-protocol", features = ["release-suite"] }
-xcr-state = { path = "../xcr-state", features = ["release-suite"] }
+xcr-net-protocol = { path = "../../../xcr-immutable/crates/messages/xcr-net-protocol", features = ["release-suite"] }
+xcr-state = { path = "../../../xcr-immutable/crates/ledger/xcr-state", features = ["release-suite"] }
 xcr-storage = { path = "../xcr-storage" }
-xcr-contracts = { path = "../xcr-contracts" }
+xcr-contracts = { path = "../../../xcr-immutable/crates/contracts/xcr-contracts" }
 xcr-release = { path = "../xcr-release" }
 xcr-secrets = { path = "../xcr-secrets" }
-xcr-stark = { path = "../xcr-stark" }
+xcr-stark = { path = "../../../xcr-immutable/crates/proofs/xcr-stark" }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
-xcr-net-operator = { path = "../xcr-net-operator" }
+xcr-net-operator = { path = "../../../xcr-immutable/crates/seal/xcr-net-operator" }
 xcr-node-ledger = { path = "../xcr-node-ledger" }
 xcr-node-update-daemon = { path = "../xcr-node-update-daemon" }
-xcr-request-handlers = { path = "../xcr-request-handlers" }
+xcr-request-handlers = { path = "../../../xcr-immutable/crates/contracts/xcr-request-handlers" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [dev-dependencies]

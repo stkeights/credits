@@ -63,9 +63,9 @@ use xcr_sdk::estate_seal::{
 use xcr_stark::pool::LegacySweepKey;
 use xcr_types::{Address, Amount};
 
+use crate::legacy_cli::{fetch_finalized_legacy_epoch, sweep_legacy_pool};
 use crate::load_wallet_seed;
 use crate::pq_wallet::pool_spending_key;
-use crate::legacy_cli::{fetch_finalized_legacy_epoch, sweep_legacy_pool};
 
 fn refused(e: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e.to_string())

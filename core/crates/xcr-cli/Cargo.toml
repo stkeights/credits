@@ -8,15 +8,15 @@ repository.workspace = true
 description = "Command-line Pocket & Vault wallet client for Credits (XCR) over UDP/QUIC."
 
 [dependencies]
-xcr-types = { path = "../xcr-types" }
-xcr-crypto = { path = "../xcr-crypto" }
-xcr-zk = { path = "../xcr-zk" }
-xcr-consensus = { path = "../xcr-consensus" }
+xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
+xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
+xcr-zk = { path = "../../../xcr-immutable/crates/proofs/xcr-zk" }
+xcr-consensus = { path = "../../../xcr-immutable/crates/consensus/xcr-consensus" }
 xcr-net-link = { path = "../xcr-net-link" }
-xcr-ponc = { path = "../xcr-ponc" }
+xcr-ponc = { path = "../../../xcr-immutable/crates/consensus/xcr-ponc" }
 xcr-sdk = { path = "../xcr-sdk" }
 xcr-wallet = { path = "../xcr-wallet" }
-xcr-stark = { path = "../xcr-stark" }
+xcr-stark = { path = "../../../xcr-immutable/crates/proofs/xcr-stark" }
 
 [dev-dependencies]
 xcr-node = { path = "../xcr-node" }

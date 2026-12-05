@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Multi-recipient heartbeat legacy splits. Living plans are never shown to beneficiaries.
 
 use std::io;
@@ -46,9 +45,7 @@ use crate::payments::PaymentsCtx;
 use crate::pq_wallet::{
     cli_pool_legacy_sweep, export_legacy_sweep_key_with_seed, pool_spending_key,
 };
-use crate::{
-    cli_resolve_pocket_address, cli_sidecar_path, resolve_recipient_destination,
-};
+use crate::{cli_resolve_pocket_address, cli_sidecar_path, resolve_recipient_destination};
 use xcr_crypto::{StealthMetaAddress, os_random_16, os_random_32};
 use xcr_net_link::{
     FinalizedLegacyEntryWire, HeartbeatPingWire, LegacyCancelClaimWire, LegacyOwnerStatusWire,

@@ -671,7 +671,10 @@ mod tests {
         });
         assert!(worker(&format!("printf '{newer}'"), quick()).is_none());
         assert!(worker("exit 0", quick()).is_none());
-        assert!(GpuWorkerProver::start(Path::new("/nonexistent/xcr-headless-node"), &[], quick()).is_none());
+        assert!(
+            GpuWorkerProver::start(Path::new("/nonexistent/xcr-headless-node"), &[], quick())
+                .is_none()
+        );
     }
 
     /// Proves CLAIM-MINE-03.

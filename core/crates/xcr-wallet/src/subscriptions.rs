@@ -32,7 +32,6 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-
 //! Recurring subscription mandates stored with the wallet.
 
 use crate::wallet_file::WalletFile;
