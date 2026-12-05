@@ -1,6 +1,9 @@
 //! One remembered phrase becomes the operator's keys.
 //!
-//! The phrase is stretched with Argon2id (RFC 9106's second recommendation: 64 MiB, 3 passes).
+//! The phrase is hashed with SHA-256. Those 32 bytes, not the phrase and not the hex of the
+//! hash, are the Argon2id password (RFC 9106's second recommendation: 64 MiB, 3 passes).
+//! Hashing does not add secrecy: a guessable phrase is still guessable, because a guess is
+//! hashed the same way.
 //! From that root the tool derives an SSH Ed25519 seed and one master seed for each job:
 //! release member, classical release signer, node identity, miner wallet and spending wallet.
 //!
@@ -9,7 +12,7 @@
 //! accept the file. It does not mean the seed was drawn from the operating system: anyone who
 //! knows the phrase can rebuild it. The phrase is the secret.
 
-use xcr_crypto::{Argon2Params, argon2id, domain_hash};
+use xcr_crypto::{Argon2Params, argon2id, domain_hash, sha256};
 use xcr_secrets::{ZeroizingSeed, is_current_seed, wipe_bytes};
 
 use crate::phrase::accepted_phrase;
@@ -63,12 +66,19 @@ pub fn derive(phrase: &str) -> Result<OperatorKeys, &'static str> {
     derive_with(phrase, PHRASE_KDF)
 }
 
+/// SHA-256 of the phrase the operator typed. This is the Argon2id password.
+pub fn phrase_digest(phrase: &str) -> [u8; 32] {
+    sha256(phrase.as_bytes())
+}
+
 /// Keys for `phrase` at `cost`. `cost` is the production parameters except in tests.
 pub fn derive_with(raw: &str, cost: Argon2Params) -> Result<OperatorKeys, &'static str> {
     let phrase = accepted_phrase(raw)?;
-    let mut root = argon2id::<64>(cost, phrase.as_bytes(), ROOT_SALT).unwrap_or_else(|e| {
+    let mut password = phrase_digest(phrase);
+    let mut root = argon2id::<64>(cost, &password, ROOT_SALT).unwrap_or_else(|e| {
         panic!("the phrase KDF is called with fixed parameters: {e}");
     });
+    wipe_bytes(&mut password);
     let ssh_seed = domain_hash(SSH_SEED, &[&root]).0;
     let ssh_public = ssh_ed25519::public_key(&ssh_seed);
     let keys = OperatorKeys {
@@ -138,6 +148,17 @@ mod tests {
             }
         }
         assert!(keys.ssh_line.starts_with("ssh-ed25519 "));
+    }
+
+    #[test]
+    fn the_argon2_password_is_the_sha256_of_the_phrase() {
+        // FIPS 180-4 SHA-256("abc"). The hash is of the phrase itself, not of its hex.
+        let digest = phrase_digest("abc");
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
