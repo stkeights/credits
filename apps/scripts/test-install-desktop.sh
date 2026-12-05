@@ -69,8 +69,8 @@ mkdir -p "$REL" "$WORK/wallets"
 # The release authority: a classical key and a 2-of-3 policy, as the key ceremony makes them.
 keys() {
     "$BIN/xcr-cli" release-keygen --wallet "$1" </dev/null >"$1.keys"
-    sed -n 's/^Release Signing PubKey : //p' "$1.keys" >"$1.classical"
-    sed -n 's/^Quantum-Safe Key       : //p' "$1.keys" >"$1.authority"
+    sed -n 's/^Authentication key : //p' "$1.keys" >"$1.classical"
+    sed -n 's/^Key custodian authentication key : //p' "$1.keys" >"$1.authority"
 }
 for w in signer1 signer2 signer3; do keys "$WORK/wallets/$w.wallet"; done
 CLASSICAL="$(cat "$WORK/wallets/signer1.wallet.classical")"
@@ -78,7 +78,7 @@ CLASSICAL="$(cat "$WORK/wallets/signer1.wallet.classical")"
     --members "$(cat "$WORK/wallets/signer1.wallet.authority"),$(cat "$WORK/wallets/signer2.wallet.authority"),$(cat "$WORK/wallets/signer3.wallet.authority")" \
     >"$WORK/policy.txt"
 POLICY="$(sed -n 's/^Release policy (share with every member): //p' "$WORK/policy.txt")"
-AUTHORITY="$(sed -n 's/^Release authority key (pin this) *: //p' "$WORK/policy.txt")"
+AUTHORITY="$(sed -n 's/^Release key *: //p' "$WORK/policy.txt")"
 case "$AUTHORITY" in 05*) ;; *) cat "$WORK/policy.txt"; fail "release-policy printed no 05 key" ;; esac
 
 # The update manifest: the classical signature, then 2 members, then combined.
@@ -92,7 +92,7 @@ SHARES=""
 for w in signer1 signer3; do
     share="$("$BIN/xcr-cli" release-cosign --wallet "$WORK/wallets/$w.wallet" --policy "$POLICY" \
         --pubkey "$CLASSICAL" --manifest "$MANIFEST" </dev/null |
-        sed -n 's/^Member signature (send to the combiner): //p')"
+        sed -n 's/^Authorisation key (send to the combiner): //p')"
     SHARES="${SHARES:+$SHARES,}$share"
 done
 "$BIN/xcr-cli" release-combine --policy "$POLICY" --pubkey "$CLASSICAL" --signatures "$SHARES" \
@@ -137,7 +137,7 @@ refused "to install with the placeholder key (as shipped)" "doesn't pin the k-of
     "$ROOT/scripts/install-desktop.sh" "$REL"
 
 run "$WORK/install-pinned.sh" "$REL" || { cat "$WORK/out.txt"; fail "pinned install of a 2-of-3 signed release"; }
-grep -q "Verified: signed by the release authority for $TAG" "$WORK/out.txt" || fail "the installer didn't say it verified"
+grep -q "Verified: the authentication key and the release key match for $TAG" "$WORK/out.txt" || fail "the installer didn't say it verified"
 cmp -s "$WORK/installed/xcr-desktop" "$REL/xcr-desktop-linux-x86_64" || fail "installed a different build"
 pass "a build that 2 of 3 members of the release policy signed installs"
 

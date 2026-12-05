@@ -154,7 +154,7 @@ function Assert-ReproducedRelease {
         $expected = Read-XcrSums $agreedFile
         foreach ($name in @("xcr-desktop-linux-x86_64", "xcr-desktop-windows-x86_64.exe")) {
             $file = Join-Path $ReleaseDir $name
-            if (-not (Test-Path -LiteralPath $file)) { throw "the release has no $name" }
+            if (-not (Test-Path -LiteralPath $file)) { throw "the updated version has no $name" }
             if (-not $expected.ContainsKey($name)) { throw "the builders' SHA256SUMS lists no $name" }
             $got = Get-XcrBuildHash $file
             if ($got -ne $expected[$name]) { throw "$name is not the reproduced build: $got, builders got $($expected[$name])" }

@@ -42,13 +42,13 @@
 #
 # Where the binary comes from:
 #
-# - A named release (`-ReleaseTag desktop-X.Y.N`, `$env:XCR_DESKTOP_TAG`, or the tag written into
-#   the copy of this script published with each release). Downloaded over HTTPS from
+# - A named updated version (`-ReleaseTag desktop-X.Y.N`, `$env:XCR_DESKTOP_TAG`, or the tag written into
+#   the copy of this script published with each updated version). Downloaded over HTTPS from
 #   https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/ and installed only if the
-#   release's `desktop-update.manifest` is signed by the release authority this script pins (a
+#   updated version's `desktop-update.manifest` is signed with the authentication key and the release key this script pins (a
 #   k-of-n release policy: Credits Desktop is one build for every network, so it takes the
 #   Mainnet rule), is for this tag, and signs the download's SHA-256. `xcr-release-verify.exe`, a
-#   small program from an xcr-core release that this script downloads and checks against the
+#   small program from an updated version of xcr-core that this script downloads and checks against the
 #   SHA-256 it pins, makes that check. There is no fallback to an unsigned checksum: an
 #   installer that doesn't pin a k-of-n authority and a verifier installs nothing. Where the
 #   GitHub CLI is signed in, the binary's build-provenance attestation is checked too. Never
@@ -197,10 +197,10 @@ if ($ReleaseTag -ne "") {
     # Only a k-of-n release policy (a key starting 05, not the all-zero placeholder) and a pinned
     # verifier can check a release. Without them nothing is installed.
     if ($ReleaseAuthorityKey -notmatch '^05[0-9a-f]{64}$' -or $ReleaseAuthorityKey -match '^050{64}$') {
-        throw "This installer doesn't pin the k-of-n release authority yet, so it can't check a signed release; nothing was installed. Use install-desktop.ps1 from a release (https://github.com/$Repo/releases)."
+        throw "This installer doesn't pin the release key yet, so it can't check a signed updated version; nothing was installed. Use install-desktop.ps1 from an updated version (https://github.com/$Repo/releases)."
     }
     if ($VerifierTag -eq "" -or $VerifierSha256 -eq "") {
-        throw "This installer pins the release authority but not the xcr-release-verify program, so it can't check a release; nothing was installed. Use install-desktop.ps1 from a later release (https://github.com/$Repo/releases)."
+        throw "This installer pins the authentication key and the release key but not the xcr-release-verify program, so it can't check an updated version; nothing was installed. Use install-desktop.ps1 from a later tag (https://github.com/$Repo/releases)."
     }
     $BaseUrl = "https://github.com/$Repo/releases/download/$ReleaseTag"
     $DownloadDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xcr-desktop-install-" + [Guid]::NewGuid().ToString("N"))
@@ -231,7 +231,7 @@ if ($ReleaseTag -ne "") {
     $Listing = & $Verifier --desktop-update $ManifestPath --os windows --arch x86_64 --tag $ReleaseTag --file $BuiltExe --mainnet --pubkey $ReleaseClassicalKey --authority $ReleaseAuthorityKey
     if ($LASTEXITCODE -ne 0) { throw "SECURITY ALERT: $ExeAsset isn't the build the release authority signed for $ReleaseTag (see above); nothing was installed" }
     $Signed = ($Listing | Where-Object { $_ -like "sha256=*" } | Select-Object -First 1)
-    Write-Host "Verified: signed by the release authority for $ReleaseTag ($Signed)."
+    Write-Host "Verified: the authentication key and the release key match for $ReleaseTag ($Signed)."
 
     # 4. Build provenance: this repository's release workflow built this file from the tag.
     $Attested = $false
@@ -258,7 +258,7 @@ if ($ReleaseTag -ne "") {
     }
 } else {
     if (-not $PSScriptRoot) {
-        throw "No release named. Run the installer published with a release (https://github.com/$Repo/releases), or set `$env:XCR_DESKTOP_TAG = 'desktop-X.Y.N' first."
+        throw "No updated version named. Run the installer published with an updated version (https://github.com/$Repo/releases), or set `$env:XCR_DESKTOP_TAG = 'desktop-X.Y.N' first."
     }
     $RepoRoot = Split-Path -Parent $PSScriptRoot
     if (-not (Test-Path (Join-Path $RepoRoot "Cargo.toml"))) {

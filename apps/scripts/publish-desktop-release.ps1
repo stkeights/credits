@@ -54,17 +54,17 @@
 #           and the Windows app is too once its Authenticode signature is removed. Nothing is
 #           signed otherwise;
 #        b. signs ONE `desktop-update.manifest` (`XCR_UPDATE_V1`: classical V1/V2 signatures, and
-#           the quantum-safe V3 signature of the k-of-n release policy) with an entry per launch
+#           the quantum-safe V3 signature of the release key) with an entry per launch
 #           platform: Windows x86-64
 #           and Linux x86-64 (macOS is coming soon and not released yet), each with its download address inside
 #           the release and its SHA-256 (`xcr-cli release-sign --artifact`), and checks every
 #           file against it the way an installed app will (`xcr-cli release-verify --target`).
-#           Every platform's app reads this manifest and asks its user to update. The key
-#           ceremony (xcr-core docs/KEY_CEREMONY.md) made a k-of-n policy, so this takes two runs:
-#           `-Policy` adds the classical signatures, writes `desktop-update-<tag>.manifest` in
-#           the checkout and stops; k keyholders each run `xcr-cli release-cosign` on it on
-#           their own offline machine, someone runs `xcr-cli release-combine`, and
-#           `-Signed <that manifest>` checks it and carries on with c;
+#           Every platform's app reads this manifest and asks its user to update. Once the release
+#           key exists this is two runs: `-Policy` approves with the authentication key and stops;
+#           three keyholders each run `xcr-cli release-cosign` on their own offline machine and
+#           send one line back; `-Policy` again with `-AuthorisationKeys` those three lines puts
+#           them on the manifest and carries on with c. `-Signed` still publishes a manifest that
+#           was combined already.
 #        c. attaches the manifest to the release and publishes it;
 #        d. only then commits the manifest to the `desktop-binaries` branch here and in
 #           xcr-org/xcr-core. Installed apps poll that file: builds since the repository split
@@ -95,10 +95,12 @@ param(
     [ValidatePattern('^\d*$')]
     [string]$RequiredByEpoch = "",
     [string]$Notes = "Latest Credits Desktop improvements & security updates",
-    # The k-of-n release policy (xcrmsig1_...) the key ceremony made: sign the classical part and
-    # stop, for the keyholders to co-sign.
+    # The release key's policy text (xcrmsig1_...) from the key ceremony.
     [string]$Policy = "",
-    # The manifest the keyholders finished (release-cosign, release-combine): check and publish it.
+    # The three authorisation keys the keyholders sent back, comma-separated. With -Policy, puts
+    # them on desktop-update-<tag>.manifest and publishes.
+    [string]$AuthorisationKeys = "",
+    # A manifest that was already combined: check and publish it.
     [string]$Signed = "",
     # The classical release wallet. Empty means .local-secrets\release-signing-v2.wallet.
     [string]$ClassicalWallet = "",
@@ -175,14 +177,14 @@ foreach ($w in @($CurrentKeyWallet, $SigningWallet)) {
     if (-not (Test-Path $w)) { throw "Missing offline release signing key at $w" }
 }
 
-# Reads the two release keys out of `xcr-cli release-keygen` / `xcr-cli release-authority`:
-# the classical key (64 hex) and the quantum-safe key (66 hex).
+# Reads the authentication key (64 hex) and the 66-hex key out of `xcr-cli release-keygen`
+# (`Key custodian authentication key`) or `xcr-cli release-authority` (`Release key`).
 function Read-ReleaseKeys([string[]]$Lines) {
     $Classical = ""
     $QuantumSafe = ""
     foreach ($Line in $Lines) {
-        if ($Line -match '^Release Signing PubKey\s*:\s*([0-9a-f]{64})\s*$') { $Classical = $Matches[1] }
-        if ($Line -match '^Quantum-Safe Key\s*:\s*([0-9a-f]{66})\s*$') { $QuantumSafe = $Matches[1] }
+        if ($Line -match '^Authentication key\s*:\s*([0-9a-f]{64})\s*$') { $Classical = $Matches[1] }
+        if ($Line -match '^(?:Key custodian authentication key|Core maintainer authentication key|Keyholder authentication key|Release key)\s*:\s*([0-9a-f]{66})\s*$') { $QuantumSafe = $Matches[1] }
     }
     if ($Classical -eq "" -or $QuantumSafe -eq "") { throw "Couldn't read both release keys (is this xcr-cli older than the quantum-safe release authority?)" }
     return @{ Classical = $Classical; QuantumSafe = $QuantumSafe }
@@ -236,12 +238,12 @@ foreach ($Name in ($Binaries + @("install-desktop.sh", "install-desktop.ps1"))) 
         & gh.exe attestation verify $Path --repo $Repo --signer-workflow $ReleaseWorkflow --source-ref "refs/tags/$ReleaseTag" --source-digest $TagCommit
     }
 }
-Write-Host "All release files match SHA256SUMS.txt and their build-provenance attestations." -ForegroundColor Green
+Write-Host "All files in the updated version match SHA256SUMS.txt and their build-provenance attestations." -ForegroundColor Green
 
 # Independent builders reproduced the apps (docs/REPRODUCIBLE_BUILDS.md); nothing is signed otherwise.
 . (Join-Path $RepoRoot "contrib\repro\Check-Builds.ps1")
 if ($MinBuilders -lt 3) {
-    Write-Warning "Only $MinBuilders builder(s) required. Every release needs three (xcr-core docs/GOVERNANCE.md §7); fewer is only for releases before Mainnet launch."
+    Write-Warning "Only $MinBuilders builder(s) required. Every updated version needs three (xcr-core docs/GOVERNANCE.md §7); fewer is only for updated versions before Mainnet launch."
 }
 Write-Host "Checking that independent builders reproduced $ReleaseTag..." -ForegroundColor Cyan
 Assert-ReproducedRelease -Tag $ReleaseTag -ReleaseDir $StageDir -Min $MinBuilders
@@ -296,8 +298,12 @@ if ($PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
 if (-not $PinnedKeys.QuantumSafe.StartsWith("05")) {
     throw "xcr-core pins a single quantum-safe key ($($PinnedKeys.QuantumSafe)). Credits Desktop takes updates only under a k-of-n release policy: pin the one the key ceremony made, tag xcr-core, and build the release from that tag."
 }
-if (($Policy -eq "") -eq ($Signed -eq "")) {
-    throw "Run with -Policy <xcrmsig1_... from the key ceremony> to sign, then with -Signed <manifest> once k keyholders have co-signed it (give one of the two)."
+if ($AuthorisationKeys -ne "") {
+    if ($Policy -eq "" -or $Signed -ne "") {
+        throw "Finishing an updated version takes -Policy and -AuthorisationKeys, and not -Signed."
+    }
+} elseif (($Policy -eq "") -eq ($Signed -eq "")) {
+    throw "Run with -Policy <xcrmsig1_...> to approve with your authentication key. When three keyholders have replied, run it again with -Policy and -AuthorisationKeys <line,line,line>."
 }
 if ($HandoverFromOldKey) {
     Write-Host "Handover release: signed with the old key, pins the new key $($PinnedKeys.Classical)" -ForegroundColor Yellow
@@ -311,23 +317,31 @@ if ($RequiredByEpoch -ne "") { $ProtocolArgs += @("--required-by-epoch", $Requir
 # Every platform other than Windows: `--artifact <target> <url> <file>`.
 $ArtifactArgs = @()
 foreach ($P in ($Platforms | Select-Object -Skip 1)) { $ArtifactArgs += @("--artifact", $P.Target, $P.Url, $P.Path) }
-if ($Policy -ne "") {
+$ToCosign = Join-Path $RepoRoot "desktop-update-$ReleaseTag.manifest"
+if ($AuthorisationKeys -ne "") {
+    if (-not (Test-Path -LiteralPath $ToCosign)) {
+        throw "No $ToCosign. Approve it first with -Policy, then come back with the three authorisation keys."
+    }
+    Invoke-Checked "release-combine" {
+        & $CliExe release-combine --policy $Policy --pubkey $PinnedKeys.Classical --signatures $AuthorisationKeys --manifest $ToCosign
+    }
+    $ManifestText = [System.IO.File]::ReadAllText($ToCosign)
+} elseif ($Policy -ne "") {
     $ManifestText = (& $CliExe release-sign --wallet $SigningWallet --policy $Policy --bundle $PublishedExePath --param $FullVersion --value $BuildNum --query $DownloadUrl --memo $Notes @ProtocolArgs @ArtifactArgs) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw "release-sign --policy failed" }
-    $ToCosign = Join-Path $RepoRoot "desktop-update-$ReleaseTag.manifest"
     [System.IO.File]::WriteAllText($ToCosign, ($ManifestText.Trim() + "`n"))
     Write-Host ""
-    Write-Host "Wrote $ToCosign with the classical signatures. Next:" -ForegroundColor Green
-    Write-Host "  each of k keyholders, on their own offline machine, only after the reproducible-build"
-    Write-Host "  hashes of this release agree:"
-    Write-Host "    xcr-cli release-cosign --wallet <their release wallet> --policy $Policy --pubkey $($PinnedKeys.Classical) --manifest desktop-update-$ReleaseTag.manifest"
-    Write-Host "  then, with the k replies:"
-    Write-Host "    xcr-cli release-combine --policy $Policy --pubkey $($PinnedKeys.Classical) --signatures <reply,reply,...> --manifest desktop-update-$ReleaseTag.manifest"
-    Write-Host "  then:"
-    Write-Host "    scripts\publish-desktop-release.ps1 -ReleaseTag $ReleaseTag -Signed desktop-update-$ReleaseTag.manifest"
+    Write-Host "Wrote $ToCosign. Your authentication key is on it. Next:" -ForegroundColor Green
+    Write-Host "  1. Send desktop-update-$ReleaseTag.manifest to three keyholders."
+    Write-Host "  2. Each one, on their own offline machine:"
+    Write-Host "     xcr-cli release-cosign --wallet <their wallet> --policy $Policy --pubkey $($PinnedKeys.Classical) --manifest desktop-update-$ReleaseTag.manifest"
+    Write-Host "  3. Each sends you the line starting Authorisation key."
+    Write-Host "  4. Publish with those three lines:"
+    Write-Host "     scripts\publish-desktop-release.ps1 -ReleaseTag $ReleaseTag -Policy $Policy -AuthorisationKeys <line,line,line>"
     return
+} else {
+    $ManifestText = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Signed))
 }
-$ManifestText = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Signed))
 $FormattedManifest = ($ManifestText.Trim() + "`n")
 
 # The manifest must say exactly what was asked for: this build, this binary, this address, and

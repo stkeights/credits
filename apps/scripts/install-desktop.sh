@@ -34,32 +34,32 @@
 ## ============================================================================================== ##
 
 # Credits Desktop installer for Linux (x86_64). Windows uses install-desktop.ps1. Credits for
-# macOS is coming soon: until its releases are published, this installer says so on a Mac. The
+# macOS is coming soon: until its updated versions are published, this installer says so on a Mac. The
 # macOS install steps below are kept for then.
 #
-# Installs one named release, never "the latest": the download and the release's signed update
+# Installs one named updated version, never "the latest": the download and the updated version's signed
 # manifest (desktop-update.manifest) come from
 # https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/, over HTTPS (TLS 1.2+). It is
-# installed only if that manifest is signed by the release authority this script pins, a k-of-n
+# installed only if that manifest is signed with the authentication key and the release key this script pins, a k-of-n
 # release policy (Credits Desktop is one build for every network, so it takes the Mainnet rule),
 # is for this tag, and signs the download's SHA-256. The check is made by xcr-release-verify, a
-# small program from an xcr-core release that this script downloads and checks against the
+# small program from an updated version of xcr-core that this script downloads and checks against the
 # SHA-256 it pins. There is no fallback to an unsigned checksum: an installer that doesn't pin a
 # k-of-n authority and a verifier installs nothing. Where the GitHub CLI is signed in, the
 # build-provenance attestation is checked too: proof that this repository's release workflow
 # built the file from the tagged commit.
 #
-# On macOS the release is the signed Credits.app (zipped). It is installed in ~/Applications (or
+# On macOS the updated version is the signed Credits.app (zipped). It is installed in ~/Applications (or
 # XCR_APP_DIR), its code signature is checked, and `xcr-desktop` in the install directory links
 # to it. Keep the app there: the in-app updater replaces the whole Credits.app bundle.
-# On Linux the release is the `xcr-desktop` executable itself.
+# On Linux the updated version is the `xcr-desktop` executable itself.
 #
-# Every release carries the command line tool `xcr-cli`, built from the same xcr-core as the
+# Every updated version carries the command line tool `xcr-cli`, built from the same xcr-core as the
 # app. On Linux this installer puts the copy the app carries beside `xcr-desktop`
 # (`xcr-desktop --install-cli`), and app updates keep it up to date. An `xcr-cli` that
 # something else installed there (such as xcr-core's installer) is left as it is.
 #
-# The copy of this script published with each release carries that release's tag:
+# The copy of this script published with each updated version carries that updated version's tag:
 #
 #   curl --proto '=https' --tlsv1.2 -fsSL \
 #     https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.sh | bash
@@ -102,7 +102,7 @@ fail() {
 }
 
 if [ -z "${TAG}" ]; then
-  fail "no release named. Run the installer published with a release (https://github.com/${REPO}/releases), or set XCR_DESKTOP_TAG=desktop-X.Y.N."
+  fail "no updated version named. Run the installer published with an updated version (https://github.com/${REPO}/releases), or set XCR_DESKTOP_TAG=desktop-X.Y.N."
 fi
 if ! printf '%s' "${TAG}" | grep -Eq '^desktop-[0-9]+\.[0-9]+\.[0-9]+$'; then
   fail "'${TAG}' is not a Credits Desktop release tag (desktop-X.Y.N)."
@@ -130,10 +130,10 @@ esac
 # verifier can check a release. Without them nothing is installed.
 case "${RELEASE_AUTHORITY_KEY}" in
   05*[!0]*) ;;
-  *) fail "this installer doesn't pin the k-of-n release authority yet, so it can't check a signed release; nothing was installed. Use install-desktop.sh from a release (https://github.com/${REPO}/releases)." ;;
+  *) fail "this installer doesn't pin the release key yet, so it can't check a signed updated version; nothing was installed. Use install-desktop.sh from an updated version (https://github.com/${REPO}/releases)." ;;
 esac
 if [ -z "${VERIFIER_TAG}" ] || [ -z "${VERIFIER_SHA256}" ]; then
-  fail "this installer pins the release authority but not the xcr-release-verify program, so it can't check a release; nothing was installed. Use install-desktop.sh from a later release (https://github.com/${REPO}/releases)."
+  fail "this installer pins the authentication key and the release key but not the xcr-release-verify program, so it can't check an updated version; nothing was installed. Use install-desktop.sh from a later tag (https://github.com/${REPO}/releases)."
 fi
 
 BASE_URL="${XCR_DESKTOP_RELEASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
@@ -179,7 +179,7 @@ if ! LISTING="$("${VERIFIER}" --desktop-update "${TMP_DIR}/desktop-update.manife
     --pubkey "${RELEASE_CLASSICAL_KEY}" --authority "${RELEASE_AUTHORITY_KEY}")"; then
   fail "SECURITY ALERT: ${ARTIFACT} isn't the build the release authority signed for ${TAG} (see above); nothing was installed"
 fi
-echo "Verified: signed by the release authority for ${TAG} (sha256 $(printf '%s\n' "${LISTING}" | sed -n 's/^sha256=//p'))."
+echo "Verified: the authentication key and the release key match for ${TAG} (sha256 $(printf '%s\n' "${LISTING}" | sed -n 's/^sha256=//p'))."
 
 # The attestation adds where the file was built: it is signed for this repository's release
 # workflow and recorded in a public transparency log.

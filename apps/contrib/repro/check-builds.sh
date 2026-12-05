@@ -139,7 +139,7 @@ check() { # <file> <path in SHA256SUMS> <plain|strip>
     echo "    $(basename "$1") = $2"
 }
 for f in xcr-desktop-linux-x86_64 xcr-desktop-windows-x86_64.exe; do
-    [ -f "$FILES/$f" ] || die "the release has no $f"
+    [ -f "$FILES/$f" ] || die "the updated version has no $f"
 done
 check "$FILES/xcr-desktop-linux-x86_64" xcr-desktop-linux-x86_64 plain
 check "$FILES/xcr-desktop-windows-x86_64.exe" xcr-desktop-windows-x86_64.exe strip
