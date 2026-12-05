@@ -28,6 +28,8 @@ const CANDIDATE: &str = "XCR.KEYS.CANDIDATE.V1";
 
 /// The public SSH key, and the master seeds the node and `xcr-cli` already know how to use.
 pub struct OperatorKeys {
+    /// The raw public key. Tests compare it; the command prints `ssh_line` instead.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ssh_public: [u8; 32],
     pub ssh_line: String,
     pub ssh_fingerprint: String,

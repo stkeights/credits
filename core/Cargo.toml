@@ -7,7 +7,10 @@ publish = false
 description = "Derive an operator's Credits keys from one remembered phrase, tied to an SSH key."
 
 [dependencies]
+xcr-consensus = { path = "../xcr-core/crates/xcr-consensus" }
+xcr-contracts = { path = "../xcr-core/crates/xcr-contracts" }
 xcr-crypto = { path = "../xcr-core/crates/xcr-crypto" }
+xcr-release = { path = "../xcr-core/crates/xcr-release" }
 xcr-secrets = { path = "../xcr-core/crates/xcr-secrets" }
 
 # Argon2 and the curve are slow without optimisation, including in tests.
