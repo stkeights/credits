@@ -2,7 +2,7 @@
 
 # Credits Desktop (`xcr-desktop`)
 
-Credits Desktop is the desktop wallet for **Credits (`XCR`)** on Windows and Linux. Credits for macOS is coming soon. It includes:
+Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the launch release. At launch, Credits publishes the node and a small command-line wallet for Linux and Windows. This app follows that, Linux first and then Windows, with a gap after the command-line launch and another gap before Windows. Android follows those, and Mac, iPhone and iPad are last. Each step waits until the one before it has been out long enough to see how people use it. It includes:
 
 - the wallet: send, receive and request XCR and tokens, with a review step before anything is signed;
 - payment links: `xcr:` links (the **Open in Credits** button on the website's pay page, links in emails and chats) open Credits on Pay, Send, filled in for you to check and review; see [Payment links](#payment-links);
