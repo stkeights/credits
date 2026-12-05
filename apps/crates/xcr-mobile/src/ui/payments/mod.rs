@@ -337,7 +337,13 @@ pub fn show(
 mod tests;
 
 #[cfg(test)]
-mod links_and_cheques_tests;
+mod links_tests;
 
 #[cfg(test)]
-mod keys_and_dates_tests;
+mod cheques_tests;
+
+#[cfg(test)]
+mod keys_tests;
+
+#[cfg(test)]
+mod dates_tests;
