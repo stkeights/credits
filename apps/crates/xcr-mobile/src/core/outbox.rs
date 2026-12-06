@@ -38,7 +38,7 @@
 //! Two kinds of item:
 //!
 //! - **This wallet's own** payments signed to send later (core's relayed payments,
-//!   `xcr_cli::offline`). Core keeps their codes in the wallet's offline record, sends them
+//!   `xcr_wallet::offline`). Core keeps their codes in the wallet's offline record, sends them
 //!   from it by itself (`OfflineAction::Refresh`, with its own tries and waits) and says where
 //!   each stands; the outbox shows that ([`track_own`]) and never sends them on its own.
 //! - **Someone else's** signed code (`xcrrelay1_…` or `xcroffline1_…`) this phone was given to
@@ -57,11 +57,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::offline::{RelayOutcome, RelayStatus, RelayView, read_relay_code};
-use xcr_net::NodeRpcRequest;
+use xcr_net_link::NodeRpcRequest;
 use xcr_sdk::payment_receipts::{open_for_wallet, seal_for_wallet};
 use xcr_sdk::{hex_decode_array, hex_encode};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::offline::{RelayOutcome, RelayStatus, RelayView, read_relay_code};
 
 use super::untrusted;
 
@@ -389,7 +389,7 @@ pub fn keep(
     Ok(Kept::New(0))
 }
 
-/// Brings the payments in core's offline record (`xcr_cli::offline`: this wallet's relayed
+/// Brings the payments in core's offline record (`xcr_wallet::offline`: this wallet's relayed
 /// payments) into the outbox: new ones are listed, and where core says each stands (waiting
 /// with its tries and next try, settled, held, refused, cancelled, or given up) is copied
 /// over, because core sends them and counts their tries. Returns whether anything changed.

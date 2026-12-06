@@ -35,11 +35,11 @@
 //! Opening the two-slot wallet file: which wallet a passcode opens, binding it to this
 //! device, and setting the duress PIN.
 
-use xcr_cli::duress_pin::{self, unlock_and_pair};
 use xcr_sdk::{
     DuressError, MIN_DURESS_PIN_LEN, OpenedWallet, SlotRole, decode_mnemonic_24,
     is_paired_wallet_bytes, open_paired_wallet, reseal_slot, seal_paired_wallet,
 };
+use xcr_wallet::duress_pin::{self, unlock_and_pair};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

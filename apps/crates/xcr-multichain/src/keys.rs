@@ -48,8 +48,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::asset::{ChainId, Network};
 use crate::hd::{ExtendedKey, HdError, h};
-use crate::utxo::UtxoParams;
 use crate::utxo;
+use crate::utxo::UtxoParams;
 
 // The derivation paths below are frozen: a user's funds sit at these paths, so changing one
 // would show an empty wallet for the same recovery phrase. A new key type gets a new path

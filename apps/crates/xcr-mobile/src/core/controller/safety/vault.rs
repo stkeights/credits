@@ -37,15 +37,16 @@
 
 use std::net::SocketAddr;
 
-use xcr_cli::guardian::{GuardianAction, GuardianStatus};
-use xcr_cli::payments::PaymentsCtx;
-use xcr_cli::vault_and_legacy_cli::{
-    fetch_legacy_owner_status_with_seed, fetch_vault_state, vault_deposit_with_seed,
-    vault_emergency_cancel_with_seed, vault_queue_withdrawal_with_seed,
-};
-use xcr_net::VaultInfoWire;
-use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, PocketBook};
+use xcr_net_link::VaultInfoWire;
+use xcr_sdk::{AccountBook, DEFAULT_SAFETY_VAULT_TIMELOCK_MS};
 use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
+use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
+use xcr_wallet::legacy_cli::fetch_legacy_owner_status_with_seed;
+use xcr_wallet::payments::PaymentsCtx;
+use xcr_wallet::vault_cli::{
+    fetch_vault_state, vault_deposit_with_seed, vault_emergency_cancel_with_seed,
+    vault_queue_withdrawal_with_seed,
+};
 
 use crate::core::controller::{Shared, Worker, fee, mutate, now_secs, read, receipt};
 use crate::core::storage::save_vault_for_network;
@@ -89,10 +90,10 @@ pub fn vault_state_from_wire(info: &VaultInfoWire) -> VaultState {
 pub(crate) const VAULT_REFERENCE: &str = "Safety Vault";
 
 /// Writes down the network fee of a Safety Vault transaction, and nothing else. The poller
-/// counts Pocket plus Safety Vault (queued withdrawals included), so moving XCR between them
+/// counts Account plus Safety Vault (queued withdrawals included), so moving XCR between them
 /// changes that total only by the fee. Writing the amount moved would leave the next reading to
 /// explain it as an incoming payment.
-pub(crate) fn record_vault_fee(book: &mut PocketBook, seed: &[u8; 32], fee: Amount, memo: &str) {
+pub(crate) fn record_vault_fee(book: &mut AccountBook, seed: &[u8; 32], fee: Amount, memo: &str) {
     if !fee.is_zero() {
         book.record(seed, xcr_sdk::KIND_FEE_OR_OTHER, fee, VAULT_REFERENCE, memo);
     }
@@ -100,7 +101,7 @@ pub(crate) fn record_vault_fee(book: &mut PocketBook, seed: &[u8; 32], fee: Amou
 
 /// Queued withdrawals to another address that the node has paid out: in `before`, gone from
 /// `after`, with their cooling window over by the node's clock. A cancel can only come inside
-/// the window, so it is never taken for a payout. A withdrawal home leaves Pocket plus Safety
+/// the window, so it is never taken for a payout. A withdrawal home leaves Account plus Safety
 /// Vault as it was, so it is not one either.
 pub(crate) fn paid_out<'a>(
     before: &'a [PendingWithdrawal],
@@ -115,7 +116,7 @@ pub(crate) fn paid_out<'a>(
 }
 
 /// Writes down XCR the Safety Vault paid out to another address: money out, like a payment.
-pub(crate) fn record_paid_out(book: &mut PocketBook, seed: &[u8; 32], w: &PendingWithdrawal) {
+pub(crate) fn record_paid_out(book: &mut AccountBook, seed: &[u8; 32], w: &PendingWithdrawal) {
     book.record(
         seed,
         xcr_sdk::KIND_SENT,
@@ -128,7 +129,7 @@ pub(crate) fn record_paid_out(book: &mut PocketBook, seed: &[u8; 32], w: &Pendin
 /// Background poller hook: queries the metadata-only `LegacyOwnerStatusWire` of the wallet of
 /// `seed`, with a query the owner signs (a node tells nobody else whether a plan exists).
 pub(crate) fn poll_legacy_status(state: &Shared, seed: &[u8; 32], node: SocketAddr) {
-    let owner = xcr_sdk::pocket_keypair(seed).address();
+    let owner = xcr_sdk::account_keypair(seed).address();
     if let Ok(status) = fetch_legacy_owner_status_with_seed(seed, node) {
         mutate(state, |st| {
             if st.address == owner {
@@ -143,7 +144,7 @@ impl Worker {
     /// Refreshes on-chain `VaultState` and `LegacyOwnerStatusWire` right after a Vault or Legacy
     /// transaction is accepted.
     pub(crate) fn sync_vault_and_legacy(&self, seed: &[u8; 32], node: SocketAddr) {
-        let owner = xcr_sdk::pocket_keypair(seed).address();
+        let owner = xcr_sdk::account_keypair(seed).address();
         let vault_opt = fetch_vault_state(node, &owner)
             .ok()
             .map(|w| vault_state_from_wire(&w));
@@ -174,7 +175,7 @@ impl Worker {
 
     pub(super) fn guardian_ready_on_device(&self, ctx: &PaymentsCtx<'_>) -> bool {
         let mut g_view = read(&self.state).guardian.clone();
-        if xcr_cli::guardian::run(GuardianAction::Refresh, ctx, &mut g_view).is_ok() {
+        if xcr_wallet::guardian::run(GuardianAction::Refresh, ctx, &mut g_view).is_ok() {
             let ready = matches!(g_view.status, GuardianStatus::Ready { .. });
             mutate(&self.state, |st| st.guardian = g_view);
             ready
@@ -225,7 +226,7 @@ impl Worker {
         let dest_addr = if dest_trimmed.is_empty() {
             st.address
         } else {
-            match xcr_cli::cli_resolve_pocket_address(dest_trimmed, ep) {
+            match xcr_wallet::cli_resolve_account_address(dest_trimmed, ep) {
                 Ok(a) => a,
                 Err(e) => return self.fail(format!("Invalid destination address: {e}")),
             }
@@ -274,7 +275,7 @@ impl Worker {
         } else {
             vault_emergency_cancel_with_seed(&seed, withdrawal_id, None, ep)
         };
-        // An emergency cancel costs no fee and keeps the XCR in the Safety Vault, so Pocket plus
+        // An emergency cancel costs no fee and keeps the XCR in the Safety Vault, so Account plus
         // Safety Vault stays as it was and there is nothing to write down.
         match receipt(res) {
             Ok(_) => {
@@ -293,8 +294,8 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use xcr_net::VaultInfoWire;
-    use xcr_sdk::{KIND_RECEIVED, PocketBook};
+    use xcr_net_link::VaultInfoWire;
+    use xcr_sdk::{AccountBook, KIND_RECEIVED};
     use xcr_types::{Address, Amount, PendingWithdrawal};
 
     use super::{paid_out, record_paid_out, record_vault_fee};
@@ -328,12 +329,12 @@ mod tests {
         }
     }
 
-    /// What the poller sees after a node reading: payouts first, then Pocket plus Safety Vault.
+    /// What the poller sees after a node reading: payouts first, then Account plus Safety Vault.
     fn reading(
-        book: &mut PocketBook,
+        book: &mut AccountBook,
         before: &[PendingWithdrawal],
         after: &VaultInfoWire,
-        pocket: Amount,
+        account: Amount,
     ) -> Option<(&'static str, Amount)> {
         for w in paid_out(before, after, after.owner) {
             record_paid_out(book, &SEED, w);
@@ -343,21 +344,21 @@ mod tests {
             .iter()
             .fold(after.balance, |s, w| s.saturating_add(w.2));
         // A recorded change that doesn't show yet waits a few readings; give it those readings.
-        (0..4).find_map(|_| book.observe(&SEED, pocket.saturating_add(in_vault)))
+        (0..4).find_map(|_| book.observe(&SEED, account.saturating_add(in_vault)))
     }
 
     #[test]
     fn a_deposit_and_a_withdrawal_home_are_no_income() {
         let dir = std::env::temp_dir().join(format!("xcr-mobile-vault-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut book = PocketBook::open(dir.join("history-me-practice.dat"));
+        let mut book = AccountBook::open(dir.join("history-me-practice.dat"));
         let me = Address([1; 32]);
         let shop = Address([2; 32]);
         let fee = Amount::from_bits(1_000);
         let now_ms = now_secs() * 1_000;
         let less = |a: Amount, n: u64| a.checked_sub(Amount::from_bits(1_000 * n)).unwrap();
 
-        // 100 XCR in the Pocket, nothing in the Safety Vault.
+        // 100 XCR in the Account, nothing in the Safety Vault.
         assert_eq!(
             reading(
                 &mut book,

@@ -35,13 +35,13 @@
 //! Trading tokens on the network's own market: best-price swaps, limit orders and pool
 //! liquidity. Each handler re-checks the XCR the trade needs before signing.
 
-use xcr_cli::{
+use xcr_net_link::NodeRpcResponse;
+use xcr_sdk::random_salt16;
+use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::{
     cli_best_price_swap_with_seed, cli_cancel_order_with_seed, cli_place_order_with_seed,
     cli_pool_liquidity_with_seed,
 };
-use xcr_net::NodeRpcResponse;
-use xcr_sdk::random_salt16;
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use super::Worker;
 use super::shared::{fee, receipt};

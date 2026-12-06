@@ -36,7 +36,7 @@
 //! be paid, and cash it once.
 
 use egui::Ui;
-use xcr_sdk::{MeterReading, MeteredCheck, format_utc_minute};
+use xcr_sdk::{MeterReading, MeteredCheque, format_utc_minute};
 use xcr_types::ChainDomain;
 
 use super::{send, sentence};
@@ -54,14 +54,14 @@ pub(super) struct Opened {
     reading_text: String,
     /// The network both were checked for: the one of the node in use.
     chain: ChainDomain,
-    cheque: Option<MeteredCheck>,
+    cheque: Option<MeteredCheque>,
     /// The reading, or why it does not go with this cheque.
     reading: Option<Result<MeterReading, String>>,
 }
 
 impl Opened {
     fn read(chain: ChainDomain, cheque_text: &str, reading_text: &str) -> Self {
-        let cheque = MeteredCheck::from_uri(&chain, cheque_text);
+        let cheque = MeteredCheque::from_uri(&chain, cheque_text);
         let reading = (!reading_text.is_empty()).then(|| {
             let r = MeterReading::from_uri(reading_text)
                 .ok_or("That isn't a meter reading. Ask the payer for it again.")?;

@@ -35,9 +35,9 @@
 //! The send screen's contact and envelope chips, and the review sheet's recipient check.
 
 use egui::Ui;
-use xcr_cli::wallet_safety::{SafetyAction, review_notes};
 use xcr_sdk::{RecipientCheck, check_recipient};
 use xcr_types::Amount;
+use xcr_wallet::wallet_safety::{SafetyAction, review_notes};
 
 use super::{act, mainnet};
 use crate::core::{Controller, Snapshot};

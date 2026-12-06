@@ -85,35 +85,118 @@ pub trait Transport: Send + Sync {
     }
 }
 
-/// Whether the wallet may send a request to `url`. HTTPS always; plain HTTP only to this
-/// device or a private network address, for people running their own node at home.
+/// Whether the wallet may send a request to `url`. Public HTTPS endpoints must resolve to a
+/// public host (never `localhost`, private/link-local/loopback IPs, IPv4-mapped IPv6, or `@`
+/// userinfo); plain HTTP is allowed only to `localhost` or private LAN addresses (excluding
+/// `169.254.0.0/16` and `fe80::/10` link-local metadata endpoints) for a home node.
 pub fn url_is_allowed(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return url.len() > "https://".len();
+    if url
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || b == b'\\')
+    {
+        return false;
     }
-    let Some(rest) = url.strip_prefix("http://") else {
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     // Credentials in a URL are never needed here and make the host ambiguous.
-    if authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
+    let (host, bracketed) = if let Some(v6_rest) = authority.strip_prefix('[') {
+        let Some((v6_host, after)) = v6_rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
+        {
+            return false;
+        }
+        (v6_host, true)
     } else {
-        authority.split(':').next().unwrap_or("")
+        if authority.contains(']') {
+            return false;
+        }
+        match authority.split_once(':') {
+            Some((h, port)) => {
+                if port.contains(':') || !port.parse::<u16>().is_ok_and(|n| n > 0) {
+                    return false;
+                }
+                (h, false)
+            }
+            None => (authority, false),
+        }
     };
+    if host.is_empty() {
+        return false;
+    }
+    if is_https {
+        if host.eq_ignore_ascii_case("localhost")
+            || host.to_ascii_lowercase().ends_with(".localhost")
+        {
+            return false;
+        }
+        if bracketed {
+            return host
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| !is_non_public_ipv6(ip));
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return match ip {
+                std::net::IpAddr::V4(v4) => !is_non_public_ipv4(v4),
+                std::net::IpAddr::V6(_) => false,
+            };
+        }
+        return !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.contains("..")
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            && host
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()));
+    }
+    if bracketed {
+        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
+            ip.to_ipv4_mapped().is_none()
+                && (ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00)
+        });
+    }
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        Ok(std::net::IpAddr::V6(ip)) => {
-            ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 // unique local
-        }
-        Err(_) => false,
-    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_private())
+}
+
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+}
+
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    ip.to_ipv4_mapped().is_some()
+        || ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
 /// HTTPS through rustls, trusting the Mozilla root certificates.
@@ -222,6 +305,21 @@ mod tests {
             "http://mempool.space/api",
             "http://8.8.8.8/",
             "http://localhost@evil.example/",
+            "https://user@evil.example/api",
+            "https://user:pass@mempool.space/api",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]:8545/",
+            "https://[fe80::1]:8545/",
+            "https://127.0.0.1:8545/",
+            "https://localhost:8545/",
+            "https://192.168.1.1/",
+            "https://10.0.0.1/",
+            "https://[::1]:8545/",
+            "https://[fd12:3456::1]:8545/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://[::ffff:127.0.0.1]/",
+            "http://[::ffff:8.8.8.8]/",
             "http://127.0.0.1.evil.example/",
             "ftp://127.0.0.1/",
             "https://",

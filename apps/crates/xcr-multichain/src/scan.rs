@@ -101,7 +101,7 @@ pub fn classify(text: &str, network: Network) -> Scanned {
         return Scanned::Unknown;
     }
     let lower = text.to_ascii_lowercase();
-    if lower.starts_with("xcr") || text.starts_with('@') {
+    if is_credits_text(text, &lower) {
         return Scanned::Credits(text.to_owned());
     }
     if let Some(invoice) = lower.strip_prefix("lightning:") {
@@ -114,11 +114,23 @@ pub fn classify(text: &str, network: Network) -> Scanned {
         match scheme.to_ascii_lowercase().as_str() {
             "bitcoin" => return utxo_link(ChainId::Bitcoin, text, network),
             "litecoin" => return utxo_link(ChainId::Litecoin, text, network),
-            // A Credits address, name or claim. The wallet does not pay it.
-            _ => return Scanned::Credits(text.to_owned()),
+            "ethereum" | "solana" | "xrpl" | "ripple" | "xrp" | "monero" => {
+                return Scanned::Unsupported(
+                    "This wallet does not support payments on that chain.".into(),
+                );
+            }
+            _ => return Scanned::Unknown,
         }
     }
     bare_address(text, network)
+}
+
+fn is_credits_text(text: &str, lower: &str) -> bool {
+    text.starts_with('@')
+        || lower.starts_with("xcr:")
+        || lower.starts_with("address:")
+        || lower.starts_with("address/")
+        || (lower.starts_with("xcr") && lower.contains('_'))
 }
 
 fn lightning(invoice: &str) -> Scanned {

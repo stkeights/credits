@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The scam shield and the co-pilot (`xcr_cli::co_pilot`, `xcr_cli::copilot_chain`).
+//! The scam shield and the co-pilot (`xcr_wallet::co_pilot`, `xcr_wallet::copilot_chain`).
 //!
 //! With the shield on, a payment above the owner's amount to someone the wallet has never
 //! paid leaves with a cancel window, and the co-pilot is told. Core checks every send path it
@@ -42,12 +42,12 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::cancellable::{CancellableBook, window_label};
-use xcr_cli::co_pilot::{self, ShieldedOutcome};
-use xcr_cli::copilot_chain;
 use xcr_sdk::cancel_copilot::parse_copilot_key_code;
 use xcr_sdk::co_pilot::{ChangeOutcome, ShieldPolicy, UndoCode};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::cancellable::{CancellableBook, window_label};
+use xcr_wallet::co_pilot::{self, ShieldedOutcome};
+use xcr_wallet::copilot_chain;
 
 use crate::core::controller::{Worker, fee, mutate, network_error, now_secs, read};
 
@@ -123,7 +123,7 @@ fn outcome_text(outcome: ChangeOutcome, now: u64, at_once: &str, later: &str) ->
         ChangeOutcome::Immediate => Some(at_once.to_owned()),
         ChangeOutcome::Delayed { effective_unix } => Some(format!(
             "In {} {later} Until then nothing gets looser, so nobody can hurry you into it. You can withdraw the change while it waits.",
-            xcr_cli::cancellable::time_left_label(effective_unix.saturating_sub(now))
+            xcr_wallet::cancellable::time_left_label(effective_unix.saturating_sub(now))
         )),
     }
 }
@@ -133,7 +133,7 @@ impl Worker {
     fn shield_book(&self, seed: &[u8; 32]) -> PathBuf {
         shield_book_path(
             &self.paths.data(),
-            &xcr_sdk::pocket_keypair(seed).address(),
+            &xcr_sdk::account_keypair(seed).address(),
             read(&self.state).network,
         )
     }
@@ -146,7 +146,7 @@ impl Worker {
         match seed {
             Some(seed) => {
                 co_pilot::register_shield_store(&seed, self.shield_book(&seed));
-                let me = xcr_sdk::pocket_keypair(&seed).address();
+                let me = xcr_sdk::account_keypair(&seed).address();
                 let shown = read(&self.state);
                 if shown.address == me && (!shown.shield.loaded || shown.shield.owner != me) {
                     refresh(&self.state, &self.paths.data(), &seed, None);

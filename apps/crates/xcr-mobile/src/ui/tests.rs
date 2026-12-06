@@ -163,7 +163,7 @@ fn every_ui_glyph_is_in_the_bundled_fonts() {
         .iter()
         .copied()
         .chain(xcr_sdk::SDK_UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
-        .chain(xcr_cli::CLI_UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
+        .chain(xcr_wallet::CLI_UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
         .chain(xcr_multichain::UI_MESSAGE_SOURCES.iter().map(|(_, s)| *s))
         .flat_map(|s| {
             s.lines()

@@ -38,15 +38,15 @@
 //! A customer checking their own entry also types their customer id and the balance they
 //! expect: the entry is checked against those, so it can't pass as someone else's.
 //!
-//! The wallet logic is shared with Credits Desktop (`xcr_cli::merchant`). Money-moving actions
+//! The wallet logic is shared with Credits Desktop (`xcr_wallet::merchant`). Money-moving actions
 //! return a [`Review`] for the sheet.
 
 use egui::{RichText, Ui};
-use xcr_cli::merchant::{MerchantAction, ReceiptRow, read_receipt_link};
 use xcr_sdk::payment_receipts::{RECEIPT_PREFIX, TravelRuleData, TravelRuleParty};
 use xcr_sdk::reserves::{RESERVES_ENTRY_PREFIX, RESERVES_REPORT_PREFIX};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::merchant::{MerchantAction, ReceiptRow, read_receipt_link};
 
 use super::Review;
 use super::theme::{BODY, Palette, SPACE_S, SUBHEAD};
@@ -312,7 +312,7 @@ fn pay(
     if let Some(p) = &problem {
         widgets::error(ui, pal, p);
     }
-    let fee = if info.as_ref().is_some_and(|i| i.public_pocket) {
+    let fee = if info.as_ref().is_some_and(|i| i.public_account) {
         Amount::ZERO
     } else {
         Amount::from_bits(MIN_BASE_FEE_BITS)

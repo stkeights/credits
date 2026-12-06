@@ -36,21 +36,21 @@
 //! price band and daily caps the owner sets, and that can never move the owner's money.
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers.
-//! Core binds such a key from a wallet file (`xcr_cli::cli_bind_trade_key`), which a phone does
+//! Core binds such a key from a wallet file (`xcr_wallet::cli_bind_trade_key`), which a phone does
 //! not have, so this signs with the unlocked seed (`xcr_sdk::sign_trade_key_bind`) and sends the
 //! same request. The network has no way to list the keys bound to a wallet, so the ones bound
 //! from this phone are kept in an encrypted book beside the wallet, to show and revoke them.
 
 use std::path::{Path, PathBuf};
 
-use xcr_cli::community::receipt_result;
-use xcr_cli::swaps::decode_pubkey_hex66;
 use xcr_crypto::PublicKey;
-use xcr_net::{NodeRpcRequest, rpc_call};
+use xcr_net_link::{NodeRpcRequest, rpc_call};
 use xcr_sdk::hex::{hex_decode, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{KEY_ROLE_REVOKE, TradeKeyBand, sign_restricted_key_bind, sign_trade_key_bind};
 use xcr_types::{Address, Amount};
+use xcr_wallet::community::receipt_result;
+use xcr_wallet::swaps::decode_pubkey_hex66;
 
 use super::{Worker, fee, mutate, network_error, read};
 use crate::core::net::Network;
@@ -214,7 +214,7 @@ impl Worker {
                 if !self.spendable_check(fee()) {
                     return;
                 }
-                let (owner, owner_pubkey, tx_id, sig65) =
+                let (owner, owner_pubkey, tx_id, signature_bytes) =
                     match sign_trade_key_bind(&chain, &seed, &pk, &band, fee(), salt) {
                         Ok(x) => x,
                         Err(e) => return self.fail(sentence(&e.to_string())),
@@ -232,7 +232,7 @@ impl Worker {
                         band_bytes: band.encode().to_vec(),
                         fee: fee(),
                         salt,
-                        sig65,
+                        signature_bytes,
                     },
                     RPC_TIMEOUT,
                 );
@@ -256,7 +256,7 @@ impl Worker {
                 if !self.spendable_check(fee()) {
                     return;
                 }
-                let (owner, actor_pubkey, tx_id, sig65) =
+                let (owner, actor_pubkey, tx_id, signature_bytes) =
                     match sign_restricted_key_bind(&chain, &seed, &pk, KEY_ROLE_REVOKE, salt) {
                         Ok(x) => x,
                         Err(e) => return self.fail(sentence(e)),
@@ -276,7 +276,7 @@ impl Worker {
                         price_bits: 0,
                         fee: fee(),
                         salt,
-                        sig65,
+                        signature_bytes,
                     },
                     RPC_TIMEOUT,
                 );
@@ -335,8 +335,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let book = trade_key_book_file(&dir, &Address::from_bytes([1; 32]), "practice");
         let seed = [0x51; 32];
-        let a = key_code(&xcr_sdk::pocket_keypair(&[0x52; 32]).public_key());
-        let b = key_code(&xcr_sdk::pocket_keypair(&[0x53; 32]).public_key());
+        let a = key_code(&xcr_sdk::account_keypair(&[0x52; 32]).public_key());
+        let b = key_code(&xcr_sdk::account_keypair(&[0x53; 32]).public_key());
         let row =
             |code: &str, band: &TradeKeyBand| format!("{code}:{}", hex_encode(&band.encode()));
         append(&book, &seed, KIND_BOUND, row(&a, &band(1)), "Bot");
@@ -355,7 +355,7 @@ mod tests {
         assert!(keys[1].revoked);
         assert_eq!(
             keys[0].delegate_address,
-            xcr_sdk::pocket_keypair(&[0x52; 32]).address()
+            xcr_sdk::account_keypair(&[0x52; 32]).address()
         );
         // Another wallet's seed opens nothing.
         assert!(load_keys(&book, &[0x54; 32]).is_empty());
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn a_key_code_reads_back_as_the_same_key() {
-        let pk = xcr_sdk::pocket_keypair(&[0x55; 32]).public_key();
+        let pk = xcr_sdk::account_keypair(&[0x55; 32]).public_key();
         assert_eq!(decode_pubkey_hex66(&key_code(&pk)), Some(pk));
     }
 }

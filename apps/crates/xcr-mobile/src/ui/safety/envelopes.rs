@@ -35,8 +35,8 @@
 //! Envelopes: budget categories for what you send.
 
 use egui::{RichText, Ui};
-use xcr_cli::wallet_safety::{SafetyAction, envelope_rows, unassigned_spends};
 use xcr_sdk::{LimitStatus, parse_decimal_xcr, utc_date_string};
+use xcr_wallet::wallet_safety::{SafetyAction, envelope_rows, unassigned_spends};
 
 use super::{State, act, mainnet};
 use crate::core::{Controller, Snapshot};

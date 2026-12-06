@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | `crates/xcr-ui` | [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop), [`xcr-ios`](https://github.com/xcr-org/xcr-ios), [`xcr-android`](https://github.com/xcr-org/xcr-android) | The design system for `egui`: colour, spacing and type tokens, the embedded fonts (Credits Inter, JetBrains Mono), Phosphor icons, the brand mark, light and dark palettes checked against WCAG AA, phone and desktop density, and the shared components. |
 | `crates/xcr-mobile` | [`xcr-ios`](https://github.com/xcr-org/xcr-ios), [`xcr-android`](https://github.com/xcr-org/xcr-android) | The platform-independent phone wallet: the light client and background controller (`core`), the touch screens (`ui`), the `winit` and `wgpu` runner (`runner`), the QR scanner (`rqrr`), the open-source licence audit (`licences::audit`), and a phone-sized desktop preview window (feature `desktop-preview`). |
-| `crates/xcr-multichain` | `xcr-mobile`, [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | The opt-in "Other assets" wallet. Launch offers Bitcoin, derived on the device from the Credits wallet's master seed. Litecoin, Ethereum, Base, Arbitrum, Solana and the XRP Ledger stay in the crate and are not offered until they have been reviewed. It is off until the user turns it on, and it contacts no server while it is off. |
+| `crates/xcr-multichain` | `xcr-mobile`, [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | The opt-in "Other assets" wallet for **Bitcoin and Litecoin**, derived on the device from the Credits wallet's master seed. Unshipped engines for Ethereum, Base, Arbitrum, Solana and the XRP Ledger live separately in `xcr-chain-review` and are not linked into this workspace until reviewed. It is off until the user turns it on, and it contacts no server while it is off. |
 
 Platform code lives in the app repositories: the background node and self-updater in `xcr-desktop`; UIKit, the Keychain and the AVFoundation camera in `xcr-ios`; `NativeActivity`, the Android Keystore and the NDK camera in `xcr-android`.
 
@@ -29,11 +29,11 @@ cargo deny check advisories bans sources
 
 ## Use
 
-These crates are not published to crates.io. Depend on them by git tag:
+These crates are not published to crates.io. Depend on them by commit hash (`rev`) or git tag:
 
 ```toml
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-X.Y.Z" }
-xcr-mobile = { git = "https://github.com/xcr-org/xcr-ui.git", tag = "ui-X.Y.Z" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "<40-hex-commit>" }
+xcr-mobile = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "<40-hex-commit>" }
 ```
 
 To see every component in light and dark mode, at phone and desktop density:
@@ -44,10 +44,10 @@ cargo run -p xcr-ui --example gallery
 
 ## Maintain
 
-- **Core pin:** each crate's `Cargo.toml` pins [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) by git tag (`core-X.Y.Z`). Change the tag in all three crates together.
-- **Licence notices:** `crates/xcr-mobile/tests/licence_notices.rs` compares `crates/xcr-mobile/assets/licences.txt` with the dependency tree on every test run. When you change the core tag, run `cargo fetch`, not `cargo update`, so that third-party crate versions stay as locked. If a dependency does change, regenerate the notices with `XCR_UPDATE_LICENCES=1 cargo test -p xcr-mobile --test licence_notices`.
-- **Releases:** after the change is on `main`, tag `ui-X.Y.Z`. The app repositories pin that tag.
-- **Live servers:** `.github/workflows/live-servers.yml` asks every default chain server and price source of `xcr-multichain` a real question once a week and whenever the defaults change. To run it yourself: `cargo test -p xcr-multichain --test live -- --ignored --nocapture`.
+- **Protocol pins:** each crate's `Cargo.toml` pins [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) by commit `rev`. Change the `rev` across all three crates together.
+- **Licence notices:** `crates/xcr-mobile/tests/licence_notices.rs` compares `crates/xcr-mobile/assets/licences.txt` with the dependency tree on every test run. When you change a protocol pin, run `cargo fetch`, not `cargo update`, so that third-party crate versions stay as locked. If a dependency does change, regenerate the notices with `XCR_UPDATE_LICENCES=1 cargo test -p xcr-mobile --test licence_notices`.
+- **Releases:** after a change is on `main`, downstream app repositories update their `xcr-ui` commit `rev` (or `ui-X.Y.Z` tag).
+- **Live servers:** to verify every default Bitcoin and Litecoin server and price source of `xcr-multichain` against live endpoints, run `cargo test -p xcr-multichain --test live -- --ignored --nocapture`.
 - **Independent updates:** a release of these crates never affects validator consensus and never requires a node upgrade.
 
 ## Documentation
@@ -60,12 +60,15 @@ cargo run -p xcr-ui --example gallery
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Core protocol, node (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`) and protocol specifications |
-| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, practice-network explorer feed and the EVM atomic-swap contract |
-| [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) (this repository) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and multi-chain wallet library (`xcr-multichain`) |
-| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop (`xcr-desktop`) for Windows and Linux (macOS coming soon), and its signed update manifests |
-| [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`), coming soon |
-| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`), coming soon |
+| [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
+| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node (`xcr-node`, `xcr-headless-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
+| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, explorer snapshotter and the EVM atomic-swap contract |
+| [`xcr-org/xcr-tui`](https://github.com/xcr-org/xcr-tui) | Shared text-app engine for `xcr-tui-wallet` and `xcr-tui-node` (packaged in `xcr-tui-linux` and `xcr-tui-windows`) |
+| [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) | Phrase-stretched launch and keyholder ceremony tool (`xcr-keys`) |
+| [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) (this repository) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and Bitcoin/Litecoin library (`xcr-multichain`) |
+| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop (`xcr-desktop`) for Linux and Windows (post-launch; macOS later), and its signed update manifests |
+| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`), post-launch |
+| [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`), post-launch |
 | [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
 
 ## Contributing

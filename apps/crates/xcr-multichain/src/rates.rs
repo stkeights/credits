@@ -148,6 +148,9 @@ pub fn fetch(
             currency,
         )?,
         RateSource::Custom(url) => {
+            if !crate::net::transport::url_is_allowed(url) || url.contains(['?', '#', '@']) {
+                return Err(NetError::InsecureUrl);
+            }
             coinbase_shape(transport, &format!("{url}?currency={ticker}"), currency)?
         }
         RateSource::CoinGecko => {

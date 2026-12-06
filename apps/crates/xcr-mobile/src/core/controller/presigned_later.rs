@@ -36,20 +36,20 @@
 //! pre-signed payment on a lane up to one of them (moving the lane forward).
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers.
-//! The pre-signed sends without a date go through core's `xcr_cli::payments` like before. Core
+//! The pre-signed sends without a date go through core's `xcr_wallet::payments` like before. Core
 //! prepares and sends dated ones and moves lanes only from a wallet file
 //! (`cli_presigned_prepare_not_before`, `cli_presigned_sign_offline`, `cli_presigned_broadcast`,
 //! `cli_lane_advance`), which a phone does not have, so this does the same with the unlocked
 //! seed and the rules in `xcr_sdk`.
 
-use xcr_cli::community::receipt_result;
-use xcr_cli::{cli_resolve_pocket_address, payments::read_presigned_any};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
     MAX_LANE_ID, PresignedTransferV2, SignedPresignedTransferV2, format_utc_minute,
     sign_lane_advance,
 };
 use xcr_types::{Address, Amount};
+use xcr_wallet::community::receipt_result;
+use xcr_wallet::{cli_resolve_account_address, payments::read_presigned_any};
 
 use super::{Worker, fee, mutate, network_error, now_secs, read};
 
@@ -161,10 +161,10 @@ impl Worker {
                 if not_before_unix <= now_secs() {
                     return self.fail("Pick a date that is still to come.");
                 }
-                let Ok(sender) = cli_resolve_pocket_address(&from, ep) else {
+                let Ok(sender) = cli_resolve_account_address(&from, ep) else {
                     return self.fail(format!("Couldn't find `{}` on the network.", from.trim()));
                 };
-                let Ok(recipient) = cli_resolve_pocket_address(&to, ep) else {
+                let Ok(recipient) = cli_resolve_account_address(&to, ep) else {
                     return self.fail(format!(
                         "Couldn't find `{}` on the network. A pre-signed transfer goes to a \
                          public address (address:…) or an @handle.",
@@ -210,8 +210,8 @@ impl Worker {
                     return self.fail("That isn't a prepared transfer with a date.");
                 };
                 // Signing is what authorises the payment; anyone can send it afterwards.
-                let shield = xcr_cli::co_pilot::ShieldTo::address(t.recipient);
-                if let Err(e) = xcr_cli::co_pilot::gate(&seed, &shield, t.amount) {
+                let shield = xcr_wallet::co_pilot::ShieldTo::address(t.recipient);
+                if let Err(e) = xcr_wallet::co_pilot::gate(&seed, &shield, t.amount) {
                     return self.fail(plain(&e.to_string(), None));
                 }
                 match t.sign_offline(&chain, &seed) {
@@ -250,7 +250,7 @@ impl Worker {
                         amount: t.amount,
                         fee: t.fee,
                         not_before_unix: t.not_before_unix,
-                        sig65: s.sig.clone(),
+                        signature_bytes: s.sig.clone(),
                     },
                     RPC_TIMEOUT,
                 );
@@ -277,7 +277,7 @@ impl Worker {
                 if !self.spendable_check(fee()) {
                     return;
                 }
-                let (me, pk, tx_id, sig65) =
+                let (me, pk, tx_id, signature_bytes) =
                     match sign_lane_advance(&chain, &seed, lane_id, new_seq, fee()) {
                         Ok(x) => x,
                         Err(e) => return self.fail(plain(e, None)),
@@ -291,7 +291,7 @@ impl Worker {
                         lane_id,
                         new_seq,
                         fee: fee(),
-                        sig65,
+                        signature_bytes,
                     },
                     RPC_TIMEOUT,
                 );
@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(lane_of(&t.to_uri()), want);
         let seed = [0x61; 32];
         let mine = PresignedTransferV2 {
-            sender: xcr_sdk::pocket_keypair(&seed).address(),
+            sender: xcr_sdk::account_keypair(&seed).address(),
             ..t.clone()
         };
         let chain = crate::core::net::Network::Testnet.profile().chain_domain();

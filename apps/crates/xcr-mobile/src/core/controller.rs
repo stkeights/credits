@@ -47,12 +47,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
-use xcr_cli::swaps::{load_fiat_escrows, load_swap_secrets};
 use xcr_sdk::{
     UnlockedSeed, encode_mnemonic_24, is_encrypted_wallet_bytes, newer_wallet_format,
     open_wallet_bytes,
 };
 use xcr_types::Amount;
+use xcr_wallet::swaps::{load_fiat_escrows, load_swap_secrets};
 
 use super::AUTO_LOCK_AFTER_SECS;
 use super::net::{Network, Nodes};
@@ -82,7 +82,7 @@ pub mod lightning;
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together, "Pledges").
 pub mod milestones;
-/// Paying with no internet and sending with poor internet (`xcr_cli::offline`).
+/// Paying with no internet and sending with poor internet (`xcr_wallet::offline`).
 mod offline;
 /// Payments waiting for a connection, sent once the phone reaches the network.
 pub mod outbox;
@@ -108,7 +108,7 @@ mod trade_plans;
 mod command;
 /// The command thread's dispatcher: busy labels and the handler for each command.
 mod dispatch;
-/// More ways to pay (`xcr_cli::payments`).
+/// More ways to pay (`xcr_wallet::payments`).
 mod payments;
 /// The poller thread: balance, market, swaps and incoming private payments.
 mod poller;
@@ -120,7 +120,7 @@ mod session;
 mod settings;
 /// Helpers shared by the command thread, the poller and the modules here.
 mod shared;
-/// Cross-chain swaps and P2P fiat (`xcr_cli::swaps`).
+/// Cross-chain swaps and P2P fiat (`xcr_wallet::swaps`).
 mod swaps;
 /// Token swaps, limit orders and pool liquidity.
 mod trade;
@@ -363,7 +363,7 @@ impl Controller {
     ) -> Option<Result<String, xcr_sdk::OwnershipError>> {
         let seed = self.seed.lock().unwrap();
         let seed = seed.as_ref()?;
-        Some(xcr_sdk::prove_pocket_ownership(
+        Some(xcr_sdk::prove_account_ownership(
             &seed.chain_domain(),
             seed.as_bytes(),
             challenge,

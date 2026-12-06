@@ -32,19 +32,19 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pockets and the vault guardian key on the phone: the parent sees a child's spending,
+//! Family Accounts and the vault guardian key on the phone: the parent sees a child's spending,
 //! and nothing that signs happens without the review sheet.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::family::PocketView;
-use xcr_cli::guardian::{GuardianStatus, GuardianView};
 use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{FamilySection, MobileApp, Route};
 use xcr_sdk::guardian_keys::GuardianRecord;
 use xcr_types::Hash32;
+use xcr_wallet::family::AccountView;
+use xcr_wallet::guardian::{GuardianStatus, GuardianView};
 
 fn harness(snap: Snapshot, setup: impl FnOnce(&mut MobileApp)) -> Harness<'static, MobileApp> {
     let ctx = egui::Context::default();
@@ -81,16 +81,16 @@ fn a_parent_sees_the_spending_and_ending_needs_the_review() {
 }
 
 #[test]
-fn a_child_sees_what_is_left_and_joins_when_it_has_no_pocket() {
+fn a_child_sees_what_is_left_and_joins_when_it_has_no_account() {
     let mut snap = demo_snapshot(Appearance::Light);
-    let mut mine: PocketView = snap.family.children[0].clone();
+    let mut mine: AccountView = snap.family.children[0].clone();
     mine.name = "From address:3d3d3d3d3d3d".into();
-    snap.family.my_pocket = Some(mine);
+    snap.family.my_account = Some(mine);
     let h = harness(snap.clone(), |app| app.open_family(FamilySection::Mine));
     assert!(h.query_by_label("Left to spend").is_some());
     assert!(h.query_by_label("Enter who you're paying").is_some());
 
-    snap.family.my_pocket = None;
+    snap.family.my_account = None;
     let h = harness(snap, |app| app.open_family(FamilySection::Mine));
     assert!(h.query_by_label("Make join code").is_some());
 }

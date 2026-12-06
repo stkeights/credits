@@ -35,9 +35,9 @@
 //! Local-currency invoices: paying one within an XCR limit, and making one.
 
 use egui::{RichText, Ui};
-use xcr_cli::payments::PaymentsAction;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::PaymentsAction;
 
 use super::{PasteField, State, act};
 use crate::core::{Command, Controller, Snapshot, now_secs};
@@ -107,7 +107,7 @@ fn pay_local_invoice(
         st.paste = Some(PasteField::LocalLink);
     }
     let link = st.local_link.trim().to_owned();
-    let inv = (!link.is_empty()).then(|| xcr_cli::payments::read_local_invoice(&link));
+    let inv = (!link.is_empty()).then(|| xcr_wallet::payments::read_local_invoice(&link));
     if let Some(Err(e)) = &inv {
         widgets::error(ui, pal, e);
     }

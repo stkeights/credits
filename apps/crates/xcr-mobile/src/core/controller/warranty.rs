@@ -37,19 +37,19 @@
 //! shows, and the shop's void note.
 //!
 //! A child of the controller, so it runs with the worker's own helpers. The deed itself is
-//! core's (`xcr_cli::deeds_and_endorsements`): issued here rather than through the Ownership
+//! core's (`xcr_wallet`): issued here rather than through the Ownership
 //! screen's command because the warranty book needs the new deed's id, which that command keeps
 //! to itself. The same steps and words as Credits Desktop's `backend/warranty.rs`.
 
 use std::path::PathBuf;
 
-use xcr_cli::deeds_and_endorsements::{
+use xcr_net_link::NodeRpcResponse;
+use xcr_types::Hash32;
+use xcr_wallet::ownership_panel::journal_file_name;
+use xcr_wallet::{
     DeedView, deed_fee, issue_deed_with_seed, list_deeds_and_endorsements,
     lookup_deed_or_endorsement,
 };
-use xcr_cli::ownership_panel::journal_file_name;
-use xcr_net::NodeRpcResponse;
-use xcr_types::Hash32;
 
 use super::{Worker, mutate, network_error, now_secs, read};
 use crate::core::warranty::{

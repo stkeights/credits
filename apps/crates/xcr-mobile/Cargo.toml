@@ -16,12 +16,13 @@ default = []
 desktop-preview = ["dep:arboard", "winit/default"]
 
 [dependencies]
-xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.6" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.6" }
-xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.6" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.6" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.6" }
-xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.6" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-net-link = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
 xcr-ui = { path = "../xcr-ui" }
 xcr-multichain = { path = "../xcr-multichain" }
 

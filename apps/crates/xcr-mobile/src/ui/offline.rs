@@ -36,19 +36,19 @@
 //! connection through someone who has one (`docs/OFFLINE.md`).
 //!
 //! Everything that signs goes through the review sheet (`docs/DESIGN.md`). The logic is shared
-//! with Credits Desktop in `xcr_cli::offline`.
+//! with Credits Desktop in `xcr_wallet::offline`.
 
 use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
-use xcr_cli::offline::{
-    ALLOWANCE_DAY_CHOICES, OfflineAction, RELAY_PREFIX, ReceivedStatus, RelayStatus, ShowCode,
-    offline_receive_link, parse_offline_recipient, read_relay_code,
-};
 use xcr_sdk::history::format_utc_minute;
 use xcr_sdk::offline_allowance::OFFLINE_PAYMENT_PREFIX;
 use xcr_sdk::{QrCode, hex_encode, parse_decimal_xcr};
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::offline::{
+    ALLOWANCE_DAY_CHOICES, OfflineAction, RELAY_PREFIX, ReceivedStatus, RelayStatus, ShowCode,
+    offline_receive_link, parse_offline_recipient, read_relay_code,
+};
 
 use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S, SUBHEAD};

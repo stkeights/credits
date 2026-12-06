@@ -111,7 +111,8 @@ fn a_lock_is_refused_before_anything_is_signed_when_it_cant_work() {
     let maker = Address::from_bytes([0x4c; 32]);
     // A real-Bitcoin invoice on the practice network.
     let (_, _, real) =
-        xcr_cli::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, MADE, [3; 32]).unwrap();
+        xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, MADE, [3; 32])
+            .unwrap();
     lightning(
         &ctrl,
         LightningCommand::Lock {

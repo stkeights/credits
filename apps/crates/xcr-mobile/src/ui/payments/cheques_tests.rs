@@ -37,7 +37,7 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_sdk::{MeterReading, MeteredCheck, meter_keypair};
+use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
 use xcr_types::{Address, Amount};
 
 use super::Section;
@@ -149,9 +149,9 @@ fn snap_parts(text: &str) -> usize {
 }
 
 /// A cheque from a payer to `payee`, and a reading for `total` on it.
-fn cheque_with_reading(payee: Address, total: Amount) -> (MeteredCheck, String, String) {
+fn cheque_with_reading(payee: Address, total: Amount) -> (MeteredCheque, String, String) {
     let secret = [0x71; 32];
-    let check = MeteredCheck::issue(
+    let check = MeteredCheque::issue(
         &demo_chain(),
         &[0x72; 32],
         payee,
@@ -169,7 +169,7 @@ fn cheque_with_reading(payee: Address, total: Amount) -> (MeteredCheck, String, 
 #[test]
 fn a_scanned_cheque_and_reading_open_get_paid_and_cashing_reviews_the_reading() {
     let snap = demo_snapshot(Appearance::Light);
-    let me = xcr_sdk::pocket_keypair(&DEMO_SEED).address();
+    let me = xcr_sdk::account_keypair(&DEMO_SEED).address();
     assert_eq!(me, snap.address);
     let total = Amount::from_bits(12_400_000);
     let (check, cheque, reading) = cheque_with_reading(me, total);
@@ -217,7 +217,7 @@ fn a_cheque_for_someone_else_a_stray_reading_and_a_closed_cheque_cannot_be_cashe
     let stray = MeterReading::sign(
         &demo_chain(),
         &[0x75; 32],
-        &MeteredCheck::issue(
+        &MeteredCheque::issue(
             &demo_chain(),
             &[0x72; 32],
             me,

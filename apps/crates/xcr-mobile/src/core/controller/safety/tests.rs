@@ -37,9 +37,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use xcr_cli::vault_and_legacy_cli::parse_legacy_recipient_specs;
 use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, UnlockedSeed, ZeroizingSeed, split_secret_shamir};
 use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
+use xcr_wallet::legacy_cli::parse_legacy_recipient_specs;
 
 use super::SafetyCommand;
 use super::view::{clear_wallet_view, reset_network_scoped_state, restore_real_view};
@@ -126,7 +126,7 @@ fn switching_networks_isolates_account_vault_legacy_and_handle_state() {
     save_vault_for_network(&paths, Network::Testnet, testnet_seed.as_bytes(), &st.vault).unwrap();
     st.balance = Amount::from_credits(500).unwrap();
     st.legacy = LegacyView {
-        status: xcr_net::LegacyOwnerStatusWire {
+        status: xcr_net_link::LegacyOwnerStatusWire {
             owner: testnet_addr,
             has_policy: true,
             recipient_count: 2,
@@ -139,7 +139,7 @@ fn switching_networks_isolates_account_vault_legacy_and_handle_state() {
         },
         synced: true,
         executor_card: Some((testnet_addr, "xcrlegacy1_demo".into())),
-        finalized_gifts: vec![xcr_cli::vault_and_legacy_cli::DiscoveredFinalizedLegacy {
+        finalized_gifts: vec![xcr_wallet::legacy_cli::DiscoveredFinalizedLegacy {
             deceased_owner: Address::from_bytes([0x22; 32]),
             finalized_epoch: 900,
             one_time_address: Address::from_bytes([0x33; 32]),
@@ -284,8 +284,8 @@ fn foreground_lifecycle_and_shamir_legacy_roundtrip() {
 
 #[test]
 fn the_shields_refusal_is_said_in_the_apps_words() {
-    use xcr_cli::co_pilot::{ShieldTo, gate, register_shield_store, set_shield};
     use xcr_sdk::co_pilot::ShieldPolicy;
+    use xcr_wallet::co_pilot::{ShieldTo, gate, register_shield_store, set_shield};
     let dir = std::env::temp_dir().join(format!("xcr-mobile-shield-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

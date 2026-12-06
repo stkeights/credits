@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Deeds, endorsements and the deposit filter in Credits Mobile: commands reach the shared
-//! panel logic (`xcr_cli::ownership_panel`, tested against a real daemon in `xcr-cli`), and the
+//! panel logic (`xcr_wallet::ownership_panel`, tested against a real daemon in `xcr-cli`), and the
 //! Ownership screen under You draws them. Offline.
 
 use std::path::PathBuf;
@@ -41,11 +41,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
-use xcr_cli::ownership_panel::OwnershipCommand;
 use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Command, Controller, MemoryStore, SecureStore, Snapshot};
 use xcr_mobile::ui::{MobileApp, Route};
+use xcr_wallet::ownership_panel::OwnershipCommand;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-ownership-{tag}-{}", std::process::id()));

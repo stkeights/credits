@@ -76,8 +76,8 @@ pub enum Command {
     /// Moves the money to the prepared wallet and switches to it.
     ConfirmWalletMove,
     DismissWalletMove,
-    /// Deeds, endorsements and the deposit filter (`xcr_cli::ownership_panel`).
-    Ownership(xcr_cli::ownership_panel::OwnershipCommand),
+    /// Deeds, endorsements and the deposit filter (`xcr_wallet::ownership_panel`).
+    Ownership(xcr_wallet::ownership_panel::OwnershipCommand),
     SetAppearance(Appearance),
     SetHideFigures(bool),
     SetNetwork(Network),
@@ -162,7 +162,7 @@ pub enum Command {
     /// Asks the practice network for its 25 starter XCR again.
     GetPracticeCoins,
 
-    // Cross-chain swaps (see `xcr_cli::swaps`).
+    // Cross-chain swaps (see `xcr_wallet::swaps`).
     /// Offer `xcr` for `counter_amount` of another chain's coin. Makes and saves the secret.
     PostSwapOffer {
         counter_asset: String,
@@ -202,11 +202,11 @@ pub enum Command {
         buyer_cosig_hex: String,
     },
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency
-    /// invoices (`xcr_cli::payments`). Money-moving actions come here only after a review.
-    Payments(xcr_cli::payments::PaymentsAction),
-    /// Receipts, travel-rule details, refunds and reserves checks (`xcr_cli::merchant`).
+    /// invoices (`xcr_wallet::payments`). Money-moving actions come here only after a review.
+    Payments(xcr_wallet::payments::PaymentsAction),
+    /// Receipts, travel-rule details, refunds and reserves checks (`xcr_wallet::merchant`).
     /// Money-moving actions come here only after a review.
-    Merchant(xcr_cli::merchant::MerchantAction),
+    Merchant(xcr_wallet::merchant::MerchantAction),
     /// Tills: this device's name and number, and refunds from a till. A refund comes here
     /// only after a review.
     Tills(TillsCommand),
@@ -220,14 +220,14 @@ pub enum Command {
     GroupTabs(group_tabs::GroupTabCommand),
     /// Pledges paid in stages. Actions that sign come here only after a review.
     Milestones(milestones::MilestoneCommand),
-    /// Family Pockets (`xcr_cli::family`). Actions that sign come here only after a review.
-    Family(xcr_cli::family::FamilyAction),
-    /// The vault guardian key (`xcr_cli::guardian`).
-    Guardian(xcr_cli::guardian::GuardianAction),
+    /// Family Accounts (`xcr_wallet::family`). Actions that sign come here only after a review.
+    Family(xcr_wallet::family::FamilyAction),
+    /// The vault guardian key (`xcr_wallet::guardian`).
+    Guardian(xcr_wallet::guardian::GuardianAction),
 
     /// Offline allowances and payments, and payments passed on by someone else
-    /// (`xcr_cli::offline`). Money-moving actions come here only after a review.
-    Offline(xcr_cli::offline::OfflineAction),
+    /// (`xcr_wallet::offline`). Money-moving actions come here only after a review.
+    Offline(xcr_wallet::offline::OfflineAction),
     /// The outbox: keeping someone's code to pass on, sending what waits, Try again, Remove.
     Outbox(super::outbox::OutboxCommand),
     /// Alerts, contacts, check words, envelopes and the duress PIN.

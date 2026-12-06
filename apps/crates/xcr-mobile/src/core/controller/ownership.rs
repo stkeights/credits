@@ -33,9 +33,9 @@
 // ============================================================================================== //
 
 //! Deeds, endorsements and the deposit filter on the command thread. The commands themselves
-//! are shared with Credits Desktop (`xcr_cli::ownership_panel`).
+//! are shared with Credits Desktop (`xcr_wallet::ownership_panel`).
 
-use xcr_cli::ownership_panel::{self, OwnershipCommand, OwnershipCtx};
+use xcr_wallet::ownership_panel::{self, OwnershipCommand, OwnershipCtx};
 
 use super::{Worker, mutate, now_secs, read, toast};
 

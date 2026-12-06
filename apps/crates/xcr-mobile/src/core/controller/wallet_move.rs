@@ -37,9 +37,9 @@
 use std::fs;
 use std::sync::Mutex;
 
-use xcr_cli::{SafeSendError, cli_move_to_new_wallet_with_seeds};
 use xcr_sdk::{ZeroizingSeed, encode_mnemonic_24, open_wallet_bytes};
 use xcr_types::Amount;
+use xcr_wallet::{SafeSendError, cli_move_to_new_wallet_with_seeds};
 
 use super::Worker;
 use super::shared::{mutate, network_error, read};
@@ -101,7 +101,7 @@ impl Worker {
         };
         let words = encode_mnemonic_24(&new_seed);
         let network = read(&self.state).network.profile();
-        let new_short = xcr_sdk::pocket_keypair(&xcr_sdk::network_seed(&new_seed, network))
+        let new_short = xcr_sdk::account_keypair(&xcr_sdk::network_seed(&new_seed, network))
             .address()
             .short_hex();
         *PENDING_MOVE.lock().unwrap() = Some(ZeroizingSeed::new(new_seed));

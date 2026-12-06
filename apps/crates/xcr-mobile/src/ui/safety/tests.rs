@@ -80,7 +80,7 @@ fn a_look_alike_review_warns_first_and_renames_the_button() {
 fn live_veto_banner_shows_on_active_claim_and_unfinalized_gifts_never_surface() {
     let mut snap = demo_snapshot(Appearance::Light);
     snap.legacy.synced = true;
-    snap.legacy.status = xcr_net::LegacyOwnerStatusWire {
+    snap.legacy.status = xcr_net_link::LegacyOwnerStatusWire {
         owner: snap.address,
         has_policy: true,
         recipient_count: 2,
@@ -94,7 +94,7 @@ fn live_veto_banner_shows_on_active_claim_and_unfinalized_gifts_never_surface() 
     // Even if a synthetic entry with finalized_epoch == 0 were injected, UI skips it, while a
     // finalized entry (`finalized_epoch > 0`) renders its personal message:
     snap.legacy.finalized_gifts = vec![
-        xcr_cli::vault_and_legacy_cli::DiscoveredFinalizedLegacy {
+        xcr_wallet::legacy_cli::DiscoveredFinalizedLegacy {
             deceased_owner: xcr_types::Address::from_bytes([0xAA; 32]),
             finalized_epoch: 0,
             one_time_address: xcr_types::Address::from_bytes([0xBB; 32]),
@@ -103,7 +103,7 @@ fn live_veto_banner_shows_on_active_claim_and_unfinalized_gifts_never_surface() 
             claimed_amount: Amount::ZERO,
             claimed: false,
         },
-        xcr_cli::vault_and_legacy_cli::DiscoveredFinalizedLegacy {
+        xcr_wallet::legacy_cli::DiscoveredFinalizedLegacy {
             deceased_owner: xcr_types::Address::from_bytes([0xCC; 32]),
             finalized_epoch: 48_000,
             one_time_address: xcr_types::Address::from_bytes([0xDD; 32]),

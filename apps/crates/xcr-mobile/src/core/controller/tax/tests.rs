@@ -458,7 +458,7 @@ fn the_poller_prices_a_new_payment_in_its_own_wallets_book() {
 
     let dir = temp_dir("poller");
     let seed = [0x61; 32];
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let state = Arc::new(Mutex::new(Arc::new(Snapshot {
         address: me,
         network: Network::Mainnet,

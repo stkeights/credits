@@ -38,12 +38,12 @@
 use std::time::Instant;
 
 use egui::{RichText, Ui};
-use xcr_cli::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 use xcr_sdk::cancel_copilot::parse_copilot_key_code;
 use xcr_sdk::co_pilot::{DEFAULT_SHIELD_WINDOW_SECS, ShieldDecision, ShieldPolicy};
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
 use xcr_ui::{Icon, StatusChip, Tone as ChipTone};
+use xcr_wallet::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 
 use super::{PasteField, REFRESH_EVERY, State};
 use crate::core::controller::cancellable::CancellableCommand;
@@ -132,7 +132,7 @@ pub fn held(snap: &Snapshot, to: &Recipient, amount: Amount) -> Option<(u64, Str
 /// Why the shield will refuse this payment outright, if it will: it holds the payment, and a
 /// private address can't take a cancel window.
 pub fn blocks(snap: &Snapshot, to: &Recipient, amount: Amount) -> Option<String> {
-    if matches!(to, Recipient::Pocket(_) | Recipient::Handle(_)) {
+    if matches!(to, Recipient::Account(_) | Recipient::Handle(_)) {
         return None;
     }
     let (_, why) = held(snap, to, amount)?;

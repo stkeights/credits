@@ -35,8 +35,8 @@
 //! Demo data for the newer parts of Together: a group splitting a trip's costs, and two
 //! pledges paid in stages.
 
-use xcr_cli::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 use xcr_types::{Address, Amount};
+use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 
 use super::{id, xcr};
 use crate::core::controller::group_tabs::GroupTabsView;

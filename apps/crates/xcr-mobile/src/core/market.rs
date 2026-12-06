@@ -39,7 +39,7 @@
 
 use std::collections::HashMap;
 
-use xcr_net::{NodeRpcRequest, NodeRpcResponse};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{BestPriceQuote, BookLevel, ConvertingQuote};
 use xcr_types::{Address, Amount, Hash32};
 

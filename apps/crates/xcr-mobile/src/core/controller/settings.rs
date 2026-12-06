@@ -35,9 +35,9 @@
 //! What the Settings screen changes: appearance, hidden figures, the network in use, the
 //! backup reminder and the wallet's handle. Also the two commands that only nudge the app.
 
-use xcr_cli::cli_register_handle_with_seed;
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
+use xcr_wallet::cli_register_handle_with_seed;
 
 use super::shared::{mutate, network_error, read};
 use super::{Worker, safety};
@@ -46,12 +46,12 @@ use crate::core::state::Appearance;
 use crate::core::storage::save_network_handle;
 
 /// Tells core which network the app is on. Core keeps one network for the whole process
-/// (`xcr_cli::cli_network`, mainnet unless told), and uses it for the scam shield's cancel
+/// (`xcr_wallet::cli_network`, mainnet unless told), and uses it for the scam shield's cancel
 /// windows, the kit file's name and the decoy's keys in Silent SOS, the fiat escrow's mediator
 /// rule and every other `cli_*` helper. Called before anything runs on a network: at start,
 /// on every switch, and when a decoy session ends and the real wallet's network is back.
 pub(super) fn tell_core_network(n: Network) {
-    xcr_cli::set_cli_network(n.profile());
+    xcr_wallet::set_cli_network(n.profile());
 }
 
 impl Worker {

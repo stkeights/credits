@@ -38,11 +38,11 @@
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers.
 //! The wallet-side logic is shared with `xcr-cli` and `xcr-desktop` in
-//! `xcr_cli::vault_and_legacy_cli`, `xcr_cli::wallet_safety`, and `xcr_cli::duress_pin`.
+//! `xcr_wallet::legacy_cli`, `xcr_wallet::wallet_safety`, and `xcr_wallet::duress_pin`.
 
-use xcr_cli::wallet_safety::SafetyAction;
 use xcr_sdk::{ShamirShare, ZeroizingSeed, combine_secret_shamir};
 use xcr_types::Amount;
+use xcr_wallet::wallet_safety::SafetyAction;
 
 /// The router for [`SafetyCommand`].
 mod commands;
@@ -95,7 +95,7 @@ pub enum SafetyCommand {
         timelock_ms: u64,
     },
     /// Queues a time-locked withdrawal of `amount` from the Safety Vault to `destination`
-    /// (empty string sends back to this wallet's own Pocket).
+    /// (empty string sends back to this wallet's own Account).
     VaultQueueWithdrawal {
         amount: Amount,
         destination: String,
@@ -114,7 +114,7 @@ pub enum SafetyCommand {
     /// Clears the wallet's Heartbeat Legacy Split policy on-chain.
     ClearLegacyPolicy,
     /// Zero-fee 1-tap owner Heartbeat Check-In resetting `last_active_epoch`.
-    HeartbeatPing,
+    ProofOfLife,
     /// Zero-fee 1-tap Live Veto aborting an active Legacy claim during its grace window.
     CancelLegacyClaim,
     /// Exports `(owner_address, xcrlegacy1_...)` so an executor can sweep shielded pool notes
@@ -153,7 +153,7 @@ impl SafetyCommand {
             Self::VaultEmergencyCancel { .. } => Some("Cancelling withdrawal…"),
             Self::SaveLegacyPolicy { .. } => Some("Saving Legacy Split plan…"),
             Self::ClearLegacyPolicy => Some("Clearing Legacy Split plan…"),
-            Self::HeartbeatPing => Some("Checking in…"),
+            Self::ProofOfLife => Some("Checking in…"),
             Self::CancelLegacyClaim => Some("Cancelling Legacy claim…"),
             Self::CheckFinalizedLegacyGifts => Some("Checking finalized Legacy gifts…"),
             Self::Shield(c) => c.busy_label(),

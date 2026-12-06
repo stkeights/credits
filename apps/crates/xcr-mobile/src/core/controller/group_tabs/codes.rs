@@ -35,9 +35,9 @@
 //! What other members send and this wallet sends back: the report on each pasted code,
 //! agreeing to one entry, and core's refusals in the app's words.
 
-use xcr_cli::group_tabs::{Imported, import_codes};
 use xcr_sdk::group_tabs::{ExpenseKind, GroupTabBook, Recorded, TabError};
 use xcr_types::Hash32;
+use xcr_wallet::group_tabs::{Imported, import_codes};
 
 use super::super::network_error;
 use super::view::{ImportLine, ShareCode, describe, group_name, member_names};
@@ -156,7 +156,7 @@ pub fn agree_to(
     let loaded = GroupTabBook::load(book, seed).map_err(io)?;
     let tab = loaded.tab(group).ok_or("That group isn't on this phone.")?;
     let found = tab.entry(entry).ok_or("That entry isn't on this phone.")?;
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     if !found.missing_signers().is_ok_and(|m| m.contains(&me)) {
         return Err(String::from("That entry isn't waiting for you."));
     }

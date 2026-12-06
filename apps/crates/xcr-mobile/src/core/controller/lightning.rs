@@ -36,16 +36,16 @@
 //! the payer's lock, the other side's check and claim, and taking an unclaimed lock back.
 //!
 //! The lock is an ordinary Credits hash-locked payment signed on this command thread
-//! (`xcr_cli::cli_htlc_lock_with_seed`, which also runs core's co-pilot check), tied to the
+//! (`xcr_wallet::cli_htlc_lock_with_seed`, which also runs core's co-pilot check), tied to the
 //! invoice's payment hash with a time limit inside the invoice's expiry, as core's
 //! `cli_lock_xcr_to_bolt11` does. The lock's ID is worked out and kept before it is sent, so a
 //! lock whose answer never arrived is still followed.
 
 use std::path::Path;
 
-use xcr_cli::swaps::{self, HtlcView, map_wire_htlcs};
 use xcr_sdk::{htlc_lock_signing_digest, random_salt16};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::swaps::{self, HtlcView, map_wire_htlcs};
 
 use super::shared::{Books, mutate, network_error, read, receipt, toast};
 use super::{Shared, Worker, fee, now_secs};
@@ -181,7 +181,7 @@ impl Worker {
 
     /// The network's locks, read now, and kept in the snapshot for the screens.
     fn fresh_htlcs(&self) -> Result<Vec<HtlcView>, String> {
-        let list = xcr_cli::cli_htlc_list(self.endpoint()).map_err(|e| network_error(&e))?;
+        let list = xcr_wallet::cli_htlc_list(self.endpoint()).map_err(|e| network_error(&e))?;
         let htlcs = map_wire_htlcs(list);
         mutate(&self.state, |st| st.swaps.htlcs = htlcs.clone());
         Ok(htlcs)
@@ -258,7 +258,7 @@ impl Worker {
         if !self.update_lightning(seed, |items| lightning::upsert(items, item)) {
             return;
         }
-        let res = xcr_cli::cli_htlc_lock_with_seed(
+        let res = xcr_wallet::cli_htlc_lock_with_seed(
             seed,
             &lightning::full_address(&maker),
             xcr,

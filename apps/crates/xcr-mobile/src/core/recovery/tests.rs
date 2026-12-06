@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 use xcr_consensus::NetworkProfile;
-use xcr_sdk::{decode_mnemonic_24, encode_century_bytes, encode_mnemonic_24, lookup_word};
+use xcr_sdk::{decode_mnemonic_24, encode_century_rs_codeword, encode_mnemonic_24, lookup_word};
 
 use super::phrase::{self, Options, Plan, Read};
 use super::plate::{self, Cell, PlateProblem, Tally};
@@ -84,7 +84,7 @@ fn a_plate_round_trips_with_eight_groups_unreadable() {
 #[test]
 fn misread_groups_are_put_right_and_named() {
     let s = seed();
-    let truth = encode_century_bytes(&s);
+    let truth = encode_century_rs_codeword(&s);
     let mut cells = typed(&s);
     // 2 unreadable and 3 misread: 2 * 3 + 2 = 8, the most the spare groups cover.
     cells[1] = Cell::Unreadable;
@@ -291,7 +291,7 @@ fn two_missing_words_need_an_address_and_find_the_one_that_matches() {
     let (r4, r15) = (root(list[4]), root(list[15]));
     let opts = options_for(&words, &[(4, &r4, Read::Start), (15, &r15, Read::Start)]);
     let keys = xcr_sdk::network_seed(&s, NetworkProfile::TestnetBeta);
-    let mine = xcr_sdk::pocket_keypair(&keys).address();
+    let mine = xcr_sdk::account_keypair(&keys).address();
     let want = phrase::parse_address(&mine.short_hex()).unwrap();
     let out = Search::start(
         indices(&opts),

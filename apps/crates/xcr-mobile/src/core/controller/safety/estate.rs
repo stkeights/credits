@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The estate seal (`xcr_cli::estate_seal`): the owner's inheritance kit split into `K`-of-`N`
+//! The estate seal (`xcr_wallet::estate_seal`): the owner's inheritance kit split into `K`-of-`N`
 //! cards for the people they trust, and the heirs' side, who bring `K` cards together and claim
 //! through the owner's Legacy Split plan. The network itself begins a claim once the owner has
 //! been inactive for the plan's period and makes the plan final once the grace period has
@@ -46,13 +46,13 @@
 
 use std::fmt;
 
-use xcr_cli::estate_seal::{
-    EstateStage, claim_estate_seal, fetch_estate_stage, open_estate_seal,
-    split_estate_seal_with_seed,
-};
 use xcr_crypto::{domain_hash, os_random_32};
 use xcr_sdk::estate_seal::{EstateCard, EstateSealError, read_estate_cards};
 use xcr_types::Address;
+use xcr_wallet::estate_seal::{
+    EstateStage, claim_estate_seal, fetch_estate_stage, open_estate_seal,
+    split_estate_seal_with_seed,
+};
 
 use super::EPOCHS_PER_DAY;
 use crate::core::controller::{Worker, mutate, network_error, read};

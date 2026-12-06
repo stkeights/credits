@@ -36,12 +36,12 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::group_tabs::{
+use xcr_sdk::group_tabs::{Countersignature, Group, Split};
+use xcr_sdk::{account_keypair, parse_decimal_xcr};
+use xcr_types::{Address, Amount};
+use xcr_wallet::group_tabs::{
     add_expense, create_group, export_tab, import_codes, join_group, parse_split,
 };
-use xcr_sdk::group_tabs::{Countersignature, Group, Split};
-use xcr_sdk::{parse_decimal_xcr, pocket_keypair};
-use xcr_types::{Address, Amount};
 
 use super::view::{ShareCode, build, signed_amount};
 use super::{SplitChoice, agree_to, group_tab_book_path, plain_refusal};
@@ -54,7 +54,7 @@ struct Phone {
 impl Phone {
     fn new(dir: &std::path::Path, n: u8) -> Self {
         let seed = [n; 32];
-        let address = pocket_keypair(&seed).address();
+        let address = account_keypair(&seed).address();
         Self {
             seed,
             book: group_tab_book_path(dir, &address, "testnet"),
@@ -62,7 +62,7 @@ impl Phone {
     }
 
     fn address(&self) -> Address {
-        pocket_keypair(&self.seed).address()
+        account_keypair(&self.seed).address()
     }
 
     fn import(&self, text: &str) {

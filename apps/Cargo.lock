@@ -4451,30 +4451,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
-name = "xcr-cli"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
-dependencies = [
- "xcr-consensus",
- "xcr-crypto",
- "xcr-net",
- "xcr-ponc",
- "xcr-sdk",
- "xcr-stark",
- "xcr-types",
- "xcr-wallet",
- "xcr-zk",
-]
-
-[[package]]
 name = "xcr-codec"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 
 [[package]]
 name = "xcr-consensus"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -4484,7 +4466,6 @@ dependencies = [
 [[package]]
 name = "xcr-contracts"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4494,7 +4475,6 @@ dependencies = [
 [[package]]
 name = "xcr-crypto"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 dependencies = [
  "xcr-os-rng",
  "xcr-types",
@@ -4502,8 +4482,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-durable-fs"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
+version = "0.5.7"
 
 [[package]]
 name = "xcr-mobile"
@@ -4519,14 +4498,15 @@ dependencies = [
  "rqrr",
  "wgpu",
  "winit",
- "xcr-cli",
  "xcr-consensus",
  "xcr-crypto",
  "xcr-multichain",
- "xcr-net",
+ "xcr-net-link",
  "xcr-sdk",
+ "xcr-secrets",
  "xcr-types",
  "xcr-ui",
+ "xcr-wallet",
 ]
 
 [[package]]
@@ -4545,25 +4525,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "xcr-net"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
+name = "xcr-net-link"
+version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-durable-fs",
+ "xcr-net-protocol",
+ "xcr-os-rng",
  "xcr-types",
- "xcr-wire",
+]
+
+[[package]]
+name = "xcr-net-protocol"
+version = "0.5.6"
+dependencies = [
+ "xcr-codec",
+ "xcr-consensus",
+ "xcr-contracts",
+ "xcr-crypto",
+ "xcr-ponc",
+ "xcr-types",
 ]
 
 [[package]]
 name = "xcr-os-rng"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 
 [[package]]
 name = "xcr-ponc"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -4571,8 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-release"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
+version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4581,8 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-sdk"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
+version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",
@@ -4597,8 +4585,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-secrets"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
+version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4609,7 +4596,6 @@ dependencies = [
 [[package]]
 name = "xcr-stark"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -4618,7 +4604,6 @@ dependencies = [
 [[package]]
 name = "xcr-types"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 
 [[package]]
 name = "xcr-ui"
@@ -4633,13 +4618,12 @@ dependencies = [
 
 [[package]]
 name = "xcr-wallet"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
+version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
  "xcr-durable-fs",
- "xcr-net",
+ "xcr-net-link",
  "xcr-sdk",
  "xcr-stark",
  "xcr-types",
@@ -4647,22 +4631,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "xcr-wire"
-version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
-dependencies = [
- "xcr-codec",
- "xcr-consensus",
- "xcr-contracts",
- "xcr-crypto",
- "xcr-ponc",
- "xcr-types",
-]
-
-[[package]]
 name = "xcr-zk"
 version = "0.5.6"
-source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.5.6#4735e45803beff38f04ae5123d7df584cb600d89"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -4988,3 +4958,39 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[patch.unused]]
+name = "xcr-net-operator"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-request-handlers"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-state"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-cli"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-gpu-sys"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-node"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-node-ledger"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-node-update-daemon"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-storage"
+version = "0.5.7"

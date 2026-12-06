@@ -68,7 +68,7 @@ impl Worker {
                 let matches_current_wallet = *recovered.as_bytes() == master;
                 let net = read(&self.state).network.profile();
                 let recovered_short_address =
-                    xcr_sdk::pocket_keypair(&xcr_sdk::network_seed(recovered.as_bytes(), net))
+                    xcr_sdk::account_keypair(&xcr_sdk::network_seed(recovered.as_bytes(), net))
                         .address()
                         .short_hex();
                 let recovery_words = encode_mnemonic_24(recovered.as_bytes());

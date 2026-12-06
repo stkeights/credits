@@ -32,16 +32,16 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Cross-chain swaps and P2P fiat. The logic is in `xcr_cli::swaps`, shared with the
+//! Cross-chain swaps and P2P fiat. The logic is in `xcr_wallet::swaps`, shared with the
 //! desktop; this only checks balances, keeps the snapshot current and saves to disk.
 
-use xcr_cli::swaps::{
+use xcr_net_link::NodeRpcResponse;
+use xcr_types::{Amount, Hash32};
+use xcr_wallet::swaps::{
     self, LocalFiatEscrow, buyer_sign_fiat_sent, decode_fiat_escrow_ticket, decode_pubkey_hex66,
     fiat_lock_total, post_cross_chain_offer, save_fiat_escrows, seller_bond,
     seller_release_fiat_escrow,
 };
-use xcr_net::NodeRpcResponse;
-use xcr_types::{Amount, Hash32};
 
 use super::Worker;
 use super::shared::{fee, mutate, network_error, read, receipt, toast};

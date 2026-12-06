@@ -186,7 +186,11 @@ mod tests {
             ["http://192.168.1.5:3002/api"]
         );
         assert_eq!(
-            e.set(ChainId::Litecoin, Network::Mainnet, "http://litecoinspace.org"),
+            e.set(
+                ChainId::Litecoin,
+                Network::Mainnet,
+                "http://litecoinspace.org"
+            ),
             Err(EndpointError::Insecure)
         );
         assert_eq!(

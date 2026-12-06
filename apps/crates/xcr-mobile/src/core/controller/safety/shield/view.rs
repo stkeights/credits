@@ -39,14 +39,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use xcr_cli::co_pilot::{self, WatchedStatus};
-use xcr_cli::copilot_chain;
 use xcr_sdk::EncryptedActivityLog;
 use xcr_sdk::cancel_copilot::copilot_key_code;
 use xcr_sdk::co_pilot::{
     CoPilotBook, CoPilotMemo, KnownParty, ShieldDecision, ShieldPolicy, network_window_limits,
 };
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::co_pilot::{self, WatchedStatus};
+use xcr_wallet::copilot_chain;
 
 use crate::core::controller::{Shared, mutate, now_secs, read, toast};
 use crate::core::net::Network;
@@ -215,7 +215,7 @@ pub(in crate::core::controller) fn notes_stub(
 
 /// The log beside [`notes_stub`].
 pub(in crate::core::controller) fn notes_log(stub: &Path) -> PathBuf {
-    xcr_cli::cli_sidecar_path(stub, "history")
+    xcr_wallet::cli_sidecar_path(stub, "history")
 }
 
 /// True for the note of a payment that is a co-pilot's or a guardian's message, not money
@@ -310,7 +310,7 @@ pub(in crate::core::controller) fn refresh(
     node: Option<SocketAddr>,
 ) {
     let st = read(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     if st.address != me {
         return;
     }
@@ -385,7 +385,7 @@ pub(in crate::core::controller) fn poll(
     node: SocketAddr,
 ) {
     let st = read(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     if st.address != me {
         return;
     }

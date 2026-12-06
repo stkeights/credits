@@ -32,13 +32,13 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pockets and the vault guardian key on the command thread. The wallet logic is shared
-//! with Credits Desktop in `xcr_cli::family` and `xcr_cli::guardian`; anything that signs
+//! Family Accounts and the vault guardian key on the command thread. The wallet logic is shared
+//! with Credits Desktop in `xcr_wallet::family` and `xcr_wallet::guardian`; anything that signs
 //! arrives here only after the review sheet.
 
-use xcr_cli::family::FamilyAction;
-use xcr_cli::guardian::GuardianAction;
-use xcr_cli::payments::PaymentsCtx;
+use xcr_wallet::family::FamilyAction;
+use xcr_wallet::guardian::GuardianAction;
+use xcr_wallet::payments::PaymentsCtx;
 
 use super::{Worker, mutate, now_secs, read};
 use crate::core::net::Network;
@@ -63,7 +63,7 @@ impl Worker {
         // Background refreshes stay quiet when they fail; the screen keeps what it had.
         let quiet = action.is_background();
         let mut view = snap.family.clone();
-        let res = xcr_cli::family::run(action, &ctx, &mut view);
+        let res = xcr_wallet::family::run(action, &ctx, &mut view);
         mutate(&self.state, |st| st.family = view);
         match res {
             Ok(m) if !m.is_empty() => self.ok(m),
@@ -78,7 +78,7 @@ impl Worker {
         let ctx = self.wallet_ctx(snap.network, &dir);
         let quiet = action.is_background();
         let mut view = snap.guardian.clone();
-        let res = xcr_cli::guardian::run(action, &ctx, &mut view);
+        let res = xcr_wallet::guardian::run(action, &ctx, &mut view);
         mutate(&self.state, |st| st.guardian = view);
         match res {
             Ok(m) if !m.is_empty() => self.ok(m),

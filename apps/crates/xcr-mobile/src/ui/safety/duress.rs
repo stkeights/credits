@@ -35,8 +35,8 @@
 //! The duress PIN and its decoy wallet.
 
 use egui::{RichText, Ui};
-use xcr_cli::wallet_safety::SafetyAction;
 use xcr_sdk::MIN_DURESS_PIN_LEN;
+use xcr_wallet::wallet_safety::SafetyAction;
 
 use super::{State, act};
 use crate::core::controller::safety::SafetyCommand;

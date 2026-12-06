@@ -38,18 +38,18 @@
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers.
 //! This wallet's own payments signed to send later live in core's offline record
-//! (`xcr_cli::offline`): core sends them by itself on each refresh, counts their tries, and is
+//! (`xcr_wallet::offline`): core sends them by itself on each refresh, counts their tries, and is
 //! asked to send or remove one when the person does, so core's record and the outbox never
 //! disagree. Codes from other people are checked and sent with core's relay functions.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use xcr_cli::offline::{
+use xcr_types::{Address, Hash32};
+use xcr_wallet::offline::{
     OfflineAction, OfflineCtx, RelayStatus, load_on_chain, offline_book_path, read_relay_code, run,
     submit_relay,
 };
-use xcr_types::{Address, Hash32};
 
 use super::{Paths, Shared, Worker, mutate, now_secs, read, toast};
 use crate::core::net::Network;
@@ -319,7 +319,7 @@ impl Worker {
     /// screen does; without, it only reads the record. Nothing happens for a wallet that never
     /// used offline payments.
     fn core_offline_view(&self, seed: &[u8; 32], refresh: bool) {
-        let me = xcr_sdk::pocket_keypair(seed).address();
+        let me = xcr_sdk::account_keypair(seed).address();
         let network = read(&self.state).network.tag();
         let dir = self.paths.data();
         if !offline_book_path(&dir, &me, network).exists() {

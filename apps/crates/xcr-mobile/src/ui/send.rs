@@ -170,7 +170,7 @@ fn recipient_row(ui: &mut Ui, pal: &Palette, r: &Recipient) {
         Recipient::StealthId(_) => (Icon::Security, "Private address (short code)"),
         Recipient::Handle(_) => (Icon::Contacts, "Handle: paid privately when possible"),
         Recipient::Remote(_) => (Icon::Network, "Domain handle: paid privately"),
-        Recipient::Pocket(_) => (Icon::Show, "Public address"),
+        Recipient::Account(_) => (Icon::Show, "Public address"),
     };
     let s = r.as_str();
     let shown = if s.chars().count() > 26 {
@@ -307,7 +307,7 @@ fn send_xcr(
 fn xcr_review(snap: &Snapshot, to: &Recipient, amount: Amount, memo: String) -> Review {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let kind = match to {
-        Recipient::Pocket(_) => "Public, may be fee-free",
+        Recipient::Account(_) => "Public, may be fee-free",
         Recipient::Handle(_) => "Fee-free or private",
         _ => "Private",
     };
@@ -348,7 +348,7 @@ fn xcr_review(snap: &Snapshot, to: &Recipient, amount: Amount, memo: String) -> 
     if !memo.is_empty() {
         r = r.line("Note", memo);
     }
-    if matches!(to, Recipient::Pocket(_)) {
+    if matches!(to, Recipient::Account(_)) {
         r = r.warn(
             "Anyone can see who this payment goes to. To hide that, ask for their private address.",
         );
@@ -395,7 +395,7 @@ fn send_asset(
     // Converting payment: they receive XCR or another token instead.
     if super::convert::payout_chips(ui, pal, snap, &mut st.convert, asset) {
         let to = match &parsed {
-            Some(Ok(p)) if matches!(p.recipient, Recipient::Pocket(_) | Recipient::Handle(_)) => {
+            Some(Ok(p)) if matches!(p.recipient, Recipient::Account(_) | Recipient::Handle(_)) => {
                 Some(&p.recipient)
             }
             _ => None,
@@ -440,7 +440,7 @@ fn send_asset(
     );
 
     let recipient = match &parsed {
-        Some(Ok(p)) if matches!(p.recipient, Recipient::Pocket(_) | Recipient::Handle(_)) => {
+        Some(Ok(p)) if matches!(p.recipient, Recipient::Account(_) | Recipient::Handle(_)) => {
             Some(p.recipient.clone())
         }
         _ => None,

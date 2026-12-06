@@ -36,7 +36,7 @@
 //! them.
 //!
 //! A phone doesn't run a node, so it talks to other people's. It keeps its own list of them
-//! ([`xcr_net::PeerBook`]): the built-in seeds only introduce it to others, requests go to the
+//! ([`xcr_net_link::PeerBook`]): the built-in seeds only introduce it to others, requests go to the
 //! nodes it was introduced to, and answers are checked against a node introduced by someone else.
 
 use std::io;
@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use xcr_net::{
+use xcr_net_link::{
     NodeRpcRequest, NodeRpcResponse, PeerBook, PeerSource, PersistentRpcChannel, rpc_call,
 };
 
@@ -234,7 +234,7 @@ impl Nodes {
         }
     }
 
-    /// Takes `addr` off `network`'s list. `xcr_net::PeerBook` has no way to drop one node, so
+    /// Takes `addr` off `network`'s list. `xcr_net_link::PeerBook` has no way to drop one node, so
     /// the list is written out without it and read back.
     pub fn forget(&self, network: Network, addr: SocketAddr) {
         {
@@ -297,7 +297,7 @@ impl Nodes {
             Network::Testnet => 9501,
             Network::Mainnet => 9500,
         };
-        let nearby = xcr_net::find_nearby_nodes(&[port], Duration::from_millis(800));
+        let nearby = xcr_net_link::find_nearby_nodes(&[port], Duration::from_millis(800));
         for addr in &nearby {
             copy.add_nearby(*addr);
         }

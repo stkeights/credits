@@ -32,23 +32,23 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pockets (a screen opened from the Wallet screen) and the vault guardian key (in
+//! Family Accounts (a screen opened from the Wallet screen) and the vault guardian key (in
 //! Settings).
 //!
 //! A parent gives a child or teen their own key to spend from the parent's wallet, within a
 //! cap and until an end date; sees what they spend; approves anything bigger; and changes or
-//! ends the pocket. Everything that signs goes through the review sheet (`docs/DESIGN.md`).
+//! ends the account. Everything that signs goes through the review sheet (`docs/DESIGN.md`).
 
 use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
-use xcr_cli::family::{FamilyAction, PocketView};
-use xcr_cli::guardian::{GuardianAction, GuardianStatus};
-use xcr_cli::payments::KeyStatus;
-use xcr_sdk::family_pockets::{FamilyJoinCode, key_fingerprint};
+use xcr_sdk::family_accounts::{FamilyJoinCode, key_fingerprint};
 use xcr_sdk::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, GuardianRecord};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Amount, Hash32};
+use xcr_wallet::family::{AccountView, FamilyAction};
+use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
+use xcr_wallet::payments::KeyStatus;
 
 use super::Review;
 use super::theme::{CAPTION, Palette, SUBHEAD};
@@ -57,15 +57,15 @@ use crate::core::{Command, Controller, Network, Snapshot, fee, now_secs};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 
-/// How long a pocket lasts, in days.
+/// How long an account lasts, in days.
 const DAYS: [u64; 5] = [1, 7, 30, 90, 365];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Section {
-    /// Pockets this wallet set up for children.
+    /// Accounts this wallet set up for children.
     #[default]
     Children,
-    /// This wallet's own pocket from a parent.
+    /// This wallet's own account from a parent.
     Mine,
     /// People this wallet looks after as their co-pilot (`safety::looked_after`).
     LookAfter,
@@ -76,7 +76,7 @@ pub enum Section {
 pub enum PasteField {
     Join,
     Ask,
-    Pocket,
+    Account,
     PayTo,
 }
 
@@ -87,12 +87,12 @@ pub struct State {
     setup_cap: String,
     setup_days: u64,
     ask_in: String,
-    /// The pocket whose "Change" form is open, and its inputs.
+    /// The account whose "Change" form is open, and its inputs.
     changing: Option<Hash32>,
     change_cap: String,
     change_days: u64,
     my_name: String,
-    pocket_in: String,
+    account_in: String,
     pay_to: String,
     pay_amount: String,
     ask_to: String,
@@ -117,7 +117,7 @@ impl Default for State {
             change_cap: String::new(),
             change_days: 30,
             my_name: String::new(),
-            pocket_in: String::new(),
+            account_in: String::new(),
             pay_to: String::new(),
             pay_amount: String::new(),
             ask_to: String::new(),
@@ -136,7 +136,7 @@ impl State {
         match f {
             PasteField::Join => self.join = t,
             PasteField::Ask => self.ask_in = t,
-            PasteField::Pocket => self.pocket_in = t,
+            PasteField::Account => self.account_in = t,
             PasteField::PayTo => self.pay_to = t,
         }
     }
@@ -149,7 +149,7 @@ impl State {
             self.section = Section::Children;
             self.join = t.to_owned();
             true
-        } else if t.starts_with(xcr_sdk::family_pockets::FamilyAsk::PREFIX) {
+        } else if t.starts_with(xcr_sdk::family_accounts::FamilyAsk::PREFIX) {
             self.section = Section::Children;
             self.ask_in = t.to_owned();
             true
@@ -227,7 +227,7 @@ fn status_color(pal: &Palette, s: KeyStatus) -> egui::Color32 {
     }
 }
 
-fn summary(snap: &Snapshot, p: &PocketView) -> String {
+fn summary(snap: &Snapshot, p: &AccountView) -> String {
     match p.spent {
         Some(s) => format!(
             "Spent {} of {} · {} left",
@@ -239,7 +239,7 @@ fn summary(snap: &Snapshot, p: &PocketView) -> String {
     }
 }
 
-fn recent(ui: &mut Ui, pal: &Palette, snap: &Snapshot, p: &PocketView) {
+fn recent(ui: &mut Ui, pal: &Palette, snap: &Snapshot, p: &AccountView) {
     if p.recent.is_empty() {
         widgets::note(ui, pal, "No payments yet.");
     }
@@ -311,7 +311,7 @@ fn children(
         "Give a child or teen their own key to spend from your wallet, up to a cap and until an end date. You see what they spend and approve anything bigger.",
     );
 
-    if let Some((name, code)) = &f.new_pocket {
+    if let Some((name, code)) = &f.new_account {
         pal.card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::card_title(ui, pal, &format!("Give {name} their pocket"));
@@ -322,7 +322,7 @@ fn children(
             );
             copy_line(ui, pal, "Pocket text", code);
             if widgets::secondary(ui, pal, "Done").clicked() {
-                ctrl.send(Command::Family(FamilyAction::DismissNewPocket));
+                ctrl.send(Command::Family(FamilyAction::DismissNewAccount));
             }
         });
     }
@@ -573,7 +573,7 @@ fn mine(
     st: &mut State,
 ) -> Option<Review> {
     let f = &snap.family;
-    let Some(p) = &f.my_pocket else {
+    let Some(p) = &f.my_account else {
         join(ui, pal, snap, ctrl, st);
         return None;
     };
@@ -730,17 +730,17 @@ fn join(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mut
                 ui,
                 pal,
                 "Pocket text from your parent",
-                &mut st.pocket_in,
+                &mut st.account_in,
                 "xcrlimitkey1_…",
-                PasteField::Pocket,
+                PasteField::Account,
                 &mut st.paste,
             );
-            let ok = st.pocket_in.trim().starts_with("xcrlimitkey1_");
+            let ok = st.account_in.trim().starts_with("xcrlimitkey1_");
             if widgets::primary(ui, pal, "Add pocket", ok).clicked() {
-                ctrl.send(Command::Family(FamilyAction::ImportPocket {
-                    code: st.pocket_in.trim().to_owned(),
+                ctrl.send(Command::Family(FamilyAction::ImportAccount {
+                    code: st.account_in.trim().to_owned(),
                 }));
-                st.pocket_in.clear();
+                st.account_in.clear();
             }
         });
     }

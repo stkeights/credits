@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Silent SOS (`xcr_cli::silent_sos`), the owner's side: guardians who are quietly told when
+//! Silent SOS (`xcr_wallet::silent_sos`), the owner's side: guardians who are quietly told when
 //! money leaves the decoy wallet the duress PIN opens, and who can cancel a forced Safety Vault
 //! withdrawal with cancellations the owner signed in advance.
 //!
@@ -55,14 +55,14 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use xcr_cli::silent_sos::{
+use xcr_sdk::ZeroizingSeed;
+use xcr_types::{Address, Amount};
+use xcr_wallet::silent_sos::{
     self, SOS_SETUP_REFUSED, courier_balance, decoy_seed_for_setup, enrol_guardian, fund_courier,
     next_withdrawal_number, remove_guardian, send_drill, set_transfer_threshold, sos_cost,
     sweep_courier,
 };
-use xcr_cli::vault_and_legacy_cli::fetch_vault_state;
-use xcr_sdk::ZeroizingSeed;
-use xcr_types::{Address, Amount};
+use xcr_wallet::vault_cli::fetch_vault_state;
 
 use crate::core::controller::{Worker, mutate, now_secs, read};
 use crate::core::net::Network;
@@ -174,7 +174,7 @@ impl Worker {
             return;
         }
         for n in [Network::Mainnet, Network::Testnet] {
-            silent_sos::ensure_cover(&xcr_cli::sidecar_path_for_network(
+            silent_sos::ensure_cover(&xcr_wallet::sidecar_path_for_network(
                 &wallet,
                 n.profile(),
                 "sos",
@@ -189,7 +189,7 @@ impl Worker {
         let mut armed = ARMED.lock().unwrap();
         match seed {
             Some(seed) => {
-                let me = xcr_sdk::pocket_keypair(&seed).address();
+                let me = xcr_sdk::account_keypair(&seed).address();
                 let kit = self.sos_kit();
                 if armed.as_ref() != Some(&(me, kit.clone())) {
                     self.ensure_sos_covers();
@@ -267,7 +267,7 @@ impl Worker {
             if *mine.seed.as_bytes() == session
                 && let Some(decoy) = super::duress::session_decoy(pin)
             {
-                return Ok(xcr_cli::cli_keys_seed(&decoy));
+                return Ok(xcr_wallet::cli_keys_seed(&decoy));
             }
         }
         Err(refused())
@@ -343,7 +343,7 @@ impl Worker {
                 my_name,
                 tickets,
             } => {
-                let meta = match xcr_cli::resolve_recipient_destination(None, to.trim(), ep) {
+                let meta = match xcr_wallet::resolve_recipient_destination(None, to.trim(), ep) {
                     Ok((meta, ..)) => meta,
                     Err(e) => return self.fail(format!("Couldn't find {}: {e}", to.trim())),
                 };
@@ -457,7 +457,7 @@ impl Worker {
         let kit = silent_sos::kit(&self.settings_kit(), &decoy);
         let ep = self.endpoint();
         let courier = courier_balance(&decoy, ep).ok().map(|(_, held)| held);
-        let owner = xcr_sdk::pocket_keypair(&decoy).address();
+        let owner = xcr_sdk::account_keypair(&decoy).address();
         let newest = fetch_vault_state(ep, &owner)
             .ok()
             .and_then(|v| v.pending.iter().map(|(id, ..)| *id).max());

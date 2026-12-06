@@ -118,6 +118,9 @@ impl MobileApp {
         // plain cover and nothing of the wallet, so recovery words, keys and balances never
         // reach the recording. Android keeps the window out of recordings with FLAG_SECURE.
         if self.screen_captured {
+            self.backup.scrub_secrets();
+            self.plate.scrub_secrets();
+            self.settings.scrub_secrets();
             capture_cover(ctx, &pal);
             return;
         }
@@ -199,7 +202,7 @@ impl MobileApp {
         // The same for a code pasted or typed into the Send screen's recipient box.
         let to = self.send.to.trim();
         if (to.starts_with(xcr_sdk::offline_allowance::OFFLINE_PAYMENT_PREFIX)
-            || to.starts_with(xcr_cli::offline::RELAY_PREFIX))
+            || to.starts_with(xcr_wallet::offline::RELAY_PREFIX))
             && self.offline.accept_code(&self.send.to.clone())
         {
             self.send.to.clear();

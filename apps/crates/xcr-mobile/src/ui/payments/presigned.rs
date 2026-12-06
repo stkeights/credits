@@ -36,11 +36,11 @@
 //! "can be sent from" date, and cancelling, are in `presigned_later.rs`.
 
 use egui::Ui;
-use xcr_cli::payments::PaymentsAction;
 use xcr_sdk::{
     PresignedTransfer, Recipient, SignedPresignedTransfer, parse_decimal_xcr, parse_recipient,
 };
 use xcr_types::ChainDomain;
+use xcr_wallet::payments::PaymentsAction;
 
 use super::presigned_later as later;
 use super::{PasteField, State};
@@ -171,7 +171,7 @@ fn presigned_prepare(
     let when = later::when_picker(ui, pal, &mut st.pre_later);
     let to_ok = matches!(
         parse_recipient(st.pre_to.trim()).map(|p| p.recipient),
-        Ok(Recipient::Pocket(_) | Recipient::Handle(_))
+        Ok(Recipient::Account(_) | Recipient::Handle(_))
     );
     let amount = parse_decimal_xcr(st.pre_amount.trim()).filter(|a| !a.is_zero());
     let (label, can) = if st.pre_to.trim().is_empty() {
@@ -265,7 +265,7 @@ fn presigned_sign(
     if code.starts_with(xcr_sdk::PresignedTransferV2::PREFIX) {
         return sign_dated(ui, pal, snap, code);
     }
-    let t = (!code.is_empty()).then(|| xcr_cli::payments::read_presigned_unsigned(&code));
+    let t = (!code.is_empty()).then(|| xcr_wallet::payments::read_presigned_unsigned(&code));
     let mine = matches!(&t, Some(Ok(t)) if t.sender == snap.address);
     match &t {
         Some(Err(e)) => widgets::error(ui, pal, e),

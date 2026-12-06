@@ -36,9 +36,9 @@
 //! told you, and review.
 
 use egui::Ui;
-use xcr_cli::cash_links::{CashLinkState, read_cash_link};
 use xcr_sdk::cash_links::normalize_cash_link_pin;
 use xcr_sdk::format_utc_minute;
+use xcr_wallet::cash_links::{CashLinkState, read_cash_link};
 
 use super::send;
 use crate::core::controller::cash_links::{CashLinkCommand, link_problem};

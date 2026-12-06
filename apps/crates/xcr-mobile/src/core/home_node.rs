@@ -147,7 +147,7 @@ pub fn is_local_network(ip: &IpAddr) -> bool {
 }
 
 /// The wallet's public key as 66 hex characters (its scheme, then its key root), exactly as
-/// `xcr_cli::cold_signing::cli_export_watch_pubkey_hex` writes it. A computer can earn into the
+/// `xcr_wallet::cold_signing::cli_export_watch_pubkey_hex` writes it. A computer can earn into the
 /// wallet with it; nobody can spend with it.
 pub fn watch_key_hex(pk: &PublicKey) -> String {
     format!("{:02x}{}", pk.scheme as u8, pk.merkle_root.to_hex())
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn the_watch_key_is_what_core_exports() {
-        let kp = xcr_sdk::pocket_keypair(&[7; 32]);
+        let kp = xcr_sdk::account_keypair(&[7; 32]);
         let hex = watch_key_hex(&kp.public_key());
         assert_eq!(hex.len(), 66);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));

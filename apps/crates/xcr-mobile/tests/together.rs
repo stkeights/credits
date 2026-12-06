@@ -37,11 +37,11 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::community::POLLS_CHANGE_NO_RULE;
 use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{MobileApp, TogetherSection};
+use xcr_wallet::community::POLLS_CHANGE_NO_RULE;
 
 /// The notice shows as a banner: its first sentence is the title, the rest the message.
 fn notice() -> &'static str {

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use xcr_net::{NodeRpcRequest, NodeRpcResponse};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed, decode_mnemonic_24};
 use xcr_types::Amount;
 
@@ -179,7 +179,7 @@ impl Worker {
         let state = Arc::clone(&self.state);
         let poke = self.poke.clone();
         thread::spawn(
-            move || match xcr_cli::cli_publish_stealth_address_with_seed(&seed, ep) {
+            move || match xcr_wallet::cli_publish_stealth_address_with_seed(&seed, ep) {
                 Ok(code) => {
                     mutate(&state, |st| st.stealth_code = code);
                     let _ = poke.send(());
@@ -249,7 +249,7 @@ impl Worker {
         *self.seed.lock().unwrap() = Some(unlocked);
         self.save_settings();
 
-        // On the practice network, register the pocket so new users get starter coins to try
+        // On the practice network, register the account so new users get starter coins to try
         // sending and trading with, as the desktop onboarding does.
         if network == Network::Testnet {
             self.request_practice_coins(&keys, false);
@@ -265,23 +265,23 @@ impl Worker {
         }
     }
 
-    /// Registers the pocket on the practice network, which grants 25 test XCR, as the desktop
+    /// Registers the account on the practice network, which grants 25 test XCR, as the desktop
     /// onboarding does. Runs in the background; says so if the network refuses, so an empty
     /// wallet isn't a mystery. `asked` is true when the user tapped the button.
     pub(super) fn request_practice_coins(&self, seed: &[u8; 32], asked: bool) {
         let grant_from_miner = Amount::from_credits(25).unwrap_or(Amount::ZERO);
         let daily_limit = Amount::from_credits(250).unwrap_or(Amount::ZERO);
-        // The node opens a Pocket only for its own key's signature, made for its network.
+        // The node opens an Account only for its own key's signature, made for its network.
         let (address, public_key, signature) =
-            xcr_sdk::sign_pocket_registration(&self.chain(), seed, daily_limit, grant_from_miner);
+            xcr_sdk::sign_account_registration(&self.chain(), seed, daily_limit, grant_from_miner);
         let ep = self.endpoint();
         let state = Arc::clone(&self.state);
         let poke = self.poke.clone();
         let repaint = Arc::clone(&self.repaint);
         thread::spawn(move || {
-            let res = xcr_net::rpc_call(
+            let res = xcr_net_link::rpc_call(
                 ep,
-                &NodeRpcRequest::RegisterPocket {
+                &NodeRpcRequest::RegisterAccount {
                     address,
                     public_key,
                     grant_from_miner,
@@ -291,7 +291,7 @@ impl Worker {
                 Duration::from_secs(4),
             );
             let failure = match res {
-                Ok(NodeRpcResponse::PocketInfo { found: true, .. }) => None,
+                Ok(NodeRpcResponse::AccountInfo { found: true, .. }) => None,
                 Ok(NodeRpcResponse::Error(e)) => Some(e),
                 Ok(other) => Some(format!("{other:?}")),
                 Err(e) => Some(network_error(&e)),

@@ -35,9 +35,9 @@
 //! Burn receipts.
 
 use egui::{RichText, Ui};
-use xcr_cli::community::MAX_TITLE_BYTES;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
+use xcr_wallet::community::MAX_TITLE_BYTES;
 
 use super::{PasteField, State, copy_line, paste_field};
 use crate::core::controller::together::TogetherCommand;

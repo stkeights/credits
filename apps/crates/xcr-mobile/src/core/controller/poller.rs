@@ -40,10 +40,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use xcr_cli::cli_scan_and_claim_stealth_v2_with_seed;
-use xcr_cli::swaps::{SwapBoard, claim_htlc, claimable_htlcs};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_types::{Address, Amount, PendingWithdrawal};
+use xcr_wallet::cli_scan_and_claim_stealth_v2_with_seed;
+use xcr_wallet::swaps::{SwapBoard, claim_htlc, claimable_htlcs};
 
 use super::command::Command;
 use super::shared::{Books, mutate, now_secs, read, toast};
@@ -64,7 +64,7 @@ fn checked_against_others(
     mine: NodeRpcResponse,
 ) -> NodeRpcResponse {
     let key = |r: &NodeRpcResponse| match r {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found,
             balance,
             nonce,
@@ -233,16 +233,16 @@ impl Poller {
         vault_seen: &mut Option<(Address, Vec<PendingWithdrawal>)>,
     ) {
         let telem = p.call(&NodeRpcRequest::GetNetworkTelemetry);
-        let req = NodeRpcRequest::GetPocket { address: addr };
-        let mut pocket = p.call(&req);
-        if check && let Ok(mine) = pocket {
-            pocket = Ok(checked_against_others(p, &req, mine));
+        let req = NodeRpcRequest::GetAccount { address: addr };
+        let mut account = p.call(&req);
+        if check && let Ok(mine) = account {
+            account = Ok(checked_against_others(p, &req, mine));
         }
-        let vault_wire = xcr_cli::vault_and_legacy_cli::fetch_vault_state(p.endpoint(), &addr).ok();
+        let vault_wire = xcr_wallet::vault_cli::fetch_vault_state(p.endpoint(), &addr).ok();
         let endpoint = p.endpoint().to_string();
         let synced_vault = vault_wire.as_ref().map(safety::vault_state_from_wire);
         let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
-        // Keep the tax history in step with the total XCR balance (Pocket + Safety Vault, queued
+        // Keep the tax history in step with the total XCR balance (Account + Safety Vault, queued
         // withdrawals included) so moving funds into or out of your own Safety Vault isn't misread
         // as an incoming payment. Both halves come from this reading: a Safety Vault not yet read
         // from the node would make the first total too small and the next one look like income.
@@ -258,8 +258,8 @@ impl Poller {
                     }
                 }
             };
-            let pocket_seen = match &pocket {
-                Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) => {
+            let account_seen = match &account {
+                Ok(NodeRpcResponse::AccountInfo { found, balance, .. }) => {
                     Some(if *found { *balance } else { Amount::ZERO })
                 }
                 _ => None,
@@ -272,8 +272,8 @@ impl Poller {
                 for w in safety::paid_out(&before, wire, addr) {
                     safety::record_paid_out(b, &seed, w);
                 }
-                pocket_seen
-                    .and_then(|pocket| b.observe(&seed, pocket.saturating_add(total_in_vault)))
+                account_seen
+                    .and_then(|account| b.observe(&seed, account.saturating_add(total_in_vault)))
             });
             if let Some((kind, amount)) = wrote {
                 safety::alert(&self.state, kind, amount);
@@ -285,7 +285,7 @@ impl Poller {
                 return None;
             }
             st.endpoint = endpoint;
-            st.online = telem.is_ok() || pocket.is_ok();
+            st.online = telem.is_ok() || account.is_ok();
             if let Ok(NodeRpcResponse::NetworkTelemetry { epoch, .. }) = telem {
                 st.epoch = epoch.0;
             }
@@ -297,9 +297,9 @@ impl Poller {
                 st.vault = v;
             }
             let cur_vault_total = st.total_in_vault();
-            if let Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) = pocket {
-                let pocket_bal = if found { balance } else { Amount::ZERO };
-                let new = pocket_bal.saturating_add(cur_vault_total);
+            if let Ok(NodeRpcResponse::AccountInfo { found, balance, .. }) = account {
+                let account_bal = if found { balance } else { Amount::ZERO };
+                let new = account_bal.saturating_add(cur_vault_total);
                 if st.last_sync.is_some() && new > st.balance {
                     let delta = new.checked_sub(st.balance).unwrap_or(Amount::ZERO);
                     let shown = st.show(delta);

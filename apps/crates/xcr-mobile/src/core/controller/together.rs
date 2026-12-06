@@ -36,19 +36,19 @@
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers
 //! (the unlocked seed, toasts, the wallet's history). The wallet-side logic is shared with
-//! Credits Desktop in `xcr_cli::community`.
+//! Credits Desktop in `xcr_wallet::community`.
 
-use xcr_cli::cli_drop_claim_with_seed;
-use xcr_cli::cli_held_payment_claim_with_seed;
-use xcr_cli::community::{
+use xcr_consensus::NetworkProfile;
+use xcr_sdk::random_salt16;
+use xcr_types::{Amount, Hash32};
+use xcr_wallet::cli_drop_claim_with_seed;
+use xcr_wallet::cli_held_payment_claim_with_seed;
+use xcr_wallet::community::{
     CommunityBook, PollChoice, burn_with_seed, check_burn, community_book_path, group_pledge_close,
     group_pledge_create_with_seed, group_pledge_join_with_seed, held_payment_create_with_seed,
     held_payment_recipient, poll_create_with_seed, poll_delegate_with_seed, poll_vote_with_seed,
     polls_allowed, receipt_result, refresh_community,
 };
-use xcr_consensus::NetworkProfile;
-use xcr_sdk::random_salt16;
-use xcr_types::{Amount, Hash32};
 
 use super::{Worker, fee, mutate, network_error, now_secs, read};
 use crate::core::net::Network;

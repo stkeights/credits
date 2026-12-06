@@ -35,9 +35,9 @@
 //! Limited keys: issuing a key that can spend up to a limit for a while, and revoking it.
 
 use egui::{RichText, Ui};
-use xcr_cli::payments::{IssuedKey, KeyStatus, PaymentsAction};
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::{IssuedKey, KeyStatus, PaymentsAction};
 
 use super::trade_keys::{KeyKind, trade_keys};
 use super::{PasteField, State, act};
@@ -131,7 +131,7 @@ pub(super) fn limited_keys(
     let recipient_ok = recipient.is_empty()
         || matches!(
             parse_recipient(&recipient).map(|p| p.recipient),
-            Ok(Recipient::Pocket(_) | Recipient::Handle(_))
+            Ok(Recipient::Account(_) | Recipient::Handle(_))
         );
     let (label, can) = if limit.is_none() {
         ("Enter a spending limit", false)

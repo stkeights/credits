@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use egui::Ui;
 use xcr_multichain::app::{Action, QuoteState, QuoteView, View, amount_text, asset_label};
 use xcr_multichain::wallet::{Amount, SendRequest};
-use xcr_multichain::{ChainId, ExternalAsset, format_units, parse_units};
+use xcr_multichain::{ExternalAsset, format_units, parse_units};
 use xcr_ui::{Button, Card, Icon, TextField, TextRole};
 
 use super::{Mode, Page, State, shown};

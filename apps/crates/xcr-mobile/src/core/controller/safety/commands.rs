@@ -73,7 +73,7 @@ impl Worker {
                 grace_days,
             } => self.save_legacy_policy(&recipients_spec, inactivity_days, grace_days),
             SafetyCommand::ClearLegacyPolicy => self.clear_legacy_policy(),
-            SafetyCommand::HeartbeatPing => self.heartbeat_ping(),
+            SafetyCommand::ProofOfLife => self.heartbeat_ping(),
             SafetyCommand::CancelLegacyClaim => self.cancel_legacy_claim(),
             SafetyCommand::ExportExecutorCard => self.export_executor_card(),
             SafetyCommand::DismissExecutorCard => self.dismiss_executor_card(),

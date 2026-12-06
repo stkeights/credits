@@ -193,7 +193,7 @@ pub enum RefundRoute {
 /// the ordinary way otherwise. A lane payment can only go to a public, registered address.
 pub fn refund_route(to: &Recipient, lane: Option<u32>) -> RefundRoute {
     match (lane, to) {
-        (Some(l), Recipient::Pocket(_) | Recipient::Handle(_)) => RefundRoute::Lane(l),
+        (Some(l), Recipient::Account(_) | Recipient::Handle(_)) => RefundRoute::Lane(l),
         _ => RefundRoute::Ordinary,
     }
 }
@@ -202,7 +202,7 @@ pub fn refund_route(to: &Recipient, lane: Option<u32>) -> RefundRoute {
 pub fn route_words(route: RefundRoute, to: &Recipient) -> &'static str {
     match route {
         RefundRoute::Lane(_) => "On this till's own lane",
-        RefundRoute::Ordinary if matches!(to, Recipient::Pocket(_) | Recipient::Handle(_)) => {
+        RefundRoute::Ordinary if matches!(to, Recipient::Account(_) | Recipient::Handle(_)) => {
             "The ordinary way"
         }
         RefundRoute::Ordinary => "Privately, the ordinary way",

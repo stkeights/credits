@@ -33,14 +33,14 @@
 // ============================================================================================== //
 
 //! More ways to pay: limited keys, covered fees, pre-signed transfers, pay buttons and
-//! local-currency invoices. The logic is in `xcr_cli::payments`, shared with the desktop.
+//! local-currency invoices. The logic is in `xcr_wallet::payments`, shared with the desktop.
 
 use super::Worker;
 use super::shared::{mutate, now_secs, read};
 
 impl Worker {
-    pub(super) fn payments(&self, action: xcr_cli::payments::PaymentsAction) {
-        use xcr_cli::payments::{PaymentsCtx, run};
+    pub(super) fn payments(&self, action: xcr_wallet::payments::PaymentsAction) {
+        use xcr_wallet::payments::{PaymentsCtx, run};
         let snap = read(&self.state);
         let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
         let network = snap.network.tag();

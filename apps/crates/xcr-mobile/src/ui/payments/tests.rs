@@ -36,9 +36,9 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::payments::{IssuedKey, PaymentsAction};
 use xcr_sdk::Recipient;
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::{IssuedKey, PaymentsAction};
 
 use super::Section;
 use super::covered_fees::CoverMode;
@@ -168,7 +168,7 @@ fn a_prepared_transfer_pasted_into_send_opens_signing_with_a_review() {
 #[test]
 fn paying_a_pay_button_reviews_the_websites_choice() {
     let mut snap = demo_snapshot(Appearance::Light);
-    snap.payments.pay_button = Some(xcr_cli::payments::OpenedPayButton {
+    snap.payments.pay_button = Some(xcr_wallet::payments::OpenedPayButton {
         button: xcr_sdk::checkout::PayButton::standard("@cafe.xcr", "2.50", "Sticker pack"),
         from_host: String::from("shop.example:8080"),
     });
@@ -202,7 +202,7 @@ fn scanning_a_dollar_invoice_opens_it_and_reviews_the_xcr_limit() {
     };
     let link = invoice.to_uri();
     let max = Amount::from_bits(6_120_000);
-    snap.payments.local_quote = Some(xcr_cli::payments::LocalQuote {
+    snap.payments.local_quote = Some(xcr_wallet::payments::LocalQuote {
         invoice,
         link: link.clone(),
         price_micros: 2_500_000,

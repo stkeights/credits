@@ -36,8 +36,8 @@
 //! one paid, and one someone else's that this wallet checked and is paying. Each has its lock
 //! in the network's list, so the screens show every state.
 
-use xcr_cli::swaps::HtlcView;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::swaps::HtlcView;
 
 use crate::core::lightning::{LightningView, LnItem, Role};
 use crate::core::net::Network;
@@ -52,7 +52,7 @@ pub fn invoice(
     expiry: u64,
 ) -> (String, [u8; 32], Hash32) {
     let now = crate::core::now_secs();
-    let (pre, hash, text) = xcr_cli::cli_generate_bolt11_swap_invoice(
+    let (pre, hash, text) = xcr_wallet::cli_generate_bolt11_swap_invoice(
         "lntb",
         sats,
         description,

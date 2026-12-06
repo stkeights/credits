@@ -37,12 +37,12 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use xcr_cli::ownership_panel::OwnershipSnapshot;
-use xcr_cli::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
-use xcr_cli::vault_and_legacy_cli::DiscoveredFinalizedLegacy;
-use xcr_net::LegacyOwnerStatusWire;
+use xcr_net_link::LegacyOwnerStatusWire;
 use xcr_sdk::ShamirShare;
 use xcr_types::{Address, Amount, Hash32, VaultState};
+use xcr_wallet::legacy_cli::DiscoveredFinalizedLegacy;
+use xcr_wallet::ownership_panel::OwnershipSnapshot;
+use xcr_wallet::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
 
 use super::market::MarketSnapshot;
 use super::net::Network;
@@ -71,7 +71,7 @@ pub struct LegacyView {
 pub struct ShamirCombineOutcome {
     /// True when the combined secret matches the currently unlocked wallet's master seed.
     pub matches_current_wallet: bool,
-    /// Short Pocket address on the active network derived from the reconstructed seed.
+    /// Short Account address on the active network derived from the reconstructed seed.
     pub recovered_short_address: String,
     /// Reconstructed 24-word recovery phrase (`encode_mnemonic_24`).
     pub recovery_words: String,
@@ -173,35 +173,35 @@ pub struct Snapshot {
     pub activity: VecDeque<Activity>,
 
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices.
-    pub payments: xcr_cli::payments::PaymentsView,
+    pub payments: xcr_wallet::payments::PaymentsView,
     /// Receipts, refunds and reserves checks.
-    pub merchant: xcr_cli::merchant::MerchantView,
+    pub merchant: xcr_wallet::merchant::MerchantView,
     /// Tills: this device's name and number, and the payments that came in.
     pub tills: super::tills::TillsView,
     /// Warranty cards this wallet holds and issued, and the last one checked.
     pub warranty: super::warranty::WarrantyView,
     /// The Together screen: held payments, group pledges, burn receipts and polls.
-    pub together: xcr_cli::community::CommunitySnapshot,
+    pub together: xcr_wallet::community::CommunitySnapshot,
     /// Together, "Split": groups that share costs, their balances and codes to pass on.
     pub group_tabs: super::controller::group_tabs::GroupTabsView,
     /// Together, "Pledges": the pledges paid in stages that this wallet follows.
     pub milestones: super::controller::milestones::MilestonesView,
     /// Offline allowances and payments, and relayed payments.
-    pub offline: xcr_cli::offline::OfflineView,
+    pub offline: xcr_wallet::offline::OfflineView,
     /// Payments waiting for a connection: this wallet's and codes passed on for others.
     pub outbox: super::outbox::OutboxView,
-    /// Family Pockets, as parent and as child.
-    pub family: xcr_cli::family::FamilyView,
+    /// Family Accounts, as parent and as child.
+    pub family: xcr_wallet::family::FamilyView,
     /// The vault guardian key.
-    pub guardian: xcr_cli::guardian::GuardianView,
+    pub guardian: xcr_wallet::guardian::GuardianView,
     /// Alerts, contacts, envelopes and the duress PIN (the Safeguards screen).
-    pub safety: xcr_cli::wallet_safety::SafetyView,
+    pub safety: xcr_wallet::wallet_safety::SafetyView,
     /// Heartbeat Legacy Split owner status, executor card, and finalized legacy gifts.
     pub legacy: LegacyView,
     /// Shamir `k`-of-`n` Guardian Share backup and recovery verification state.
     pub shamir: ShamirView,
     /// Cancellable sends: pending payments both ways, and the new-recipient threshold.
-    pub cancellable: xcr_cli::cancellable::CancellableView,
+    pub cancellable: xcr_wallet::cancellable::CancellableView,
     /// Cash links this wallet made, and the one being claimed.
     pub cash_links: super::controller::cash_links::CashLinksView,
     /// Metered cheques this wallet wrote, and the one being cashed.

@@ -36,8 +36,8 @@
 //! one ended), a warranty deed whose text hasn't arrived, and two it issued as a shop, one
 //! marked void.
 
-use xcr_cli::deeds_and_endorsements::DeedView;
 use xcr_types::{Address, Hash32};
+use xcr_wallet::DeedView;
 
 use crate::core::Network;
 use crate::core::warranty::{

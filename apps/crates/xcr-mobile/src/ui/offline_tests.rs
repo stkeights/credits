@@ -36,8 +36,8 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::offline::{OfflineAction, ShowCode};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::offline::{OfflineAction, ShowCode};
 
 use super::offline::text_messages;
 use super::theme::{self, Palette};

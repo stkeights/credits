@@ -35,9 +35,9 @@
 //! Settling up: paying what this wallet owes in a group, all or nothing, and telling the
 //! people paid.
 
-use xcr_cli::group_tabs::{SettleOutcome, settle_tab, settlement_fee};
 use xcr_sdk::group_tabs::SignedExpense;
 use xcr_types::{Amount, Hash32};
+use xcr_wallet::group_tabs::{SettleOutcome, settle_tab, settlement_fee};
 
 use super::super::{Worker, now_secs, read};
 use super::codes::plain_refusal;

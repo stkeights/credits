@@ -36,9 +36,9 @@
 
 use super::Ctx;
 use crate::asset::{ChainId, ExternalAsset};
+use crate::hex;
 use crate::keys::{Branch, ExternalKeys, GAP_LIMIT};
 use crate::ledger::{EntryKind, LedgerEntry, Valuation};
-use crate::hex;
 use crate::net::NetError;
 use crate::net::esplora::EsploraClient;
 use crate::rates::Rate;

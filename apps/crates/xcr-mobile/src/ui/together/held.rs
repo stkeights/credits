@@ -35,9 +35,9 @@
 //! Held payments.
 
 use egui::{RichText, Ui};
-use xcr_cli::community::HeldStatus;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
+use xcr_wallet::community::HeldStatus;
 
 use super::{PasteField, State, copy_line, days_chip, paste_field, when, who};
 use crate::core::controller::together::{MAX_DAYS, TogetherCommand};

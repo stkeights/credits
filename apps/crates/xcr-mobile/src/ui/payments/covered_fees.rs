@@ -36,10 +36,10 @@
 //! covering someone's fee.
 
 use egui::Ui;
-use xcr_cli::payments::PaymentsAction;
 use xcr_sdk::checkout::FeeCoverRequest;
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
 use xcr_types::{Amount, ChainDomain, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::PaymentsAction;
 
 use super::{PasteField, State, act};
 use crate::core::{Command, Controller, Snapshot, now_secs};
@@ -113,7 +113,7 @@ fn pay_covered_link(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State)
         st.paste = Some(PasteField::CoverLink);
     }
     let link = st.cover_link.trim().to_owned();
-    let info = (!link.is_empty()).then(|| xcr_cli::payments::read_covered_link(&link));
+    let info = (!link.is_empty()).then(|| xcr_wallet::payments::read_covered_link(&link));
     if let Some(Err(e)) = &info {
         widgets::error(ui, pal, e);
     }
@@ -207,7 +207,7 @@ fn ask_for_cover(
     let to = st.ask_to.trim().to_owned();
     let to_ok = matches!(
         parse_recipient(&to).map(|p| p.recipient),
-        Ok(Recipient::Pocket(_) | Recipient::Handle(_))
+        Ok(Recipient::Account(_) | Recipient::Handle(_))
     );
     let amount = parse_decimal_xcr(st.ask_amount.trim()).filter(|a| !a.is_zero());
     let (label, can) = if to.is_empty() {

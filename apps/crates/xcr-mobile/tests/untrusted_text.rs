@@ -339,7 +339,7 @@ fn recipients_and_payment_links_never_panic_and_never_accept_look_alikes() {
                 let name = h.strip_prefix('@').expect("handles start with @");
                 assert!(is_plain_handle(name), "handle {h:?} from {text:?}");
             }
-            Recipient::Pocket(p) => assert!(
+            Recipient::Account(p) => assert!(
                 p.bytes()
                     .all(|b| b.is_ascii_hexdigit() || b == b'_' || b.is_ascii_lowercase()),
                 "pocket {p:?}"
@@ -566,15 +566,15 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "parse_offline_recipient",
-            reader(xcr_cli::offline::parse_offline_recipient),
+            reader(xcr_wallet::offline::parse_offline_recipient),
         ),
         (
             "FamilyJoinCode::parse",
-            reader(xcr_sdk::family_pockets::FamilyJoinCode::parse),
+            reader(xcr_sdk::family_accounts::FamilyJoinCode::parse),
         ),
         (
             "FamilyAsk::parse",
-            reader(xcr_sdk::family_pockets::FamilyAsk::parse),
+            reader(xcr_sdk::family_accounts::FamilyAsk::parse),
         ),
         (
             "FeeCoverRequest::from_code",
@@ -677,19 +677,19 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "decode_fiat_escrow_ticket",
-            reader(xcr_cli::swaps::decode_fiat_escrow_ticket),
+            reader(xcr_wallet::swaps::decode_fiat_escrow_ticket),
         ),
         (
             "decode_pubkey_hex66",
-            reader(xcr_cli::swaps::decode_pubkey_hex66),
+            reader(xcr_wallet::swaps::decode_pubkey_hex66),
         ),
         (
             "parse_legacy_recipient_specs",
-            reader(xcr_cli::vault_and_legacy_cli::parse_legacy_recipient_specs),
+            reader(xcr_wallet::legacy_cli::parse_legacy_recipient_specs),
         ),
         (
             "parse_receipt_id",
-            reader(xcr_cli::merchant::parse_receipt_id),
+            reader(xcr_wallet::merchant::parse_receipt_id),
         ),
         (
             "address_chunks",
@@ -752,13 +752,16 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "MeteredCheck::from_uri",
-            reader(|t| xcr_sdk::MeteredCheck::from_uri(&chain(), t)),
+            reader(|t| xcr_sdk::MeteredCheque::from_uri(&chain(), t)),
         ),
         (
             "MeterReading::from_uri",
             reader(xcr_sdk::MeterReading::from_uri),
         ),
-        ("metered_check_id_of", reader(xcr_cli::metered_check_id_of)),
+        (
+            "metered_check_id_of",
+            reader(xcr_wallet::metered_check_id_of),
+        ),
         (
             "UndoCode::parse",
             reader(|t| xcr_sdk::co_pilot::UndoCode::parse(t).map(|c| c.verify(&chain()))),

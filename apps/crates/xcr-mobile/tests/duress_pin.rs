@@ -39,15 +39,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use xcr_cli::merchant::MerchantAction;
-use xcr_cli::offline::OfflineAction;
-use xcr_cli::wallet_safety::SafetyAction;
 use xcr_mobile::core::controller::cancellable::CancellableCommand;
 use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::controller::tax::{Method, TaxCommand};
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
 use xcr_sdk::payment_receipts::TravelRuleParty;
 use xcr_types::Amount;
+use xcr_wallet::merchant::MerchantAction;
+use xcr_wallet::offline::OfflineAction;
+use xcr_wallet::wallet_safety::SafetyAction;
 
 const PASSCODE: &str = "correct horse";
 const PIN: &str = "135790";

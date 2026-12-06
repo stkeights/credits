@@ -36,11 +36,11 @@
 //! review sheet.
 
 use egui::{RichText, Ui};
-use xcr_cli::deeds_and_endorsements::{
+use xcr_types::Address;
+use xcr_wallet::ownership_panel::{LookupResult, OwnershipCommand};
+use xcr_wallet::{
     DeedView, EndorsementView, check_deed_fields, check_endorsement_fields, deed_fee,
 };
-use xcr_cli::ownership_panel::{LookupResult, OwnershipCommand};
-use xcr_types::Address;
 
 use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S};
@@ -659,10 +659,10 @@ pub fn deposit_filter(
         } else {
             xcr_sdk::parse_decimal_xcr(st.filter_min.trim())
         };
-        let allowlist = xcr_cli::deposit_filter::split_allowlist(&st.filter_allowlist);
+        let allowlist = xcr_wallet::deposit_filter::split_allowlist(&st.filter_allowlist);
         let check = match min {
             None => Err("Enter the minimum as an amount, e.g. 1.00."),
-            Some(_) if allowlist.len() > xcr_cli::deposit_filter::MAX_ALLOWLIST => {
+            Some(_) if allowlist.len() > xcr_wallet::deposit_filter::MAX_ALLOWLIST => {
                 Err("That's more approved senders than a filter holds.")
             }
             Some(m) if m.is_zero() && !st.filter_only_approved => {

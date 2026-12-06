@@ -243,7 +243,7 @@ fn pay(
     let payee = m.payee.trim().to_owned();
     let payee_ok = matches!(
         parse_recipient(&payee).map(|p| p.recipient),
-        Ok(Recipient::Pocket(_) | Recipient::Handle(_))
+        Ok(Recipient::Account(_) | Recipient::Handle(_))
     );
     let ceiling = parse_decimal_xcr(m.ceiling.trim()).filter(|a| !a.is_zero());
     let (label, can) = if payee.is_empty() {

@@ -59,7 +59,7 @@ use super::widgets::{self, Leading, Tone};
 use crate::core::controller::outbox::OutboxCommand;
 use crate::core::outbox::{ItemState, MAX_TRIES, OutboxItem, Whose};
 use crate::core::{Command, Controller, Snapshot};
-use xcr_cli::offline::{OfflineAction, ReceivedStatus};
+use xcr_wallet::offline::{OfflineAction, ReceivedStatus};
 
 /// The row at the top of Offline that opens the outbox, with how many are waiting.
 pub fn entry(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {

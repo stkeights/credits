@@ -1,6 +1,6 @@
 # Contributing to xcr-ui
 
-Thank you for your interest in Credits. This repository holds the shared design system, mobile wallet engine and multi-chain wallet library. Bug reports, reviews and
+Thank you for your interest in Credits. This repository holds the shared design system, mobile wallet engine and Bitcoin/Litecoin wallet library. Bug reports, reviews and
 pull requests are welcome.
 
 **Security issues:** please don't open a public issue or pull request. Report them privately
@@ -22,7 +22,7 @@ The whole Credits project follows one process, written down in `xcr-core`:
 - **Branches.** Releases of this repository are cut on `release/X.Y` branches (for example `release/0.5`) and tried against the practice network before they ship. Fixes land on `main` first and are copied to the release branch with `git cherry-pick -x`.
 - **This is a Tier 1 repository** ([UPGRADES.md](https://github.com/xcr-org/xcr-core/blob/main/docs/UPGRADES.md) §10):
   its changes need no network coordination. A change that needs a new consensus rule or message
-  format belongs in `xcr-core`, and starts as an improvement proposal there
+  format belongs in `xcr-immutable` or `xcr-core`, and starts as an improvement proposal in `xcr-core`
   ([docs/proposals/](https://github.com/xcr-org/xcr-core/tree/main/docs/proposals)).
 
 ## Commits made with an AI agent

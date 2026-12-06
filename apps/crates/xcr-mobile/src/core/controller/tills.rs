@@ -42,12 +42,12 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::cli_resolve_pocket_address;
-use xcr_cli::co_pilot::{self, ShieldTo};
-use xcr_cli::community::receipt_result;
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::sign_parallel_lane_pay;
 use xcr_types::Address;
+use xcr_wallet::cli_resolve_account_address;
+use xcr_wallet::co_pilot::{self, ShieldTo};
+use xcr_wallet::community::receipt_result;
 
 use super::{Worker, fee, mutate, network_error, read};
 use crate::core::tills::{
@@ -151,7 +151,7 @@ impl Worker {
         }
         let ep = self.endpoint();
         let text = plan.to.as_str();
-        let Ok(recipient) = cli_resolve_pocket_address(text, ep) else {
+        let Ok(recipient) = cli_resolve_account_address(text, ep) else {
             self.fail(format!(
                 "Couldn't find {} on the network. A refund on this till's lane goes to a public \
                  address or @handle that is registered.",
@@ -165,7 +165,7 @@ impl Worker {
             self.fail(e.to_string());
             return false;
         }
-        let me: Address = xcr_sdk::pocket_keypair(seed).address();
+        let me: Address = xcr_sdk::account_keypair(seed).address();
         let lane_seq = match rpc_call(
             ep,
             &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -184,7 +184,7 @@ impl Worker {
                 return false;
             }
         };
-        let (sender, sender_pubkey, tx_id, sig65) = match sign_parallel_lane_pay(
+        let (sender, sender_pubkey, tx_id, signature_bytes) = match sign_parallel_lane_pay(
             &self.chain(),
             seed,
             &recipient,
@@ -210,7 +210,7 @@ impl Worker {
                 lane_seq,
                 amount: plan.amount,
                 fee: fee(),
-                sig65,
+                signature_bytes,
             },
             RPC_TIMEOUT,
         );

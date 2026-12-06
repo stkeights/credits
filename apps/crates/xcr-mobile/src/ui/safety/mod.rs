@@ -41,7 +41,7 @@
 use std::time::{Duration, Instant};
 
 use egui::Ui;
-use xcr_cli::wallet_safety::SafetyAction;
+use xcr_wallet::wallet_safety::SafetyAction;
 
 use super::Review;
 use super::theme::Palette;

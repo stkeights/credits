@@ -34,12 +34,12 @@
 
 //! Sending XCR and tokens, and recording what was sent.
 
-use xcr_cli::co_pilot::{GuardedSend, send_with_shield};
-use xcr_cli::{
-    SafeSendError, SafeSendOutcome, cli_send_token_with_seed, cli_token_fee_transfer_with_seed,
-};
 use xcr_sdk::{Recipient, random_salt16};
 use xcr_types::{Amount, Hash32};
+use xcr_wallet::co_pilot::{GuardedSend, send_with_shield};
+use xcr_wallet::{
+    SafeSendError, SafeSendOutcome, cli_send_token_with_seed, cli_token_fee_transfer_with_seed,
+};
 
 use super::Worker;
 use super::shared::{fee, network_error, now_secs, read, receipt, short};

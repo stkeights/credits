@@ -35,9 +35,9 @@
 //! Pay buttons: opening and paying a website's button, and making one.
 
 use egui::{RichText, Ui};
-use xcr_cli::payments::PaymentsAction;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::PaymentsAction;
 
 use super::{PasteField, State, act};
 use crate::core::{Command, Controller, Snapshot};
@@ -139,7 +139,7 @@ fn open_pay_button(
     });
     let mut review = None;
     for action in &b.actions {
-        match xcr_cli::payments::read_pay_button_choice(action) {
+        match xcr_wallet::payments::read_pay_button_choice(action) {
             Ok(c) => {
                 if c.amount.is_none() {
                     widgets::amount(ui, pal, "Amount", &mut st.pb_pay_amount, "XCR", None);
@@ -177,8 +177,8 @@ fn open_pay_button(
 
 fn pay_button_review(
     snap: &Snapshot,
-    opened: &xcr_cli::payments::OpenedPayButton,
-    c: &xcr_cli::payments::PayButtonChoice,
+    opened: &xcr_wallet::payments::OpenedPayButton,
+    c: &xcr_wallet::payments::PayButtonChoice,
     amount: Amount,
 ) -> Review {
     let source = if opened.from_host.is_empty() {

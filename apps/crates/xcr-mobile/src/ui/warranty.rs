@@ -41,9 +41,9 @@
 //! what was read (Nielsen 1). The same words and checks as Credits Desktop's `warranty_tab`.
 
 use egui::{RichText, Ui};
-use xcr_cli::deeds_and_endorsements::deed_fee;
 use xcr_sdk::QrCode;
 use xcr_types::{Address, Hash32};
+use xcr_wallet::deed_fee;
 
 use super::Review;
 use super::theme::{Palette, SPACE_S};

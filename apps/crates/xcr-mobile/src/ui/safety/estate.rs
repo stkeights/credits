@@ -39,10 +39,10 @@
 //! then, so the heir sees only "not final yet" or "final".
 
 use egui::{RichText, Ui};
-use xcr_cli::cancellable::time_left_label;
-use xcr_cli::estate_seal::EstateStage;
 use xcr_sdk::QrCode;
 use xcr_sdk::estate_seal::{ESTATE_CARD_PREFIX, MAX_ESTATE_LETTER_BYTES};
+use xcr_wallet::cancellable::time_left_label;
+use xcr_wallet::estate_seal::EstateStage;
 
 use super::{PasteField, State};
 use crate::core::controller::safety::SafetyCommand;

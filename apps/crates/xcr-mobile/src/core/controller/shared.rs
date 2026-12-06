@@ -38,20 +38,20 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use xcr_cli::swaps::my_trade_pubkey_hex;
-use xcr_net::NodeRpcResponse;
-use xcr_sdk::{PocketBook, UnlockedSeed};
+use xcr_net_link::NodeRpcResponse;
+use xcr_sdk::{AccountBook, UnlockedSeed};
 use xcr_types::{Address, Hash32};
+use xcr_wallet::swaps::my_trade_pubkey_hex;
 
 use super::Shared;
 use crate::core::net::Network;
 use crate::core::state::{Activity, Snapshot};
 pub(super) use crate::core::{fee, now_secs};
 
-/// The wallet's tax history ([`xcr_sdk::PocketBook`]): one per wallet and network, so practice
+/// The wallet's tax history ([`xcr_sdk::AccountBook`]): one per wallet and network, so practice
 /// coins never mix with real ones. Shared by the UI, the command thread and the poller.
 #[derive(Clone, Default)]
-pub(super) struct Books(Arc<Mutex<Option<PocketBook>>>);
+pub(super) struct Books(Arc<Mutex<Option<AccountBook>>>);
 
 impl Books {
     pub(super) fn with<R>(
@@ -59,7 +59,7 @@ impl Books {
         dir: &std::path::Path,
         addr: Address,
         net: Network,
-        f: impl FnOnce(&mut PocketBook) -> R,
+        f: impl FnOnce(&mut AccountBook) -> R,
     ) -> R {
         let label = net.tag();
         let path = dir.join(format!("history-{}-{label}.dat", addr.short_hex()));
@@ -68,7 +68,7 @@ impl Books {
             .as_ref()
             .is_none_or(|b| b.history_path() != path.as_path())
         {
-            *guard = Some(PocketBook::open(path));
+            *guard = Some(AccountBook::open(path));
         }
         f(guard.as_mut().expect("just opened"))
     }
@@ -78,7 +78,7 @@ impl Books {
         &self,
         dir: &std::path::Path,
         state: &Shared,
-        f: impl FnOnce(&mut PocketBook) -> R,
+        f: impl FnOnce(&mut AccountBook) -> R,
     ) -> R {
         let snap = read(state);
         self.with(dir, snap.address, snap.network, f)
@@ -108,7 +108,7 @@ pub(super) fn toast(st: &mut Snapshot, msg: impl Into<String>, ok: bool) {
 /// Shows the unlocked wallet as it is on the network in use (keys are per network).
 pub(super) fn apply_identity(st: &mut Snapshot, unlocked: &UnlockedSeed) {
     let seed = unlocked.as_bytes();
-    let kp = xcr_sdk::pocket_keypair(seed);
+    let kp = xcr_sdk::account_keypair(seed);
     let addr = kp.address();
     st.address = addr;
     st.short_address = addr.short_hex();

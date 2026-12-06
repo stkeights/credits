@@ -64,7 +64,7 @@ fn pending<'a>(h: &'a Harness<'static, MobileApp>) -> Option<&'a Command> {
 
 /// Another app's key code, as it would paste it.
 fn key_code(b: u8) -> String {
-    let pk = xcr_sdk::pocket_keypair(&[b; 32]).public_key();
+    let pk = xcr_sdk::account_keypair(&[b; 32]).public_key();
     let mut raw = [0u8; 33];
     raw[0] = pk.scheme as u8;
     raw[1..].copy_from_slice(pk.merkle_root.as_bytes());

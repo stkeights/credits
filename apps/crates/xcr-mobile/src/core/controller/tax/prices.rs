@@ -61,8 +61,8 @@ const KIND_CHOICE: &str = "tax_choice";
 pub const STAMP_WINDOW_SECS: u64 = 300;
 
 /// A reference price older than this when the payment was written down isn't kept: core's own
-/// line for warning that a price is stale (`xcr_cli::payments::STALE_PRICE_SECS`).
-pub const FRESH_PRICE_SECS: u64 = xcr_cli::payments::STALE_PRICE_SECS;
+/// line for warning that a price is stale (`xcr_wallet::payments::STALE_PRICE_SECS`).
+pub const FRESH_PRICE_SECS: u64 = xcr_wallet::payments::STALE_PRICE_SECS;
 
 /// One feed as the network reports it: (`USD/XCR`, micros per XCR, reporters, updated).
 pub type Feed = (String, u64, u32, u64);

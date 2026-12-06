@@ -42,9 +42,9 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::silent_sos::{self, add_ward, guardian_book, remove_ward};
 use xcr_sdk::silent_sos::{AlertState, SosAlert, SosReason};
 use xcr_types::{Address, Amount};
+use xcr_wallet::silent_sos::{self, add_ward, guardian_book, remove_ward};
 
 use super::super::shield::{notes_log, notes_stub};
 use crate::core::controller::{Shared, Worker, mutate, now_secs, read, toast};
@@ -207,7 +207,7 @@ fn plain_wait(why: &str) -> String {
     match secs {
         Some(s) => format!(
             "cancelling in {}, as you asked",
-            xcr_cli::cancellable::time_left_label(s)
+            xcr_wallet::cancellable::time_left_label(s)
         ),
         None => why.to_owned(),
     }
@@ -243,7 +243,7 @@ pub(super) fn refresh(state: &Shared, dir: &Path, seed: &[u8; 32]) {
 
 fn refresh_with(state: &Shared, dir: &Path, seed: &[u8; 32], waiting: &[(Address, u64, String)]) {
     let st = read(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     if st.address != me {
         return;
     }
@@ -299,7 +299,7 @@ pub(in crate::core::controller) fn poll(
     node: SocketAddr,
 ) {
     let st = read(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     if st.address != me {
         return;
     }

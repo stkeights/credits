@@ -493,7 +493,10 @@ fn reconcile_rules() {
     );
     assert_eq!(
         (r.balances, r.lower),
-        (vec![(ExternalAsset::Btc, 100)], vec![(ExternalAsset::Btc, 90)])
+        (
+            vec![(ExternalAsset::Btc, 100)],
+            vec![(ExternalAsset::Btc, 90)]
+        )
     );
     let r = reconcile(
         &[(ExternalAsset::Btc, 100)],

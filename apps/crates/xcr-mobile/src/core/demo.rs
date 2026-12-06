@@ -38,12 +38,12 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use xcr_cli::swaps::{
+use xcr_sdk::{AtomicSwapOffer, CredScript};
+use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
+use xcr_wallet::swaps::{
     AtomicSwapSnapshot, HtlcView, LocalFiatEscrow, P2pFiatSnapshot,
     default_community_mediator_pubkey,
 };
-use xcr_sdk::{AtomicSwapOffer, CredScript};
-use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 
 use super::market::{MarketAsset, MarketSnapshot, OrderRow, PoolView};
 use super::state::{Activity, Appearance, Snapshot};
@@ -104,7 +104,7 @@ fn demo_p2p(seed: &[u8; 32]) -> (AtomicSwapSnapshot, P2pFiatSnapshot) {
         )
         .expect("demo offer")
     };
-    let me = xcr_sdk::pocket_keypair(seed);
+    let me = xcr_sdk::account_keypair(seed);
     let swaps = AtomicSwapSnapshot {
         offers: vec![
             offer(0x41, 25, "BTC", "0.00025"),
@@ -141,8 +141,8 @@ fn demo_p2p(seed: &[u8; 32]) -> (AtomicSwapSnapshot, P2pFiatSnapshot) {
         )
         .expect("demo offer")
     };
-    let seller = xcr_sdk::pocket_keypair(&[0x61; 32]);
-    let buyer = xcr_sdk::pocket_keypair(&[0x62; 32]);
+    let seller = xcr_sdk::account_keypair(&[0x61; 32]);
+    let buyer = xcr_sdk::account_keypair(&[0x62; 32]);
     let escrow = |buyer: &xcr_crypto::Keypair,
                   seller: &xcr_crypto::Keypair,
                   n: u8,
@@ -179,7 +179,7 @@ fn demo_p2p(seed: &[u8; 32]) -> (AtomicSwapSnapshot, P2pFiatSnapshot) {
             escrow(&me, &seller, 0x70, 100, "XCR-2093"),
         ],
         my_completed_trades: 1,
-        network_trade_endorsements: vec![(xcr_sdk::pocket_keypair(&[0x63; 32]).address(), 3)],
+        network_trade_endorsements: vec![(xcr_sdk::account_keypair(&[0x63; 32]).address(), 3)],
     };
     (swaps, fiat)
 }
@@ -187,7 +187,7 @@ fn demo_p2p(seed: &[u8; 32]) -> (AtomicSwapSnapshot, P2pFiatSnapshot) {
 /// An unlocked, synced wallet with tokens, pools, open orders and a pending vault withdrawal.
 pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
     let seed = [0x5a; 32];
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let other = Address::from_bytes([0x33; 32]);
 
     let assets = vec![
@@ -290,9 +290,9 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
 
     Snapshot {
         initialized: true,
-        trade_key_hex: xcr_cli::swaps::my_trade_pubkey_hex(&seed),
+        trade_key_hex: xcr_wallet::swaps::my_trade_pubkey_hex(&seed),
         watch_key_hex: super::home_node::watch_key_hex(
-            &xcr_sdk::pocket_keypair(&seed).public_key(),
+            &xcr_sdk::account_keypair(&seed).public_key(),
         ),
         home_node: demo_home_node(me),
         lightning,
@@ -324,8 +324,8 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         offline: demo_offline(me),
         outbox: demo_outbox(me),
         family: demo_family(),
-        guardian: xcr_cli::guardian::GuardianView {
-            status: xcr_cli::guardian::GuardianStatus::Ready {
+        guardian: xcr_wallet::guardian::GuardianView {
+            status: xcr_wallet::guardian::GuardianStatus::Ready {
                 generation: 1,
                 signatures_left: 1_021,
             },
@@ -355,14 +355,14 @@ fn demo_home_node(me: Address) -> super::home_node::HomeNodeView {
     }
 }
 
-/// The Family screen: one child's pocket with some spending.
-fn demo_family() -> xcr_cli::family::FamilyView {
-    use xcr_cli::family::{FamilySpend, FamilyView, PocketView};
+/// The Family screen: one child's account with some spending.
+fn demo_family() -> xcr_wallet::family::FamilyView {
+    use xcr_wallet::family::{AccountView, FamilySpend, FamilyView};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     FamilyView {
-        children: vec![PocketView {
+        children: vec![AccountView {
             session_id: id(60),
             name: "Maya".into(),
             other: Address::from_bytes([61; 32]),
@@ -394,8 +394,8 @@ fn demo_family() -> xcr_cli::family::FamilyView {
 /// A ticket held, an endorsement received and one issued, for the deeds and endorsements screen.
 fn demo_ownership(
     me: Address,
-) -> xcr_cli::ownership_panel::OwnershipSnapshot<(Address, super::net::Network)> {
-    use xcr_cli::deeds_and_endorsements::{DeedView, EndorsementView, WalletHoldings};
+) -> xcr_wallet::ownership_panel::OwnershipSnapshot<(Address, super::net::Network)> {
+    use xcr_wallet::{DeedView, EndorsementView, WalletHoldings};
     let venue = Address::from_bytes([0x44; 32]);
     let auditor = Address::from_bytes([0x55; 32]);
     let endorsement = |id: u8, endorser, subject, schema: &str| EndorsementView {
@@ -407,7 +407,7 @@ fn demo_ownership(
         expiry_unix: 0,
         revoked: false,
     };
-    xcr_cli::ownership_panel::OwnershipSnapshot {
+    xcr_wallet::ownership_panel::OwnershipSnapshot {
         loaded_for: Some((me, super::net::Network::Testnet)),
         holdings: WalletHoldings {
             deeds: vec![DeedView {
@@ -424,7 +424,7 @@ fn demo_ownership(
                 Some("xcrclaim1_demo".into()),
             )],
         },
-        deposit_filter: Some(xcr_cli::deposit_filter::DepositFilterView {
+        deposit_filter: Some(xcr_wallet::deposit_filter::DepositFilterView {
             active: true,
             min_deposit: Amount::from_credits(1).unwrap_or(Amount::ZERO),
             only_approved: false,
@@ -436,8 +436,8 @@ fn demo_ownership(
 
 /// The Offline screen: 20 XCR set aside with 12.50 left, a payment received offline that
 /// settled and one waiting, and a payment signed for someone else to pass on.
-fn demo_offline(me: Address) -> xcr_cli::offline::OfflineView {
-    use xcr_cli::offline::{
+fn demo_offline(me: Address) -> xcr_wallet::offline::OfflineView {
+    use xcr_wallet::offline::{
         AllowanceOnChain, AllowanceView, OfflineView, ReceivedStatus, ReceivedView, RelayStatus,
         RelayView,
     };
@@ -569,8 +569,8 @@ fn demo_outbox(me: Address) -> super::outbox::OutboxView {
 
 /// The Together screen: a pledge we backed, one that paid out, a poll, a held payment waiting
 /// and one taken back, and a burn receipt.
-fn demo_together(me: Address) -> xcr_cli::community::CommunitySnapshot {
-    use xcr_cli::community::{
+fn demo_together(me: Address) -> xcr_wallet::community::CommunitySnapshot {
+    use xcr_wallet::community::{
         BurnReceipt, CommunitySnapshot, GroupPledgeView, HeldPaymentRecord, HeldPaymentView,
         HeldStatus, PledgeOutcome, PollView,
     };
@@ -637,7 +637,7 @@ fn demo_together(me: Address) -> xcr_cli::community::CommunitySnapshot {
 /// Cash links this wallet made: one waiting, one claimed, one that came back by itself and one
 /// that expired a moment ago.
 fn demo_cash_links(me: Address) -> super::controller::cash_links::CashLinksView {
-    use xcr_cli::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
+    use xcr_wallet::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
     let now = super::now_secs();
     let link = |b: u8, amt: Amount, expiry: u64, status| HeldPaymentView {
         record: HeldPaymentRecord {
@@ -730,7 +730,7 @@ fn demo_trade_keys(me: Address) -> super::controller::trade_keys::TradeKeysView 
     use super::controller::trade_keys::{BoundTradeKey, TradeKeysView};
     let now = super::now_secs();
     let key = |b: u8, name: &str, asset: u8, buy: u64, revoked| {
-        let pk = xcr_sdk::pocket_keypair(&[b; 32]).public_key();
+        let pk = xcr_sdk::account_keypair(&[b; 32]).public_key();
         let mut code = [0u8; 33];
         code[0] = pk.scheme as u8;
         code[1..].copy_from_slice(pk.merkle_root.as_bytes());
@@ -762,9 +762,9 @@ fn demo_trade_keys(me: Address) -> super::controller::trade_keys::TradeKeysView 
 }
 
 /// A payment on its way in that the sender can still cancel, and one of ours still cancellable.
-fn demo_cancellable(me: Address) -> xcr_cli::cancellable::CancellableView {
-    use xcr_cli::cancellable::{CancellableView, PendingSend};
+fn demo_cancellable(me: Address) -> xcr_wallet::cancellable::CancellableView {
     use xcr_sdk::cancellable_sends::CancellableStatus;
+    use xcr_wallet::cancellable::{CancellableView, PendingSend};
     let pending =
         |n: u8, sender: Address, recipient: Address, amount: Amount, left: u64| PendingSend {
             send_id: Hash32([n; 32]),
@@ -778,8 +778,8 @@ fn demo_cancellable(me: Address) -> xcr_cli::cancellable::CancellableView {
             cancel_secs_left: left,
             settle_secs_left: left + 300,
         };
-    let maya = xcr_sdk::pocket_keypair(&[0x4d; 32]).address();
-    let shop = xcr_sdk::pocket_keypair(&[0x53; 32]).address();
+    let maya = xcr_sdk::account_keypair(&[0x4d; 32]).address();
+    let shop = xcr_sdk::account_keypair(&[0x53; 32]).address();
     CancellableView {
         pending: vec![
             pending(1, maya, me, xcr(150, 0), 38 * 60),
@@ -799,13 +799,13 @@ fn demo_shield(
     use crate::core::controller::safety::shield::{
         Registered, ShieldView, ShieldedRow, WardRow, WatchedRow,
     };
-    use xcr_cli::co_pilot::WatchedStatus;
     use xcr_sdk::co_pilot::{KnownParty, ShieldPolicy};
+    use xcr_wallet::co_pilot::WatchedStatus;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let maya = [0x4d; 32];
-    let dad = xcr_sdk::pocket_keypair(&[0x44; 32]).address();
+    let dad = xcr_sdk::account_keypair(&[0x44; 32]).address();
     let known = |address: &str, name: Option<&str>| KnownParty {
         address: address.into(),
         name: name.map(Into::into),
@@ -837,9 +837,9 @@ fn demo_shield(
             asked: true,
             cancelled: false,
         }],
-        registered: Registered::Code(xcr_cli::copilot_chain::my_copilot_key_code(&maya)),
+        registered: Registered::Code(xcr_wallet::copilot_chain::my_copilot_key_code(&maya)),
         register_delay_secs: 86_400,
-        my_code: xcr_cli::copilot_chain::my_copilot_key_code(seed),
+        my_code: xcr_wallet::copilot_chain::my_copilot_key_code(seed),
         wards: vec![WardRow {
             name: "Dad".into(),
             address: dad,
@@ -884,7 +884,7 @@ fn demo_estate(owner: Address) -> crate::core::controller::safety::estate::Estat
             letter: "The papers are in the blue folder. Call Mr Hale first.".into(),
         }),
         // What an heir sees before the plan is final: the network tells them no more.
-        stage: Some(xcr_cli::estate_seal::EstateStage::NotFinalized),
+        stage: Some(xcr_wallet::estate_seal::EstateStage::NotFinalized),
         ..EstateView::default()
     }
 }
@@ -909,11 +909,11 @@ fn demo_sos(decoy: Address) -> crate::core::controller::safety::sos::SosView {
         guardians: vec![guardian("Ana", 1), guardian("Ben", 1)],
         min_transfer: xcr(5, 0),
         courier: Some(Amount::from_bits(30 * xcr_types::BITS_PER_CHIP)),
-        alarm_cost: xcr_cli::silent_sos::sos_cost(2),
+        alarm_cost: xcr_wallet::silent_sos::sos_cost(2),
         loaded: true,
         wards: vec![WardRow {
             name: "Mum".into(),
-            owner: xcr_sdk::pocket_keypair(&[0x4e; 32]).address(),
+            owner: xcr_sdk::account_keypair(&[0x4e; 32]).address(),
             first: 3,
             last: 10,
         }],

@@ -36,10 +36,10 @@
 //! [`super::staged`] and [`super::stages_form`]).
 
 use egui::{RichText, Ui};
-use xcr_cli::community::{GroupPledgeView, MAX_TITLE_BYTES, PledgeOutcome, parse_id};
-use xcr_cli::milestone_pledges::{MilestoneOutcome, MilestonePledgeView};
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
+use xcr_wallet::community::{GroupPledgeView, MAX_TITLE_BYTES, PledgeOutcome, parse_id};
+use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView};
 
 use super::{PasteField, State, copy_line, days_chip, paste_field, staged, stages_form, when, who};
 use crate::core::controller::milestones::{MilestoneCommand, percent};

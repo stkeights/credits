@@ -72,7 +72,7 @@ fn pending<'a>(h: &'a Harness<'static, MobileApp>) -> Option<&'a Command> {
 /// A dated transfer from the demo wallet, unsigned and signed.
 fn dated(not_before_unix: u64) -> (PresignedTransferV2, String, String) {
     let t = PresignedTransferV2 {
-        sender: xcr_sdk::pocket_keypair(&DEMO_SEED).address(),
+        sender: xcr_sdk::account_keypair(&DEMO_SEED).address(),
         recipient: Address::from_bytes([0x93; 32]),
         lane_id: 77,
         lane_seq: 4,
@@ -193,7 +193,7 @@ fn a_dated_transfer_whose_time_has_come_is_sent_through_a_review() {
 #[test]
 fn an_undated_transfer_is_now_cancelled_by_moving_its_lane() {
     let t = xcr_sdk::PresignedTransfer {
-        sender: xcr_sdk::pocket_keypair(&DEMO_SEED).address(),
+        sender: xcr_sdk::account_keypair(&DEMO_SEED).address(),
         recipient: Address::from_bytes([0x94; 32]),
         lane_id: 12,
         lane_seq: 0,

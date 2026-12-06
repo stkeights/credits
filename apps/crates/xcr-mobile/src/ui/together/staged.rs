@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Pledges paid in stages (`xcr_cli::milestone_pledges`): the ones this phone follows, with
+//! Pledges paid in stages (`xcr_wallet::milestone_pledges`): the ones this phone follows, with
 //! each stage paid or pending and how close its backers are to stopping the rest; looking one
 //! up by ID; and vetoing, or withdrawing a veto, through the review sheet.
 //!
@@ -40,10 +40,10 @@
 //! phone remembers the IDs this wallet started, backed or looked up and reads each by its ID.
 
 use egui::{RichText, Ui};
-use xcr_cli::community::parse_id;
-use xcr_cli::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 use xcr_sdk::history::utc_date_string;
 use xcr_types::Amount;
+use xcr_wallet::community::parse_id;
+use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 
 use super::stages_form::StageRow;
 use super::{PasteField, State, copy_line, paste_field, when};

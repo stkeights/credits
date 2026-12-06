@@ -33,13 +33,13 @@
 // ============================================================================================== //
 
 //! Receipts, travel-rule details, private refunds and reserves checks. The logic is in
-//! `xcr_cli::merchant`, shared with Credits Desktop, `xcr-cli` and `xcr-gateway`.
+//! `xcr_wallet::merchant`, shared with Credits Desktop, `xcr-cli` and `xcr-gateway`.
 
 use super::{Worker, mutate, now_secs, read};
 
 impl Worker {
-    pub(super) fn merchant(&self, action: xcr_cli::merchant::MerchantAction) {
-        use xcr_cli::merchant::{MerchantCtx, run};
+    pub(super) fn merchant(&self, action: xcr_wallet::merchant::MerchantAction) {
+        use xcr_wallet::merchant::{MerchantCtx, run};
         let snap = read(&self.state);
         let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());
         let network = snap.network.tag();

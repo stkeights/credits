@@ -35,7 +35,7 @@
 //! Alerts: which ones are on, and the recent ones.
 
 use egui::{RichText, Ui};
-use xcr_cli::wallet_safety::SafetyAction;
+use xcr_wallet::wallet_safety::SafetyAction;
 
 use super::act;
 use crate::core::{Controller, Snapshot};

@@ -38,10 +38,10 @@
 //! payment proof, where a lock stands, the rate against the reference price, and the
 //! encrypted list per wallet and network. The commands are in `lightning_controller.rs`.
 
-use xcr_cli::swaps::HtlcView;
 use xcr_mobile::core::Network;
 use xcr_mobile::core::lightning::*;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::swaps::HtlcView;
 
 /// A practice-network invoice for 21,000 sats, "Coffee", made at 1,765,000,000 for an hour.
 const INVOICE: &str = "lntb210u1p5n8s6qpp5g6hhwkwr8wuu47pa0ntwhl8j0zyu6gsddpm5laqgfuvz064tf3vqdq2gdhkven9v5xqrrsstfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6q8x0k0";
@@ -102,14 +102,15 @@ fn bad_invoices_are_refused_with_a_reason() {
     );
     // An invoice without an amount: nothing to agree a rate for.
     let (_, _, open) =
-        xcr_cli::cli_generate_bolt11_swap_invoice("lntb", 0, "Tip jar", 3_600, MADE, [3; 32])
+        xcr_wallet::cli_generate_bolt11_swap_invoice("lntb", 0, "Tip jar", 3_600, MADE, [3; 32])
             .unwrap();
     assert_eq!(
         decode_invoice(&open, Network::Testnet),
         Err(InvoiceError::NoAmount)
     );
     let (_, _, real) =
-        xcr_cli::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, MADE, [3; 32]).unwrap();
+        xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, MADE, [3; 32])
+            .unwrap();
     assert!(decode_invoice(&real, Network::Mainnet).is_ok());
     assert_eq!(
         decode_invoice(&real, Network::Testnet),

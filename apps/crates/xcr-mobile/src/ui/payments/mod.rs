@@ -35,13 +35,13 @@
 //! "More ways to pay", under the Send tab: limited keys, covered fees, pre-signed transfers,
 //! pay buttons, local-currency invoices, cash links and metered cheques.
 //!
-//! The wallet logic is shared with Credits Desktop (`xcr_cli::payments`). Anything that moves
+//! The wallet logic is shared with Credits Desktop (`xcr_wallet::payments`). Anything that moves
 //! money or hands out spending power returns a [`Review`] for the sheet; nothing is signed from
 //! here directly.
 
 use egui::Ui;
-use xcr_cli::payments::PaymentsAction;
 use xcr_types::Address;
+use xcr_wallet::payments::PaymentsAction;
 
 use super::Review;
 use super::theme::Palette;
@@ -238,7 +238,7 @@ impl State {
         } else if is_cash_link(t) {
             self.cash.open_claim(t);
             self.section = Section::CashLinks;
-        } else if t.starts_with(xcr_sdk::MeteredCheck::PREFIX) {
+        } else if t.starts_with(xcr_sdk::MeteredCheque::PREFIX) {
             self.meter.open_cheque(t);
             self.section = Section::Metered;
         } else if t.starts_with(xcr_sdk::MeterReading::PREFIX) {

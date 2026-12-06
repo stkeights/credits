@@ -191,7 +191,8 @@ impl State {
             self.page = Page::List;
             self.choosing = None;
             self.message = Some(
-                "This wallet offers Bitcoin and Litecoin. Other coins are not available yet.".to_owned(),
+                "This wallet offers Bitcoin and Litecoin. Other coins are not available yet."
+                    .to_owned(),
             );
             return;
         }
@@ -378,10 +379,7 @@ fn list(
             ui,
             pal,
             Tone::Info,
-            &format!(
-                "Choose what to send to {}.",
-                short(&request.recipient)
-            ),
+            &format!("Choose what to send to {}.", short(&request.recipient)),
         );
     }
 

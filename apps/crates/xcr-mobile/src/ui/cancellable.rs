@@ -39,10 +39,10 @@
 //! balance: it's shown apart, as "not yet yours", with when it becomes final.
 
 use egui::{RichText, Ui};
-use xcr_cli::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 use xcr_sdk::cancellable_sends::CancellableStatus;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
+use xcr_wallet::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 
 use super::theme::{Palette, SPACE_S, SUBHEAD};
 use super::widgets;
@@ -76,7 +76,7 @@ impl CancelWindow {
 /// The cancel window offered when paying `to` (only a public address or @handle can take one),
 /// starting on for a first payment to someone new above the user's threshold.
 pub fn offer(snap: &Snapshot, to: &Recipient, amount: Amount) -> Option<CancelWindow> {
-    if !matches!(to, Recipient::Pocket(_) | Recipient::Handle(_)) {
+    if !matches!(to, Recipient::Account(_) | Recipient::Handle(_)) {
         return None;
     }
     let view = &snap.cancellable;
@@ -87,7 +87,7 @@ pub fn offer(snap: &Snapshot, to: &Recipient, amount: Amount) -> Option<CancelWi
             snap.show(view.threshold)
         )
     });
-    let mut window_secs = xcr_cli::cancellable::DEFAULT_WINDOW_SECS;
+    let mut window_secs = xcr_wallet::cancellable::DEFAULT_WINDOW_SECS;
     // The scam shield's own window wins: showing a switch that core would overrule would
     // mislead (Nielsen 1, visibility of system status).
     let shield_min = super::safety::shield::held(snap, to, amount).map(|(min, why)| {
@@ -295,7 +295,10 @@ mod tests {
         let shop = Recipient::Handle("@shop".into());
         let big = offer(&snap, &shop, xcr(250)).expect("handles can take a window");
         assert!(big.enabled && big.why_on.is_some());
-        assert_eq!(big.window_secs, xcr_cli::cancellable::DEFAULT_WINDOW_SECS);
+        assert_eq!(
+            big.window_secs,
+            xcr_wallet::cancellable::DEFAULT_WINDOW_SECS
+        );
         let small = offer(&snap, &shop, xcr(5)).unwrap();
         assert!(!small.enabled && small.why_on.is_none());
         assert!(

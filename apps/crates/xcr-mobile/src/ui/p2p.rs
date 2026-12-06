@@ -33,18 +33,18 @@
 // ============================================================================================== //
 
 //! Trading with people instead of pools: swaps with other chains (Bitcoin, Ethereum, …) and
-//! cash trades over bank rails. The logic is shared with the desktop in `xcr_cli::swaps`.
+//! cash trades over bank rails. The logic is shared with the desktop in `xcr_wallet::swaps`.
 //!
 //! Each flow is a short list of plain steps, and every step that moves money goes through
 //! the review sheet first.
 
 use egui::{RichText, Ui};
-use xcr_cli::swaps::{
+use xcr_sdk::{AtomicSwapOffer, hex_encode, parse_decimal_xcr};
+use xcr_types::{Amount, Hash32};
+use xcr_wallet::swaps::{
     EXTERNAL_RAILS, FIAT_OFFER_PREFIX, FIAT_RAILS, FiatStep, HtlcView, LocalFiatEscrow,
     encode_fiat_escrow_ticket, fiat_lock_total, seller_bond,
 };
-use xcr_sdk::{AtomicSwapOffer, hex_encode, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32};
 
 use super::Review;
 use super::theme::{CAPTION, Palette, SPACE_S, SUBHEAD};
@@ -700,7 +700,7 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
         let trade = xcr_field(&st.lock_xcr);
         let bond = trade.map(|t| seller_bond(t, st.bond_pct));
         let total = trade.zip(bond).map(|(t, b)| fiat_lock_total(t, b));
-        let key_ok = xcr_cli::swaps::decode_pubkey_hex66(&st.buyer_key).is_some();
+        let key_ok = xcr_wallet::swaps::decode_pubkey_hex66(&st.buyer_key).is_some();
         if let (Some(b), Some(t)) = (bond, total) {
             widgets::kv(
                 ui,

@@ -40,13 +40,13 @@
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::merchant::{ReceiptRow, ReservesCheck};
 use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{MerchantScreen, MobileApp};
 use xcr_sdk::reserves::ReservesError;
 use xcr_types::{Amount, Hash32};
+use xcr_wallet::merchant::{ReceiptRow, ReservesCheck};
 
 fn harness(snap: Snapshot, section: MerchantScreen) -> Harness<'static, MobileApp> {
     let ctx = egui::Context::default();

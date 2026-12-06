@@ -35,8 +35,8 @@
 //! Contacts and check words.
 
 use egui::{RichText, Ui};
-use xcr_cli::wallet_safety::SafetyAction;
 use xcr_sdk::{check_words, check_words_match};
+use xcr_wallet::wallet_safety::SafetyAction;
 
 use super::{State, act};
 use crate::core::{Controller, Snapshot};

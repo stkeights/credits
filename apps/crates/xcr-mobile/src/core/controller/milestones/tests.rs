@@ -151,7 +151,7 @@ fn followed_pledges_are_remembered_per_wallet_and_network() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let seed = [3u8; 32];
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let path = milestone_book_path(&dir, &me, "testnet");
     assert_ne!(path, milestone_book_path(&dir, &me, "mainnet"));
     assert_ne!(

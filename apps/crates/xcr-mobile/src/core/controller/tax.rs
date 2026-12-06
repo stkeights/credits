@@ -35,7 +35,7 @@
 //! The tax report: a year's money in and out, what it was worth, and the gain or loss on what
 //! left, worked out on this phone from the wallet's encrypted history. Nothing is sent anywhere.
 //!
-//! Core has the history (`xcr_sdk::PocketBook`) and a plain CSV of it (`xcr_sdk::tax_csv`), but
+//! Core has the history (`xcr_sdk::AccountBook`) and a plain CSV of it (`xcr_sdk::tax_csv`), but
 //! no prices over time: the network keeps only the latest median of each price feed. So the
 //! poller writes down the reference prices it sees beside each new payment
 //! ([`prices::PriceBook::stamp`]), the person can add or correct a price for any payment, and

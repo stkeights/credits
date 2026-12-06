@@ -64,6 +64,12 @@ fn credits_text_passes_through_untouched() {
     }
     assert_eq!(classify("  ", MAIN), Scanned::Unknown);
     assert_eq!(classify("hello world", MAIN), Scanned::Unknown);
+    assert_eq!(
+        classify("Xcr1111111111111111111111111111111111111111", MAIN),
+        Scanned::Unknown
+    );
+    assert_eq!(classify("https://example.com/pay", MAIN), Scanned::Unknown);
+    unsupported("solana:DVEqKrqiNPB8XLN9UmgLuEjEbdEovS9qKiLfcENTo23F");
 }
 
 #[test]

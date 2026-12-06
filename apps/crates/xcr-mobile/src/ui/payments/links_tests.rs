@@ -221,7 +221,7 @@ fn only_an_expired_unclaimed_link_offers_take_back() {
         .cash_links
         .mine
         .iter()
-        .find(|v| xcr_cli::cash_links::cash_link_needs_take_back(v, now_secs()))
+        .find(|v| xcr_wallet::cash_links::cash_link_needs_take_back(v, now_secs()))
         .map(|v| v.record.claim_id)
         .expect("the demo has one expired link");
     let mut h = app_with(snap, |a| a.open_cash_links(CashMode::Mine));

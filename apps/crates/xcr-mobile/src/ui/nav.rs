@@ -107,7 +107,7 @@ pub enum Route {
     Together,
     /// Deeds, endorsements and the deposit filter.
     Ownership,
-    /// Family pockets and guardian keys: a home for them, not yet filled.
+    /// Family accounts and guardian keys: a home for them, not yet filled.
     Family,
     /// The security checkup, the safeguards grouped by what they are for, lock and recovery
     /// phrase.

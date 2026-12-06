@@ -34,18 +34,18 @@
 
 //! The book of metered cheques this wallet wrote: each cheque's meter key and the highest
 //! running total signed for it, encrypted with the wallet's seed. Written in the format core's
-//! `MeterBook` reads (`xcr_cli::metered_checks`), so the same file opens in Credits Desktop's
+//! `MeterBook` reads (`xcr_wallet::metered_checks`), so the same file opens in Credits Desktop's
 //! wallet tools.
 
 use std::path::{Path, PathBuf};
 
-use xcr_cli::{MeterBook, WrittenMeteredCheck};
 use xcr_sdk::hex::hex_encode;
 use xcr_sdk::history::EncryptedActivityLog;
-use xcr_sdk::{MeterReading, MeteredCheck, meter_keypair};
+use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_wallet::{MeterBook, WrittenMeteredCheck};
 
-/// The book's entry kinds. The first two are core's (`xcr_cli::metered_checks`), so its
+/// The book's entry kinds. The first two are core's (`xcr_wallet::metered_checks`), so its
 /// `MeterBook` reads what is written here; the third is this app's note that the wallet
 /// cancelled a cheque, which core's reader skips.
 const KIND_WRITTEN: &str = "metered_check";
@@ -93,10 +93,10 @@ pub fn write_cheque(
     payee: Address,
     ceiling: Amount,
     expiry_unix: u64,
-) -> Result<MeteredCheck, String> {
+) -> Result<MeteredCheque, String> {
     let meter_secret = xcr_crypto::os_random_32();
     let salt = xcr_crypto::os_random_16();
-    let check = MeteredCheck::issue(
+    let check = MeteredCheque::issue(
         chain,
         seed,
         payee,
@@ -127,13 +127,13 @@ pub(super) fn written(
     book: &Path,
     seed: &[u8; 32],
     check_id: &Hash32,
-) -> Result<(WrittenMeteredCheck, MeteredCheck), String> {
+) -> Result<(WrittenMeteredCheck, MeteredCheque), String> {
     let found = MeterBook::load(book, seed)
         .written
         .into_iter()
         .find(|w| w.check_id == *check_id)
         .ok_or("This wallet did not write that cheque on this phone.")?;
-    let check = MeteredCheck::issue(
+    let check = MeteredCheque::issue(
         chain,
         seed,
         found.payee,
@@ -201,11 +201,11 @@ mod tests {
         let book = temp_book("book");
         let payer = [0x41; 32];
         let payee_seed = [0x42; 32];
-        let payee = xcr_sdk::pocket_keypair(&payee_seed).address();
+        let payee = xcr_sdk::account_keypair(&payee_seed).address();
         let check = write_cheque(&chain(), &book, &payer, payee, xcr(20), 1_900_000_000).unwrap();
         assert!(check.verify(&chain()).is_ok());
         assert_eq!(
-            MeteredCheck::from_uri(&chain(), &check.to_uri()),
+            MeteredCheque::from_uri(&chain(), &check.to_uri()),
             Some(check.clone())
         );
 

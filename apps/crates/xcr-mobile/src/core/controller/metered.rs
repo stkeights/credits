@@ -43,14 +43,14 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::community::{is_on_chain, receipt_result};
-use xcr_cli::{MeterBook, cli_resolve_pocket_address};
-use xcr_net::{NodeRpcRequest, rpc_call};
+use xcr_net_link::{NodeRpcRequest, rpc_call};
 use xcr_sdk::text_parts::{QR_PART_CHARS, split_into_parts};
 use xcr_sdk::{
-    MeterReading, MeteredCheck, format_utc_minute, sign_metered_cancel, sign_metered_cash,
+    MeterReading, MeteredCheque, format_utc_minute, sign_metered_cancel, sign_metered_cash,
 };
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::community::{is_on_chain, receipt_result};
+use xcr_wallet::{MeterBook, cli_resolve_account_address};
 
 use super::{Worker, mutate, network_error, now_secs, read};
 use crate::core::net::Network;
@@ -282,7 +282,7 @@ impl Worker {
             }
             MeteredCommand::Look(text) => {
                 // The cheque's signature is checked by the screen; this only asks the network.
-                if let Some(id) = xcr_cli::metered_check_id_of(&text)
+                if let Some(id) = xcr_wallet::metered_check_id_of(&text)
                     && let Ok(closed) = is_on_chain(&id, self.endpoint())
                 {
                     mutate(&self.state, |s| s.metered.looked = Some((id, closed)));
@@ -313,7 +313,7 @@ impl Worker {
                 if !(MIN_VALID_SECS..=MAX_VALID_SECS).contains(&valid_secs) {
                     return self.fail("Pick how long the cheque is good for.");
                 }
-                let to = match cli_resolve_pocket_address(&payee, ep) {
+                let to = match cli_resolve_account_address(&payee, ep) {
                     Ok(a) => a,
                     Err(e) => return self.fail(sentence(&network_error(&e))),
                 };
@@ -321,8 +321,8 @@ impl Worker {
                     return self.fail("A cheque to yourself pays nobody. Enter who it's for.");
                 }
                 // The same check core makes before a cheque is written (the shield).
-                let shield = xcr_cli::co_pilot::ShieldTo::both(&payee, to);
-                if let Err(e) = xcr_cli::co_pilot::gate(&seed, &shield, ceiling) {
+                let shield = xcr_wallet::co_pilot::ShieldTo::both(&payee, to);
+                if let Err(e) = xcr_wallet::co_pilot::gate(&seed, &shield, ceiling) {
                     return self.fail(sentence(&e.to_string()));
                 }
                 let expiry = now_secs().saturating_add(valid_secs);
@@ -415,7 +415,7 @@ impl Worker {
                 reading,
                 amount,
             } => {
-                let Some(check) = MeteredCheck::from_uri(&chain, &cheque) else {
+                let Some(check) = MeteredCheque::from_uri(&chain, &cheque) else {
                     return self.fail("That isn't a metered cheque, or it was changed on the way.");
                 };
                 let Some(read_ing) = MeterReading::from_uri(&reading) else {
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_long_code_is_cut_into_qr_codes_that_join_back() {
-        let check = MeteredCheck::issue(
+        let check = MeteredCheque::issue(
             &Network::Testnet.profile().chain_domain(),
             &[0x45; 32],
             Address::from_bytes([0x46; 32]),
@@ -490,12 +490,12 @@ mod tests {
 
     #[test]
     fn the_nodes_refusals_of_a_cash_read_plainly() {
-        let no_pocket = cash_refusal(
+        let no_account = cash_refusal(
             "contract rejected: the payee has no Pocket to be paid into (open one, then cash again)",
         );
         assert!(
-            !no_pocket.contains("Pocket") && no_pocket.contains("again"),
-            "{no_pocket}"
+            !no_account.contains("Pocket") && no_account.contains("again"),
+            "{no_account}"
         );
         assert!(
             cash_refusal(

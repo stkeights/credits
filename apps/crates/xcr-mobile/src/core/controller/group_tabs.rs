@@ -35,20 +35,20 @@
 //! Splitting shared costs with friends on the command thread: groups, expenses, the codes
 //! members pass each other, and settling up.
 //!
-//! The rules and the sealed book are core's (`xcr_cli::group_tabs`, `xcr_sdk::group_tabs`).
+//! The rules and the sealed book are core's (`xcr_wallet::group_tabs`, `xcr_sdk::group_tabs`).
 //! Nothing reaches the network until someone settles. Settling pays what this wallet owes in
 //! one all-or-nothing payment; every other member settles their own share from their own
 //! phone, because one payment can only ever spend from one wallet.
 
 use std::path::PathBuf;
 
-use xcr_cli::community::is_on_chain;
-use xcr_cli::group_tabs::{
-    add_expense, create_group, export_tab, import_codes, invite_code, join_group,
-};
 use xcr_sdk::group_tabs::GroupTabBook;
 use xcr_sdk::hex_encode;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::community::is_on_chain;
+use xcr_wallet::group_tabs::{
+    add_expense, create_group, export_tab, import_codes, invite_code, join_group,
+};
 
 use super::{Worker, mutate, network_error, now_secs, read};
 use crate::core::plain_xcr;
@@ -75,7 +75,7 @@ pub enum SplitChoice {
 }
 
 impl SplitChoice {
-    /// The split as core reads it (`xcr_cli::group_tabs::parse_split`), naming every member by
+    /// The split as core reads it (`xcr_wallet::group_tabs::parse_split`), naming every member by
     /// full address so two members with one name can't be mixed up.
     pub fn spec(&self) -> String {
         let full = |a: &Address| format!("{}", hex_encode(a.as_bytes()));

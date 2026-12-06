@@ -36,10 +36,10 @@
 //! Live Veto banner.
 
 use egui::{RichText, Ui};
-use xcr_cli::vault_and_legacy_cli::parse_legacy_recipient_specs;
 use xcr_sdk::QrCode;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_ui::{Banner, Button, Card, Icon};
+use xcr_wallet::legacy_cli::parse_legacy_recipient_specs;
 
 use super::{PasteField, State};
 use crate::core::controller::safety::{EPOCHS_PER_DAY, SafetyCommand};
@@ -150,7 +150,7 @@ pub(super) fn legacy_split(
                 .full_width()
                 .show(ui, &theme);
             if ping.clicked() {
-                ctrl.send(Command::Safety(SafetyCommand::HeartbeatPing));
+                ctrl.send(Command::Safety(SafetyCommand::ProofOfLife));
             }
             widgets::note(
                 ui,

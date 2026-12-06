@@ -35,7 +35,7 @@
 //! Polls (only where the network's rules allow them).
 
 use egui::{RichText, Ui};
-use xcr_cli::community::{
+use xcr_wallet::community::{
     MAX_TITLE_BYTES, POLL_TOPICS, POLLS_CHANGE_NO_RULE, PollChoice, UPGRADES_DOC_URL,
     poll_topic_label,
 };
@@ -181,7 +181,7 @@ pub(super) fn polls(
         } else if title.len() > MAX_TITLE_BYTES {
             Some(String::from("Shorten the question"))
         } else {
-            match value.map(|v| xcr_sdk::polls_and_deposit_filter::check_poll_parameter(key, v)) {
+            match value.map(|v| xcr_sdk::polls::check_poll_parameter(key, v)) {
                 None => Some(String::from("Enter a whole number")),
                 Some(Err(e)) => Some(e.to_owned()),
                 Some(Ok(())) => None,

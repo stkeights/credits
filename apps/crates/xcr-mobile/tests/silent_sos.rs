@@ -135,7 +135,7 @@ fn sos_settings_open_only_in_the_real_wallet_and_the_decoy_shows_nothing() {
     ctrl.send(open(PASSCODE, PIN));
     let s = wait(&ctrl, "refused", |s| !toast(s).is_empty());
     let refusal = toast(&s);
-    assert_eq!(refusal, xcr_cli::silent_sos::SOS_SETUP_REFUSED);
+    assert_eq!(refusal, xcr_wallet::silent_sos::SOS_SETUP_REFUSED);
     assert!(!s.sos.open);
 
     ctrl.send(Command::Safety(SafetyCommand::SetDuressPin {

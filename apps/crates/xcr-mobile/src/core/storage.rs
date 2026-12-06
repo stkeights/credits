@@ -43,9 +43,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use xcr_cli::duress_pin::DecoyScratch;
 use xcr_sdk::VaultLedgerRead;
 use xcr_types::VaultState;
+use xcr_wallet::duress_pin::DecoyScratch;
 
 use super::net::Network;
 use super::state::Appearance;
@@ -54,7 +54,7 @@ pub struct Paths {
     /// The app's data folder. Wallet data goes through [`Paths::data`] instead.
     pub dir: PathBuf,
     /// While the duress PIN's decoy is open: the throwaway folder its data goes to, so the
-    /// app's folder never shows a second wallet (`xcr_cli::duress_pin`).
+    /// app's folder never shows a second wallet (`xcr_wallet::duress_pin`).
     decoy: Mutex<Option<DecoyScratch>>,
 }
 

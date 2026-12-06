@@ -67,13 +67,13 @@
 //! wallet would not.
 
 use egui::Ui;
-use xcr_cli::cancellable::time_left_label;
-use xcr_cli::co_pilot::WatchedStatus;
-use xcr_cli::milestone_pledges::MilestoneOutcome;
-use xcr_cli::swaps::FiatStep;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Address, Amount};
 use xcr_ui::{Avatar, Banner, Card, Icon, ListRow, StatusChip, Tone};
+use xcr_wallet::cancellable::time_left_label;
+use xcr_wallet::co_pilot::WatchedStatus;
+use xcr_wallet::milestone_pledges::MilestoneOutcome;
+use xcr_wallet::swaps::FiatStep;
 
 use super::home::hours_minutes;
 use super::theme::Palette;
@@ -418,7 +418,7 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
             .cash_links
             .mine
             .iter()
-            .filter(|v| xcr_cli::cash_links::cash_link_needs_take_back(v, now))
+            .filter(|v| xcr_wallet::cash_links::cash_link_needs_take_back(v, now))
             .collect();
         if let Some(first) = expired.first() {
             let total = expired
