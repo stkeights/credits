@@ -52,7 +52,7 @@
 //! small and capped by the network.
 
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::base64url::{b64url_decode, b64url_encode};
 
@@ -530,7 +530,7 @@ pub fn check_offline_payment(
 mod tests {
     use super::*;
 
-    const CAP: Amount = Amount::from_bits(100 * xcr_types::BITS_PER_CREDIT);
+    const CAP: Amount = Amount::from_bits(100 * xcr_primitives::BITS_PER_CREDIT);
 
     fn credits(n: u64) -> Amount {
         Amount::from_credits(n).unwrap()

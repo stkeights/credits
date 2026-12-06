@@ -43,7 +43,7 @@
 //! - Bots and automated traders pay normal fees once their 3 free transfers are used.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Number of free transfers per UTC day for funded Accounts.
 pub const FREE_TRANSFERS_PER_DAY: u8 = 3;

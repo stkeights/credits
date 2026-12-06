@@ -35,7 +35,7 @@
 //! PoNC recursive ZK-fold scratchpad context hash and work evaluation (`execute_zk_fold_vm`).
 
 use xcr_crypto::{SHA256_IV, domain_hash, sha256_compress_words};
-use xcr_types::{Address, EpochId, Hash32};
+use xcr_primitives::{Address, EpochId, Hash32};
 
 /// Pre-hashes the epoch-fixed ZK folding context (`epoch`, `epoch_seed`, `author`, `state_root`,
 /// `verified_tx_count`) into a 32-byte seed passed to GPU (`wgpu` / headless OpenCL) workgroups.

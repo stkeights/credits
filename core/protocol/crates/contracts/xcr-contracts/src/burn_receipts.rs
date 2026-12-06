@@ -36,7 +36,7 @@
 //! Burns `XCR` or a token's supply on-chain, with a fixed `burn_memo` and a receipt id anyone
 //! can check.
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::hex_encode_into;
 pub fn burn_receipt_digest(
@@ -105,7 +105,7 @@ pub fn sign_burn_receipt(
         asset_id,
         amount_bits_or_units,
         memo,
-        Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS),
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
         salt,
     )
 }
@@ -201,7 +201,7 @@ mod tests {
         let burn_msg = burn_receipt_signing_digest(
             &crate::TEST_CHAIN,
             &burn_id,
-            Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS),
+            Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
         );
         assert!(crate::held_payments::verify_gift_or_burn_sig(
             &b_pk, &b_addr, &burn_msg, &b_sig

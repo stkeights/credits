@@ -44,7 +44,7 @@
 
 use std::collections::BTreeMap;
 
-use xcr_types::{EpochId, Hash32};
+use xcr_primitives::{EpochId, Hash32};
 
 /// Supermajority PoNC Share-DAG compute threshold required for lock-in (`85.00% = 8,500 bps`).
 pub const SUPERMAJORITY_COMPUTE_BPS: u64 = 8_500;

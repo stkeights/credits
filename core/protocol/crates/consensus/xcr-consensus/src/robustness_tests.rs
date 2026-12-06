@@ -39,7 +39,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use xcr_types::{Address, EpochId, Hash32};
+use xcr_primitives::{Address, EpochId, Hash32};
 
 use crate::{
     BatchVote, BitcoinGenesisChainProof, InclusionProof, QuorumCertificate, SealCertificate,

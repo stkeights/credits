@@ -43,7 +43,7 @@
 /// Panics if the operating system's generator fails. There is deliberately no weaker fallback:
 /// aborting is safer than issuing guessable keys.
 pub fn os_random_fill(buf: &mut [u8]) {
-    if let Err(e) = xcr_os_rng::fill_bytes(buf) {
+    if let Err(e) = xcr_csprng::fill_bytes(buf) {
         panic!("operating-system CSPRNG unavailable, refusing to generate weak secrets: {e}");
     }
 }

@@ -47,7 +47,7 @@
 use std::thread;
 
 use xcr_crypto::{Keypair, PublicKey, domain_hash};
-use xcr_types::{
+use xcr_primitives::{
     AccountState, Address, Amount, ChainDomain, EpochId, Hash32, Transaction, TransactionKind,
 };
 

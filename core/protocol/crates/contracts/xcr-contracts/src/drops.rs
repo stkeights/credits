@@ -38,7 +38,7 @@
 //! so a claim seen in transit cannot be redirected. One claim per Account, none after expiry; after
 //! expiry only the creator's signed reclaim takes back the unclaimed shares.
 use xcr_crypto::{Keypair, PublicKey, Signature, chain_domain_hash, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode_array, hex_encode_into};
 /// Shareable viral Red-Packet link (`xcrdrop1_<128-hex>` = `drop_id || drop_secret`).

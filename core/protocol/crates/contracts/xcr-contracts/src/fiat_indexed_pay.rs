@@ -36,7 +36,7 @@
 //! `sign_local_currency_payment`).
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::oracle_feeds::is_valid_feed_id;
 

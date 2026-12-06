@@ -51,7 +51,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use xcr_crypto::{Keypair, Signature, SignatureScheme, chain_domain_hash, domain_hash};
-use xcr_types::{Address, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
 use crate::QuorumCommittee;
 

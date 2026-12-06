@@ -107,7 +107,7 @@ fn policies_must_be_well_formed() {
     let many: Vec<PublicKey> = (0..=MAX_MULTISIG_MEMBERS as u8)
         .map(|i| PublicKey {
             scheme: HYBRID,
-            merkle_root: xcr_types::Hash32::from_bytes([i; 32]),
+            merkle_root: xcr_primitives::Hash32::from_bytes([i; 32]),
         })
         .collect();
     assert!(MultisigPolicy::new(1, many[..MAX_MULTISIG_MEMBERS].to_vec()).is_some());

@@ -37,7 +37,7 @@
 //! Built strictly from `SHA-256` and `SHAKE256` (`K = 32` binary preimage trees of height `8`),
 //! surviving even a hypothetical algebraic break of both Curve25519 and Module-LWE (`ML-DSA-65`).
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::{Shake256, ct_eq_slice, domain_hash, zeroize_bytes};
 

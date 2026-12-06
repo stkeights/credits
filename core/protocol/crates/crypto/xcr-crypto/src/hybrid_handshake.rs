@@ -67,7 +67,7 @@
 //! The session cipher gives every packet an 8-byte nonce and a ChaCha20-Poly1305 tag, rejects
 //! replays with a 1,024-packet sliding window, and ratchets its keys every `2^20` packets.
 
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::hybrid::{HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_SIG_BYTES, verify_hybrid};
 use crate::session_cipher::SessionCipher;

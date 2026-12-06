@@ -35,7 +35,7 @@
 //! Network profiles, seed-node regions, and Bitcoin-anchored `VerifiableGenesisBeacon`.
 
 use xcr_crypto::domain_hash;
-use xcr_types::{ChainDomain, EpochId, Hash32, MonetaryPhase};
+use xcr_primitives::{ChainDomain, EpochId, Hash32, MonetaryPhase};
 
 use crate::btc_genesis::{
     BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules, GenesisCrossing,

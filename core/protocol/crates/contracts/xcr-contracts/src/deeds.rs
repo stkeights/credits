@@ -37,7 +37,7 @@
 //! lading) with an immutable `content_hash`. Only the holder can move it: there is no
 //! "approve someone else to move it" permission for a drainer to abuse.
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 #[allow(clippy::too_many_arguments)]
 pub fn deed_issue_digest(
     chain: &ChainDomain,

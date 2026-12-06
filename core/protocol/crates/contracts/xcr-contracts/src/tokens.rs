@@ -41,7 +41,7 @@
 //! - Pure bearer ownership (`(Address, AssetId) -> u64`) with **zero** issuer freeze or clawback keys.
 
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Signed genesis mint definition for a fixed-supply native bearer asset.
 #[derive(Clone, Debug, PartialEq, Eq)]

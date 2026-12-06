@@ -35,7 +35,7 @@
 //! Third-party transaction fee sponsorship (`covered_fee_digest`, `sign_covered_fee`).
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 pub fn covered_fee_digest(chain: &ChainDomain, spend_id: &Hash32, fee: Amount) -> Hash32 {
     chain_domain_hash(

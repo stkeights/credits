@@ -54,7 +54,7 @@
 //! argument; a node passes the time of the seal it is applying.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// The fewest tranches a milestone pledge has. One tranche would be a plain pledge.
 pub const MIN_TRANCHES: usize = 2;

@@ -35,7 +35,7 @@
 //! Hash Time-Locked Contract (`HTLC`) preimage generation, verification, and lock digests.
 
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash, sha256};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 pub fn generate_htlc_secret(entropy: &[u8; 32]) -> ([u8; 32], Hash32) {
     let preimage = domain_hash("XCR.HTLC.PREIMAGE.V1", &[entropy]).0;

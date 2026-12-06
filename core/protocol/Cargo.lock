@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "xcr-bulletproofs"
+version = "0.5.7"
+dependencies = [
+ "xcr-crypto",
+ "xcr-primitives",
+]
+
+[[package]]
 name = "xcr-codec"
 version = "0.5.7"
 
@@ -12,7 +20,7 @@ version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
- "xcr-types",
+ "xcr-primitives",
 ]
 
 [[package]]
@@ -21,91 +29,93 @@ version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
- "xcr-types",
+ "xcr-primitives",
 ]
 
 [[package]]
 name = "xcr-crypto"
 version = "0.5.7"
 dependencies = [
- "xcr-os-rng",
- "xcr-types",
+ "xcr-csprng",
+ "xcr-primitives",
 ]
 
 [[package]]
-name = "xcr-net-operator"
+name = "xcr-csprng"
+version = "0.5.7"
+
+[[package]]
+name = "xcr-epoch-kernel"
 version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
- "xcr-net-protocol",
  "xcr-ponc",
- "xcr-types",
+ "xcr-primitives",
+ "xcr-wire-protocol",
 ]
-
-[[package]]
-name = "xcr-net-protocol"
-version = "0.5.7"
-dependencies = [
- "xcr-codec",
- "xcr-consensus",
- "xcr-contracts",
- "xcr-crypto",
- "xcr-ponc",
- "xcr-types",
-]
-
-[[package]]
-name = "xcr-os-rng"
-version = "0.5.7"
 
 [[package]]
 name = "xcr-ponc"
 version = "0.5.7"
 dependencies = [
  "xcr-crypto",
- "xcr-types",
+ "xcr-primitives",
 ]
 
 [[package]]
-name = "xcr-request-handlers"
+name = "xcr-primitives"
 version = "0.5.7"
-dependencies = [
- "xcr-consensus",
- "xcr-contracts",
- "xcr-crypto",
- "xcr-net-protocol",
- "xcr-stark",
- "xcr-state",
- "xcr-types",
-]
 
 [[package]]
 name = "xcr-stark"
 version = "0.5.7"
 dependencies = [
  "xcr-crypto",
- "xcr-types",
+ "xcr-primitives",
+]
+
+[[package]]
+name = "xcr-stark-circuits"
+version = "0.5.7"
+dependencies = [
+ "xcr-crypto",
+ "xcr-primitives",
+ "xcr-stark",
 ]
 
 [[package]]
 name = "xcr-state"
 version = "0.5.7"
 dependencies = [
+ "xcr-bulletproofs",
  "xcr-codec",
  "xcr-contracts",
  "xcr-crypto",
- "xcr-types",
+ "xcr-primitives",
 ]
 
 [[package]]
-name = "xcr-types"
-version = "0.5.7"
-
-[[package]]
-name = "xcr-zk"
+name = "xcr-state-transition"
 version = "0.5.7"
 dependencies = [
+ "xcr-consensus",
+ "xcr-contracts",
  "xcr-crypto",
- "xcr-types",
+ "xcr-primitives",
+ "xcr-stark-circuits",
+ "xcr-state",
+ "xcr-wire-protocol",
+]
+
+[[package]]
+name = "xcr-wire-protocol"
+version = "0.5.7"
+dependencies = [
+ "xcr-codec",
+ "xcr-consensus",
+ "xcr-contracts",
+ "xcr-crypto",
+ "xcr-ponc",
+ "xcr-primitives",
 ]

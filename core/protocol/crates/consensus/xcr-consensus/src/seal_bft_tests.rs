@@ -38,7 +38,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use xcr_crypto::{Keypair, SignatureScheme, domain_hash};
-use xcr_types::{Address, EpochId, Hash32};
+use xcr_primitives::{Address, EpochId, Hash32};
 
 use super::*;
 use crate::{QuorumCommittee, QuorumMember};

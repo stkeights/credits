@@ -36,7 +36,7 @@
 
 use crate::vm::PONC_PAD;
 use xcr_crypto::{Sha256, domain_hash};
-use xcr_types::{Address, EpochId, Hash32};
+use xcr_primitives::{Address, EpochId, Hash32};
 
 use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_core};
 use crate::{

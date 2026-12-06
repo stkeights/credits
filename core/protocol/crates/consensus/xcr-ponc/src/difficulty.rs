@@ -34,7 +34,7 @@
 
 //! Share difficulty: reading it from a digest and steering it between epochs.
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::share::{
     DEFAULT_TARGET_EPOCH_SHARES, DIFFICULTY_Q8_ONE_BIT, EMERGENCY_MIN_DIFFICULTY_Q8,

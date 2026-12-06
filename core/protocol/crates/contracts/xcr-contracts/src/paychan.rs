@@ -46,7 +46,7 @@
 //!    payee more than before, so nobody can end a channel early with a zero or stale voucher.
 
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode, hex_encode};
 

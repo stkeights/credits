@@ -35,7 +35,7 @@
 //! Replay-windowed directional ChaCha20-Poly1305 transport session cipher with symmetric chain
 //! key ratcheting (`SessionCipher`).
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::domain_hash::domain_hash;
 use crate::zeroize::zeroize_bytes;

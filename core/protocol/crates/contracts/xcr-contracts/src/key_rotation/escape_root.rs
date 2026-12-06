@@ -41,7 +41,7 @@ use super::{KeyRecord, authorised_spend_key};
 use xcr_crypto::{
     ForsFewTimeKeypair, ForsFewTimePublicKey, PublicKey, Signature, chain_domain_hash, domain_hash,
 };
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Domain tag for a wallet's escape key.
 pub const ESCAPE_KEY_TAG: &str = "XCR.WALLET.ESCAPE_KEY.V1";

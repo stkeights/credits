@@ -64,7 +64,7 @@
 
 use xcr_codec::hex::{hex_decode, hex_encode};
 use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::keys::ACCOUNT_SCHEME;
 

@@ -36,10 +36,11 @@
 //!
 //! A rule that read a file, a socket, the clock or the random generator could give two honest
 //! nodes two different answers. This test reads every source file of the sealed crates
-//! (`xcr-codec`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`, `xcr-state` and `xcr-request-handlers`) and
-//! fails if one names such an API outside its tests, and checks that none depends on a crate
-//! that could reach one on its behalf. The one rules-layer crate a sealed crate may use
-//! without it being sealed, `xcr-stark`, may name such an API only on the lines listed in
+//! (`xcr-codec`, `xcr-contracts`, `xcr-bulletproofs`, `xcr-wire-protocol`, `xcr-epoch-kernel`,
+//! `xcr-state` and `xcr-state-transition`) and fails if one names such an API outside its
+//! tests, and checks that none depends on a crate that could reach one on its behalf. The
+//! rules-layer crates a sealed crate may use without them being sealed, `xcr-stark` and
+//! `xcr-stark-circuits`, may name such an API only on the lines listed in
 //! `UNSEALED_RULE_DEPS`, each of which gives every node the same answer.
 
 use std::fs;
@@ -60,6 +61,7 @@ const FORBIDDEN: &[&str] = &[
     "TcpStream",
     "UdpSocket",
     "os_random",
+    "xcr_csprng",
     "xcr_os_rng",
     "unsafe ",
 ];
@@ -78,11 +80,15 @@ const NET_VALUE_TYPES: &[&str] = &[
 /// Workspace crates a sealed crate may depend on.
 const ALLOWED_DEPS: &[(&str, &[&str])] = &[
     ("xcr-codec", &[]),
-    ("xcr-contracts", &["xcr-types", "xcr-crypto", "xcr-codec"]),
     (
-        "xcr-net-protocol",
+        "xcr-contracts",
+        &["xcr-primitives", "xcr-crypto", "xcr-codec"],
+    ),
+    ("xcr-bulletproofs", &["xcr-primitives", "xcr-crypto"]),
+    (
+        "xcr-wire-protocol",
         &[
-            "xcr-types",
+            "xcr-primitives",
             "xcr-crypto",
             "xcr-codec",
             "xcr-contracts",
@@ -91,31 +97,38 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "xcr-net-operator",
+        "xcr-epoch-kernel",
         &[
-            "xcr-types",
+            "xcr-primitives",
             "xcr-crypto",
             "xcr-ponc",
             "xcr-consensus",
-            "xcr-net-protocol",
+            "xcr-wire-protocol",
         ],
     ),
     (
         "xcr-state",
-        &["xcr-types", "xcr-crypto", "xcr-codec", "xcr-contracts"],
+        &[
+            "xcr-primitives",
+            "xcr-crypto",
+            "xcr-codec",
+            "xcr-contracts",
+            "xcr-bulletproofs",
+        ],
     ),
     (
-        "xcr-request-handlers",
+        "xcr-state-transition",
         &[
-            "xcr-types",
+            "xcr-primitives",
             "xcr-crypto",
             "xcr-contracts",
             "xcr-consensus",
-            "xcr-net-protocol",
+            "xcr-wire-protocol",
             "xcr-state",
             // Not sealed (see `UNSEALED_RULE_DEPS`): the pool's STARK proofs are a consensus
-            // rule, and `xcr-stark` verifies them.
+            // rule; `xcr-stark-circuits` defines them and the `xcr-stark` engine verifies them.
             "xcr-stark",
+            "xcr-stark-circuits",
         ],
     ),
 ];
@@ -126,22 +139,30 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
 /// such a crate names a forbidden API anywhere else, so the exception covers these lines and
 /// nothing a later change adds.
 ///
-/// `xcr-stark` (a dependency of `xcr-request-handlers`, which verifies the shielded pool's proofs):
+/// `xcr-stark` (the STARK engine under `xcr-stark-circuits`, which verifies the shielded pool's
+/// proofs for `xcr-state-transition`):
 /// - `par.rs` spreads independent work over `std::thread` scoped threads and joins it in
 ///   order, so every helper returns exactly what the serial loop would. The number of threads
 ///   (`available_parallelism`) changes only how fast a result comes, never the result.
+///
+/// `xcr-stark-circuits` (a dependency of `xcr-state-transition`):
 /// - `pq_reserves.rs` seeds the solvency *prover* with `xcr_crypto::os_random_32`, which
 ///   `xcr-crypto` (already allowed) exposes anyway. A proof's randomness is the prover's
-///   secret; verifying it reads none, and `xcr-request-handlers` only verifies.
-const UNSEALED_RULE_DEPS: &[(&str, &[(&str, &str)])] = &[(
-    "xcr-stark",
-    &[
-        ("par.rs", "std::thread::available_parallelism()"),
-        ("par.rs", "std::thread::scope(|s| {"),
-        ("par.rs", "let found = std::thread::scope(|s| {"),
-        ("pq_reserves.rs", "xcr_crypto::os_random_32(),"),
-    ],
-)];
+///   secret; verifying it reads none, and `xcr-state-transition` only verifies.
+const UNSEALED_RULE_DEPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "xcr-stark",
+        &[
+            ("par.rs", "std::thread::available_parallelism()"),
+            ("par.rs", "std::thread::scope(|s| {"),
+            ("par.rs", "let found = std::thread::scope(|s| {"),
+        ],
+    ),
+    (
+        "xcr-stark-circuits",
+        &[("pq_reserves.rs", "xcr_crypto::os_random_32(),")],
+    ),
+];
 
 fn workspace_crates() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

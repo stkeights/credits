@@ -64,7 +64,7 @@
 //! one with a different tip, gives the same crossing block and the same seed.
 
 use xcr_crypto::sha256;
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 /// Size of a serialized Bitcoin block header.
 pub const BITCOIN_HEADER_BYTES: usize = 80;
@@ -1514,7 +1514,7 @@ mod tests {
         const FROM_HEX: BitcoinCheckpoint = BitcoinCheckpoint::from_header_hex(7, HEX, 9);
         assert_eq!(FROM_HEX.height, 7);
         assert_eq!(FROM_HEX.period_start_time, 9);
-        assert_eq!(xcr_types::hex_encode(&FROM_HEX.header), HEX);
+        assert_eq!(xcr_primitives::hex_encode(&FROM_HEX.header), HEX);
         assert_eq!(FROM_HEX.bits(), TEST_BITS);
         assert_eq!(FROM_HEX.time(), 0x6b70_7e80);
         let mut display = bitcoin_sha256d(&FROM_HEX.header);

@@ -36,7 +36,7 @@
 
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_ponc::{EpochSettlement, EpochShareDag};
-use xcr_types::{
+use xcr_primitives::{
     Address, Amount, DynamicFeeController, EpochId, Hash32, MonetaryPhase, SecurityEndurancePool,
 };
 

@@ -43,7 +43,7 @@
 //!   exact payouts across multiple recipients (e.g. `60% / 40%` revenue split or arbiter release).
 
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash, sha256};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode, hex_encode};
 

@@ -3,7 +3,7 @@
 //! Signing uses [`Keypair::from_seed`]. Nothing here opens a socket or reads a wallet file, and
 //! the report lines carry no secret bytes, signatures, or paths.
 
-use xcr_types::{Address, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
 use crate::hybrid::HYBRID_ML_DSA_SIG_BYTES;
 use crate::ml_dsa::MlDsaError;
@@ -65,7 +65,7 @@ fn address_line() -> Result<String, String> {
     if parse_payable_address(&bad_sum).is_some() {
         return Err("crypto.address a bad checksum was accepted".into());
     }
-    let raw = xcr_types::hex_encode(addr.as_bytes());
+    let raw = xcr_primitives::hex_encode(addr.as_bytes());
     if raw.len() != 64 || parse_payable_address(&raw) != Some(addr) {
         return Err("crypto.address raw 64 hex was refused".into());
     }

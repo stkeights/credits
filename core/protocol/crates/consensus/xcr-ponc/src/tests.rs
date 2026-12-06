@@ -38,7 +38,7 @@ use super::*;
 
 use xcr_crypto::domain_hash;
 use xcr_crypto::sha256;
-use xcr_types::{Address, Amount, EpochId, Hash32, SecurityEndurancePool};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, SecurityEndurancePool};
 
 #[test]
 fn solo_laptops_and_zk_server_earn_proportional_pool_free_rewards() {

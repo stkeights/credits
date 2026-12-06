@@ -48,7 +48,7 @@ use crate::{
     EphemeralLeafStore, Keypair, OneTimeLeafStore, OneTimeSignError, Signature, SignatureScheme,
     WOTS_MAX_SIGNATURES, WOTS_SIGNATURE_BYTES,
 };
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 #[test]
 fn sha256_matches_nist_vectors() {
@@ -504,7 +504,7 @@ fn sha256_streaming_and_wots_chain_match_reference() {
 
 #[test]
 fn chain_domain_hash_puts_the_network_before_the_parts() {
-    let chain = xcr_types::ChainDomain::new("xcr-test-chain", Hash32([9; 32]));
+    let chain = xcr_primitives::ChainDomain::new("xcr-test-chain", Hash32([9; 32]));
     let parts: [&[u8]; 2] = [b"one", b"two"];
     assert_eq!(
         chain_domain_hash("XCR.TEST.V1", &chain, &parts),
@@ -513,7 +513,7 @@ fn chain_domain_hash_puts_the_network_before_the_parts() {
             &[b"xcr-test-chain", &[9; 32], b"one", b"two"]
         )
     );
-    let other_genesis = xcr_types::ChainDomain::new("xcr-test-chain", Hash32([8; 32]));
+    let other_genesis = xcr_primitives::ChainDomain::new("xcr-test-chain", Hash32([8; 32]));
     assert_ne!(
         chain_domain_hash("XCR.TEST.V1", &chain, &parts),
         chain_domain_hash("XCR.TEST.V1", &other_genesis, &parts)

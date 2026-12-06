@@ -36,7 +36,7 @@
 //! seed, how it signs, and how anyone checks the signature.
 
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme, domain_hash};
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 /// Domain tag for the public account (spending and signing) key.
 pub const ACCOUNT_KEY_TAG: &str = "XCR.WALLET.POCKET_KEY.V1";

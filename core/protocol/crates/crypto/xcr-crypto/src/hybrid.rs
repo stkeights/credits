@@ -49,7 +49,7 @@
 use core::fmt;
 use std::sync::OnceLock;
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::edwards25519::{EdwardsPoint, Scalar};
 use crate::ml_dsa::{ML_DSA_65, MlDsaSecretKey, PreparedMlDsaPublicKey};

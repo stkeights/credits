@@ -1304,7 +1304,7 @@ impl EdwardsPoint {
 mod tests {
     use super::*;
     use crate::schnorr25519::{schnorr_sign, schnorr_sign_hedged, schnorr_verify};
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     fn legacy_reduce_512_limbs_mod_l(limbs: [u128; 8]) -> [u8; 32] {
         let l_lo_0 = (L_LO & 0xffff_ffff_ffff_ffff) as i128;

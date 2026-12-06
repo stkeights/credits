@@ -35,7 +35,7 @@
 //! Constant-product (`x * y = k`) Automated Market Maker liquidity pool rules.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Exact integer floor `sqrt(n)` over `u128` (`#![forbid(unsafe_code)]`, zero floating point).
 pub fn isqrt_u128(n: u128) -> u64 {

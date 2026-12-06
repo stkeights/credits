@@ -35,7 +35,7 @@
 //! Stateful height-10 Merkle tree of WOTS+ (`w = 16`) one-time keys and durable leaf-reservation
 //! store (`OneTimeLeafStore`).
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::domain_hash::domain_hash;
 use crate::wots::{

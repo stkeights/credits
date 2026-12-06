@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! **Holder consent** (`docs/UPGRADES.md` §12 item 3): the rule that lets coin holders refuse a
-//! signalled change that compute backs, from private signals (`xcr_stark::holder_signal`).
+//! signalled change that compute backs, from private signals (`xcr_stark_circuits::holder_signal`).
 //!
 //! Holders can refuse but never start a change: this rule only ever fails a deployment that the
 //! 85% compute rule (§3) would let through, and is meant to be called beside it. Silence is
@@ -45,7 +45,7 @@
 
 use std::collections::BTreeSet;
 
-use xcr_types::EpochId;
+use xcr_primitives::EpochId;
 
 /// How long before a signalling window opens the holder snapshot is taken (30 days).
 pub const HOLDER_SNAPSHOT_EPOCHS: u64 = 43_200;

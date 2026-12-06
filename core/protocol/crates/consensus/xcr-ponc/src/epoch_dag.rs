@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use xcr_types::{Address, Amount, EpochId, FeeSplit, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, FeeSplit, Hash32};
 
 use crate::difficulty::digest_difficulty_q8;
 use crate::share::{

@@ -194,5 +194,5 @@ mod tests;
 
 /// The network the crate's unit tests sign for.
 #[cfg(test)]
-pub(crate) const TEST_CHAIN: xcr_types::ChainDomain =
-    xcr_types::ChainDomain::new("xcr-crypto-test", xcr_types::Hash32([0x2c; 32]));
+pub(crate) const TEST_CHAIN: xcr_primitives::ChainDomain =
+    xcr_primitives::ChainDomain::new("xcr-crypto-test", xcr_primitives::Hash32([0x2c; 32]));

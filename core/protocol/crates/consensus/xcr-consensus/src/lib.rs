@@ -111,7 +111,7 @@ use xcr_crypto::{
     chain_domain_hash, domain_hash, verify_account_spend,
 };
 use xcr_ponc::{EpochSettlement, EpochShareDag};
-use xcr_types::{
+use xcr_primitives::{
     AccountError, AccountState, Address, Amount, ChainDomain, DynamicFeeController, EpochId,
     FeeSplit, Hash32, Transaction, TransactionKind,
 };

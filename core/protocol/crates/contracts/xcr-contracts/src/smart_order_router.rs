@@ -36,7 +36,7 @@
 //! `best_price_swap_digest`).
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::amm_pools::pool_swap_out;
 

@@ -43,7 +43,7 @@
 //!   **100% of every backer's exact pledge** back into their `Spending Account` in one atomic WAL frame.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// The latest deadline a group pledge may have: one year after the seal that creates it. Money
 /// pledged to it is locked until then, so an unbounded deadline would lock backers' money for

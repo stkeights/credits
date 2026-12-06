@@ -50,7 +50,7 @@ pub mod share_weight;
 pub mod vm;
 pub mod zk_fold_vm;
 
-use xcr_types::BITS_PER_CREDIT;
+use xcr_primitives::BITS_PER_CREDIT;
 
 pub use difficulty::*;
 pub use epoch_dag::*;

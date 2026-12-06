@@ -49,7 +49,7 @@
 //! `xcr_consensus::CancelWindowRules`.
 
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Window choices the apps offer, in seconds, shortest first.
 pub const WINDOW_CHOICES_SECS: [u64; 5] = [600, 1_800, 3_600, 6 * 3_600, 86_400];

@@ -1,26 +1,27 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/money/xcr-types",
+    "crates/primitives/xcr-primitives",
     "crates/messages/xcr-codec",
-    "crates/messages/xcr-net-protocol",
-    "crates/crypto/xcr-os-rng",
+    "crates/messages/xcr-wire-protocol",
+    "crates/sys/xcr-csprng",
     "crates/crypto/xcr-crypto",
-    "crates/proofs/xcr-zk",
+    "crates/proofs/xcr-bulletproofs",
     "crates/proofs/xcr-stark",
+    "crates/proofs/xcr-stark-circuits",
     "crates/consensus/xcr-ponc",
     "crates/consensus/xcr-consensus",
-    "crates/seal/xcr-net-operator",
+    "crates/consensus/xcr-epoch-kernel",
     "crates/ledger/xcr-state",
     "crates/contracts/xcr-contracts",
-    "crates/contracts/xcr-request-handlers",
+    "crates/contracts/xcr-state-transition",
 ]
 
 [workspace.package]
 version = "0.5.7"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-immutable"
+repository = "https://github.com/xcr-org/xcr-protocol"
 # Never published to crates.io. xcr-core takes these crates from this repository.
 publish = false
 
@@ -31,13 +32,16 @@ unsafe_code = "forbid"
 [profile.dev.package.xcr-crypto]
 opt-level = 2
 
-[profile.dev.package.xcr-zk]
+[profile.dev.package.xcr-bulletproofs]
 opt-level = 2
 
 [profile.dev.package.xcr-ponc]
 opt-level = 2
 
 [profile.dev.package.xcr-stark]
+opt-level = 2
+
+[profile.dev.package.xcr-stark-circuits]
 opt-level = 2
 
 [profile.release]

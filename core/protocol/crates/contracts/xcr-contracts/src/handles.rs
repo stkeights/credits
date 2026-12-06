@@ -41,7 +41,7 @@
 //! - Maps `@name.xcr` -> `(owner_account, owner_pubkey, stealth_meta_uri)` with `1-RTT` key rotation/transfer.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Normalizes `@alice.xcr`, `@alice`, or `alice.xcr` into canonical lowercase `alice`.
 pub fn normalize_xcr_handle(raw: &str) -> Option<String> {

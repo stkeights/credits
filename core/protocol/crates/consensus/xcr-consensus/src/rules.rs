@@ -47,7 +47,7 @@
 //! release that first changes them.
 
 use xcr_ponc::PoncVmConfig;
-use xcr_types::{BITS_PER_CREDIT, EpochId, MIN_BASE_FEE_BITS};
+use xcr_primitives::{BITS_PER_CREDIT, EpochId, MIN_BASE_FEE_BITS};
 
 use crate::{MAX_COMMITTEE_MEMBERS, NetworkProfile};
 

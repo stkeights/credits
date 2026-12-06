@@ -38,7 +38,7 @@
 //! compute-signalled upgrades (`docs/UPGRADES.md`). Polls about the emission schedule, a premine,
 //! or freeze or clawback powers are refused outright, since those can never change.
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, ChainDomain, Hash32};
+use xcr_primitives::{Address, ChainDomain, Hash32};
 /// Constitutional parameter check enforcing Credit's forever-immutable monetary & sovereignty rules.
 pub fn check_poll_parameter(param_key: &str, param_value: u64) -> Result<(), &'static str> {
     match param_key {

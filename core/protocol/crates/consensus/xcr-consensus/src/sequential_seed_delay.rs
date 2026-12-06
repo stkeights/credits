@@ -35,7 +35,7 @@
 //! Sequential iterated-SHA-256 epoch-seed anti-grinding delay (`VdfSeedProof`).
 
 use xcr_crypto::domain_hash;
-use xcr_types::{EpochId, Hash32};
+use xcr_primitives::{EpochId, Hash32};
 
 pub const DEFAULT_SEED_VDF_ITERATIONS: u32 = 4_096;
 pub const SEED_VDF_CHECKPOINT_STRIDE: u32 = 512;

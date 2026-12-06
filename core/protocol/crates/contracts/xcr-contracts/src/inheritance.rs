@@ -40,7 +40,7 @@ use xcr_crypto::{
     Keypair, StealthKeypair, StealthMetaAddress, StealthOutput, chain_domain_hash,
     derive_stealth_output_with_memo_key, domain_hash,
 };
-use xcr_types::{
+use xcr_primitives::{
     Address, Amount, ChainDomain, EpochId, Hash32, LEGACY_NOTE_PLAIN_BYTES,
     LEGACY_NOTE_SEALED_BYTES, LegacyAllocation, LegacySplitPolicy,
 };

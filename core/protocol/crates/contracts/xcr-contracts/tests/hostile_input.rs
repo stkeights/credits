@@ -54,11 +54,11 @@ use xcr_contracts::offline_allowance::{OfflineAllowanceTerms, OfflinePayment};
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::session_keys::LimitedKeyGrant;
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 /// Any network will do: decoding must never panic, whatever network it is checked against.
-const CHAIN: xcr_types::ChainDomain =
-    xcr_types::ChainDomain::new("xcr-hostile-input-test", xcr_types::Hash32([0x48; 32]));
+const CHAIN: xcr_primitives::ChainDomain =
+    xcr_primitives::ChainDomain::new("xcr-hostile-input-test", xcr_primitives::Hash32([0x48; 32]));
 
 struct XorShift(u64);
 

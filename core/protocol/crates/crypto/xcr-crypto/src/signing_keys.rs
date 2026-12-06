@@ -35,7 +35,7 @@
 //! Polymorphic account signing keys (`SignatureScheme`, `PublicKey`, `Signature`, `Keypair`)
 //! dispatching across Schnorr25519, stateful WOTS+/Merkle, Hybrid Schnorr+ML-DSA-65, and Multisig.
 
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::domain_hash::domain_hash;
 use crate::edwards25519::{EdwardsPoint, Scalar};

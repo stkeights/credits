@@ -43,7 +43,7 @@
 //!    `fee_token_units` of it. The offer is sold at the best resting bids to pay the network fee.
 
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Signed Layer-1 limit order on the `(asset_id / XCR)` native orderbook.
 #[derive(Clone, Debug, PartialEq, Eq)]

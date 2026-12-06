@@ -38,7 +38,7 @@
 
 use super::MAX_LANE_ID;
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// The highest sequence number a lane can be advanced to ([`check_lane_advance`]). Payments move
 /// a lane one step at a time, so no lane that stops here can ever count up to `u64::MAX`.

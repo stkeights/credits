@@ -37,7 +37,7 @@
 use xcr_crypto::{
     Keypair, OneTimeLeafStore, PublicKey, Signature, SignatureScheme, chain_domain_hash,
 };
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 /// Default on-chain Safety Vault timelock (`24 hours` = `86,400,000 ms`).
 pub const DEFAULT_SAFETY_VAULT_TIMELOCK_MS: u64 = 86_400_000;
 pub fn vault_deposit_digest(

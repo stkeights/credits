@@ -41,7 +41,7 @@ use crate::sha256::{chain_domain_hash, domain_hash};
 use crate::signing_keys::{Keypair, PublicKey, Signature, SignatureScheme};
 use crate::x25519::{x25519, x25519_basepoint};
 use crate::zeroize::zeroize_bytes;
-use xcr_types::{Address, ChainDomain, Hash32};
+use xcr_primitives::{Address, ChainDomain, Hash32};
 
 /// Public stealth address shareable on invoices, profiles and QR codes (`address/private:…`).
 ///
@@ -135,7 +135,7 @@ pub fn parse_stealth_short_code(code: &str) -> Option<Hash32> {
     let hex = code
         .trim()
         .strip_prefix(StealthMetaAddress::SHORT_CODE_PREFIX)?;
-    (hex.len() == 64).then(|| xcr_types::decode_hex_array::<32>(hex).map(Hash32))?
+    (hex.len() == 64).then(|| xcr_primitives::decode_hex_array::<32>(hex).map(Hash32))?
 }
 
 /// On-chain stealth output header: the sender's ephemeral X25519 key, the ML-KEM-768 ciphertext

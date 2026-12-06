@@ -46,7 +46,7 @@
 //! (for example `node` → `address`) fails the check. Protocol messages still carry only the
 //! raw value bytes.
 
-use xcr_types::{Address, decode_hex_array, decode_hex_vec, hex_encode_into};
+use xcr_primitives::{Address, decode_hex_array, decode_hex_vec, hex_encode_into};
 
 use crate::constant_time::ct_eq_slice;
 use crate::domain_hash;
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn raw_64_hex_still_parses_as_payable() {
         let addr = Address::from_bytes([0xcd; 32]);
-        let hex = xcr_types::hex_encode(addr.as_bytes());
+        let hex = xcr_primitives::hex_encode(addr.as_bytes());
         assert_eq!(parse_payable_address(&hex), Some(addr));
         assert_eq!(parse_payable_address(&hex.to_ascii_uppercase()), Some(addr));
     }
@@ -211,7 +211,7 @@ mod tests {
         assert!(is_node_address_text(&format_node_address(&addr)));
         assert!(is_node_address_text(&format!(
             "node_{}",
-            xcr_types::hex_encode(addr.as_bytes())
+            xcr_primitives::hex_encode(addr.as_bytes())
         )));
         assert!(!is_node_address_text(&format_payable_address(&addr)));
     }

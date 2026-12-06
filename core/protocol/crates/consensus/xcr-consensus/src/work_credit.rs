@@ -5,7 +5,7 @@
 //! one epoch. It is a measure. It does not move credits between people, and it does not mint
 //! a coin.
 
-use xcr_types::{Amount, BITS_PER_CREDIT};
+use xcr_primitives::{Amount, BITS_PER_CREDIT};
 
 /// Fixed-point unit `1.000000`.
 pub const MICRO_SCALE: u64 = 1_000_000;

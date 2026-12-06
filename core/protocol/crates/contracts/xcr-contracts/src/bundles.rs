@@ -37,7 +37,7 @@
 //! (`TransferXcr`, `TransferAsset`, `BuyToken`, `SellToken`) into one all-or-nothing frame
 //! guarded by caller-signed `max_xcr_debit` and `min_asset_out` assertions.
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 /// Single step inside an all-or-nothing composable `Bundle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BundleOp {

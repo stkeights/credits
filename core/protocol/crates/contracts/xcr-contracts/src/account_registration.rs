@@ -38,7 +38,7 @@
 //! Account for someone else's key, or choose its daily limit for them.
 
 use xcr_crypto::{Keypair, PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// What an Account's key signs to open its Account.
 pub fn account_registration_digest(

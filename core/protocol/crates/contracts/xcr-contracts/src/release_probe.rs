@@ -8,7 +8,7 @@
 use xcr_crypto::{
     EphemeralLeafStore, Keypair, PublicKey, Signature, SignatureScheme, StealthKeypair,
 };
-use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::wire::{
     Addr, Amt, Bundle, Codec, Epoch, Hash as WireHash, Kem, Pubkey, Scheme, Sig, ZeroIsUnset,
@@ -730,7 +730,7 @@ fn held_and_drops(c: &ChainDomain, w: &Who) -> Result<String, String> {
         .ok_or_else(|| format!("contracts.{m} burn_zero"))?;
     let (burner, bpk, bid, bsig) = sign_burn_receipt(c, &ALICE, None, 5, "ash", SALT)
         .map_err(|e| format!("contracts.{m} burn {e}"))?;
-    let burn_fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let burn_fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     let burn_msg = burn_receipt_signing_digest(c, &bid, burn_fee);
     ensure(
         m,

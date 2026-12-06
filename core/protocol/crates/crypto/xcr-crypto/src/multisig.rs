@@ -47,7 +47,7 @@
 //! - Unlike FROST, the policy (`k`, `n` and the member keys) becomes visible on-chain when the
 //!   account spends.
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, PublicKey, Signature, SignatureScheme, domain_hash,

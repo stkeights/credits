@@ -34,7 +34,7 @@
 
 //! Canonical Q8.8 difficulty-to-weight scoring for CPU scratchpad and ZK-fold shares.
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::difficulty::{digest_difficulty_q8, extract_post_one_frac8};
 use crate::share::DIFFICULTY_Q8_ONE_BIT;

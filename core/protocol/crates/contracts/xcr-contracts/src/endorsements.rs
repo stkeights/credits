@@ -37,7 +37,7 @@
 //! `(endorser, subject, schema, claim_commitment, expiry_unix, revoked)` storing **zero PII**
 //! on-chain while allowing instant cryptographic verification and `1-RTT` revocation.
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 /// Computes a zero-PII salted SHA-256 commitment to an off-chain credential or compliance statement.
 pub fn compute_claim_commitment(raw_claim: &str, claim_salt: &[u8; 16]) -> Hash32 {
     domain_hash("XCR.ENDORSE.CLAIM.V1", &[raw_claim.as_bytes(), claim_salt])
@@ -178,8 +178,8 @@ impl EndorsementProof {
         let mut s = String::with_capacity(10 + 64 + 32 + self.claim.len() * 2);
         s.push_str(ENDORSEMENT_PROOF_PREFIX);
         s.push_str(&self.endorsement_id.to_hex());
-        xcr_types::hex_encode_into(&mut s, &self.claim_salt);
-        xcr_types::hex_encode_into(&mut s, self.claim.as_bytes());
+        xcr_primitives::hex_encode_into(&mut s, &self.claim_salt);
+        xcr_primitives::hex_encode_into(&mut s, self.claim.as_bytes());
         s
     }
 
@@ -193,9 +193,9 @@ impl EndorsementProof {
         if body.len() < 96 || !body.is_ascii() {
             return Err(bad);
         }
-        let id = xcr_types::decode_hex_array::<32>(&body[..64]).ok_or(bad)?;
-        let claim_salt = xcr_types::decode_hex_array::<16>(&body[64..96]).ok_or(bad)?;
-        let claim_bytes = xcr_types::decode_hex_vec(&body[96..]).ok_or(bad)?;
+        let id = xcr_primitives::decode_hex_array::<32>(&body[..64]).ok_or(bad)?;
+        let claim_salt = xcr_primitives::decode_hex_array::<16>(&body[64..96]).ok_or(bad)?;
+        let claim_bytes = xcr_primitives::decode_hex_vec(&body[96..]).ok_or(bad)?;
         if claim_bytes.len() > MAX_CLAIM_BYTES {
             return Err(bad);
         }

@@ -159,5 +159,5 @@ pub mod pocket_registration {
 // xcr-rename: keep-end
 
 #[cfg(test)]
-pub(crate) const TEST_CHAIN: xcr_types::ChainDomain =
-    xcr_types::ChainDomain::new("xcr-contracts-test", xcr_types::Hash32([0x9a; 32]));
+pub(crate) const TEST_CHAIN: xcr_primitives::ChainDomain =
+    xcr_primitives::ChainDomain::new("xcr-contracts-test", xcr_primitives::Hash32([0x9a; 32]));

@@ -38,7 +38,7 @@
 //! `expiry_unix`; nobody has to ask. Claiming creates and funds the recipient's `Spending Account`
 //! in one round trip.
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 pub fn held_payment_create_digest(
     chain: &ChainDomain,
     sender: &Address,

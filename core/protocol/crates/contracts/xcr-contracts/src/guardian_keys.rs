@@ -51,7 +51,7 @@
 //! verifier needs: [`GuardianRecord::key_in_force`].
 
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
-use xcr_types::{Address, ChainDomain, Hash32};
+use xcr_primitives::{Address, ChainDomain, Hash32};
 
 /// How long a replacement guardian key waits before it takes over: one day.
 pub const GUARDIAN_ROTATION_DELAY_SECS: u64 = 86_400;

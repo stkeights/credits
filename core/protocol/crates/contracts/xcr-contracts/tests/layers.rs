@@ -47,19 +47,20 @@ enum Layer {
 }
 
 const LAYERS: &[(&str, Layer)] = &[
-    ("xcr-types", Layer::Rules),
+    ("xcr-primitives", Layer::Rules),
     ("xcr-codec", Layer::Rules),
-    ("xcr-os-rng", Layer::Rules),
+    ("xcr-csprng", Layer::Rules),
     ("xcr-crypto", Layer::Rules),
     ("xcr-ponc", Layer::Rules),
-    ("xcr-zk", Layer::Rules),
+    ("xcr-bulletproofs", Layer::Rules),
     ("xcr-stark", Layer::Rules),
+    ("xcr-stark-circuits", Layer::Rules),
     ("xcr-consensus", Layer::Rules),
     ("xcr-contracts", Layer::Rules),
-    ("xcr-net-protocol", Layer::Rules),
-    ("xcr-net-operator", Layer::Rules),
+    ("xcr-wire-protocol", Layer::Rules),
+    ("xcr-epoch-kernel", Layer::Rules),
     ("xcr-state", Layer::Rules),
-    ("xcr-request-handlers", Layer::Rules),
+    ("xcr-state-transition", Layer::Rules),
 ];
 
 fn workspace_crates() -> PathBuf {

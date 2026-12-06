@@ -35,7 +35,7 @@
 //! Decoupled in-place account key-rotation certificate (`KeyRotationCert`, `RotationAuth`)
 //! verified by outgoing spend key or pre-committed `ForsFewTime` escape root plus new-key PoP.
 
-use xcr_types::{Address, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
 use crate::fors::{ForsFewTimePublicKey, ForsFewTimeSignature};
 use crate::{PublicKey, Signature, chain_domain_hash, ct_eq_slice};

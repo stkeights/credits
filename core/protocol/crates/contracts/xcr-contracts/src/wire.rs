@@ -39,7 +39,7 @@ use xcr_crypto::{
     HYBRID_KEY_BUNDLE_BYTES, HYBRID_SIGNATURE_WITH_KEY_BYTES, HybridKeyBundle, Keypair, PublicKey,
     STEALTH_KEM_CT_BYTES, SignatureScheme,
 };
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 pub use xcr_codec::wire::*;
 

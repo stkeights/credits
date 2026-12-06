@@ -1,4 +1,4 @@
-name: Credits Rules (xcr-immutable) CI
+name: Credits Rules (xcr-protocol) CI
 
 on:
   workflow_dispatch:

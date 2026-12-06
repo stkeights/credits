@@ -72,7 +72,7 @@
 //! or revoke the key. Units count against the day when the order is placed, filled or not.
 
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 pub const KEY_ROLE_REVOKE: u8 = 0;
 pub const KEY_ROLE_POLL_ONLY: u8 = 1;

@@ -34,4 +34,4 @@
 
 //! Volatile secret zeroization re-exported from the base CSPRNG/zeroize layer.
 
-pub use xcr_os_rng::{zeroize_bytes, zeroize_slice, zeroize_vec};
+pub use xcr_csprng::{zeroize_bytes, zeroize_slice, zeroize_vec};

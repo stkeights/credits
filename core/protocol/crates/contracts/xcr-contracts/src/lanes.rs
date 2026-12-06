@@ -37,7 +37,7 @@
 //! merchant `Spending Account` sign and settle payments concurrently out-of-order without colliding
 //! on a single sequential `nonce: u64`.
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 #[allow(clippy::too_many_arguments)]
 pub fn parallel_lane_pay_digest(
     chain: &ChainDomain,

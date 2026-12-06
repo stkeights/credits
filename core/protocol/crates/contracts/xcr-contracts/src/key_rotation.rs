@@ -58,7 +58,7 @@ use xcr_crypto::{
     ForsFewTimeKeypair, KeyRotationCert, Keypair, PublicKey, RotationAuth, Signature,
     SignatureScheme, domain_hash,
 };
-use xcr_types::{Address, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
 /// What the ledger keeps for an account whose key is no longer simply "the key that hashes to
 /// the address": one that has rotated, or has registered an escape root.
@@ -520,7 +520,7 @@ pub use escape_root::{
 mod tests {
     use super::*;
     use crate::keys::{ACCOUNT_SCHEME, account_keypair};
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     const S0: [u8; 32] = [0x11; 32];
     const S1: [u8; 32] = [0x22; 32];

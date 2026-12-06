@@ -35,7 +35,7 @@
 //! Domain-separated, injective length-prefixed SHA-256 tuple hashing (`domain_hash`,
 //! `chain_domain_hash`).
 
-use xcr_types::{ChainDomain, Hash32};
+use xcr_primitives::{ChainDomain, Hash32};
 
 use crate::sha256::Sha256;
 

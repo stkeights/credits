@@ -36,7 +36,7 @@
 //! A merchant, exchange or treasury can set a `min_deposit` and a sender allowlist on *their own*
 //! `Spending Account`, to refuse unwanted `1-bit` dust.
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 pub fn deposit_filter_digest(
     chain: &ChainDomain,
     owner: &Address,

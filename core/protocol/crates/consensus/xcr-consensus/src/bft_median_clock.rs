@@ -36,7 +36,7 @@
 
 use std::collections::BTreeSet;
 
-use xcr_types::{Address, EpochId};
+use xcr_primitives::{Address, EpochId};
 
 /// Maximum forward consensus-clock advance per 60-second epoch (`180` seconds).
 pub const MAX_CLOCK_STEP_PER_EPOCH_SECS: u64 = 180;

@@ -71,7 +71,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use xcr_crypto::{Signature, SignatureScheme, chain_domain_hash, domain_hash};
-use xcr_types::{Address, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
 use crate::QuorumCommittee;
 

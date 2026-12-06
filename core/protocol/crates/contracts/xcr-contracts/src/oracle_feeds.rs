@@ -35,7 +35,7 @@
 //! Trimmed-median oracle price feeds (`compute_trimmed_median_micros`, `price_report_digest`).
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Validates canonical feed tickers (`"USD/XCR"`, `"EUR/XCR"`, `"BTC/USD"`, `"CPI-BASKET"`).
 pub fn is_valid_feed_id(feed_id: &str) -> bool {

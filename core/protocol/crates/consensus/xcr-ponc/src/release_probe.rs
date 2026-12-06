@@ -3,7 +3,7 @@
 //! Mining uses the devnet virtual machine at one leading-zero bit, so a share appears after a
 //! handful of hashes. Nothing here opens a socket or reads a wallet file.
 
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::difficulty::{DynamicDifficultyController, digest_difficulty_q8};
 use crate::epoch_dag::EpochShareDag;

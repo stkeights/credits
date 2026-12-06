@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_ponc::{EpochSettlement, EpochShareDag, PoncVmConfig};
-use xcr_types::{
+use xcr_primitives::{
     AccountError, AccountState, Address, Amount, ChainDomain, EpochId, Hash32, MonetaryPhase,
     Transaction, TransactionKind,
 };

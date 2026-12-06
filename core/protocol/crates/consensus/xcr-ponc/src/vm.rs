@@ -36,7 +36,7 @@
 
 use core::cell::RefCell;
 use xcr_crypto::domain_hash;
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 thread_local! {
     /// The work function's scratch pad, reused across calls on a thread.

@@ -8,8 +8,8 @@ repository.workspace = true
 description = "Safe Rust SHA-256, X25519 ECDH stealth addresses, and WOTS+ post-quantum account abstraction."
 
 [dependencies]
-xcr-types = { path = "../../money/xcr-types" }
-xcr-os-rng = { path = "../xcr-os-rng" }
+xcr-primitives = { path = "../../primitives/xcr-primitives" }
+xcr-csprng = { path = "../../sys/xcr-csprng" }
 
 [lints]
 workspace = true
