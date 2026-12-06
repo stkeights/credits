@@ -587,3 +587,141 @@ fn test_coins_are_never_priced() {
     assert_eq!(chain.prices, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "evm")]
+mod evm_engine_tests {
+    use super::*;
+
+    const USDC: ExternalAsset = ExternalAsset::Usdc {
+        chain: ChainId::Base,
+    };
+    const EVM_TO: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+
+    struct EvmChain {
+        eth: u128,
+        usdc: u128,
+        receipt: Option<bool>,
+        broadcast: Result<(), NetError>,
+    }
+
+    fn evm_server(
+        chain: Arc<Mutex<EvmChain>>,
+    ) -> Router<impl Fn(&str, &str) -> Result<String, NetError>> {
+        Router(move |url: &str, body: &str| {
+            let c = chain.lock().unwrap();
+            if !url.contains("base.org") {
+                return Err(NetError::Unreachable("not scripted".into()));
+            }
+            let ok =
+                |result: String| Ok(format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#));
+            let has = |method: &str| body.contains(&format!("\"{method}\""));
+            if has("eth_chainId") {
+                ok("\"0x2105\"".into())
+            } else if has("eth_getBalance") {
+                ok(format!("\"0x{:x}\"", c.eth))
+            } else if has("eth_call") && body.contains("70a08231") {
+                ok(format!("\"0x{:064x}\"", c.usdc))
+            } else if has("eth_call") {
+                ok(format!("\"0x{:064x}\"", 1_000_000_000u64))
+            } else if has("eth_getBlockByNumber") {
+                ok(r#"{"baseFeePerGas":"0x989680"}"#.into())
+            } else if has("eth_maxPriorityFeePerGas") {
+                ok("\"0xf4240\"".into())
+            } else if has("eth_getTransactionCount") {
+                ok("\"0x1\"".into())
+            } else if has("eth_estimateGas") {
+                ok("\"0xfde8\"".into())
+            } else if has("eth_sendRawTransaction") {
+                c.broadcast.clone()?;
+                let raw_hex = body
+                    .split("\"params\":[\"0x")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .expect("raw tx param");
+                let raw = crate::hex::decode(raw_hex).expect("hex raw tx");
+                ok(format!(
+                    "\"0x{}\"",
+                    crate::hex::encode(&crate::hash::keccak256(&raw))
+                ))
+            } else if has("eth_getTransactionReceipt") {
+                ok(match c.receipt {
+                    None => "null".into(),
+                    Some(good) => format!(r#"{{"status":"0x{}"}}"#, u8::from(good)),
+                })
+            } else {
+                Err(NetError::BadReply("unscripted".into()))
+            }
+        })
+    }
+
+    #[test]
+    fn a_reverted_payment_becomes_a_fee_only_record() {
+        let dir = std::env::temp_dir().join(format!("xcr-mc-app-evm-rev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(store::settings_path(&dir), "rates=off\n").unwrap();
+        let chain = Arc::new(Mutex::new(EvmChain {
+            eth: 1_000_000_000_000_000,
+            usdc: 50_000_000,
+            receipt: None,
+            broadcast: Ok(()),
+        }));
+        let shared = Arc::new(Shared::default());
+        let mut core = Core::new_prepared(
+            Arc::new(evm_server(Arc::clone(&chain))),
+            Arc::clone(&shared),
+            Arc::new(|| {}),
+        );
+        core.handle(
+            Msg::Unlock {
+                master_seed: Zeroizing::new(SEED),
+                network: Network::Mainnet,
+                dir: dir.clone(),
+            },
+            0,
+        );
+        core.handle(Msg::Act(Action::SetEnabled(true)), 10);
+        core.poll_chain(ChainId::Base, 10);
+        core.publish();
+        core.handle(
+            Msg::Act(Action::Quote {
+                request: SendRequest::new(USDC, EVM_TO, Amount::Exact(5_000_000)),
+                memo: "invoice 7".into(),
+            }),
+            20,
+        );
+        assert!(matches!(
+            shared.view.lock().unwrap().quote,
+            QuoteState::Ready(_)
+        ));
+        core.handle(Msg::Act(Action::ConfirmSend), 21);
+        {
+            let mut c = chain.lock().unwrap();
+            c.receipt = Some(false);
+            c.eth -= 2_000_000_000;
+        }
+        core.poll_chain(ChainId::Base, 60);
+        core.publish();
+        let kinds: Vec<(EntryKind, u128)> = shared
+            .ledger
+            .lock()
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|e| (e.kind, e.raw_units))
+            .collect();
+        assert_eq!(kinds, vec![(EntryKind::FeeOnly, 0)]);
+        assert!(
+            shared
+                .view
+                .lock()
+                .unwrap()
+                .notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("failed on the network")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

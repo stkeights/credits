@@ -91,6 +91,9 @@ const SETTLE_SECS: u64 = 60;
 /// A balance last accounted for longer ago than this means the wallet was not watching, so
 /// the moment something arrived (and its value then) is not known.
 const WATCH_GAP_SECS: u64 = 900;
+/// How long to look for a payment the network should have settled or dropped by then.
+#[cfg(any(feature = "solana", feature = "xrpl"))]
+const SHORT_LIVED_SECS: u64 = 180;
 /// How long to look for a payment no server confirmed receiving.
 const UNACKNOWLEDGED_SECS: u64 = 1800;
 
@@ -123,6 +126,7 @@ pub(crate) struct Core {
     shared: Arc<Shared>,
     repaint: Repaint,
     foreground: bool,
+    all_chains: bool,
     session: Option<Session>,
     notice: Option<Notice>,
     serial: u64,
@@ -179,9 +183,22 @@ impl Core {
             shared,
             repaint,
             foreground: true,
+            all_chains: false,
             session: None,
             notice: None,
             serial: 0,
+        }
+    }
+
+    #[cfg(all(test, feature = "evm"))]
+    pub(crate) fn new_prepared(
+        transport: Arc<dyn Transport>,
+        shared: Arc<Shared>,
+        repaint: Repaint,
+    ) -> Self {
+        Self {
+            all_chains: true,
+            ..Self::new(transport, shared, repaint)
         }
     }
 
@@ -259,7 +276,9 @@ impl Core {
         let saved = Saved::load(&store::state_path(&dir, network), &master_seed);
         let chains: Vec<ChainId> = ChainId::ALL
             .into_iter()
-            .filter(|c| c.offered_at_launch() && c.native_asset().available_on(network))
+            .filter(|c| {
+                (self.all_chains || c.offered_at_launch()) && c.native_asset().available_on(network)
+            })
             .collect();
         *self.shared.keys.lock().unwrap() = Some(Arc::clone(&keys));
         *self.shared.ledger.lock().unwrap() = ledger;
@@ -800,7 +819,12 @@ impl Core {
             network: s.network,
         };
         let account = s.snapshots.get(&chain).and_then(|x| x.account.as_ref());
-        match wallet::quote(ctx, &s.keys, account, &request, now) {
+        let quoted = if self.all_chains {
+            wallet::quote_prepared(ctx, &s.keys, account, &request, now)
+        } else {
+            wallet::quote(ctx, &s.keys, account, &request, now)
+        };
+        match quoted {
             Err(e) => s.quote_state = QuoteState::Failed(e.to_string()),
             Ok(quote) => {
                 let cents = |asset: ExternalAsset, units: u128| {
@@ -846,7 +870,12 @@ impl Core {
             endpoints: &s.settings.endpoints,
             network: s.network,
         };
-        let (sent, unacknowledged) = match wallet::send(ctx, &s.keys, &quote) {
+        let sent_res = if self.all_chains {
+            wallet::send_prepared(ctx, &s.keys, &quote)
+        } else {
+            wallet::send(ctx, &s.keys, &quote)
+        };
+        let (sent, unacknowledged) = match sent_res {
             Ok(sent) => (sent, false),
             Err(SendError::Unconfirmed { sent, .. }) => (sent, true),
             Err(e) => {
@@ -862,6 +891,41 @@ impl Core {
             ..sent
         };
         let chain = quote.asset.chain();
+        let give_up_unix = {
+            #[cfg(feature = "solana")]
+            if chain == ChainId::Solana {
+                now + SHORT_LIVED_SECS
+            } else {
+                #[cfg(feature = "xrpl")]
+                if chain == ChainId::Xrpl {
+                    now + SHORT_LIVED_SECS
+                } else if unacknowledged {
+                    now + UNACKNOWLEDGED_SECS
+                } else {
+                    0
+                }
+                #[cfg(not(feature = "xrpl"))]
+                if unacknowledged {
+                    now + UNACKNOWLEDGED_SECS
+                } else {
+                    0
+                }
+            }
+            #[cfg(all(not(feature = "solana"), feature = "xrpl"))]
+            if chain == ChainId::Xrpl {
+                now + SHORT_LIVED_SECS
+            } else if unacknowledged {
+                now + UNACKNOWLEDGED_SECS
+            } else {
+                0
+            }
+            #[cfg(not(any(feature = "solana", feature = "xrpl")))]
+            if unacknowledged {
+                now + UNACKNOWLEDGED_SECS
+            } else {
+                0
+            }
+        };
         s.saved.pending.push(Pending {
             asset: quote.asset,
             amount: quote.amount,
@@ -871,11 +935,7 @@ impl Core {
             tx_id: sent.tx_id.clone(),
             sent_unix: now,
             unacknowledged,
-            give_up_unix: if unacknowledged {
-                now + UNACKNOWLEDGED_SECS
-            } else {
-                0
-            },
+            give_up_unix,
             state: PendingState::Waiting,
         });
         s.quote_state = QuoteState::None;
@@ -916,7 +976,9 @@ impl Core {
             Some(s) => {
                 let holdings = ExternalAsset::ALL
                     .into_iter()
-                    .filter(|a| a.offered_at_launch() && a.available_on(s.network))
+                    .filter(|a| {
+                        (self.all_chains || a.offered_at_launch()) && a.available_on(s.network)
+                    })
                     .map(|asset| {
                         let units = s.snapshots.get(&asset.chain()).map(|x| x.balance(asset));
                         let cents = units.and_then(|u| {

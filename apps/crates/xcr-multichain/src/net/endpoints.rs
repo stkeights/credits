@@ -51,6 +51,38 @@ pub fn defaults(chain: ChainId, network: Network) -> &'static [&'static str] {
         (Bitcoin, Practice) => &["https://mempool.space/signet/api"],
         (Litecoin, Mainnet) => &["https://litecoinspace.org/api"],
         (Litecoin, Practice) => &["https://litecoinspace.org/testnet/api"],
+        // Ethereum JSON-RPC.
+        #[cfg(feature = "evm")]
+        (Ethereum, Mainnet) => &[
+            "https://ethereum-rpc.publicnode.com",
+            "https://eth.drpc.org",
+        ],
+        #[cfg(feature = "evm")]
+        (Ethereum, Practice) => &["https://ethereum-sepolia-rpc.publicnode.com"],
+        #[cfg(feature = "evm")]
+        (Base, Mainnet) => &[
+            "https://mainnet.base.org",
+            "https://base-rpc.publicnode.com",
+        ],
+        #[cfg(feature = "evm")]
+        (Base, Practice) => &["https://sepolia.base.org"],
+        #[cfg(feature = "evm")]
+        (Arbitrum, Mainnet) => &[
+            "https://arb1.arbitrum.io/rpc",
+            "https://arbitrum-one-rpc.publicnode.com",
+        ],
+        #[cfg(feature = "evm")]
+        (Arbitrum, Practice) => &["https://sepolia-rollup.arbitrum.io/rpc"],
+        // Solana JSON-RPC.
+        #[cfg(feature = "solana")]
+        (Solana, Mainnet) => &["https://api.mainnet-beta.solana.com"],
+        #[cfg(feature = "solana")]
+        (Solana, Practice) => &["https://api.devnet.solana.com"],
+        // rippled JSON-RPC.
+        #[cfg(feature = "xrpl")]
+        (Xrpl, Mainnet) => &["https://xrplcluster.com", "https://s1.ripple.com:51234"],
+        #[cfg(feature = "xrpl")]
+        (Xrpl, Practice) => &["https://s.altnet.rippletest.net:51234"],
     }
 }
 

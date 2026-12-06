@@ -43,13 +43,29 @@
 //! |---|---|---|---|
 //! | Bitcoin | BIP-32, BIP-84 | `m/84'/0'/0'/change/i` | `m/84'/1'/0'/change/i` |
 //! | Litecoin | BIP-32, BIP-84 | `m/84'/2'/0'/change/i` | `m/84'/1'/0'/change/i` |
+//! | Ethereum, Base, Arbitrum | BIP-32, BIP-44 | `m/44'/60'/0'/0/0` | the same |
+//! | Solana | SLIP-0010 | `m/44'/501'/0'/0'` | the same |
+//! | XRP Ledger | SLIP-0010, then a family seed | `m/44'/144'/0'/0'/0'` | the same |
+//!
+//! The XRP Ledger's own wallets import an Ed25519 key only as a 16-byte family seed (`sEd…`),
+//! not as a raw key. So the first 16 bytes of the SLIP-0010 key at the path above become the
+//! family seed, and the account key comes from that seed the way the ledger defines. The
+//! exported `sEd…` string then opens the same account in any XRP Ledger wallet.
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::asset::{ChainId, Network};
+#[cfg(any(feature = "solana", feature = "xrpl"))]
+use crate::hd::Ed25519Node;
 use crate::hd::{ExtendedKey, HdError, h};
 use crate::utxo;
 use crate::utxo::UtxoParams;
+#[cfg(feature = "xrpl")]
+use crate::xrpl;
+#[cfg(feature = "solana")]
+use crate::{base58, solana};
+#[cfg(feature = "evm")]
+use crate::{evm, hex};
 
 // The derivation paths below are frozen: a user's funds sit at these paths, so changing one
 // would show an empty wallet for the same recovery phrase. A new key type gets a new path
@@ -57,6 +73,16 @@ use crate::utxo::UtxoParams;
 
 /// BIP-84 purpose: native SegWit accounts on Bitcoin and Litecoin.
 pub const BIP84_PURPOSE: u32 = h(84);
+/// `m/44'/60'/0'/0/0`: the Ethereum key, also used on Base and Arbitrum.
+#[cfg(feature = "evm")]
+pub const EVM_PATH: [u32; 5] = [h(44), h(60), h(0), 0, 0];
+/// `m/44'/501'/0'/0'`: the Solana key (SLIP-0010 Ed25519).
+#[cfg(feature = "solana")]
+pub const SOLANA_PATH: [u32; 4] = [h(44), h(501), h(0), h(0)];
+/// `m/44'/144'/0'/0'/0'`: the SLIP-0010 Ed25519 key whose first 16 bytes are the XRP Ledger
+/// family seed.
+#[cfg(feature = "xrpl")]
+pub const XRPL_PATH: [u32; 5] = [h(44), h(144), h(0), h(0), h(0)];
 
 /// `m/84'/coin'/0'`: the BIP-84 account of a UTXO chain on `network`, or `None` for a chain
 /// that is not UTXO-based.
@@ -85,6 +111,12 @@ pub struct ExternalKeys {
     network: Network,
     bitcoin_account: ExtendedKey,
     litecoin_account: ExtendedKey,
+    #[cfg(feature = "evm")]
+    evm: ExtendedKey,
+    #[cfg(feature = "solana")]
+    solana: Ed25519Node,
+    #[cfg(feature = "xrpl")]
+    xrpl_seed: [u8; 16],
 }
 
 impl ExternalKeys {
@@ -92,10 +124,25 @@ impl ExternalKeys {
         let root = ExtendedKey::master(master_seed)?;
         let account =
             |chain| root.derive(&utxo_account_path(chain, network).expect("a UTXO chain"));
+        #[cfg(any(feature = "solana", feature = "xrpl"))]
+        let ed = Ed25519Node::master(master_seed);
+        #[cfg(feature = "xrpl")]
+        let xrpl_seed = {
+            let xrpl_node = ed.derive(&XRPL_PATH)?;
+            let mut seed = [0u8; 16];
+            seed.copy_from_slice(&xrpl_node.secret()[..16]);
+            seed
+        };
         Ok(Self {
             network,
             bitcoin_account: account(ChainId::Bitcoin)?,
             litecoin_account: account(ChainId::Litecoin)?,
+            #[cfg(feature = "evm")]
+            evm: root.derive(&EVM_PATH)?,
+            #[cfg(feature = "solana")]
+            solana: ed.derive(&SOLANA_PATH)?,
+            #[cfg(feature = "xrpl")]
+            xrpl_seed,
         })
     }
 
@@ -124,11 +171,62 @@ impl ExternalKeys {
         Some(utxo::address::p2wpkh_address(&params, &key.public_key()))
     }
 
-    /// The address people pay on `chain`. This is the first receive address; the app moves on
-    /// to later ones as each is used.
+    /// The key that signs on Ethereum, Base and Arbitrum.
+    #[cfg(feature = "evm")]
+    pub fn evm_key(&self) -> &ExtendedKey {
+        &self.evm
+    }
+
+    #[cfg(feature = "evm")]
+    pub fn evm_address(&self) -> evm::address::Address {
+        evm::address::from_public_key(&self.evm.public_key_uncompressed())
+    }
+
+    #[cfg(feature = "solana")]
+    pub fn solana_signing_key(&self) -> ed25519_dalek::SigningKey {
+        self.solana.signing_key()
+    }
+
+    #[cfg(feature = "solana")]
+    pub fn solana_pubkey(&self) -> solana::address::Pubkey {
+        self.solana.public_key()
+    }
+
+    #[cfg(feature = "xrpl")]
+    pub fn xrpl_signing_key(&self) -> ed25519_dalek::SigningKey {
+        let mut secret = xrpl::address::ed25519_secret_from_seed(&self.xrpl_seed);
+        let key = ed25519_dalek::SigningKey::from_bytes(&secret);
+        secret.zeroize();
+        key
+    }
+
+    /// The 33-byte public key as the XRP Ledger writes it.
+    #[cfg(feature = "xrpl")]
+    pub fn xrpl_public_key(&self) -> [u8; 33] {
+        xrpl::address::ledger_public_key(&self.xrpl_signing_key().verifying_key().to_bytes())
+    }
+
+    #[cfg(feature = "xrpl")]
+    pub fn xrpl_account(&self) -> xrpl::address::AccountId {
+        xrpl::address::account_id(&self.xrpl_public_key())
+    }
+
+    /// The address people pay on `chain`. For Bitcoin and Litecoin this is the first receive
+    /// address; the app moves on to later ones as each is used.
     pub fn address(&self, chain: ChainId) -> String {
-        self.utxo_address(chain, Branch::Receive, 0)
-            .expect("a UTXO chain")
+        match chain {
+            ChainId::Bitcoin | ChainId::Litecoin => self
+                .utxo_address(chain, Branch::Receive, 0)
+                .expect("a UTXO chain"),
+            #[cfg(feature = "evm")]
+            ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => {
+                evm::address::to_checksum(&self.evm_address())
+            }
+            #[cfg(feature = "solana")]
+            ChainId::Solana => solana::address::to_string(&self.solana_pubkey()),
+            #[cfg(feature = "xrpl")]
+            ChainId::Xrpl => xrpl::address::classic_address(&self.xrpl_account()),
+        }
     }
 
     /// The secret that restores `chain`'s funds in that chain's own wallets, so nobody is
@@ -149,6 +247,44 @@ impl ExternalKeys {
                     extra: Some(utxo::address::to_wif(&params, first.private_key())),
                 }
             }
+            #[cfg(feature = "evm")]
+            ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => {
+                let mut digits = hex::encode(self.evm.private_key());
+                let secret = format!("0x{digits}");
+                digits.zeroize();
+                KeyExport {
+                    format: "Private key (hex)",
+                    secret,
+                    note: "Import as a private key in any Ethereum wallet. The same key holds \
+                           your Ethereum, Base and Arbitrum balances.",
+                    extra_label: "",
+                    extra: None,
+                }
+            }
+            #[cfg(feature = "solana")]
+            ChainId::Solana => {
+                let mut pair = [0u8; 64];
+                pair[..32].copy_from_slice(self.solana.secret());
+                pair[32..].copy_from_slice(&self.solana.public_key());
+                let secret = base58::encode(base58::BITCOIN, &pair);
+                pair.zeroize();
+                KeyExport {
+                    format: "Private key (Base58)",
+                    secret,
+                    note: "Import as a private key in a Solana wallet such as Phantom or \
+                           Solflare.",
+                    extra_label: "",
+                    extra: None,
+                }
+            }
+            #[cfg(feature = "xrpl")]
+            ChainId::Xrpl => KeyExport {
+                format: "Family seed",
+                secret: xrpl::address::encode_ed25519_seed(&self.xrpl_seed),
+                note: "Import as a family seed (secret) in an XRP Ledger wallet such as Xaman.",
+                extra_label: "",
+                extra: None,
+            },
         }
     }
 }
@@ -213,6 +349,26 @@ mod tests {
             u(ChainId::Litecoin, Branch::Change, 0),
             "ltc1qx622h2w73sjzkpzdwlu8fdn2gefyts0clala0s"
         );
+        #[cfg(feature = "evm")]
+        for chain in [ChainId::Ethereum, ChainId::Base, ChainId::Arbitrum] {
+            assert_eq!(
+                keys.address(chain),
+                "0x250Cd076687dbDB7b6B88E83aF5a5d8Eba850f6e"
+            );
+        }
+        #[cfg(feature = "solana")]
+        {
+            assert_eq!(
+                keys.address(ChainId::Solana),
+                "DVEqKrqiNPB8XLN9UmgLuEjEbdEovS9qKiLfcENTo23F"
+            );
+            assert_eq!(keys.utxo_address(ChainId::Solana, Branch::Receive, 0), None);
+        }
+        #[cfg(feature = "xrpl")]
+        assert_eq!(
+            keys.address(ChainId::Xrpl),
+            "raH4GCtncpFBZHtxTsZAU5ieinSp9yCchk"
+        );
     }
 
     #[test]
@@ -231,6 +387,21 @@ mod tests {
             keys.address(ChainId::Litecoin),
             "tltc1qe26kwdaskhqq8ud570razgvzuanmtg5ezqnq06"
         );
+        // Account-based chains keep their address; the chain id or cluster tells networks
+        // apart.
+        #[cfg(any(feature = "evm", feature = "solana", feature = "xrpl"))]
+        {
+            let main = ExternalKeys::derive(&seed(), Network::Mainnet).unwrap();
+            #[cfg(feature = "evm")]
+            assert_eq!(
+                keys.address(ChainId::Ethereum),
+                main.address(ChainId::Ethereum)
+            );
+            #[cfg(feature = "solana")]
+            assert_eq!(keys.address(ChainId::Solana), main.address(ChainId::Solana));
+            #[cfg(feature = "xrpl")]
+            assert_eq!(keys.address(ChainId::Xrpl), main.address(ChainId::Xrpl));
+        }
     }
 
     #[test]
@@ -254,6 +425,21 @@ mod tests {
             ltc.extra.as_ref().unwrap(),
             "T7QvH81sR8HW2ki3r1nqRtizr6ohYbbF7UmFg9dvhEsEhEPrWNda"
         );
+        #[cfg(feature = "evm")]
+        assert_eq!(
+            keys.export(ChainId::Base).secret,
+            "0x4f7efdb6f999e8f90d09f23c84c9c404f297c92d790dab48307959f3b9fc9cce"
+        );
+        #[cfg(feature = "solana")]
+        assert_eq!(
+            keys.export(ChainId::Solana).secret,
+            "4tMvCfpxGWqtyyoo8mt6Vix1s5pKQCwKn2Zoy7LM7cvwPDSg3kpNHVjsY9UgGLm7aELkmLw5kZ3iSrwnCyHbLr1"
+        );
+        #[cfg(feature = "xrpl")]
+        assert_eq!(
+            keys.export(ChainId::Xrpl).secret,
+            "sEdT5XZZwwbcxzpgRsvH7XGwPnGfYLZ"
+        );
 
         let practice = ExternalKeys::derive(&seed(), Network::Practice).unwrap();
         assert_eq!(
@@ -266,10 +452,11 @@ mod tests {
         );
     }
 
-    /// Bitcoin and Litecoin keys and Credits' own keys come from the same master seed by
-    /// different functions: BIP-32 (HMAC-SHA512 keyed "Bitcoin seed") at hardened purpose,
-    /// coin-type and account levels here, and `xcr-core`'s length-prefixed SHA-256 `domain_hash`
-    /// under `XCR.WALLET.*` tags there. Neither tree contains a key of the other.
+    /// Keys for other chains and Credits' own keys come from the same master seed by different
+    /// functions: BIP-32 and SLIP-0010 (HMAC-SHA512 keyed "Bitcoin seed" or "ed25519 seed") at
+    /// hardened purpose, coin-type and account levels here, and `xcr-core`'s length-prefixed
+    /// SHA-256 `domain_hash` under `XCR.WALLET.*` tags there. Neither tree contains a key of the
+    /// other, and no external key is the seed or a value Credits derives from it directly.
     #[test]
     fn external_keys_are_separate_from_credits_keys() {
         let master = seed();
@@ -306,6 +493,15 @@ mod tests {
                     external.push(*k.utxo_key(chain, branch, 0).unwrap().private_key());
                 }
             }
+            #[cfg(feature = "evm")]
+            external.push(*k.evm_key().private_key());
+            #[cfg(feature = "solana")]
+            {
+                external.push(*k.solana.secret());
+                external.push(k.solana_signing_key().to_bytes());
+            }
+            #[cfg(feature = "xrpl")]
+            external.push(k.xrpl_signing_key().to_bytes());
         }
         for e in &external {
             assert!(
@@ -319,6 +515,12 @@ mod tests {
         let distinct_mainnet = [
             *keys.bitcoin_account.private_key(),
             *keys.litecoin_account.private_key(),
+            #[cfg(feature = "evm")]
+            *keys.evm.private_key(),
+            #[cfg(feature = "solana")]
+            *keys.solana.secret(),
+            #[cfg(feature = "xrpl")]
+            keys.xrpl_signing_key().to_bytes(),
         ];
         for (i, a) in distinct_mainnet.iter().enumerate() {
             for b in &distinct_mainnet[i + 1..] {
@@ -365,6 +567,8 @@ mod tests {
         // The probe itself tells the two apart.
         assert!((&Probe::<u8>(PhantomData)).has_debug());
         assert!(!(&Probe::<ExtendedKey>(PhantomData)).has_debug());
+        #[cfg(any(feature = "solana", feature = "xrpl"))]
+        assert!(!(&Probe::<Ed25519Node>(PhantomData)).has_debug());
         assert!(!(&Probe::<ExternalKeys>(PhantomData)).has_debug());
         assert!(!(&Probe::<KeyExport>(PhantomData)).has_debug());
     }

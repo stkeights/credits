@@ -90,10 +90,7 @@ pub trait Transport: Send + Sync {
 /// userinfo); plain HTTP is allowed only to `localhost` or private LAN addresses (excluding
 /// `169.254.0.0/16` and `fe80::/10` link-local metadata endpoints) for a home node.
 pub fn url_is_allowed(url: &str) -> bool {
-    if url
-        .bytes()
-        .any(|b| b <= b' ' || b == 0x7f || b == b'\\')
-    {
+    if url.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
         return false;
     }
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {

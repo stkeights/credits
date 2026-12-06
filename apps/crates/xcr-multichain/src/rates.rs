@@ -125,6 +125,16 @@ fn coingecko_id(asset: ExternalAsset) -> &'static str {
     match asset {
         ExternalAsset::Btc => "bitcoin",
         ExternalAsset::Ltc => "litecoin",
+        #[cfg(feature = "evm")]
+        ExternalAsset::Eth { .. } => "ethereum",
+        #[cfg(any(feature = "evm", feature = "solana"))]
+        ExternalAsset::Usdc { .. } => "usd-coin",
+        #[cfg(any(feature = "evm", feature = "solana"))]
+        ExternalAsset::Usdt { .. } => "tether",
+        #[cfg(feature = "solana")]
+        ExternalAsset::Sol => "solana",
+        #[cfg(feature = "xrpl")]
+        ExternalAsset::Xrp => "ripple",
     }
 }
 

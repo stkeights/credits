@@ -202,9 +202,29 @@ pub fn amount_text(asset: ExternalAsset, units: u128) -> String {
     )
 }
 
-/// An asset's ticker: `BTC`, `LTC`.
-pub fn asset_label(asset: ExternalAsset, _network: Network) -> String {
-    asset.ticker().to_owned()
+/// An asset's name with its chain where the ticker alone is ambiguous: `USDC on Base`.
+pub fn asset_label(asset: ExternalAsset, network: Network) -> String {
+    #[cfg(any(feature = "evm", feature = "solana"))]
+    {
+        #[cfg(feature = "evm")]
+        let plain = !asset.chain().is_evm() || asset.chain() == ChainId::Ethereum;
+        #[cfg(not(feature = "evm"))]
+        let plain = true;
+        if asset.is_native() && plain {
+            asset.ticker().to_owned()
+        } else {
+            format!(
+                "{} on {}",
+                asset.ticker(),
+                asset.chain().display_name(network)
+            )
+        }
+    }
+    #[cfg(not(any(feature = "evm", feature = "solana")))]
+    {
+        let _ = network;
+        asset.ticker().to_owned()
+    }
 }
 
 #[cfg(test)]

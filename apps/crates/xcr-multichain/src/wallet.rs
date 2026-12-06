@@ -39,9 +39,15 @@
 //! review screen shows. [`send`] signs exactly that quote. Nothing is signed that the user has
 //! not seen.
 
+#[cfg(feature = "evm")]
+mod evm;
 mod schedule;
 mod snapshot;
+#[cfg(feature = "solana")]
+mod solana;
 mod utxo;
+#[cfg(feature = "xrpl")]
+mod xrpl;
 
 pub use schedule::{FOREGROUND_INTERVAL_SECS, PollSchedule};
 pub use snapshot::{ChainSnapshot, ScanDepth, UtxoAccount, observe_received, refresh};
@@ -92,9 +98,9 @@ pub struct SendRequest {
     pub amount: Amount,
     /// XRP Ledger destination tag.
     pub destination_tag: Option<u32>,
-    /// A note the sender keeps with the payment. Bitcoin and Litecoin do not put it on-chain.
+    /// A note carried on-chain where the chain supports one (Solana, XRP Ledger).
     pub memo: Option<String>,
-    /// Reserved. The wallet does not attach reference keys.
+    /// Solana Pay reference keys.
     pub references: Vec<[u8; 32]>,
     pub speed: Speed,
 }
@@ -233,7 +239,13 @@ pub struct Quote {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Plan {
+    #[cfg(feature = "evm")]
+    Evm(evm::EvmPlan),
     Utxo(utxo::UtxoPlan),
+    #[cfg(feature = "solana")]
+    Solana(solana::SolanaPlan),
+    #[cfg(feature = "xrpl")]
+    Xrpl(xrpl::XrplPlan),
 }
 
 /// A payment that was broadcast.
@@ -256,7 +268,7 @@ pub enum Outcome {
 }
 
 /// Prices `request` and checks it against the network. `now_unix` stamps the quote's expiry.
-/// The wallet prices Bitcoin and Litecoin.
+/// The wallet prices Bitcoin and Litecoin; any other asset is refused before a chain is asked.
 pub fn quote(
     ctx: Ctx<'_>,
     keys: &ExternalKeys,
@@ -270,7 +282,8 @@ pub fn quote(
     quote_prepared(ctx, keys, account, request, now_unix)
 }
 
-/// Prices a Bitcoin or Litecoin payment. [`quote`] is what the apps call.
+/// Prices a payment the way the chain engines do, including coins the apps do not offer.
+/// The engines stay so a later review can turn one on. [`quote`] is what the apps call.
 pub(crate) fn quote_prepared(
     ctx: Ctx<'_>,
     keys: &ExternalKeys,
@@ -284,7 +297,17 @@ pub(crate) fn quote_prepared(
     if request.amount == Amount::Exact(0) {
         return Err(SendError::BadAmount);
     }
-    utxo::quote(ctx, keys, account, request, now_unix)
+    match request.asset.chain() {
+        ChainId::Bitcoin | ChainId::Litecoin => utxo::quote(ctx, keys, account, request, now_unix),
+        #[cfg(feature = "evm")]
+        ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => {
+            evm::quote(ctx, keys, request, now_unix)
+        }
+        #[cfg(feature = "solana")]
+        ChainId::Solana => solana::quote(ctx, keys, request, now_unix),
+        #[cfg(feature = "xrpl")]
+        ChainId::Xrpl => xrpl::quote(ctx, keys, request, now_unix),
+    }
 }
 
 /// The result of handing a signed payment to the network. A refusal is an error; silence or
@@ -310,7 +333,7 @@ pub fn send(ctx: Ctx<'_>, keys: &ExternalKeys, quote: &Quote) -> Result<Sent, Se
     send_prepared(ctx, keys, quote)
 }
 
-/// Broadcasts a quote the engine built.
+/// Broadcasts a quote the engines built, including a coin the apps do not offer.
 pub(crate) fn send_prepared(
     ctx: Ctx<'_>,
     keys: &ExternalKeys,
@@ -320,13 +343,27 @@ pub(crate) fn send_prepared(
         return Err(SendError::Unsupported);
     }
     match &quote.plan {
+        #[cfg(feature = "evm")]
+        Plan::Evm(plan) => evm::send(ctx, keys, quote, plan),
         Plan::Utxo(plan) => utxo::send(ctx, keys, quote, plan),
+        #[cfg(feature = "solana")]
+        Plan::Solana(plan) => solana::send(ctx, keys, quote, plan),
+        #[cfg(feature = "xrpl")]
+        Plan::Xrpl(plan) => xrpl::send(ctx, keys, quote, plan),
     }
 }
 
 /// Looks up a payment made earlier by its id.
 pub fn outcome(ctx: Ctx<'_>, chain: ChainId, tx_id: &str) -> Result<Outcome, SendError> {
-    utxo::outcome(ctx, chain, tx_id)
+    match chain {
+        ChainId::Bitcoin | ChainId::Litecoin => utxo::outcome(ctx, chain, tx_id),
+        #[cfg(feature = "evm")]
+        ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => evm::outcome(ctx, chain, tx_id),
+        #[cfg(feature = "solana")]
+        ChainId::Solana => solana::outcome(ctx, tx_id),
+        #[cfg(feature = "xrpl")]
+        ChainId::Xrpl => xrpl::outcome(ctx, tx_id),
+    }
 }
 
 /// The history entry for a payment just sent, valued at `rates` when they are fresh:

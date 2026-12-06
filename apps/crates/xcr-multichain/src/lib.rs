@@ -33,7 +33,8 @@
 // ============================================================================================== //
 
 //! Self-custody keys, addresses and transaction signing for Bitcoin and Litecoin, derived on
-//! the device from a Credits wallet's master seed.
+//! the device from a Credits wallet's master seed. Staging chain engines (`evm`, `solana`,
+//! `xrpl`) live behind Cargo feature gates and are not compiled into shipping builds.
 
 pub mod asset;
 pub mod base58;
@@ -43,8 +44,14 @@ pub mod hd;
 pub mod hex;
 
 pub use asset::{ChainId, ExternalAsset, Network, display_units, format_units, parse_units};
+#[cfg(feature = "evm")]
+pub mod evm;
 pub mod keys;
+#[cfg(feature = "solana")]
+pub mod solana;
 pub mod utxo;
+#[cfg(feature = "xrpl")]
+pub mod xrpl;
 
 pub use keys::{Branch, ExternalKeys, GAP_LIMIT, KeyExport};
 pub mod app;
@@ -68,5 +75,5 @@ pub const UI_MESSAGE_SOURCES: &[(&str, &str)] = &[
     ("net/transport.rs", include_str!("net/transport.rs")),
     ("scan.rs", include_str!("scan.rs")),
     ("tax.rs", include_str!("tax.rs")),
-    ("wallet/mod.rs", include_str!("wallet/mod.rs")),
+    ("wallet.rs", include_str!("wallet.rs")),
 ];

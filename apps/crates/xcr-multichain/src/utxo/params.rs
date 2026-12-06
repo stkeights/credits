@@ -111,6 +111,8 @@ impl UtxoParams {
                 dust_limit: 5460,
                 uri_scheme: "litecoin",
             },
+            #[cfg(any(feature = "evm", feature = "solana", feature = "xrpl"))]
+            _ => return None,
         })
     }
 }

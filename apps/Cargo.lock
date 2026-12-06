@@ -872,6 +872,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "curve25519-dalek"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "curve25519-dalek-derive",
+ "digest 0.11.3",
+ "fiat-crypto",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek-derive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "der"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -997,6 +1024,28 @@ checksum = "bc4feb366740ded31a004a0e4452fbf84e80ef432ecf8314c485210229672fd1"
 dependencies = [
  "bytemuck",
  "emath",
+]
+
+[[package]]
+name = "ed25519"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
+dependencies = [
+ "signature",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519",
+ "sha2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1294,6 +1343,12 @@ dependencies = [
  "rand_core 0.10.1",
  "subtle",
 ]
+
+[[package]]
+name = "fiat-crypto"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
@@ -1973,6 +2028,15 @@ dependencies = [
  "primeorder",
  "sha2",
  "wnaf",
+]
+
+[[package]]
+name = "keccak"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
+dependencies = [
+ "cpufeatures 0.2.17",
 ]
 
 [[package]]
@@ -3226,6 +3290,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest 0.10.7",
+ "keccak",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4452,11 +4526,13 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xcr-codec"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 
 [[package]]
 name = "xcr-consensus"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -4465,7 +4541,8 @@ dependencies = [
 
 [[package]]
 name = "xcr-contracts"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4474,7 +4551,8 @@ dependencies = [
 
 [[package]]
 name = "xcr-crypto"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 dependencies = [
  "xcr-os-rng",
  "xcr-types",
@@ -4483,6 +4561,7 @@ dependencies = [
 [[package]]
 name = "xcr-durable-fs"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
 
 [[package]]
 name = "xcr-mobile"
@@ -4513,11 +4592,13 @@ dependencies = [
 name = "xcr-multichain"
 version = "0.5.6"
 dependencies = [
+ "ed25519-dalek",
  "hmac",
  "k256",
  "ripemd",
  "serde_json",
  "sha2",
+ "sha3",
  "ureq",
  "xcr-crypto",
  "xcr-sdk",
@@ -4527,6 +4608,7 @@ dependencies = [
 [[package]]
 name = "xcr-net-link"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
 dependencies = [
  "xcr-crypto",
  "xcr-durable-fs",
@@ -4537,7 +4619,8 @@ dependencies = [
 
 [[package]]
 name = "xcr-net-protocol"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",
@@ -4549,11 +4632,13 @@ dependencies = [
 
 [[package]]
 name = "xcr-os-rng"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 
 [[package]]
 name = "xcr-ponc"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -4562,6 +4647,7 @@ dependencies = [
 [[package]]
 name = "xcr-release"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4571,6 +4657,7 @@ dependencies = [
 [[package]]
 name = "xcr-sdk"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",
@@ -4586,6 +4673,7 @@ dependencies = [
 [[package]]
 name = "xcr-secrets"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4595,7 +4683,8 @@ dependencies = [
 
 [[package]]
 name = "xcr-stark"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -4603,7 +4692,8 @@ dependencies = [
 
 [[package]]
 name = "xcr-types"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 
 [[package]]
 name = "xcr-ui"
@@ -4619,6 +4709,7 @@ dependencies = [
 [[package]]
 name = "xcr-wallet"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4632,7 +4723,8 @@ dependencies = [
 
 [[package]]
 name = "xcr-zk"
-version = "0.5.6"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -4958,39 +5050,3 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[patch.unused]]
-name = "xcr-net-operator"
-version = "0.5.6"
-
-[[patch.unused]]
-name = "xcr-request-handlers"
-version = "0.5.6"
-
-[[patch.unused]]
-name = "xcr-state"
-version = "0.5.6"
-
-[[patch.unused]]
-name = "xcr-cli"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-gpu-sys"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-node"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-node-ledger"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-node-update-daemon"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-storage"
-version = "0.5.7"
