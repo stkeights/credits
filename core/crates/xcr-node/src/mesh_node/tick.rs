@@ -486,7 +486,7 @@ impl NodeState {
                         .cfg
                         .seed_peers
                         .iter()
-                        .any(|&s| xcr_net_link::canonical_peer_addr(s) == target_addr);
+                        .any(|&s| xcr_p2p::canonical_peer_addr(s) == target_addr);
                 if !is_pinned && fails >= MAX_TARGET_DIAL_FAILURES {
                     self.known_targets.remove(&target_addr);
                     self.dial_failures.remove(&target_addr);

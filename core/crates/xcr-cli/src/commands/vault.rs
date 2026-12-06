@@ -34,7 +34,7 @@
 
 //! Safety-vault commands.
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::{CliOpts, fail};

@@ -39,7 +39,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{sign_group_pledge_create, sign_group_pledge_join};
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 

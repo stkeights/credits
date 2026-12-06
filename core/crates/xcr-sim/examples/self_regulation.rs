@@ -676,7 +676,7 @@ fn run_contract_spam_sim() -> Vec<SpamSimRow> {
                     }
                 }
                 // 2. Remaining slots sorted by highest fee:
-                held.sort_by(|a, b| b.2.cmp(&a.2));
+                held.sort_by_key(|op| std::cmp::Reverse(op.2));
                 let take = (256 - sealed_count).min(held.len());
                 for op in held.drain(0..take) {
                     if op.0 && op.3 <= 5 {
@@ -760,6 +760,7 @@ enum FeePricing {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 enum DripMode {
     /// Unconditional `1 / 525,600` per epoch (`SUPPLY_MANAGEMENT.md` baseline).
     Unconditional1Yr,
@@ -1010,11 +1011,9 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
                         // Target clearing at `TARGET_TX_PER_EPOCH` (`50%` room load), capped at `TOTAL_TX_ROOM_PER_EPOCH`:
                         let max_cap = TOTAL_TX_ROOM_PER_EPOCH.saturating_mul(base_fee_bits);
                         let cleared = desired.min(max_cap);
-                        let txs = if base_fee_bits > 0 {
-                            (cleared / base_fee_bits).min(TOTAL_TX_ROOM_PER_EPOCH)
-                        } else {
-                            0
-                        };
+                        let txs = cleared
+                            .checked_div(base_fee_bits)
+                            .map_or(0, |txs| txs.min(TOTAL_TX_ROOM_PER_EPOCH));
                         if desired > TARGET_TX_PER_EPOCH.saturating_mul(base_fee_bits) {
                             let step = (base_fee_bits / 8).max(1);
                             base_fee_bits =

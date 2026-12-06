@@ -51,14 +51,14 @@ use xcr_consensus::{
     assign_validators_to_shards, tx_signing_digest,
 };
 use xcr_crypto::{Keypair, Scalar, Signature, SignatureScheme, domain_hash};
-use xcr_net_link::{ChannelTag, DatagramEndpoint};
+use xcr_p2p::{ChannelTag, DatagramEndpoint};
 use xcr_ponc::{ComputeShare, EpochSettlement, EpochShareDag, PoncVmConfig};
 use xcr_sdk::{CreditWallet, MobileLightClient};
-use xcr_storage::{PersistentLedger, WalRecord};
 use xcr_types::{
     AccountState, Address, Amount, CredchipStatus, EpochId, Hash32, MonetaryPhase, Transaction,
     TransactionKind,
 };
+use xcr_wal_store::{PersistentLedger, WalRecord};
 use xcr_zk::{
     AuthenticatedStateTree, BulletproofRange64, ConfidentialTransferProof, EpochStateHeader,
     Iso20022Memo, StateLeaf, SuccinctEpochProof,

@@ -460,14 +460,14 @@ impl NodeState {
     /// network, a home node) gets any.
     pub(super) fn rpc_get_peers(&mut self, src: SocketAddr, limit: u16) -> io::Result<Flow> {
         let candidates = self.peers_worth_saving();
-        let asker_public = xcr_net_link::is_public_ip(&src.ip());
+        let asker_public = xcr_p2p::is_public_ip(&src.ip());
         let candidates: Vec<SocketAddr> = candidates
             .into_iter()
-            .filter(|a| *a != src && (!asker_public || xcr_net_link::is_public_ip(&a.ip())))
+            .filter(|a| *a != src && (!asker_public || xcr_p2p::is_public_ip(&a.ip())))
             .collect();
-        let peers = xcr_net_link::varied_sample(
+        let peers = xcr_p2p::varied_sample(
             &candidates,
-            usize::from(limit).min(xcr_net_link::rpc::MAX_PEERS_IN_REPLY),
+            usize::from(limit).min(xcr_p2p::rpc::MAX_PEERS_IN_REPLY),
             asker_public.then_some(PEERS_PER_RANGE),
             &xcr_crypto::os_random_32(),
         );

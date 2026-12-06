@@ -44,10 +44,10 @@
 
 use super::*;
 
-use xcr_net_link::{MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS, SealPoolSpendList};
+use xcr_p2p::{MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS, SealPoolSpendList};
 use xcr_stark::pool::{NoteFrontier, anchor_key, digest_bytes};
 use xcr_stark::pool_tx::{PoolTx, note_bytes};
-use xcr_storage::{PqPoolFastState, pq_nullifier_key};
+use xcr_wal_store::{PqPoolFastState, pq_nullifier_key};
 
 /// Seals whose note-tree roots a pool spend may prove against.
 pub(crate) const POOL_ANCHOR_WINDOW: usize = 32;
@@ -328,7 +328,7 @@ impl PoolSpendBook {
         if self.held.contains_key(&spend.id) || self.held.len() >= MAX_HELD_SPENDS {
             return false;
         }
-        self.note_status(spend.id, xcr_net_link::POOL_SPEND_VOTING, epoch.0);
+        self.note_status(spend.id, xcr_p2p::POOL_SPEND_VOTING, epoch.0);
         self.held.insert(spend.id, (spend, epoch));
         true
     }
@@ -357,9 +357,9 @@ impl PoolSpendBook {
         if self
             .status
             .get(&id)
-            .is_none_or(|(state, _)| *state == xcr_net_link::POOL_SPEND_VOTING)
+            .is_none_or(|(state, _)| *state == xcr_p2p::POOL_SPEND_VOTING)
         {
-            self.note_status(id, xcr_net_link::POOL_SPEND_FINAL, epoch);
+            self.note_status(id, xcr_p2p::POOL_SPEND_FINAL, epoch);
         }
         true
     }
@@ -635,7 +635,7 @@ pub(crate) fn apply_seal_pool_spends(
         // one competitor can have one; the members that voted for the seal checked it.
         for id in &list.releases {
             let Some(spend) = lookup(id) else {
-                outcomes.push((*id, xcr_net_link::POOL_SPEND_REFUSED));
+                outcomes.push((*id, xcr_p2p::POOL_SPEND_REFUSED));
                 continue;
             };
             let candidate = spend.nullifiers.iter().all(|nf| {
@@ -643,7 +643,7 @@ pub(crate) fn apply_seal_pool_spends(
                     .is_some_and(|(_, candidates)| candidates.contains(id))
             });
             if !candidate || spend.tx.verify_proof(chain).is_err() {
-                outcomes.push((*id, xcr_net_link::POOL_SPEND_REFUSED));
+                outcomes.push((*id, xcr_p2p::POOL_SPEND_REFUSED));
                 continue;
             }
             // Thaw its nullifiers, then apply it as any pool transaction against the roots the
@@ -666,9 +666,9 @@ pub(crate) fn apply_seal_pool_spends(
             outcomes.push((
                 *id,
                 if applied {
-                    xcr_net_link::POOL_SPEND_SETTLED
+                    xcr_p2p::POOL_SPEND_SETTLED
                 } else {
-                    xcr_net_link::POOL_SPEND_REFUSED
+                    xcr_p2p::POOL_SPEND_REFUSED
                 },
             ));
         }
@@ -681,7 +681,7 @@ pub(crate) fn apply_seal_pool_spends(
                 {
                     valid.push(spend);
                 }
-                _ => outcomes.push((*id, xcr_net_link::POOL_SPEND_REFUSED)),
+                _ => outcomes.push((*id, xcr_p2p::POOL_SPEND_REFUSED)),
             }
         }
         let mut uses: BTreeMap<Hash32, usize> = BTreeMap::new();
@@ -696,7 +696,7 @@ pub(crate) fn apply_seal_pool_spends(
                 for nf in &spend.nullifiers {
                     newly_frozen.push((*nf, epoch, spend.id));
                 }
-                outcomes.push((spend.id, xcr_net_link::POOL_SPEND_FROZEN));
+                outcomes.push((spend.id, xcr_p2p::POOL_SPEND_FROZEN));
                 continue;
             }
             let (_, applied, _) = crate::pq_pool::apply_decoded_pool_tx(
@@ -713,9 +713,9 @@ pub(crate) fn apply_seal_pool_spends(
             outcomes.push((
                 spend.id,
                 if applied {
-                    xcr_net_link::POOL_SPEND_SETTLED
+                    xcr_p2p::POOL_SPEND_SETTLED
                 } else {
-                    xcr_net_link::POOL_SPEND_REFUSED
+                    xcr_p2p::POOL_SPEND_REFUSED
                 },
             ));
         }
@@ -723,7 +723,7 @@ pub(crate) fn apply_seal_pool_spends(
             fast.frozen.extend(newly_frozen);
             fast.frozen.sort();
             fast.frozen.dedup();
-            fast.frozen.truncate(xcr_storage::MAX_PQ_POOL_FROZEN_ROWS);
+            fast.frozen.truncate(xcr_wal_store::MAX_PQ_POOL_FROZEN_ROWS);
         }
         if fast != ledger.pq_pool_fast {
             ledger.append_nosync(fast.to_record())?;

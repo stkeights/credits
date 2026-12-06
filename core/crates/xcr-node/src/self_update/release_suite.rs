@@ -7,7 +7,7 @@
 
 use xcr_types::Hash32;
 
-use xcr_node_update_daemon::constitution::node_money_report;
+use xcr_self_update::constitution::node_money_report;
 
 /// The challenge the money-rule lines answer. It is fixed so those lines stay pinned.
 pub const RELEASE_SUITE_CHALLENGE: Hash32 = Hash32([0x52; 32]);
@@ -94,10 +94,8 @@ mod tests {
             {
                 let dep = name.trim();
                 let covered = match dep {
-                    "xcr-node-ledger" => report.lines().any(|l| l.starts_with("node.")),
-                    "xcr-node-update-daemon" => {
-                        report.lines().any(|l| l.starts_with("node.self_update"))
-                    }
+                    "xcr-ledger-executor" => report.lines().any(|l| l.starts_with("node.")),
+                    "xcr-self-update" => report.lines().any(|l| l.starts_with("node.self_update")),
                     _ => report.contains(&format!("component {dep}")),
                 };
                 if !covered {

@@ -156,9 +156,12 @@ impl Proof {
             Self::Unit => true,
             Self::Wiring => {
                 test_path.starts_with("crates/xcr-node/")
+                    || test_path.starts_with("crates/xcr-ledger-executor/")
+                    || test_path.starts_with("crates/xcr-self-update/")
                     || test_path.starts_with("crates/xcr-node-ledger/")
                     || test_path.starts_with("crates/xcr-node-update-daemon/")
                     || test_path.starts_with("crates/xcr-net-operator/")
+                    || test_path.starts_with("crates/xcr-seal-kernel/")
             }
             Self::Network => test_path.starts_with("crates/xcr-testnet/"),
             Self::Attack => test_path.contains("attack"),
@@ -516,15 +519,20 @@ fn header_above(lines: &[&str], at: usize) -> String {
     lines[start..at].join("\n")
 }
 
-/// Finds the `xcr-immutable` checkout pinned in `Cargo.lock` (under `$CARGO_HOME/git/checkouts`),
-/// or a sibling `../xcr-immutable` directory when present.
+/// Finds the `xcr-protocol` (or legacy `xcr-immutable`) checkout pinned in `Cargo.lock` (under
+/// `$CARGO_HOME/git/checkouts`), or a sibling `../xcr-protocol` / `../xcr-immutable` directory.
 fn immutable_root(root: &Path) -> Option<PathBuf> {
     let lock_sha = fs::read_to_string(root.join("Cargo.lock"))
         .ok()
         .and_then(|lock| {
             lock.lines().find_map(|l| {
-                let s =
-                    l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-immutable.git")?;
+                let s = l
+                    .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                    .or_else(|| {
+                        l.strip_prefix(
+                            "source = \"git+https://github.com/xcr-org/xcr-immutable.git",
+                        )
+                    })?;
                 let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;
                 Some(sha.to_owned())
             })
@@ -541,10 +549,9 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
             && let Ok(repos) = fs::read_dir(home.join("git").join("checkouts"))
         {
             for repo in repos.flatten() {
-                if !repo
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("xcr-immutable-")
+                let repo_name = repo.file_name();
+                let repo_str = repo_name.to_string_lossy();
+                if !repo_str.starts_with("xcr-protocol-") && !repo_str.starts_with("xcr-immutable-")
                 {
                     continue;
                 }
@@ -565,8 +572,13 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
             }
         }
     }
-    let sibling = root.join("../xcr-immutable");
-    sibling.join("crates").is_dir().then_some(sibling)
+    for dir_name in ["../xcr-protocol", "../xcr-immutable"] {
+        let sibling = root.join(dir_name);
+        if sibling.join("crates").is_dir() {
+            return Some(sibling);
+        }
+    }
+    None
 }
 
 /// Resolves a `crates/<name>/...` test path in `root` or in `xcr-immutable/crates/<group>/<name>/...`.

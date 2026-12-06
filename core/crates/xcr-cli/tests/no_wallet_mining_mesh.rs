@@ -44,8 +44,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_types::EpochId;
 
 const ENV_PEER_DATADIR: &str = "XCR_TEST_NO_WALLET_MINING_DATADIR";

@@ -75,7 +75,7 @@ impl Scene {
             }
             Scene::Extreme => 100.0,
             Scene::Crash => {
-                if year < 100 || year >= 200 {
+                if !(100..200).contains(&year) {
                     100.0
                 } else {
                     0.0

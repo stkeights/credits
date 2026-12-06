@@ -38,7 +38,7 @@ use std::net::SocketAddr;
 
 use xcr_cli::cli_set_deposit_filter;
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::{CliOpts, fail};

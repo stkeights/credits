@@ -60,8 +60,8 @@ use xcr_cli::{
     load_wallet_seed, set_cli_network,
 };
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
+use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::new_master_seed;
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 

@@ -38,7 +38,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 
 /// A development node that runs alone seals Epoch 0 before it answers its first request: the
 /// rules that keep nodes started together on one Epoch 0 (a full Epoch 0 interval, no miner

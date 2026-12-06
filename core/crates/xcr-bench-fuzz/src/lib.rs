@@ -37,7 +37,7 @@
 //!
 //! Guarantees two critical production invariants across the workspace:
 //! 1. **Total Parser & Verifier Panic Freedom:** Feeds thousands of pseudo-random, truncated,
-//!    oversized, and bit-flipped byte payloads into every wire codec (`WireFrame`, `QuicPacket`,
+//!    oversized, and bit-flipped byte payloads into every wire codec (`WireFrame`, `Xq02Header`,
 //!    `NodeRpcRequest`, `NodeRpcResponse`, `P2pHandshakePacket`, `P2pMessage`), cryptographic
 //!    decoder (`EdwardsPoint`, `Scalar`, `Signature`, `HandshakeInit`, `SessionCipher`), and ZK
 //!    verifier (`BulletproofRange64`, `EpochStateHeader`, `StateInclusionProof`).
@@ -54,8 +54,8 @@ use xcr_crypto::{
     EdwardsPoint, HandshakeAuth, HandshakeInit, HandshakeResp, Keypair, PeerIdentity, Scalar,
     SessionCipher, Signature, SignatureScheme, domain_hash,
 };
-use xcr_net_link::{
-    NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, QuicPacket, WireFrame,
+use xcr_p2p::{
+    NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, WireFrame, Xq02Header,
 };
 use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig, WorkProof};
 use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind};
@@ -141,7 +141,7 @@ pub fn run_all_decoder_fuzz_campaigns(seed: u64, iterations: usize) -> usize {
         };
 
         let _ = WireFrame::decode(&payload);
-        let _ = QuicPacket::decode(&payload);
+        let _ = Xq02Header::decode(&payload);
         let _ = NodeRpcRequest::decode(&payload);
         let _ = NodeRpcResponse::decode(&payload);
         let _ = P2pHandshakePacket::decode(&payload);
@@ -178,7 +178,7 @@ pub fn run_all_decoder_fuzz_campaigns(seed: u64, iterations: usize) -> usize {
         address: peer.address(),
     };
     let valid_wire = WireFrame {
-        channel: xcr_net_link::ChannelTag::ClientRpcRequest,
+        channel: xcr_p2p::ChannelTag::ClientRpcRequest,
         payload: valid_req.encode(),
     }
     .encode();

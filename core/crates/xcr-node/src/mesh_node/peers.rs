@@ -98,7 +98,7 @@ pub(super) const MAX_TARGET_DIAL_FAILURES: u32 = 5;
 
 /// Computes the `/24` IPv4 or `/48` IPv6 subnet bucket key for Sybil session rate-limiting (`NODE-08`).
 pub(super) fn session_subnet_bucket(ip: std::net::IpAddr) -> [u8; 7] {
-    match xcr_net_link::canonical_peer_addr(SocketAddr::new(ip, 1)).ip() {
+    match xcr_p2p::canonical_peer_addr(SocketAddr::new(ip, 1)).ip() {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
             [4, o[0], o[1], o[2], 0, 0, 0]
@@ -109,7 +109,7 @@ pub(super) fn session_subnet_bucket(ip: std::net::IpAddr) -> [u8; 7] {
         }
     }
 }
-/// Most peers from one network range in a wallet's introductions ([`xcr_net_link::varied_sample`]).
+/// Most peers from one network range in a wallet's introductions ([`xcr_p2p::varied_sample`]).
 pub(super) const PEERS_PER_RANGE: usize = 2;
 
 /// A peer counts as online if we heard from it this recently. Validators gossip every epoch

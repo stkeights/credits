@@ -38,8 +38,8 @@
 
 use super::*;
 
-use xcr_net_link::{MAX_REQUESTED_POOL_SPENDS, SealPoolSpendList};
 use xcr_net_operator::seal::Verdict as SealVerdict;
+use xcr_p2p::{MAX_REQUESTED_POOL_SPENDS, SealPoolSpendList};
 use xcr_stark::pool_tx::note_bytes;
 
 /// A pool spend this node is collecting votes for.
@@ -887,14 +887,14 @@ impl NodeState {
             .status
             .get(&tx_id)
             .copied()
-            .unwrap_or((xcr_net_link::POOL_SPEND_UNKNOWN, 0));
+            .unwrap_or((xcr_p2p::POOL_SPEND_UNKNOWN, 0));
         if self.ledger.spent_nullifiers.contains(&tx_id) {
-            state = xcr_net_link::POOL_SPEND_SETTLED;
+            state = xcr_p2p::POOL_SPEND_SETTLED;
         } else if self.pool_book.certs.contains_key(&tx_id) {
-            state = xcr_net_link::POOL_SPEND_FINAL;
+            state = xcr_p2p::POOL_SPEND_FINAL;
         }
         let notes = match state {
-            xcr_net_link::POOL_SPEND_FINAL | xcr_net_link::POOL_SPEND_SETTLED => self
+            xcr_p2p::POOL_SPEND_FINAL | xcr_p2p::POOL_SPEND_SETTLED => self
                 .pool_book
                 .held
                 .get(&tx_id)

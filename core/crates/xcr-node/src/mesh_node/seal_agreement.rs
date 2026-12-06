@@ -67,7 +67,7 @@ use xcr_consensus::{
     SealVote, SealVoteKind, seal_proposal_message, seal_vote_message,
 };
 #[cfg(test)]
-use xcr_net_link::MAX_SEAL_SHARES_WIRE_BYTES;
+use xcr_p2p::MAX_SEAL_SHARES_WIRE_BYTES;
 
 #[cfg(test)]
 use xcr_net_operator::seal::SEAL_TIME_MAX_BEHIND_SECS;

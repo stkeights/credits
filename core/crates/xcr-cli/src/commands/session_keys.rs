@@ -37,7 +37,7 @@
 
 use xcr_cli::{cli_issue_limited_key, cli_session_revoke, cli_session_spend};
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::{CliOpts, fail};

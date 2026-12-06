@@ -52,8 +52,8 @@ use xcr_cli::{
     cli_generate_htlc_secret, cli_get_balance, cli_get_status, cli_htlc_list, cli_htlc_lock,
     cli_init_wallet, cli_shutdown_daemon,
 };
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::{Amount, Hash32};
 
 const ENV_DIR: &str = "XCR_TEST_ORDER_MESH_DATADIR";

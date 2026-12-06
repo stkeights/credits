@@ -50,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::node_rpc::rpc_call;
 use xcr_crypto::domain_hash;
-use xcr_net_link::{HtlcWireRecord, NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{HtlcWireRecord, NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{
     AtomicSwapOffer, decode_hex_32, generate_htlc_secret, hex_encode, random_salt16,
     verify_htlc_preimage,

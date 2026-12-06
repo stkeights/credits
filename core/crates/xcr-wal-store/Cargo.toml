@@ -1,0 +1,22 @@
+[package]
+name = "xcr-wal-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Crash-safe append-only Write-Ahead Log (WAL), torn-write recovery, and state Merkle store."
+
+[dependencies]
+xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-durable-fs = { path = "../xcr-durable-fs" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+
+[dev-dependencies]
+xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597", features = ["samples"] }
+
+[lints]
+workspace = true

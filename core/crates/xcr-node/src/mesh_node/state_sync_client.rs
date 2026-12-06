@@ -419,7 +419,7 @@ impl SyncPages {
 
 /// Parses a peer's contract-state records (see `build_sync_items`). `None` if any record
 /// doesn't parse: a newer release wrote it, or it is of a retired kind
-/// ([`xcr_storage::is_retired_wal_tag`]), and importing the rest without it would leave this node
+/// ([`xcr_wal_store::is_retired_wal_tag`]), and importing the rest without it would leave this node
 /// with wrong contract state.
 pub(super) fn parse_synced_contracts(records: &[Vec<u8>]) -> Option<Vec<WalRecord>> {
     records

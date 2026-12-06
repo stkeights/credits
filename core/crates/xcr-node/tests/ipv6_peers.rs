@@ -51,8 +51,8 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 
 const TEST: &str = "nodes_peer_over_ipv6_and_dial_no_unreachable_address";
 const ENV_DATADIR: &str = "XCR_TEST_IPV6_DATADIR";

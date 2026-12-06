@@ -290,7 +290,7 @@ mod tests {
 
     fn sample_msg(tag: u8) -> (Hash32, P2pMessage) {
         let encoded_rpc = vec![tag; 24];
-        let id = xcr_net_link::contract_op_id(&encoded_rpc);
+        let id = xcr_p2p::contract_op_id(&encoded_rpc);
         (id, P2pMessage::ContractOp { encoded_rpc })
     }
 

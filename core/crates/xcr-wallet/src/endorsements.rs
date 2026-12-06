@@ -42,7 +42,7 @@ use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
-use xcr_net_link::{EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{
     EndorsementProof, EndorsementVerdict, MAX_CLAIM_BYTES, check_endorsement_proof,
     compute_claim_commitment, sign_endorsement_issue, sign_endorsement_revoke,

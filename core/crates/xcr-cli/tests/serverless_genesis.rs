@@ -50,8 +50,8 @@ use xcr_consensus::{
     MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX, MAX_GENESIS_CHAIN_HEADERS,
     NetworkProfile, RuleSchedule, VerifiableGenesisBeacon,
 };
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
+use xcr_p2p::NodeRpcResponse;
 const ENV_MESH_DIR: &str = "XCR_TEST_C4_MESH_DIR";
 const ENV_MESH_SEED: &str = "XCR_TEST_C4_MESH_SEED";
 const ENV_MESH_NET: &str = "XCR_TEST_C4_MESH_NET";

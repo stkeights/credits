@@ -39,7 +39,7 @@
 
 use std::time::Duration;
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_testnet::{Config, LinkConditions, Testnet, recipient, wait_for};
 use xcr_types::Amount;
 use xcr_wallet::pq_wallet::{
@@ -329,7 +329,7 @@ fn an_ordinary_payment_is_private_by_default_and_final_in_one_round_trip() {
     assert!(
         matches!(
             status.state,
-            xcr_net_link::POOL_SPEND_FINAL | xcr_net_link::POOL_SPEND_SETTLED
+            xcr_p2p::POOL_SPEND_FINAL | xcr_p2p::POOL_SPEND_SETTLED
         ),
         "{status:?}"
     );

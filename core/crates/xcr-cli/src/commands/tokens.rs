@@ -36,7 +36,7 @@
 
 use xcr_cli::{cli_issue_token, cli_list_tokens, cli_send_token};
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 
 use crate::{CliOpts, fail};
 

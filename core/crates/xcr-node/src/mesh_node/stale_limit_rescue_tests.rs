@@ -42,7 +42,7 @@ use xcr_contracts::free_transfers::sign_free_transfer;
 use xcr_contracts::vault::{
     DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_vault_owner, vault_deposit_digest,
 };
-use xcr_net_link::VaultDepositWire;
+use xcr_p2p::VaultDepositWire;
 
 const ALICE: [u8; 32] = [0xA5; 32];
 const BOB: [u8; 32] = [0xB5; 32];
@@ -159,7 +159,7 @@ fn a_stale_daily_limit_sweeps_to_the_owners_own_vault_and_nowhere_else() {
         signature_bytes,
     };
     let refused = run_op(&mut ledger, &to_bob).unwrap_err();
-    assert_eq!(xcr_storage::over_daily_limit(&refused), Some(alice));
+    assert_eq!(xcr_wal_store::over_daily_limit(&refused), Some(alice));
     assert_eq!(ledger.accounts[&alice].state.balance, xcr(100));
 
     // Refused: Alice cannot put her money in Bob's vault.

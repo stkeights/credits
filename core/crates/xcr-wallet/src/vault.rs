@@ -47,7 +47,7 @@ use crate::payments::PaymentsCtx;
 use crate::wallet_file::WalletFile;
 use crate::{cli_resolve_account_address, cli_sidecar_path, load_wallet_seed};
 use xcr_crypto::os_random_16;
-use xcr_net_link::{
+use xcr_p2p::{
     NodeRpcRequest, NodeRpcResponse, VaultCancelWire, VaultDepositWire, VaultInfoWire,
     VaultQueueWire,
 };

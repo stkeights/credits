@@ -38,7 +38,7 @@ use crate::wallet_file::WalletFile;
 use std::io;
 use std::net::SocketAddr;
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::{SubscriptionBook, SubscriptionMandate};
 use xcr_types::{Amount, Hash32};
 

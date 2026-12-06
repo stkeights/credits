@@ -7,9 +7,9 @@ use xcr_crypto::{
     EdwardsPoint, HANDSHAKE_VERSION, HandshakeAuth, HandshakeInit, HandshakeResp,
     InitiatorHandshake, Keypair, PeerIdentity, Scalar, SessionCipher, Signature, SignatureScheme,
 };
-use xcr_net_link::{
-    ChannelTag, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, QuicPacket,
-    WireFrame,
+use xcr_p2p::{
+    ChannelTag, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, WireFrame,
+    Xq02Header,
 };
 use xcr_types::{Address, Amount, EpochId, Hash32};
 use xcr_zk::{BulletproofRange64, EpochStateHeader, StateInclusionProof};
@@ -99,7 +99,7 @@ fn wire() -> Result<(), String> {
         return fail("xcr-bench-fuzz.wire a frame with a flipped bit was accepted");
     }
 
-    let packet = QuicPacket {
+    let packet = Xq02Header {
         connection_id: 7,
         packet_number: 1,
         frame: WireFrame {
@@ -108,15 +108,15 @@ fn wire() -> Result<(), String> {
         },
     };
     let encoded = packet.encode();
-    if QuicPacket::decode(&encoded) != Some(packet) {
+    if Xq02Header::decode(&encoded) != Some(packet) {
         return fail("xcr-bench-fuzz.wire a packet this probe encoded was refused");
     }
-    if QuicPacket::decode(&[]).is_some() || QuicPacket::decode(&[0]).is_some() {
+    if Xq02Header::decode(&[]).is_some() || Xq02Header::decode(&[0]).is_some() {
         return fail("xcr-bench-fuzz.wire an empty packet was accepted");
     }
     let mut bad_magic = encoded.clone();
     bad_magic[0] ^= 1;
-    if QuicPacket::decode(&bad_magic).is_some() {
+    if Xq02Header::decode(&bad_magic).is_some() {
         return fail("xcr-bench-fuzz.wire a packet with the wrong magic was accepted");
     }
 

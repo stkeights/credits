@@ -48,7 +48,7 @@ use xcr_node::{
     execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer, run_node_daemon,
     set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_miner_threads,
 };
-use xcr_storage::PersistentLedger;
+use xcr_wal_store::PersistentLedger;
 
 fn resolve_peer_endpoint(spec: &str) -> Result<Vec<SocketAddr>, String> {
     spec.to_socket_addrs()
@@ -509,7 +509,7 @@ fn main() {
             }
         }
         let wal_path = data_dir.join("credit.wal");
-        match xcr_storage::cut_wal_at_damage(&wal_path) {
+        match xcr_wal_store::cut_wal_at_damage(&wal_path) {
             Ok(None) => {
                 println!(
                     "{} has no damage in the middle; nothing was changed",

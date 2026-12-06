@@ -70,7 +70,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_types::{Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_wallet::WalletFile;
 
@@ -590,7 +590,7 @@ impl Testnet {
                 daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
                 signature,
             },
-            xcr_net_link::CONTRACT_SEAL_PATIENCE,
+            xcr_p2p::CONTRACT_SEAL_PATIENCE,
         )
         .expect("the node answers a registration");
         assert!(

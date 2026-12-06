@@ -46,9 +46,9 @@ use xcr_contracts::key_rotation::{
 };
 use xcr_contracts::keys::{account_keypair, sign_self_contained};
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_net_link::{EscapeKeyRegistrationWire, KeyRotationWire, NodeRpcRequest, NodeRpcResponse};
-use xcr_storage::{PersistentLedger, StoredLegacyState, StoredOnchainHandle, WalRecord};
+use xcr_p2p::{EscapeKeyRegistrationWire, KeyRotationWire, NodeRpcRequest, NodeRpcResponse};
 use xcr_types::{AccountState, Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wal_store::{PersistentLedger, StoredLegacyState, StoredOnchainHandle, WalRecord};
 
 const OLD: [u8; 32] = [0x11; 32];
 const NEW: [u8; 32] = [0x22; 32];

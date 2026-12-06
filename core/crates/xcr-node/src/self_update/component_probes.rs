@@ -8,13 +8,13 @@ use std::path::PathBuf;
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_storage::PersistentLedger;
 use xcr_types::{Amount, EpochId, Hash32};
+use xcr_wal_store::PersistentLedger;
 
-use xcr_node_update_daemon::auto_update_mode_from_env_value;
-use xcr_node_update_daemon::health::{HealthMeter, HealthWatch, NO_SEAL_ROLLBACK, rollback_reason};
-use xcr_node_update_daemon::shadow::required_shadow_seals;
-use xcr_node_update_daemon::{AutoUpdateMode, is_release_side_document};
+use xcr_self_update::auto_update_mode_from_env_value;
+use xcr_self_update::health::{HealthMeter, HealthWatch, NO_SEAL_ROLLBACK, rollback_reason};
+use xcr_self_update::shadow::required_shadow_seals;
+use xcr_self_update::{AutoUpdateMode, is_release_side_document};
 
 pub(super) fn component_lines() -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
@@ -25,10 +25,10 @@ pub(super) fn component_lines() -> Result<Vec<String>, String> {
     lines.extend(xcr_ponc::release_probe()?);
     lines.extend(xcr_zk::release_probe()?);
     lines.extend(xcr_consensus::release_probe()?);
-    lines.extend(xcr_net_link::release_probe()?);
+    lines.extend(xcr_p2p::release_probe()?);
     lines.extend(xcr_net_protocol::release_probe()?);
     lines.extend(xcr_state::release_probe()?);
-    lines.extend(xcr_storage::release_probe()?);
+    lines.extend(xcr_wal_store::release_probe()?);
     lines.extend(xcr_contracts::release_probe()?);
     lines.extend(xcr_release::release_probe()?);
     lines.extend(xcr_secrets::release_probe()?);
@@ -65,7 +65,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     );
     let bad = crate::account_ops::execute_account_rpc(
         &chain,
-        &xcr_net_link::NodeRpcRequest::RegisterAccount {
+        &xcr_p2p::NodeRpcRequest::RegisterAccount {
             address,
             public_key,
             grant_from_miner: Amount::ZERO,
@@ -83,7 +83,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.account_ops: {e}"))?;
     let opened = crate::account_ops::execute_account_rpc(
         &chain,
-        &xcr_net_link::NodeRpcRequest::RegisterAccount {
+        &xcr_p2p::NodeRpcRequest::RegisterAccount {
             address,
             public_key,
             grant_from_miner: Amount::ZERO,
@@ -101,7 +101,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.account_ops: {e}"))?;
     let bad_is_error = bad
         .as_ref()
-        .is_some_and(|(resp, _, _)| matches!(resp, xcr_net_link::NodeRpcResponse::Error(_)));
+        .is_some_and(|(resp, _, _)| matches!(resp, xcr_p2p::NodeRpcResponse::Error(_)));
     let opened_ok = ledger.accounts.contains_key(&address);
     if !bad_is_error || !opened_ok || opened.is_none() {
         return Err("node.account_ops opened a Pocket for a signature of a different limit, or refused the owner's own".to_owned());
@@ -110,7 +110,7 @@ fn node_lines() -> Result<Vec<String>, String> {
 
     let swaps = crate::contracts::execute_contract_rpc_at(
         &chain,
-        &xcr_net_link::NodeRpcRequest::GetSwapOffers,
+        &xcr_p2p::NodeRpcRequest::GetSwapOffers,
         &mut ledger,
         &mut BTreeMap::new(),
         &mut fees,
@@ -120,7 +120,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.contracts: {e}"))?;
     let junk = crate::contracts::execute_contract_rpc_at(
         &chain,
-        &xcr_net_link::NodeRpcRequest::PostSwapOffer {
+        &xcr_p2p::NodeRpcRequest::PostSwapOffer {
             offer_bytes: vec![0],
         },
         &mut ledger,
@@ -131,23 +131,23 @@ fn node_lines() -> Result<Vec<String>, String> {
     );
     let junk_refused = match &junk {
         Err(_) => true,
-        Ok((xcr_net_link::NodeRpcResponse::Error(_), _)) => true,
+        Ok((xcr_p2p::NodeRpcResponse::Error(_), _)) => true,
         Ok((
-            xcr_net_link::NodeRpcResponse::ContractReceipt {
+            xcr_p2p::NodeRpcResponse::ContractReceipt {
                 accepted: false, ..
             },
             _,
         )) => true,
         Ok(_) => false,
     };
-    if !matches!(swaps.0, xcr_net_link::NodeRpcResponse::SwapOfferList { .. }) || !junk_refused {
+    if !matches!(swaps.0, xcr_p2p::NodeRpcResponse::SwapOfferList { .. }) || !junk_refused {
         return Err(format!("node.contracts list={:?} junk={junk:?}", swaps.0));
     }
     lines.push("node.contracts offer_list_accepted junk_offer_refused".to_owned());
 
     let polls = crate::exchange::execute_exchange_rpc_at(
         &chain,
-        &xcr_net_link::NodeRpcRequest::GetPollSummary,
+        &xcr_p2p::NodeRpcRequest::GetPollSummary,
         &mut ledger,
         &mut fees,
         &rules,
@@ -156,7 +156,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.exchange_and_polls: {e}"))?;
     let cancel = crate::exchange::execute_exchange_rpc_at(
         &chain,
-        &xcr_net_link::NodeRpcRequest::CancelOrder {
+        &xcr_p2p::NodeRpcRequest::CancelOrder {
             order_id: Hash32::ZERO,
             maker: address,
             maker_pubkey: Keypair::from_seed(
@@ -174,13 +174,13 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.exchange_and_polls: {e}"))?;
     let cancel_refused = matches!(
         cancel.0,
-        xcr_net_link::NodeRpcResponse::Error(_)
-            | xcr_net_link::NodeRpcResponse::ContractReceipt {
+        xcr_p2p::NodeRpcResponse::Error(_)
+            | xcr_p2p::NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
             }
     );
-    if matches!(polls.0, xcr_net_link::NodeRpcResponse::Error(_)) || !cancel_refused {
+    if matches!(polls.0, xcr_p2p::NodeRpcResponse::Error(_)) || !cancel_refused {
         return Err(format!(
             "node.exchange_and_polls summary={:?} cancel={:?}",
             polls.0, cancel.0
@@ -226,7 +226,7 @@ fn node_lines() -> Result<Vec<String>, String> {
 
     let notes = crate::pq_pool::execute_pq_pool_rpc_full(
         &chain,
-        &xcr_net_link::NodeRpcRequest::GetPqPoolNotes { start_index: 0 },
+        &xcr_p2p::NodeRpcRequest::GetPqPoolNotes { start_index: 0 },
         &mut ledger,
         &mut BTreeMap::new(),
         None,
@@ -236,7 +236,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.pq_pool: {e}"))?;
     let bad_tx = crate::pq_pool::execute_pq_pool_rpc_full(
         &chain,
-        &xcr_net_link::NodeRpcRequest::PqPoolTransact { tx_bytes: vec![0] },
+        &xcr_p2p::NodeRpcRequest::PqPoolTransact { tx_bytes: vec![0] },
         &mut ledger,
         &mut BTreeMap::new(),
         None,
@@ -245,13 +245,13 @@ fn node_lines() -> Result<Vec<String>, String> {
     );
     let notes_ok = matches!(
         notes,
-        Some((ref resp, _, _)) if !matches!(resp, xcr_net_link::NodeRpcResponse::Error(_))
+        Some((ref resp, _, _)) if !matches!(resp, xcr_p2p::NodeRpcResponse::Error(_))
     );
     let bad_refused = match &bad_tx {
         Err(_) => true,
         Ok(Some((
-            xcr_net_link::NodeRpcResponse::Error(_)
-            | xcr_net_link::NodeRpcResponse::ContractReceipt {
+            xcr_p2p::NodeRpcResponse::Error(_)
+            | xcr_p2p::NodeRpcResponse::ContractReceipt {
                 accepted: false, ..
             },
             _,
@@ -266,7 +266,7 @@ fn node_lines() -> Result<Vec<String>, String> {
 
     let prices = crate::execute_pools_rpc_at(
         &chain,
-        &xcr_net_link::NodeRpcRequest::GetPoolsAndPrices,
+        &xcr_p2p::NodeRpcRequest::GetPoolsAndPrices,
         &mut ledger,
         &mut fees,
         &rules,
@@ -275,7 +275,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.pools_and_onboarding: {e}"))?;
     let unsigned_price = crate::execute_pools_rpc_at(
         &chain,
-        &xcr_net_link::NodeRpcRequest::SubmitPriceReport {
+        &xcr_p2p::NodeRpcRequest::SubmitPriceReport {
             tx_id: Hash32::ZERO,
             reporter: address,
             reporter_pubkey: Keypair::from_seed(
@@ -296,13 +296,13 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.pools_and_onboarding: {e}"))?;
     let price_refused = matches!(
         unsigned_price.0,
-        xcr_net_link::NodeRpcResponse::Error(_)
-            | xcr_net_link::NodeRpcResponse::ContractReceipt {
+        xcr_p2p::NodeRpcResponse::Error(_)
+            | xcr_p2p::NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
             }
     );
-    if matches!(prices.0, xcr_net_link::NodeRpcResponse::Error(_)) || !price_refused {
+    if matches!(prices.0, xcr_p2p::NodeRpcResponse::Error(_)) || !price_refused {
         return Err(format!(
             "node.pools_and_onboarding prices={:?} report={:?}",
             prices.0, unsigned_price.0
@@ -313,7 +313,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     let status = crate::cosigner_cancel::copilot_status_reply(&ledger, &address, &rules, 0);
     if !matches!(
         status,
-        xcr_net_link::NodeRpcResponse::CopilotStatus { in_force: None, .. }
+        xcr_p2p::NodeRpcResponse::CopilotStatus { in_force: None, .. }
     ) {
         return Err("node.cancel_copilot reported a co-pilot that was never registered".to_owned());
     }
@@ -323,7 +323,7 @@ fn node_lines() -> Result<Vec<String>, String> {
         .map_err(|e| format!("node.cancellable_sends: {e}"))?;
     let unsigned = crate::cancellable_sends::execute_cancellable_send_rpc(
         &chain,
-        &xcr_net_link::NodeRpcRequest::CancelCancellableSend {
+        &xcr_p2p::NodeRpcRequest::CancelCancellableSend {
             send_id: Hash32::ZERO,
             sender: address,
             sender_pubkey: Keypair::from_seed(
@@ -341,8 +341,8 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.cancellable_sends: {e}"))?;
     let unsigned_refused = matches!(
         unsigned.0,
-        xcr_net_link::NodeRpcResponse::Error(_)
-            | xcr_net_link::NodeRpcResponse::ContractReceipt {
+        xcr_p2p::NodeRpcResponse::Error(_)
+            | xcr_p2p::NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
             }
@@ -355,8 +355,8 @@ fn node_lines() -> Result<Vec<String>, String> {
     }
     lines.push("node.cancellable_sends none_due unsigned_cancel_refused".to_owned());
 
-    let vault_read = xcr_net_link::NodeRpcRequest::GetVaultState { owner: address };
-    let not_vault = xcr_net_link::NodeRpcRequest::GetStatus;
+    let vault_read = xcr_p2p::NodeRpcRequest::GetVaultState { owner: address };
+    let not_vault = xcr_p2p::NodeRpcRequest::GetStatus;
     if !crate::vault::is_vault_read_rpc(&vault_read)
         || crate::vault::is_vault_read_rpc(&not_vault)
         || crate::inheritance::is_legacy_read_rpc(&not_vault)

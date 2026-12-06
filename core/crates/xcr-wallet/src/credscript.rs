@@ -39,7 +39,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{
     CredScript, CredWitnessItem, encode_witness_stack, script_vault_spend_digest,
     sign_script_vault_lock,

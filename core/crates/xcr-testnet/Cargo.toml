@@ -12,7 +12,7 @@ xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50d
 xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
-xcr-net-link = { path = "../xcr-net-link" }
+xcr-p2p = { path = "../xcr-p2p" }
 xcr-wallet = { path = "../xcr-wallet" }
 
 

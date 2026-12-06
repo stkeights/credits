@@ -43,7 +43,7 @@
 //!
 //! 1. **A payment vote binds the seal vote.** While a validator has voted for a payment that
 //!    it has not yet seen applied, it votes for no seal that reserves the payer's Account at or
-//!    before that payment's number ([`xcr_net_link::SealReserves`]). The payment may be certified
+//!    before that payment's number ([`xcr_p2p::SealReserves`]). The payment may be certified
 //!    without this validator ever hearing so; a seal that ran operations on the Account first
 //!    could leave the certified payment with nothing to take.
 //! 2. **A seal vote binds payment votes.** Once a validator has voted for a seal, it votes for
@@ -323,7 +323,7 @@ impl ReserveCheck {
 
 /// Compares what `reserves` says a seal's operations start from with what `ledger` holds.
 pub(crate) fn check_reserves(
-    reserves: &xcr_net_link::SealReserves,
+    reserves: &xcr_p2p::SealReserves,
     ledger: &PersistentLedger,
 ) -> ReserveCheck {
     let mut check = ReserveCheck::default();
@@ -464,7 +464,7 @@ impl NodeState {
     /// it has voted for a payment from it that may still be certified (rule 1).
     pub(super) fn reserve_blocked_by_payment(
         &self,
-        reserves: &xcr_net_link::SealReserves,
+        reserves: &xcr_p2p::SealReserves,
     ) -> Option<(Address, u64)> {
         reserves
             .account_nonce_pins
@@ -610,7 +610,7 @@ impl NodeState {
             .collect();
         for outputs in check
             .stealth_behind
-            .chunks(xcr_net_link::p2p::MAX_REQUESTED_STEALTH_FUNDING)
+            .chunks(xcr_p2p::p2p::MAX_REQUESTED_STEALTH_FUNDING)
         {
             requests.push(P2pMessage::RequestStealthFunding {
                 one_time_addresses: outputs.to_vec(),

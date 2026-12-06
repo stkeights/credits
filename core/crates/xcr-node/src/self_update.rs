@@ -32,11 +32,11 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The swarm, the executable swap, and the rollback are `xcr-node-update-daemon`. What stays
+//! The swarm, the executable swap, and the rollback are `xcr-self-update`. What stays
 //! here is the check that this binary still matches its pins, because that check names every
 //! handler compiled into it.
 
-pub use xcr_node_update_daemon::*;
+pub use xcr_self_update::*;
 
 mod component_probes;
 mod release_suite;

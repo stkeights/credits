@@ -195,7 +195,7 @@ impl Economy {
         // The seal compares supply before the epoch with the floor: everything issued less
         // everything burned, against `supply_floor_bps` of everything issued.
         let floor = self.minted * self.supply_floor_bps as u128 / 10_000;
-        let split = FeeSplit::compute_with_supply_guard(
+        let split = FeeSplit::compute_with_legacy_supply_floor(
             Amount::from_bits(fee_bits),
             Amount::from_bits(self.supply_bits().min(u64::MAX as u128) as u64),
             Amount::from_bits(floor.min(u64::MAX as u128) as u64),
@@ -211,7 +211,7 @@ impl Economy {
         }
         let emission = EpochShareDag::phase1_epoch_emission(EpochId(self.epoch)).bits();
         self.pool.deposit(split.endurance_deposit);
-        let drip = self.pool.drip_for_epoch().bits();
+        let drip = self.pool.release_for_epoch().bits();
         let paid = emission
             .checked_add(split.worker_reward.bits())
             .and_then(|p| p.checked_add(drip))

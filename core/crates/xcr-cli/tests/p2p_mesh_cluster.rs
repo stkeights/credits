@@ -66,7 +66,7 @@ use xcr_cli::{
     cli_burn_with_receipt, cli_get_balance, cli_get_status, cli_init_wallet,
     cli_send_bulletproof_payment, cli_shutdown_daemon, cli_verify_light_balance,
 };
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 
 /// A real stealth address for a test merchant. Sends to arbitrary text are rejected now, so
 /// tests pay an address someone could actually spend from.
@@ -700,9 +700,9 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
 
     // Validators' lifetime reward tallies reached the late joiner too. It applies the epochs
     // settled after it joined from gossip, so it only has the earlier ones if sync carried them.
-    let p1 = xcr_storage::PersistentLedger::open(p1_dir.join("credit.wal")).unwrap();
+    let p1 = xcr_wal_store::PersistentLedger::open(p1_dir.join("credit.wal")).unwrap();
     let p4 =
-        xcr_storage::PersistentLedger::open(base_dir.join("peer4").join("credit.wal")).unwrap();
+        xcr_wal_store::PersistentLedger::open(base_dir.join("peer4").join("credit.wal")).unwrap();
     assert!(
         !p4.miner_balances.is_empty(),
         "late joiner has no miner reward tallies"

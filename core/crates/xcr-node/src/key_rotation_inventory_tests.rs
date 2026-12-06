@@ -173,19 +173,20 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Locates `xcr-immutable/crates` either from a sibling checkout (when `.cargo/local-patch.toml`
-/// is active) or from Cargo's `$CARGO_HOME/git/checkouts/xcr-immutable-*` cache matching `Cargo.lock`.
+/// Locates `xcr-protocol/crates` (or legacy `xcr-immutable/crates`) from Cargo's
+/// `$CARGO_HOME/git/checkouts` cache matching `Cargo.lock`, or from a sibling checkout.
 pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
-    let sibling = core_root.join("../xcr-immutable/crates");
-    if sibling.is_dir() {
-        return sibling;
-    }
     let lock_sha = fs::read_to_string(core_root.join("Cargo.lock"))
         .ok()
         .and_then(|lock| {
             lock.lines().find_map(|l| {
-                let s =
-                    l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-immutable.git")?;
+                let s = l
+                    .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                    .or_else(|| {
+                        l.strip_prefix(
+                            "source = \"git+https://github.com/xcr-org/xcr-immutable.git",
+                        )
+                    })?;
                 let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;
                 Some(sha.to_owned())
             })
@@ -202,10 +203,9 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
             && let Ok(repos) = fs::read_dir(home.join("git").join("checkouts"))
         {
             for repo in repos.flatten() {
-                if !repo
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("xcr-immutable-")
+                let repo_name = repo.file_name();
+                let repo_str = repo_name.to_string_lossy();
+                if !repo_str.starts_with("xcr-protocol-") && !repo_str.starts_with("xcr-immutable-")
                 {
                     continue;
                 }
@@ -225,7 +225,13 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
             }
         }
     }
-    sibling
+    for dir_name in ["../xcr-protocol/crates", "../xcr-immutable/crates"] {
+        let sibling = core_root.join(dir_name);
+        if sibling.is_dir() {
+            return sibling;
+        }
+    }
+    core_root.join("../xcr-protocol/crates")
 }
 
 /// The non-test lines of every scanned source: `(file under crates/, line number, line)`. An
@@ -241,7 +247,7 @@ fn node_source_lines() -> Vec<(String, usize, String)> {
         ),
         ("xcr-node/src", crates.join("xcr-node/src")),
         ("xcr-state/src", rules.join("ledger/xcr-state/src")),
-        ("xcr-storage/src", crates.join("xcr-storage/src")),
+        ("xcr-wal-store/src", crates.join("xcr-wal-store/src")),
     ];
     let mut lines = Vec::new();
     for (label, dir) in roots {

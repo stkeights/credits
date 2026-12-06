@@ -50,7 +50,7 @@ pub(super) fn stealth_output_page(
     announcements: &BTreeMap<Address, StealthAnnouncement>,
     memos: &BTreeMap<Address, Vec<u8>>,
     after: Option<Address>,
-) -> Vec<xcr_net_link::StealthOutputRecordV2> {
+) -> Vec<xcr_p2p::StealthOutputRecordV2> {
     let empty_extra = StealthExtraCandidates::new();
     stealth_output_page_with_candidates(ledger, announcements, &empty_extra, memos, after)
 }
@@ -63,10 +63,10 @@ pub(super) fn stealth_output_page_with_candidates(
     extra_candidates: &StealthExtraCandidates,
     memos: &BTreeMap<Address, Vec<u8>>,
     after: Option<Address>,
-) -> Vec<xcr_net_link::StealthOutputRecordV2> {
+) -> Vec<xcr_p2p::StealthOutputRecordV2> {
     use std::ops::Bound;
     let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-    let mut out = Vec::with_capacity(xcr_net_link::STEALTH_OUTPUTS_PER_PAGE);
+    let mut out = Vec::with_capacity(xcr_p2p::STEALTH_OUTPUTS_PER_PAGE);
     for (&addr, &amt) in ledger.stealth_utxos.range((from, Bound::Unbounded)) {
         if amt.is_zero() {
             continue;
@@ -76,7 +76,7 @@ pub(super) fn stealth_output_page_with_candidates(
         };
         let extras = extra_candidates.get(&addr).map_or(&[][..], Vec::as_slice);
         let needed = 1 + extras.len().min(MAX_STEALTH_CANDIDATES_PER_UTXO - 1);
-        if !out.is_empty() && out.len() + needed > xcr_net_link::STEALTH_OUTPUTS_PER_PAGE {
+        if !out.is_empty() && out.len() + needed > xcr_p2p::STEALTH_OUTPUTS_PER_PAGE {
             break;
         }
         let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
@@ -86,7 +86,7 @@ pub(super) fn stealth_output_page_with_candidates(
         {
             out.push((addr, amt, *ex_eph, *ex_vt, ex_memo.clone(), ex_ct.clone()));
         }
-        if out.len() >= xcr_net_link::STEALTH_OUTPUTS_PER_PAGE {
+        if out.len() >= xcr_p2p::STEALTH_OUTPUTS_PER_PAGE {
             break;
         }
     }
@@ -126,7 +126,7 @@ pub(super) fn load_stealth_announcements_with_extras(
         eph.copy_from_slice(&rec[32..64]);
         let vt = rec[64];
         let ct = rec[65..].to_vec();
-        if !xcr_node_ledger::is_valid_stealth_announcement(&eph, &ct) {
+        if !xcr_ledger_executor::is_valid_stealth_announcement(&eph, &ct) {
             continue;
         }
         let addr = Address::from_bytes(addr_bytes);
@@ -228,7 +228,7 @@ pub(crate) fn accept_stealth_address_ordered(
 /// Flushes pending writes on `stealth_outputs_v2.bin`, `stealth_memos.bin`, and
 /// `stealth_directory.bin` once per batch interval instead of per packet (`NODE-03`, `NODE-17`).
 pub(super) fn sync_stealth_files(data_dir: &Path) {
-    xcr_node_ledger::sync_stealth_announcements_file(data_dir);
+    xcr_ledger_executor::sync_stealth_announcements_file(data_dir);
     for name in [STEALTH_DIRECTORY_FILE, "stealth_memos.bin"] {
         if let Ok(f) = fs::OpenOptions::new().write(true).open(data_dir.join(name)) {
             let _ = f.sync_data();

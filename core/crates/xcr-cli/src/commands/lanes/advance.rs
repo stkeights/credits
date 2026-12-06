@@ -34,7 +34,7 @@
 //! `xcr-cli lane-advance`.
 
 use xcr_cli::cli_lane_advance;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 
 use crate::{CliOpts, fail};
 

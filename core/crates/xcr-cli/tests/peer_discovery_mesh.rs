@@ -49,8 +49,8 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 
 const ENV_PEER_DATADIR: &str = "XCR_TEST_PEER_DISCOVERY_DATADIR";
 const ENV_PEER_SEEDS: &str = "XCR_TEST_PEER_DISCOVERY_SEEDS";

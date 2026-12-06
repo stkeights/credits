@@ -36,7 +36,7 @@
 
 use xcr_cli::{cli_check_cancel, cli_check_cash, cli_check_issue, cli_check_status};
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::{CliOpts, fail};

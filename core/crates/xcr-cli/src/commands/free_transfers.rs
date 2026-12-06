@@ -35,7 +35,7 @@
 //! Zero-fee daily transfer command (`pay-free`).
 
 use xcr_cli::cli_free_transfer;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::commands::deposit_filter::explain_deposit_filter_refusal;

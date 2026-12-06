@@ -45,8 +45,8 @@ use xcr_ponc::{
 use xcr_sdk::{
     encode_century_rs_codeword, format_century_backup_plate, hex_encode, recover_century_backup,
 };
-use xcr_storage::{RadixMerkleSet, smt_branch_hash, smt_leaf_hash};
 use xcr_types::{Address, Amount, EpochId, FeeSplit, Hash32, StateCommitment};
+use xcr_wal_store::{RadixMerkleSet, smt_branch_hash, smt_leaf_hash};
 
 const CANONICAL_SEED_32: [u8; 32] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,

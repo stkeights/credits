@@ -287,7 +287,7 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
         DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_vault_owner, vault_deposit_digest,
         vault_queue_withdrawal_digest,
     };
-    use xcr_net_link::{LegacySetPolicyWire, VaultDepositWire, VaultQueueWire};
+    use xcr_p2p::{LegacySetPolicyWire, VaultDepositWire, VaultQueueWire};
 
     let chain = crate::test_chain();
     let (mut l, dir) = world(name, 0);

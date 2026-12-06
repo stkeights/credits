@@ -52,7 +52,7 @@ impl NodeState {
                 .cfg
                 .seed_peers
                 .iter()
-                .any(|&s| xcr_net_link::canonical_peer_addr(s) == *sock)
+                .any(|&s| xcr_p2p::canonical_peer_addr(s) == *sock)
     }
 
     /// Admits an authenticated `EstablishedPeer` into `self.sessions` under strict total
@@ -64,7 +64,7 @@ impl NodeState {
         src: SocketAddr,
         peer: EstablishedPeer,
     ) -> bool {
-        let src = xcr_net_link::canonical_peer_addr(src);
+        let src = xcr_p2p::canonical_peer_addr(src);
         let protected = self.is_protected_session_peer(&src, &peer.address);
         let session_secret = *peer.cipher.session_id.as_bytes();
 
@@ -144,11 +144,11 @@ impl NodeState {
             if let Some(ref lan) = self.lan_beacon {
                 let _ = lan.send_beacon();
                 for desc in lan.poll_discovered_peers() {
-                    let addr = xcr_net_link::canonical_peer_addr(desc.socket_addr);
+                    let addr = xcr_p2p::canonical_peer_addr(desc.socket_addr);
                     if desc.address != self.local_address
                         && addr != self.actual_bind
                         && addr.port() != 0
-                        && xcr_net_link::is_lan_or_loopback_ip(addr.ip())
+                        && xcr_p2p::is_lan_or_loopback_ip(addr.ip())
                         && self.known_targets.len() < MAX_KNOWN_TARGETS
                     {
                         self.known_targets.insert(addr);
@@ -499,7 +499,7 @@ impl NodeState {
                     // passed on to others) only once it says `Hello` itself.
                     if self.known_targets.len() < MAX_KNOWN_TARGETS {
                         self.known_targets
-                            .insert(xcr_net_link::canonical_peer_addr(peer_desc.socket_addr));
+                            .insert(xcr_p2p::canonical_peer_addr(peer_desc.socket_addr));
                     }
                 }
             }
@@ -550,12 +550,11 @@ impl NodeState {
         let P2pMessage::HolePunchRendezvous { peer } = msg else {
             unreachable!("dispatched by message type")
         };
-        let addr = xcr_net_link::canonical_peer_addr(peer.socket_addr);
+        let addr = xcr_p2p::canonical_peer_addr(peer.socket_addr);
         // `NODE-07`: Never insert unverified `PeerDescriptor`s into `self.dht` (only `on_hello`
         // after mutual PQ handshake may do so!), require a routable public IP when introduced by
         // a public peer, and enforce `MAX_KNOWN_TARGETS`.
-        let allowed_family =
-            !xcr_net_link::is_public_ip(&src.ip()) || xcr_net_link::is_public_ip(&addr.ip());
+        let allowed_family = !xcr_p2p::is_public_ip(&src.ip()) || xcr_p2p::is_public_ip(&addr.ip());
         if peer.address != self.local_address
             && addr != self.actual_bind
             && self.endpoint.can_dial(&addr)

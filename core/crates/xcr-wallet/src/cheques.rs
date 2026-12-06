@@ -39,7 +39,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{DigitalCheque, sign_check_cancel, sign_check_cash};
 use xcr_types::{Amount, Hash32};
 

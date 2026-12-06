@@ -38,8 +38,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use xcr_storage::WalRecord;
 use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_wal_store::WalRecord;
 
 use super::state_sync_client::parse_synced_contracts;
 

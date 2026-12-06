@@ -55,7 +55,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
 use xcr_sdk::hex_encode;
 use xcr_sdk::{

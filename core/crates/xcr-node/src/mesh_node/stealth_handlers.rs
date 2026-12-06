@@ -74,7 +74,7 @@ impl NodeState {
         encrypted_memo: &[u8],
         kem_ciphertext: &[u8],
     ) -> bool {
-        if !xcr_node_ledger::is_valid_stealth_announcement(&ephemeral_pub, kem_ciphertext)
+        if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, kem_ciphertext)
             || encrypted_memo.len() > 80
         {
             return false;
@@ -119,7 +119,7 @@ impl NodeState {
                     .insert(one_time_address, encrypted_memo.to_vec());
             }
         }
-        xcr_node_ledger::append_stealth_announcement_nosync(
+        xcr_ledger_executor::append_stealth_announcement_nosync(
             &self.cfg.data_dir,
             &one_time_address,
             &ephemeral_pub,
@@ -214,7 +214,7 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if !xcr_node_ledger::is_valid_stealth_announcement(&ephemeral_pub, &kem_ciphertext) {
+        if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, &kem_ciphertext) {
             return Ok(Flow::Continue);
         }
         if self.is_funded_or_inflight_stealth(&one_time_address) {
@@ -267,7 +267,7 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if !xcr_node_ledger::is_valid_stealth_announcement(&ephemeral_pub, &kem_ciphertext)
+        if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, &kem_ciphertext)
             || encrypted_memo.len() > 80
         {
             return Ok(Flow::Continue);

@@ -46,8 +46,8 @@ use xcr_cli::WalletFile;
 use xcr_cli::family::{FamilyAction, FamilyView};
 use xcr_cli::payments::{KeyStatus, PaymentsCtx};
 use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_FAMILY_DAEMON_DATADIR";

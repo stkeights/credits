@@ -41,7 +41,7 @@ use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, PollWireRecord};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PollWireRecord};
 use xcr_sdk::{sign_poll_create, sign_poll_delegate, sign_poll_vote};
 use xcr_types::Hash32;
 

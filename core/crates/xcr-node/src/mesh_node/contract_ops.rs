@@ -44,7 +44,7 @@
 //! the seal carries. The seal is certified by the committee, so there is one list and one time.
 //!
 //! A node asked for an operation first checks whether it would change anything as the ledger
-//! stands ([`xcr_storage::PersistentLedger::preflight`]). One that would not (a bad signature,
+//! stands ([`xcr_wal_store::PersistentLedger::preflight`]). One that would not (a bad signature,
 //! an expired lock, a repeat of something already done) is answered at once and goes no
 //! further, so it cannot take up room in a seal.
 //!
@@ -52,7 +52,7 @@
 //! committee has voted for it, and nodes apply it when they hear so. An operation that takes
 //! money from an Account therefore has to run on the same balance everywhere, whichever of that
 //! Account's payments a node has heard of. So a seal names the Accounts its operations spend
-//! from, each with the number of payments it has made ([`xcr_net_link::SealReserves`]); a node runs
+//! from, each with the number of payments it has made ([`xcr_p2p::SealReserves`]); a node runs
 //! the seal's operations only once those Accounts stand at exactly those numbers, and an
 //! operation may take money from no other Account. `payment_guards` holds the voting rules that
 //! stop a payment and a seal from both taking the same money.
@@ -513,7 +513,7 @@ impl ContractOps {
         if *epoch_seed != Hash32::ZERO && out.len() > safety_prefix_len {
             let commercial_end = out
                 .len()
-                .min(safety_prefix_len.saturating_add(xcr_net_link::p2p::MAX_SEAL_OPS));
+                .min(safety_prefix_len.saturating_add(xcr_p2p::p2p::MAX_SEAL_OPS));
             let mut trades_by_asset: BTreeMap<Hash32, Vec<(usize, Hash32)>> = BTreeMap::new();
             for (offset, &op_id) in out[safety_prefix_len..commercial_end].iter().enumerate() {
                 if let Some(op) = self.held.get(&op_id)
@@ -595,8 +595,8 @@ struct ReservesInProgress {
 }
 
 impl ReservesInProgress {
-    fn finish(self) -> xcr_net_link::SealReserves {
-        xcr_net_link::SealReserves {
+    fn finish(self) -> xcr_p2p::SealReserves {
+        xcr_p2p::SealReserves {
             account_nonce_pins: self.accounts.into_iter().collect(),
             stealth: self.stealth.into_iter().collect(),
             pool: None,
@@ -774,11 +774,11 @@ impl NodeState {
         let mut spenders = self.ledger.end_spend_guard();
         spenders.extend(explicit);
         match outcome {
-            Err(e) if xcr_storage::is_preflight_stop(&e) => Ok(OpCheck::WouldRun { spenders }),
+            Err(e) if xcr_wal_store::is_preflight_stop(&e) => Ok(OpCheck::WouldRun { spenders }),
             Err(e)
-                if xcr_storage::over_daily_limit(&e).is_some()
-                    || xcr_storage::free_transfer_off_seal_day(&e).is_some()
-                    || xcr_storage::unknown_account(&e).is_some() =>
+                if xcr_wal_store::over_daily_limit(&e).is_some()
+                    || xcr_wal_store::free_transfer_off_seal_day(&e).is_some()
+                    || xcr_wal_store::unknown_account(&e).is_some() =>
             {
                 Ok(OpCheck::Answer(NodeRpcResponse::Error(format!(
                     "this operation cannot run: {e}"
@@ -795,7 +795,7 @@ impl NodeState {
     /// The operations this node would put in a seal now, with the Accounts and stealth outputs
     /// the seal reserves for them.
     #[allow(dead_code)]
-    pub(super) fn choose_seal_ops(&mut self) -> (Vec<Hash32>, xcr_net_link::SealReserves) {
+    pub(super) fn choose_seal_ops(&mut self) -> (Vec<Hash32>, xcr_p2p::SealReserves) {
         let now_unix = self.next_seal_time_estimate();
         self.choose_seal_ops_at(now_unix)
     }
@@ -804,12 +804,12 @@ impl NodeState {
     pub(super) fn choose_seal_ops_at(
         &mut self,
         seal_time_unix: u64,
-    ) -> (Vec<Hash32>, xcr_net_link::SealReserves) {
+    ) -> (Vec<Hash32>, xcr_p2p::SealReserves) {
         let mut ops = Vec::new();
         let mut reserves = ReservesInProgress::default();
         let epoch_seed = self.active_epoch_seed;
         for id in self.contract_ops.eligible_in_order_for_epoch(&epoch_seed) {
-            if ops.len() >= xcr_net_link::p2p::MAX_SEAL_OPS {
+            if ops.len() >= xcr_p2p::p2p::MAX_SEAL_OPS {
                 break;
             }
             let Some((encoded_len, req)) = self
@@ -845,12 +845,12 @@ impl NodeState {
     pub(super) fn verify_canonical_seal_reserves(
         &mut self,
         ops: &[Hash32],
-        reserves: &xcr_net_link::SealReserves,
+        reserves: &xcr_p2p::SealReserves,
         seal_time_unix: u64,
     ) -> bool {
-        if ops.len() > xcr_net_link::p2p::MAX_SEAL_OPS
-            || reserves.account_nonce_pins.len() > xcr_net_link::p2p::MAX_SEAL_RESERVED_ACCOUNTS
-            || reserves.stealth.len() > xcr_net_link::p2p::MAX_SEAL_RESERVED_STEALTH
+        if ops.len() > xcr_p2p::p2p::MAX_SEAL_OPS
+            || reserves.account_nonce_pins.len() > xcr_p2p::p2p::MAX_SEAL_RESERVED_ACCOUNTS
+            || reserves.stealth.len() > xcr_p2p::p2p::MAX_SEAL_RESERVED_STEALTH
         {
             return false;
         }
@@ -937,7 +937,7 @@ impl NodeState {
             if reserves.accounts.contains_key(&owner) {
                 continue;
             }
-            if reserves.accounts.len() >= xcr_net_link::p2p::MAX_SEAL_RESERVED_ACCOUNTS {
+            if reserves.accounts.len() >= xcr_p2p::p2p::MAX_SEAL_RESERVED_ACCOUNTS {
                 break;
             }
             let Some(payments_made) = self.ledger.accounts.get(&owner).map(|p| p.state.nonce)
@@ -976,7 +976,7 @@ impl NodeState {
             .iter()
             .filter(|(account, _)| !reserves.accounts.contains_key(account))
             .count();
-        if reserves.accounts.len() + new_accounts > xcr_net_link::p2p::MAX_SEAL_RESERVED_ACCOUNTS {
+        if reserves.accounts.len() + new_accounts > xcr_p2p::p2p::MAX_SEAL_RESERVED_ACCOUNTS {
             return false;
         }
         if let NodeRpcRequest::ClaimStealthUtxo {
@@ -992,7 +992,7 @@ impl NodeState {
             // Each output is claimed once in a seal, for the amount it holds here.
             if amount.is_zero()
                 || reserves.stealth.contains_key(one_time_address)
-                || reserves.stealth.len() >= xcr_net_link::p2p::MAX_SEAL_RESERVED_STEALTH
+                || reserves.stealth.len() >= xcr_p2p::p2p::MAX_SEAL_RESERVED_STEALTH
             {
                 return false;
             }
@@ -1011,7 +1011,7 @@ impl NodeState {
         req: &NodeRpcRequest,
     ) -> io::Result<Flow> {
         let encoded = req.encode();
-        let id = xcr_net_link::contract_op_id(&encoded);
+        let id = xcr_p2p::contract_op_id(&encoded);
         if !self
             .contract_ops
             .held
@@ -1084,7 +1084,7 @@ impl NodeState {
         if self.standby_locked {
             return Ok(Flow::Continue);
         }
-        let id = xcr_net_link::contract_op_id(&encoded_rpc);
+        let id = xcr_p2p::contract_op_id(&encoded_rpc);
         if self.contract_ops.held.contains_key(&id) {
             return Ok(Flow::Continue);
         }
@@ -1183,7 +1183,7 @@ impl NodeState {
         epoch: EpochId,
         time_unix: u64,
         ops: &[Hash32],
-        reserves: &xcr_net_link::SealReserves,
+        reserves: &xcr_p2p::SealReserves,
     ) -> io::Result<()> {
         // A release in its shadow run replays this log and states the ledger at this same point,
         // just before the seal opens; the two must agree (docs/UPGRADES.md §12).
@@ -1302,7 +1302,7 @@ impl NodeState {
                     self.stealth_memos.remove(one_time_address);
                 }
                 for (addr, (eph, vt, kem_ct)) in new_anns {
-                    xcr_node_ledger::append_stealth_announcement_nosync(
+                    xcr_ledger_executor::append_stealth_announcement_nosync(
                         &self.cfg.data_dir,
                         &addr,
                         &eph,
@@ -1325,15 +1325,15 @@ impl NodeState {
                 }
                 Ok(receipt)
             }
-            Err(e) if xcr_storage::undeclared_debit(&e).is_some() => Ok(NodeRpcResponse::Error(
+            Err(e) if xcr_wal_store::undeclared_debit(&e).is_some() => Ok(NodeRpcResponse::Error(
                 "this operation was not run: it spends from a Pocket its seal had not set \
                  aside for it. Send it again"
                     .to_owned(),
             )),
             Err(e)
-                if xcr_storage::unknown_account(&e).is_some()
-                    || xcr_storage::over_daily_limit(&e).is_some()
-                    || xcr_storage::free_transfer_off_seal_day(&e).is_some() =>
+                if xcr_wal_store::unknown_account(&e).is_some()
+                    || xcr_wal_store::over_daily_limit(&e).is_some()
+                    || xcr_wal_store::free_transfer_off_seal_day(&e).is_some() =>
             {
                 Ok(NodeRpcResponse::Error(format!(
                     "this operation was not run: {e}"
@@ -1547,7 +1547,7 @@ mod tests {
             preimage: [0xaa; 32],
         }
         .encode();
-        let vault_cancel = NodeRpcRequest::VaultEmergencyCancel(xcr_net_link::VaultCancelWire {
+        let vault_cancel = NodeRpcRequest::VaultEmergencyCancel(xcr_p2p::VaultCancelWire {
             tx_id: id(2),
             owner: Address::from_bytes([9; 32]),
             withdrawal_id: 7,

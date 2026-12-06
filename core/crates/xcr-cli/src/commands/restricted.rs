@@ -40,7 +40,7 @@ use xcr_cli::{
     parse_restricted_key_role,
 };
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::{KEY_ROLE_TRADE_ONLY, TradeKeyBand};
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 

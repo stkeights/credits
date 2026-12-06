@@ -35,7 +35,7 @@
 //! Presigned-transfer commands.
 
 use xcr_cli::{cli_presigned_broadcast, cli_presigned_prepare, cli_presigned_prepare_not_before};
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::{CliOpts, fail};

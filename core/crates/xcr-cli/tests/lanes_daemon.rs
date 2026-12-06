@@ -48,8 +48,8 @@ use xcr_cli::{
     cli_get_balance, cli_init_wallet, cli_lane_advance, cli_presigned_broadcast,
     cli_presigned_prepare_not_before, cli_presigned_sign_offline, cli_shutdown_daemon,
 };
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_node::run_node_daemon;
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{PresignedTransferV2, SubscriptionTerms, presign_subscription_schedule};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
@@ -207,7 +207,7 @@ fn line_after<'a>(output: &'a str, label: &str) -> &'a str {
 
 /// The next sequence number the node holds for `owner`'s lane.
 fn lane_seq(owner: Address, lane_id: u32, node: SocketAddr) -> u64 {
-    match xcr_net_link::rpc_call(
+    match xcr_p2p::rpc_call(
         node,
         &NodeRpcRequest::GetDeedsAndEndorsements {
             owner_or_subject: Some(owner),

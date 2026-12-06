@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_crypto::StealthMetaAddress;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{
     format_xcr_handle, normalize_xcr_handle, sign_handle_register, sign_handle_release,
     sign_handle_transfer,

@@ -47,7 +47,7 @@ use crate::pq_wallet::{
 };
 use crate::{cli_resolve_account_address, cli_sidecar_path, resolve_recipient_destination};
 use xcr_crypto::{StealthMetaAddress, os_random_16, os_random_32};
-use xcr_net_link::{
+use xcr_p2p::{
     FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
     LegacyStatusQueryWire, NodeRpcRequest, NodeRpcResponse, ProofOfLifeWire,
 };

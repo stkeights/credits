@@ -131,7 +131,7 @@ pub fn run_mesh_peer_with_reward_pubkey(
     let mut known_targets: BTreeSet<SocketAddr> = cfg
         .seed_peers
         .iter()
-        .map(|&a| xcr_net_link::canonical_peer_addr(a))
+        .map(|&a| xcr_p2p::canonical_peer_addr(a))
         .collect();
     // Peers from last time come first in importance: with them, the seed list isn't needed.
     known_targets.extend(load_saved_peers(&cfg.data_dir));
@@ -211,7 +211,7 @@ pub fn run_mesh_peer_with_reward_pubkey(
         std::env::var_os("XCR_ENABLE_LAN_DISCOVERY").is_some_and(|v| v == "1");
     let lan_bind_eligible = !cfg.bind_addr.ip().is_loopback()
         && !cfg.bind_addr.ip().is_unspecified()
-        && xcr_net_link::is_lan_or_loopback_ip(cfg.bind_addr.ip());
+        && xcr_p2p::is_lan_or_loopback_ip(cfg.bind_addr.ip());
     let lan_beacon = if cfg.network != NetworkProfile::LocalDevnet
         && (lan_bind_eligible || (explicit_lan_enable && !cfg.bind_addr.ip().is_loopback()))
     {

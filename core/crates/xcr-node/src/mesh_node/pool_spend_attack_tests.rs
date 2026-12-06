@@ -40,7 +40,7 @@ use super::pool_spend_tests::*;
 use super::*;
 
 use xcr_crypto::Keypair;
-use xcr_net_link::SealPoolSpendList;
+use xcr_p2p::SealPoolSpendList;
 
 /// Proves CLAIM-PRIV-11.
 #[test]
@@ -105,11 +105,11 @@ fn a_double_spend_raced_across_two_halves_of_a_committee_settles_at_most_once() 
     );
     assert_eq!(
         state_of(&outcomes, &to_shop.id),
-        Some(xcr_net_link::POOL_SPEND_FROZEN)
+        Some(xcr_p2p::POOL_SPEND_FROZEN)
     );
     assert_eq!(
         state_of(&outcomes, &to_self.id),
-        Some(xcr_net_link::POOL_SPEND_FROZEN)
+        Some(xcr_p2p::POOL_SPEND_FROZEN)
     );
     assert_eq!(w.ledger.pq_pool_balance, pool);
     assert!(w.ledger.pq_pool_fast.is_frozen(&to_shop.nullifiers[0]));
@@ -130,7 +130,7 @@ fn a_double_spend_raced_across_two_halves_of_a_committee_settles_at_most_once() 
     let outcomes = apply(&mut w, &release, &[&to_shop, &to_self]);
     assert_eq!(
         state_of(&outcomes, &to_shop.id),
-        Some(xcr_net_link::POOL_SPEND_SETTLED)
+        Some(xcr_p2p::POOL_SPEND_SETTLED)
     );
     assert!(!w.ledger.pq_pool_fast.is_frozen(&to_shop.nullifiers[0]));
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
@@ -142,7 +142,7 @@ fn a_double_spend_raced_across_two_halves_of_a_committee_settles_at_most_once() 
     let outcomes = apply(&mut w, &forced, &[&to_self]);
     assert_eq!(
         state_of(&outcomes, &to_self.id),
-        Some(xcr_net_link::POOL_SPEND_REFUSED)
+        Some(xcr_p2p::POOL_SPEND_REFUSED)
     );
     assert_eq!(
         w.ledger.pq_pool_balance,
@@ -177,7 +177,7 @@ fn a_spend_against_a_stale_root_is_refused_at_the_vote_and_at_the_seal() {
     let outcomes = apply(&mut w, &list_of(&[&fresh]), &[&fresh]);
     assert_eq!(
         state_of(&outcomes, &fresh.id),
-        Some(xcr_net_link::POOL_SPEND_REFUSED)
+        Some(xcr_p2p::POOL_SPEND_REFUSED)
     );
     assert_eq!(w.ledger.pq_pool_balance, pool);
     assert!(!w.ledger.spent_nullifiers.contains(&fresh.nullifiers[0]));
@@ -186,7 +186,7 @@ fn a_spend_against_a_stale_root_is_refused_at_the_vote_and_at_the_seal() {
     let outcomes = apply(&mut w, &list_of(&[&renewed]), &[&renewed]);
     assert_eq!(
         state_of(&outcomes, &renewed.id),
-        Some(xcr_net_link::POOL_SPEND_SETTLED)
+        Some(xcr_p2p::POOL_SPEND_SETTLED)
     );
 }
 
@@ -226,7 +226,7 @@ fn a_certificate_replayed_on_another_network_or_genesis_proves_nothing() {
     let outcomes = apply(&mut w, &list_of(&[&spend]), &[&spend]);
     assert_eq!(
         state_of(&outcomes, &spend.id),
-        Some(xcr_net_link::POOL_SPEND_SETTLED)
+        Some(xcr_p2p::POOL_SPEND_SETTLED)
     );
 }
 
@@ -285,7 +285,7 @@ fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
     let outcomes = apply(&mut w, &list_of(&[&forged]), &[&forged]);
     assert_eq!(
         state_of(&outcomes, &forged.id),
-        Some(xcr_net_link::POOL_SPEND_REFUSED)
+        Some(xcr_p2p::POOL_SPEND_REFUSED)
     );
     assert_eq!(
         w.ledger.accounts[&w.account.address()].state.balance,

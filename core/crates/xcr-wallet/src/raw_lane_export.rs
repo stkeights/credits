@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_crypto::Keypair;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{hex_encode, sign_parallel_lane_pay};
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 

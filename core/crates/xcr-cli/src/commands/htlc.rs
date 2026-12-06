@@ -39,7 +39,7 @@ use xcr_cli::{
     cli_list_swap_offers, cli_post_swap_offer,
 };
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::{CliOpts, fail};

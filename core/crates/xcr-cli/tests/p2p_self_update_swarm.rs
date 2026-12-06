@@ -60,8 +60,8 @@ use xcr_cli::{
     cli_shutdown_daemon, cli_stealth_address, set_cli_network,
 };
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
+use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::new_master_seed;
 use xcr_types::{Amount, EpochId};
 

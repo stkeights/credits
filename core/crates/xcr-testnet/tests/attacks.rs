@@ -46,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xcr_crypto::{
     InitiatorHandshake, PeerIdentity, SessionCipher, handshake_network_id, os_random_32,
 };
-use xcr_net_link::{
+use xcr_p2p::{
     ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage,
     SealReserves, SyncItem, hello_chain_id_hash, rpc_call,
 };
@@ -386,7 +386,7 @@ fn free_transfer(
             amount,
             signature_bytes,
         },
-        xcr_net_link::CONTRACT_SEAL_PATIENCE,
+        xcr_p2p::CONTRACT_SEAL_PATIENCE,
     )
     .expect("the node answers a free transfer");
     matches!(
@@ -428,7 +428,7 @@ fn hopping_one_coin_through_new_accounts_earns_no_free_transfers() {
             daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
             signature: other_signature,
         },
-        xcr_net_link::CONTRACT_SEAL_PATIENCE,
+        xcr_p2p::CONTRACT_SEAL_PATIENCE,
     );
     assert!(
         !matches!(forged, Ok(NodeRpcResponse::AccountInfo { found: true, .. })),

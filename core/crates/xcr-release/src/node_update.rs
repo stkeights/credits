@@ -68,13 +68,13 @@ use crate::release_handover::{ReleaseAuthorityPhase, ReleaseBuildSignal, Release
 use xcr_codec::hex::{hex_decode, hex_encode};
 
 pub const NODE_RELEASE_MANIFEST_FORMAT: &str = "XCR_NODE_RELEASE_V1";
-/// Size of each P2P-streamed binary chunk (`32 KiB`, comfortably inside `xcr-net-link`'s `128 KiB`
+/// Size of each P2P-streamed binary chunk (`32 KiB`, comfortably inside `xcr-p2p`'s `128 KiB`
 /// QUIC-UDP transport datagram reassembler).
 pub const NODE_RELEASE_CHUNK_BYTES: usize = 32 * 1024;
 /// Maximum `xcr-headless-node` binary size accepted over P2P swarm (`64 MiB` = `2,048` chunks).
 pub const MAX_NODE_RELEASE_BINARY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum serialized manifest text bytes accepted over P2P gossip (`88 KiB`, the same bound as
-/// `xcr_net_link::MAX_RELEASE_MANIFEST_WIRE_BYTES`, so a manifest and one chunk share a packet).
+/// `xcr_p2p::MAX_RELEASE_MANIFEST_WIRE_BYTES`, so a manifest and one chunk share a packet).
 pub const MAX_NODE_RELEASE_MANIFEST_BYTES: usize = 88 * 1024;
 /// Room kept for everything in a manifest except its signatures.
 const MANIFEST_BODY_RESERVE_BYTES: usize = 8 * 1024;

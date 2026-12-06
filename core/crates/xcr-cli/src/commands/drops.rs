@@ -36,7 +36,7 @@
 
 use xcr_cli::{cli_drop_claim, cli_drop_create, cli_drop_reclaim};
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::Amount;
 
 use crate::{CliOpts, fail};

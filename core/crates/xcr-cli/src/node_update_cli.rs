@@ -43,7 +43,7 @@ use std::path::Path;
 use std::time::Duration;
 use xcr_wallet::WalletFile;
 
-use xcr_net_link::{
+use xcr_p2p::{
     NodeRpcRequest, NodeRpcResponse, NodeUpdateStatusWire, SeedNodeReleaseChunkWire, rpc_call,
 };
 use xcr_sdk::{

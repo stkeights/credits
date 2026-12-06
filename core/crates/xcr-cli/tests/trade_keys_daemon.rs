@@ -48,8 +48,8 @@ use xcr_cli::{
     cli_bind_restricted_key, cli_bind_trade_key, cli_get_balance, cli_init_wallet,
     cli_issue_token_with_seed, cli_order_book, cli_restricted_key_trade, cli_shutdown_daemon,
 };
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_node::run_node_daemon;
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{KEY_ROLE_TRADE_ONLY, TokenIssue, TradeKeyBand, sign_restricted_key_bind};
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
@@ -250,7 +250,7 @@ fn trade_keys_on_a_real_daemon() {
         salt(2),
     )
     .unwrap();
-    let why = refused(xcr_net_link::rpc_call(
+    let why = refused(xcr_p2p::rpc_call(
         node,
         &NodeRpcRequest::BindOrUseRestrictedKey {
             is_execute: false,

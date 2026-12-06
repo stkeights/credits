@@ -69,8 +69,8 @@ fn stealth_pages_cover_every_unclaimed_output() {
     let mut after = None;
     loop {
         let page = stealth_output_page(&ledger, &announcements, &memos, after);
-        assert!(page.len() <= xcr_net_link::STEALTH_OUTPUTS_PER_PAGE);
-        let full = page.len() == xcr_net_link::STEALTH_OUTPUTS_PER_PAGE;
+        assert!(page.len() <= xcr_p2p::STEALTH_OUTPUTS_PER_PAGE);
+        let full = page.len() == xcr_p2p::STEALTH_OUTPUTS_PER_PAGE;
         after = page.last().map(|o| o.0);
         seen.extend(page.into_iter().map(|o| o.0));
         if !full {

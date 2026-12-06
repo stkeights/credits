@@ -436,7 +436,7 @@ pub(super) fn signal_tally_record(
         return None;
     }
     let (last, rows) = rules.signal_tally_snapshot();
-    let next = xcr_storage::SignalTallyState {
+    let next = xcr_wal_store::SignalTallyState {
         last_epoch: last,
         rows: rows
             .iter()

@@ -52,7 +52,7 @@ use xcr_cli::{
     cli_stealth_address, save_wallet_seed,
 };
 use xcr_crypto::StealthKeypair;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 
 /// A real stealth address for a test merchant. Sends to arbitrary text are rejected now, so
 /// tests pay an address someone could actually spend from.

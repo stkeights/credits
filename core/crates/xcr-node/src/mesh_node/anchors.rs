@@ -100,7 +100,7 @@ pub(super) struct AnchorSet {
 /// The network range an anchor counts against: public addresses only, so local test networks
 /// on one machine can still have several.
 fn anchor_range(addr: &SocketAddr) -> Option<[u8; 5]> {
-    xcr_net_link::is_public_ip(&addr.ip()).then(|| xcr_net_link::network_range(&addr.ip()))
+    xcr_p2p::is_public_ip(&addr.ip()).then(|| xcr_p2p::network_range(&addr.ip()))
 }
 
 impl AnchorSet {

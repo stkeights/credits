@@ -56,7 +56,7 @@ use crate::atomic_swaps::{
 use crate::cli_post_swap_offer_with_seed;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, domain_hash};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{
     AtomicSwapOffer, CredScript, CredWitnessItem, compute_claim_commitment, decode_hex_32,
     encode_witness_stack, hex_decode_array, hex_encode, random_salt16, script_vault_spend_digest,

@@ -39,12 +39,12 @@
 use super::*;
 
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_net_link::SealPoolSpendList;
+use xcr_p2p::SealPoolSpendList;
 use xcr_stark::pool::{Note, NoteTree, SpendingKey, create_note};
 use xcr_stark::pool_air::SpendInput;
 use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx, note_from_bytes};
-use xcr_storage::pq_nullifier_key;
 use xcr_types::AccountState;
+use xcr_wal_store::pq_nullifier_key;
 
 pub(super) const FEE: u64 = 10;
 
@@ -323,7 +323,7 @@ fn a_certified_pool_spend_is_final_and_the_seal_applies_it() {
     let outcomes = apply(&mut w, &list, &[&spend]);
     assert_eq!(
         state_of(&outcomes, &spend.id),
-        Some(xcr_net_link::POOL_SPEND_SETTLED)
+        Some(xcr_p2p::POOL_SPEND_SETTLED)
     );
     assert!(w.ledger.spent_nullifiers.contains(&spend.nullifiers[0]));
     assert_eq!(
@@ -359,7 +359,7 @@ fn a_certified_pool_spend_is_final_and_the_seal_applies_it() {
     let again = apply(&mut w, &list, &[&spend]);
     assert_eq!(
         state_of(&again, &spend.id),
-        Some(xcr_net_link::POOL_SPEND_REFUSED)
+        Some(xcr_p2p::POOL_SPEND_REFUSED)
     );
 }
 
@@ -397,7 +397,7 @@ fn a_conflicting_second_spend_is_refused() {
     let outcomes = apply(&mut w, &list_of(&[&first]), &[&first]);
     assert_eq!(
         state_of(&outcomes, &first.id),
-        Some(xcr_net_link::POOL_SPEND_SETTLED)
+        Some(xcr_p2p::POOL_SPEND_SETTLED)
     );
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
     assert_eq!(
@@ -408,7 +408,7 @@ fn a_conflicting_second_spend_is_refused() {
     let outcomes = apply(&mut w, &list_of(&[&second]), &[&second]);
     assert_eq!(
         state_of(&outcomes, &second.id),
-        Some(xcr_net_link::POOL_SPEND_REFUSED)
+        Some(xcr_p2p::POOL_SPEND_REFUSED)
     );
     assert_eq!(w.ledger.pq_pool_balance, pool);
 }
@@ -464,11 +464,11 @@ fn a_seal_that_omits_a_certified_spend_is_refused_and_the_spend_still_applies() 
     let outcomes = apply(&mut w, &list, &[&spend, &other]);
     assert_eq!(
         state_of(&outcomes, &spend.id),
-        Some(xcr_net_link::POOL_SPEND_SETTLED)
+        Some(xcr_p2p::POOL_SPEND_SETTLED)
     );
     assert_eq!(
         state_of(&outcomes, &other.id),
-        Some(xcr_net_link::POOL_SPEND_SETTLED)
+        Some(xcr_p2p::POOL_SPEND_SETTLED)
     );
     // A member's votes and its promise to vote no more survive a restart.
     let mut reopened = book(&w, 0);

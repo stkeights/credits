@@ -72,16 +72,16 @@ use xcr_crypto::{
     SpendSignatureError, StealthMetaAddress, domain_hash, handshake_network_id, stealth_address_id,
     verify_account_spend,
 };
+use xcr_net_operator::seal_chain::{SealLink, SealProof};
 #[cfg(test)]
-use xcr_net_link::MAX_EPOCH_SEAL_SHARES;
-use xcr_net_link::SealReserves;
-use xcr_net_link::p2p::SealHeader;
-use xcr_net_link::{
+use xcr_p2p::MAX_EPOCH_SEAL_SHARES;
+use xcr_p2p::SealReserves;
+use xcr_p2p::p2p::SealHeader;
+use xcr_p2p::{
     ChannelTag, DatagramEndpoint, HolePunchPlan, InboundHandshakes, KademliaRoutingTable,
     LanRendezvousBeacon, NatDetector, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket,
     P2pMessage, PeerDescriptor, SyncItem, WireFrame, hello_chain_id_hash, paginate_sync_items,
 };
-use xcr_net_operator::seal_chain::{SealLink, SealProof};
 #[cfg(test)]
 use xcr_ponc::DIFFICULTY_Q8_ONE_BIT;
 #[cfg(test)]
@@ -90,13 +90,13 @@ use xcr_ponc::{
     ComputeShare, EpochShareDag, MIN_ZK_ZERO_BITS, PoncVmConfig, WorkProof,
     canonical_cpu_share_weight_at_q8, execute_ponc_vm, share_worker, zk_fold_context_hash,
 };
-use xcr_storage::{PersistentLedger, StoredAccount, WalRecord};
 #[cfg(test)]
 use xcr_types::AccountState;
 use xcr_types::{
     AccountError, Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool,
     Transaction, TransactionKind,
 };
+use xcr_wal_store::{PersistentLedger, StoredAccount, WalRecord};
 use xcr_zk::{BulletproofRange64, PedersenCommitment};
 
 use crate::build_light_account_proof;
@@ -142,7 +142,9 @@ mod state_sync_client;
 mod stealth_handlers;
 mod stealth_store;
 
-pub(crate) use xcr_node_ledger::{STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES, StealthAnnouncement};
+pub(crate) use xcr_ledger_executor::{
+    STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES, StealthAnnouncement,
+};
 mod sync_handlers;
 mod tick;
 mod vote_batch_signer;
@@ -232,7 +234,7 @@ struct NodeState {
     in_flight_pool_spends: BTreeMap<Hash32, PendingPoolVerify>,
     in_flight_sender_nonces: BTreeSet<(Address, u64)>,
     /// Handshakes other nodes started with us that haven't proven an identity yet. A peer gets
-    /// a session only once its handshake has (`xcr_net_link::handshake`).
+    /// a session only once its handshake has (`xcr_p2p::handshake`).
     inbound_handshakes: InboundHandshakes,
     /// Peers dropped for not saying `Hello` in time, and when: not dialled again until
     /// [`HELLO_BACKOFF`] has passed.

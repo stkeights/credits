@@ -2,8 +2,8 @@
 resolver = "2"
 members = [
     "crates/xcr-net-socket",
-    "crates/xcr-net-link",
-    "crates/xcr-storage",
+    "crates/xcr-p2p",
+    "crates/xcr-wal-store",
     "crates/xcr-release",
     "crates/xcr-secrets",
     "crates/xcr-durable-fs",
@@ -11,8 +11,8 @@ members = [
     "crates/xcr-gpu-sys",
     "crates/xcr-node",
     "crates/xcr-headless-node",
-    "crates/xcr-node-ledger",
-    "crates/xcr-node-update-daemon",
+    "crates/xcr-ledger-executor",
+    "crates/xcr-self-update",
     "crates/xcr-wallet",
     "crates/xcr-cli",
     "crates/xcr-bench-fuzz",
@@ -22,8 +22,8 @@ members = [
 ]
 default-members = [
     "crates/xcr-net-socket",
-    "crates/xcr-net-link",
-    "crates/xcr-storage",
+    "crates/xcr-p2p",
+    "crates/xcr-wal-store",
     "crates/xcr-release",
     "crates/xcr-secrets",
     "crates/xcr-durable-fs",
@@ -31,8 +31,8 @@ default-members = [
     "crates/xcr-gpu-sys",
     "crates/xcr-node",
     "crates/xcr-headless-node",
-    "crates/xcr-node-ledger",
-    "crates/xcr-node-update-daemon",
+    "crates/xcr-ledger-executor",
+    "crates/xcr-self-update",
     "crates/xcr-wallet",
     "crates/xcr-cli",
     "crates/xcr-bench-fuzz",

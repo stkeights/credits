@@ -35,14 +35,14 @@
 //! The node: peers, the epoch loop, payments, epoch seals, and the node's own wallet.
 //!
 //! A Linux server runs this as the `xcr-headless-node` program. The requests a seal applies
-//! live in `xcr-node-ledger`. The release swarm, the executable swap, and the rollback live in
-//! `xcr-node-update-daemon`. Desktop and the text node link this library and do not ship the
+//! live in `xcr-ledger-executor`. The release swarm, the executable swap, and the rollback live in
+//! `xcr-self-update`. Desktop and the text node link this library and do not ship the
 //! headless program.
 
 pub mod mesh_node;
 pub mod self_update;
 
-pub use xcr_node_ledger::{
+pub use xcr_ledger_executor::{
     account_ops, add_unsettled_fee, amm_pools, btc_genesis_fetch, burn_receipts, cancellable_sends,
     charge_split, conserving, contracts, cosigner_cancel, deposit_filter, drops, exchange,
     execute_onboarding_rpc_at, execute_onboarding_rpc_with_rules, execute_polls_rpc_at,
@@ -51,7 +51,7 @@ pub use xcr_node_ledger::{
     pq_pool, refund_expired_held_payments, restricted_keys, vault,
 };
 #[allow(deprecated)]
-pub use xcr_node_ledger::{cancel_copilot, legacy, onboarding, pools};
+pub use xcr_ledger_executor::{cancel_copilot, legacy, onboarding, pools};
 
 pub use self_update::{
     AutoUpdateMode, RELEASE_AUTHORITY_ENV, active_release_authority, check_startup_boot_watchdog,
@@ -112,9 +112,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use xcr_crypto::format_payable_address;
-use xcr_net_link::NodeRpcResponse;
-use xcr_storage::PersistentLedger;
+use xcr_p2p::NodeRpcResponse;
 use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_wal_store::PersistentLedger;
 use xcr_zk::{AuthenticatedStateTree, StateLeaf};
 
 const MAX_CACHED_STATE_TREES: usize = 8;
