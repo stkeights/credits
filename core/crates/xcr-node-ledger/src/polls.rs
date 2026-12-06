@@ -32,9 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Advisory polls (practice network only) and deposit filters.
+//! Advisory polls (practice network only). Deposit filters live in [`crate::deposit_filter`].
 //!
-//! The sealed rules are `xcr_request_handlers::polls` and `xcr_request_handlers::deposit_filter`.
+//! The sealed rules are `xcr_request_handlers::polls`.
 
 use std::io;
 use xcr_types::ChainDomain;
@@ -83,7 +83,7 @@ pub fn execute_polls_rpc_at(
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    if is_polls_request(req)
+    if is_poll_only_request(req)
         && let Some(outcome) = xcr_request_handlers::execute(
             chain,
             req,
@@ -93,16 +93,28 @@ pub fn execute_polls_rpc_at(
     {
         return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);
     }
-    crate::pools::execute_pools_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
+    if let Some(res) = crate::deposit_filter::execute_deposit_filter_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
+    }
+    crate::execute_pools_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
+}
+
+/// Whether `req` is an advisory poll request (`PollAction`, `GetPollSummary`).
+pub fn is_poll_only_request(req: &NodeRpcRequest) -> bool {
+    matches!(
+        req,
+        NodeRpcRequest::PollAction { .. } | NodeRpcRequest::GetPollSummary
+    )
 }
 
 /// Whether `req` is an advisory poll or a deposit filter.
 pub(crate) fn is_polls_request(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::PollAction { .. }
-            | NodeRpcRequest::GetPollSummary
-            | NodeRpcRequest::SetDepositFilter { .. }
-            | NodeRpcRequest::GetDepositFilter { .. }
-    )
+    is_poll_only_request(req) || crate::deposit_filter::is_deposit_filter_request(req)
 }

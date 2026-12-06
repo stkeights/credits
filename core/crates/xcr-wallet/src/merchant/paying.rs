@@ -254,12 +254,12 @@ pub(super) fn pay_private(
     node: SocketAddr,
 ) -> Result<PaymentEvidence, String> {
     let private_address = meta.to_uri();
-    let shield_to = crate::co_pilot::ShieldTo {
+    let shield_to = crate::recipient_shield::ShieldTo {
         text: None,
         private: Some(&private_address),
         address: None,
     };
-    crate::co_pilot::gate(seed, &shield_to, amount).map_err(|e| e.to_string())?;
+    crate::recipient_shield::gate(seed, &shield_to, amount).map_err(|e| e.to_string())?;
     let eph = domain_hash(
         "XCR.RECEIPT.PAYMENT_EPHEMERAL.V1",
         &[seed, &xcr_crypto::os_random_32()],
@@ -269,7 +269,7 @@ pub(super) fn pay_private(
         .ok_or("The recipient's private address has an invalid key.")?;
     let sealed_memo = seal_stealth_memo(&memo_key, note);
     let evidence = submit_private(seed, &output, sealed_memo, amount, node)?;
-    crate::co_pilot::remember_paid(seed, &shield_to);
+    crate::recipient_shield::remember_paid(seed, &shield_to);
     Ok(evidence)
 }
 

@@ -287,7 +287,8 @@ impl NodeState {
 
     /// Flush the write-ahead log every 25 ms, and save the epoch state with it.
     pub(super) fn flush_log(&mut self) -> io::Result<()> {
-        if self.stealth_disk_dirty && self.last_stealth_flush.elapsed() >= Duration::from_millis(500)
+        if self.stealth_disk_dirty
+            && self.last_stealth_flush.elapsed() >= Duration::from_millis(500)
         {
             self.stealth_disk_dirty = false;
             self.last_stealth_flush = Instant::now();
@@ -435,7 +436,7 @@ impl NodeState {
             )?;
         }
         if !self.ledger.held_payments.is_empty() {
-            crate::onboarding::refund_expired_held_payments(
+            crate::held_payments::refund_expired_held_payments(
                 &self.chain,
                 &mut self.ledger,
                 time_unix,
@@ -512,7 +513,10 @@ impl NodeState {
                     &mut self.handshake_counter,
                 );
                 if !had_cookie {
-                    let entry = self.dial_failures.entry(target_addr).or_insert((0, now_dial));
+                    let entry = self
+                        .dial_failures
+                        .entry(target_addr)
+                        .or_insert((0, now_dial));
                     entry.0 = entry.0.saturating_add(1);
                     entry.1 = now_dial;
                 }

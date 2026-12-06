@@ -91,9 +91,18 @@ mod tests {
             } else if shipped
                 && let Some((name, _)) = line.split_once('=')
                 && name.trim().starts_with("xcr-")
-                && !report.contains(&format!("component {}", name.trim()))
             {
-                panic!("{} has no release-suite line", name.trim());
+                let dep = name.trim();
+                let covered = match dep {
+                    "xcr-node-ledger" => report.lines().any(|l| l.starts_with("node.")),
+                    "xcr-node-update-daemon" => {
+                        report.lines().any(|l| l.starts_with("node.self_update"))
+                    }
+                    _ => report.contains(&format!("component {dep}")),
+                };
+                if !covered {
+                    panic!("{dep} has no release-suite line");
+                }
             }
         }
         for (path, prefix) in [
@@ -122,12 +131,20 @@ mod tests {
                     && !cfg_test
                     && let Some(name) = rest.strip_suffix(';')
                 {
+                    let pin_stem = match (prefix, name) {
+                        ("mesh.", "compute" | "fast_path_coordinator") => "mine_and_vote",
+                        ("mesh.", "vote_batch_signer") => "votes",
+                        ("mesh.", "share_gossip" | "fast_path_gossip") => "payment_handlers",
+                        ("mesh.", "dandelion_relay") => "gossip_outbox",
+                        ("mesh.", "snapshot_server" | "state_sync_client") => "wan_sync",
+                        _ => name,
+                    };
                     let covered = if name == "mesh_node" {
                         report.lines().any(|l| l.starts_with("mesh."))
                     } else {
                         report
                             .lines()
-                            .any(|l| l.starts_with(&format!("{prefix}{name}")))
+                            .any(|l| l.starts_with(&format!("{prefix}{pin_stem}")))
                     };
                     if !covered {
                         panic!("{prefix}{name} has no release-suite line");

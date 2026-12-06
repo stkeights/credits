@@ -94,7 +94,7 @@ use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 use crate::stealth::cli_scan_and_claim_stealth_v2_with_seed;
 use crate::transfers::send_bulletproof_payment_with_memo_inner;
-use crate::vault_cli::fetch_vault_state;
+use crate::vault::fetch_vault_state;
 use crate::wallet_file::{cli_keys_seed, cli_sidecar_path};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
@@ -363,7 +363,7 @@ fn raise_unwatched(
 
 /// A private payment that is this feature's own traffic, not one the owner chose: the SOS
 /// carrier, and the courier's float going in and coming back. It does not go through the
-/// new-recipient shield ([`crate::co_pilot::gate`]), which would refuse a payment to a private
+/// new-recipient shield ([`crate::recipient_shield::gate`]), which would refuse a payment to a private
 /// address whenever it acts, and it is not remembered in the shield's book, so a decoy's book
 /// never comes to hold its guardians. Such a payment is not watched for an SOS either.
 fn send_past_the_shield(
@@ -1686,7 +1686,7 @@ mod tests {
             .unwrap()
             .replace("\r\n", "\n");
         assert!(transfers.contains("let _quiet = (!guard).then(crate::silent_sos::quiet);"));
-        assert!(transfers.contains("if guard {\n        crate::co_pilot::gate("));
+        assert!(transfers.contains("if guard {\n        crate::recipient_shield::gate("));
         let mut unguarded = Vec::new();
         for path in source_files(&src) {
             let text = fs::read_to_string(&path).unwrap();
@@ -1711,7 +1711,7 @@ mod tests {
             }
         }
         unguarded.sort();
-        assert_eq!(unguarded, ["co_pilot.rs", "silent_sos.rs"]);
+        assert_eq!(unguarded, ["recipient_shield.rs", "silent_sos.rs"]);
         // Every SOS, courier-paid or decoy-paid, and the courier's float use that one call.
         let own = fs::read_to_string(src.join("silent_sos.rs")).unwrap();
         let body = &own[..own.find("#[cfg(test)]").unwrap()];

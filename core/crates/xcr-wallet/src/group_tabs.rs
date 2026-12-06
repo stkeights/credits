@@ -633,9 +633,9 @@ pub fn settle_tab(
     for bundle in bundles {
         // Settling pays the tab's other members: the new-recipient shield judges each one.
         for transfer in &bundle.transfers {
-            crate::co_pilot::gate(
+            crate::recipient_shield::gate(
                 seed,
-                &crate::co_pilot::ShieldTo::address(transfer.to),
+                &crate::recipient_shield::ShieldTo::address(transfer.to),
                 transfer.amount,
             )?;
         }

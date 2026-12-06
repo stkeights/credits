@@ -46,7 +46,7 @@ use xcr_storage::PersistentLedger;
 use xcr_types::{Address, ChainDomain};
 
 use crate::StealthAnnouncement;
-use crate::legacy::pay_estate;
+use crate::inheritance::pay_estate;
 
 // For the tests, which `use super::*`.
 #[cfg(test)]

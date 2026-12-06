@@ -50,7 +50,7 @@ use xcr_crypto::{
     HandshakeAuth, InitiatorHandshake, PeerIdentity, handshake_network_id, os_random_32,
 };
 use xcr_net_link::{
-    ChannelTag, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, UdpQuicEndpoint,
+    ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage,
     hello_chain_id_hash, rpc_call,
 };
 use xcr_node::{MeshPeerConfig, NetworkProfile, run_mesh_peer};
@@ -130,7 +130,7 @@ fn connected_peers(node: SocketAddr) -> u32 {
     }
 }
 
-fn send(endpoint: &mut UdpQuicEndpoint, node: SocketAddr, payload: &[u8]) {
+fn send(endpoint: &mut DatagramEndpoint, node: SocketAddr, payload: &[u8]) {
     endpoint
         .send_1rtt_raw(node, ChannelTag::P2pHandshake, payload)
         .expect("send handshake packet");
@@ -138,7 +138,7 @@ fn send(endpoint: &mut UdpQuicEndpoint, node: SocketAddr, payload: &[u8]) {
 
 /// The next handshake packet from the node, or `None` if it sends none within `wait`.
 fn next_handshake_packet(
-    endpoint: &mut UdpQuicEndpoint,
+    endpoint: &mut DatagramEndpoint,
     node: SocketAddr,
     wait: Duration,
 ) -> Option<P2pHandshakePacket> {
@@ -178,7 +178,7 @@ fn a_node_gives_a_session_only_to_a_proven_hybrid_identity() {
     let quiet = Duration::from_millis(300);
     let network_id = handshake_network_id(NETWORK.chain_id(), NETWORK.run());
     let me = PeerIdentity::from_seed(os_random_32());
-    let mut endpoint = UdpQuicEndpoint::bind_loopback(0x5712, Duration::from_millis(50)).unwrap();
+    let mut endpoint = DatagramEndpoint::bind_loopback(0x5712, Duration::from_millis(50)).unwrap();
     assert_eq!(connected_peers(node.addr), 0);
 
     // 1. The retired version-1 handshake (tag 1, 6,674 bytes) gets no answer, whatever it holds.

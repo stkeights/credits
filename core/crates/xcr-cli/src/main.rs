@@ -57,11 +57,12 @@ use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
 
 use commands::{
-    bitcoin_swaps::*, bundles::*, cold_signing::*, deeds::*, deposit_filter::*, drops::*,
-    escrow::*, held_payments::*, key_change::*, lanes::*, legacy::*, multisig::*, names::*,
-    node::*, pay::*, payouts::*, polls::*, pools::*, presigned::*, prices::*, records::*,
-    release::*, restricted::*, script_vaults::*, shielded_pool::*, stealth::*, subscriptions::*,
-    tokens::*, trading::*, vault::*, wallet::*,
+    bolt11_swaps::*, bundles::*, burn_receipts::*, cheques::*, cold_signing::*, credscript::*,
+    deeds::*, deposit_filter::*, drops::*, free_transfers::*, group_pledges::*, handles::*,
+    held_payments::*, htlc::*, inheritance::*, key_change::*, lanes::*, multisig::*, node::*,
+    oracle_feeds::*, pay::*, paychan::*, payouts::*, polls::*, pools::*, presigned::*,
+    raw_lane_export::*, records::*, release::*, restricted::*, session_keys::*, shielded_pool::*,
+    stealth::*, subscriptions::*, tokens::*, trading::*, vault::*, wallet::*,
 };
 
 /// Everything `main` parses from the command line, handed to each command.
@@ -1245,10 +1246,10 @@ fn main() {
         "check-cash" => cmd_check_cash(&opts),
         "check-cancel" => cmd_check_cancel(&opts),
         "check-status" => cmd_check_status(&opts),
-        "metered-check-issue" => commands::metered_checks::cmd_metered_check_issue(&opts),
-        "metered-check-reading" => commands::metered_checks::cmd_metered_check_reading(&opts),
-        "metered-check-cash" => commands::metered_checks::cmd_metered_check_cash(&opts),
-        "metered-check-cancel" => commands::metered_checks::cmd_metered_check_cancel(&opts),
+        "metered-check-issue" => commands::metered_cheques::cmd_metered_check_issue(&opts),
+        "metered-check-reading" => commands::metered_cheques::cmd_metered_check_reading(&opts),
+        "metered-check-cash" => commands::metered_cheques::cmd_metered_check_cash(&opts),
+        "metered-check-cancel" => commands::metered_cheques::cmd_metered_check_cancel(&opts),
         "milestone-pledge-create" => {
             commands::milestone_pledges::cmd_milestone_pledge_create(&opts)
         }

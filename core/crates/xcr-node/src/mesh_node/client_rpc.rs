@@ -40,7 +40,7 @@ use super::*;
 pub(super) const NO_WALLET_MINING: &str = "phones and wallets don't mine: mining is only for nodes (Credits Desktop or xcr-headless-node)";
 
 pub(super) fn send_rpc_reply(
-    endpoint: &mut UdpQuicEndpoint,
+    endpoint: &mut DatagramEndpoint,
     peer: SocketAddr,
     response: &NodeRpcResponse,
 ) -> io::Result<u64> {
@@ -374,7 +374,7 @@ impl NodeState {
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 NodeRpcRequest::GetCopilot { owner } => {
-                    let resp = crate::cancel_copilot::copilot_status_reply(
+                    let resp = crate::cosigner_cancel::copilot_status_reply(
                         &self.ledger,
                         &owner,
                         self.rules.rules_at(self.active_epoch),

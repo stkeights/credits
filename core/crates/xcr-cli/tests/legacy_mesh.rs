@@ -46,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_cli::WalletFile;
 use xcr_cli::guardian::{GuardianAction, GuardianStatus, GuardianView};
-use xcr_cli::legacy_cli::{
+use xcr_cli::inheritance::{
     LegacyRecipientSpec, build_legacy_policy_from_specs, cancel_legacy_claim_with_seed,
     export_executor_card, fetch_legacy_owner_status_with_seed,
     scan_and_optionally_claim_finalized_legacies_with_seed, set_legacy_policy_with_seed,
@@ -54,9 +54,7 @@ use xcr_cli::legacy_cli::{
 };
 use xcr_cli::payments::PaymentsCtx;
 use xcr_cli::pq_wallet::cli_pool_shield;
-use xcr_cli::vault_cli::{
-    cli_vault_cancel, cli_vault_deposit, cli_vault_status, cli_vault_withdraw,
-};
+use xcr_cli::vault::{cli_vault_cancel, cli_vault_deposit, cli_vault_status, cli_vault_withdraw};
 use xcr_cli::{
     cli_get_balance, cli_get_status, cli_init_wallet, cli_shutdown_daemon, cli_stealth_address,
     load_wallet_seed, set_cli_network,

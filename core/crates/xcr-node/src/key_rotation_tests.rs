@@ -104,7 +104,7 @@ impl Node {
         req: &NodeRpcRequest,
         rules: &ProtocolRules,
     ) -> (bool, bool, String) {
-        let (resp, mutated, _) = crate::legacy::execute_legacy_rpc(
+        let (resp, mutated, _) = crate::inheritance::execute_legacy_rpc(
             chain,
             req,
             &mut self.ledger,
@@ -249,7 +249,7 @@ fn every_network_refuses_key_rotation_until_a_signalled_upgrade_switches_it_on()
                 Hash32::ZERO
             );
             let query = NodeRpcRequest::GetKeyRecord { account };
-            let (resp, _, _) = crate::legacy::execute_legacy_rpc(
+            let (resp, _, _) = crate::inheritance::execute_legacy_rpc(
                 &chain,
                 &query,
                 &mut node.ledger,

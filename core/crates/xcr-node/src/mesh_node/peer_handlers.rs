@@ -82,11 +82,7 @@ impl NodeState {
 
         // 2. Enforce per-IP and per-subnet limits on non-loopback unprotected sessions:
         if !src.ip().is_loopback() && !protected && !self.sessions.contains_key(&src) {
-            let same_ip_count = self
-                .sessions
-                .keys()
-                .filter(|s| s.ip() == src.ip())
-                .count();
+            let same_ip_count = self.sessions.keys().filter(|s| s.ip() == src.ip()).count();
             if same_ip_count >= MAX_SESSIONS_PER_IP {
                 if !peer.outbound {
                     return false;
@@ -558,8 +554,8 @@ impl NodeState {
         // `NODE-07`: Never insert unverified `PeerDescriptor`s into `self.dht` (only `on_hello`
         // after mutual PQ handshake may do so!), require a routable public IP when introduced by
         // a public peer, and enforce `MAX_KNOWN_TARGETS`.
-        let allowed_family = !xcr_net_link::is_public_ip(&src.ip())
-            || xcr_net_link::is_public_ip(&addr.ip());
+        let allowed_family =
+            !xcr_net_link::is_public_ip(&src.ip()) || xcr_net_link::is_public_ip(&addr.ip());
         if peer.address != self.local_address
             && addr != self.actual_bind
             && self.endpoint.can_dial(&addr)

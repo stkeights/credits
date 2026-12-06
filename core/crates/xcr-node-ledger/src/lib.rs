@@ -39,20 +39,229 @@
 //! to another node.
 
 pub mod account_ops;
+pub mod amm_pools;
 pub mod btc_genesis_fetch;
-pub mod cancel_copilot;
+pub mod burn_receipts;
 pub mod cancellable_sends;
 pub mod contracts;
+pub mod cosigner_cancel;
+pub mod deposit_filter;
+pub mod drops;
 pub mod exchange;
 pub mod family;
+pub mod free_transfers;
 pub mod genesis_unlock;
 pub mod guardian;
-pub mod legacy;
-pub mod onboarding;
+pub mod held_payments;
+pub mod inheritance;
+pub mod oracle_feeds;
 pub mod polls;
-pub mod pools;
 pub mod pq_pool;
+pub mod restricted_keys;
 pub mod vault;
+
+pub use held_payments::refund_expired_held_payments;
+#[cfg(test)]
+pub use polls::execute_polls_rpc;
+pub use polls::{execute_polls_rpc_at, execute_polls_rpc_with_rules};
+
+/// [`execute_pools_rpc_with_rules`] under the local devnet's genesis rules, for tests.
+#[cfg(test)]
+pub fn execute_pools_rpc(
+    req: &xcr_net_link::NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i64,
+) -> std::io::Result<(xcr_net_link::NodeRpcResponse, bool)> {
+    execute_pools_rpc_with_rules(
+        &crate::test_chain(),
+        req,
+        ledger,
+        unsettled_fee_bits,
+        &crate::test_genesis_rules(),
+    )
+}
+
+pub fn execute_pools_rpc_with_rules(
+    chain: &xcr_types::ChainDomain,
+    req: &xcr_net_link::NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i64,
+    rules: &xcr_consensus::ProtocolRules,
+) -> std::io::Result<(xcr_net_link::NodeRpcResponse, bool)> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    execute_pools_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
+}
+
+/// Runs an AMM pool, swap or oracle price-feed request at `now_unix`, or hands it to onboarding.
+pub fn execute_pools_rpc_at(
+    chain: &xcr_types::ChainDomain,
+    req: &xcr_net_link::NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i64,
+    rules: &xcr_consensus::ProtocolRules,
+    now_unix: u64,
+) -> std::io::Result<(xcr_net_link::NodeRpcResponse, bool)> {
+    if let Some(res) = amm_pools::execute_amm_pools_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
+    }
+    if let Some(res) = oracle_feeds::execute_oracle_feeds_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
+    }
+    execute_onboarding_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
+}
+
+pub(crate) fn is_pools_request(req: &xcr_net_link::NodeRpcRequest) -> bool {
+    amm_pools::is_amm_pool_request(req) || oracle_feeds::is_oracle_feed_request(req)
+}
+
+/// [`execute_onboarding_rpc_with_rules`] under the local devnet's genesis rules, for tests.
+#[cfg(test)]
+pub fn execute_onboarding_rpc(
+    req: &xcr_net_link::NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i64,
+) -> std::io::Result<(xcr_net_link::NodeRpcResponse, bool)> {
+    execute_onboarding_rpc_with_rules(
+        &crate::test_chain(),
+        req,
+        ledger,
+        unsettled_fee_bits,
+        &crate::test_genesis_rules(),
+    )
+}
+
+pub fn execute_onboarding_rpc_with_rules(
+    chain: &xcr_types::ChainDomain,
+    req: &xcr_net_link::NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i64,
+    rules: &xcr_consensus::ProtocolRules,
+) -> std::io::Result<(xcr_net_link::NodeRpcResponse, bool)> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    execute_onboarding_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
+}
+
+/// Runs an onboarding request (`free_transfers`, `held_payments`, `drops`, `burn_receipts`,
+/// `restricted_keys`) at `now_unix`, or hands anything else to the quantum-safe pool.
+pub fn execute_onboarding_rpc_at(
+    chain: &xcr_types::ChainDomain,
+    req: &xcr_net_link::NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i64,
+    rules: &xcr_consensus::ProtocolRules,
+    now_unix: u64,
+) -> std::io::Result<(xcr_net_link::NodeRpcResponse, bool)> {
+    if let Some(res) = free_transfers::execute_free_transfers_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
+    }
+    if let Some(res) = held_payments::execute_held_payments_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
+    }
+    if let Some(res) =
+        drops::execute_drops_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)?
+    {
+        return Ok(res);
+    }
+    if let Some(res) = burn_receipts::execute_burn_receipts_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
+    }
+    if let Some(res) = restricted_keys::execute_restricted_keys_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
+    }
+    Ok(
+        pq_pool::execute_pq_pool_rpc(chain, req, ledger, unsettled_fee_bits, rules)?.unwrap_or((
+            xcr_net_link::NodeRpcResponse::Error("unsupported contract RPC".to_owned()),
+            false,
+        )),
+    )
+}
+
+pub(crate) fn is_onboarding_request(req: &xcr_net_link::NodeRpcRequest) -> bool {
+    free_transfers::is_free_transfer_request(req)
+        || held_payments::is_held_payment_request(req)
+        || drops::is_drop_request(req)
+        || burn_receipts::is_burn_receipt_request(req)
+        || restricted_keys::is_restricted_key_request(req)
+}
+
+// xcr-rename: keep-begin (deprecated module shims; docs/NAMING_MIGRATION.md)
+#[deprecated(since = "0.5.8", note = "renamed to `cosigner_cancel`")]
+pub mod cancel_copilot {
+    pub use crate::cosigner_cancel::*;
+}
+
+#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
+pub mod legacy {
+    pub use crate::inheritance::*;
+}
+
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `free_transfers`, `held_payments`, `drops`, `burn_receipts`, and `restricted_keys`"
+)]
+pub mod onboarding {
+    #[cfg(test)]
+    pub use crate::execute_onboarding_rpc;
+    pub use crate::{
+        execute_onboarding_rpc_at, execute_onboarding_rpc_with_rules, refund_expired_held_payments,
+    };
+}
+
+#[deprecated(since = "0.5.8", note = "split into `amm_pools` and `oracle_feeds`")]
+pub mod pools {
+    pub use crate::amm_pools::*;
+    #[cfg(test)]
+    pub use crate::execute_pools_rpc;
+    pub use crate::oracle_feeds::*;
+    pub use crate::{execute_pools_rpc_at, execute_pools_rpc_with_rules};
+}
+// xcr-rename: keep-end
 
 use std::fs;
 use std::io::Write;

@@ -41,7 +41,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use xcr_storage::WalRecord;
 use xcr_types::{Address, Amount, EpochId, Hash32};
 
-use super::wan_sync::parse_synced_contracts;
+use super::state_sync_client::parse_synced_contracts;
 
 fn samples() -> Vec<WalRecord> {
     vec![

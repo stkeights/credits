@@ -140,9 +140,9 @@ pub(super) fn pay_local_currency(
             inv.recipient
         )
     })?;
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         &seed,
-        &crate::co_pilot::ShieldTo::both(&inv.recipient, recipient),
+        &crate::recipient_shield::ShieldTo::both(&inv.recipient, recipient),
         max_xcr,
     )
     .map_err(|e| e.to_string())?;

@@ -303,7 +303,7 @@ pub(crate) fn apply_verified_seal(
         .iter()
         .map(|(account, _)| *account)
         .collect();
-    crate::legacy::advance_legacy_policies_at_epoch(
+    crate::inheritance::advance_legacy_policies_at_epoch(
         &rules.network().chain_domain(),
         rules.rules_at(sealing_epoch),
         ledger,

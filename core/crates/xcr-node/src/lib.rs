@@ -43,10 +43,15 @@ pub mod mesh_node;
 pub mod self_update;
 
 pub use xcr_node_ledger::{
-    account_ops, add_unsettled_fee, btc_genesis_fetch, cancel_copilot, cancellable_sends,
-    charge_split, conserving, contracts, exchange, family, genesis_unlock, guardian, legacy,
-    onboarding, polls, pools, pq_pool, vault,
+    account_ops, add_unsettled_fee, amm_pools, btc_genesis_fetch, burn_receipts, cancellable_sends,
+    charge_split, conserving, contracts, cosigner_cancel, deposit_filter, drops, exchange,
+    execute_onboarding_rpc_at, execute_onboarding_rpc_with_rules, execute_polls_rpc_at,
+    execute_polls_rpc_with_rules, execute_pools_rpc_at, execute_pools_rpc_with_rules, family,
+    free_transfers, genesis_unlock, guardian, held_payments, inheritance, oracle_feeds, polls,
+    pq_pool, refund_expired_held_payments, restricted_keys, vault,
 };
+#[allow(deprecated)]
+pub use xcr_node_ledger::{cancel_copilot, legacy, onboarding, pools};
 
 pub use self_update::{
     AutoUpdateMode, RELEASE_AUTHORITY_ENV, active_release_authority, check_startup_boot_watchdog,

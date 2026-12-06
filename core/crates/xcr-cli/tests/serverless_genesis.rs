@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use xcr_cli::vault_cli::{unlock_genesis_with_headers, unlock_genesis_with_headers_hex};
+use xcr_cli::vault::{unlock_genesis_with_headers, unlock_genesis_with_headers_hex};
 use xcr_cli::{cli_shutdown_daemon, cli_unlock_mainnet_genesis};
 use xcr_consensus::{
     BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules,

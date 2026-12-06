@@ -6,7 +6,6 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "The node: peers, the epoch loop, payments, epoch seals, and the node's own wallet. A Linux server runs it as xcr-headless-node."
-autobins = false
 
 [dependencies]
 xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
@@ -33,10 +32,6 @@ xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }
-
-[[bin]]
-name = "xcr-headless-node"
-path = "src/main.rs"
 
 [[example]]
 name = "genesis_simulation"

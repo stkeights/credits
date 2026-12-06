@@ -55,9 +55,9 @@ pub(super) fn build_fee_cover_request(
             to.trim()
         )
     })?;
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         seed,
-        &crate::co_pilot::ShieldTo::both(to, recipient),
+        &crate::recipient_shield::ShieldTo::both(to, recipient),
         amount,
     )
     .map_err(|e| e.to_string())?;

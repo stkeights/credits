@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Drops (`xcrdrop1_...`) and burn receipts.
+//! Drops (`xcrdrop1_...`): creating, claiming and reclaiming multi-share bearer links.
 
 use crate::wallet_file::WalletFile;
 use std::io;
@@ -40,9 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
-use xcr_sdk::{
-    decode_drop_uri, sign_burn_receipt, sign_drop_claim, sign_drop_create, sign_drop_reclaim,
-};
+use xcr_sdk::{decode_drop_uri, sign_drop_claim, sign_drop_create, sign_drop_reclaim};
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
@@ -78,9 +76,9 @@ pub fn cli_drop_create_with_seed(
     node_addr: SocketAddr,
 ) -> io::Result<(String, NodeRpcResponse)> {
     // A drop pays whoever holds its link, up to `max_claims` times.
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         seed,
-        &crate::co_pilot::ShieldTo::nobody(),
+        &crate::recipient_shield::ShieldTo::nobody(),
         Amount::from_bits(each_amount.bits().saturating_mul(u64::from(max_claims))),
     )?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
@@ -185,45 +183,5 @@ pub fn cli_drop_reclaim_with_seed(
     )
 }
 
-/// Executes a verifiable deflationary `BurnReceipt` (`XCR` or `Token`).
-pub fn cli_burn_with_receipt(
-    wallet_path: &WalletFile,
-    asset_id_hex: Option<&str>,
-    amount_bits_or_units: u64,
-    memo: &str,
-    salt: [u8; 16],
-    node_addr: SocketAddr,
-) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let asset_id = match asset_id_hex {
-        Some(h) if !h.is_empty() => Some(Hash32::from_bytes(decode_hex32_cli(h).ok_or_else(
-            || io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars"),
-        )?)),
-        _ => None,
-    };
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt(
-        &crate::cli_chain(),
-        &seed,
-        asset_id.as_ref(),
-        amount_bits_or_units,
-        memo,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::BurnWithReceipt {
-            burn_id,
-            burner,
-            burner_pubkey,
-            asset_id,
-            amount_bits_or_units,
-            memo: memo.to_owned(),
-            fee,
-            salt,
-            signature_bytes,
-        },
-        DEFAULT_RPC_TIMEOUT,
-    )
-}
+#[deprecated(since = "0.5.8", note = "moved to `xcr_wallet::burn_receipts`")]
+pub use crate::burn_receipts::cli_burn_with_receipt;

@@ -48,7 +48,7 @@ pub(crate) fn cmd_vault_deposit(opts: &CliOpts) {
     } else {
         opts.timelock_secs.saturating_mul(1_000)
     };
-    match xcr_cli::vault_cli::cli_vault_deposit(&opts.wallet_path, amount, tl_ms, opts.node_addr) {
+    match xcr_cli::vault::cli_vault_deposit(&opts.wallet_path, amount, tl_ms, opts.node_addr) {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,
@@ -70,7 +70,7 @@ pub(crate) fn cmd_vault_withdraw(opts: &CliOpts) {
     let amount = opts.amount_override.unwrap_or_else(|| {
         Amount::from_chips(opts.chips).unwrap_or_else(|| fail("amount overflow"))
     });
-    match xcr_cli::vault_cli::cli_vault_withdraw(
+    match xcr_cli::vault::cli_vault_withdraw(
         &opts.wallet_path,
         Some(&opts.recipient),
         amount,
@@ -93,7 +93,7 @@ pub(crate) fn cmd_vault_withdraw(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_vault_cancel(opts: &CliOpts) {
-    match xcr_cli::vault_cli::cli_vault_cancel(
+    match xcr_cli::vault::cli_vault_cancel(
         &opts.wallet_path,
         opts.sub_id,
         opts.use_guardian,
@@ -117,7 +117,7 @@ pub(crate) fn cmd_vault_cancel(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_vault_status(opts: &CliOpts) {
-    match xcr_cli::vault_cli::cli_vault_status(&opts.wallet_path, opts.node_addr) {
+    match xcr_cli::vault::cli_vault_status(&opts.wallet_path, opts.node_addr) {
         Ok(info) => {
             println!("Owner Pocket         : {}", info.owner);
             println!("Safety Vault Balance : {}", info.balance.format_symbolic());

@@ -264,7 +264,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     }
     lines.push("node.pq_pool notes_accepted bad_tx_refused".to_owned());
 
-    let prices = crate::pools::execute_pools_rpc_at(
+    let prices = crate::execute_pools_rpc_at(
         &chain,
         &xcr_net_link::NodeRpcRequest::GetPoolsAndPrices,
         &mut ledger,
@@ -273,7 +273,7 @@ fn node_lines() -> Result<Vec<String>, String> {
         0,
     )
     .map_err(|e| format!("node.pools_and_onboarding: {e}"))?;
-    let unsigned_price = crate::pools::execute_pools_rpc_at(
+    let unsigned_price = crate::execute_pools_rpc_at(
         &chain,
         &xcr_net_link::NodeRpcRequest::SubmitPriceReport {
             tx_id: Hash32::ZERO,
@@ -310,7 +310,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     }
     lines.push("node.pools_and_onboarding prices_accepted unsigned_report_refused".to_owned());
 
-    let status = crate::cancel_copilot::copilot_status_reply(&ledger, &address, &rules, 0);
+    let status = crate::cosigner_cancel::copilot_status_reply(&ledger, &address, &rules, 0);
     if !matches!(
         status,
         xcr_net_link::NodeRpcResponse::CopilotStatus { in_force: None, .. }
@@ -359,7 +359,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     let not_vault = xcr_net_link::NodeRpcRequest::GetStatus;
     if !crate::vault::is_vault_read_rpc(&vault_read)
         || crate::vault::is_vault_read_rpc(&not_vault)
-        || crate::legacy::is_legacy_read_rpc(&not_vault)
+        || crate::inheritance::is_legacy_read_rpc(&not_vault)
     {
         return Err("node.vault_and_legacy classified a vault read as a write, or a status read as a vault read".to_owned());
     }

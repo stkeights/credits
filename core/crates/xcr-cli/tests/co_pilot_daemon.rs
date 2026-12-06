@@ -51,7 +51,7 @@ use xcr_cli::WalletFile;
 use xcr_cli::cancellable::{
     cancel_send_with_seed, list_pending, receipt_message, send_cancellable_with_seed, send_outcome,
 };
-use xcr_cli::co_pilot::{
+use xcr_cli::recipient_shield::{
     GuardedSend, NOTE_CARRIER_BITS, ShieldTo, WatchedStatus, add_ward, cancel_shielded,
     clear_co_pilot, cli_co_pilot_path, gate, load_book, request_undo, send_with_shield,
     set_co_pilot, set_shield, shield_route, sync, undo_with_code, watched_sends,

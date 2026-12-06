@@ -225,8 +225,7 @@ impl NodeState {
                     }
                 }
                 for client in pending.rpc_clients {
-                    let answer =
-                        pool_receipt(&self.ledger, spend_id, false, "invalid spend proof");
+                    let answer = pool_receipt(&self.ledger, spend_id, false, "invalid spend proof");
                     let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
                 }
                 continue;
@@ -536,8 +535,7 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || !self.fast_pool_spends() || self.is_pool_source_quarantined(src)
-        {
+        if self.standby_locked || !self.fast_pool_spends() || self.is_pool_source_quarantined(src) {
             return Ok(Flow::Continue);
         }
         let Some(spend) = PoolSpend::decode(&self.chain, &tx_bytes) else {

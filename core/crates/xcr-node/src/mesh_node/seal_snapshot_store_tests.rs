@@ -38,7 +38,7 @@
 use super::seal_snapshot_store::{
     SealSnapshotWriter, decode_snapshot, encode_snapshot, load_seal_snapshots,
 };
-use super::wan_sync::SealSnapshot;
+use super::snapshot_server::SealSnapshot;
 use super::*;
 
 fn temp_dir(name: &str) -> PathBuf {

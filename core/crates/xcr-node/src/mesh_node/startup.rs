@@ -97,7 +97,8 @@ pub fn run_mesh_peer_with_reward_pubkey(
     // Ids recently asked of peers, so a lookup miss is relayed at most every few seconds.
     let stealth_id_requests: BTreeMap<Hash32, Instant> = BTreeMap::new();
 
-    let mut endpoint = UdpQuicEndpoint::bind(cfg.bind_addr, 0x7270_0001, Duration::from_millis(4))?;
+    let mut endpoint =
+        DatagramEndpoint::bind(cfg.bind_addr, 0x7270_0001, Duration::from_millis(4))?;
     endpoint.spawn_receive_thread()?;
     let actual_bind = endpoint.local_addr();
     let _ = fs::write(
@@ -485,9 +486,9 @@ pub fn run_mesh_peer_with_reward_pubkey(
         committee,
         committee_history,
         consensus_clock: {
-            let init_mtp_unix = seal_chain
-                .last()
-                .map_or(last_seal_time_unix, |l| l.header.time_unix.max(last_seal_time_unix));
+            let init_mtp_unix = seal_chain.last().map_or(last_seal_time_unix, |l| {
+                l.header.time_unix.max(last_seal_time_unix)
+            });
             let mut clk = xcr_consensus::consensus_clock::ConsensusClock::new(init_mtp_unix);
             if active_epoch.0 > 0 {
                 clk.last_epoch = EpochId(active_epoch.0 - 1);
@@ -547,7 +548,7 @@ pub fn run_mesh_peer_with_reward_pubkey(
         pending_stealth_gossip: VecDeque::new(),
         pool_bad_proof_sources: BTreeMap::new(),
         pool_book,
-        private_relay: private_relay::PrivateRelay::new(),
+        private_relay: dandelion_relay::PrivateRelay::new(),
         reserved_seal_accounts: None,
         rules,
         saved_epoch_state,

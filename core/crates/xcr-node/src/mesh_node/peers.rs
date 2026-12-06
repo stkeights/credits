@@ -167,7 +167,7 @@ pub(super) fn save_peers(data_dir: &Path, peers: &[SocketAddr]) {
 /// Without a fresh cookie it asks for one instead (one full-size datagram, at most once a
 /// second); the dial loop starts the handshake once the cookie has arrived.
 pub(super) fn initiate_handshake(
-    endpoint: &mut UdpQuicEndpoint,
+    endpoint: &mut DatagramEndpoint,
     identity: &PeerIdentity,
     network_id: &Hash32,
     target_addr: SocketAddr,
@@ -200,7 +200,7 @@ pub(super) fn initiate_handshake(
 }
 
 pub(super) fn send_encrypted(
-    endpoint: &mut UdpQuicEndpoint,
+    endpoint: &mut DatagramEndpoint,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
     peer_addr: SocketAddr,
     msg: &P2pMessage,

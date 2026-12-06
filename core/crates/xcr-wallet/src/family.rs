@@ -664,7 +664,7 @@ fn set_up(
         n => n,
     };
     // A Family Account lets the child's key spend up to the cap, to anyone.
-    crate::co_pilot::gate(seed, &crate::co_pilot::ShieldTo::nobody(), cap)
+    crate::recipient_shield::gate(seed, &crate::recipient_shield::ShieldTo::nobody(), cap)
         .map_err(|e| e.to_string())?;
     let entropy = xcr_crypto::os_random_32();
     let grant = issue_family_grant(
@@ -717,7 +717,7 @@ fn change(
         .limits
         .map_or(0, |(_, _, v)| v)
         .saturating_add(1);
-    crate::co_pilot::gate(seed, &crate::co_pilot::ShieldTo::nobody(), cap)
+    crate::recipient_shield::gate(seed, &crate::recipient_shield::ShieldTo::nobody(), cap)
         .map_err(|e| e.to_string())?;
     let adj = sign_limited_key_adjust(&crate::cli_chain(), seed, &grant, version, cap, expiry_unix);
     receipt(rpc_call(
@@ -836,7 +836,7 @@ fn approve_ask(
     let memo = format!("Family: {name}");
     // Paid the way this wallet pays anyone: with the new-recipient shield on, a large first
     // payment to the shop leaves as a cancellable send.
-    match crate::co_pilot::send_with_shield(
+    match crate::recipient_shield::send_with_shield(
         seed,
         &parsed.recipient,
         ask.amount,
@@ -845,10 +845,10 @@ fn approve_ask(
         ctx.now_unix,
         ctx.node,
     ) {
-        Ok(crate::co_pilot::GuardedSend::Shielded(shielded)) => {
+        Ok(crate::recipient_shield::GuardedSend::Shielded(shielded)) => {
             Ok(format!("For {name}: {}", shielded.describe()))
         }
-        Ok(crate::co_pilot::GuardedSend::Sent(_)) => Ok(format!(
+        Ok(crate::recipient_shield::GuardedSend::Sent(_)) => Ok(format!(
             "Paid {} to {} for {name}.",
             ask.amount.format_display(),
             ask.recipient

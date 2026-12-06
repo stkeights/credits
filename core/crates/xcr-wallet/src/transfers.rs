@@ -117,7 +117,7 @@ pub fn lookup_onchain_handle(name: &str, node_addr: SocketAddr) -> io::Result<Ha
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
-    match crate::names::validate_handle_resolution_response(&canon, resp)? {
+    match crate::handles::validate_handle_resolution_response(&canon, resp)? {
         NodeRpcResponse::HandleResolution {
             found: true,
             stealth_uri,
@@ -210,7 +210,7 @@ pub fn cli_send_bulletproof_payment_with_memo_with_seed(
 }
 
 /// `guard` is true for every payment the owner chose: it then passes the new-recipient shield's
-/// gate ([`crate::co_pilot::gate`]) before anything is signed, and a wallet opened with a duress
+/// gate ([`crate::recipient_shield::gate`]) before anything is signed, and a wallet opened with a duress
 /// PIN raises its silent SOS about it ([`crate::silent_sos::observe`]). Only protocol traffic
 /// goes out with it false: the co-pilot's own notes, which carry a few bits, and the silent
 /// SOS's carrier and courier payments.
@@ -253,13 +253,13 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
         resolve_recipient_destination(wallet_path_opt, recipient, node_addr)?;
     let final_amount = uri_amount.filter(|a| !a.is_zero()).unwrap_or(amount);
     let private_address = target_meta.to_uri();
-    let shield_to = crate::co_pilot::ShieldTo {
+    let shield_to = crate::recipient_shield::ShieldTo {
         text: Some(recipient),
         private: Some(&private_address),
         address: None,
     };
     if guard {
-        crate::co_pilot::gate(master, &shield_to, final_amount)?;
+        crate::recipient_shield::gate(master, &shield_to, final_amount)?;
     }
     let final_memo = if !memo.trim().is_empty() {
         memo.trim().to_owned()
@@ -319,7 +319,7 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
     } = &resp
     {
         if guard {
-            crate::co_pilot::remember_paid(master, &shield_to);
+            crate::recipient_shield::remember_paid(master, &shield_to);
         }
         let encrypted_memo = seal_stealth_memo(&memo_key, &final_memo);
         let _ = rpc_call(
@@ -375,7 +375,7 @@ pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io:
             },
             DEFAULT_RPC_TIMEOUT,
         )?;
-        return match crate::names::validate_handle_resolution_response(&canon, resp)? {
+        return match crate::handles::validate_handle_resolution_response(&canon, resp)? {
             NodeRpcResponse::HandleResolution {
                 found: true, owner, ..
             } => Ok(owner),

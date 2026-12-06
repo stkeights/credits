@@ -63,9 +63,9 @@ pub fn cli_held_payment_create(
     } else {
         cli_resolve_account_address(recipient_str, node_addr)?
     };
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         &seed,
-        &crate::co_pilot::ShieldTo::both(recipient_str, recipient),
+        &crate::recipient_shield::ShieldTo::both(recipient_str, recipient),
         amount,
     )?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);

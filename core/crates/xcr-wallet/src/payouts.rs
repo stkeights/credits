@@ -146,9 +146,9 @@ pub fn cli_send_multi_payout(
     let private_addresses: Vec<String> =
         targets.iter().map(|(_, meta, ..)| meta.to_uri()).collect();
     for ((dest, _, amt, _), private) in targets.iter().zip(&private_addresses) {
-        crate::co_pilot::gate(
+        crate::recipient_shield::gate(
             &master,
-            &crate::co_pilot::ShieldTo {
+            &crate::recipient_shield::ShieldTo {
                 text: Some(dest),
                 private: Some(private),
                 address: None,
@@ -250,7 +250,10 @@ pub fn cli_send_multi_payout(
                     tx_id.to_hex(),
                     format!("{dest}: {note}"),
                 );
-                crate::co_pilot::remember_paid(&master, &crate::co_pilot::ShieldTo::text(&dest));
+                crate::recipient_shield::remember_paid(
+                    &master,
+                    &crate::recipient_shield::ShieldTo::text(&dest),
+                );
                 receipts.push((dest, amt, tx_id, finality_latency_ms));
             }
             NodeRpcResponse::FastPayReceipt { message, .. } => {

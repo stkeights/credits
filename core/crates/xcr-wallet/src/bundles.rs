@@ -162,7 +162,11 @@ pub fn cli_execute_bundle_ops_with_seed(
 ) -> io::Result<NodeRpcResponse> {
     for op in ops {
         if let BundleOp::TransferXcr { to, amount } = op {
-            crate::co_pilot::gate(seed, &crate::co_pilot::ShieldTo::address(*to), *amount)?;
+            crate::recipient_shield::gate(
+                seed,
+                &crate::recipient_shield::ShieldTo::address(*to),
+                *amount,
+            )?;
         }
     }
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);

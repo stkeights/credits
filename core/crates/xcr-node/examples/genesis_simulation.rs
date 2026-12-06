@@ -51,7 +51,7 @@ use xcr_consensus::{
     assign_validators_to_shards, tx_signing_digest,
 };
 use xcr_crypto::{Keypair, Scalar, Signature, SignatureScheme, domain_hash};
-use xcr_net_link::{ChannelTag, UdpQuicEndpoint};
+use xcr_net_link::{ChannelTag, DatagramEndpoint};
 use xcr_ponc::{ComputeShare, EpochSettlement, EpochShareDag, PoncVmConfig};
 use xcr_sdk::{CreditWallet, MobileLightClient};
 use xcr_storage::{PersistentLedger, WalRecord};
@@ -101,14 +101,14 @@ pub fn run_live_udp_quorum_1rtt(
     let mut val_endpoints = Vec::with_capacity(validators.len());
     let mut val_addrs: Vec<SocketAddr> = Vec::with_capacity(validators.len());
     for idx in 0..validators.len() {
-        let ep = UdpQuicEndpoint::bind_loopback(0x9000 + idx as u64, timeout)
+        let ep = DatagramEndpoint::bind_loopback(0x9000 + idx as u64, timeout)
             .expect("bind validator loopback UDP socket");
         val_addrs.push(ep.local_addr());
         val_endpoints.push(ep);
     }
 
     let mut client_ep =
-        UdpQuicEndpoint::bind_loopback(0x0001, timeout).expect("bind wallet loopback UDP socket");
+        DatagramEndpoint::bind_loopback(0x0001, timeout).expect("bind wallet loopback UDP socket");
     let epoch = committee.epoch;
 
     thread::scope(|s| {

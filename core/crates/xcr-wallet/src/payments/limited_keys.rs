@@ -154,10 +154,10 @@ pub(super) fn issue_limited_key(
     // A limited key lets its holder spend up to the cap: the shield judges it as a payment
     // of the cap to the one recipient it allows, or to nobody in particular.
     let shield_to = allowed.map_or_else(
-        crate::co_pilot::ShieldTo::nobody,
-        crate::co_pilot::ShieldTo::address,
+        crate::recipient_shield::ShieldTo::nobody,
+        crate::recipient_shield::ShieldTo::address,
     );
-    crate::co_pilot::gate(&seed, &shield_to, max_spend).map_err(|e| e.to_string())?;
+    crate::recipient_shield::gate(&seed, &shield_to, max_spend).map_err(|e| e.to_string())?;
     let entropy = xcr_crypto::os_random_32();
     let grant = LimitedKeyGrant::issue(
         &crate::cli_chain(),

@@ -129,9 +129,9 @@ pub fn cli_presigned_sign_offline(
     let seed = load_wallet_seed(wallet_path)?;
     if let Some(req) = PresignedTransferV2::from_uri(presigned_uri) {
         // Signing is what authorises the payment; anyone can broadcast it afterwards.
-        crate::co_pilot::gate(
+        crate::recipient_shield::gate(
             &seed,
-            &crate::co_pilot::ShieldTo::address(req.recipient),
+            &crate::recipient_shield::ShieldTo::address(req.recipient),
             req.amount,
         )?;
         let (pk, signature_bytes) = req
@@ -151,9 +151,9 @@ pub fn cli_presigned_sign_offline(
         )
     })?;
     // Signing is what authorises the payment; anyone can broadcast it afterwards.
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         &seed,
-        &crate::co_pilot::ShieldTo::address(req.recipient),
+        &crate::recipient_shield::ShieldTo::address(req.recipient),
         req.amount,
     )?;
     let (pk, signature_bytes) = req

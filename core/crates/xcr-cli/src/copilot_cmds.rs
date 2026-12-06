@@ -37,17 +37,17 @@
 use std::path::PathBuf;
 
 use xcr_cli::cancellable::{CancellableBook, time_left_label, window_label};
-use xcr_cli::co_pilot::{
-    ShieldedOutcome, add_ward, clear_co_pilot, cli_co_pilot_path_for, keep_shield, load_book,
-    request_undo, set_co_pilot, set_shield, shield_route_with_window, sync, trust_recipient,
-    undo_code_for, undo_with_code, untrust_recipient, watched_sends,
-};
 use xcr_cli::community::parse_id;
-use xcr_cli::copilot_chain::{
+use xcr_cli::cosigner_cancel::{
     copilot_cancel, copilot_status, my_copilot_key_code, register_copilot, unregister_copilot,
     watched_sender,
 };
 use xcr_cli::load_wallet_seed;
+use xcr_cli::recipient_shield::{
+    ShieldedOutcome, add_ward, clear_co_pilot, cli_co_pilot_path_for, keep_shield, load_book,
+    request_undo, set_co_pilot, set_shield, shield_route_with_window, sync, trust_recipient,
+    undo_code_for, undo_with_code, untrust_recipient, watched_sends,
+};
 use xcr_sdk::co_pilot::{
     ChangeOutcome, DEFAULT_SHIELD_WINDOW_SECS, ShieldPolicy, network_window_limits,
 };

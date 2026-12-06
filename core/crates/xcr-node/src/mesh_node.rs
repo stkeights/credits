@@ -45,9 +45,9 @@
 //! This file holds `NodeState`, the state one node keeps while it runs. What the node does with
 //! it is in the modules below, one topic each: starting up (`startup`), the main loop (`tick`),
 //! share computation and sealing (`compute`, `seal_agreement`, `seal_apply`), payments (`fast_pay`,
-//! `payment_verify`, `payment_guards`, `votes`, `commits`), contract operations
+//! `payment_verify`, `payment_guards`, `fast_path_coordinator`, `vote_batch_signer`, `commits`), contract operations
 //! (`contract_ops`, `contract_routing`), peers and sync (`peers`, `peer_handlers`, `frames`,
-//! `gossip_outbox`, `wan_sync`, `sync_handlers`) and client requests (`client_rpc` and the
+//! `gossip_outbox`, `dandelion_relay`, `snapshot_server`, `state_sync_client`, `sync_handlers`) and client requests (`client_rpc` and the
 //! `rpc_*` and `stealth_*` modules).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -77,9 +77,9 @@ use xcr_net_link::MAX_EPOCH_SEAL_SHARES;
 use xcr_net_link::SealReserves;
 use xcr_net_link::p2p::SealHeader;
 use xcr_net_link::{
-    ChannelTag, HolePunchPlan, InboundHandshakes, KademliaRoutingTable, LanRendezvousBeacon,
-    NatDetector, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, PeerDescriptor,
-    SyncItem, UdpQuicEndpoint, WireFrame, hello_chain_id_hash, paginate_sync_items,
+    ChannelTag, DatagramEndpoint, HolePunchPlan, InboundHandshakes, KademliaRoutingTable,
+    LanRendezvousBeacon, NatDetector, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket,
+    P2pMessage, PeerDescriptor, SyncItem, WireFrame, hello_chain_id_hash, paginate_sync_items,
 };
 use xcr_net_operator::seal_chain::{SealLink, SealProof};
 #[cfg(test)]
@@ -119,33 +119,33 @@ mod handovers;
 mod identity;
 pub use identity::{PAY_TO_FILE, pay_to_bytes, pay_to_pubkey};
 mod compute;
+mod dandelion_relay;
+mod fast_path_coordinator;
+mod fast_path_gossip;
 mod payment_guards;
-mod payment_handlers;
 mod payment_verify;
 mod peer_handlers;
 mod peers;
 mod ponc_miner;
 mod pool_spend_handlers;
 mod pool_spends;
-mod private_relay;
 mod rate_limits;
 mod seal_agreement;
 mod seal_apply;
 mod seal_chain_store;
 mod seal_snapshot_store;
+mod share_gossip;
 mod side_log;
+mod snapshot_server;
 mod startup;
+mod state_sync_client;
 mod stealth_handlers;
 mod stealth_store;
-mod vote;
 
-pub(crate) use xcr_node_ledger::{
-    STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES, StealthAnnouncement,
-};
+pub(crate) use xcr_node_ledger::{STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES, StealthAnnouncement};
 mod sync_handlers;
 mod tick;
-mod votes;
-mod wan_sync;
+mod vote_batch_signer;
 
 use anchors::*;
 use client_rpc::*;
@@ -166,10 +166,11 @@ use pool_spend_handlers::*;
 pub(crate) use pool_spends::*;
 use rate_limits::*;
 pub(crate) use seal_apply::*;
+use snapshot_server::*;
 pub use startup::*;
+use state_sync_client::*;
 pub(crate) use stealth_store::*;
-use votes::*;
-use wan_sync::*;
+use vote_batch_signer::*;
 
 /// Locks `m`, recovering the data if another thread panicked while holding it. A poisoned
 /// lock otherwise makes every later `lock().unwrap()` panic too, spreading one thread's
@@ -205,7 +206,7 @@ struct NodeState {
     consensus_clock: xcr_consensus::consensus_clock::ConsensusClock,
     dht: KademliaRoutingTable,
     dial_failures: BTreeMap<SocketAddr, (u32, Instant)>,
-    endpoint: UdpQuicEndpoint,
+    endpoint: DatagramEndpoint,
     endurance_pool: SecurityEndurancePool,
     epoch_start_tx_count: usize,
     epoch_started_at: Instant,
@@ -274,8 +275,8 @@ struct NodeState {
     pool_bad_proof_sources: BTreeMap<std::net::IpAddr, Instant>,
     /// Pool spends, their certificates, this member's votes and seals' lists (`pool_spends.rs`).
     pool_book: PoolSpendBook,
-    /// Single-hop outbound peer forwarding with `350 ms` fallback broadcast (`private_relay.rs`).
-    private_relay: private_relay::PrivateRelay,
+    /// Single-hop outbound peer forwarding with `350 ms` fallback broadcast (`dandelion_relay.rs`).
+    private_relay: dandelion_relay::PrivateRelay,
     reserved_seal_accounts: Option<BTreeSet<Address>>,
     /// The protocol rules this release defines for the network, looked up by epoch.
     rules: RuleSchedule,
@@ -290,7 +291,7 @@ struct NodeState {
     epoch0_seed: Hash32,
     /// The ledger as it stood right after each of the last two seals this node applied, for
     /// joiners: a snapshot is served once the next seal's certificate attests its root.
-    seal_snapshots: VecDeque<wan_sync::SealSnapshot>,
+    seal_snapshots: VecDeque<snapshot_server::SealSnapshot>,
     /// Puts each pinned snapshot on disk, so a restarted node serves joiners at once.
     seal_snapshot_writer: seal_snapshot_store::SealSnapshotWriter,
     sessions: BTreeMap<SocketAddr, EstablishedPeer>,
@@ -436,7 +437,7 @@ mod stale_limit_rescue_tests;
 #[cfg(test)]
 mod stealth_page_tests;
 #[cfg(test)]
-mod supply_floor_tests;
+mod supply_line_tests;
 #[cfg(test)]
 mod sync_snapshot_tests;
 #[cfg(test)]

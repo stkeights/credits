@@ -61,7 +61,11 @@ pub fn cli_create_bearer_voucher(
 ) -> io::Result<(String, String, NodeRpcResponse)> {
     let master = load_wallet_seed(wallet_path)?;
     // A voucher pays whoever holds its link.
-    crate::co_pilot::gate(&master, &crate::co_pilot::ShieldTo::nobody(), amount)?;
+    crate::recipient_shield::gate(
+        &master,
+        &crate::recipient_shield::ShieldTo::nobody(),
+        amount,
+    )?;
     let mut kp = xcr_sdk::account_keypair(&master);
     let from = kp.address();
 

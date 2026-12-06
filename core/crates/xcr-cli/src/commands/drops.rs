@@ -32,9 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Drop commands and burn-with-receipt.
+//! Multi-claim drop commands (`drop-create`, `drop-claim`, `drop-reclaim`).
 
-use xcr_cli::{cli_burn_with_receipt, cli_drop_claim, cli_drop_create, cli_drop_reclaim};
+use xcr_cli::{cli_drop_claim, cli_drop_create, cli_drop_reclaim};
 use xcr_crypto::domain_hash;
 use xcr_net_link::NodeRpcResponse;
 use xcr_types::Amount;
@@ -138,57 +138,4 @@ pub(crate) fn cmd_drop_reclaim(opts: &CliOpts) {
         Ok(other) => println!("Unexpected reply: {other:?}"),
         Err(e) => fail(&format!("drop-reclaim failed: {e}")),
     };
-}
-
-/// `xcr-cli burn-xcr`.
-pub(crate) fn cmd_burn_xcr(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        amount_override,
-        chips,
-        memo,
-        contract_id_hex,
-        asset_supply,
-        ..
-    } = opts.clone();
-    let cmd = opts.cmd.as_str();
-    let resolved_amount = || -> Amount {
-        amount_override
-            .unwrap_or_else(|| Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow")))
-    };
-    {
-        let is_asset = cmd == "burn-token";
-        let os_ent = xcr_crypto::os_random_32();
-        let h = domain_hash("XCR.CLI.BURN.V1", &[&os_ent]).0;
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&h[..16]);
-        let amt_u64 = if is_asset {
-            asset_supply
-        } else {
-            resolved_amount().bits()
-        };
-        match cli_burn_with_receipt(
-            &wallet_path,
-            is_asset.then_some(contract_id_hex.as_str()),
-            amt_u64,
-            &memo,
-            salt,
-            node_addr,
-        ) {
-            Ok(NodeRpcResponse::ContractReceipt {
-                accepted,
-                contract_id,
-                new_state_root,
-                message,
-                ..
-            }) => {
-                println!("Burn receipt   : {accepted} ({message})");
-                println!("Burn Receipt ID: {contract_id}");
-                println!("WAL State Root : {new_state_root}");
-            }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
-            Err(e) => fail(&format!("{cmd} failed: {e}")),
-        }
-    }
 }

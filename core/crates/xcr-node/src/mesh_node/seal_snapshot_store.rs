@@ -48,7 +48,7 @@
 //! it serves one only once its chain of seals holds the certificate that attests its root, as
 //! for a snapshot taken in this run.
 
-use super::wan_sync::{SEAL_SNAPSHOTS_KEPT, SealSnapshot};
+use super::snapshot_server::{SEAL_SNAPSHOTS_KEPT, SealSnapshot};
 use super::*;
 
 const SNAPSHOT_DIR: &str = "seal_snapshots";

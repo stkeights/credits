@@ -531,9 +531,9 @@ pub(super) fn sign_for_relay(
     if amount.is_zero() {
         return Err("Enter an amount.".into());
     }
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         &s.seed,
-        &crate::co_pilot::ShieldTo::both(to, recipient),
+        &crate::recipient_shield::ShieldTo::both(to, recipient),
         amount,
     )
     .map_err(|e| e.to_string())?;

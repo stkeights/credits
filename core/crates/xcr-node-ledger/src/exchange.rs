@@ -110,8 +110,8 @@ pub fn execute_exchange_rpc_at(
             now_unix,
         );
     }
-    if crate::pools::is_pools_request(req) || crate::onboarding::is_onboarding_request(req) {
-        return crate::pools::execute_pools_rpc_at(
+    if crate::is_pools_request(req) || crate::is_onboarding_request(req) {
+        return crate::execute_pools_rpc_at(
             chain,
             req,
             ledger,
@@ -128,7 +128,7 @@ pub fn execute_exchange_rpc_at(
     ) {
         return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);
     }
-    crate::pools::execute_pools_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
+    crate::execute_pools_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
 }
 
 #[cfg(test)]

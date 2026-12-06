@@ -410,14 +410,14 @@ pub fn cli_keys_seed(master_seed: &[u8; 32]) -> [u8; 32] {
 /// master seed itself ([`load_master_seed`]).
 ///
 /// Opening a wallet file also tells this process where that wallet keeps its new-recipient
-/// shield settings ([`crate::co_pilot::register_shield_store`]), so every send from it is
+/// shield settings ([`crate::recipient_shield::register_shield_store`]), so every send from it is
 /// checked against them.
 pub fn load_wallet_seed<W: WalletSource + ?Sized>(wallet: &W) -> io::Result<[u8; 32]> {
     let path = wallet.wallet_path();
     let seed = cli_keys_seed(&load_master_seed(wallet)?);
-    crate::co_pilot::register_shield_store(
+    crate::recipient_shield::register_shield_store(
         &seed,
-        crate::co_pilot::cli_co_pilot_path_for(path, &seed),
+        crate::recipient_shield::cli_co_pilot_path_for(path, &seed),
     );
     // Every wallet, the same call: see `silent_sos::arm`.
     crate::silent_sos::arm(&crate::silent_sos::sos_kit_path(path), &seed);

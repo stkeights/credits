@@ -63,7 +63,7 @@ use xcr_sdk::estate_seal::{
 use xcr_stark::pool::LegacySweepKey;
 use xcr_types::{Address, Amount};
 
-use crate::legacy_cli::{fetch_finalized_legacy_epoch, sweep_legacy_pool};
+use crate::inheritance::{fetch_finalized_legacy_epoch, sweep_legacy_pool};
 use crate::load_wallet_seed;
 use crate::pq_wallet::pool_spending_key;
 
@@ -202,7 +202,7 @@ pub enum EstateStage {
 }
 
 /// Reads the stage from the node's status for the owner (only the owner can fetch it:
-/// [`crate::legacy_cli::fetch_legacy_owner_status_with_seed`]).
+/// [`crate::inheritance::fetch_legacy_owner_status_with_seed`]).
 pub fn estate_stage(st: &LegacyOwnerStatusWire) -> EstateStage {
     if !st.has_policy {
         return EstateStage::NoPlan;

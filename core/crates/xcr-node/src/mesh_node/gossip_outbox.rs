@@ -144,7 +144,7 @@ impl GossipOutbox {
 
 /// Sends state gossip to every session except `exclude`, each copy tracked until acknowledged.
 pub(super) fn broadcast_reliable(
-    endpoint: &mut UdpQuicEndpoint,
+    endpoint: &mut DatagramEndpoint,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
     outbox: &mut GossipOutbox,
     exclude: Option<SocketAddr>,
@@ -168,7 +168,7 @@ pub(super) fn broadcast_reliable(
 }
 
 pub(super) fn broadcast_encrypted(
-    endpoint: &mut UdpQuicEndpoint,
+    endpoint: &mut DatagramEndpoint,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
     exclude: Option<SocketAddr>,
     msg: &P2pMessage,

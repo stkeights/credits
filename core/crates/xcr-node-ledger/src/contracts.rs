@@ -182,7 +182,7 @@ fn execute_contract_rpc_unchecked(
     }
 }
 
-mod checks;
+mod cheques;
 mod swaps;
 
 use swaps::*;
@@ -240,7 +240,7 @@ fn reject(ledger: &PersistentLedger, id: Hash32, msg: &str) -> NodeRpcResponse {
 }
 
 #[cfg(test)]
-mod metered_checks_tests;
+mod metered_cheques_tests;
 #[cfg(test)]
 mod milestone_pledges_tests;
 #[cfg(test)]

@@ -46,7 +46,7 @@
 //!   longest-standing first, in [`ANCHORS_FILE`] with the identity each one proved;
 //! - on start the node dials its anchors before any other address;
 //! - the transport never evicts an anchor to make room for another peer
-//!   (`UdpQuicEndpoint::set_peer_protected`), and a newcomer never takes an anchor's place
+//!   (`DatagramEndpoint::set_peer_protected`), and a newcomer never takes an anchor's place
 //!   while the anchor is healthy;
 //! - an anchor is dropped only when it has had no healthy session for [`ANCHOR_GRACE`], or
 //!   when the address answers with a different identity.

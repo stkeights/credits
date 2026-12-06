@@ -851,7 +851,7 @@ pub fn cli_pool_pay_innocent(
 ) -> io::Result<InnocentPayment> {
     let clean = CleanSet::from_bytes(clean_set).ok_or_else(|| bad("malformed clean set"))?;
     let seed = load_wallet_seed(wallet_path)?;
-    crate::co_pilot::gate(&seed, &crate::co_pilot::ShieldTo::text(to), amount)?;
+    crate::recipient_shield::gate(&seed, &crate::recipient_shield::ShieldTo::text(to), amount)?;
     let key = pool_spending_key(&seed);
     let view = cli_pool_scan(wallet_path, node_addr)?;
     build_innocent_payment(
@@ -1014,9 +1014,9 @@ pub fn cli_pool_send(
     fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         &load_wallet_seed(wallet_path)?,
-        &crate::co_pilot::ShieldTo::text(to),
+        &crate::recipient_shield::ShieldTo::text(to),
         amount,
     )?;
     let need = amount.bits().saturating_add(fee.bits());

@@ -55,7 +55,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_cli::WalletFile;
 use xcr_cli::cancellable::{list_pending, send_outcome};
-use xcr_cli::copilot_chain::{copilot_status, my_copilot_key_code};
+use xcr_cli::cosigner_cancel::{copilot_status, my_copilot_key_code};
 use xcr_cli::{cli_init_wallet, cli_shutdown_daemon, load_wallet_seed};
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::run_node_daemon;

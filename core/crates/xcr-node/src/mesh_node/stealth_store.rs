@@ -81,9 +81,8 @@ pub(super) fn stealth_output_page_with_candidates(
         }
         let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
         out.push((addr, amt, *eph, *vt, primary_memo, kem_ct.clone()));
-        for ((ex_eph, ex_vt, ex_ct), ex_memo) in extras
-            .iter()
-            .take(MAX_STEALTH_CANDIDATES_PER_UTXO - 1)
+        for ((ex_eph, ex_vt, ex_ct), ex_memo) in
+            extras.iter().take(MAX_STEALTH_CANDIDATES_PER_UTXO - 1)
         {
             out.push((addr, amt, *ex_eph, *ex_vt, ex_memo.clone(), ex_ct.clone()));
         }
@@ -170,10 +169,11 @@ pub(crate) fn load_stealth_directory(data_dir: &Path) -> BTreeMap<Hash32, Vec<u8
     for rec in raw[..clean_len].as_chunks::<STEALTH_META_ADDRESS_BYTES>().0 {
         if StealthMetaAddress::from_bytes(rec).is_some() {
             let id = stealth_address_id(rec);
-            if !map.contains_key(&id) && map.len() >= MAX_STEALTH_DIRECTORY {
-                if let Some(evict) = map.keys().next().copied() {
-                    map.remove(&evict);
-                }
+            if !map.contains_key(&id)
+                && map.len() >= MAX_STEALTH_DIRECTORY
+                && let Some(evict) = map.keys().next().copied()
+            {
+                map.remove(&evict);
             }
             map.insert(id, rec.to_vec());
         }

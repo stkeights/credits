@@ -133,14 +133,14 @@ fn backup(dir: &Path) -> Result<String, String> {
 }
 
 fn bitcoin_swaps() -> Result<String, String> {
-    if crate::bitcoin_swaps::cli_decode_bolt11("not-an-invoice").is_ok() {
+    if crate::bolt11_swaps::cli_decode_bolt11("not-an-invoice").is_ok() {
         return fail("bitcoin_swaps", "refuse_invoice");
     }
     let hash = Hash32::from_bytes([3; 32]);
     let encoded =
         xcr_sdk::Bolt11Invoice::encode_with_sig("lnbc", Some(1_000), 1, &hash, "hi", 60, &[1; 65])
             .map_err(|_| "bitcoin_swaps accept_encode".to_string())?;
-    if crate::bitcoin_swaps::cli_decode_bolt11(&encoded).is_err() {
+    if crate::bolt11_swaps::cli_decode_bolt11(&encoded).is_err() {
         return fail("bitcoin_swaps", "accept_invoice");
     }
     Ok(row("bitcoin_swaps", "lnbc_invoice", "not_an_invoice"))
@@ -184,9 +184,9 @@ fn cash_links() -> Result<String, String> {
 }
 
 fn co_pilot(dir: &Path) -> Result<String, String> {
-    let off = crate::co_pilot::shield_decision(
+    let off = crate::recipient_shield::shield_decision(
         &SEED,
-        &crate::co_pilot::ShieldTo::text("ada"),
+        &crate::recipient_shield::ShieldTo::text("ada"),
         Amount::from_bits(1),
     )
     .map_err(|e| format!("co_pilot accept_off {e}"))?;
@@ -194,8 +194,8 @@ fn co_pilot(dir: &Path) -> Result<String, String> {
         return fail("co_pilot", "accept_shield_off");
     }
     let book = dir.join("shield.dat");
-    crate::co_pilot::register_shield_store(&SEED, book.clone());
-    crate::co_pilot::set_shield(
+    crate::recipient_shield::register_shield_store(&SEED, book.clone());
+    crate::recipient_shield::set_shield(
         &book,
         &SEED,
         xcr_sdk::ShieldPolicy {
@@ -205,9 +205,9 @@ fn co_pilot(dir: &Path) -> Result<String, String> {
         },
     )
     .map_err(|e| format!("co_pilot set_shield {e}"))?;
-    let stopped = crate::co_pilot::gate(
+    let stopped = crate::recipient_shield::gate(
         &SEED,
-        &crate::co_pilot::ShieldTo::text("ada"),
+        &crate::recipient_shield::ShieldTo::text("ada"),
         Amount::from_bits(10),
     );
     if stopped.is_ok() {
@@ -242,7 +242,7 @@ fn community() -> Result<String, String> {
 }
 
 fn copilot_chain() -> Result<String, String> {
-    match crate::copilot_chain::register_copilot(&SEED, "nope", nowhere()) {
+    match crate::cosigner_cancel::register_copilot(&SEED, "nope", nowhere()) {
         Err(msg) if msg.contains("isn't a co-pilot code") => {
             Ok(skipped("copilot_chain", "bad_copilot_code_refused"))
         }
@@ -299,15 +299,15 @@ fn duress_pin(dir: &Path) -> Result<String, String> {
 }
 
 fn escrow(wallet: &crate::wallet_file::WalletFile) -> Result<String, String> {
-    if crate::escrow::cli_paychan_tick_offline(wallet, "zz", Amount::from_bits(1)).is_ok() {
+    if crate::paychan::cli_paychan_tick_offline(wallet, "zz", Amount::from_bits(1)).is_ok() {
         return fail("escrow", "refuse_channel");
     }
-    let secret = crate::escrow::cli_generate_htlc_secret([9; 32]);
+    let secret = crate::htlc::cli_generate_htlc_secret([9; 32]);
     if secret.0.is_empty() || secret.1.is_empty() {
         return fail("escrow", "accept_secret");
     }
     let channel = "ab".repeat(32);
-    let uri = crate::escrow::cli_paychan_tick_offline(wallet, &channel, Amount::from_bits(1))
+    let uri = crate::paychan::cli_paychan_tick_offline(wallet, &channel, Amount::from_bits(1))
         .map_err(|e| format!("escrow accept_tick {e}"))?;
     if uri.is_empty() {
         return fail("escrow", "accept_tick");
@@ -478,10 +478,10 @@ fn merchant() -> Result<String, String> {
 
 fn metered_checks() -> Result<String, String> {
     let id = "11".repeat(32);
-    if crate::metered_checks::metered_check_id_of(&id).is_none() {
+    if crate::metered_cheques::metered_check_id_of(&id).is_none() {
         return fail("metered_checks", "accept_id");
     }
-    if crate::metered_checks::metered_check_id_of("nope").is_some() {
+    if crate::metered_cheques::metered_check_id_of("nope").is_some() {
         return fail("metered_checks", "refuse_id");
     }
     Ok(row("metered_checks", "64_hex", "nope"))
@@ -509,7 +509,7 @@ fn multisig_accounts() -> Result<String, String> {
 }
 
 fn names() -> Result<String, String> {
-    match crate::names::cli_register_handle_with_seed(&SEED, "ab", nowhere()) {
+    match crate::handles::cli_register_handle_with_seed(&SEED, "ab", nowhere()) {
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
             Ok(skipped("names", "short_handle_refused"))
         }
@@ -657,11 +657,11 @@ fn safe_send() -> Result<String, String> {
 }
 
 fn script_vaults(wallet: &crate::wallet_file::WalletFile) -> Result<String, String> {
-    if crate::script_vaults::cli_build_inheritance_script(wallet, "zz", 1).is_ok() {
+    if crate::credscript::cli_build_inheritance_script(wallet, "zz", 1).is_ok() {
         return fail("script_vaults_and_tokens", "refuse_heir");
     }
     let heir = hybrid_hex(7);
-    if crate::script_vaults::cli_build_inheritance_script(wallet, &heir, 1).is_err() {
+    if crate::credscript::cli_build_inheritance_script(wallet, &heir, 1).is_err() {
         return fail("script_vaults_and_tokens", "accept_script");
     }
     if crate::tokens::cli_issue_token_with_seed(&SEED, "!!!", 1, [1; 16], nowhere()).is_ok() {
@@ -707,14 +707,14 @@ fn swaps() -> Result<String, String> {
         scheme: SignatureScheme::AccountSchnorr25519,
         merkle_root: Hash32::from_bytes([8; 32]),
     };
-    let hex = crate::swaps::encode_pubkey_hex66(&key);
-    if crate::swaps::decode_pubkey_hex66(&hex) != Some(key) {
+    let hex = crate::fiat_escrow::encode_pubkey_hex66(&key);
+    if crate::fiat_escrow::decode_pubkey_hex66(&hex) != Some(key) {
         return fail("swaps", "accept_pubkey");
     }
-    if crate::swaps::decode_pubkey_hex66("zz").is_some() {
+    if crate::fiat_escrow::decode_pubkey_hex66("zz").is_some() {
         return fail("swaps", "refuse_pubkey");
     }
-    if crate::swaps::trade_limit_xcr(0) == 0 {
+    if crate::fiat_escrow::trade_limit_xcr(0) == 0 {
         return fail("swaps", "accept_limit");
     }
     Ok(row("swaps", "pubkey_hex66", "zz"))
@@ -765,15 +765,15 @@ fn transfers() -> Result<String, String> {
 }
 
 fn vault_and_legacy() -> Result<String, String> {
-    if crate::legacy_cli::parse_percent_to_bps("50") != Ok(5_000) {
+    if crate::inheritance::parse_percent_to_bps("50") != Ok(5_000) {
         return fail("vault_and_legacy_cli", "accept_percent");
     }
-    if crate::legacy_cli::parse_percent_to_bps("").is_ok()
-        || crate::legacy_cli::parse_percent_to_bps("12.345").is_ok()
+    if crate::inheritance::parse_percent_to_bps("").is_ok()
+        || crate::inheritance::parse_percent_to_bps("12.345").is_ok()
     {
         return fail("vault_and_legacy_cli", "refuse_percent");
     }
-    if crate::vault_cli::parse_genesis_header_chain_hex("abcd").is_ok() {
+    if crate::vault::parse_genesis_header_chain_hex("abcd").is_ok() {
         return fail("vault_and_legacy_cli", "refuse_headers");
     }
     Ok(row("vault_and_legacy_cli", "50_percent", "empty_percent"))

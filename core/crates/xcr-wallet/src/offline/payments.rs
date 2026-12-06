@@ -81,8 +81,12 @@ pub(super) fn set_aside(s: &mut Session<'_>, amount: Amount, days: u64) -> Resul
         return Err("Choose between 1 and 30 days.".into());
     }
     // Money set aside can be paid offline to anyone, with no window to undo it.
-    crate::co_pilot::gate(&s.seed, &crate::co_pilot::ShieldTo::nobody(), amount)
-        .map_err(|e| e.to_string())?;
+    crate::recipient_shield::gate(
+        &s.seed,
+        &crate::recipient_shield::ShieldTo::nobody(),
+        amount,
+    )
+    .map_err(|e| e.to_string())?;
     let fee = Amount::from_bits(s.rules.min_base_fee_bits);
     let salt = xcr_sdk::random_salt16("XCR.OFFLINE.SALT.V1");
     let (terms, sig) = sign_allowance_open(

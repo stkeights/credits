@@ -123,7 +123,7 @@ pub fn send_cancellable_with_seed(
 ) -> io::Result<(SignedCancellableSend, NodeRpcResponse)> {
     // With the new-recipient shield on, a payment it wants cancellable can't get a shorter
     // window than the owner's setting by being sent as a cancellable send by hand.
-    let shielded = crate::co_pilot::shield_requirement(seed, &recipient, amount)?;
+    let shielded = crate::recipient_shield::shield_requirement(seed, &recipient, amount)?;
     if let Some(min_window) = shielded
         && window_secs < min_window
     {
@@ -171,7 +171,7 @@ pub fn send_cancellable_with_seed(
         )
     {
         // Recorded for the shield, and the co-pilot is told.
-        crate::co_pilot::record_shielded_send(seed, &s, None, node_addr);
+        crate::recipient_shield::record_shielded_send(seed, &s, None, node_addr);
     }
     Ok((s, resp))
 }
@@ -199,7 +199,7 @@ pub fn cancel_send_with_seed(
         NodeRpcResponse::ContractReceipt { accepted: true, .. }
     ) {
         // An undone payment makes nobody a known recipient for the new-recipient shield.
-        crate::co_pilot::note_cancelled(seed, send_id);
+        crate::recipient_shield::note_cancelled(seed, send_id);
     }
     Ok(resp)
 }

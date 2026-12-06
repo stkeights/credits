@@ -341,8 +341,8 @@ impl FakeNode {
     fn start(answer: impl Fn(&NodeRpcRequest) -> Option<NodeRpcResponse> + Send + 'static) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
-        use xcr_net_link::{ChannelTag, UdpQuicEndpoint};
-        let mut ep = UdpQuicEndpoint::bind(
+        use xcr_net_link::{ChannelTag, DatagramEndpoint};
+        let mut ep = DatagramEndpoint::bind(
             "127.0.0.1:0".parse().unwrap(),
             0xfa4e_0001,
             Duration::from_millis(50),

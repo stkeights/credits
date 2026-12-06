@@ -421,7 +421,7 @@ pub fn cli_cold_review(wallet_path: &WalletFile, request_text: &str) -> io::Resu
 /// Air-gapped step 2 with an unlocked seed (zero network sockets): checks and signs a request.
 ///
 /// - `xcrunsigned2_`: the recipient is checked; the new-recipient shield
-///   ([`crate::co_pilot::gate`]) judges the payment to that recipient, and remembers them once
+///   ([`crate::recipient_shield::gate`]) judges the payment to that recipient, and remembers them once
 ///   it is signed.
 /// - `xcrunsigned1_`: signed as before, with the recipient not checked; the shield judges it
 ///   as a payment to someone new.
@@ -445,19 +445,19 @@ pub fn cli_cold_sign_offline_with_seed(
         ),
         _ => (None, None),
     };
-    let shield_to = crate::co_pilot::ShieldTo {
+    let shield_to = crate::recipient_shield::ShieldTo {
         text: short_code.as_deref(),
         private: private_address.as_deref(),
         address: None,
     };
     if request.transfer().is_some() {
-        crate::co_pilot::gate(seed, &shield_to, review.amount)?;
+        crate::recipient_shield::gate(seed, &shield_to, review.amount)?;
     }
     let (review, signature) = request
         .sign_offline(&crate::cli_chain(), seed, contacts)
         .map_err(refused)?;
     if review.recipient_checked() && request.transfer().is_some() {
-        crate::co_pilot::remember_paid(seed, &shield_to);
+        crate::recipient_shield::remember_paid(seed, &shield_to);
     }
     Ok(ColdSignOutput {
         review,

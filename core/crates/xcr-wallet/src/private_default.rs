@@ -306,9 +306,9 @@ pub fn cli_pay(
             confirmed_in: started.elapsed(),
         });
     }
-    crate::co_pilot::gate(
+    crate::recipient_shield::gate(
         &load_wallet_seed(wallet_path)?,
-        &crate::co_pilot::ShieldTo::text(to),
+        &crate::recipient_shield::ShieldTo::text(to),
         amount,
     )?;
     let shield = cli_auto_shield(wallet_path, fee, node_addr)?;

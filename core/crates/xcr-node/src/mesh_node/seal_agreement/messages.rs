@@ -82,11 +82,8 @@ impl NodeState {
                         self.unsettled_fee_bits,
                     );
                     if judged == Verdict::Valid {
-                        candidate_body = Some((
-                            body.ops.clone(),
-                            body.reserves.clone(),
-                            body.time_unix,
-                        ));
+                        candidate_body =
+                            Some((body.ops.clone(), body.reserves.clone(), body.time_unix));
                     }
                     judged
                 }

@@ -75,9 +75,14 @@ const STATELESS_CALLS: &[&str] = &[
 /// for this account": `(file under crates/, the whole line, trimmed, reason)`.
 const EXCEPTIONS: &[(&str, &str, &str)] = &[
     (
-        "xcr-request-handlers/src/cancel_copilot.rs",
+        "xcr-request-handlers/src/cosigner_cancel.rs",
         "let cancel_id = copilot_cancel_digest(chain, send_id, sender, &copilot_pubkey.to_address());",
         "the co-pilot is a delegated key, registered and checked as a key, not as an account",
+    ),
+    (
+        "xcr-request-handlers/src/restricted_keys.rs",
+        "let delegate = proxy_pubkey.to_address();",
+        "looks up or stores a delegated key under its own hash",
     ),
     (
         "xcr-request-handlers/src/restricted_keys.rs",
@@ -115,12 +120,12 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "a reward address is the hash of the reward key; the credit keeps a key record's key",
     ),
     (
-        "xcr-node/src/mesh_node/payment_handlers.rs",
+        "xcr-node/src/mesh_node/share_gossip.rs",
         "if self.wan_sync.peer.is_none() && author_pubkey.to_address() == share.author {",
         "a share's author is a node identity, not an account",
     ),
     (
-        "xcr-node/src/mesh_node/payment_handlers.rs",
+        "xcr-node/src/mesh_node/share_gossip.rs",
         "let addr = pk.to_address();",
         "a validator's key bundle names its node identity",
     ),
@@ -140,7 +145,7 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "a seal proposal's committee signature, not an account's",
     ),
     (
-        "xcr-request-handlers/src/limited_keys.rs",
+        "xcr-request-handlers/src/session_keys.rs",
         "|| !actor_pubkey.verify(expected_spend.as_bytes(), &actor_sig)",
         "a limited key's spend: the session key is delegated and compared with the grant",
     ),

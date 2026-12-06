@@ -665,9 +665,7 @@ pub(super) fn explicit_operation_spenders(
         }
         NodeRpcRequest::RegisterOrTransferHandle { actor, .. }
         | NodeRpcRequest::IssueOrTransferDeed { actor, .. }
-        | NodeRpcRequest::PollAction {
-            kind: 0, actor, ..
-        } => mark(actor),
+        | NodeRpcRequest::PollAction { kind: 0, actor, .. } => mark(actor),
         NodeRpcRequest::ReleaseHandle { owner, .. }
         | NodeRpcRequest::SetDepositFilter { owner, .. }
         | NodeRpcRequest::BindOrUseRestrictedKey { owner, .. }
@@ -753,26 +751,26 @@ impl NodeState {
         let mut announcements = BTreeMap::new();
         self.ledger.track_debited_accounts();
         // Evaluate ALL emitted records sequentially on staged state (`NODE-01`):
-        let (outcome, emitted_records) = self
-            .ledger
-            .with_seal_clock(active_epoch, now_unix, |ledger| {
-                ledger.dry_run_operation(|ledger| {
-                    run_contract_request(
-                        &self.chain,
-                        req,
-                        ledger,
-                        &mut announcements,
-                        None,
-                        &mut fee_bits,
-                        &mut swap_offers,
-                        active_epoch,
-                        &rules_now,
-                        network,
-                        None,
-                        now_unix,
-                    )
-                })
-            });
+        let (outcome, emitted_records) =
+            self.ledger
+                .with_seal_clock(active_epoch, now_unix, |ledger| {
+                    ledger.dry_run_operation(|ledger| {
+                        run_contract_request(
+                            &self.chain,
+                            req,
+                            ledger,
+                            &mut announcements,
+                            None,
+                            &mut fee_bits,
+                            &mut swap_offers,
+                            active_epoch,
+                            &rules_now,
+                            network,
+                            None,
+                            now_unix,
+                        )
+                    })
+                });
         let mut spenders = self.ledger.end_spend_guard();
         spenders.extend(explicit);
         match outcome {
@@ -910,7 +908,7 @@ impl NodeState {
         }
 
         let next_epoch = EpochId(self.active_epoch.0.saturating_add(1));
-        for estate_owner in crate::legacy::estates_due_at(&self.ledger, next_epoch) {
+        for estate_owner in crate::inheritance::estates_due_at(&self.ledger, next_epoch) {
             allowed_accounts.insert(estate_owner);
         }
 
@@ -930,12 +928,12 @@ impl NodeState {
     }
 
     /// Reserves the Account of each owner whose estate the seal will pay out
-    /// ([`crate::legacy::advance_legacy_policies_at_epoch`] pays out only estates
+    /// ([`crate::inheritance::advance_legacy_policies_at_epoch`] pays out only estates
     /// whose Account the seal reserves), as for an operation spending from it. An estate left
     /// out (a payment from it still unapplied here, or no room) is paid out by a later seal.
     fn reserve_due_estates(&mut self, reserves: &mut ReservesInProgress) {
         let next_epoch = EpochId(self.active_epoch.0.saturating_add(1));
-        for owner in crate::legacy::estates_due_at(&self.ledger, next_epoch) {
+        for owner in crate::inheritance::estates_due_at(&self.ledger, next_epoch) {
             if reserves.accounts.contains_key(&owner) {
                 continue;
             }

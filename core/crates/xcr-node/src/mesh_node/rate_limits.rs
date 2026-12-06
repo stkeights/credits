@@ -67,7 +67,9 @@ pub(super) fn account_registration_allowed(ip: std::net::IpAddr, now: Instant) -
     ACCOUNT_REG_SENDERS.with(|senders| {
         let mut senders = senders.borrow_mut();
         // Forget senders whose window has passed, so the map stays small.
-        senders.retain(|_, (start, _)| now.saturating_duration_since(*start) < Duration::from_secs(60));
+        senders.retain(|_, (start, _)| {
+            now.saturating_duration_since(*start) < Duration::from_secs(60)
+        });
         if !senders.contains_key(&ip) && senders.len() >= MAX_ACCOUNT_REG_SENDERS {
             return false;
         }
@@ -81,7 +83,9 @@ pub(super) fn account_registration_allowed(ip: std::net::IpAddr, now: Instant) -
 pub(super) fn stealth_publish_allowed(ip: std::net::IpAddr, now: Instant) -> bool {
     STEALTH_DIR_SENDERS.with(|senders| {
         let mut senders = senders.borrow_mut();
-        senders.retain(|_, (start, _)| now.saturating_duration_since(*start) < Duration::from_secs(60));
+        senders.retain(|_, (start, _)| {
+            now.saturating_duration_since(*start) < Duration::from_secs(60)
+        });
         if !senders.contains_key(&ip) && senders.len() >= MAX_ACCOUNT_REG_SENDERS {
             return false;
         }

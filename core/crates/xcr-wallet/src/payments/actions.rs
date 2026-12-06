@@ -284,9 +284,9 @@ pub fn run(
             let seed = need_seed(ctx)?;
             let t = read_presigned_unsigned(&unsigned)?;
             // Signing is what authorises the payment; anyone can send it afterwards.
-            crate::co_pilot::gate(
+            crate::recipient_shield::gate(
                 &seed,
-                &crate::co_pilot::ShieldTo::address(t.recipient),
+                &crate::recipient_shield::ShieldTo::address(t.recipient),
                 t.amount,
             )
             .map_err(|e| e.to_string())?;
