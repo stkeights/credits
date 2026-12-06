@@ -41,6 +41,7 @@ use crate::records::StoredOrder;
 use crate::state_leaves::lane_leaf_hash;
 
 impl LedgerState {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_upsert_lane_or_bundle(
         &mut self,
         tx_id: Hash32,

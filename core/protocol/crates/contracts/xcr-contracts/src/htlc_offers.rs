@@ -454,6 +454,6 @@ mod tests {
         ] {
             assert!(!swap_offer_open_on_mainnet(asset), "{asset}");
         }
-        assert!(!EVM_SWAP_CONTRACT_AUDITED);
+        const { assert!(!EVM_SWAP_CONTRACT_AUDITED) };
     }
 }

@@ -310,6 +310,7 @@ impl PqPoolFastState {
 /// counted, and one row per deployment whose window has begun. Every node holds the same, it
 /// is in the state root once it is non-empty, and a snapshot carries it. Empty until the first
 /// signalling window, so a network with no signalled deployment commits to the same root as before.
+#[allow(clippy::type_complexity)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignalTallyState {
     pub last_epoch: Option<EpochId>,

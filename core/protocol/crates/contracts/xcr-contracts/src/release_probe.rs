@@ -1050,7 +1050,7 @@ fn lanes(c: &ChainDomain, w: &Who) -> Result<String, String> {
         amount: one(),
     };
     ensure(m, "bundle_bytes_refuse", decode_bundle_ops(&[]).is_none())?;
-    let packed = encode_bundle_ops(&[op.clone()]);
+    let packed = encode_bundle_ops(std::slice::from_ref(&op));
     ensure(
         m,
         "bundle_bytes_accept",

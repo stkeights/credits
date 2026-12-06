@@ -42,7 +42,7 @@ fn difficulty_line() -> Result<String, String> {
     }
     ff.0[0] = 0x7f;
     let one_bit = digest_difficulty_q8(&ff);
-    if one_bit < DIFFICULTY_Q8_ONE_BIT || one_bit >= 2 * DIFFICULTY_Q8_ONE_BIT {
+    if !(DIFFICULTY_Q8_ONE_BIT..2 * DIFFICULTY_Q8_ONE_BIT).contains(&one_bit) {
         return Err("ponc.difficulty a one-bit digest was outside that band".into());
     }
     if !(low < one_bit && one_bit < high) {

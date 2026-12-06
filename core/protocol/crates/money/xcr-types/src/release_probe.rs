@@ -439,7 +439,7 @@ fn fee_controller() -> Result<(), String> {
         return fail("the fee controller left the maximum while utilization stayed full");
     }
     rising.on_window_utilization(0);
-    if rising.base_fee().bits() >= u64::MAX || rising.base_fee().bits() < MIN_BASE_FEE_BITS {
+    if rising.base_fee().bits() == u64::MAX || rising.base_fee().bits() < MIN_BASE_FEE_BITS {
         return fail("the fee controller stayed at the maximum when utilization was zero");
     }
     Ok(())

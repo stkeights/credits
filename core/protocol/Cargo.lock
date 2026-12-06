@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "xcr-codec"
-version = "0.5.6"
+version = "0.5.7"
 
 [[package]]
 name = "xcr-consensus"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-contracts"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-crypto"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-os-rng",
  "xcr-types",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-net-operator"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-net-protocol"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",
@@ -57,11 +57,11 @@ dependencies = [
 
 [[package]]
 name = "xcr-os-rng"
-version = "0.5.6"
+version = "0.5.7"
 
 [[package]]
 name = "xcr-ponc"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-request-handlers"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-contracts",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-stark"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-state"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-contracts",
@@ -100,11 +100,11 @@ dependencies = [
 
 [[package]]
 name = "xcr-types"
-version = "0.5.6"
+version = "0.5.7"
 
 [[package]]
 name = "xcr-zk"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-types",

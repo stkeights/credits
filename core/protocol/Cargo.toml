@@ -4,6 +4,7 @@ members = [
     "crates/money/xcr-types",
     "crates/messages/xcr-codec",
     "crates/messages/xcr-net-protocol",
+    "crates/crypto/xcr-os-rng",
     "crates/crypto/xcr-crypto",
     "crates/proofs/xcr-zk",
     "crates/proofs/xcr-stark",
@@ -16,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/xcr-org/xcr-immutable"

@@ -66,6 +66,7 @@ impl LedgerState {
         self.apply_guardian(rec, update_acc);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_upsert_trade_key(
         &mut self,
         tx_id: Hash32,

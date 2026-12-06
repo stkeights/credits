@@ -179,6 +179,7 @@ pub enum WalRecord {
     /// a signalling window has begun, so a release with no signalled deployment leaves the
     /// ledger unchanged. `rows` is `(version, yes weight, total weight, activation epoch if
     /// locked in, basis points if the window failed)`.
+    #[allow(clippy::type_complexity)]
     SetSignalTally {
         last_epoch: Option<EpochId>,
         rows: Vec<(u16, u128, u128, Option<u64>, Option<u64>)>,

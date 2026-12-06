@@ -6,13 +6,14 @@ The code that computes a rule can change. The hard-coded rule values, and the by
 
 Tests that pin each output come after this move. Until then, a file here is marked `Frozen. A change here breaks the network.`
 
-The operating-system random source stays in `xcr-core` (`xcr-os-rng`). `xcr-crypto` calls it. The node's seal procedure stays in the node and calls the seal rules here.
+The operating-system random source (`xcr-os-rng`) lives alongside `xcr-crypto` so this repository compiles standalone with zero external dependencies. The node's seal procedure stays in `xcr-core` and calls the seal rules here.
 
 | Group | Crate | What it is |
 | :--- | :--- | :--- |
 | Money | `xcr-types` | Denominations, fees, supply, and the values every other rule uses |
 | Messages | `xcr-codec` | Text and byte codecs |
 | Messages | `xcr-net-protocol` | The byte layout of every message nodes and wallets exchange |
+| Crypto | `xcr-os-rng` | Operating-system randomness, volatile memory wipes, and dual-stack UDP socket setup |
 | Crypto | `xcr-crypto` | Hashes, signatures, and key agreement |
 | Proofs | `xcr-zk` | Value commitments and proofs of innocence |
 | Proofs | `xcr-stark` | The shielded pool's proofs |

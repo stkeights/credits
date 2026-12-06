@@ -49,6 +49,7 @@ enum Layer {
 const LAYERS: &[(&str, Layer)] = &[
     ("xcr-types", Layer::Rules),
     ("xcr-codec", Layer::Rules),
+    ("xcr-os-rng", Layer::Rules),
     ("xcr-crypto", Layer::Rules),
     ("xcr-ponc", Layer::Rules),
     ("xcr-zk", Layer::Rules),
@@ -91,10 +92,6 @@ fn package_names() -> Vec<String> {
 }
 
 fn layer_of(name: &str) -> Option<Layer> {
-    // The operating-system random source stays in xcr-core. Crypto may call it.
-    if name == "xcr-os-rng" {
-        return Some(Layer::Rules);
-    }
     LAYERS.iter().find(|(n, _)| *n == name).map(|(_, l)| *l)
 }
 

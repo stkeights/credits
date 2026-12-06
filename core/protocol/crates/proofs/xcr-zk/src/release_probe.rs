@@ -276,10 +276,10 @@ fn flipped_commitment(bytes: &[u8; 32]) -> Option<PedersenCommitment> {
     for i in 0..32 {
         let mut tweaked = *bytes;
         tweaked[i] ^= 1;
-        if let Some(point) = PedersenCommitment::from_bytes(&tweaked) {
-            if point.to_bytes() != *bytes {
-                return Some(point);
-            }
+        if let Some(point) = PedersenCommitment::from_bytes(&tweaked)
+            && point.to_bytes() != *bytes
+        {
+            return Some(point);
         }
     }
     None

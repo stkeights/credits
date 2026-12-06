@@ -34,7 +34,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 }
 
 fn hex() -> Result<(), String> {
-    if hex_encode(&[]) != "" {
+    if !hex_encode(&[]).is_empty() {
         return fail("hex encode of an empty buffer was not empty");
     }
     let sample = [0x00u8, 0x0f, 0xa5, 0x5a, 0xff, 0x19, 0x80];
@@ -133,7 +133,7 @@ fn hex() -> Result<(), String> {
 }
 
 fn base64url() -> Result<(), String> {
-    if b64url_encode(&[]) != "" || b64url_decode("").as_deref() != Some(&[][..]) {
+    if !b64url_encode(&[]).is_empty() || b64url_decode("").as_deref() != Some(&[][..]) {
         return fail("base64url did not round-trip an empty buffer");
     }
     let zeros: [(&[u8], &str); 3] = [(&[0], "AA"), (&[0, 0], "AAA"), (&[0, 0, 0], "AAAA")];
@@ -418,10 +418,9 @@ fn wire_fields() -> Result<(), String> {
         return fail("a list accepted a count below its range");
     }
     round_trip("list8 exactly one", &exactly, &vec![9u8])?;
-    if List8(0..=2, U8)
+    if !List8(0..=2, U8)
         .sample(&mut Sampler::new(1, SampleMode::Smallest))
         .is_empty()
-        != true
         || List8(0..=2, U8)
             .sample(&mut Sampler::new(1, SampleMode::Largest))
             .len()
@@ -575,7 +574,7 @@ fn sampler() -> Result<(), String> {
             return fail("sampler text was not the requested length");
         }
         saw_wide |= text.contains('é');
-        saw_ascii |= text.chars().all(|c| c.is_ascii());
+        saw_ascii |= text.is_ascii();
     }
     if !saw_wide || !saw_ascii {
         return fail("sampler text missed either the wide character or the ascii character");

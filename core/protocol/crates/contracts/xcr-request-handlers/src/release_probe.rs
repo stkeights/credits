@@ -120,8 +120,8 @@ impl World {
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let ctx = Ctx::new(schedule.rules_at(EpochId(0)), NOW);
         let mut state = LedgerState::new();
-        state.apply_in_memory(pocket(alice, alice_pk.clone()), true);
-        state.apply_in_memory(pocket(bob, bob_pk.clone()), true);
+        state.apply_in_memory(pocket(alice, alice_pk), true);
+        state.apply_in_memory(pocket(bob, bob_pk), true);
         Self {
             chain: NetworkProfile::LocalDevnet.chain_domain(),
             fee: ctx.min_fee,
@@ -138,20 +138,20 @@ impl World {
 
     fn funded(&self) -> LedgerState {
         let mut state = LedgerState::new();
-        state.apply_in_memory(pocket(self.alice, self.alice_pk.clone()), true);
-        state.apply_in_memory(pocket(self.bob, self.bob_pk.clone()), true);
+        state.apply_in_memory(pocket(self.alice, self.alice_pk), true);
+        state.apply_in_memory(pocket(self.bob, self.bob_pk), true);
         state
     }
 }
 
 fn accepted(outcome: &Outcome) -> bool {
-    match outcome {
-        Outcome::Write(_) => true,
-        Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => true,
-        Outcome::Answer(NodeRpcResponse::PocketInfo { found: true, .. }) => true,
-        Outcome::Answer(NodeRpcResponse::StealthClaimReceipt { accepted: true, .. }) => true,
-        _ => false,
-    }
+    matches!(
+        outcome,
+        Outcome::Write(_)
+            | Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted: true, .. })
+            | Outcome::Answer(NodeRpcResponse::PocketInfo { found: true, .. })
+            | Outcome::Answer(NodeRpcResponse::StealthClaimReceipt { accepted: true, .. })
+    )
 }
 
 fn refused(outcome: &Outcome) -> bool {
@@ -322,7 +322,7 @@ fn root(w: &World) -> Result<String, String> {
         &NodeRpcRequest::LockHtlc {
             escrow_id: Hash32::ZERO,
             sender: w.alice,
-            sender_pubkey: w.alice_pk.clone(),
+            sender_pubkey: w.alice_pk,
             recipient: w.bob,
             amount: Amount::ZERO,
             fee: Amount::ZERO,
@@ -375,7 +375,7 @@ fn account(w: &World) -> Result<String, String> {
     let (address, public_key, _) = sign_pocket_registration(&chain, &ALICE, limit, grant);
     let refused = NodeRpcRequest::RegisterPocket {
         address,
-        public_key: public_key.clone(),
+        public_key,
         grant_from_miner: grant,
         daily_limit: limit,
         signature: Vec::new(),
@@ -505,7 +505,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::IssueToken {
         asset_id: Hash32::ZERO,
         issuer: w.alice,
-        issuer_pubkey: w.alice_pk.clone(),
+        issuer_pubkey: w.alice_pk,
         ticker: "NO".to_owned(),
         total_supply: 0,
         decimals: 0,
@@ -541,7 +541,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
         xfer_id: Hash32::ZERO,
         asset_id: w.asset,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         recipient: w.bob,
         units: 0,
         fee: Amount::ZERO,
@@ -580,7 +580,7 @@ fn order_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::PlaceOrder {
         order_id: Hash32::ZERO,
         maker: w.alice,
-        maker_pubkey: w.alice_pk.clone(),
+        maker_pubkey: w.alice_pk,
         asset_id: w.asset,
         is_sell_asset: false,
         asset_units: 0,
@@ -619,7 +619,7 @@ fn order_ops(w: &mut World) -> Result<String, String> {
     let cancel = NodeRpcRequest::CancelOrder {
         order_id: Hash32::ZERO,
         maker: w.alice,
-        maker_pubkey: w.alice_pk.clone(),
+        maker_pubkey: w.alice_pk,
         sig65: Vec::new(),
     };
     check(
@@ -639,7 +639,7 @@ fn pool_ops(w: &mut World) -> Result<String, String> {
         is_remove: false,
         tx_id: Hash32::ZERO,
         provider: w.alice,
-        provider_pubkey: w.alice_pk.clone(),
+        provider_pubkey: w.alice_pk,
         asset_id: w.asset,
         xcr_amount: Amount::ZERO,
         asset_units_or_lp_shares: 0,
@@ -679,7 +679,7 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::BestPriceSwap {
         tx_id: Hash32::ZERO,
         trader: w.alice,
-        trader_pubkey: w.alice_pk.clone(),
+        trader_pubkey: w.alice_pk,
         asset_id: w.asset,
         is_buy_asset: true,
         amount_in_bits_or_units: 0,
@@ -720,7 +720,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::ConvertingPayment {
         tx_id: Hash32::ZERO,
         payer: w.alice,
-        payer_pubkey: w.alice_pk.clone(),
+        payer_pubkey: w.alice_pk,
         recipient: w.bob,
         in_asset_id: w.asset,
         max_in_units: 0,
@@ -760,7 +760,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
         xfer_id: Hash32::ZERO,
         asset_id: w.asset,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         recipient: w.bob,
         units: 0,
         fee_token_units: 0,
@@ -800,7 +800,7 @@ fn price_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::SubmitPriceReport {
         tx_id: Hash32::ZERO,
         reporter: w.alice,
-        reporter_pubkey: w.alice_pk.clone(),
+        reporter_pubkey: w.alice_pk,
         feed_id: "no".to_owned(),
         price_micros: 0,
         timestamp_unix: NOW,
@@ -831,7 +831,7 @@ fn price_ops(w: &mut World) -> Result<String, String> {
     let pay_zero = NodeRpcRequest::LocalCurrencyPayment {
         tx_id: Hash32::ZERO,
         payer: w.alice,
-        payer_pubkey: w.alice_pk.clone(),
+        payer_pubkey: w.alice_pk,
         recipient: w.bob,
         feed_id: "USD/XCR".to_owned(),
         fiat_cents: 0,
@@ -874,7 +874,7 @@ fn burn_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::BurnWithReceipt {
         burn_id: Hash32::ZERO,
         burner: w.alice,
-        burner_pubkey: w.alice_pk.clone(),
+        burner_pubkey: w.alice_pk,
         asset_id: None,
         amount_bits_or_units: 0,
         memo: String::new(),
@@ -913,7 +913,7 @@ fn copilot_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::RegisterCopilot {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         copilot: None,
         effective_from_unix: 0,
         fee: Amount::ZERO,
@@ -929,7 +929,7 @@ fn copilot_ops(w: &mut World) -> Result<String, String> {
     let signed = sign_copilot_register(
         &w.chain,
         &ALICE,
-        CopilotChange::Set(w.bob_pk.clone()),
+        CopilotChange::Set(w.bob_pk),
         0,
         w.fee,
         SALT,
@@ -955,7 +955,7 @@ fn copilot_ops(w: &mut World) -> Result<String, String> {
     let cancel = NodeRpcRequest::CopilotCancelSend {
         send_id: Hash32::ZERO,
         sender: w.alice,
-        copilot_pubkey: w.bob_pk.clone(),
+        copilot_pubkey: w.bob_pk,
         sig: Vec::new(),
     };
     check(
@@ -975,7 +975,7 @@ fn cancel_send_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::CreateCancellableSend {
         send_id: Hash32::ZERO,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         recipient: w.bob,
         amount: Amount::ZERO,
         cancel_until_unix: until,
@@ -1008,7 +1008,7 @@ fn cancel_send_ops(w: &mut World) -> Result<String, String> {
     let cancel = NodeRpcRequest::CancelCancellableSend {
         send_id: signed.send_id,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         sig: Vec::new(),
     };
     check(
@@ -1028,7 +1028,7 @@ fn check_ops(w: &mut World) -> Result<String, String> {
         is_cancel: false,
         check_bytes: Vec::new(),
         check_id: Hash32::ZERO,
-        actor_pubkey: w.bob_pk.clone(),
+        actor_pubkey: w.bob_pk,
         actual_amount: Amount::ZERO,
         actor_sig65: Vec::new(),
     };
@@ -1065,7 +1065,7 @@ fn deed_ops(w: &mut World) -> Result<String, String> {
         tx_id: Hash32::ZERO,
         deed_id: Hash32::ZERO,
         actor: w.alice,
-        actor_pubkey: w.alice_pk.clone(),
+        actor_pubkey: w.alice_pk,
         recipient: w.bob,
         collection: String::new(),
         title: String::new(),
@@ -1118,7 +1118,7 @@ fn filter_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::SetDepositFilter {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         min_deposit: Amount::ZERO,
         strict_allowlist_only: false,
         allowlist: Vec::new(),
@@ -1155,7 +1155,7 @@ fn drop_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::CreateDrop {
         drop_id: Hash32::ZERO,
         creator: w.alice,
-        creator_pubkey: w.alice_pk.clone(),
+        creator_pubkey: w.alice_pk,
         each_amount: Amount::ZERO,
         max_claims: 0,
         claim_key_root: Hash32::ZERO,
@@ -1195,7 +1195,7 @@ fn free_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::FreeDailyTransfer {
         tx_id: Hash32::ZERO,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         recipient: w.bob,
         utc_day: day,
         slot_index: 0,
@@ -1233,7 +1233,7 @@ fn pledge_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::CreateGroupPledge {
         group_pledge_id: Hash32::ZERO,
         creator: w.alice,
-        creator_pubkey: w.alice_pk.clone(),
+        creator_pubkey: w.alice_pk,
         beneficiary: w.bob,
         title: String::new(),
         goal_amount: Amount::ZERO,
@@ -1282,7 +1282,7 @@ fn guardian_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::RegisterGuardianKey(GuardianRegistrationWire {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         generation: 0,
         new_root: Hash32::ZERO,
         active_from_unix: 0,
@@ -1319,7 +1319,7 @@ fn handle_ops(w: &mut World) -> Result<String, String> {
         tx_id: Hash32::ZERO,
         normalized_name: "ab".to_owned(),
         actor: w.alice,
-        actor_pubkey: w.alice_pk.clone(),
+        actor_pubkey: w.alice_pk,
         target_owner: w.alice,
         stealth_uri: String::new(),
         fee: Amount::ZERO,
@@ -1360,7 +1360,7 @@ fn held_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::CreateHeldPayment {
         claim_id: Hash32::ZERO,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         recipient: w.bob,
         amount: Amount::ZERO,
         expiry_unix: NOW + 86_400,
@@ -1400,7 +1400,7 @@ fn htlc_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::LockHtlc {
         escrow_id: Hash32::ZERO,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         recipient: w.bob,
         amount: Amount::ZERO,
         fee: Amount::ZERO,
@@ -1476,7 +1476,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::ParallelLanePay {
         tx_id: Hash32::ZERO,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         recipient: w.bob,
         lane_id: 0,
         lane_seq: 0,
@@ -1511,7 +1511,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
     let advance = NodeRpcRequest::LaneAdvance {
         tx_id: Hash32::ZERO,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         lane_id: 0,
         new_seq: 0,
         fee: Amount::ZERO,
@@ -1527,7 +1527,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
     let bundle_zero = NodeRpcRequest::ExecuteBundle {
         batch_id: Hash32::ZERO,
         sender: w.alice,
-        sender_pubkey: w.alice_pk.clone(),
+        sender_pubkey: w.alice_pk,
         ops_bytes: Vec::new(),
         max_xcr_debit: Amount::ZERO,
         fee: Amount::ZERO,
@@ -1572,7 +1572,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     let zero = LegacySetPolicyWire {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         clear: false,
         policy: None,
         fee: Amount::ZERO,
@@ -1599,7 +1599,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     let set = LegacySetPolicyWire {
         tx_id: digest,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         clear: false,
         policy: Some(policy),
         fee: w.fee,
@@ -1613,7 +1613,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     let ping_zero = HeartbeatPingWire {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         epoch,
         salt: SALT,
         sig: Vec::new(),
@@ -1628,7 +1628,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     let ping = HeartbeatPingWire {
         tx_id: digest,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         epoch,
         salt: SALT,
         sig: owner_sig(&digest),
@@ -1658,7 +1658,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
         amount: Amount::ZERO,
         fee: Amount::ZERO,
         spend_salt: SALT,
-        actor_pubkey: w.alice_pk.clone(),
+        actor_pubkey: w.alice_pk,
         actor_sig65: Vec::new(),
         sponsor: None,
     };
@@ -1689,7 +1689,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
         amount: chip(),
         fee: w.fee,
         spend_salt: SALT,
-        actor_pubkey: grant.session_pubkey.clone(),
+        actor_pubkey: grant.session_pubkey,
         actor_sig65,
         sponsor: None,
     };
@@ -1705,7 +1705,7 @@ fn meter_ops(w: &mut World) -> Result<String, String> {
         is_cancel: true,
         check_bytes: Vec::new(),
         check_id: Hash32::ZERO,
-        actor_pubkey: w.alice_pk.clone(),
+        actor_pubkey: w.alice_pk,
         actual_amount: Amount::ZERO,
         reading_amount: Amount::ZERO,
         reading_sig: Vec::new(),
@@ -1745,7 +1745,7 @@ fn milestone_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::CreateMilestonePledge {
         group_pledge_id: Hash32::ZERO,
         creator: w.alice,
-        creator_pubkey: w.alice_pk.clone(),
+        creator_pubkey: w.alice_pk,
         beneficiary: w.bob,
         title: String::new(),
         goal_amount: Amount::ZERO,
@@ -1812,7 +1812,7 @@ fn offline_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::OpenOfflineAllowance {
         allowance_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         amount: Amount::ZERO,
         pay_until_unix: until,
         fee: Amount::ZERO,
@@ -1857,7 +1857,7 @@ fn paychan_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::OpenPayChannel {
         channel_id: Hash32::ZERO,
         payer: w.alice,
-        payer_pubkey: w.alice_pk.clone(),
+        payer_pubkey: w.alice_pk,
         payee: w.bob,
         deposit: Amount::ZERO,
         fee: Amount::ZERO,
@@ -1899,7 +1899,7 @@ fn poll_ops(w: &mut World) -> Result<String, String> {
         kind: 0,
         tx_id: Hash32::ZERO,
         actor: w.alice,
-        actor_pubkey: w.alice_pk.clone(),
+        actor_pubkey: w.alice_pk,
         target_id: Hash32::ZERO,
         title: String::new(),
         param_key: String::new(),
@@ -1950,8 +1950,8 @@ fn trade_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::BindTradeKey {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
-        proxy_pubkey: w.bob_pk.clone(),
+        owner_pubkey: w.alice_pk,
+        proxy_pubkey: w.bob_pk,
         band_bytes: Vec::new(),
         fee: Amount::ZERO,
         salt: SALT,
@@ -1979,7 +1979,7 @@ fn trade_ops(w: &mut World) -> Result<String, String> {
         tx_id,
         owner,
         owner_pubkey,
-        proxy_pubkey: w.bob_pk.clone(),
+        proxy_pubkey: w.bob_pk,
         band_bytes: band.encode().to_vec(),
         fee: w.fee,
         salt: SALT,
@@ -2010,7 +2010,7 @@ fn script_ops(w: &mut World) -> Result<String, String> {
     let zero = NodeRpcRequest::LockScriptVault {
         vault_id: Hash32::ZERO,
         depositor: w.alice,
-        depositor_pubkey: w.alice_pk.clone(),
+        depositor_pubkey: w.alice_pk,
         script_hash,
         amount: Amount::ZERO,
         fee: Amount::ZERO,
@@ -2058,7 +2058,7 @@ fn vault_ops(w: &mut World) -> Result<String, String> {
     let zero = VaultDepositWire {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         amount: Amount::ZERO,
         timelock_ms: 1_000,
         fee: Amount::ZERO,
@@ -2075,7 +2075,7 @@ fn vault_ops(w: &mut World) -> Result<String, String> {
     let deposit = VaultDepositWire {
         tx_id: digest,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         amount: one(),
         timelock_ms: 1_000,
         fee: w.fee,
@@ -2089,7 +2089,7 @@ fn vault_ops(w: &mut World) -> Result<String, String> {
     let queue_zero = VaultQueueWire {
         tx_id: Hash32::ZERO,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         destination: w.bob,
         amount: Amount::ZERO,
         fee: Amount::ZERO,
@@ -2106,7 +2106,7 @@ fn vault_ops(w: &mut World) -> Result<String, String> {
     let queue = VaultQueueWire {
         tx_id: digest,
         owner: w.alice,
-        owner_pubkey: w.alice_pk.clone(),
+        owner_pubkey: w.alice_pk,
         destination: w.bob,
         amount: chip(),
         fee: w.fee,
@@ -2126,7 +2126,7 @@ fn vault_ops(w: &mut World) -> Result<String, String> {
         tx_id: Hash32::ZERO,
         owner: w.alice,
         withdrawal_id: wid,
-        actor_pubkey: w.alice_pk.clone(),
+        actor_pubkey: w.alice_pk,
         is_guardian_wots: false,
         salt: SALT,
         sig: Vec::new(),
@@ -2142,7 +2142,7 @@ fn vault_ops(w: &mut World) -> Result<String, String> {
         tx_id: digest,
         owner: w.alice,
         withdrawal_id: wid,
-        actor_pubkey: w.alice_pk.clone(),
+        actor_pubkey: w.alice_pk,
         is_guardian_wots: false,
         salt: SALT,
         sig: owner_sig(&digest),
@@ -2163,8 +2163,8 @@ fn rotate_ops(w: &World) -> Result<String, String> {
     let malformed = KeyRotationWire {
         account: w.alice,
         generation: 1,
-        previous_pubkey: w.alice_pk.clone(),
-        new_pubkey: w.carol_pk.clone(),
+        previous_pubkey: w.alice_pk,
+        new_pubkey: w.carol_pk,
         effective_epoch: epoch,
         outgoing_sig: None,
         escape: None,
@@ -2186,7 +2186,7 @@ fn rotate_ops(w: &World) -> Result<String, String> {
     let escape_zero = EscapeKeyRegistrationWire {
         tx_id: Hash32::ZERO,
         account: w.alice,
-        pubkey: w.alice_pk.clone(),
+        pubkey: w.alice_pk,
         escape_root: Hash32::ZERO,
         fee: Amount::ZERO,
         escape_signed_only: false,

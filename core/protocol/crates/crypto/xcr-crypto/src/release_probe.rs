@@ -1070,7 +1070,7 @@ fn stealth_line() -> Result<String, String> {
     if crate::derive_stealth_output(&bad_meta, &eph).is_some() {
         return Err("crypto.stealth a short encapsulation key still derived an output".into());
     }
-    let many = kp.scan_and_open_many(&[output.clone()]);
+    let many = kp.scan_and_open_many(std::slice::from_ref(&output));
     if many != vec![Some(kdf)] {
         return Err("crypto.stealth a one-output scan disagreed".into());
     }

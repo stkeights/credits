@@ -135,6 +135,7 @@ impl LedgerState {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn apply_set_signal_tally(
         &mut self,
         last_epoch: Option<EpochId>,

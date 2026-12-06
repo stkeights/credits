@@ -160,6 +160,7 @@ impl LedgerState {
         self.add_stealth_utxo_mem(one_time_address, amount, update_acc);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_claim_stealth_utxo(
         &mut self,
         tx_id: Hash32,
