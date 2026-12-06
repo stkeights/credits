@@ -42,46 +42,48 @@ use super::*;
 /// `<exe>.prev` and re-execs so a faulty build self-heals without human SSH!
 pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
     let guard_path = data_dir.join(BOOT_GUARD_FILE);
+    ensure_not_symlink(&guard_path)?;
     let Ok(raw) = fs::read_to_string(&guard_path) else {
         return Ok(false);
     };
     let mut target_build = 0u64;
-    let mut prev_exe = PathBuf::new();
     let mut attempts = 0u32;
     for line in raw.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "target_build" => target_build = v.trim().parse().unwrap_or(0),
-                "prev_exe" => prev_exe = PathBuf::from(v.trim()),
+                // `prev_exe=` in `update_boot_guard.txt` is intentionally ignored so an attacker
+                // or corrupted state file can never redirect rollback to an arbitrary path.
                 "attempts" => attempts = v.trim().parse().unwrap_or(0),
                 _ => {}
             }
         }
     }
-    if attempts >= 2 && prev_exe.exists() {
-        let cur_exe = canonical_node_exe(&env::current_exe()?);
-        eprintln!(
-            "[self-update] WATCHDOG ROLLBACK: build {target_build} failed startup {attempts} times; restoring {}",
-            prev_exe.display()
-        );
-        let rolled_aside = cur_exe.with_extension("failed");
-        let _ = fs::remove_file(&rolled_aside);
-        let _ = fs::rename(&cur_exe, &rolled_aside);
-        fs::copy(&prev_exe, &cur_exe)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&cur_exe, fs::Permissions::from_mode(0o755));
+    let cur_exe = canonical_node_exe(&env::current_exe()?);
+    let prev_exe = prev_exe_for(&cur_exe);
+    if attempts >= 2 {
+        ensure_not_symlink(&cur_exe)?;
+        ensure_not_symlink(&prev_exe)?;
+        if prev_exe.is_file() {
+            eprintln!(
+                "[self-update] WATCHDOG ROLLBACK: build {target_build} failed startup {attempts} times; restoring {}",
+                prev_exe.display()
+            );
+            let prev_bytes = fs::read(&prev_exe)?;
+            let rolled_aside = cur_exe.with_extension("failed");
+            ensure_not_symlink(&rolled_aside)?;
+            let _ = fs::remove_file(&rolled_aside);
+            let _ = fs::rename(&cur_exe, &rolled_aside);
+            write_executable_atomically(&cur_exe, &prev_bytes)?;
+            let _ = fs::remove_file(&guard_path);
+            return Ok(true);
         }
-        let _ = fs::remove_file(&guard_path);
-        return Ok(true);
     }
     let next_raw = format!(
-        "target_build={target_build}\nprev_exe={}\nattempts={}\n",
-        prev_exe.display(),
+        "target_build={target_build}\nattempts={}\n",
         attempts.saturating_add(1)
     );
-    fs::write(&guard_path, next_raw)?;
+    write_regular_file_atomically(&guard_path, next_raw.as_bytes())?;
     Ok(false)
 }
 
@@ -105,6 +107,109 @@ pub(super) fn canonical_node_exe(cur: &Path) -> PathBuf {
         return dir.join(stripped);
     }
     cur.to_path_buf()
+}
+
+pub(super) fn prev_exe_for(cur_exe: &Path) -> PathBuf {
+    if let Some(ext) = cur_exe.extension().and_then(|e| e.to_str()) {
+        cur_exe.with_extension(format!("{ext}.prev"))
+    } else {
+        cur_exe.with_extension("prev")
+    }
+}
+
+pub(super) fn ensure_not_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to follow symlink at {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn create_unique_temp_sibling(dest: &Path, executable: bool, bytes: &[u8]) -> io::Result<PathBuf> {
+    use std::io::Write;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let base = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("xcr-node");
+    let pid = std::process::id();
+    for seq in 0..256u32 {
+        let tmp = parent.join(format!(".{base}.tmp.{pid}.{seq}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(if executable { 0o755 } else { 0o600 });
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let res = (|| -> io::Result<()> {
+                    file.write_all(bytes)?;
+                    #[cfg(unix)]
+                    if executable {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+                    }
+                    #[cfg(not(unix))]
+                    let _ = executable;
+                    file.sync_all()
+                })();
+                drop(file);
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate temporary file adjacent to {}",
+            dest.display()
+        ),
+    ))
+}
+
+fn sync_parent_dir_best_effort(dest: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = dest.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dest;
+}
+
+pub(super) fn write_executable_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    ensure_not_symlink(dest)?;
+    let tmp = create_unique_temp_sibling(dest, true, bytes)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_parent_dir_best_effort(dest);
+    Ok(())
+}
+
+fn write_regular_file_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    ensure_not_symlink(dest)?;
+    let tmp = create_unique_temp_sibling(dest, false, bytes)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_parent_dir_best_effort(dest);
+    Ok(())
 }
 
 /// Reads the staged binary at `staged_bin` and returns its bytes only if it is what `manifest`
@@ -202,31 +307,28 @@ pub fn stage_atomic_binary_swap(
 
     // 2. Backup `<exe>` -> `<exe>.prev` and atomically place `staged_bin` at `<exe>`:
     let cur_exe = canonical_node_exe(&env::current_exe()?);
-    let prev_exe = if let Some(ext) = cur_exe.extension().and_then(|e| e.to_str()) {
-        cur_exe.with_extension(format!("{ext}.prev"))
-    } else {
-        cur_exe.with_extension("prev")
-    };
+    let prev_exe = prev_exe_for(&cur_exe);
+    let guard_path = data_dir.join(BOOT_GUARD_FILE);
+    ensure_not_symlink(&cur_exe)?;
+    ensure_not_symlink(&prev_exe)?;
+    ensure_not_symlink(&guard_path)?;
+
+    let staged_tmp = create_unique_temp_sibling(&cur_exe, true, &bytes)?;
     let _ = fs::remove_file(&prev_exe);
-    fs::rename(&cur_exe, &prev_exe)?;
-    if let Err(e) = fs::write(&cur_exe, &bytes) {
-        // Restore immediately if copy fails!
+    if let Err(e) = fs::rename(&cur_exe, &prev_exe) {
+        let _ = fs::remove_file(&staged_tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&staged_tmp, &cur_exe) {
+        let _ = fs::remove_file(&staged_tmp);
         let _ = fs::rename(&prev_exe, &cur_exe);
         return Err(e);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&cur_exe, fs::Permissions::from_mode(0o755));
-    }
+    sync_parent_dir_best_effort(&cur_exe);
 
-    // 3. Arm boot-health watchdog so startup failure auto-rolls back to `prev_exe`:
-    let guard_txt = format!(
-        "target_build={}\nprev_exe={}\nattempts=0\n",
-        manifest.build_number,
-        prev_exe.display()
-    );
-    fs::write(data_dir.join(BOOT_GUARD_FILE), guard_txt)?;
+    // 3. Arm boot-health watchdog so startup failure auto-rolls back to canonical `<exe>.prev`:
+    let guard_txt = format!("target_build={}\nattempts=0\n", manifest.build_number);
+    write_regular_file_atomically(&guard_path, guard_txt.as_bytes())?;
     Ok(cur_exe)
 }
 

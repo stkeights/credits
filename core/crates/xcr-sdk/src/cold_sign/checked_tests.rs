@@ -40,7 +40,7 @@ use crate::multisig::{
     multisig_combine_cold_transfer, multisig_sign_cold_request, policy_from_uri, policy_to_uri,
 };
 use crate::text_parts::QR_PART_CHARS;
-use crate::wallet_keys::{pocket_keypair, stealth_keypair, stealth_view_key};
+use crate::wallet_keys::{account_keypair, stealth_keypair, stealth_view_key};
 use xcr_crypto::{
     MultisigPolicy, StealthMetaAddress, StealthOutput, derive_stealth_output, open_stealth_memo,
     verify_stealth_claim,
@@ -69,7 +69,7 @@ fn request_from(from: Address, nonce: u64, memo: &str) -> (ColdTransferRequest, 
 }
 
 fn cold_request() -> ColdTransferRequest {
-    request_from(pocket_keypair(&COLD_SEED).address(), 7, "table 4").0
+    request_from(account_keypair(&COLD_SEED).address(), 7, "table 4").0
 }
 
 /// Reads a request the way the offline device's camera does: its parts in the order given.
@@ -85,7 +85,7 @@ fn scan_request(parts: &[String]) -> ColdSignRequest {
 
 #[test]
 fn a_checked_request_round_trips_and_signs_the_same_digest_as_today() {
-    let (request, output) = request_from(pocket_keypair(&COLD_SEED).address(), 7, "table 4");
+    let (request, output) = request_from(account_keypair(&COLD_SEED).address(), 7, "table 4");
 
     // Three QR codes, read in any order with repeats; the whole text works too.
     let uri = request.to_uri();
@@ -116,10 +116,10 @@ fn a_checked_request_round_trips_and_signs_the_same_digest_as_today() {
     // The output is a real payment to the shop: it finds it, and reads the note sealed with the
     // memo key. The range proof the online device makes is for the commitment the request names.
     let shop = stealth_keypair(&SHOP_SEED);
-    let (kdf, memo_key) = shop
+    let (stealth_tweak, memo_key) = shop
         .scan_and_open_with_memo_key(&output.stealth_output)
         .unwrap();
-    assert_eq!(kdf, output.kdf);
+    assert_eq!(stealth_tweak, output.stealth_tweak);
     let sealed = xcr_crypto::seal_stealth_memo(&output.memo_key, &request.memo);
     assert_eq!(
         open_stealth_memo(&memo_key, &sealed).as_deref(),
@@ -189,7 +189,7 @@ fn a_checked_request_round_trips_and_signs_the_same_digest_as_today() {
     let ColdSignature::Transfer(signed) = signature else {
         panic!("a transfer request gets a transfer reply");
     };
-    let key = pocket_keypair(&COLD_SEED).public_key();
+    let key = account_keypair(&COLD_SEED).public_key();
     let tx = request
         .transfer
         .attach_verified_signature(&crate::TEST_CHAIN, &signed, &key)
@@ -324,7 +324,7 @@ fn an_old_request_still_signs_but_says_the_recipient_was_not_checked() {
             .attach_verified_signature(
                 &crate::TEST_CHAIN,
                 &signed,
-                &pocket_keypair(&COLD_SEED).public_key()
+                &account_keypair(&COLD_SEED).public_key()
             )
             .is_ok()
     );
@@ -359,16 +359,16 @@ fn a_watch_only_device_prepares_claims_and_the_offline_device_signs_them() {
         .iter()
         .filter_map(|(out, amount)| {
             view.scan_and_open_with_memo_key(out)
-                .map(|(kdf, _)| ColdClaim {
+                .map(|(stealth_tweak, _)| ColdClaim {
                     one_time_address: out.one_time_address,
-                    kdf,
+                    stealth_tweak,
                     amount: *amount,
                 })
         })
         .collect();
     assert_eq!(claims.len(), 3);
-    let pocket = pocket_keypair(&COLD_SEED).address();
-    let request = ColdClaimRequest::new(pocket, claims.clone()).unwrap();
+    let own_account = account_keypair(&COLD_SEED).address();
+    let request = ColdClaimRequest::new(own_account, claims.clone()).unwrap();
     assert_eq!(request.total(), Some(Amount::from_chips(900).unwrap()));
     let parts = request.to_qr_parts();
     assert_eq!(parts.len(), 1);
@@ -381,7 +381,12 @@ fn a_watch_only_device_prepares_claims_and_the_offline_device_signs_them() {
         .sign_offline(&crate::TEST_CHAIN, &COLD_SEED, None)
         .unwrap();
     assert_eq!(review.claims, 3);
-    assert_eq!(review.recipient, ColdReviewRecipient::OwnPocket { pocket });
+    assert_eq!(
+        review.recipient,
+        ColdReviewRecipient::OwnAccount {
+            account: own_account
+        }
+    );
     assert!(
         review.lines()[0].starts_with("Claim 3 private payments into this wallet's own Pocket")
     );
@@ -408,9 +413,9 @@ fn a_watch_only_device_prepares_claims_and_the_offline_device_signs_them() {
         assert!(verify_stealth_claim(
             &crate::TEST_CHAIN,
             &v.claim.one_time_address,
-            &pocket,
+            &own_account,
             &spend_pub,
-            &v.claim.kdf,
+            &v.claim.stealth_tweak,
             &v.signature
         ));
     }
@@ -421,42 +426,42 @@ fn a_watch_only_device_prepares_claims_and_the_offline_device_signs_them() {
 }
 
 #[test]
-fn claims_into_another_pocket_or_of_other_payments_are_refused() {
+fn claims_into_another_account_or_of_other_payments_are_refused() {
     let view = stealth_view_key(&COLD_SEED);
     let outputs = network_outputs();
     let (mine, amount) = &outputs[0];
-    let kdf = view.scan_and_open_with_memo_key(mine).unwrap().0;
+    let stealth_tweak = view.scan_and_open_with_memo_key(mine).unwrap().0;
     let claim = ColdClaim {
         one_time_address: mine.one_time_address,
-        kdf,
+        stealth_tweak,
         amount: *amount,
     };
-    let pocket = pocket_keypair(&COLD_SEED).address();
+    let own_account = account_keypair(&COLD_SEED).address();
 
-    // Into Mallory's Pocket: the one thing a dishonest online device would want.
+    // Into Mallory's Account: the one thing a dishonest online device would want.
     let to_mallory =
-        ColdClaimRequest::new(pocket_keypair(&MALLORY_SEED).address(), vec![claim]).unwrap();
+        ColdClaimRequest::new(account_keypair(&MALLORY_SEED).address(), vec![claim]).unwrap();
     assert_eq!(
         ColdSignRequest::Claim(to_mallory.clone()).review(&COLD_SEED, None),
-        Err(ColdSignError::ClaimToAnotherPocket)
+        Err(ColdSignError::ClaimToAnotherAccount)
     );
     assert_eq!(
         to_mallory.sign_offline(&crate::TEST_CHAIN, &COLD_SEED),
-        Err(ColdSignError::ClaimToAnotherPocket)
+        Err(ColdSignError::ClaimToAnotherAccount)
     );
 
     // A payment that isn't this wallet's, with the witness its owner would use.
     let (theirs, _) = &outputs[1];
-    let their_kdf = stealth_keypair(&MALLORY_SEED)
+    let their_stealth_tweak = stealth_keypair(&MALLORY_SEED)
         .scan_and_open(theirs)
         .unwrap();
     let not_mine = ColdClaimRequest::new(
-        pocket,
+        own_account,
         vec![
             claim,
             ColdClaim {
                 one_time_address: theirs.one_time_address,
-                kdf: their_kdf,
+                stealth_tweak: their_stealth_tweak,
                 amount: Amount::from_chips(1).unwrap(),
             },
         ],
@@ -473,26 +478,26 @@ fn claims_into_another_pocket_or_of_other_payments_are_refused() {
 
     // Requests with no payment, too many, or one twice.
     assert_eq!(
-        ColdClaimRequest::new(pocket, Vec::new()),
+        ColdClaimRequest::new(own_account, Vec::new()),
         Err(ColdSignError::TooManyClaims)
     );
     assert_eq!(
-        ColdClaimRequest::new(pocket, vec![claim; MAX_COLD_CLAIMS + 1]),
+        ColdClaimRequest::new(own_account, vec![claim; MAX_COLD_CLAIMS + 1]),
         Err(ColdSignError::TooManyClaims)
     );
     assert_eq!(
-        ColdClaimRequest::new(pocket, vec![claim, claim]),
+        ColdClaimRequest::new(own_account, vec![claim, claim]),
         Err(ColdSignError::NotARequest)
     );
 
     // A reply to a different request is refused at its first part, and as a whole.
-    let one = ColdClaimRequest::new(pocket, vec![claim]).unwrap();
+    let one = ColdClaimRequest::new(own_account, vec![claim]).unwrap();
     let (other_out, other_amount) = &outputs[2];
     let other = ColdClaimRequest::new(
-        pocket,
+        own_account,
         vec![ColdClaim {
             one_time_address: other_out.one_time_address,
-            kdf: view.scan_and_open_with_memo_key(other_out).unwrap().0,
+            stealth_tweak: view.scan_and_open_with_memo_key(other_out).unwrap().0,
             amount: *other_amount,
         }],
     )
@@ -532,7 +537,7 @@ fn multisig_members_check_the_recipient_of_a_checked_request() {
     let seeds = [[0xA1; 32], [0xA2; 32], [0xA3; 32]];
     let members = seeds
         .iter()
-        .map(|s| pocket_keypair(s).public_key())
+        .map(|s| account_keypair(s).public_key())
         .collect();
     let policy = MultisigPolicy::new(2, members).unwrap();
     let policy = policy_from_uri(&policy_to_uri(&policy)).unwrap();
@@ -578,7 +583,7 @@ fn multisig_members_check_the_recipient_of_a_checked_request() {
             account.to_address(),
             vec![ColdClaim {
                 one_time_address: Address::from_bytes([1; 32]),
-                kdf: [2; 32],
+                stealth_tweak: [2; 32],
                 amount: Amount::from_bits(1),
             }],
         )

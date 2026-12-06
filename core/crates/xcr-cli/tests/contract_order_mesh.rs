@@ -141,9 +141,9 @@ fn past_genesis(node: SocketAddr) -> bool {
     )
 }
 
-fn pocket(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account(wallet: &Path, node: SocketAddr) -> Option<u64> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
@@ -200,14 +200,14 @@ fn two_conflicting_operations_sent_to_two_nodes_end_the_same_way_everywhere() {
     cli_init_wallet(&WalletFile::new(&bob), [0xB2; 32], p2.addr).unwrap();
     for &p in &peers {
         wait_until("Pockets on every peer", || {
-            pocket(&alice, p).is_some() && pocket(&bob, p).is_some()
+            account(&alice, p).is_some() && account(&bob, p).is_some()
         });
     }
-    let start = pocket(&alice, p1.addr).unwrap();
+    let start = account(&alice, p1.addr).unwrap();
     // Two locks of two thirds of Alice's money each: she can afford either, never both.
     let each = Amount::from_bits(start / 3 * 2);
-    let (bob_pocket, _) = cli_get_balance(&WalletFile::new(&bob), p1.addr).unwrap();
-    let bob_hex: String = bob_pocket
+    let (bob_account, _) = cli_get_balance(&WalletFile::new(&bob), p1.addr).unwrap();
+    let bob_hex: String = bob_account
         .as_bytes()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -253,13 +253,13 @@ fn two_conflicting_operations_sent_to_two_nodes_end_the_same_way_everywhere() {
         let roots: Vec<_> = peers.iter().map(|&p| status_root(p)).collect();
         roots.iter().all(|r| r.is_some() && *r == roots[0])
     });
-    let left = pocket(&alice, p1.addr).unwrap();
+    let left = account(&alice, p1.addr).unwrap();
     assert!(
         left < start - each.bits() && left > start / 4,
         "one lock and one fee left Alice's Pocket"
     );
     for &p in &peers {
-        assert_eq!(pocket(&alice, p), Some(left));
+        assert_eq!(account(&alice, p), Some(left));
     }
 
     for p in [p1, p2, p3] {

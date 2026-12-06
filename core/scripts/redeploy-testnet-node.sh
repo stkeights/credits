@@ -153,13 +153,27 @@ manifest_url() {
     fi
 }
 
-# Downloads $1 to $2.
+# Downloads $1 to $2 (HTTPS TLS 1.2+ only, or file:// for local release tests).
 fetch() {
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$2" "$1"
-    else
-        wget -q -O "$2" "$1"
-    fi
+    case "$1" in
+        file://*)
+            cp "${1#file://}" "$2"
+            ;;
+        https://*)
+            if command -v curl >/dev/null 2>&1; then
+                curl --proto '=https' --proto-redir '=https' --tlsv1.2 --globoff -fsSL --retry 3 -o "$2" -- "$1"
+            elif command -v wget >/dev/null 2>&1; then
+                wget --https-only --secure-protocol=TLSv1_2 -q -O "$2" -- "$1"
+            else
+                echo "error: neither curl nor wget found to download $1" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            echo "error: refusing non-HTTPS download URL: $1" >&2
+            return 1
+            ;;
+    esac
 }
 
 # Prints "<major>.<minor>.<build>.<sha>" for an xcr-headless-node binary, or nothing.
@@ -181,6 +195,19 @@ UNIT=""
 OLD_BIN=""
 OLD_VERSION=""
 if [ -n "$PID" ]; then
+    if [ "$(id -u)" = 0 ]; then
+        proc_uid="$(stat -c '%u' "/proc/$PID" 2>/dev/null || true)"
+        xcr_uid="$(id -u xcr 2>/dev/null || true)"
+        if [ -z "$proc_uid" ] || { [ "$proc_uid" != 0 ] && { [ -z "$xcr_uid" ] || [ "$proc_uid" != "$xcr_uid" ]; }; }; then
+            echo "error: process $PID on port $PORT is owned by unprivileged uid ${proc_uid:-unknown} (expected root or xcr); refusing to inspect or execute it" >&2
+            exit 1
+        fi
+        exe_uid="$(stat -c '%u' "/proc/$PID/exe" 2>/dev/null || true)"
+        if [ -z "$exe_uid" ] || { [ "$exe_uid" != 0 ] && { [ -z "$xcr_uid" ] || [ "$exe_uid" != "$xcr_uid" ]; }; }; then
+            echo "error: executable of process $PID on port $PORT is owned by unprivileged uid ${exe_uid:-unknown}; refusing to run it" >&2
+            exit 1
+        fi
+    fi
     ARGS="$(tr '\0' ' ' < "/proc/$PID/cmdline" | cut -d' ' -f2- | sed 's/ *$//')"
     # The same arguments one per line, as the node got them (an argument may hold a space).
     ARGV="$(tr '\0' '\n' < "/proc/$PID/cmdline" | tail -n +2)"
@@ -389,11 +416,21 @@ case "$INSTALL" in
     *) echo "error: XCR_INSTALL must be release or source, not '$INSTALL'" >&2; exit 2 ;;
 esac
 
+has_control_chars() {
+    [ "$(printf '%s' "$1" | wc -l)" -gt 0 ] && return 0
+    cleaned="$(printf '%s' "$1" | LC_ALL=C tr -d '\001-\037\177')"
+    [ "$cleaned" != "$1" ]
+}
+
 install_systemd_unit() {
     bin_path="$1"
     run_args="$2"
     work_dir="$3"
     if [ "$(id -u)" = 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+        if [ -z "$work_dir" ] || has_control_chars "$work_dir" || has_control_chars "$run_args"; then
+            echo "error: refusing to write systemd unit: working directory or arguments contain newlines or control characters" >&2
+            exit 1
+        fi
         unit_file="/etc/systemd/system/xcr-headless-node.service"
         target_bin="/usr/local/bin/xcr-headless-node"
         if [ "$bin_path" != "$target_bin" ]; then
@@ -409,6 +446,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=$work_dir
 ExecStart=$target_bin $run_args
+NoNewPrivileges=true
 Restart=always
 RestartSec=3
 LimitNOFILE=65536

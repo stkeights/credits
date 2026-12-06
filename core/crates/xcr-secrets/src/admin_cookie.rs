@@ -262,10 +262,25 @@ pub fn set_explicit_admin_cookie_path(path: Option<PathBuf>) {
 /// registry, this user's private runtime copy for that port, and `./.xcr-data/admin.cookie` when
 /// `./.xcr-data/bound_port.txt` names that port.
 ///
+/// Admin tokens are strictly loopback-only (`127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`): any
+/// non-loopback `node_addr` immediately returns `None` so an operator cookie is never exfiltrated
+/// over a LAN or WAN UDP packet.
+///
 /// Every cookie file is read only if it is private ([`read_admin_token`]), and a cookie whose
 /// node listens on another port (its `bound_port.txt` says so) is never returned: the token is
 /// sent to whatever listens on `node_addr`, which could be another user's program.
 pub fn resolve_admin_token_for_node(node_addr: SocketAddr) -> Option<[u8; 32]> {
+    if !node_addr.ip().to_canonical().is_loopback() {
+        return None;
+    }
+    let env_val = env::var(ADMIN_COOKIE_ENV).ok();
+    resolve_admin_token_inner(node_addr, env_val.as_deref())
+}
+
+fn resolve_admin_token_inner(node_addr: SocketAddr, env_cookie: Option<&str>) -> Option<[u8; 32]> {
+    if !node_addr.ip().to_canonical().is_loopback() {
+        return None;
+    }
     let port = node_addr.port();
     if let Ok(guard) = explicit_cookie_slot().lock()
         && let Some(ref p) = *guard
@@ -273,7 +288,7 @@ pub fn resolve_admin_token_for_node(node_addr: SocketAddr) -> Option<[u8; 32]> {
     {
         return Some(tok);
     }
-    if let Ok(val) = env::var(ADMIN_COOKIE_ENV) {
+    if let Some(val) = env_cookie {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             if let Some(tok) = parse_hex_32(trimmed) {
@@ -510,6 +525,71 @@ mod tests {
             #[cfg(not(windows))]
             assert!(!dir.starts_with(env::temp_dir()), "{}", dir.display());
         }
+    }
+
+    #[test]
+    fn remote_socket_addresses_never_receive_admin_tokens() {
+        let dir = env::temp_dir().join(format!("xcr_admin_remote_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tok = load_or_create_admin_token(&dir).unwrap();
+        let port = 65432u16;
+        let _ = register_local_admin_token(port, tok);
+        let cookie_file = dir.join(ADMIN_COOKIE_FILE);
+        set_explicit_admin_cookie_path(Some(cookie_file));
+        let env_hex = encode_hex_32(&tok);
+
+        for loopback in [
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.99:{port}"),
+            format!("[::1]:{port}"),
+            format!("[::ffff:127.0.0.1]:{port}"),
+        ] {
+            let addr: SocketAddr = loopback.parse().unwrap();
+            assert_eq!(resolve_admin_token_for_node(addr), Some(tok), "{loopback}");
+            assert_eq!(
+                resolve_admin_token_inner(addr, Some(env_hex.trim())),
+                Some(tok),
+                "{loopback}"
+            );
+        }
+
+        for remote in [
+            format!("198.51.100.7:{port}"),
+            format!("192.168.1.10:{port}"),
+            format!("10.0.0.5:{port}"),
+            format!("0.0.0.0:{port}"),
+            format!("[::]:{port}"),
+            format!("[2001:db8::1]:{port}"),
+            format!("[::ffff:198.51.100.7]:{port}"),
+        ] {
+            let addr: SocketAddr = remote.parse().unwrap();
+            assert_eq!(resolve_admin_token_for_node(addr), None, "{remote}");
+            assert_eq!(
+                resolve_admin_token_inner(addr, Some(env_hex.trim())),
+                None,
+                "{remote}"
+            );
+        }
+
+        set_explicit_admin_cookie_path(None);
+        if env::var_os("XCR_TEST_SUBPROC_REMOTE_COOKIE").is_none()
+            && let Ok(exe) = env::current_exe()
+        {
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "admin_cookie::tests::remote_socket_addresses_never_receive_admin_tokens",
+                ])
+                .env("XCR_TEST_SUBPROC_REMOTE_COOKIE", "1")
+                .env(ADMIN_COOKIE_ENV, env_hex.trim())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        } else if env::var_os("XCR_TEST_SUBPROC_REMOTE_COOKIE").is_some() {
+            let remote_addr: SocketAddr = format!("203.0.113.9:{port}").parse().unwrap();
+            assert_eq!(resolve_admin_token_for_node(remote_addr), None);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Proves CLAIM-NET-06: on Windows the cookie is created with an owner-only access-control list, and a cookie

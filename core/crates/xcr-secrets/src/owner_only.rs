@@ -207,7 +207,7 @@ pub fn write_owner_only_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 /// Creates the new file `path`, failing if anything is already there, private from the start.
 #[cfg(unix)]
-fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
+pub fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let f = OpenOptions::new()
         .write(true)
@@ -225,12 +225,12 @@ fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
+pub fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
     windows_acl::create_new_file(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
+pub fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 

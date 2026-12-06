@@ -57,7 +57,7 @@ pub(super) fn is_final(tx_id: &Hash32, node: SocketAddr) -> Result<bool, String>
 
 /// Opens a receipt with this wallet's keys, checks the payment it describes, and saves it in
 /// the book at `book_path`. A private payment must be to this wallet and final on the network;
-/// a public transfer must be to this wallet's pocket (the shop matches it to the deposit).
+/// a public transfer must be to this wallet's account (the shop matches it to the deposit).
 pub fn accept_receipt(
     seed: &[u8; 32],
     code: &str,
@@ -91,7 +91,7 @@ pub fn accept_receipt(
             true
         }
         PaymentEvidence::Public { to, .. } => {
-            if *to != xcr_sdk::pocket_keypair(seed).address() {
+            if *to != xcr_sdk::account_keypair(seed).address() {
                 return Err(String::from(
                     "The transfer this receipt describes wasn't to this wallet.",
                 ));

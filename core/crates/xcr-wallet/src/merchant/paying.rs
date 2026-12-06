@@ -71,8 +71,8 @@ pub struct ReceiptLink {
     pub wants_travel_rule: bool,
     /// The exchange's name, from the link.
     pub vasp: String,
-    /// The payee is a public pocket (an exchange's deposit pocket).
-    pub public_pocket: bool,
+    /// The payee is a public account (an exchange's deposit account).
+    pub public_account: bool,
 }
 
 /// Reads a payment link (or a bare address) for its receipt parameters.
@@ -94,7 +94,7 @@ pub fn read_receipt_link(to: &str) -> Result<ReceiptLink, String> {
         post_to: receipt_url(t),
         wants_travel_rule: asks_travel_rule(t),
         vasp: link_vasp_name(t).unwrap_or_default(),
-        public_pocket: matches!(parsed.recipient, Recipient::Pocket(_)),
+        public_account: matches!(parsed.recipient, Recipient::Account(_)),
     })
 }
 
@@ -134,18 +134,19 @@ pub fn pay_with_receipt(
     };
 
     // Work out who the receipt is sealed to before any money moves.
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     let explicit_key = receipt_key(p.to)
         .map(|k| resolve_meta(&k, node))
         .transpose()?;
-    let (payee_meta, pocket) = if link.public_pocket {
+    let (payee_meta, account) = if link.public_account {
         if let Some(why) =
             crate::deposit_filter::check_before_paying(&me, &link.recipient, amount, node)
         {
             return Err(why);
         }
-        let pocket = cli_resolve_pocket_address(&link.recipient, node).map_err(|e| net_err(&e))?;
-        (None, Some(pocket))
+        let account =
+            cli_resolve_account_address(&link.recipient, node).map_err(|e| net_err(&e))?;
+        (None, Some(account))
     } else {
         (Some(resolve_meta(&link.recipient, node)?), None)
     };
@@ -172,7 +173,7 @@ pub fn pay_with_receipt(
         None
     };
 
-    let payment = match (payee_meta, pocket) {
+    let payment = match (payee_meta, account) {
         (Some(meta), _) => pay_private(seed, &meta, amount, &note, node)?,
         (None, Some(to)) => pay_public(seed, &to, &link.recipient, amount, now_unix, node)?,
         (None, None) => unreachable!("one of the two is set"),
@@ -264,7 +265,7 @@ pub(super) fn pay_private(
         &[seed, &xcr_crypto::os_random_32()],
     )
     .0;
-    let (output, _kdf, memo_key) = derive_stealth_output_with_memo_key(meta, &eph)
+    let (output, _stealth_tweak, memo_key) = derive_stealth_output_with_memo_key(meta, &eph)
         .ok_or("The recipient's private address has an invalid key.")?;
     let sealed_memo = seal_stealth_memo(&memo_key, note);
     let evidence = submit_private(seed, &output, sealed_memo, amount, node)?;
@@ -281,14 +282,14 @@ pub(super) fn submit_private(
     amount: Amount,
     node: SocketAddr,
 ) -> Result<PaymentEvidence, String> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let from = kp.address();
     let nonce = match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: from },
+        &NodeRpcRequest::GetAccount { address: from },
         RPC_TIMEOUT,
     ) {
-        Ok(NodeRpcResponse::PocketInfo {
+        Ok(NodeRpcResponse::AccountInfo {
             found: true,
             nonce,
             balance,
@@ -369,7 +370,7 @@ pub(super) fn submit_private(
     })
 }
 
-/// Pays a public pocket with the day's fee-free transfer.
+/// Pays a public account with the day's fee-free transfer.
 pub(super) fn pay_public(
     seed: &[u8; 32],
     to: &Address,
@@ -385,7 +386,7 @@ pub(super) fn pay_public(
             ..
         }) => Ok(PaymentEvidence::Public {
             tx_id: contract_id,
-            from: xcr_sdk::pocket_keypair(seed).address(),
+            from: xcr_sdk::account_keypair(seed).address(),
             to: *to,
             amount,
         }),

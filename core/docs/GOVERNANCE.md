@@ -2,7 +2,7 @@
 
 # Governance and release process
 
-**Applies to:** `core-0.5.5` and all seven `xcr-org` repositories · **Last updated:** 4 December 2026
+**Applies to:** `core-0.5.8` and all `xcr-org` repositories · **Last updated:** 6 December 2026
 
 **Status.** This is the agreed process for changing Credits after launch. Parts of it are in
 force today and parts are not active yet:
@@ -145,7 +145,7 @@ also reach a released version is merged to `main` first and then copied to the r
    warnings in [RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) are warnings, not failures.
 3. **Two approvals** from maintainers, neither of them the author. A new push after an approval
    needs a fresh approval.
-4. **Code-owner approval** for the paths listed in `.github/CODEOWNERS`. In `xcr-core` these are
+4. **Code-owner approval** for the paths listed in `.github/CODEOWNERS`. Across `xcr-immutable` and `xcr-core` these are
    the rules-layer crates, the vector files that pin every wire and storage format, the Tier 3
    parts of the node layer (the state root and how a node applies a seal), release signing, this
    process and the workflows.
@@ -159,10 +159,10 @@ The pull request template in `.github/` asks for each of these.
 
 ### Extra rules for the rules layer
 
-A change to a rules-layer crate (`xcr-types`, `xcr-codec`, `xcr-crypto`, `xcr-os-rng`,
-`xcr-ponc`, `xcr-zk`, `xcr-stark`, `xcr-consensus`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`),
-to a vector file, to the state root (`xcr-state`) or to how a node applies a seal
-(`xcr-headless-node`) also needs:
+A change to a rules-layer crate in `xcr-immutable` (`xcr-types`, `xcr-codec`, `xcr-crypto`, `xcr-os-rng`,
+`xcr-ponc`, `xcr-zk`, `xcr-stark`, `xcr-consensus`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`,
+`xcr-state`, `xcr-request-handlers`), to a vector file, or to how a node applies a seal in `xcr-core`
+(`xcr-node` / `xcr-headless-node`) also needs:
 
 - an accepted proposal, if it changes what nodes compute (§3);
 - a new `RuleSchedule` entry rather than an edit to an existing rule ([UPGRADES.md](UPGRADES.md)
@@ -181,9 +181,8 @@ file unchanged.
 
 | Branch | Repositories | What it holds | Who writes to it |
 | :--- | :--- | :--- | :--- |
-| `main` | All seven | The next release. Every change lands here first. | Pull requests (today: the maintainer directly) |
-| `release/X.Y` | `xcr-core`, `xcr-gateway`, `xcr-ui`, `xcr-desktop`, `xcr-ios`, `xcr-android` | One release series (`0.5`, `0.6`, …): its release candidates, its point releases and fixes copied from `main`. Never merged back. | Maintainers, by copying commits from `main` |
-| `explorer-data` | `xcr-gateway` | The network snapshot (`explorer.json`) that the explorer page reads. Rewritten every run. | `.github/workflows/explorer.yml` only |
+| `main` | Every repository | The next release. Every change lands here first. | Pull requests (today: the maintainer directly) |
+| `release/X.Y` | `xcr-immutable`, `xcr-core`, `xcr-gateway`, `xcr-ui`, `xcr-desktop`, `xcr-ios`, `xcr-android` | One release series (`0.5`, `0.6`, …): its release candidates, its point releases and fixes copied from `main`. Never merged back. | Maintainers, by copying commits from `main` |
 
 `xcr-websites` has no release branch: the websites publish from `main` (Tier 1), and their reference
 pages follow the newest `xcr-core` release.
@@ -197,7 +196,7 @@ release without the rest of `main`.
 
 ### Tags
 
-Tags are unchanged ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) §1): `core-X.Y.Z`,
+Tags are unchanged ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) §1): `immutable-X.Y.Z`, `core-X.Y.Z`,
 `ui-X.Y.Z`, `desktop-X.Y.N`, and `v*` for published node binaries. A release candidate adds
 `-rc.N`, for example `core-0.6.0-rc.1`. Tags are always made on a `release/X.Y` branch once that
 series has one.
@@ -372,7 +371,7 @@ Dependabot alerts.
 
 **Each repository → Settings → Rules → Rulesets → New tag ruleset.**
 - Name `protect-release-tags`, enforcement **Active**, bypass list: the `maintainers` team.
-- Targets: `core-*`, `ui-*`, `desktop-*` and `v*` (whichever the repository uses).
+- Targets: `immutable-*`, `core-*`, `ui-*`, `desktop-*` and `v*` (whichever the repository uses).
 - Rules: Restrict creations, Restrict updates, Restrict deletions.
 
 **Before switching on "Require signed commits",** each maintainer adds a signing key under their

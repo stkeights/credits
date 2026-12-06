@@ -103,7 +103,7 @@ pub(crate) fn cmd_cancel_send(opts: &CliOpts) {
 pub(crate) fn cmd_pending_sends(opts: &CliOpts) {
     let seed = load_wallet_seed(&opts.wallet_path)
         .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let pending =
         list_pending(&me, opts.node_addr).unwrap_or_else(|e| fail(&format!("pending-sends: {e}")));
     if pending.is_empty() {

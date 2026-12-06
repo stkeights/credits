@@ -49,7 +49,7 @@ use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use crate::cold_signing::parse_watch_pubkey_hex;
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 pub fn cli_build_inheritance_script(
@@ -58,7 +58,7 @@ pub fn cli_build_inheritance_script(
     unlock_unix: u64,
 ) -> io::Result<(Hash32, String)> {
     let seed = load_wallet_seed(owner_wallet)?;
-    let owner_pk = xcr_sdk::pocket_keypair(&seed).public_key();
+    let owner_pk = xcr_sdk::account_keypair(&seed).public_key();
     let heir_pk = parse_watch_pubkey_hex(heir_pubkey_hex66)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid 66-hex heir pubkey"))?;
     let script = CredScript::inheritance_vault(owner_pk, heir_pk, unlock_unix);
@@ -78,7 +78,7 @@ pub fn cli_lock_script_vault(
     // Whoever satisfies the script collects: the shield can't know who that is.
     crate::co_pilot::gate(&seed, &crate::co_pilot::ShieldTo::nobody(), amount)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (depositor, depositor_pubkey, vault_id, sig65) = sign_script_vault_lock(
+    let (depositor, depositor_pubkey, vault_id, signature_bytes) = sign_script_vault_lock(
         &crate::cli_chain(),
         &seed,
         &script.script_hash(),
@@ -96,7 +96,7 @@ pub fn cli_lock_script_vault(
             amount,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -117,20 +117,20 @@ pub fn cli_spend_inheritance_vault(
     })?);
     let script = CredScript::from_uri(script_uri)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrscript1_ URI"))?;
-    let dest = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let dest = cli_resolve_account_address(recipient_str, node_addr)?;
     let payouts = vec![(dest, amount)];
     let digest = script_vault_spend_digest(&crate::cli_chain(), &vault_id, &payouts);
-    let mut kp = xcr_sdk::pocket_keypair(&seed);
-    let sig65 = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
+    let mut kp = xcr_sdk::account_keypair(&seed);
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     let witness = if is_heir {
         vec![
-            CredWitnessItem::Signature65(vec![0u8; 65]),
-            CredWitnessItem::Signature65(sig65),
+            CredWitnessItem::SignatureBytes(vec![0u8; 65]),
+            CredWitnessItem::SignatureBytes(signature_bytes),
         ]
     } else {
         vec![
-            CredWitnessItem::Signature65(sig65),
-            CredWitnessItem::Signature65(vec![0u8; 65]),
+            CredWitnessItem::SignatureBytes(signature_bytes),
+            CredWitnessItem::SignatureBytes(vec![0u8; 65]),
         ]
     };
     rpc_call(
@@ -156,7 +156,7 @@ pub fn cli_issue_limited_key(
     let seed = load_wallet_seed(wallet_path)?;
     let allowed = match allowed_recipient_opt {
         Some(s) if !s.trim().is_empty() && s != "merchant-default" => {
-            Some(cli_resolve_pocket_address(s, node_addr)?)
+            Some(cli_resolve_account_address(s, node_addr)?)
         }
         _ => None,
     };
@@ -193,8 +193,8 @@ pub fn cli_session_spend(
             "invalid xcrlimitkey1_ limited key URI",
         )
     })?;
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
-    let (spend_id, actor_sig65) = grant
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
+    let (spend_id, actor_signature_bytes) = grant
         .sign_session_spend(&crate::cli_chain(), recipient, amount, spend_salt)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
@@ -221,7 +221,7 @@ pub fn cli_session_spend(
             fee,
             spend_salt,
             actor_pubkey: grant.session_pubkey,
-            actor_sig65,
+            actor_signature_bytes,
             sponsor,
         },
         DEFAULT_RPC_TIMEOUT,
@@ -240,7 +240,7 @@ pub fn cli_session_revoke(
             "invalid xcrlimitkey1_ limited key URI",
         )
     })?;
-    let (_, actor_pubkey, actor_sig65) =
+    let (_, actor_pubkey, actor_signature_bytes) =
         sign_limited_key_revoke(&crate::cli_chain(), &seed, &grant.session_id);
     rpc_call(
         node_addr,
@@ -254,7 +254,7 @@ pub fn cli_session_revoke(
             fee: Amount::ZERO,
             spend_salt: [0u8; 16],
             actor_pubkey,
-            actor_sig65,
+            actor_signature_bytes,
             sponsor: None,
         },
         DEFAULT_RPC_TIMEOUT,

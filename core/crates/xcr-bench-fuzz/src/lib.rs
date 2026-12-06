@@ -46,9 +46,9 @@
 //!    floods gain zero weight, and a forged work spike cannot move the work rate by more than 1%.
 
 use xcr_consensus::{
-    BftDagEngine, ConsensusError, DagVertex, EndogenousThermodynamicIndex, FastPathEngine,
-    QuorumCommittee, QuorumMember, ShardConfig, ShardedFastPathCluster,
-    assign_validators_to_shards, tx_signing_digest,
+    BftDagEngine, ConsensusError, DagVertex, FastPathEngine, QuorumCommittee, QuorumMember,
+    ShardConfig, ShardedFastPathCluster, WorkPerCreditEma, assign_validators_to_shards,
+    tx_signing_digest,
 };
 use xcr_crypto::{
     EdwardsPoint, HandshakeAuth, HandshakeInit, HandshakeResp, Keypair, PeerIdentity, Scalar,
@@ -58,7 +58,7 @@ use xcr_net_link::{
     NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, QuicPacket, WireFrame,
 };
 use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig, WorkProof};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState, Transaction, TransactionKind};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind};
 use xcr_zk::{BulletproofRange64, EpochStateHeader, PedersenCommitment, StateInclusionProof};
 
 /// Deterministic SplitMix64 PRNG for reproducible adversarial fuzzing without external crates.
@@ -227,10 +227,10 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
 
     // 1. Minority Collusion Attack: 2 Byzantine validators (`200 < 467`) try to finalize alone:
     let mut engine = FastPathEngine::new(committee.clone(), chain);
-    let mut mallory = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x99; 32]);
-    let mallory_addr = engine.register_pocket(
+    let mut mallory = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x99; 32]);
+    let mallory_addr = engine.register_account(
         mallory.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(20).unwrap(),
             Amount::from_credits(25).unwrap(),
         ),
@@ -303,32 +303,35 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
 
     // 3. Split-Brain BFT DAG Attack: Byzantine validator proposes a conflicting round-0 anchor backed
     //    only by the 2 Byzantine nodes (`200 < 467`) while honest quorum backs canonical `anchor_honest`:
-    let mut dag = BftDagEngine::new(committee.clone());
-    let anchor_honest = DagVertex::new(0, vals[0].address(), vec![], vec![tx_a_id]);
-    let anchor_evil = DagVertex::new(0, vals[5].address(), vec![], vec![tx_b_id]);
+    let dag_epoch = committee.epoch;
+    let mut dag = BftDagEngine::new(committee.clone(), chain);
+    let anchor_honest =
+        DagVertex::sign(chain, dag_epoch, 0, &mut vals[0], vec![], vec![tx_a_id]).unwrap();
+    let anchor_evil =
+        DagVertex::sign(chain, dag_epoch, 0, &mut vals[5], vec![], vec![tx_b_id]).unwrap();
     dag.insert_vertex(anchor_honest.clone());
     dag.insert_vertex(anchor_evil.clone());
 
     let mut r1_honest_ids = Vec::new();
-    for v in &vals[0..5] {
-        let vtx = DagVertex::new(1, v.address(), vec![anchor_honest.id], vec![]);
+    for v in &mut vals[0..5] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, vec![anchor_honest.id], vec![]).unwrap();
         r1_honest_ids.push(vtx.id);
         dag.insert_vertex(vtx);
     }
-    for v in &vals[0..5] {
-        let vtx = DagVertex::new(2, v.address(), r1_honest_ids.clone(), vec![]);
+    for v in &mut vals[0..5] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 2, v, r1_honest_ids.clone(), vec![]).unwrap();
         dag.insert_vertex(vtx);
     }
 
     // Evil fork only gets the 2 Byzantine validators (`weight = 200 < 467`):
     let mut r1_evil_ids = Vec::new();
-    for v in &vals[5..7] {
-        let vtx = DagVertex::new(1, v.address(), vec![anchor_evil.id], vec![]);
+    for v in &mut vals[5..7] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, vec![anchor_evil.id], vec![]).unwrap();
         r1_evil_ids.push(vtx.id);
         dag.insert_vertex(vtx);
     }
-    for v in &vals[5..7] {
-        let vtx = DagVertex::new(2, v.address(), r1_evil_ids.clone(), vec![]);
+    for v in &mut vals[5..7] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 2, v, r1_evil_ids.clone(), vec![]).unwrap();
         dag.insert_vertex(vtx);
     }
     let split_brain_dag_blocked =
@@ -359,7 +362,7 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
     let sybil_share_flood_blocked = forged_accepted == 0;
 
     // 5. A forged mountain of work cannot move the sealed rate by more than 1% in one epoch.
-    let mut rate = EndogenousThermodynamicIndex::new(1_000_000);
+    let mut rate = WorkPerCreditEma::new(1_000_000);
     let spiked = rate.observe_epoch(u128::MAX / 4, Amount::from_bits(1));
     let rate_spike_clamped = spiked > 1_000_000 && spiked <= 1_010_000;
 

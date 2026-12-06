@@ -37,7 +37,7 @@
 //!
 //! The exchange picks a challenge (its name and a fresh nonce, say). The wallet signs
 //! `XCR.ADDRESS_OWNERSHIP.V2 (network, genesis, address, challenge)` with its hybrid
-//! Schnorr + ML-DSA-65 pocket key and embeds the key bundle, so the proof checks from the
+//! Schnorr + ML-DSA-65 account key and embeds the key bundle, so the proof checks from the
 //! address alone, offline, with no node. The domain tag keeps a proof from ever being valid
 //! as a transaction or any other signature, and the network and genesis keep a practice
 //! network proof from being valid on mainnet.
@@ -134,15 +134,15 @@ pub fn prove_ownership(
     Ok(format!("{OWNERSHIP_PROOF_PREFIX}{}", hex_encode(&raw)))
 }
 
-/// Signs an ownership proof for the wallet's pocket address.
-pub fn prove_pocket_ownership(
+/// Signs an ownership proof for the wallet's account address.
+pub fn prove_account_ownership(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
     challenge: &str,
 ) -> Result<String, OwnershipError> {
     prove_ownership(
         chain,
-        &mut crate::wallet_keys::pocket_keypair(master_seed),
+        &mut crate::wallet_keys::account_keypair(master_seed),
         challenge,
     )
 }
@@ -214,21 +214,37 @@ pub fn verify_ownership(
     Ok(v.address)
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `prove_account_ownership` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn prove_pocket_ownership(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    challenge: &str,
+) -> Result<String, OwnershipError> {
+    prove_account_ownership(chain, master_seed, challenge)
+}
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wallet_keys::{legacy_pocket_keypair, pocket_keypair};
+    use crate::wallet_keys::{account_keypair, legacy_account_keypair};
 
     const SEED: [u8; 32] = [9u8; 32];
 
     #[test]
-    fn a_proof_verifies_against_its_challenge_and_names_the_pocket() {
+    fn a_proof_verifies_against_its_challenge_and_names_the_account() {
         let proof =
-            prove_pocket_ownership(&crate::TEST_CHAIN, &SEED, "ExampleX withdrawal 7f3a").unwrap();
+            prove_account_ownership(&crate::TEST_CHAIN, &SEED, "ExampleX withdrawal 7f3a").unwrap();
         assert!(proof.starts_with(OWNERSHIP_PROOF_PREFIX));
         assert_eq!(
             verify_ownership(&crate::TEST_CHAIN, &proof, "ExampleX withdrawal 7f3a"),
-            Ok(pocket_keypair(&SEED).address())
+            Ok(account_keypair(&SEED).address())
         );
         // Copy-and-paste whitespace on either side doesn't matter.
         assert_eq!(
@@ -237,13 +253,13 @@ mod tests {
                 &format!("  {proof}\n"),
                 " ExampleX withdrawal 7f3a\n"
             ),
-            Ok(pocket_keypair(&SEED).address())
+            Ok(account_keypair(&SEED).address())
         );
     }
 
     #[test]
     fn a_proof_for_another_challenge_is_refused() {
-        let proof = prove_pocket_ownership(&crate::TEST_CHAIN, &SEED, "nonce 1").unwrap();
+        let proof = prove_account_ownership(&crate::TEST_CHAIN, &SEED, "nonce 1").unwrap();
         assert_eq!(
             verify_ownership(&crate::TEST_CHAIN, &proof, "nonce 2"),
             Err(OwnershipError::WrongChallenge)
@@ -252,13 +268,13 @@ mod tests {
 
     #[test]
     fn tampering_is_caught() {
-        let proof = prove_pocket_ownership(&crate::TEST_CHAIN, &SEED, "nonce 1").unwrap();
+        let proof = prove_account_ownership(&crate::TEST_CHAIN, &SEED, "nonce 1").unwrap();
         let hex = proof.strip_prefix(OWNERSHIP_PROOF_PREFIX).unwrap();
         let mut raw = hex_decode(hex).unwrap();
 
         // Claim someone else's address.
         let mut other = raw.clone();
-        other[1..33].copy_from_slice(pocket_keypair(&[1u8; 32]).address().as_bytes());
+        other[1..33].copy_from_slice(account_keypair(&[1u8; 32]).address().as_bytes());
         let forged = format!("{OWNERSHIP_PROOF_PREFIX}{}", hex_encode(&other));
         assert_eq!(
             read_ownership_proof(&crate::TEST_CHAIN, &forged),
@@ -287,11 +303,11 @@ mod tests {
     #[test]
     fn challenges_must_be_present_and_short() {
         assert_eq!(
-            prove_pocket_ownership(&crate::TEST_CHAIN, &SEED, "  \n"),
+            prove_account_ownership(&crate::TEST_CHAIN, &SEED, "  \n"),
             Err(OwnershipError::EmptyChallenge)
         );
         assert_eq!(
-            prove_pocket_ownership(
+            prove_account_ownership(
                 &crate::TEST_CHAIN,
                 &SEED,
                 &"a".repeat(MAX_CHALLENGE_BYTES + 1)
@@ -305,7 +321,7 @@ mod tests {
         assert_eq!(
             prove_ownership(
                 &crate::TEST_CHAIN,
-                &mut legacy_pocket_keypair(&SEED),
+                &mut legacy_account_keypair(&SEED),
                 "nonce"
             ),
             Err(OwnershipError::NotHybridAccount)

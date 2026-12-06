@@ -41,7 +41,7 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_net_link::{HtlcWireRecord, NodeRpcRequest, NodeRpcResponse, PayChanWireRecord};
 use xcr_sdk::{
-    AtomicSwapOffer, ChannelCloseProof, DigitalCheck, PayChanVoucher, SubBitPayChanVoucher,
+    AtomicSwapOffer, ChannelCloseProof, DigitalCheque, PayChanVoucher, SubBitPayChanVoucher,
     generate_htlc_secret, sign_check_cancel, sign_check_cash, sign_htlc_lock, sign_paychan_open,
     sign_paychan_reclaim,
 };
@@ -49,7 +49,7 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 pub fn cli_generate_htlc_secret(entropy: [u8; 32]) -> (String, String) {
@@ -87,7 +87,7 @@ pub fn cli_htlc_lock_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     let hl_bytes = decode_hex32_cli(hashlock_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "hashlock must be 64 hex chars")
     })?;
@@ -98,7 +98,7 @@ pub fn cli_htlc_lock_with_seed(
         amount,
     )?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, escrow_id, sig65) = sign_htlc_lock(
+    let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
         &crate::cli_chain(),
         seed,
         &recipient,
@@ -120,7 +120,7 @@ pub fn cli_htlc_lock_with_seed(
             hashlock,
             expiry_unix,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -182,14 +182,14 @@ pub fn cli_paychan_open(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let payee = cli_resolve_pocket_address(payee_str, node_addr)?;
+    let payee = cli_resolve_account_address(payee_str, node_addr)?;
     crate::co_pilot::gate(
         &seed,
         &crate::co_pilot::ShieldTo::both(payee_str, payee),
         deposit,
     )?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (payer, payer_pubkey, channel_id, sig65) = sign_paychan_open(
+    let (payer, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
         &crate::cli_chain(),
         &seed,
         &payee,
@@ -209,7 +209,7 @@ pub fn cli_paychan_open(
             fee,
             expiry_unix,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -270,10 +270,13 @@ pub fn cli_paychan_reclaim(
             "channel id must be 64 hex chars",
         )
     })?);
-    let sig65 = sign_paychan_reclaim(&crate::cli_chain(), &seed, &channel_id);
+    let signature_bytes = sign_paychan_reclaim(&crate::cli_chain(), &seed, &channel_id);
     rpc_call(
         node_addr,
-        &NodeRpcRequest::ReclaimPayChannel { channel_id, sig65 },
+        &NodeRpcRequest::ReclaimPayChannel {
+            channel_id,
+            signature_bytes,
+        },
         DEFAULT_RPC_TIMEOUT,
     )
 }
@@ -292,7 +295,7 @@ pub fn cli_paychan_close(voucher_uri: &str, node_addr: SocketAddr) -> io::Result
         ChannelCloseProof::WholeBit(v) => NodeRpcRequest::ClosePayChannel {
             channel_id: v.channel_id,
             cumulative_amount: v.cumulative_amount,
-            voucher_sig65: v.signature_65,
+            voucher_signature_bytes: v.signature_bytes,
         },
         ChannelCloseProof::SubBit(v) => NodeRpcRequest::ClosePayChannelSubBit {
             channel_id: v.channel_id,
@@ -325,13 +328,13 @@ pub fn cli_check_issue(
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, String)> {
     let seed = load_wallet_seed(wallet_path)?;
-    let payee = cli_resolve_pocket_address(payee_str, node_addr)?;
+    let payee = cli_resolve_account_address(payee_str, node_addr)?;
     crate::co_pilot::gate(
         &seed,
         &crate::co_pilot::ShieldTo::both(payee_str, payee),
         max_amount,
     )?;
-    let chk = DigitalCheck::issue(
+    let chk = DigitalCheque::issue(
         &crate::cli_chain(),
         &seed,
         payee,
@@ -350,10 +353,10 @@ pub fn cli_check_cash(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(payee_wallet)?;
-    let chk = DigitalCheck::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
+    let chk = DigitalCheque::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
     })?;
-    let (actor_pubkey, actor_sig65) =
+    let (actor_pubkey, actor_signature_bytes) =
         sign_check_cash(&crate::cli_chain(), &seed, &chk, actual_amount)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     rpc_call(
@@ -364,7 +367,7 @@ pub fn cli_check_cash(
             check_id: chk.check_id,
             actor_pubkey,
             actual_amount,
-            actor_sig65,
+            actor_signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -376,10 +379,10 @@ pub fn cli_check_cancel(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(drawer_wallet)?;
-    let chk = DigitalCheck::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
+    let chk = DigitalCheque::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
     })?;
-    let (_, actor_pubkey, actor_sig65) =
+    let (_, actor_pubkey, actor_signature_bytes) =
         sign_check_cancel(&crate::cli_chain(), &seed, &chk.check_id);
     rpc_call(
         node_addr,
@@ -389,7 +392,7 @@ pub fn cli_check_cancel(
             check_id: chk.check_id,
             actor_pubkey,
             actual_amount: Amount::ZERO,
-            actor_sig65,
+            actor_signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

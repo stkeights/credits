@@ -2,7 +2,7 @@
 
 # Supply management: the network-set supply line
 
-**Applies to:** `core-0.5.5` · **Last updated:** 4 December 2026 · **Decided by Sam, 2026-12-04**
+**Applies to:** `core-0.5.8` · **Last updated:** 6 December 2026 · **Decided by Sam, 2026-12-04**
 
 Credits keeps the whitepaper's money rules unchanged: the issuance curve (100 XCR an epoch, its bonus above a 5 XCR tail halving every 525,600 epochs) and the `70 / 15 / 15` fee split ([WHITEPAPER.md](WHITEPAPER.md) §5.1, [CONSENSUS_PONC.md](CONSENSUS_PONC.md) §5). This document specifies the one rule added on top of them, the **supply line**. The line stops the 15% fee burn from shrinking supply below one year of the fees the network actually pays. It replaces the earlier fixed supply floor (a share of everything ever issued), and it comes only from state every node agrees on at a seal. No person picks or tunes it.
 
@@ -17,7 +17,7 @@ The guard that came before was a fixed floor: no burning while supply was below 
 ## 2. The rule
 
 A seal settles the fees `U` of its epoch. Every node that applies it agrees on three values:
-- `S`, the supply the seal finds before its own operations run: everything issued less everything burned, with the pool and the unsettled fees included (`SupplyBeforeSeal`, `crates/xcr-net-operator/src/seal.rs`);
+- `S`, the live supply the seal finds before its own operations run: circulating supply (everything issued less everything burned, with the pool and the unsettled fees included) minus unreplenished archived dormant balances (`SupplyBeforeSeal` in `xcr-net-operator` and `unreplenished_archived_bits`, [SELF_REGULATION.md](SELF_REGULATION.md) §3.1 `SR-07`);
 - `M`, the seal's own issuance;
 - `A`, the fee year, which the ledger keeps.
 
@@ -29,9 +29,9 @@ The rule uses only these values.
 
    Under steady fees `f` an epoch, `A` settles at `f · Y`, the fees the network pays in a year. The line is `L = A` as the seal finds it, before its own update. A new network starts with `A = 0`.
 
-2. **The burn tapers as supply nears the line** (`FeeSplit::compute_with_supply_line`, `crates/xcr-types/src/fees.rs`). The seal splits `U` by `FeeSplit::compute`: workers `U_w`, the pool `U_p`, and the burn share `B = U − U_w − U_p`. Workers always keep `U_w` (70%) and the pool always keeps `U_p` (15%). Of the burn share `B`:
-   - the part that offsets this epoch's issuance, `O = min(B, M)`, **always burns**;
-   - the part beyond it, which would shrink supply, burns in proportion to how far supply stands above the line:
+2. **The burn tapers as supply nears the line** (`FeeSplit::compute_with_supply_line`, `crates/money/xcr-types/src/fees.rs` in `xcr-immutable`). The seal splits `U` by `FeeSplit::compute`: workers `U_w`, the pool `U_p`, and the burn share `B = U − U_w − U_p`. Workers always keep `U_w` (70%) and the pool always keeps `U_p` (15%). Of the burn share `B`:
+   - the part that offsets this epoch's issuance, `O = min(B, M)`, **always burns** when `unreplenished_archived_bits == 0` (including every spam scenario), and is relieved up to `min(O, unreplenished_archived_bits, floor(O · (L − S) / L))` into the Security Endurance Pool when `S < L` and archived dormant coins await replenishment ([SELF_REGULATION.md](SELF_REGULATION.md) §3.1);
+   - above the line (`S > L`), the part beyond `O` burns in proportion to how far live supply stands above the line:
 
      $$\text{burned} = O + \left\lfloor \frac{(B - O)\cdot \max(0,\ S - L)}{S} \right\rfloor \quad (\text{and } O \text{ when } S = 0);$$
    - whatever does not burn, `B − burned`, goes to the Security Endurance Pool.
@@ -40,16 +40,16 @@ The rule uses only these values.
 
 3. **Integer arithmetic.** `A` and the product `(B − O)·(S − L)` are `u128`. `A` peaks at a year of the largest possible fees: fees can't exceed what circulates, so `A < S · Y < 2^{64} · 2^{20}`, which fits easily. Money is conserved to the bit: `U_w + U_p + (B − burned) + burned = U`.
 
-4. **Agreed at the seal.** The seal of epoch `E` commits to the fee year after it, `A'`. Its body digest appends `A'` as 16 little-endian bytes (`XCR.MESH.SEAL_BODY.V2`), so the seal's id and certificate commit to it. Every validator derives `A'` again from the `A` the seal before left and the fees this seal settles, and votes only for a seal that names the same value. A node applying the seal records `A'` in its ledger (`SetFeeYear`, WAL tag 58). A node that syncs a snapshot receives `A` with the contract state and checks it against the body of the seal the snapshot follows.
+4. **Agreed at the seal.** The seal of epoch `E` commits to the fee year after it, `A'`. Its body digest appends `A'` as 16 little-endian bytes (`XCR.MESH.SEAL_BODY.V2`), so the seal's id and certificate commit to it. Every validator derives `A'` again from the `A` the seal before left and the fees this seal settles, and votes only for a seal that names the same value. A node applying the seal records `A'` in its ledger (`SetTrailingFeeEms`, WAL tag 58). A node that syncs a snapshot receives `A` with the contract state and checks it against the body of the seal the snapshot follows.
 
 5. **Where fees burn.** As with the floor before it, on a network with the line, fees burn at the seal, never when they are charged. Every handler and sealed operation charges a fee whole (`charge_split`, `crates/xcr-request-handlers/src/lib.rs`), and the seal splits the epoch's fees with the line. So supply changes only at seals, and every node that has applied the same seals compares the same `S` with the same `L`.
 
-6. **Where it applies.** Mainnet from Epoch 0. The practice network from epoch 1,000,000 (`PRACTICE_SUPPLY_FLOOR_EPOCH`, its rule version 2); every practice node must run a release that knows it before then. The local development network burns the full 15% when fees are charged, as the whitepaper states. The rule table holds a flag for it (`supply_line: bool`) with no value to tune.
+6. **Where it applies.** Mainnet from Epoch 0. The practice network from epoch 1,000,000 (`PRACTICE_RULES_V2_EPOCH`, its rule version 2); every practice node must run a release that knows it before then. The local development network burns the full 15% when fees are charged, as the whitepaper states. The rule table holds a flag for it (`supply_line: bool`) with no value to tune.
 
 ## 3. Why one year of fees, and why `Y`
 
 - **A year of fees is what the network spends to use itself.** If supply fell below it, the whole money stock would turn over into fees within a year. A fee load of 1 a year is a dimensionless bound: it comes from the ratio of two agreed quantities, not from a chosen share.
-- **`Y` is the protocol's own clock, not a new number.** The issuance bonus halves every 525,600 epochs, and the Security Endurance Pool releases 1/525,600 of its balance each epoch (`ENDURANCE_EPOCH_DRIP_DIVISOR`). Measuring the line over the same year keeps all three on one time constant.
+- **`Y` is the protocol's own clock, not a new number.** The issuance bonus halves every 525,600 epochs, and the Security Endurance Pool releases 1/525,600 of its balance each epoch (`ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS`). Measuring the line over the same year keeps all three on one time constant.
 - **Settled fees are the agreed record of use.** Instant payments are final by committee certificate and aren't ordered by seals, so nodes don't agree on a count of payments, accounts or volume at a seal. A line built on those would split consensus. Every payment that counts pays a fee, and every node agrees on the fees a seal settles. Free transfers pay none, so they can't move the line.
 - **The pool is not an input.** It already receives everything the line keeps from burning. Making the line depend on the pool as well would add a second feedback loop and no protection.
 
@@ -189,6 +189,6 @@ Manipulation, measured against the steady run:
 
 ## 8. What the line does not cover
 
-- **Coins lost with their keys.** The ledger can't see them, so the line counts them as supply.
+- **Coins lost before dormant archival.** Once an account sits inactive for 25 years on Mainnet, periodic checkpoint archival moves it out of live supply and bounded archival replenishment (`SR-07` in [SELF_REGULATION.md](SELF_REGULATION.md) §3.1) lets tail issuance replace it; before that 25-year window, the ledger cannot distinguish a lost key from cold savings, so those coins still count inside `S`.
 - **Demand that responds to price or to the fee level.** The simulations take demand from outside the model.
 - **The five-way comparison** uses a model that steps an hour at a time in floating point. The bit-exact, per-epoch evidence for the chosen rule is §5, from `crates/xcr-sim`.

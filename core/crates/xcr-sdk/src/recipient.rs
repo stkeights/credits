@@ -44,8 +44,8 @@
 //!   looks up its stealth address and pays that; an unregistered handle is an error.
 //! - [`Recipient::Remote`] (`user@domain`, `$domain`): a `.well-known/xcr-pay.json` handle,
 //!   resolved and point-checked before paying.
-//! - [`Recipient::Pocket`] (`address:…` or raw 64-hex): a public transfer. The node resolves it
-//!   to a registered pocket or refuses, so nothing is sent to a guess.
+//! - [`Recipient::Account`] (`address:…` or raw 64-hex): a public transfer. The node resolves it
+//!   to a registered account or refuses, so nothing is sent to a guess.
 //!
 //! Any of these may arrive wrapped in an `xcr:` payment request carrying an amount and memo.
 
@@ -71,8 +71,8 @@ pub enum Recipient {
     Handle(String),
     /// A domain handle resolved over `.well-known/xcr-pay.json`.
     Remote(String),
-    /// A registered public pocket: `address:…` text or full 64-hex address.
-    Pocket(String),
+    /// A registered public account: `address:…` text or full 64-hex address.
+    Account(String),
 }
 
 impl Recipient {
@@ -82,13 +82,13 @@ impl Recipient {
             | Self::StealthId(s)
             | Self::Handle(s)
             | Self::Remote(s)
-            | Self::Pocket(s) => s,
+            | Self::Account(s) => s,
         }
     }
 
-    /// Payments to everything except a raw pocket go out as private stealth payments.
+    /// Payments to everything except a raw account go out as private stealth payments.
     pub fn is_private(&self) -> bool {
-        !matches!(self, Self::Pocket(_))
+        !matches!(self, Self::Account(_))
     }
 }
 
@@ -168,7 +168,7 @@ fn classify(t: &str) -> Option<Recipient> {
         } else {
             t.to_ascii_lowercase()
         };
-        return Some(Recipient::Pocket(stored));
+        return Some(Recipient::Account(stored));
     }
     if is_remote_handle(t) {
         return Some(Recipient::Remote(t.trim_start_matches('@').to_owned()));
@@ -229,8 +229,8 @@ pub enum ResolveError {
     Empty,
     /// Not a format any wallet recognises.
     Unrecognized(String),
-    /// A public pocket: pay it with a public (fee-free) transfer, not a stealth payment.
-    PublicPocket(String),
+    /// A public account: pay it with a public (fee-free) transfer, not a stealth payment.
+    PublicAccount(String),
     HandleNotRegistered(String),
     HandleWithoutPrivateAddress(String),
     /// No node has the stealth address this short code names (it was never published, or
@@ -250,7 +250,7 @@ impl fmt::Display for ResolveError {
                 f,
                 "unrecognised recipient `{r}`: nothing was sent. Use an address/private:… address, an @handle, a user@domain handle or a saved contact"
             ),
-            Self::PublicPocket(r) => write!(
+            Self::PublicAccount(r) => write!(
                 f,
                 "{r} is a public address: send it a public (fee-free) transfer, or ask for an @handle or address/private:… address to pay privately"
             ),
@@ -353,7 +353,7 @@ pub fn resolve_stealth_target(
                 .map_err(|e| ResolveError::Lookup(r, e))?
         }
         Some(Recipient::Stealth(_)) => unreachable!("stealth URIs are handled above"),
-        Some(Recipient::Pocket(p)) => return Err(ResolveError::PublicPocket(p)),
+        Some(Recipient::Account(p)) => return Err(ResolveError::PublicAccount(p)),
         None => return Err(ResolveError::Unrecognized(t.to_owned())),
     };
     Ok(StealthTarget {
@@ -431,12 +431,12 @@ mod tests {
         let labeled = format_payable_address(&addr);
         assert_eq!(
             parse_recipient(&format!(" {labeled} ")).unwrap().recipient,
-            Recipient::Pocket(labeled.clone())
+            Recipient::Account(labeled.clone())
         );
         let full = "ab".repeat(32);
         assert_eq!(
             parse_recipient(&full).unwrap().recipient,
-            Recipient::Pocket(full.clone())
+            Recipient::Account(full.clone())
         );
         for h in ["@Alice.xcr", "@alice", "alice.xcr"] {
             assert_eq!(
@@ -460,7 +460,7 @@ mod tests {
         let addr = xcr_types::Address::from_bytes([0x12; 32]);
         let labeled = format_payable_address(&addr);
         let p = parse_recipient(&format!("xcr:{labeled}?bits=2500000&memo=coffee")).unwrap();
-        assert_eq!(p.recipient, Recipient::Pocket(labeled));
+        assert_eq!(p.recipient, Recipient::Account(labeled));
         assert_eq!(p.amount, Some(Amount::from_bits(2_500_000)));
         assert_eq!(p.memo.as_deref(), Some("coffee"));
         let p = parse_recipient("xcr:@alice.xcr").unwrap();
@@ -509,7 +509,7 @@ mod tests {
             ResolveError::HandleWithoutPrivateAddress(_)
         ));
         let pay = format_payable_address(&xcr_types::Address::from_bytes([0x44; 32]));
-        assert!(matches!(err(&pay), ResolveError::PublicPocket(_)));
+        assert!(matches!(err(&pay), ResolveError::PublicAccount(_)));
         assert!(matches!(err("xcr:bob"), ResolveError::Unrecognized(_)));
     }
     #[test]

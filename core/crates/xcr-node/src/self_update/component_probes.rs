@@ -52,14 +52,12 @@ fn node_lines() -> Result<Vec<String>, String> {
     let mut ledger = PersistentLedger::open(dir.join("node.wal")).map_err(|e| e.to_string())?;
     let network = NetworkProfile::LocalDevnet;
     let chain = network.chain_domain();
-    let rules = RuleSchedule::for_network(network)
-        .rules_at(EpochId(0))
-        .clone();
+    let rules = *RuleSchedule::for_network(network).rules_at(EpochId(0));
     let mut fees = 0i64;
 
     let seed = [0x61; 32];
     let limit = Amount::from_credits(40).ok_or("limit")?;
-    let (address, public_key, sig) = xcr_contracts::pocket_registration::sign_pocket_registration(
+    let (address, public_key, sig) = xcr_contracts::account_registration::sign_account_registration(
         &chain,
         &seed,
         limit,
@@ -67,9 +65,9 @@ fn node_lines() -> Result<Vec<String>, String> {
     );
     let bad = crate::account_ops::execute_account_rpc(
         &chain,
-        &xcr_net_link::NodeRpcRequest::RegisterPocket {
+        &xcr_net_link::NodeRpcRequest::RegisterAccount {
             address,
-            public_key: public_key.clone(),
+            public_key,
             grant_from_miner: Amount::ZERO,
             daily_limit: Amount::from_bits(1),
             signature: sig.clone(),
@@ -85,7 +83,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     .map_err(|e| format!("node.account_ops: {e}"))?;
     let opened = crate::account_ops::execute_account_rpc(
         &chain,
-        &xcr_net_link::NodeRpcRequest::RegisterPocket {
+        &xcr_net_link::NodeRpcRequest::RegisterAccount {
             address,
             public_key,
             grant_from_miner: Amount::ZERO,
@@ -104,7 +102,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     let bad_is_error = bad
         .as_ref()
         .is_some_and(|(resp, _, _)| matches!(resp, xcr_net_link::NodeRpcResponse::Error(_)));
-    let opened_ok = ledger.pockets.contains_key(&address);
+    let opened_ok = ledger.accounts.contains_key(&address);
     if !bad_is_error || !opened_ok || opened.is_none() {
         return Err("node.account_ops opened a Pocket for a signature of a different limit, or refused the owner's own".to_owned());
     }
@@ -166,7 +164,7 @@ fn node_lines() -> Result<Vec<String>, String> {
                 [0x62; 32],
             )
             .public_key(),
-            sig65: Vec::new(),
+            signature_bytes: Vec::new(),
         },
         &mut ledger,
         &mut fees,
@@ -288,7 +286,7 @@ fn node_lines() -> Result<Vec<String>, String> {
             feed_id: "aud".to_owned(),
             price_micros: 1,
             timestamp_unix: 0,
-            sig65: Vec::new(),
+            signature_bytes: Vec::new(),
         },
         &mut ledger,
         &mut fees,
@@ -417,7 +415,7 @@ fn limited_grant() -> xcr_contracts::limited_keys::LimitedKeyGrant {
         allowed_recipient: None,
         expiry_unix: 100,
         salt: [0; 16],
-        owner_sig65: Vec::new(),
+        owner_signature_bytes: Vec::new(),
         session_secret: None,
     }
 }

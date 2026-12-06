@@ -185,7 +185,7 @@ pub fn format_vault_ledger(vault: &VaultState) -> String {
 
 /// Loads a clear-text ledger into `vault`, replacing its balance, next id and pending
 /// withdrawals. For migrating old files; [`open_vault_ledger`] calls it.
-/// Malformed lines are skipped. Pending withdrawals always pay the wallet's own pocket, so
+/// Malformed lines are skipped. Pending withdrawals always pay the wallet's own account, so
 /// the destination isn't stored.
 pub fn apply_vault_ledger(vault: &mut VaultState, text: &str) {
     vault.pending.clear();

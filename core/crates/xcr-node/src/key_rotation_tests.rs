@@ -44,11 +44,11 @@ use xcr_contracts::key_rotation::{
     KeyRecord, escape_keypair, key_record_commitment, sign_escape_root_register, sign_key_rotation,
     sign_key_rotation_with_escape,
 };
-use xcr_contracts::keys::{pocket_keypair, sign_self_contained};
+use xcr_contracts::keys::{account_keypair, sign_self_contained};
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_net_link::{EscapeKeyRegistrationWire, KeyRotationWire, NodeRpcRequest, NodeRpcResponse};
 use xcr_storage::{PersistentLedger, StoredLegacyState, StoredOnchainHandle, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS};
 
 const OLD: [u8; 32] = [0x11; 32];
 const NEW: [u8; 32] = [0x22; 32];
@@ -87,12 +87,12 @@ impl Node {
         }
     }
 
-    fn open_pocket(&mut self, address: Address, key: PublicKey, balance: Amount) {
+    fn open_account(&mut self, address: Address, key: PublicKey, balance: Amount) {
         self.ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address,
                 public_key: key,
-                state: PocketState::new(balance, xcr(25)),
+                state: AccountState::new(balance, xcr(25)),
             })
             .unwrap();
     }
@@ -185,7 +185,7 @@ fn escape_registration(chain: &ChainDomain, escape_signed_only: bool) -> NodeRpc
 /// A deposit filter for `owner`, signed by the wallet seed `signer` (whatever account its key
 /// hashes to).
 fn deposit_filter(owner: Address, signer: &[u8; 32], salt: u8) -> NodeRpcRequest {
-    let mut kp = pocket_keypair(signer);
+    let mut kp = account_keypair(signer);
     let tx_id = deposit_filter_digest(
         &crate::test_chain(),
         &owner,
@@ -202,7 +202,7 @@ fn deposit_filter(owner: Address, signer: &[u8; 32], salt: u8) -> NodeRpcRequest
         strict_allowlist_only: false,
         allowlist: Vec::new(),
         salt: [salt; 16],
-        sig65: sign_self_contained(&mut kp, tx_id.as_bytes()),
+        signature_bytes: sign_self_contained(&mut kp, tx_id.as_bytes()),
     }
 }
 
@@ -224,8 +224,8 @@ fn every_network_refuses_key_rotation_until_a_signalled_upgrade_switches_it_on()
         ] {
             assert_eq!(rules.key_rotation, KeyRotationRules::OFF, "{network:?}");
             let mut node = Node::new(&format!("dormant_{network:?}"));
-            let account = pocket_keypair(&OLD).address();
-            node.open_pocket(account, pocket_keypair(&OLD).public_key(), xcr(9));
+            let account = account_keypair(&OLD).address();
+            node.open_account(account, account_keypair(&OLD).public_key(), xcr(9));
             let root = node.ledger.state_merkle_root();
             for req in [
                 rotation(&chain, &account, 1, &OLD, &NEW),
@@ -245,7 +245,7 @@ fn every_network_refuses_key_rotation_until_a_signalled_upgrade_switches_it_on()
             assert_eq!(node.ledger.state_merkle_root(), root, "{network:?}");
             assert!(node.ledger.key_records.is_empty());
             assert_eq!(
-                node.ledger.pockets[&account].state.aux_commitment,
+                node.ledger.accounts[&account].state.aux_commitment,
                 Hash32::ZERO
             );
             let query = NodeRpcRequest::GetKeyRecord { account };
@@ -273,17 +273,17 @@ fn every_network_refuses_key_rotation_until_a_signalled_upgrade_switches_it_on()
 
 /// Proves CLAIM-SAFE-04b: once switched on, a key change moves every power over the account
 /// from the old key to the new key in one seal: the old key's signature is refused, the new
-/// key's is taken, the Pocket, its commitment slot and its handles name the new key, the change
+/// key's is taken, the Account, its commitment slot and its handles name the new key, the change
 /// counts as a sign of life for the inheritance plan, and the certificate cannot be replayed.
 #[test]
 fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
     let chain = crate::test_chain();
     let rules = active_rules();
     let mut node = Node::new("activated");
-    let old = pocket_keypair(&OLD).public_key();
-    let new = pocket_keypair(&NEW).public_key();
+    let old = account_keypair(&OLD).public_key();
+    let new = account_keypair(&NEW).public_key();
     let account = old.to_address();
-    node.open_pocket(account, old, xcr(9));
+    node.open_account(account, old, xcr(9));
     node.ledger
         .append(WalRecord::UpsertHandle {
             tx_id: Hash32::from_bytes([0x44; 32]),
@@ -294,7 +294,7 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
                 stealth_uri: "address/private:demo".to_owned(),
                 owner_since_epoch: 1,
             },
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();
@@ -325,14 +325,14 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
         escape_signed_only: false,
     };
     assert_eq!(node.ledger.key_records[&account], record);
-    let pocket = &node.ledger.pockets[&account];
-    assert_eq!(pocket.public_key, new);
+    let stored_account = &node.ledger.accounts[&account];
+    assert_eq!(stored_account.public_key, new);
     assert_eq!(
-        pocket.state.aux_commitment,
+        stored_account.state.aux_commitment,
         key_record_commitment(&account, Some(&record))
     );
     assert_eq!(
-        pocket.state.balance,
+        stored_account.state.balance,
         xcr(9)
             .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
             .unwrap()
@@ -360,8 +360,8 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
         node.seal(&chain, &rotation(&chain, &account, 2, &NEW, &NEWER), &rules);
     assert!(accepted, "{message}");
     assert_eq!(
-        node.ledger.pockets[&account].public_key,
-        pocket_keypair(&NEWER).public_key()
+        node.ledger.accounts[&account].public_key,
+        account_keypair(&NEWER).public_key()
     );
 }
 
@@ -371,14 +371,14 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
 #[test]
 fn escape_signed_only_accounts_take_key_changes_from_the_escape_key_alone() {
     let chain = crate::test_chain();
-    let old = pocket_keypair(&OLD).public_key();
+    let old = account_keypair(&OLD).public_key();
     let account = old.to_address();
     let escape = escape_keypair(&OLD);
 
     // Per account.
     let rules = active_rules();
     let mut node = Node::new("escape_only");
-    node.open_pocket(account, old, xcr(9));
+    node.open_account(account, old, xcr(9));
     let (accepted, _, message) = node.seal(&chain, &escape_registration(&chain, true), &rules);
     assert!(accepted, "{message}");
     assert!(node.ledger.key_records[&account].escape_signed_only);
@@ -391,8 +391,8 @@ fn escape_signed_only_accounts_take_key_changes_from_the_escape_key_alone() {
     let (accepted, _, message) = node.seal(&chain, &req, &rules);
     assert!(accepted, "{message}");
     assert_eq!(
-        node.ledger.pockets[&account].public_key,
-        pocket_keypair(&NEW).public_key()
+        node.ledger.accounts[&account].public_key,
+        account_keypair(&NEW).public_key()
     );
 
     // Network-wide.
@@ -401,13 +401,13 @@ fn escape_signed_only_accounts_take_key_changes_from_the_escape_key_alone() {
         ..crate::test_genesis_rules()
     };
     let mut node = Node::new("escape_only_network");
-    node.open_pocket(account, old, xcr(9));
+    node.open_account(account, old, xcr(9));
     let (accepted, _, message) =
         node.seal(&chain, &rotation(&chain, &account, 1, &OLD, &NEW), &rules);
     assert!(!accepted, "{message}");
 }
 
-/// Proves CLAIM-SAFE-04b: a multisig account, and an account with no live Pocket, cannot change
+/// Proves CLAIM-SAFE-04b: a multisig account, and an account with no live Account, cannot change
 /// its key.
 #[test]
 fn multisig_and_archived_accounts_cannot_change_their_key() {
@@ -419,13 +419,13 @@ fn multisig_and_archived_accounts_cannot_change_their_key() {
         merkle_root: Hash32::from_bytes([0x55; 32]),
     };
     let account = policy.to_address();
-    node.open_pocket(account, policy, xcr(9));
+    node.open_account(account, policy, xcr(9));
     let (accepted, mutated, message) =
         node.seal(&chain, &rotation(&chain, &account, 1, &OLD, &NEW), &rules);
     assert!(!accepted && !mutated);
     assert!(message.contains("multisig"), "{message}");
 
-    let missing = pocket_keypair(&OLD).address();
+    let missing = account_keypair(&OLD).address();
     let (accepted, mutated, message) =
         node.seal(&chain, &rotation(&chain, &missing, 1, &OLD, &NEW), &rules);
     assert!(!accepted && !mutated);

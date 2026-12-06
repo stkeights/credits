@@ -52,7 +52,7 @@ fn fresh_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A settlement paying `payees` Pockets, so records differ in size.
+/// A settlement paying `payees` Accounts, so records differ in size.
 fn settlement(epoch: u64, payees: u8) -> WalRecord {
     WalRecord::RecordEpochSettlement {
         epoch: EpochId(epoch),

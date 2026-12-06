@@ -66,7 +66,7 @@ pub(crate) fn cmd_balance(opts: &CliOpts) {
     match cli_get_balance(&wallet_path, node_addr) {
         Ok((
             addr,
-            NodeRpcResponse::PocketInfo {
+            NodeRpcResponse::AccountInfo {
                 found,
                 balance,
                 nonce,
@@ -266,19 +266,22 @@ pub(crate) fn cmd_voucher_claim(opts: &CliOpts) {
         .0;
         match cli_claim_bearer_voucher(&wallet_path, &voucher_uri, fallback_seed, node_addr) {
             Ok((
-                pocket_addr,
+                account_addr,
                 v_memo,
                 NodeRpcResponse::StealthClaimReceipt {
                     accepted: true,
                     claimed_amount,
-                    new_pocket_balance,
+                    new_account_balance,
                     ..
                 },
             )) => {
                 println!("Redeemed Bearer Cash Voucher!");
-                println!("Credited Pocket : {pocket_addr}");
+                println!("Credited Pocket : {account_addr}");
                 println!("Swept Amount    : +{}", claimed_amount.format_symbolic());
-                println!("New Balance     : {}", new_pocket_balance.format_symbolic());
+                println!(
+                    "New Balance     : {}",
+                    new_account_balance.format_symbolic()
+                );
                 if let Some(m) = v_memo {
                     println!("Voucher Note    : {m}");
                 }

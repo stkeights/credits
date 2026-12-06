@@ -402,7 +402,7 @@ pub fn default_community_mediator_pubkey() -> PublicKey {
         &[b"xcr-mainnet-2027-bisq-mediator-council"],
     )
     .0;
-    Keypair::from_seed(SignatureScheme::PocketSchnorr25519, med_seed).public_key()
+    Keypair::from_seed(SignatureScheme::AccountSchnorr25519, med_seed).public_key()
 }
 
 /// A 2-of-3 fiat escrow this wallet is part of.
@@ -528,14 +528,14 @@ pub fn decode_pubkey_hex66(s: &str) -> Option<PublicKey> {
 }
 
 /// A co-signature: 65 bytes for Schnorr keys, up to 5,359 for hybrid keys.
-pub fn decode_sig65_hex(s: &str) -> Option<Vec<u8>> {
+pub fn decode_signature_hex(s: &str) -> Option<Vec<u8>> {
     xcr_sdk::hex_decode(s.trim())
         .filter(|b| !b.is_empty() && b.len() <= xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES)
 }
 
 /// This wallet's public key as the 66-character hex a seller asks a buyer for.
 pub fn my_trade_pubkey_hex(seed: &[u8; 32]) -> String {
-    encode_pubkey_hex66(&xcr_sdk::pocket_keypair(seed).public_key())
+    encode_pubkey_hex66(&xcr_sdk::account_keypair(seed).public_key())
 }
 
 /// The `xcrfiat1_…` ticket the seller sends the buyer: everything needed to check the vault
@@ -690,7 +690,7 @@ pub fn lock_fiat_escrow_with_mediator(
     fiat_label: &str,
     node: SocketAddr,
 ) -> io::Result<(LocalFiatEscrow, NodeRpcResponse)> {
-    let seller_pubkey = xcr_sdk::pocket_keypair(seller_seed).public_key();
+    let seller_pubkey = xcr_sdk::account_keypair(seller_seed).public_key();
     let demo_med = default_community_mediator_pubkey();
     let mediator_pubkey = custom_mediator_pubkey.unwrap_or(demo_med);
     if crate::cli_network() == xcr_consensus::NetworkProfile::Mainnet
@@ -706,7 +706,7 @@ pub fn lock_fiat_escrow_with_mediator(
         .checked_add(seller_bond_xcr)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "escrow amount overflow"))?;
     let salt = random_salt16("XCR.SWAPS.FIAT_ESCROW_LOCK.V1");
-    let (depositor, depositor_pubkey, vault_id, sig65) = sign_script_vault_lock(
+    let (depositor, depositor_pubkey, vault_id, signature_bytes) = sign_script_vault_lock(
         &crate::cli_chain(),
         seller_seed,
         &script.script_hash(),
@@ -724,7 +724,7 @@ pub fn lock_fiat_escrow_with_mediator(
             amount: total,
             fee: fee(),
             salt,
-            sig65,
+            signature_bytes,
         },
         Duration::from_secs(3),
     )?;
@@ -751,7 +751,7 @@ pub fn buyer_sign_fiat_sent(
     buyer_seed: &[u8; 32],
     escrow: &LocalFiatEscrow,
 ) -> Result<String, &'static str> {
-    let mut kp = xcr_sdk::pocket_keypair(buyer_seed);
+    let mut kp = xcr_sdk::account_keypair(buyer_seed);
     if kp.public_key() != escrow.buyer_pubkey {
         return Err("This wallet isn't the buyer in this trade.");
     }
@@ -775,7 +775,7 @@ pub fn seller_release_fiat_escrow(
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_owned());
-    let buyer_sig = decode_sig65_hex(buyer_cosig_hex)
+    let buyer_sig = decode_signature_hex(buyer_cosig_hex)
         .ok_or_else(|| invalid("That isn't a valid buyer signature."))?;
     let payouts = escrow.canonical_happy_payouts();
     let digest = script_vault_spend_digest(&crate::cli_chain(), &escrow.vault_id, &payouts);
@@ -787,7 +787,7 @@ pub fn seller_release_fiat_escrow(
             "The buyer's signature doesn't match this trade.",
         ));
     }
-    let mut seller_kp = xcr_sdk::pocket_keypair(seller_seed);
+    let mut seller_kp = xcr_sdk::account_keypair(seller_seed);
     if seller_kp.public_key() != escrow.seller_pubkey {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -816,16 +816,18 @@ pub fn seller_release_fiat_escrow(
         let salt = random_salt16("XCR.SWAPS.P2P_REP_ENDORSE.V1");
         let claim = compute_claim_commitment(&escrow.vault_id.to_hex(), &salt);
         let exp = now_secs() + 86_400 * 365 * 5;
-        if let Ok((endorser, endorser_pubkey, endorsement_id, sig65)) = sign_endorsement_issue(
-            &crate::cli_chain(),
-            seller_seed,
-            &escrow.buyer_address,
-            P2P_REPUTATION_SCHEMA,
-            claim,
-            exp,
-            fee(),
-            salt,
-        ) {
+        if let Ok((endorser, endorser_pubkey, endorsement_id, signature_bytes)) =
+            sign_endorsement_issue(
+                &crate::cli_chain(),
+                seller_seed,
+                &escrow.buyer_address,
+                P2P_REPUTATION_SCHEMA,
+                claim,
+                exp,
+                fee(),
+                salt,
+            )
+        {
             let _ = rpc_call(
                 node,
                 &NodeRpcRequest::IssueOrRevokeEndorsement {
@@ -840,7 +842,7 @@ pub fn seller_release_fiat_escrow(
                     expiry_unix: exp,
                     fee: fee(),
                     salt,
-                    sig65,
+                    signature_bytes,
                 },
                 Duration::from_secs(2),
             );
@@ -925,6 +927,18 @@ impl SwapBoard {
     }
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `decode_signature_hex` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn decode_sig65_hex(s: &str) -> Option<Vec<u8>> {
+    decode_signature_hex(s)
+}
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use xcr_sdk::CredEvalContext;
@@ -952,14 +966,14 @@ mod tests {
 
     #[test]
     fn two_of_three_escrow_enforces_exact_payouts_and_mediation() {
-        let mut buyer_kp = xcr_sdk::pocket_keypair(&[0x11; 32]);
-        let mut seller_kp = xcr_sdk::pocket_keypair(&[0x22; 32]);
+        let mut buyer_kp = xcr_sdk::account_keypair(&[0x11; 32]);
+        let mut seller_kp = xcr_sdk::account_keypair(&[0x22; 32]);
         let med_seed = domain_hash(
             "XCR.P2P_FIAT.COMMUNITY_MEDIATOR.V1",
             &[b"xcr-mainnet-2027-bisq-mediator-council"],
         )
         .0;
-        let mut med_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, med_seed);
+        let mut med_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, med_seed);
         let esc = escrow(&buyer_kp, &seller_kp);
         let script = CredScript::from_uri(&esc.script_uri).unwrap();
 
@@ -981,7 +995,8 @@ mod tests {
         ));
 
         // Buyer + seller release the trade and return the bond.
-        let b_sig = decode_sig65_hex(&buyer_sign_fiat_sent(&[0x11; 32], &esc).unwrap()).unwrap();
+        let b_sig =
+            decode_signature_hex(&buyer_sign_fiat_sent(&[0x11; 32], &esc).unwrap()).unwrap();
         let happy_digest = script_vault_spend_digest(
             &crate::cli_chain(),
             &esc.vault_id,
@@ -1014,8 +1029,8 @@ mod tests {
 
     #[test]
     fn a_ticket_with_a_swapped_script_is_rejected() {
-        let buyer = xcr_sdk::pocket_keypair(&[0x11; 32]);
-        let seller = xcr_sdk::pocket_keypair(&[0x22; 32]);
+        let buyer = xcr_sdk::account_keypair(&[0x11; 32]);
+        let seller = xcr_sdk::account_keypair(&[0x22; 32]);
         let mut esc = escrow(&buyer, &seller);
         // A script where the seller is also the "mediator" would let them release alone.
         esc.script_uri = CredScript::two_of_three_escrow(
@@ -1029,16 +1044,16 @@ mod tests {
 
     #[test]
     fn only_the_buyer_can_co_sign() {
-        let buyer = xcr_sdk::pocket_keypair(&[0x11; 32]);
-        let seller = xcr_sdk::pocket_keypair(&[0x22; 32]);
+        let buyer = xcr_sdk::account_keypair(&[0x11; 32]);
+        let seller = xcr_sdk::account_keypair(&[0x22; 32]);
         let esc = escrow(&buyer, &seller);
         assert!(buyer_sign_fiat_sent(&[0x22; 32], &esc).is_err());
     }
 
     #[test]
     fn steps_follow_the_trade() {
-        let buyer = xcr_sdk::pocket_keypair(&[0x11; 32]);
-        let seller = xcr_sdk::pocket_keypair(&[0x22; 32]);
+        let buyer = xcr_sdk::account_keypair(&[0x11; 32]);
+        let seller = xcr_sdk::account_keypair(&[0x22; 32]);
         let mut esc = escrow(&buyer, &seller);
         assert_eq!(esc.step_for(&buyer.address()), FiatStep::BuyerPays);
         assert_eq!(esc.step_for(&seller.address()), FiatStep::SellerWaits);
@@ -1084,8 +1099,8 @@ mod tests {
         assert_eq!(found[0].1, s.preimage);
         assert!(claimable_htlcs(&[h], &Address([4; 32]), &[s]).is_empty());
 
-        let buyer = xcr_sdk::pocket_keypair(&[0x11; 32]);
-        let seller = xcr_sdk::pocket_keypair(&[0x22; 32]);
+        let buyer = xcr_sdk::account_keypair(&[0x11; 32]);
+        let seller = xcr_sdk::account_keypair(&[0x22; 32]);
         let mut esc = escrow(&buyer, &seller);
         esc.buyer_cosig_hex = String::from("abcd");
         esc.settled = true;

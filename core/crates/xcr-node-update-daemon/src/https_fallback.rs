@@ -38,6 +38,7 @@
 //! manifest (length, SHA-256, chunk root) like any swarm download before it is staged.
 
 use std::ffi::OsString;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -46,13 +47,133 @@ use super::*;
 /// The longest one fallback download may take.
 const HTTPS_FETCH_MAX_SECS: &str = "30";
 
-/// Whether the node may fetch `url`: `https://` and nothing that isn't a plain URL character
-/// (no spaces or control characters). The URL is passed to `curl` after `--`, so it is never
-/// read as an option, and `curl` itself is limited to HTTPS for the request and any redirect.
+fn ipv4_is_non_public(ip: &Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || o[0] == 0
+        // RFC 6598 Carrier-Grade NAT 100.64.0.0/10
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+}
+
+fn ipv6_is_non_public(ip: &Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return ipv4_is_non_public(&v4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // fe80::/10 link-local
+        || (seg[0] & 0xffc0) == 0xfe80
+        // fc00::/7 unique-local
+        || (seg[0] & 0xfe00) == 0xfc00
+}
+
+fn port_is_valid(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Whether the node may fetch `url`: `https://` over a public host, with no spaces, control
+/// characters, userinfo, globbing exploits, loopback (`localhost`, `127.0.0.0/8`, `[::1]`),
+/// `.local` mDNS names, RFC1918 private addresses (`10/8`, `172.16/12`, `192.168/16`), or
+/// link-local / cloud-metadata addresses (`169.254/16`, `[fe80::/10]`).
 pub(super) fn https_url_is_acceptable(url: &str) -> bool {
-    url.len() > "https://".len()
-        && url.starts_with("https://")
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || rest.contains('\\')
+    {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ip6_str, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ip6_str.is_empty() || ip6_str.contains('%') {
+            return false;
+        }
+        if !after_close.is_empty() {
+            let Some(port) = after_close.strip_prefix(':') else {
+                return false;
+            };
+            if !port_is_valid(port) {
+                return false;
+            }
+        }
+        let Ok(ip6) = ip6_str.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        return !ipv6_is_non_public(&ip6);
+    }
+
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port_opt
+        && !port_is_valid(port)
+    {
+        return false;
+    }
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+
+    let lower = host.to_ascii_lowercase();
+    if !lower.contains('.')
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "local"
+        || lower.ends_with(".local")
+    {
+        return false;
+    }
+
+    let last_label = lower.rsplit('.').next().unwrap_or("");
+    if last_label
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit())
+    {
+        // Numeric TLD implies an IPv4 literal (rejecting octal/hex/short-form IPv4 tricks).
+        let Ok(ip4) = lower.parse::<Ipv4Addr>() else {
+            return false;
+        };
+        if lower
+            .split('.')
+            .any(|seg| seg.len() > 1 && seg.starts_with('0'))
+        {
+            return false;
+        }
+        return !ipv4_is_non_public(&ip4);
+    }
+    if let Ok(ip4) = lower.parse::<Ipv4Addr>() {
+        return !ipv4_is_non_public(&ip4);
+    }
+    true
 }
 
 /// One fallback download running on its worker thread.
@@ -91,19 +212,25 @@ impl HttpsFetch {
     }
 }
 
+pub(super) const CURL_SAFE_HTTPS_FLAGS: [&str; 9] = [
+    "--proto",
+    "=https",
+    "--proto-redir",
+    "=https",
+    "--tlsv1.2",
+    "--globoff",
+    "-fsSL",
+    "--max-time",
+    HTTPS_FETCH_MAX_SECS,
+];
+
 fn fetch(curl: &OsString, url: &str, tmp: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    if !https_url_is_acceptable(url) {
+        return Err("refused unacceptable HTTPS fallback URL".to_owned());
+    }
     let status = Command::new(curl)
-        .args([
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--tlsv1.2",
-            "-fsSL",
-            "--max-time",
-            HTTPS_FETCH_MAX_SECS,
-            "--max-filesize",
-        ])
+        .args(CURL_SAFE_HTTPS_FLAGS)
+        .arg("--max-filesize")
         .arg(max_bytes.to_string())
         .arg("-o")
         .arg(tmp)

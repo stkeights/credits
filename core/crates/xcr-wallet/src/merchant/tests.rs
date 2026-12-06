@@ -92,7 +92,7 @@ fn links_say_where_receipts_go_and_what_they_need() {
     assert_eq!(l.invoice, "POS-9");
     assert_eq!(l.amount, Amount::from_credits(4));
     assert_eq!(l.post_to.as_deref(), Some("http://127.0.0.1:1/api/receipt"));
-    assert!(!l.public_pocket && !l.wants_travel_rule);
+    assert!(!l.public_account && !l.wants_travel_rule);
 
     let deposit = xcr_sdk::payment_receipts::with_receipt(
         &format!("xcr:{}?vasp=Example%20Exchange", "ab".repeat(32)),
@@ -101,6 +101,6 @@ fn links_say_where_receipts_go_and_what_they_need() {
         true,
     );
     let d = read_receipt_link(&deposit).unwrap();
-    assert!(d.public_pocket && d.wants_travel_rule);
+    assert!(d.public_account && d.wants_travel_rule);
     assert_eq!(d.vasp, "Example Exchange");
 }

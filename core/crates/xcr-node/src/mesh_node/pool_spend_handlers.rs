@@ -74,6 +74,66 @@ fn pool_receipt(
     }
 }
 
+/// Bounded background STARK proof verifier queue (`NODE-09`) so unauthenticated `PqPoolTransact`
+/// or `PoolSpendVoteRequest` floods can never stall the single-threaded consensus loop.
+pub(super) const MAX_PENDING_POOL_VERIFY_JOBS: usize = 32;
+const MAX_POOL_VERIFY_PER_IP: usize = 4;
+const BAD_POOL_PROOF_QUARANTINE: Duration = Duration::from_secs(60);
+
+pub(super) struct PoolStarkJob {
+    pub(super) chain: ChainDomain,
+    pub(super) spend: PoolSpend,
+}
+
+pub(super) struct PoolStarkVerifierPool {
+    pub(super) job_tx: mpsc::SyncSender<PoolStarkJob>,
+    pub(super) done_rx: mpsc::Receiver<(Hash32, bool)>,
+}
+
+impl PoolStarkVerifierPool {
+    pub(super) fn new() -> Self {
+        let workers = if cfg!(debug_assertions) {
+            1
+        } else {
+            thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .clamp(1, 4)
+        };
+        let (job_tx, job_rx) = mpsc::sync_channel::<PoolStarkJob>(MAX_PENDING_POOL_VERIFY_JOBS);
+        let (done_tx, done_rx) = mpsc::channel::<(Hash32, bool)>();
+        let shared_rx = Arc::new(Mutex::new(job_rx));
+        for _ in 0..workers {
+            let rx = Arc::clone(&shared_rx);
+            let tx_out = done_tx.clone();
+            thread::spawn(move || {
+                loop {
+                    let job = {
+                        let guard = lock_or_recover(&rx);
+                        let Ok(j) = guard.recv() else {
+                            break;
+                        };
+                        j
+                    };
+                    let ok = job.spend.tx.verify_proof(&job.chain).is_ok();
+                    if tx_out.send((job.spend.id, ok)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Self { job_tx, done_rx }
+    }
+}
+
+pub(super) struct PendingPoolVerify {
+    pub(super) spend: PoolSpend,
+    pub(super) frozen_candidate: bool,
+    pub(super) rpc_clients: Vec<SocketAddr>,
+    pub(super) p2p_waiters: Vec<(SocketAddr, u64)>,
+    pub(super) source_ips: Vec<std::net::IpAddr>,
+}
+
 impl NodeState {
     /// Whether pool spends go through the committee's vote in the active epoch.
     pub(super) fn fast_pool_spends(&self) -> bool {
@@ -81,7 +141,7 @@ impl NodeState {
     }
 
     fn pool_min_fee(&self) -> u64 {
-        self.rules.rules_at(self.active_epoch).min_base_fee_bits
+        self.pool_room_min_fee_bits()
     }
 
     /// Whether `tx_bytes` is a pool spend this node confirms by committee vote, rather than run
@@ -91,13 +151,160 @@ impl NodeState {
             && xcr_stark::pool_tx::PoolTx::from_bytes(tx_bytes).is_some_and(|tx| is_fast_spend(&tx))
     }
 
-    /// A wallet's pool spend: checks it, keeps it and asks the committee to vote for it. The
-    /// wallet is answered once a quorum has certified it, or at once if it is refused.
+    fn is_pool_source_quarantined(&mut self, src: SocketAddr) -> bool {
+        if src.ip().is_loopback() {
+            return false;
+        }
+        self.pool_bad_proof_sources
+            .retain(|_, since| since.elapsed() < BAD_POOL_PROOF_QUARANTINE);
+        self.pool_bad_proof_sources.contains_key(&src.ip())
+    }
+
+    fn count_inflight_pool_jobs_for_ip(&self, ip: std::net::IpAddr) -> usize {
+        if ip.is_loopback() {
+            return 0;
+        }
+        self.in_flight_pool_spends
+            .values()
+            .filter(|p| p.source_ips.contains(&ip))
+            .count()
+    }
+
+    fn finish_verified_rpc_pool_spend(
+        &mut self,
+        src: SocketAddr,
+        spend: &PoolSpend,
+    ) -> io::Result<()> {
+        if self.pending_pool_votes.len() >= MAX_PENDING_POOL_SPENDS {
+            let answer = pool_receipt(
+                &self.ledger,
+                spend.id,
+                false,
+                "this node is busy: send again shortly",
+            );
+            let _ = send_rpc_reply(&mut self.endpoint, src, &answer);
+            return Ok(());
+        }
+        self.next_vote_req_id = self.next_vote_req_id.wrapping_add(1);
+        let request_id = POOL_REQUEST_BIT | (self.next_vote_req_id & !POOL_REQUEST_BIT);
+        self.pending_pool_votes.insert(
+            request_id,
+            PendingPoolSpend {
+                spend_id: spend.id,
+                digest: pool_spend_vote_digest(&self.chain, &spend.id),
+                epoch: self.active_epoch,
+                client: Some(src),
+                votes: Vec::new(),
+                signed_weight: 0,
+            },
+        );
+        broadcast_encrypted(
+            &mut self.endpoint,
+            &mut self.sessions,
+            None,
+            &P2pMessage::PoolSpendVoteRequest {
+                request_id,
+                tx_bytes: spend.bytes.clone(),
+            },
+        );
+        let _ = self.vote_pool_spend(None, request_id, spend)?;
+        Ok(())
+    }
+
+    /// Drains completed background STARK proof verifications (`NODE-09`).
+    pub(super) fn drain_verified_pool_spends(&mut self) -> io::Result<()> {
+        while let Ok((spend_id, proof_ok)) = self.stark_pool.done_rx.try_recv() {
+            let Some(pending) = self.in_flight_pool_spends.remove(&spend_id) else {
+                continue;
+            };
+            if !proof_ok {
+                let now = Instant::now();
+                for ip in pending.source_ips {
+                    if !ip.is_loopback() && self.pool_bad_proof_sources.len() < 4_096 {
+                        self.pool_bad_proof_sources.insert(ip, now);
+                    }
+                }
+                for client in pending.rpc_clients {
+                    let answer =
+                        pool_receipt(&self.ledger, spend_id, false, "invalid spend proof");
+                    let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+                }
+                continue;
+            }
+            let spend = pending.spend;
+            let state_ok = if pending.frozen_candidate {
+                Ok(())
+            } else {
+                check_spend(
+                    &self.chain,
+                    &spend,
+                    &self.ledger,
+                    self.pool_min_fee(),
+                    &self.ledger.pq_pool_fast.anchors,
+                    false,
+                )
+            };
+            if let Err(why) = state_ok {
+                for client in pending.rpc_clients {
+                    let answer = pool_receipt(&self.ledger, spend.id, false, why);
+                    let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+                }
+                continue;
+            }
+            let held_ok = self.pool_book.held.contains_key(&spend.id)
+                || self.pool_book.hold(spend.clone(), self.active_epoch);
+            if !held_ok {
+                for client in pending.rpc_clients {
+                    let answer = pool_receipt(
+                        &self.ledger,
+                        spend.id,
+                        false,
+                        "this node is busy: send again shortly",
+                    );
+                    let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+                }
+                continue;
+            }
+            if !pending.p2p_waiters.is_empty() {
+                let exclude = pending.p2p_waiters.first().map(|(peer, _)| *peer);
+                broadcast_encrypted(
+                    &mut self.endpoint,
+                    &mut self.sessions,
+                    exclude,
+                    &P2pMessage::PoolSpendVoteRequest {
+                        request_id: 0,
+                        tx_bytes: spend.bytes.clone(),
+                    },
+                );
+            }
+            for client in pending.rpc_clients {
+                self.finish_verified_rpc_pool_spend(client, &spend)?;
+            }
+            for (peer, req_id) in pending.p2p_waiters {
+                if req_id != 0 {
+                    let _ = self.vote_pool_spend(Some(peer), req_id, &spend)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A wallet's pool spend: checks bounds cheaply on the main loop (`O(1)`), offloads heavy
+    /// STARK verification to `PoolStarkVerifierPool` (`NODE-09`), and asks the committee to vote.
     pub(super) fn rpc_pool_spend(&mut self, src: SocketAddr, tx_bytes: &[u8]) -> io::Result<Flow> {
         let reply = |node: &mut Self, id: Hash32, ok: bool, msg: &str| {
             let answer = pool_receipt(&node.ledger, id, ok, msg);
             let _ = send_rpc_reply(&mut node.endpoint, src, &answer);
         };
+        if self.is_pool_source_quarantined(src) {
+            reply(
+                self,
+                Hash32::ZERO,
+                false,
+                "source temporarily quarantined after invalid spend proof",
+            );
+            return Ok(Flow::Continue);
+        }
         if self.standby_locked || self.committee.is_none() {
             reply(
                 self,
@@ -133,23 +340,30 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        // A spend held already had its proof verified here.
-        let held = self.pool_book.held.contains_key(&spend.id);
         if let Err(why) = check_spend(
             &self.chain,
             &spend,
             &self.ledger,
             self.pool_min_fee(),
             &self.ledger.pq_pool_fast.anchors,
-            !held,
+            false,
         ) {
             reply(self, spend.id, false, why);
             return Ok(Flow::Continue);
         }
-        if !held {
-            self.pool_book.hold(spend.clone(), self.active_epoch);
+        if self.pool_book.held.contains_key(&spend.id) {
+            self.finish_verified_rpc_pool_spend(src, &spend)?;
+            return Ok(Flow::Continue);
         }
-        if self.pending_pool_votes.len() >= MAX_PENDING_POOL_SPENDS {
+        if let Some(inflight) = self.in_flight_pool_spends.get_mut(&spend.id) {
+            if inflight.rpc_clients.len() < 8 && !inflight.rpc_clients.contains(&src) {
+                inflight.rpc_clients.push(src);
+            }
+            return Ok(Flow::Continue);
+        }
+        if self.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
+            || self.count_inflight_pool_jobs_for_ip(src.ip()) >= MAX_POOL_VERIFY_PER_IP
+        {
             reply(
                 self,
                 spend.id,
@@ -158,29 +372,33 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        self.next_vote_req_id = self.next_vote_req_id.wrapping_add(1);
-        let request_id = POOL_REQUEST_BIT | (self.next_vote_req_id & !POOL_REQUEST_BIT);
-        self.pending_pool_votes.insert(
-            request_id,
-            PendingPoolSpend {
-                spend_id: spend.id,
-                digest: pool_spend_vote_digest(&self.chain, &spend.id),
-                epoch: self.active_epoch,
-                client: Some(src),
-                votes: Vec::new(),
-                signed_weight: 0,
-            },
-        );
-        broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
-            None,
-            &P2pMessage::PoolSpendVoteRequest {
-                request_id,
-                tx_bytes: spend.bytes.clone(),
-            },
-        );
-        self.vote_pool_spend(None, request_id, &spend)
+        let spend_id = spend.id;
+        match self.stark_pool.job_tx.try_send(PoolStarkJob {
+            chain: self.chain,
+            spend: spend.clone(),
+        }) {
+            Ok(()) => {
+                self.in_flight_pool_spends.insert(
+                    spend_id,
+                    PendingPoolVerify {
+                        spend,
+                        frozen_candidate: false,
+                        rpc_clients: vec![src],
+                        p2p_waiters: Vec::new(),
+                        source_ips: vec![src.ip()],
+                    },
+                );
+            }
+            Err(_) => {
+                reply(
+                    self,
+                    spend_id,
+                    false,
+                    "this node is busy: send again shortly",
+                );
+            }
+        }
+        Ok(Flow::Continue)
     }
 
     /// This member's vote for `spend`, if it may give one: recorded on disk, signed for the
@@ -318,46 +536,72 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || !self.fast_pool_spends() {
+        if self.standby_locked || !self.fast_pool_spends() || self.is_pool_source_quarantined(src)
+        {
             return Ok(Flow::Continue);
         }
         let Some(spend) = PoolSpend::decode(&self.chain, &tx_bytes) else {
             return Ok(Flow::Continue);
         };
         if !self.pool_book.held.contains_key(&spend.id) {
+            if let Some(inflight) = self.in_flight_pool_spends.get_mut(&spend.id) {
+                if inflight.p2p_waiters.len() < 16
+                    && !inflight.p2p_waiters.contains(&(src, request_id))
+                {
+                    inflight.p2p_waiters.push((src, request_id));
+                }
+                if !inflight.source_ips.contains(&src.ip()) {
+                    inflight.source_ips.push(src.ip());
+                }
+                return Ok(Flow::Continue);
+            }
             let frozen_candidate = spend.nullifiers.iter().any(|nf| {
                 self.ledger
                     .pq_pool_fast
                     .frozen_candidates(nf)
                     .is_some_and(|(_, c)| c.contains(&spend.id))
             });
-            // A frozen spend is kept (a certificate may release it) once its proof verifies.
-            let fine = if frozen_candidate {
-                spend.tx.verify_proof(&self.chain).is_ok()
-            } else {
-                check_spend(
+            // Cheap `O(1)` pre-check BEFORE queuing STARK verification (`NODE-09`):
+            if !frozen_candidate
+                && check_spend(
                     &self.chain,
                     &spend,
                     &self.ledger,
                     self.pool_min_fee(),
                     &self.ledger.pq_pool_fast.anchors,
-                    true,
+                    false,
                 )
-                .is_ok()
-            };
-            if !fine || !self.pool_book.hold(spend.clone(), self.active_epoch) {
+                .is_err()
+            {
                 return Ok(Flow::Continue);
             }
-            // Pass it on once, so every node, and the next seal's proposer, holds it.
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                Some(src),
-                &P2pMessage::PoolSpendVoteRequest {
-                    request_id: 0,
-                    tx_bytes: spend.bytes.clone(),
-                },
-            );
+            if self.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
+                || self.count_inflight_pool_jobs_for_ip(src.ip()) >= MAX_POOL_VERIFY_PER_IP
+            {
+                return Ok(Flow::Continue);
+            }
+            let spend_id = spend.id;
+            if self
+                .stark_pool
+                .job_tx
+                .try_send(PoolStarkJob {
+                    chain: self.chain,
+                    spend: spend.clone(),
+                })
+                .is_ok()
+            {
+                self.in_flight_pool_spends.insert(
+                    spend_id,
+                    PendingPoolVerify {
+                        spend,
+                        frozen_candidate,
+                        rpc_clients: Vec::new(),
+                        p2p_waiters: vec![(src, request_id)],
+                        source_ips: vec![src.ip()],
+                    },
+                );
+            }
+            return Ok(Flow::Continue);
         }
         if request_id != 0 {
             return self.vote_pool_spend(Some(src), request_id, &spend);
@@ -518,11 +762,8 @@ impl NodeState {
         if !self.rules.rules_at(epoch).fast_pool_spends {
             return reserves.pool.is_some().then_some(SealVerdict::Invalid);
         }
-        // From now on this member votes for no pool spend of this epoch.
-        if let Err(e) = self.pool_book.begin_seal(epoch) {
-            eprintln!("[pool] not judging the seal: could not save that its vote began ({e})");
-            return Some(SealVerdict::Invalid);
-        }
+        // `NODE-02`: Do NOT call `pool_book.begin_seal(epoch)` here before `judge_seal` and
+        // canonical `SealReserves` succeed; `begin_seal` runs only once the proposal is proven valid!
         let Some(list) = self.seal_pool_list(reserves) else {
             if let Some(named) = reserves.pool {
                 self.request_seal_pool_list(named.digest, from);
@@ -570,7 +811,10 @@ impl NodeState {
         epoch: EpochId,
         reserves: &SealReserves,
     ) -> io::Result<()> {
-        let rules = *self.rules.rules_at(epoch);
+        let mut rules = *self.rules.rules_at(epoch);
+        if rules.elastic_fee_rooms {
+            rules.min_base_fee_bits = 1;
+        }
         if !rules.fast_pool_spends {
             return Ok(());
         }

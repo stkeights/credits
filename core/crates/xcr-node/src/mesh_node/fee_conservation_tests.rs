@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Fees conserve supply to the bit: every fee a payment or a contract operation charges leaves
-//! its Pocket, and is burned in part at once and waits, unsettled, for the rest; the seal pays
+//! its Account, and is burned in part at once and waits, unsettled, for the rest; the seal pays
 //! that rest out to the workers and the Security Endurance Pool and burns nothing more. Supply
 //! before is supply after plus what was burned, at every step.
 
@@ -81,7 +81,7 @@ fn assert_fee_step(before: Books, after: Books, what: &str) {
 /// A payment of 1 XCR from Bob with an odd fee, so its split has rounding to lose.
 fn bob_payment(fee: Amount) -> Transaction {
     let kind = TransactionKind::FastTransfer {
-        from: xcr_contracts::keys::pocket_keypair(&BOB).address(),
+        from: xcr_contracts::keys::account_keypair(&BOB).address(),
         to_stealth: Address::from_bytes([7; 32]),
         stealth_view_tag: 0,
         amount: xcr(1),
@@ -112,11 +112,11 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     })
     .unwrap();
     for (seed, balance) in [(&ALICE, xcr(100)), (&BOB, xcr(200))] {
-        let kp = xcr_contracts::keys::pocket_keypair(seed);
-        l.append(WalRecord::UpsertPocket {
+        let kp = xcr_contracts::keys::account_keypair(seed);
+        l.append(WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(balance, xcr(50)),
+            state: AccountState::new(balance, xcr(50)),
         })
         .unwrap();
     }
@@ -139,7 +139,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     assert_fee_step(start, after_payment, "payment");
 
     // A contract operation that charges a fee: Alice registers a handle.
-    let (name, owner, owner_pk, handle_fee, tx_id, sig65) = sign_handle_register(
+    let (name, owner, owner_pk, handle_fee, tx_id, signature_bytes) = sign_handle_register(
         &crate::test_chain(),
         &ALICE,
         "@alice.xcr",
@@ -156,7 +156,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
         stealth_uri: "address/private:t".to_owned(),
         fee: handle_fee,
         salt: [0u8; 16],
-        sig65,
+        signature_bytes,
     };
     let (_, mutated, _) = run_contract_request(
         &crate::test_chain(),
@@ -207,7 +207,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
         let s = xcr_contracts::cancellable_sends::sign_cancellable_send(
             &crate::test_chain(),
             &ALICE,
-            &xcr_contracts::keys::pocket_keypair(&BOB).address(),
+            &xcr_contracts::keys::account_keypair(&BOB).address(),
             xcr(5),
             SEAL_TIME + 600,
             Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS + 3),
@@ -318,7 +318,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     );
     assert_eq!(after_seal.held, after_op.held + minted as u128);
     // The miner was paid the emission, its share of the fees and the pool's drip.
-    let paid = l.pockets[&miner.address()].state.balance.bits();
+    let paid = l.accounts[&miner.address()].state.balance.bits();
     assert!(paid > minted);
 
     // From start to finish: supply before = supply after + burned - minted.

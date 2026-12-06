@@ -70,9 +70,9 @@ mod claims;
 pub use claims::*;
 
 /// The watch-only 33-byte `PublicKey` (`66` hex chars) of the wallet with `seed` and its
-/// Pocket address, for an online watch-only device to prepare cold transfers with.
+/// Account address, for an online watch-only device to prepare cold transfers with.
 pub fn cli_export_watch_pubkey_hex_with_seed(seed: &[u8; 32]) -> (Address, String) {
-    let kp = xcr_sdk::pocket_keypair(seed);
+    let kp = xcr_sdk::account_keypair(seed);
     (kp.address(), account_key_hex(&kp.public_key()))
 }
 
@@ -268,11 +268,11 @@ pub fn cold_prepare(
     require_quantum_safe_account(&account_key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let from = account_key.to_address();
-    let NodeRpcResponse::PocketInfo {
+    let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
     } = rpc_call(
         node_addr,
-        &NodeRpcRequest::GetPocket { address: from },
+        &NodeRpcRequest::GetAccount { address: from },
         DEFAULT_RPC_TIMEOUT,
     )?
     else {
@@ -425,7 +425,7 @@ pub fn cli_cold_review(wallet_path: &WalletFile, request_text: &str) -> io::Resu
 ///   it is signed.
 /// - `xcrunsigned1_`: signed as before, with the recipient not checked; the shield judges it
 ///   as a payment to someone new.
-/// - `xcrclaimreq1_`: claims of this wallet's private payments into its own Pocket, signed
+/// - `xcrclaimreq1_`: claims of this wallet's private payments into its own Account, signed
 ///   with its stealth spend key.
 pub fn cli_cold_sign_offline_with_seed(
     seed: &[u8; 32],

@@ -51,7 +51,7 @@ use crate::transfers::{cli_send_bulletproof_payment_with_memo_with_seed, lookup_
 pub enum SafeSendOutcome {
     /// A private Bulletproof payment to the recipient's stealth address.
     Private { latency_ms: u16 },
-    /// A public, fee-free daily transfer to a registered pocket.
+    /// A public, fee-free daily transfer to a registered account.
     FreeTransfer { message: String },
 }
 
@@ -84,8 +84,8 @@ impl std::fmt::Display for SafeSendError {
 /// - `@handles` get the fee-free daily transfer when one is left, otherwise they're looked up
 ///   on chain and paid privately at their stealth address; an unregistered handle is an error;
 /// - domain handles are resolved over `.well-known/xcr-pay.json` and paid privately;
-/// - public pockets get the fee-free daily transfer, which the node only accepts for a
-///   registered pocket. When that's refused, the error says so instead of guessing.
+/// - public accounts get the fee-free daily transfer, which the node only accepts for a
+///   registered account. When that's refused, the error says so instead of guessing.
 pub fn cli_send_to_recipient_with_seed(
     seed: &[u8; 32],
     recipient: &xcr_sdk::Recipient,
@@ -103,8 +103,8 @@ pub fn cli_send_to_recipient_with_seed(
     // A handle or public address may have a deposit filter. The network enforces it on public
     // transfers but can't see the recipient of a private payment, so check it here and stop,
     // rather than route around the recipient's own choice.
-    if matches!(recipient, Recipient::Handle(_) | Recipient::Pocket(_)) {
-        let me = xcr_sdk::pocket_keypair(seed).address();
+    if matches!(recipient, Recipient::Handle(_) | Recipient::Account(_)) {
+        let me = xcr_sdk::account_keypair(seed).address();
         if let Some(why) =
             deposit_filter::check_before_paying(&me, recipient.as_str(), amount, node_addr)
         {
@@ -124,10 +124,10 @@ pub fn cli_send_to_recipient_with_seed(
         return Ok(SafeSendOutcome::FreeTransfer { message });
     }
 
-    // Everything except a raw public pocket is paid privately at the address the shared
+    // Everything except a raw public account is paid privately at the address the shared
     // resolver returns.
     let stealth_uri = match recipient {
-        Recipient::Pocket(_) => None,
+        Recipient::Account(_) => None,
         _ => {
             let mut lookup = |name: &str| lookup_onchain_handle(name, node_addr);
             match xcr_sdk::resolve_stealth_target(recipient.as_str(), None, &mut lookup) {
@@ -165,7 +165,7 @@ pub fn cli_send_to_recipient_with_seed(
 
     match cli_free_transfer_with_seed(seed, recipient.as_str(), amount, now_unix, node_addr)
         .map_err(|e| match e.kind() {
-            // The node couldn't find a registered pocket for this address.
+            // The node couldn't find a registered account for this address.
             io::ErrorKind::InvalidInput => SafeSendError::Rejected(format!(
                 "{} isn't a registered address.",
                 recipient.as_str()
@@ -195,11 +195,11 @@ pub use xcr_sdk::MOVE_TO_NEW_WALLET_MEMO;
 /// (`xcr_sdk::is_current_seed`). Returns the amount moved; zero means there was nothing to move.
 ///
 /// The money goes to the new wallet's own private address, which the new wallet collects like any
-/// incoming private payment: public pockets only accept the small fee-free daily transfer. The new
-/// pocket is registered first (with no starter grant), so it can collect straight away.
+/// incoming private payment: public accounts only accept the small fee-free daily transfer. The new
+/// account is registered first (with no starter grant), so it can collect straight away.
 ///
-/// Only the spendable pocket balance moves. Money in the Safety Vault or the private pool has to
-/// be withdrawn to the pocket first, and then moved again.
+/// Only the spendable account balance moves. Money in the Safety Vault or the private pool has to
+/// be withdrawn to the account first, and then moved again.
 pub fn cli_move_to_new_wallet_with_seeds(
     old_seed: &[u8; 32],
     new_seed: &[u8; 32],
@@ -216,12 +216,16 @@ pub fn cli_move_to_new_wallet_with_seeds(
         return Ok(Amount::ZERO);
     };
     let daily_limit = Amount::from_credits(250).unwrap_or(Amount::ZERO);
-    let (address, public_key, signature) =
-        xcr_sdk::sign_pocket_registration(&crate::cli_chain(), new_seed, daily_limit, Amount::ZERO);
-    // Registering an existing pocket changes nothing, so a retried move is safe.
+    let (address, public_key, signature) = xcr_sdk::sign_account_registration(
+        &crate::cli_chain(),
+        new_seed,
+        daily_limit,
+        Amount::ZERO,
+    );
+    // Registering an existing account changes nothing, so a retried move is safe.
     let _ = rpc_call(
         node_addr,
-        &NodeRpcRequest::RegisterPocket {
+        &NodeRpcRequest::RegisterAccount {
             address,
             public_key,
             grant_from_miner: Amount::ZERO,

@@ -39,7 +39,7 @@ use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{EpochId, PocketState};
+use xcr_types::{AccountState, EpochId};
 
 fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
@@ -65,12 +65,12 @@ fn funded_ledger(path: &std::path::Path) -> (PersistentLedger, Address, Address)
         .unwrap();
     let mut addrs = Vec::new();
     for (seed, credits) in [([1u8; 32], 200u64), ([2u8; 32], 100)] {
-        let kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, seed);
+        let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(credits), xcr(500)),
+                state: AccountState::new(xcr(credits), xcr(500)),
             })
             .unwrap();
         addrs.push(kp.address());
@@ -99,7 +99,7 @@ fn record_round_trips_and_rejects_unknown_status() {
             Address::from_bytes([3; 32]),
             2,
         ),
-        pocket_updates: vec![(Address::from_bytes([2; 32]), xcr(7))],
+        account_updates: vec![(Address::from_bytes([2; 32]), xcr(7))],
         fee_burned: Amount::from_bits(3),
     };
     let mut out = Vec::new();
@@ -126,7 +126,7 @@ fn pending_send_survives_restart_and_compaction_then_settles() {
         .append(WalRecord::UpsertCancellableSend {
             tx_id: pending.send_id,
             send: pending.clone(),
-            pocket_updates: vec![(alice, xcr(160).checked_sub(fee).unwrap())],
+            account_updates: vec![(alice, xcr(160).checked_sub(fee).unwrap())],
             fee_burned: fee,
         })
         .unwrap();
@@ -161,16 +161,16 @@ fn pending_send_survives_restart_and_compaction_then_settles() {
         status: CANCELLABLE_SETTLED,
         ..pending.clone()
     };
-    let bob_bal = ledger.pockets[&bob].state.balance;
+    let bob_bal = ledger.accounts[&bob].state.balance;
     ledger
         .append(WalRecord::UpsertCancellableSend {
             tx_id: Hash32::from_bytes([0x77; 32]),
             send: settled,
-            pocket_updates: vec![(bob, bob_bal.checked_add(xcr(40)).unwrap())],
+            account_updates: vec![(bob, bob_bal.checked_add(xcr(40)).unwrap())],
             fee_burned: Amount::ZERO,
         })
         .unwrap();
-    assert_eq!(ledger.pockets[&bob].state.balance, xcr(140));
+    assert_eq!(ledger.accounts[&bob].state.balance, xcr(140));
     assert_eq!(
         ledger.total_live_accounted_bits(),
         before - fee.bits() as u128

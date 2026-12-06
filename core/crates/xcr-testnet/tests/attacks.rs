@@ -50,8 +50,8 @@ use xcr_net_link::{
     ChannelTag, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, SealReserves,
     SyncItem, UdpQuicEndpoint, hello_chain_id_hash, rpc_call,
 };
-use xcr_testnet::{Config, NETWORK, Pocket, Testnet, wait_for};
-use xcr_types::{Amount, DEFAULT_POCKET_DAILY_LIMIT, EpochId, Hash32, PocketState};
+use xcr_testnet::{Account, Config, NETWORK, Testnet, wait_for};
+use xcr_types::{AccountState, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 
 const WAIT: Duration = Duration::from_secs(90);
 /// How long to listen for an answer that must not come.
@@ -210,8 +210,8 @@ fn catch_up_sync_refuses_a_ledger_without_a_seal_certificate() {
         asked.is_some(),
         "the starting node never asked the stranger for its state"
     );
-    let thief_key = xcr_contracts::keys::pocket_keypair(&os_random_32());
-    let thief_pocket = thief_key.address();
+    let thief_key = xcr_contracts::keys::account_keypair(&os_random_32());
+    let thief_account = thief_key.address();
     let forged_epoch = EpochId(10_000);
 
     // The forged snapshot: a later epoch, a ledger with the thief's million, the seal contents
@@ -227,10 +227,10 @@ fn catch_up_sync_refuses_a_ledger_without_a_seal_certificate() {
             unsettled_fee_bits: 0,
             seal_time_unix: now_unix(),
         },
-        SyncItem::Pocket {
-            address: thief_pocket,
+        SyncItem::Account {
+            address: thief_account,
             public_key: thief_key.public_key(),
-            state: PocketState::new(xcr(1_000_000), DEFAULT_POCKET_DAILY_LIMIT),
+            state: AccountState::new(xcr(1_000_000), DEFAULT_ACCOUNT_DAILY_LIMIT),
         },
         SyncItem::SealBody {
             epoch: EpochId(forged_epoch.0 - 1),
@@ -261,15 +261,15 @@ fn catch_up_sync_refuses_a_ledger_without_a_seal_certificate() {
     eprintln!("{refusal}");
     let balance = rpc_call(
         victim.addr,
-        &NodeRpcRequest::GetPocket {
-            address: thief_pocket,
+        &NodeRpcRequest::GetAccount {
+            address: thief_account,
         },
         Duration::from_secs(2),
     );
     assert!(
         matches!(
             balance,
-            Ok(NodeRpcResponse::PocketInfo { found: false, .. })
+            Ok(NodeRpcResponse::AccountInfo { found: false, .. })
         ),
         "{balance:?}"
     );
@@ -357,22 +357,23 @@ fn spoofed_handshakes_force_no_key_exchange() {
 /// Signs a free transfer from `from` and sends it to node `via`; true if it was accepted.
 fn free_transfer(
     net: &Testnet,
-    from: &Pocket,
-    to: &Pocket,
+    from: &Account,
+    to: &Account,
     amount: Amount,
     slot: u8,
     via: usize,
 ) -> bool {
     let day = now_unix() / 86_400;
-    let (sender, sender_pubkey, tx_id, sig65) = xcr_contracts::free_transfers::sign_free_transfer(
-        &NETWORK.chain_domain(),
-        &from.seed,
-        &to.address,
-        day,
-        slot,
-        amount,
-    )
-    .unwrap();
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
+        xcr_contracts::free_transfers::sign_free_transfer(
+            &NETWORK.chain_domain(),
+            &from.seed,
+            &to.address,
+            day,
+            slot,
+            amount,
+        )
+        .unwrap();
     let resp = rpc_call(
         net.addr(via),
         &NodeRpcRequest::FreeDailyTransfer {
@@ -383,7 +384,7 @@ fn free_transfer(
             utc_day: day,
             slot_index: slot,
             amount,
-            sig65,
+            signature_bytes,
         },
         xcr_net_link::CONTRACT_SEAL_PATIENCE,
     )
@@ -394,49 +395,49 @@ fn free_transfer(
     )
 }
 
-/// Proves CLAIM-ATK-03: one coin cannot be hopped through new Pockets for free. A Pocket may
-/// make a fee-free transfer only if it keeps 1 XCR after it, so the coin a new Pocket was given
-/// stays where it is: passing on all of it, or part, is refused on every node. A Pocket is
-/// opened only with its own key's signature, so nobody opens Pockets for keys they do not
+/// Proves CLAIM-ATK-03: one coin cannot be hopped through new Accounts for free. An Account may
+/// make a fee-free transfer only if it keeps 1 XCR after it, so the coin a new Account was given
+/// stays where it is: passing on all of it, or part, is refused on every node. An Account is
+/// opened only with its own key's signature, so nobody opens Accounts for keys they do not
 /// hold. A free transfer that leaves the minimum behind, and a signed registration, go through.
 #[test]
-fn hopping_one_coin_through_new_pockets_earns_no_free_transfers() {
+fn hopping_one_coin_through_new_accounts_earns_no_free_transfers() {
     let net = Testnet::start(Config::new("free-transfer-farming", 4));
     let all = net.all();
     net.wait_for_epoch(&all, 1, WAIT);
 
     // A registration signed by another key opens nothing.
-    let (address, public_key, _) = xcr_contracts::pocket_registration::sign_pocket_registration(
+    let (address, public_key, _) = xcr_contracts::account_registration::sign_account_registration(
         &NETWORK.chain_domain(),
         &[0x0b; 32],
-        DEFAULT_POCKET_DAILY_LIMIT,
+        DEFAULT_ACCOUNT_DAILY_LIMIT,
         Amount::ZERO,
     );
-    let (_, _, other_signature) = xcr_contracts::pocket_registration::sign_pocket_registration(
+    let (_, _, other_signature) = xcr_contracts::account_registration::sign_account_registration(
         &NETWORK.chain_domain(),
         &[0x0c; 32],
-        DEFAULT_POCKET_DAILY_LIMIT,
+        DEFAULT_ACCOUNT_DAILY_LIMIT,
         Amount::ZERO,
     );
     let forged = rpc_call(
         net.addr(0),
-        &NodeRpcRequest::RegisterPocket {
+        &NodeRpcRequest::RegisterAccount {
             address,
             public_key,
             grant_from_miner: Amount::ZERO,
-            daily_limit: DEFAULT_POCKET_DAILY_LIMIT,
+            daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
             signature: other_signature,
         },
         xcr_net_link::CONTRACT_SEAL_PATIENCE,
     );
     assert!(
-        !matches!(forged, Ok(NodeRpcResponse::PocketInfo { found: true, .. })),
+        !matches!(forged, Ok(NodeRpcResponse::AccountInfo { found: true, .. })),
         "{forged:?}"
     );
 
-    let alice = net.open_pocket([0xa1; 32], xcr(20), 0);
-    let hop1 = net.open_pocket([0xb2; 32], Amount::ZERO, 1);
-    let hop2 = net.open_pocket([0xc3; 32], Amount::ZERO, 2);
+    let alice = net.open_account([0xa1; 32], xcr(20), 0);
+    let hop1 = net.open_account([0xb2; 32], Amount::ZERO, 1);
+    let hop2 = net.open_account([0xc3; 32], Amount::ZERO, 2);
     net.wait_for_balance(&alice.address, xcr(20), &all, WAIT);
     net.wait_for_balance(&hop2.address, Amount::ZERO, &all, WAIT);
     assert_eq!(net.balance(&address, 0), None);
@@ -446,7 +447,7 @@ fn hopping_one_coin_through_new_pockets_earns_no_free_transfers() {
     net.wait_for_balance(&hop1.address, xcr(1), &all, WAIT);
     net.wait_for_balance(&alice.address, xcr(19), &all, WAIT);
 
-    // The hop: the new Pocket passes the coin on, whole or in part, for free. Refused.
+    // The hop: the new Account passes the coin on, whole or in part, for free. Refused.
     assert!(!free_transfer(&net, &hop1, &hop2, xcr(1), 0, 1));
     assert!(!free_transfer(
         &net,

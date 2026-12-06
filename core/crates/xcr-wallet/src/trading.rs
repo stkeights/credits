@@ -45,7 +45,7 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 #[allow(clippy::too_many_arguments)]
@@ -112,7 +112,7 @@ pub fn cli_place_order_with_seed(
             immediate_or_cancel: ord.immediate_or_cancel,
             fee: ord.fee,
             salt: ord.salt,
-            sig65: ord.sig65,
+            signature_bytes: ord.signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -135,14 +135,15 @@ pub fn cli_cancel_order_with_seed(
     let order_id = Hash32::from_bytes(decode_hex32_cli(order_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "order-id must be 64 hex chars")
     })?);
-    let (maker, maker_pubkey, sig65) = sign_order_cancel(&crate::cli_chain(), seed, &order_id);
+    let (maker, maker_pubkey, signature_bytes) =
+        sign_order_cancel(&crate::cli_chain(), seed, &order_id);
     rpc_call(
         node_addr,
         &NodeRpcRequest::CancelOrder {
             order_id,
             maker,
             maker_pubkey,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -229,9 +230,9 @@ pub fn cli_converting_payment_with_seed(
             "paying and receiving in the same token is a plain send, not a conversion",
         ));
     }
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (payer, payer_pubkey, tx_id, sig65) = sign_converting_payment(
+    let (payer, payer_pubkey, tx_id, signature_bytes) = sign_converting_payment(
         &crate::cli_chain(),
         seed,
         &recipient,
@@ -256,7 +257,7 @@ pub fn cli_converting_payment_with_seed(
             min_out_amount_or_units,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -295,8 +296,8 @@ pub fn cli_token_fee_transfer_with_seed(
     let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
-    let (sender, sender_pubkey, xfer_id, sig65) = sign_token_fee_transfer(
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
+    let (sender, sender_pubkey, xfer_id, signature_bytes) = sign_token_fee_transfer(
         &crate::cli_chain(),
         seed,
         &asset_id,
@@ -317,7 +318,7 @@ pub fn cli_token_fee_transfer_with_seed(
             units,
             fee_token_units,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

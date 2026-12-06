@@ -38,12 +38,12 @@
 //! post-quantum, PoNC, storage, and Reed-Solomon primitive so any future century's independent
 //! client implementation can verify exact bit-level agreement from scratch.
 
-use xcr_crypto::{ForsStatelessKeypair, Keypair, SignatureScheme, domain_hash};
+use xcr_crypto::{ForsFewTimeKeypair, Keypair, SignatureScheme, domain_hash};
 use xcr_ponc::{
     PoncVmConfig, canonical_cpu_share_weight_at_q8, digest_difficulty_q8, execute_ponc_vm,
 };
 use xcr_sdk::{
-    encode_century_bytes, format_century_backup_plate, hex_encode, recover_century_backup,
+    encode_century_rs_codeword, format_century_backup_plate, hex_encode, recover_century_backup,
 };
 use xcr_storage::{RadixMerkleSet, smt_branch_hash, smt_leaf_hash};
 use xcr_types::{Address, Amount, EpochId, FeeSplit, Hash32, StateCommitment};
@@ -77,8 +77,8 @@ fn canonical_century_reimplementation_vectors_are_bit_exact() {
         "8a4da1decd343bc18707b53146452f4b591a4b9467dde9e18f3da9141a92e07b"
     );
 
-    // 3. Post-lattice `ForsStateless` (`FORS-SHA256-32x8`) public root:
-    let fors_kp = ForsStatelessKeypair::from_seed(CANONICAL_SEED_32);
+    // 3. Post-lattice `ForsFewTime` (`FORS-SHA256-32x8`) public root:
+    let fors_kp = ForsFewTimeKeypair::from_seed(CANONICAL_SEED_32);
     assert_eq!(
         fors_kp.public_key().root.to_hex(),
         "6ac507d162fdd6d6081036478a7d780efa6ac50b10231c8129d9cad7f7d21351"
@@ -111,7 +111,7 @@ fn canonical_century_reimplementation_vectors_are_bit_exact() {
     );
 
     // 6. `RS(44, 36)` over `GF(2^8)` (`0x11D`) Century Backup tag + parity tail (`bytes[32..44]`):
-    let code44 = encode_century_bytes(&CANONICAL_SEED_32);
+    let code44 = encode_century_rs_codeword(&CANONICAL_SEED_32);
     assert_eq!(hex_encode(&code44[32..44]), "afe0f6a9aea4e39597159a18");
     let plate = format_century_backup_plate(&CANONICAL_SEED_32);
     assert_eq!(

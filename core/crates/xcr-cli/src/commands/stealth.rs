@@ -42,9 +42,9 @@ use crate::{CliOpts, fail};
 pub(crate) fn cmd_stealth_address(opts: &CliOpts) {
     let CliOpts { wallet_path, .. } = opts.clone();
     match cli_stealth_address(&wallet_path) {
-        Ok((pocket_addr, stealth_uri)) => {
+        Ok((account_addr, stealth_uri)) => {
             println!("Wallet File    : {}", wallet_path.display());
-            println!("Pocket Address : {pocket_addr}");
+            println!("Pocket Address : {account_addr}");
             println!("Stealth URI    : {stealth_uri}");
         }
         Err(e) => fail(&format!("stealth-address failed: {e}")),

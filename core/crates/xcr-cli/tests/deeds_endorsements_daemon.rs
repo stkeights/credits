@@ -122,7 +122,7 @@ fn spawn_daemon(data_dir: &Path) -> DaemonGuard {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_sdk::pocket_keypair(seed).address()
+    xcr_sdk::account_keypair(seed).address()
 }
 
 fn hex(a: Address) -> String {
@@ -171,7 +171,7 @@ fn fee() -> Amount {
 
 fn balance(wallet: &Path, node: SocketAddr) -> u64 {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance.bits(),
+        NodeRpcResponse::AccountInfo { balance, .. } => balance.bits(),
         other => panic!("{other:?}"),
     }
 }
@@ -407,7 +407,7 @@ fn deeds_endorsements_and_deposit_filter_on_a_real_daemon() {
         let pay = |to: Recipient, amount| {
             cli_send_to_recipient_with_seed(&alice_keys, &to, amount, fee(), "", now(), node)
         };
-        match pay(Recipient::Pocket(hex(bob)), dust) {
+        match pay(Recipient::Account(hex(bob)), dust) {
             Err(SafeSendError::Rejected(m)) => {
                 assert!(m.contains("doesn't accept payments under 1"), "{m}");
                 assert!(m.contains("Nothing was sent"), "{m}");
@@ -426,7 +426,7 @@ fn deeds_endorsements_and_deposit_filter_on_a_real_daemon() {
         );
         // At or above the minimum is fine.
         assert!(matches!(
-            pay(Recipient::Pocket(hex(bob)), one),
+            pay(Recipient::Account(hex(bob)), one),
             Ok(SafeSendOutcome::FreeTransfer { .. })
         ));
 
@@ -449,7 +449,7 @@ fn deeds_endorsements_and_deposit_filter_on_a_real_daemon() {
             )
         };
         assert!(only(vec![hex(carol)]).toast.is_some_and(|(_, ok)| ok));
-        match pay(Recipient::Pocket(hex(bob)), one) {
+        match pay(Recipient::Account(hex(bob)), one) {
             Err(SafeSendError::Rejected(m)) => assert!(
                 m.contains("only accepts payments from senders they've approved"),
                 "{m}"
@@ -462,14 +462,14 @@ fn deeds_endorsements_and_deposit_filter_on_a_real_daemon() {
                 .is_some_and(|(_, ok)| ok)
         );
         assert!(
-            pay(Recipient::Pocket(hex(bob)), dust).is_ok(),
+            pay(Recipient::Account(hex(bob)), dust).is_ok(),
             "approved sender refused"
         );
 
         // Turning it off accepts anything again.
         let u = run(OwnershipCommand::ClearDepositFilter, &ctx(false));
         assert!(!u.deposit_filter.expect("filter read back").active);
-        assert!(pay(Recipient::Pocket(hex(bob)), dust).is_ok());
+        assert!(pay(Recipient::Account(hex(bob)), dust).is_ok());
         // Set once more, to check it survives a restart.
         let u = run(
             OwnershipCommand::SetDepositFilter {

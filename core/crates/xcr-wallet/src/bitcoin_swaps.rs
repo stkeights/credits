@@ -50,7 +50,7 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use crate::escrow::cli_htlc_lock;
 use crate::helpers::{decode_hex32_cli, decode_hex33_cli};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 /// Generates a fresh `(preimage_hex, payment_hash_hex, bolt11_invoice)` tuple for testing or
@@ -161,9 +161,9 @@ pub fn cli_export_signed_raw_lane_hex(
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, String)> {
     let seed = load_wallet_seed(wallet_path)?;
-    let sk = xcr_sdk::pocket_secret(&seed);
+    let sk = xcr_sdk::account_secret(&seed);
     let owner = Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, sk).address();
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     crate::co_pilot::gate(
         &seed,
         &crate::co_pilot::ShieldTo::both(recipient_str, recipient),
@@ -181,7 +181,7 @@ pub fn cli_export_signed_raw_lane_hex(
         return Err(io::Error::other("failed to query lane sequence"));
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, tx_id, sig65) = sign_parallel_lane_pay(
+    let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::cli_chain(),
         &seed,
         &recipient,
@@ -200,7 +200,7 @@ pub fn cli_export_signed_raw_lane_hex(
         lane_seq: next_lane_seq,
         amount,
         fee,
-        sig65,
+        signature_bytes,
     }
     .encode();
     Ok((tx_id, hex_encode(&raw)))

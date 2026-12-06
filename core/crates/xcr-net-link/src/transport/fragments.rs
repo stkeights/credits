@@ -55,10 +55,58 @@ pub use xcr_net_protocol::MAX_FRAGMENTED_PACKET_BYTES;
 
 /// `XQF2`: fragments with cookies. `XQF1`, without them, is retired.
 pub(crate) const FRAG_MAGIC: [u8; 4] = *b"XQF2";
-// magic + echo cookie + return cookie + message id + index + count
+/// `XQF3`: fragments authenticated per-datagram with a 16-byte session MAC (`NODE-04`).
+pub(crate) const FRAG_AUTH_MAGIC: [u8; 4] = *b"XQF3";
+// magic (4) + cookie/mac (16) + message id (8) + index (2) + count (2)
 pub(crate) const FRAG_HEADER_LEN: usize = 4 + 8 + 8 + 8 + 2 + 2;
 pub(crate) const FRAG_CHUNK_BYTES: usize = MAX_DATAGRAM_BYTES - FRAG_HEADER_LEN;
 pub(crate) const MAX_FRAGMENTS: usize = MAX_FRAGMENTED_PACKET_BYTES.div_ceil(FRAG_CHUNK_BYTES);
+
+pub(crate) fn compute_frag_mac(
+    frag_key: &[u8; 32],
+    message_id: u64,
+    index: u16,
+    count: u16,
+    chunk: &[u8],
+) -> [u8; 16] {
+    let digest = xcr_crypto::domain_hash(
+        "XCR.NET.XQF3_FRAG_MAC.V1",
+        &[
+            frag_key,
+            &message_id.to_le_bytes(),
+            &index.to_le_bytes(),
+            &count.to_le_bytes(),
+            chunk,
+        ],
+    );
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest.0[..16]);
+    tag
+}
+
+pub(crate) fn verify_authenticated_fragment(datagram: &[u8], frag_key: &[u8; 32]) -> bool {
+    if datagram.len() <= FRAG_HEADER_LEN || datagram[0..4] != FRAG_AUTH_MAGIC {
+        return false;
+    }
+    let Some(mac16) = datagram[4..20].try_into().ok() else {
+        return false;
+    };
+    let mac16: [u8; 16] = mac16;
+    let message_id = u64::from_le_bytes(datagram[20..28].try_into().unwrap());
+    let index = u16::from_le_bytes(datagram[28..30].try_into().unwrap());
+    let count = u16::from_le_bytes(datagram[30..32].try_into().unwrap());
+    let chunk = &datagram[FRAG_HEADER_LEN..];
+    let is_last = (index as usize) + 1 == (count as usize);
+    if !(2..=MAX_FRAGMENTS).contains(&(count as usize))
+        || (index as usize) >= (count as usize)
+        || chunk.len() > FRAG_CHUNK_BYTES
+        || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
+    {
+        return false;
+    }
+    let expected = compute_frag_mac(frag_key, message_id, index, count, chunk);
+    xcr_crypto::ct_eq_slice(&mac16, &expected)
+}
 
 /// Incomplete reassemblies kept per sending address, and in segregated known-peer (`192`) vs
 /// unknown-sender (`64`) pools so `XQF2` floods from random IPs can never evict an
@@ -86,7 +134,9 @@ pub(crate) struct FragmentHeader {
 
 impl FragmentHeader {
     pub(crate) fn parse(datagram: &[u8]) -> Option<Self> {
-        if datagram.len() <= FRAG_HEADER_LEN || datagram[0..4] != FRAG_MAGIC {
+        if datagram.len() <= FRAG_HEADER_LEN
+            || (datagram[0..4] != FRAG_MAGIC && datagram[0..4] != FRAG_AUTH_MAGIC)
+        {
             return None;
         }
         Some(Self {
@@ -97,6 +147,43 @@ impl FragmentHeader {
             index: u16::from_le_bytes(datagram[28..30].try_into().ok()?) as usize,
         })
     }
+}
+
+/// Splits an encoded packet into `XQF3` session-authenticated fragment datagrams (`NODE-04`).
+pub(crate) fn fragment_packet_authenticated(
+    message_id: u64,
+    frag_key: &[u8; 32],
+    packet: &[u8],
+) -> io::Result<Vec<Vec<u8>>> {
+    if packet.len() <= MAX_DATAGRAM_BYTES {
+        return Ok(vec![packet.to_vec()]);
+    }
+    if packet.len() > MAX_FRAGMENTED_PACKET_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "packet of {} bytes exceeds the {MAX_FRAGMENTED_PACKET_BYTES}-byte transport limit",
+                packet.len()
+            ),
+        ));
+    }
+    let count = packet.len().div_ceil(FRAG_CHUNK_BYTES) as u16;
+    Ok(packet
+        .chunks(FRAG_CHUNK_BYTES)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let idx = i as u16;
+            let mac = compute_frag_mac(frag_key, message_id, idx, count, chunk);
+            let mut d = Vec::with_capacity(FRAG_HEADER_LEN + chunk.len());
+            d.extend_from_slice(&FRAG_AUTH_MAGIC);
+            d.extend_from_slice(&mac);
+            d.extend_from_slice(&message_id.to_le_bytes());
+            d.extend_from_slice(&idx.to_le_bytes());
+            d.extend_from_slice(&count.to_le_bytes());
+            d.extend_from_slice(chunk);
+            d
+        })
+        .collect())
 }
 
 /// Splits an encoded packet into `XQF2` fragment datagrams (one datagram, unchanged, if it fits).
@@ -170,6 +257,27 @@ pub(crate) fn send_to_peer(
     socket.send_to(buf, wire_peer_addr(socket_is_ipv6, peer))
 }
 
+/// Sends `packet` to `peer`, fragmenting as `XQF3` when `frag_key` is provided (`NODE-04`).
+pub(crate) fn send_packet_authenticated(
+    socket: &UdpSocket,
+    socket_is_ipv6: bool,
+    next_fragment_id: &mut u64,
+    packet: &[u8],
+    peer: SocketAddr,
+    frag_key: &[u8; 32],
+) -> io::Result<()> {
+    if packet.len() <= MAX_DATAGRAM_BYTES {
+        send_to_peer(socket, socket_is_ipv6, packet, peer)?;
+        return Ok(());
+    }
+    let id = *next_fragment_id;
+    *next_fragment_id = id.wrapping_add(1);
+    for datagram in fragment_packet_authenticated(id, frag_key, packet)? {
+        send_to_peer(socket, socket_is_ipv6, &datagram, peer)?;
+    }
+    Ok(())
+}
+
 /// Sends `packet` to `peer`, fragmenting it first if it exceeds [`MAX_DATAGRAM_BYTES`].
 pub(crate) fn send_packet(
     socket: &UdpSocket,
@@ -218,7 +326,9 @@ impl Reassembler {
         datagram: &[u8],
         now: Instant,
     ) -> Option<Vec<u8>> {
-        if datagram.len() <= FRAG_HEADER_LEN || datagram[0..4] != FRAG_MAGIC {
+        if datagram.len() <= FRAG_HEADER_LEN
+            || (datagram[0..4] != FRAG_MAGIC && datagram[0..4] != FRAG_AUTH_MAGIC)
+        {
             return None;
         }
         let message_id = u64::from_le_bytes(datagram[20..28].try_into().ok()?);

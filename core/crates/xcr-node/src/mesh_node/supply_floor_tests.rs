@@ -54,7 +54,7 @@ fn xcr(n: u64) -> Amount {
 fn floor_rules() -> RuleSchedule {
     RuleSchedule::for_network(NetworkProfile::LocalDevnet)
         .with_local_test_activation(EpochId(0), |r| {
-            r.supply_floor_bps = xcr_consensus::SUPPLY_FLOOR_BPS;
+            r.legacy_supply_floor_bps = xcr_consensus::LEGACY_SUPPLY_FLOOR_BPS;
         })
         .unwrap()
 }
@@ -75,11 +75,11 @@ fn world(name: &str, burned: u64) -> (PersistentLedger, std::path::PathBuf) {
     .unwrap();
     let left = 400 - burned;
     for (seed, balance) in [(&ALICE, xcr(left / 3)), (&BOB, xcr(left - left / 3))] {
-        let kp = xcr_contracts::keys::pocket_keypair(seed);
-        l.append(WalRecord::UpsertPocket {
+        let kp = xcr_contracts::keys::account_keypair(seed);
+        l.append(WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(balance, xcr(50)),
+            state: AccountState::new(balance, xcr(50)),
         })
         .unwrap();
     }
@@ -114,7 +114,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
     // An instant payment, applied as a node applies a certified one of Epoch 0.
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS * 3 + 7);
     let kind = TransactionKind::FastTransfer {
-        from: xcr_contracts::keys::pocket_keypair(&BOB).address(),
+        from: xcr_contracts::keys::account_keypair(&BOB).address(),
         to_stealth: Address::from_bytes([7; 32]),
         stealth_view_tag: 0,
         amount: xcr(1),
@@ -128,7 +128,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
         kind,
         signature_bytes: Vec::new(),
     };
-    let floor_bps = schedule.rules_at(EpochId(0)).supply_floor_bps;
+    let floor_bps = schedule.rules_at(EpochId(0)).legacy_supply_floor_bps;
     assert!(
         apply_finalized_tx_to_wal(
             &tx,
@@ -146,7 +146,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
     let s = xcr_contracts::cancellable_sends::sign_cancellable_send(
         &crate::test_chain(),
         &ALICE,
-        &xcr_contracts::keys::pocket_keypair(&BOB).address(),
+        &xcr_contracts::keys::account_keypair(&BOB).address(),
         xcr(5),
         SEAL_TIME + 600,
         Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS + 3),
@@ -232,7 +232,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
     let burned_by_seal = burned - charged.1;
     // Conservation: what is held grows by the emission less what the seal burned.
     assert_eq!(held + burned_by_seal as u128, charged.0 + minted as u128);
-    let paid = l.pockets[&miner.address()].state.balance.bits();
+    let paid = l.accounts[&miner.address()].state.balance.bits();
     let _ = fs::remove_dir_all(dir);
     Settled {
         fees: settled,
@@ -248,7 +248,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
 #[test]
 fn the_seal_burns_fees_above_the_supply_floor_and_pools_the_burn_below_it() {
     let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
-    assert_eq!(mainnet.rules_at(EpochId(0)).supply_floor_bps, 5_000);
+    assert_eq!(mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps, 5_000);
 
     // 300 of 400 XCR issued still circulates: above the floor, the burn is taken.
     let above = charge_and_seal("above", 100);
@@ -291,8 +291,8 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
 
     let chain = crate::test_chain();
     let (mut l, dir) = world(name, 0);
-    let mut owner = xcr_contracts::keys::pocket_keypair(&ALICE);
-    let bob = xcr_contracts::keys::pocket_keypair(&BOB).address();
+    let mut owner = xcr_contracts::keys::account_keypair(&ALICE);
+    let bob = xcr_contracts::keys::account_keypair(&BOB).address();
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS * 3 + 7);
 
     let dep_salt = [1u8; 16];
@@ -356,7 +356,7 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
         stealth_uri: "address/private:t".to_owned(),
         fee: handle_fee,
         salt: [0u8; 16],
-        sig65: h_sig,
+        signature_bytes: h_sig,
     };
     let (_, hashlock) = xcr_contracts::htlc_offers::generate_htlc_secret(&[0x55; 32]);
     let (snd, snd_pk, escrow_id, lock_sig) = xcr_contracts::htlc_offers::sign_htlc_lock(
@@ -379,7 +379,7 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
         hashlock,
         expiry_unix: SEAL_TIME + 3_600,
         salt: [4u8; 16],
-        sig65: lock_sig,
+        signature_bytes: lock_sig,
     };
 
     let mut fees = 0i64;
@@ -440,7 +440,7 @@ fn every_charge_path_leaves_its_whole_fee_for_the_seal_under_a_supply_floor() {
     }
 
     let no_floor = crate::test_genesis_rules();
-    assert_eq!(no_floor.supply_floor_bps, 0);
+    assert_eq!(no_floor.legacy_supply_floor_bps, 0);
     for c in charge_every_late_path("late_no_floor", &no_floor) {
         let split = FeeSplit::compute(Amount::from_bits(c.fee));
         assert!(c.burned_now > 0, "{}", c.what);
@@ -470,9 +470,11 @@ fn no_handler_splits_a_fee_outside_charge_split() {
             }
         }
     }
-    let node_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let handlers = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../xcr-immutable/crates/contracts/xcr-request-handlers/src");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let node_src = manifest_dir.join("src");
+    let core_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let handlers = crate::key_rotation_inventory_tests::locate_immutable_crates(core_root)
+        .join("contracts/xcr-request-handlers/src");
     let mut found = Vec::new();
     scan(&node_src, &mut found);
     scan(&handlers, &mut found);

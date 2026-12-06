@@ -40,8 +40,6 @@
 //! duress: a wallet opened with the duress PIN raises the alarm by itself from every command
 //! that moves money, and these commands answer it exactly as they answer a wallet with no decoy.
 
-use std::fs;
-
 use xcr_cli::group_tabs::read_code_argument;
 use xcr_cli::silent_sos::{
     SOS_COURIER_FLOAT, add_ward, courier_balance, decoy_seed_for_setup, describe_alert,
@@ -81,7 +79,7 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
         opts.node_addr,
     )
     .unwrap_or_else(|e| fail(&format!("--to: {e}")));
-    let vault = xcr_sdk::pocket_keypair(&decoy_seed).address();
+    let vault = xcr_sdk::account_keypair(&decoy_seed).address();
     let owner_name = if opts.member_name.trim().is_empty() {
         vault.short_hex()
     } else {
@@ -110,7 +108,7 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
         Ok(done) => {
             let mut text = done.pack_code;
             text.push('\n');
-            fs::write(out, text)
+            xcr_sdk::owner_only::write_owner_only_file(out, text.as_bytes())
                 .unwrap_or_else(|e| fail(&format!("could not write {}: {e}", out.display())));
             let g = done.guardian;
             println!("Guardian       : {}", g.label);
@@ -159,7 +157,7 @@ pub(crate) fn cmd_sos_status(opts: &CliOpts) {
     }
     let decoy_seed = decoy(opts);
     let kit = kit(&sos_kit_path(&opts.wallet_path), &decoy_seed);
-    let vault = xcr_sdk::pocket_keypair(&decoy_seed).address();
+    let vault = xcr_sdk::account_keypair(&decoy_seed).address();
     if kit.guardians.is_empty() {
         println!("Silent SOS     : off (no guardians)");
         return;

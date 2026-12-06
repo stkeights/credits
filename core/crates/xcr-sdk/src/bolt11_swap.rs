@@ -168,7 +168,7 @@ impl Bolt11Invoice {
         payment_hash: &Hash32,
         description: &str,
         expiry_secs: u64,
-        sig65: &[u8],
+        signature_bytes: &[u8],
     ) -> Result<String, &'static str> {
         if !matches!(network_prefix, "lnbc" | "lntb" | "lntbs" | "lnbcrt") {
             return Err("network_prefix must be lnbc, lntb, lntbs, or lnbcrt");
@@ -216,7 +216,7 @@ impl Bolt11Invoice {
         push_tagged_field(&mut words, 6, &exp_words)?;
 
         // 65-byte (520-bit = 104 x 5-bit words) signature tail:
-        let sig_words = convert_bits(sig65, 8, 5, false)?;
+        let sig_words = convert_bits(signature_bytes, 8, 5, false)?;
         if sig_words.len() != 104 {
             return Err("internal sig 5-bit conversion length mismatch");
         }

@@ -60,12 +60,12 @@ pub fn sign_restricted_key_bind_with_fee(
     if role > KEY_ROLE_TRADE_ONLY {
         return Err("restricted key role must be 0 (Revoke), 1 (PollOnly), or 2 (TradeOnly)");
     }
-    let mut kp = crate::wallet_keys::pocket_keypair(owner_seed);
+    let mut kp = crate::wallet_keys::account_keypair(owner_seed);
     let owner = kp.address();
     let tx_id = restricted_key_bind_digest(chain, &owner, proxy_pubkey, role, &salt);
     let sign_msg = restricted_key_signing_digest(chain, &tx_id, fee);
-    let sig65 = crate::wallet_keys::sign_self_contained(&mut kp, sign_msg.as_bytes());
-    Ok((owner, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::wallet_keys::sign_self_contained(&mut kp, sign_msg.as_bytes());
+    Ok((owner, kp.public_key(), tx_id, signature_bytes))
 }
 
 pub fn sign_restricted_key_bind(
@@ -102,7 +102,7 @@ pub fn sign_restricted_key_use_with_fee(
     fee: Amount,
     salt: [u8; 16],
 ) -> (PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::wallet_keys::pocket_keypair(proxy_seed);
+    let mut kp = crate::wallet_keys::account_keypair(proxy_seed);
     let tx_id = restricted_key_use_digest(
         chain,
         owner,
@@ -115,8 +115,8 @@ pub fn sign_restricted_key_use_with_fee(
         &salt,
     );
     let sign_msg = restricted_key_signing_digest(chain, &tx_id, fee);
-    let sig65 = crate::wallet_keys::sign_self_contained(&mut kp, sign_msg.as_bytes());
-    (kp.public_key(), tx_id, sig65)
+    let signature_bytes = crate::wallet_keys::sign_self_contained(&mut kp, sign_msg.as_bytes());
+    (kp.public_key(), tx_id, signature_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]

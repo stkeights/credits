@@ -62,7 +62,7 @@ impl NodeState {
             for sender in deferred_senders {
                 let from_nonce = self
                     .ledger
-                    .pockets
+                    .accounts
                     .get(&sender)
                     .map_or(0, |sp| sp.state.nonce);
                 broadcast_encrypted(
@@ -151,8 +151,16 @@ impl NodeState {
         // Forget peers that went away, so the peer counts mean "online now" and "seen today".
         if self.last_peer_sweep.elapsed() > Duration::from_secs(30) {
             self.last_peer_sweep = Instant::now();
-            self.sessions
-                .retain(|_, p| p.last_heard.elapsed() < PEER_SESSION_IDLE_DROP);
+            let idle_addrs: Vec<SocketAddr> = self
+                .sessions
+                .iter()
+                .filter(|(_, p)| p.last_heard.elapsed() >= PEER_SESSION_IDLE_DROP)
+                .map(|(&a, _)| a)
+                .collect();
+            for addr in idle_addrs {
+                self.sessions.remove(&addr);
+                self.endpoint.clear_peer_session(&addr);
+            }
             self.hello_backoff
                 .retain(|_, t| t.elapsed() < HELLO_BACKOFF);
             self.refresh_anchors();
@@ -187,6 +195,7 @@ impl NodeState {
             .collect();
         for addr in silent {
             self.sessions.remove(&addr);
+            self.endpoint.clear_peer_session(&addr);
             self.hello_backoff.insert(addr, Instant::now());
         }
 

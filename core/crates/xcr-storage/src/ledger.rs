@@ -46,7 +46,7 @@ use crate::wal_codec::{WalFrame, undecodable_wal_frame};
 use crate::wal_record::{WAL_MAGIC, WalRecord};
 use crate::{wal_damage, wal_scrub};
 use xcr_state::LedgerState;
-use xcr_state::pocket_spending::{DailyLimitExceeded, FreeTransferOffSealDay};
+use xcr_state::account_spending::{DailyLimitExceeded, FreeTransferOffSealDay};
 
 /// A record the ledger rules refused, as an input error.
 fn refused_input(refusal: impl std::error::Error + Send + Sync + 'static) -> io::Error {
@@ -59,7 +59,7 @@ fn refused_data(refusal: impl std::error::Error + Send + Sync + 'static) -> io::
     io::Error::new(io::ErrorKind::InvalidData, refusal)
 }
 
-/// The Pocket an append was refused for because it would have gone over its daily limit, if
+/// The Account an append was refused for because it would have gone over its daily limit, if
 /// `error` is such a refusal.
 pub fn over_daily_limit(error: &io::Error) -> Option<Address> {
     error
@@ -91,33 +91,33 @@ impl std::ops::DerefMut for PersistentLedger {
     }
 }
 
-/// The error an append returns while [`PersistentLedger::check_only`] is running.
+/// The error an append returns while [`PersistentLedger::preflight`] is running.
 #[derive(Debug)]
-pub(crate) struct CheckOnlyStop;
+pub(crate) struct PreflightStop;
 
-impl std::fmt::Display for CheckOnlyStop {
+impl std::fmt::Display for PreflightStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the ledger is only being checked: nothing may be appended")
     }
 }
 
-impl std::error::Error for CheckOnlyStop {}
+impl std::error::Error for PreflightStop {}
 
 /// Whether `error` is an append refused because the ledger was only being checked
-/// ([`PersistentLedger::check_only`]).
-pub fn is_check_only_stop(error: &io::Error) -> bool {
+/// ([`PersistentLedger::preflight`]).
+pub fn is_preflight_stop(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|inner| inner.is::<CheckOnlyStop>())
+        .is_some_and(|inner| inner.is::<PreflightStop>())
 }
 
-/// The error an append returns when it would lower the balance of a Pocket, or change how a
-/// Pocket may spend, and the ledger was told that Pocket is not to be spent from
-/// ([`PersistentLedger::allow_spenders`]).
+/// The error an append returns when it would lower the balance of an Account, or change how a
+/// Account may spend, and the ledger was told that Account is not to be spent from
+/// ([`PersistentLedger::restrict_debited_accounts`]).
 #[derive(Debug)]
-pub(crate) struct UndeclaredSpender(Address);
+pub(crate) struct UndeclaredDebit(Address);
 
-impl std::fmt::Display for UndeclaredSpender {
+impl std::fmt::Display for UndeclaredDebit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -127,24 +127,24 @@ impl std::fmt::Display for UndeclaredSpender {
     }
 }
 
-impl std::error::Error for UndeclaredSpender {}
+impl std::error::Error for UndeclaredDebit {}
 
-/// The Pocket an append was refused for because it was not among the Pockets the ledger was
-/// allowed to spend from ([`PersistentLedger::allow_spenders`]), if `error` is such a refusal.
-pub fn undeclared_spender(error: &io::Error) -> Option<Address> {
+/// The Account an append was refused for because it was not among the Accounts the ledger was
+/// allowed to spend from ([`PersistentLedger::restrict_debited_accounts`]), if `error` is such a refusal.
+pub fn undeclared_debit(error: &io::Error) -> Option<Address> {
     error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<UndeclaredSpender>())
+        .and_then(|inner| inner.downcast_ref::<UndeclaredDebit>())
         .map(|refused| refused.0)
 }
 
-/// The error an append returns when the record would set the balance of a Pocket the ledger
+/// The error an append returns when the record would set the balance of an Account the ledger
 /// does not hold. Applying such a record would change nothing for that address, so whatever
 /// the record meant to pay there would be lost.
 #[derive(Debug)]
-pub(crate) struct UnknownPocket(Address);
+pub(crate) struct UnknownAccount(Address);
 
-impl std::fmt::Display for UnknownPocket {
+impl std::fmt::Display for UnknownAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -154,24 +154,24 @@ impl std::fmt::Display for UnknownPocket {
     }
 }
 
-impl std::error::Error for UnknownPocket {}
+impl std::error::Error for UnknownAccount {}
 
 /// The address an append was refused for because the record set a balance for it and the
-/// ledger holds no Pocket there, if `error` is such a refusal.
-pub fn unknown_pocket(error: &io::Error) -> Option<Address> {
+/// ledger holds no Account there, if `error` is such a refusal.
+pub fn unknown_account(error: &io::Error) -> Option<Address> {
     error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<UnknownPocket>())
+        .and_then(|inner| inner.downcast_ref::<UnknownAccount>())
         .map(|refused| refused.0)
 }
 
-/// Which Pockets appended records may spend from, and which they did
-/// ([`PersistentLedger::watch_spenders`], [`PersistentLedger::allow_spenders`]).
+/// Which Accounts appended records may spend from, and which they did
+/// ([`PersistentLedger::track_debited_accounts`], [`PersistentLedger::restrict_debited_accounts`]).
 #[derive(Debug, Default)]
 pub(crate) struct SpendGuard {
-    /// The only Pockets that may be spent from; `None` lets any be.
+    /// The only Accounts that may be spent from; `None` lets any be.
     allowed: Option<BTreeSet<Address>>,
-    /// The Pockets records spent from, or tried to, since the guard was set.
+    /// The Accounts records spent from, or tried to, since the guard was set.
     spent: BTreeSet<Address>,
 }
 
@@ -185,13 +185,16 @@ pub struct PersistentLedger {
     pub(crate) next_seq: u64,
     pub(crate) unflushed_count: usize,
     /// Set while a caller only wants to know whether an operation would change the ledger
-    /// ([`Self::check_only`]): appends are refused, and counted.
-    pub(crate) check_only_records: Option<usize>,
+    /// ([`Self::preflight`]): appends are refused, and counted.
+    pub(crate) preflight_records: Option<usize>,
     /// The frames of the group being built ([`Self::begin_group`]), not yet written.
     pub(crate) group: Option<Vec<u8>>,
     /// The time last given to [`Self::prune_closed_contracts`].
     pub(crate) pruned_at_unix: u64,
-    /// Set while the Pockets that appended records spend from are watched or limited.
+    /// Buffer used by [`Self::dry_run_operation`] and [`Self::execute_atomic_operation`] to
+    /// evaluate multi-record operations sequentially on staged state without touching disk.
+    pub(crate) staged_op: Option<(LedgerState, Vec<WalRecord>)>,
+    /// Set while the Accounts that appended records spend from are watched or limited.
     pub(crate) spend_guard: Option<SpendGuard>,
 }
 
@@ -207,7 +210,7 @@ impl PersistentLedger {
     /// after it. [`crate::cut_wal_at_damage`] repairs such a log once an operator chooses to.
     ///
     /// Besides I/O errors and a bad header, this returns [`io::ErrorKind::InvalidData`] when a
-    /// frame's MAC verifies but this build cannot decode it: either its tag is unknown (the WAL
+    /// frame's checksum verifies but this build cannot decode it: either its tag is unknown (the WAL
     /// was written by a newer version of Credits) or its payload does not parse. Such a frame was
     /// written whole, so the file is left exactly as it is rather than truncated.
     pub fn open(wal_path: impl AsRef<Path>) -> io::Result<Self> {
@@ -242,9 +245,10 @@ impl PersistentLedger {
             write_buf: Vec::with_capacity(512),
             next_seq: 1,
             unflushed_count: 0,
-            check_only_records: None,
+            preflight_records: None,
             group: None,
             pruned_at_unix: 0,
+            staged_op: None,
             spend_guard: None,
             state: LedgerState::new(),
         };
@@ -273,7 +277,7 @@ impl PersistentLedger {
         let wal_path = ledger.wal_path.clone();
         let walk = wal_damage::walk_wal(&replay_file, file_len, |frame| {
             let (offset, seq, tag) = (frame.offset, frame.seq, frame.tag);
-            // The MAC verifies, so this frame was written whole: it is not a torn tail and
+            // The checksum verifies, so this frame was written whole: it is not a torn tail and
             // must never be cut off. A record this build cannot read stops the node instead.
             let Some(record) = WalRecord::decode(tag, frame.payload) else {
                 return Err(undecodable_wal_frame(&wal_path, offset, seq, tag));
@@ -312,54 +316,54 @@ impl PersistentLedger {
 
     /// Runs `operation` against the ledger without letting it change anything. The first
     /// record the operation tries to append stops it: the append fails with an error that
-    /// [`is_check_only_stop`] recognises, which the operation is expected to pass up. Returns
+    /// [`is_preflight_stop`] recognises, which the operation is expected to pass up. Returns
     /// what the operation returned and whether it tried to append.
     ///
     /// Stopping at the first append matters: an operation that carried on would read the
     /// ledger back expecting to find what it had just written.
-    pub fn check_only<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> (T, bool) {
-        let outer = self.check_only_records.replace(0);
+    pub fn preflight<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        let outer = self.preflight_records.replace(0);
         let out = operation(self);
-        let stopped = self.check_only_records.take().unwrap_or(0);
-        self.check_only_records = outer.map(|n| n + stopped);
+        let stopped = self.preflight_records.take().unwrap_or(0);
+        self.preflight_records = outer.map(|n| n + stopped);
         (out, stopped > 0)
     }
 
-    /// Refuses an append while [`Self::check_only`] is running.
-    pub(crate) fn stop_if_check_only(&mut self) -> io::Result<()> {
-        match self.check_only_records.as_mut() {
+    /// Refuses an append while [`Self::preflight`] is running.
+    pub(crate) fn stop_if_preflight(&mut self) -> io::Result<()> {
+        match self.preflight_records.as_mut() {
             Some(stopped) => {
                 *stopped += 1;
-                Err(io::Error::other(CheckOnlyStop))
+                Err(io::Error::other(PreflightStop))
             }
             None => Ok(()),
         }
     }
 
-    /// From now until [`Self::end_spend_guard`], notes every Pocket an appended record spends
-    /// from. Used with [`Self::check_only`] to learn which Pockets an operation would spend
+    /// From now until [`Self::end_spend_guard`], notes every Account an appended record spends
+    /// from. Used with [`Self::preflight`] to learn which Accounts an operation would spend
     /// from without running it.
-    pub fn watch_spenders(&mut self) {
+    pub fn track_debited_accounts(&mut self) {
         self.spend_guard = Some(SpendGuard::default());
     }
 
-    /// From now until [`Self::end_spend_guard`], refuses any record that spends from a Pocket
-    /// outside `allowed`, with an error [`undeclared_spender`] recognises. Nothing of a refused
+    /// From now until [`Self::end_spend_guard`], refuses any record that spends from an Account
+    /// outside `allowed`, with an error [`undeclared_debit`] recognises. Nothing of a refused
     /// record is applied.
     ///
-    /// A node sets this while it runs the operations of a seal, to the Pockets the seal
-    /// reserves. Those Pockets stand exactly alike on every node when the seal runs; any other
-    /// Pocket may have an instant payment on its way that some nodes have applied and others
+    /// A node sets this while it runs the operations of a seal, to the Accounts the seal
+    /// reserves. Those Accounts stand exactly alike on every node when the seal runs; any other
+    /// Account may have an instant payment on its way that some nodes have applied and others
     /// have not, so an operation that took money from it would succeed on one node and fail on
     /// another. Refusing it everywhere keeps every node the same.
-    pub fn allow_spenders(&mut self, allowed: BTreeSet<Address>) {
+    pub fn restrict_debited_accounts(&mut self, allowed: BTreeSet<Address>) {
         self.spend_guard = Some(SpendGuard {
             allowed: Some(allowed),
             spent: BTreeSet::new(),
         });
     }
 
-    /// Stops watching or limiting spenders and returns the Pockets that were spent from, or
+    /// Stops watching or limiting spenders and returns the Accounts that were spent from, or
     /// that a refused record tried to spend from, since the guard was set.
     pub fn end_spend_guard(&mut self) -> BTreeSet<Address> {
         self.spend_guard
@@ -373,78 +377,274 @@ impl PersistentLedger {
         self.next_seq
     }
 
-    /// The Pockets `record` spends from: those whose balance it lowers, and one it replaces
-    /// with anything but the same Pocket holding more.
-    pub(crate) fn spenders_of(&self, record: &WalRecord) -> Vec<Address> {
-        let mut out: Vec<Address> = record
-            .pocket_updates()
-            .iter()
-            .filter(|(address, new_balance)| {
-                self.pockets
-                    .get(address)
-                    .is_some_and(|held| *new_balance < held.state.balance)
-            })
-            .map(|(address, _)| *address)
-            .collect();
-        if let WalRecord::UpsertPocket {
-            address,
-            public_key,
-            state,
-        } = record
-            && let Some(held) = self.pockets.get(address)
-        {
-            let only_credited = *public_key == held.public_key
-                && state.balance >= held.state.balance
-                && state.nonce == held.state.nonce
-                && state.daily_spent == held.state.daily_spent
-                && state.daily_limit == held.state.daily_limit
-                && state.current_day == held.state.current_day
-                && state.aux_commitment == held.state.aux_commitment;
-            if !only_credited {
-                out.push(*address);
+    /// Evaluates `operation` across **all** WAL records it emits on a staged copy of
+    /// [`LedgerState`], restoring `self.state` afterwards without writing anything to disk
+    /// (`NODE-01`). Unlike [`Self::preflight`], multi-record operations run to completion so
+    /// every intermediate spender and every subsequent record's guards are checked.
+    pub fn dry_run_operation<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> (T, usize) {
+        let outer = self.staged_op.take();
+        self.staged_op = Some((self.state.clone(), Vec::new()));
+        let out = operation(self);
+        let (backup, staged) = self.staged_op.take().expect("staged_op initialized");
+        let count = staged.len();
+        self.state = backup;
+        self.staged_op = outer;
+        (out, count)
+    }
+
+    /// Runs `operation` on staged [`LedgerState`] and, only if `operation` succeeds (`Ok`),
+    /// commits all emitted records atomically via [`Self::append_batch_nosync`] (`NODE-01`).
+    /// On any error, `self.state` and `credit.wal` remain completely untouched.
+    pub fn execute_atomic_operation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let outer = self.staged_op.take();
+        self.staged_op = Some((self.state.clone(), Vec::new()));
+        let result = operation(self);
+        let (backup, staged) = self.staged_op.take().expect("staged_op initialized");
+        self.state = backup;
+        self.staged_op = outer;
+        match result {
+            Ok(val) => {
+                if !staged.is_empty() {
+                    self.append_batch_internal(staged, false)?;
+                }
+                Ok(val)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The Accounts `record` spends from relative to `state`: every Account whose balance decreases,
+    /// whose `daily_spent` increases, whose spending key/nonce/limits change, or that pays an
+    /// upfront XCR fee/slot/escrow inside a composite swap/bundle/order record (`NODE-01`).
+    pub(crate) fn debited_accounts_of_state(
+        state: &LedgerState,
+        record: &WalRecord,
+    ) -> Vec<Address> {
+        let mut out: Vec<Address> = Vec::new();
+        let mut push_unique = |addr: Address| {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        };
+
+        for (address, new_balance) in record.account_updates() {
+            if state
+                .accounts
+                .get(address)
+                .is_some_and(|held| *new_balance < held.state.balance)
+            {
+                push_unique(*address);
             }
         }
-        // A key change changes how the Pocket may spend: the seal that runs it must reserve
-        // the Pocket (`docs/CONSENSUS_PONC.md` §4.2.2, `docs/KEY_ROTATION_PLAN.md` §4,
+
+        if let WalRecord::UpsertAccount {
+            address,
+            public_key,
+            state: new_pstate,
+        } = record
+            && let Some(held) = state.accounts.get(address)
+        {
+            let only_credited = *public_key == held.public_key
+                && new_pstate.balance >= held.state.balance
+                && new_pstate.nonce == held.state.nonce
+                && new_pstate.daily_spent == held.state.daily_spent
+                && new_pstate.daily_limit == held.state.daily_limit
+                && new_pstate.current_day == held.state.current_day
+                && new_pstate.aux_commitment == held.state.aux_commitment;
+            if !only_credited {
+                push_unique(*address);
+            }
+        }
+
+        if let WalRecord::RecordFastFinality {
+            sender,
+            new_balance,
+            new_daily_spent,
+            new_nonce,
+            ..
+        } = record
+            && let Some(held) = state.accounts.get(sender)
+            && (*new_balance < held.state.balance
+                || *new_daily_spent > held.state.daily_spent
+                || *new_nonce != held.state.nonce)
+        {
+            push_unique(*sender);
+        }
+
+        // A key change changes how the Account may spend: the seal that runs it must reserve
+        // the Account (`docs/CONSENSUS_PONC.md` §4.2.2, `docs/KEY_ROTATION_PLAN.md` §4,
         // problem 3), so no payment signed by the old key is voted on across it.
         if let WalRecord::SetKeyRecord {
             address,
             tx_id: Some(_),
             ..
         } = record
-            && self.pockets.contains_key(address)
-            && !out.contains(address)
+            && state.accounts.contains_key(address)
         {
-            out.push(*address);
+            push_unique(*address);
         }
+
+        // Intra-record transient XCR debits (`NODE-01`): operations that debit fee or trade
+        // budget from an account's Account before crediting swap/bundle/refund proceeds back.
+        match record {
+            WalRecord::UpsertLaneOrBundle {
+                lane_update,
+                asset_updates,
+                account_updates,
+                fee_burned,
+                ..
+            } => {
+                if let Some((owner, _, _)) = lane_update
+                    && state.accounts.contains_key(owner)
+                {
+                    push_unique(*owner);
+                }
+                for (owner, asset_id, new_units) in asset_updates {
+                    let prev = state
+                        .asset_balances
+                        .get(&(*owner, *asset_id))
+                        .copied()
+                        .unwrap_or(0);
+                    if *new_units < prev && state.accounts.contains_key(owner) {
+                        push_unique(*owner);
+                    }
+                }
+                if !fee_burned.is_zero()
+                    && account_updates.len() == 1
+                    && state.accounts.contains_key(&account_updates[0].0)
+                {
+                    push_unique(account_updates[0].0);
+                }
+            }
+            WalRecord::UpsertLiquidityPool {
+                lp_updates,
+                asset_updates,
+                ..
+            } => {
+                for (owner, asset_id, new_lp) in lp_updates {
+                    let prev = state
+                        .amm_lp_shares
+                        .get(&(*owner, *asset_id))
+                        .copied()
+                        .unwrap_or(0);
+                    if *new_lp < prev && state.accounts.contains_key(owner) {
+                        push_unique(*owner);
+                    }
+                }
+                for (owner, asset_id, new_units) in asset_updates {
+                    let prev = state
+                        .asset_balances
+                        .get(&(*owner, *asset_id))
+                        .copied()
+                        .unwrap_or(0);
+                    if *new_units < prev && state.accounts.contains_key(owner) {
+                        push_unique(*owner);
+                    }
+                }
+            }
+            WalRecord::UpsertOrderBook {
+                order_updates,
+                asset_updates,
+                ..
+            } => {
+                for (owner, asset_id, new_units) in asset_updates {
+                    let prev = state
+                        .asset_balances
+                        .get(&(*owner, *asset_id))
+                        .copied()
+                        .unwrap_or(0);
+                    if *new_units < prev && state.accounts.contains_key(owner) {
+                        push_unique(*owner);
+                    }
+                }
+                for ord in order_updates {
+                    if ord.closed
+                        && state
+                            .book_orders
+                            .get(&ord.order_id)
+                            .is_some_and(|prev| !prev.closed)
+                        && state.accounts.contains_key(&ord.maker)
+                    {
+                        push_unique(ord.maker);
+                    }
+                }
+            }
+            WalRecord::UpsertTradeKey { key, .. } => {
+                if state.accounts.contains_key(&key.owner) {
+                    push_unique(key.owner);
+                }
+            }
+            WalRecord::UpsertRestrictedKey {
+                proxy_bind: Some((owner, _, _, _)),
+                ..
+            } => {
+                if state.accounts.contains_key(owner) {
+                    push_unique(*owner);
+                }
+            }
+            WalRecord::UpsertPriceOrFreeTransfer {
+                oracle_report,
+                free_slot,
+                ..
+            } => {
+                if let Some((_, reporter, _, _)) = oracle_report
+                    && state.accounts.contains_key(reporter)
+                {
+                    push_unique(*reporter);
+                }
+                if let Some((sender, _, _)) = free_slot
+                    && state.accounts.contains_key(sender)
+                {
+                    push_unique(*sender);
+                }
+            }
+            _ => {}
+        }
+
         out
     }
 
-    /// Refuses `record` if it sets the balance of a Pocket this ledger does not hold. A record
-    /// read back from the WAL is not checked: it was checked when it was appended.
-    fn refuse_unknown_pockets(&self, record: &WalRecord) -> io::Result<()> {
+    /// The Accounts `record` spends from: those whose balance it lowers, and one it replaces
+    /// with anything but the same Account holding more.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn debited_accounts_of(&self, record: &WalRecord) -> Vec<Address> {
+        Self::debited_accounts_of_state(&self.state, record)
+    }
+
+    /// Refuses `record` if it sets the balance of an Account `state` does not hold.
+    fn refuse_unknown_accounts_in(state: &LedgerState, record: &WalRecord) -> io::Result<()> {
         match record
-            .pocket_updates()
+            .account_updates()
             .iter()
-            .find(|(address, _)| !self.pockets.contains_key(address))
+            .find(|(address, _)| !state.accounts.contains_key(address))
         {
             Some((address, _)) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                UnknownPocket(*address),
+                UnknownAccount(*address),
             )),
             None => Ok(()),
         }
     }
 
-    /// Applies the spend guard to `record` before it is appended.
-    fn guard_spending(&mut self, record: &WalRecord) -> io::Result<()> {
-        if self.spend_guard.is_none() {
-            return Ok(());
-        }
-        let spenders = self.spenders_of(record);
-        let Some(guard) = self.spend_guard.as_mut() else {
+    /// Refuses `record` if it sets the balance of an Account this ledger does not hold. A record
+    /// read back from the WAL is not checked: it was checked when it was appended.
+    fn refuse_unknown_accounts(&self, record: &WalRecord) -> io::Result<()> {
+        Self::refuse_unknown_accounts_in(&self.state, record)
+    }
+
+    /// Applies the spend guard against `state` for `record`.
+    fn guard_spending_with_state(
+        guard_opt: &mut Option<SpendGuard>,
+        state: &LedgerState,
+        record: &WalRecord,
+    ) -> io::Result<()> {
+        let Some(guard) = guard_opt.as_mut() else {
             return Ok(());
         };
+        let spenders = Self::debited_accounts_of_state(state, record);
         let refused = spenders.iter().copied().find(|address| {
             guard
                 .allowed
@@ -453,9 +653,14 @@ impl PersistentLedger {
         });
         guard.spent.extend(spenders);
         match refused {
-            Some(address) => Err(io::Error::other(UndeclaredSpender(address))),
+            Some(address) => Err(io::Error::other(UndeclaredDebit(address))),
             None => Ok(()),
         }
+    }
+
+    /// Applies the spend guard to `record` before it is appended.
+    fn guard_spending(&mut self, record: &WalRecord) -> io::Result<()> {
+        Self::guard_spending_with_state(&mut self.spend_guard, &self.state, record)
     }
 
     /// Starts a group: until [`Self::commit_group`], appended records change the ledger in
@@ -515,14 +720,28 @@ impl PersistentLedger {
     /// Appends `record` to the WAL, waits for it to reach the disk (`fsync`), and updates the
     /// materialized state.
     pub fn append(&mut self, record: WalRecord) -> io::Result<u64> {
-        self.refuse_unknown_pockets(&record)?;
+        self.refuse_unknown_accounts(&record)?;
         self.check_pq_pool_record(&record).map_err(refused_data)?;
         self.guard_spending(&record)?;
         self.refuse_over_daily_limit(&record)
             .map_err(refused_input)?;
         self.refuse_free_transfer_off_seal_day(&record)
             .map_err(refused_input)?;
-        self.stop_if_check_only()?;
+        self.stop_if_preflight()?;
+        if self.staged_op.is_some() {
+            self.write_buf.clear();
+            let seq = self.next_seq
+                + self
+                    .staged_op
+                    .as_ref()
+                    .map_or(0, |(_, recs)| recs.len() as u64);
+            record.encode_frame_into(seq, &mut self.write_buf)?;
+            if let Some((_, recs)) = self.staged_op.as_mut() {
+                recs.push(record.clone());
+            }
+            self.apply_in_memory(record, false);
+            return Ok(seq);
+        }
         let (seq, grouped) = self.stage_frame(&record)?;
         if !grouped {
             self.wal_file.write_all(&self.write_buf)?;
@@ -537,14 +756,28 @@ impl PersistentLedger {
     /// Appends `record` to the OS kernel WAL buffer (`~5 us`) and updates materialized state
     /// immediately; pair with periodic `flush_wal()` for high-throughput group-commit `fsync`.
     pub fn append_nosync(&mut self, record: WalRecord) -> io::Result<u64> {
-        self.refuse_unknown_pockets(&record)?;
+        self.refuse_unknown_accounts(&record)?;
         self.check_pq_pool_record(&record).map_err(refused_data)?;
         self.guard_spending(&record)?;
         self.refuse_over_daily_limit(&record)
             .map_err(refused_input)?;
         self.refuse_free_transfer_off_seal_day(&record)
             .map_err(refused_input)?;
-        self.stop_if_check_only()?;
+        self.stop_if_preflight()?;
+        if self.staged_op.is_some() {
+            self.write_buf.clear();
+            let seq = self.next_seq
+                + self
+                    .staged_op
+                    .as_ref()
+                    .map_or(0, |(_, recs)| recs.len() as u64);
+            record.encode_frame_into(seq, &mut self.write_buf)?;
+            if let Some((_, recs)) = self.staged_op.as_mut() {
+                recs.push(record.clone());
+            }
+            self.apply_in_memory(record, false);
+            return Ok(seq);
+        }
         let (seq, grouped) = self.stage_frame(&record)?;
         if !grouped {
             self.wal_file.write_all(&self.write_buf)?;
@@ -565,30 +798,54 @@ impl PersistentLedger {
     }
 
     /// Appends a batch of WAL records in a single buffered write + single `sync_data()` (`fsync`).
-    /// All of the batch is written or none of it: every frame is encoded, and so checked, before
-    /// the first one is written or applied.
+    /// All of the batch is written or none of it: every frame is checked across cumulative staged
+    /// state (`NODE-11`) and encoded before the first one is written or applied.
     pub fn append_batch(&mut self, records: Vec<WalRecord>) -> io::Result<()> {
+        self.append_batch_internal(records, true)
+    }
+
+    fn append_batch_internal(&mut self, records: Vec<WalRecord>, sync_now: bool) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
-        let mut opened: BTreeSet<Address> = BTreeSet::new();
+        let mut staged = self.state.clone();
+        let mut staged_guard = self.spend_guard.as_ref().map(|g| SpendGuard {
+            allowed: g.allowed.clone(),
+            spent: g.spent.clone(),
+        });
         for rec in &records {
-            if let Some((address, _)) = rec.pocket_updates().iter().find(|(address, _)| {
-                !self.pockets.contains_key(address) && !opened.contains(address)
-            }) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    UnknownPocket(*address),
-                ));
+            Self::refuse_unknown_accounts_in(&staged, rec)?;
+            staged.check_pq_pool_record(rec).map_err(refused_data)?;
+            if let Err(e) = Self::guard_spending_with_state(&mut staged_guard, &staged, rec) {
+                self.spend_guard = staged_guard;
+                return Err(e);
             }
-            if let WalRecord::UpsertPocket { address, .. } = rec {
-                opened.insert(*address);
-            }
-            self.refuse_over_daily_limit(rec).map_err(refused_input)?;
-            self.refuse_free_transfer_off_seal_day(rec)
+            staged.refuse_over_daily_limit(rec).map_err(refused_input)?;
+            staged
+                .refuse_free_transfer_off_seal_day(rec)
                 .map_err(refused_input)?;
+            staged.apply_in_memory(rec.clone(), false);
         }
-        self.stop_if_check_only()?;
+        self.spend_guard = staged_guard;
+        self.stop_if_preflight()?;
+        if self.staged_op.is_some() {
+            let base_seq = self.next_seq
+                + self
+                    .staged_op
+                    .as_ref()
+                    .map_or(0, |(_, recs)| recs.len() as u64);
+            self.write_buf.clear();
+            for (idx, rec) in records.iter().enumerate() {
+                rec.encode_frame_into(base_seq + idx as u64, &mut self.write_buf)?;
+            }
+            for rec in records {
+                if let Some((_, recs)) = self.staged_op.as_mut() {
+                    recs.push(rec.clone());
+                }
+                self.apply_in_memory(rec, false);
+            }
+            return Ok(());
+        }
         self.write_buf.clear();
         let total_hint: usize = records.iter().map(|r| 29 + r.payload_size_hint()).sum();
         self.write_buf.reserve(total_hint);
@@ -601,8 +858,12 @@ impl PersistentLedger {
             Some(frames) => frames.extend_from_slice(&self.write_buf),
             None => {
                 self.wal_file.write_all(&self.write_buf)?;
-                self.wal_file.sync_data()?;
-                self.unflushed_count = 0;
+                if sync_now {
+                    self.wal_file.sync_data()?;
+                    self.unflushed_count = 0;
+                } else {
+                    self.unflushed_count += records.len();
+                }
             }
         }
         for rec in records {
@@ -672,3 +933,103 @@ fn pending_group_matches(
     file.read_exact(&mut got)?;
     Ok(got == group[..have])
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `PreflightStop` (docs/NAMING_MIGRATION.md)"
+)]
+pub(crate) type CheckOnlyStop = PreflightStop;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `is_preflight_stop` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn is_check_only_stop(error: &io::Error) -> bool {
+    is_preflight_stop(error)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `UndeclaredDebit` (docs/NAMING_MIGRATION.md)"
+)]
+pub(crate) type UndeclaredSpender = UndeclaredDebit;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `undeclared_debit` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn undeclared_spender(error: &io::Error) -> Option<Address> {
+    undeclared_debit(error)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `UnknownAccount` (docs/NAMING_MIGRATION.md)"
+)]
+pub(crate) type UnknownPocket = UnknownAccount;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `unknown_account` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn unknown_pocket(error: &io::Error) -> Option<Address> {
+    unknown_account(error)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+impl PersistentLedger {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `preflight` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn check_only<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        Self::preflight(self, operation)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `stop_if_preflight` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub(crate) fn stop_if_check_only(&mut self) -> io::Result<()> {
+        Self::stop_if_preflight(self)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `track_debited_accounts` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn watch_spenders(&mut self) {
+        Self::track_debited_accounts(self)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `restrict_debited_accounts` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn allow_spenders(&mut self, allowed: BTreeSet<Address>) {
+        Self::restrict_debited_accounts(self, allowed)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `debited_accounts_of_state` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub(crate) fn spenders_of_state(state: &LedgerState, record: &WalRecord) -> Vec<Address> {
+        Self::debited_accounts_of_state(state, record)
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `debited_accounts_of` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub(crate) fn spenders_of(&self, record: &WalRecord) -> Vec<Address> {
+        Self::debited_accounts_of(self, record)
+    }
+}
+// xcr-rename: keep-end

@@ -55,7 +55,7 @@ use xcr_contracts::restricted_keys::{
 #[cfg(test)]
 use xcr_storage::WalRecord;
 #[cfg(test)]
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 /// [`execute_pools_rpc_with_rules`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]

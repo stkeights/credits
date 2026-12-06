@@ -147,6 +147,7 @@ impl Opts {
             claim_id: String::new(),
         };
         let mut i = 0;
+        let mut pin_file: Option<String> = None;
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
@@ -178,10 +179,7 @@ impl Opts {
                     o.amount = Some(parse_decimal_xcr(&v).ok_or("--amount takes XCR, e.g. 4.95")?)
                 }
                 "--pin" => o.pin = Some(v),
-                "--pin-file" => {
-                    let text = fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?;
-                    o.pin = Some(text.trim().to_owned());
-                }
+                "--pin-file" => pin_file = Some(v),
                 "--expires-in" => {
                     o.expires_in = parse_duration(&v)
                         .ok_or("--expires-in takes a time such as 30m, 24h or 7d")?
@@ -200,6 +198,29 @@ impl Opts {
             PassphraseInput::Terminal
         };
         o.wallet_file = Some(input.wallet(o.wallet.clone()).map_err(|e| e.to_string())?);
+        if let Some(pf) = pin_file {
+            if pf == "-" {
+                o.pin = Some(
+                    input
+                        .resolve_secret_arg("--pin-file", "-")
+                        .map_err(|e| e.to_string())?,
+                );
+            } else {
+                let text = fs::read_to_string(&pf).map_err(|e| format!("{pf}: {e}"))?;
+                o.pin = Some(text.trim().to_owned());
+            }
+        } else if o.pin.as_deref() == Some("-") {
+            o.pin = Some(
+                input
+                    .resolve_secret_arg("--pin", "-")
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        if o.link == "-" {
+            o.link = input
+                .resolve_secret_arg("--link", "-")
+                .map_err(|e| e.to_string())?;
+        }
         Ok(o)
     }
 
@@ -371,7 +392,7 @@ fn claim(o: &Opts) -> Result<(), String> {
 
 /// The cash links this wallet made, newest first, with where each stands.
 fn views(o: &Opts, seed: &[u8; 32]) -> Vec<HeldPaymentView> {
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     let mut views: Vec<_> = CommunityBook::load(&o.book_path(), seed)
         .held
         .into_iter()

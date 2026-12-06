@@ -62,14 +62,14 @@ pub fn cli_create_bearer_voucher(
     let master = load_wallet_seed(wallet_path)?;
     // A voucher pays whoever holds its link.
     crate::co_pilot::gate(&master, &crate::co_pilot::ShieldTo::nobody(), amount)?;
-    let mut kp = xcr_sdk::pocket_keypair(&master);
+    let mut kp = xcr_sdk::account_keypair(&master);
     let from = kp.address();
 
-    let NodeRpcResponse::PocketInfo {
+    let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
     } = rpc_call(
         node_addr,
-        &NodeRpcRequest::GetPocket { address: from },
+        &NodeRpcRequest::GetAccount { address: from },
         DEFAULT_RPC_TIMEOUT,
     )?
     else {
@@ -90,8 +90,8 @@ pub fn cli_create_bearer_voucher(
         Some(memo.trim().to_owned())
     };
     let voucher = BearerVoucher::new(voucher_secret, Some(amount), memo_opt);
-    let (stealth_out, _kdf, _, _) = voucher.derive_claim_material();
-    // Not from `kdf`: the claim publishes it (XCR-07).
+    let (stealth_out, _stealth_tweak, _, _) = voucher.derive_claim_material();
+    // Not from `stealth_tweak`: the claim publishes it (XCR-07).
     let memo_key = voucher.claim_memo_key();
 
     let gamma = Scalar::hash_from_parts(
@@ -178,19 +178,19 @@ pub fn cli_claim_bearer_voucher(
         save_wallet_seed(wallet_path, &fallback_new_wallet_seed)?;
         cli_keys_seed(&fallback_new_wallet_seed)
     };
-    let pocket_kp = xcr_sdk::pocket_keypair(&master);
-    let pocket_addr = pocket_kp.address();
+    let account_kp = xcr_sdk::account_keypair(&master);
+    let account_addr = account_kp.address();
 
-    let (one_time_address, spend_pub, kdf, claim_signature) =
-        voucher.sign_claim_for(&crate::cli_chain(), &pocket_addr);
+    let (one_time_address, spend_pub, stealth_tweak, claim_signature) =
+        voucher.sign_claim_for(&crate::cli_chain(), &account_addr);
     let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::ClaimStealthUtxo {
             one_time_address,
-            claimant_pocket: pocket_addr,
-            claimant_pubkey: pocket_kp.public_key(),
+            claimant_account: account_addr,
+            claimant_pubkey: account_kp.public_key(),
             spend_pub,
-            kdf,
+            stealth_tweak,
             claim_signature,
         },
         DEFAULT_RPC_TIMEOUT,
@@ -210,5 +210,5 @@ pub fn cli_claim_bearer_voucher(
             voucher.memo.as_deref().unwrap_or(""),
         );
     }
-    Ok((pocket_addr, voucher.memo, resp))
+    Ok((account_addr, voucher.memo, resp))
 }

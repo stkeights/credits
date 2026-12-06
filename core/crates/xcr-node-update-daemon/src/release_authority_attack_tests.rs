@@ -423,7 +423,7 @@ fn keys_send_the_update_and_a_concentrated_window_cannot_veto_it() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Proves the install rule once the compute vote counts. Twenty equal authors, each at 5%,
+/// Proves CLAIM-REL-01: the install rule once the compute vote counts. Twenty equal authors, each at 5%,
 /// take more than 7 to make half and none holds 15%. A signed release with a passed shadow
 /// run does not install until 85% have signalled for one source and one toolchain, and the
 /// grace period has passed. A signal that names no source is refused.

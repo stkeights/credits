@@ -34,12 +34,12 @@ fn nowhere() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9))
 }
 
-fn pocket_address() -> Address {
-    xcr_sdk::pocket_keypair(&SEED).address()
+fn account_address() -> Address {
+    xcr_sdk::account_keypair(&SEED).address()
 }
 
 fn payable() -> String {
-    xcr_sdk::format_payable_address(&pocket_address())
+    xcr_sdk::format_payable_address(&account_address())
 }
 
 fn hybrid_hex(tag: u8) -> String {
@@ -61,53 +61,54 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     crate::wallet_file::save_wallet_seed(&wallet, &SEED)
         .map_err(|e| format!("wallet_file accept_save {e}"))?;
 
-    let mut lines = Vec::new();
-    lines.push(backup(&path)?);
-    lines.push(bitcoin_swaps()?);
-    lines.push(cancellable()?);
-    lines.push(cash_links()?);
-    lines.push(co_pilot(&path)?);
-    lines.push(cold_signing()?);
-    lines.push(community()?);
-    lines.push(copilot_chain()?);
-    lines.push(deeds_and_endorsements()?);
-    lines.push(deeds_and_polls());
-    lines.push(deposit_filter()?);
-    lines.push(duress_pin(&path)?);
-    lines.push(escrow(&wallet)?);
-    lines.push(estate_seal()?);
-    lines.push(family(&path)?);
-    lines.push(group_tabs()?);
-    lines.push(guardian(&path)?);
-    lines.push(held_payments());
-    lines.push(helpers()?);
-    lines.push(invoices_and_vouchers(&path)?);
-    lines.push(key_change());
-    lines.push(lanes_and_bundles(&wallet)?);
-    lines.push(merchant()?);
-    lines.push(metered_checks()?);
-    lines.push(milestone_pledges()?);
-    lines.push(multisig_accounts()?);
-    lines.push(names()?);
-    lines.push(node_rpc(&wallet)?);
-    lines.push(offline()?);
-    lines.push(ownership_panel()?);
-    lines.push(payments()?);
-    lines.push(payouts(&wallet)?);
-    lines.push(pools_and_prices());
-    lines.push(pq_wallet()?);
-    lines.push(presigned_and_restricted()?);
-    lines.push(private_default()?);
-    lines.push(safe_send()?);
-    lines.push(script_vaults(&wallet)?);
-    lines.push(silent_sos()?);
-    lines.push(stealth(&path)?);
-    lines.push(swaps()?);
-    lines.push(trading()?);
-    lines.push(transfers()?);
-    lines.push(vault_and_legacy()?);
-    lines.push(wallet_file_roundtrip(&path)?);
-    lines.push(wallet_safety()?);
+    let mut lines = vec![
+        backup(&path)?,
+        bitcoin_swaps()?,
+        cancellable()?,
+        cash_links()?,
+        co_pilot(&path)?,
+        cold_signing()?,
+        community()?,
+        copilot_chain()?,
+        deeds_and_endorsements()?,
+        deeds_and_polls(),
+        deposit_filter()?,
+        duress_pin(&path)?,
+        escrow(&wallet)?,
+        estate_seal()?,
+        family(&path)?,
+        group_tabs()?,
+        guardian(&path)?,
+        held_payments(),
+        helpers()?,
+        invoices_and_vouchers(&path)?,
+        key_change(),
+        lanes_and_bundles(&wallet)?,
+        merchant()?,
+        metered_checks()?,
+        milestone_pledges()?,
+        multisig_accounts()?,
+        names()?,
+        node_rpc(&wallet)?,
+        offline()?,
+        ownership_panel()?,
+        payments()?,
+        payouts(&wallet)?,
+        pools_and_prices(),
+        pq_wallet()?,
+        presigned_and_restricted()?,
+        private_default()?,
+        safe_send()?,
+        script_vaults(&wallet)?,
+        silent_sos()?,
+        stealth(&path)?,
+        swaps()?,
+        trading()?,
+        transfers()?,
+        vault_and_legacy()?,
+        wallet_file_roundtrip(&path)?,
+        wallet_safety()?,
+    ];
     let n = lines.len();
     lines.insert(
         0,
@@ -161,7 +162,7 @@ fn cash_links() -> Result<String, String> {
     }
     let record = crate::community::HeldPaymentRecord {
         claim_id: Hash32::from_bytes([1; 32]),
-        recipient: pocket_address(),
+        recipient: account_address(),
         amount: Amount::from_bits(1),
         expiry_unix: 10,
     };
@@ -319,7 +320,7 @@ fn estate_seal() -> Result<String, String> {
         return fail("estate_seal", "refuse_card");
     }
     let kit = xcr_sdk::EstateKit {
-        owner: pocket_address(),
+        owner: account_address(),
         legacy_key: vec![1, 2, 3, 4],
         letter: "heirs".into(),
     };
@@ -356,13 +357,13 @@ fn family(dir: &Path) -> Result<String, String> {
     {
         return fail("family", "refuse_code");
     }
-    let join = xcr_sdk::family_pockets::FamilyJoinCode {
+    let join = xcr_sdk::family_accounts::FamilyJoinCode {
         name: "Ada".into(),
         child_key: PublicKey {
             scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
             merkle_root: Hash32::from_bytes([4; 32]),
         },
-        child_address: pocket_address(),
+        child_address: account_address(),
     };
     if crate::family::run(
         crate::family::FamilyAction::OpenJoinCode {
@@ -379,7 +380,7 @@ fn family(dir: &Path) -> Result<String, String> {
 }
 
 fn group_tabs() -> Result<String, String> {
-    let group = xcr_sdk::Group::create("friends", pocket_address(), "me", 1, [1; 16])
+    let group = xcr_sdk::Group::create("friends", account_address(), "me", 1, [1; 16])
         .map_err(|_| "group_tabs create".to_string())?;
     if crate::group_tabs::parse_split(&group, "all").is_err() {
         return fail("group_tabs", "accept_split");
@@ -540,7 +541,7 @@ fn offline() -> Result<String, String> {
 }
 
 fn ownership_panel() -> Result<String, String> {
-    let name = crate::ownership_panel::journal_file_name(&pocket_address(), "practice");
+    let name = crate::ownership_panel::journal_file_name(&account_address(), "practice");
     if !name.contains("practice") {
         return fail("ownership_panel", "journal_name");
     }
@@ -642,7 +643,7 @@ fn private_default() -> Result<String, String> {
 fn safe_send() -> Result<String, String> {
     match crate::safe_send::cli_send_to_recipient_with_seed(
         &SEED,
-        &Recipient::Pocket(payable()),
+        &Recipient::Account(payable()),
         Amount::ZERO,
         Amount::ZERO,
         "",
@@ -703,7 +704,7 @@ fn stealth(dir: &Path) -> Result<String, String> {
 
 fn swaps() -> Result<String, String> {
     let key = PublicKey {
-        scheme: SignatureScheme::PocketSchnorr25519,
+        scheme: SignatureScheme::AccountSchnorr25519,
         merkle_root: Hash32::from_bytes([8; 32]),
     };
     let hex = crate::swaps::encode_pubkey_hex66(&key);
@@ -753,11 +754,11 @@ fn trading() -> Result<String, String> {
 }
 
 fn transfers() -> Result<String, String> {
-    match crate::transfers::cli_resolve_pocket_address(&payable(), nowhere()) {
-        Ok(addr) if addr == pocket_address() => {}
+    match crate::transfers::cli_resolve_account_address(&payable(), nowhere()) {
+        Ok(addr) if addr == account_address() => {}
         _ => return fail("transfers", "accept_address"),
     }
-    if crate::transfers::cli_resolve_pocket_address("node:abcd", nowhere()).is_ok() {
+    if crate::transfers::cli_resolve_account_address("node:abcd", nowhere()).is_ok() {
         return fail("transfers", "refuse_node");
     }
     Ok(row("transfers", "payable_address", "node_address"))

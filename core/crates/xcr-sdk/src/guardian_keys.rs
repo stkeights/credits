@@ -59,8 +59,8 @@
 //! The network's record keeps the latest key and the one in force before it, which is all a
 //! verifier needs: [`GuardianRecord::key_in_force`].
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use xcr_crypto::{
@@ -182,29 +182,18 @@ impl DeviceGuardianKey {
         }))
     }
 
-    /// Writes the key to `dir` durably (temporary file, `fsync`, rename), replacing any older
-    /// one. Call it, and register the key's leaf counter, **before** sending the registration,
-    /// so a key the network knows is never one this device has forgotten.
+    /// Writes the key to `dir` durably and owner-only, replacing any older one. Call it, and
+    /// register the key's leaf counter, **before** sending the registration, so a key the network
+    /// knows is never one this device has forgotten.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)?;
         let path = Self::path_in(dir);
-        let tmp = path.with_extension("txt.tmp");
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
-            writeln!(
-                f,
-                "{GUARDIAN_KEY_MAGIC} {} {} {}",
-                self.generation,
-                hex_encode(&self.device_entropy),
-                self.root.to_hex()
-            )?;
-            f.sync_all()?;
-        }
-        xcr_durable_fs::rename_durably(&tmp, &path)
+        let line = format!(
+            "{GUARDIAN_KEY_MAGIC} {} {} {}\n",
+            self.generation,
+            hex_encode(&self.device_entropy),
+            self.root.to_hex()
+        );
+        xcr_secrets::write_owner_only_file(&path, line.as_bytes())
     }
 
     /// Signs a vault recovery authorization with this key, reserving a one-time key in
@@ -355,7 +344,7 @@ mod tests {
     #[test]
     fn only_the_account_key_can_register_and_guardian_signatures_verify_against_the_record() {
         let seed = [0x61; 32];
-        let owner = crate::wallet_keys::pocket_keypair(&seed).address();
+        let owner = crate::wallet_keys::account_keypair(&seed).address();
         let t0 = 1_900_000_000;
 
         let dir = std::env::temp_dir().join(format!("xcr-guardian-keys-{}", std::process::id()));

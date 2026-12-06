@@ -125,7 +125,7 @@ mod tests {
     use std::path::PathBuf;
 
     use xcr_contracts::cancellable_sends::{sign_cancellable_send, sign_cancellable_send_cancel};
-    use xcr_types::{EpochId, PocketState};
+    use xcr_types::{AccountState, EpochId};
 
     const ALICE: [u8; 32] = [0xA1; 32];
     const BOB: [u8; 32] = [0xB0; 32];
@@ -147,7 +147,7 @@ mod tests {
     }
 
     fn addr(seed: &[u8; 32]) -> Address {
-        xcr_contracts::keys::pocket_keypair(seed).address()
+        xcr_contracts::keys::account_keypair(seed).address()
     }
 
     fn ledger(name: &str) -> (PersistentLedger, PathBuf) {
@@ -166,12 +166,12 @@ mod tests {
             })
             .unwrap();
         for seed in [ALICE, BOB, MALLORY] {
-            let kp = xcr_contracts::keys::pocket_keypair(&seed);
+            let kp = xcr_contracts::keys::account_keypair(&seed);
             ledger
-                .append(WalRecord::UpsertPocket {
+                .append(WalRecord::UpsertAccount {
                     address: kp.address(),
                     public_key: kp.public_key(),
-                    state: PocketState::new(xcr(200), xcr(1_000)),
+                    state: AccountState::new(xcr(200), xcr(1_000)),
                 })
                 .unwrap();
         }
@@ -179,7 +179,7 @@ mod tests {
     }
 
     fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> Amount {
-        l.pockets[&addr(seed)].state.balance
+        l.accounts[&addr(seed)].state.balance
     }
 
     /// Alice's signed send of `amount` to Bob, cancellable for `window` seconds from `T0`.

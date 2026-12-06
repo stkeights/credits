@@ -98,7 +98,7 @@
 //! stand, the unpaid debt simply stays in the ledger, and nobody else is affected. A tab with a
 //! single debtor does settle in one atomic Bundle.
 //!
-//! The node also requires each recipient's pocket to exist on chain and applies the recipient's
+//! The node also requires each recipient's account to exist on chain and applies the recipient's
 //! deposit filter, as for any Bundle.
 //!
 //! A payment is recorded back into the tab as a [`ExpenseKind::Settlement`] entry naming the
@@ -126,7 +126,7 @@ use crate::bundles::{
 use crate::text_parts::{
     PART_PREFIX, PartCollector, PartProgress, b64url_decode, b64url_encode, split_into_parts,
 };
-use crate::wallet_keys::{pocket_keypair, sign_self_contained, verify_pocket_sig};
+use crate::wallet_keys::{account_keypair, sign_self_contained, verify_address_sig};
 
 /// Prefix of a group invitation code.
 pub const GROUP_INVITE_PREFIX: &str = "xcrgroup1_";

@@ -41,7 +41,7 @@ use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::onchain_names::{
     sign_handle_register, sign_handle_release, sign_handle_transfer,
 };
-use xcr_types::{EpochId, PocketState};
+use xcr_types::{AccountState, EpochId};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB2; 32];
@@ -54,7 +54,7 @@ fn rules() -> ProtocolRules {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_contracts::keys::pocket_keypair(seed).address()
+    xcr_contracts::keys::account_keypair(seed).address()
 }
 
 fn seal_time(epoch: u64) -> u64 {
@@ -71,26 +71,26 @@ fn sweep_at_or_after(epoch: u64) -> u64 {
     epoch.div_ceil(HANDLE_SWEEP_EVERY_EPOCHS) * HANDLE_SWEEP_EVERY_EPOCHS
 }
 
-/// A ledger at epoch 1 with Pockets for the given `(seed, balance)` pairs.
+/// A ledger at epoch 1 with Accounts for the given `(seed, balance)` pairs.
 fn ledger_with(
     name: &str,
-    pockets: &[([u8; 32], Amount)],
+    accounts: &[([u8; 32], Amount)],
 ) -> (PersistentLedger, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("xcr_handle_expiry_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let mut ledger = PersistentLedger::open(dir.join("ledger.wal")).unwrap();
-    let total = pockets
+    let total = accounts
         .iter()
         .fold(Amount::ZERO, |acc, (_, b)| acc.saturating_add(*b));
     advance_to(&mut ledger, 1, total);
-    for (seed, balance) in pockets {
-        let kp = xcr_contracts::keys::pocket_keypair(seed);
+    for (seed, balance) in accounts {
+        let kp = xcr_contracts::keys::account_keypair(seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(*balance, Amount::from_credits(100).unwrap()),
+                state: AccountState::new(*balance, Amount::from_credits(100).unwrap()),
             })
             .unwrap();
     }
@@ -132,7 +132,7 @@ fn run(
 
 fn register(seed: &[u8; 32], handle: &str) -> NodeRpcRequest {
     let uri = "address/private:test";
-    let (name, owner, pk, fee, tx_id, sig65) =
+    let (name, owner, pk, fee, tx_id, signature_bytes) =
         sign_handle_register(&crate::test_chain(), seed, handle, uri).unwrap();
     NodeRpcRequest::RegisterOrTransferHandle {
         is_transfer: false,
@@ -144,13 +144,13 @@ fn register(seed: &[u8; 32], handle: &str) -> NodeRpcRequest {
         stealth_uri: uri.to_owned(),
         fee,
         salt: [0; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
 fn transfer(seed: &[u8; 32], handle: &str, to: Address, uri: &str, salt: u8) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (name, actor, pk, tx_id, sig65) = sign_handle_transfer(
+    let (name, actor, pk, tx_id, signature_bytes) = sign_handle_transfer(
         &crate::test_chain(),
         seed,
         handle,
@@ -170,13 +170,13 @@ fn transfer(seed: &[u8; 32], handle: &str, to: Address, uri: &str, salt: u8) -> 
         stealth_uri: uri.to_owned(),
         fee,
         salt: [salt; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
 fn release(seed: &[u8; 32], handle: &str, salt: u8) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (name, owner, owner_pubkey, tx_id, sig65) =
+    let (name, owner, owner_pubkey, tx_id, signature_bytes) =
         sign_handle_release(&crate::test_chain(), seed, handle, fee, [salt; 16]).unwrap();
     NodeRpcRequest::ReleaseHandle {
         tx_id,
@@ -185,7 +185,7 @@ fn release(seed: &[u8; 32], handle: &str, salt: u8) -> NodeRpcRequest {
         owner_pubkey,
         fee,
         salt: [salt; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -317,7 +317,7 @@ fn an_empty_wallet_with_recent_signed_activity_keeps_its_handle() {
     assert!(run(&mut ledger, &register(&BOB, "@bobby.xcr"), &r, seal_time(1)).0);
 
     // Four years on, Bob moves the handle to a new stealth address: a signed operation, paid
-    // from his Pocket in the seal of that epoch, which spends his last bits.
+    // from his Account in the seal of that epoch, which spends his last bits.
     let year4 = 4 * 525_600;
     advance_to(&mut ledger, year4, Amount::ZERO);
     ledger
@@ -360,12 +360,12 @@ fn an_empty_wallet_with_recent_signed_activity_keeps_its_handle() {
         )
         .0
     );
-    let alice = xcr_contracts::keys::pocket_keypair(&ALICE);
+    let alice = xcr_contracts::keys::account_keypair(&ALICE);
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: alice.address(),
             public_key: alice.public_key(),
-            state: PocketState::new(Amount::ZERO, Amount::from_credits(100).unwrap()),
+            state: AccountState::new(Amount::ZERO, Amount::from_credits(100).unwrap()),
         })
         .unwrap();
     advance_to(&mut ledger, after_activity + 10, Amount::ZERO);
@@ -415,7 +415,7 @@ fn an_owner_can_release_its_handle_and_nobody_else_can() {
         owner_pubkey,
         fee,
         salt,
-        sig65,
+        signature_bytes,
         ..
     } = release(&BOB, "@alice.xcr", 2)
     else {
@@ -428,7 +428,7 @@ fn an_owner_can_release_its_handle_and_nobody_else_can() {
         owner_pubkey,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     };
     let (ok, mutated, msg) = run(&mut ledger, &forged, &r, now);
     assert!(!ok && !mutated, "{msg}");
@@ -445,14 +445,14 @@ fn an_owner_can_release_its_handle_and_nobody_else_can() {
     assert!(!ok && !mutated, "{msg}");
 
     // Alice releases it and pays the base fee.
-    let before = ledger.pockets[&addr(&ALICE)].state.balance;
+    let before = ledger.accounts[&addr(&ALICE)].state.balance;
     let accounted = ledger.total_live_accounted_bits();
     let ok_release = release(&ALICE, "@alice.xcr", 4);
     let (ok, mutated, msg) = run(&mut ledger, &ok_release, &r, now);
     assert!(ok && mutated, "{msg}");
     assert_eq!(resolve(&mut ledger, "@alice.xcr"), None);
     assert_eq!(
-        ledger.pockets[&addr(&ALICE)].state.balance,
+        ledger.accounts[&addr(&ALICE)].state.balance,
         before
             .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
             .unwrap()

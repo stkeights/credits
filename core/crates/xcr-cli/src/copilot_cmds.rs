@@ -480,9 +480,9 @@ pub(crate) fn cmd_copilot_status(opts: &CliOpts) {
     let to = opts.recipient.trim();
     let owner = if to.is_empty() || to == "merchant-default" {
         let (seed, _) = open(opts);
-        xcr_sdk::pocket_keypair(&seed).address()
+        xcr_sdk::account_keypair(&seed).address()
     } else {
-        xcr_cli::cli_resolve_pocket_address(to, opts.node_addr)
+        xcr_cli::cli_resolve_account_address(to, opts.node_addr)
             .unwrap_or_else(|e| fail(&format!("copilot-status: {e}")))
     };
     match copilot_status(&owner, opts.node_addr) {
@@ -512,7 +512,7 @@ pub(crate) fn cmd_copilot_cancel(opts: &CliOpts) {
             )
         })
     } else {
-        xcr_cli::cli_resolve_pocket_address(to, opts.node_addr)
+        xcr_cli::cli_resolve_account_address(to, opts.node_addr)
             .unwrap_or_else(|e| fail(&format!("copilot-cancel: {e}")))
     };
     match copilot_cancel(&seed, &send_id, &sender, opts.node_addr) {

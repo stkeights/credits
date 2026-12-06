@@ -36,7 +36,7 @@
 
 use super::*;
 
-/// One member of a group: their pocket address and the name the group knows them by.
+/// One member of a group: their account address and the name the group knows them by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMember {
     pub address: Address,

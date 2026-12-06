@@ -43,7 +43,7 @@
 //!   address;
 //! - **claim** ([`cash_link_claim_with_seed`]): the one-time account claims that held payment,
 //!   pays everything it got to the claimer's real address as a second held payment, and the
-//!   real wallet claims that one, which creates its Pocket if it has none;
+//!   real wallet claims that one, which creates its Account if it has none;
 //! - **take back** ([`cash_link_take_back_with_seed`]): the sender's ordinary reclaim after the
 //!   expiry.
 //!
@@ -158,7 +158,7 @@ pub fn cash_link_create_with_seed(
             expiry_unix: signed.link.expiry_unix,
             fee: signed.fee,
             salt: signed.salt,
-            sig65: signed.sig65.clone(),
+            signature_bytes: signed.signature_bytes.clone(),
         },
         DEFAULT_RPC_TIMEOUT,
     );
@@ -320,18 +320,18 @@ pub struct ClaimedCashLink {
     pub sweep_id: Hash32,
 }
 
-fn pocket_balance(address: Address, node_addr: SocketAddr) -> Result<Amount, String> {
+fn account_balance(address: Address, node_addr: SocketAddr) -> Result<Amount, String> {
     match rpc_call(
         node_addr,
-        &NodeRpcRequest::GetPocket { address },
+        &NodeRpcRequest::GetAccount { address },
         DEFAULT_RPC_TIMEOUT,
     ) {
-        Ok(NodeRpcResponse::PocketInfo {
+        Ok(NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
         }) => Ok(balance),
-        Ok(NodeRpcResponse::PocketInfo { found: false, .. }) => Ok(Amount::ZERO),
+        Ok(NodeRpcResponse::AccountInfo { found: false, .. }) => Ok(Amount::ZERO),
         Ok(other) => Err(format!("unexpected reply: {other:?}")),
         Err(e) => Err(e.to_string()),
     }
@@ -342,7 +342,7 @@ pub fn read_cash_link(text: &str) -> Result<CashLink, CashLinkClaimError> {
     Ok(CashLink::parse(text)?)
 }
 
-/// Claims `link` into the wallet of `wallet_seed`, which need not be registered: its Pocket is
+/// Claims `link` into the wallet of `wallet_seed`, which need not be registered: its Account is
 /// created by the claim. `pin` is what the sender told the claimer separately, `None` for a
 /// link without a PIN.
 ///
@@ -357,7 +357,7 @@ pub fn cash_link_claim_with_seed(
     let node = |e: io::Error| CashLinkClaimError::Node(e.to_string());
     let claim_seed = link.claim_seed(pin)?;
     let one_time = xcr_sdk::cash_link_address(&claim_seed);
-    let destination = xcr_sdk::pocket_keypair(wallet_seed).address();
+    let destination = xcr_sdk::account_keypair(wallet_seed).address();
 
     // Step 1: the one-time account claims the link's held payment, unless it already has.
     let one_time_claim = held_payment_claim_digest(&crate::cli_chain(), &link.claim_id, &one_time);
@@ -370,7 +370,7 @@ pub fn cash_link_claim_with_seed(
                 claim_id: claim.claim_id,
                 actor: claim.actor,
                 actor_pubkey: claim.actor_pubkey,
-                sig65: claim.sig65,
+                signature_bytes: claim.signature_bytes,
             },
             DEFAULT_RPC_TIMEOUT,
         );
@@ -383,7 +383,7 @@ pub fn cash_link_claim_with_seed(
     // holds nothing, an earlier run already did this, for the amount the link names.
     let unfinished =
         |sweep_id: Option<Hash32>, why: String| CashLinkClaimError::Unfinished { sweep_id, why };
-    let balance = pocket_balance(one_time, node_addr).map_err(|why| unfinished(None, why))?;
+    let balance = account_balance(one_time, node_addr).map_err(|why| unfinished(None, why))?;
     let already_swept = balance <= fee();
     if already_swept && !claimed_before {
         // Just claimed, and it was not even worth the fee of moving it on.
@@ -409,14 +409,14 @@ pub fn cash_link_claim_with_seed(
                 expiry_unix: sweep.expiry_unix,
                 fee: sweep.fee,
                 salt: sweep.salt,
-                sig65: sweep.sig65.clone(),
+                signature_bytes: sweep.signature_bytes.clone(),
             },
             DEFAULT_RPC_TIMEOUT,
         );
         receipt_result(resp).map_err(|why| unfinished(None, why))?;
     }
 
-    // Step 3: the wallet claims the sweep, which creates its Pocket if it has none.
+    // Step 3: the wallet claims the sweep, which creates its Account if it has none.
     let done = ClaimedCashLink {
         amount: sweep.amount,
         destination,
@@ -469,7 +469,7 @@ fn refused_claim(link: &CashLink, why: &str, node_addr: SocketAddr) -> CashLinkC
 
 /// Whether an unclaimed cash link has expired and its money has not come back yet. The network
 /// refunds an expired held payment by itself at the next epoch seal, so this is true only for
-/// the moment before that seal (or for longer if the sender's Pocket no longer exists). A
+/// the moment before that seal (or for longer if the sender's Account no longer exists). A
 /// sender who does not want to wait can take it back by hand in that moment.
 pub fn cash_link_needs_take_back(view: &HeldPaymentView, now_unix: u64) -> bool {
     view.status == HeldStatus::Waiting && now_unix >= view.record.expiry_unix

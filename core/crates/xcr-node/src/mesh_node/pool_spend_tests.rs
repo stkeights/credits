@@ -44,7 +44,7 @@ use xcr_stark::pool::{Note, NoteTree, SpendingKey, create_note};
 use xcr_stark::pool_air::SpendInput;
 use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx, note_from_bytes};
 use xcr_storage::pq_nullifier_key;
-use xcr_types::PocketState;
+use xcr_types::AccountState;
 
 pub(super) const FEE: u64 = 10;
 
@@ -61,12 +61,12 @@ pub(super) fn chain() -> ChainDomain {
     crate::test_chain()
 }
 
-/// A node's ledger with one Pocket of 100 XCR, two pool users and the tree as the node holds it.
+/// A node's ledger with one Account of 100 XCR, two pool users and the tree as the node holds it.
 pub(super) struct PoolWorld {
     pub(super) dir: PathBuf,
     pub(super) ledger: PersistentLedger,
     pub(super) fees: i64,
-    pub(super) pocket: Keypair,
+    pub(super) account: Keypair,
     pub(super) alice: SpendingKey,
     pub(super) bob: SpendingKey,
     pub(super) tree: NoteTree,
@@ -78,12 +78,12 @@ pub(super) fn world(name: &str) -> PoolWorld {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
-    let pocket = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x71; 32]);
+    let account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x71; 32]);
     ledger
-        .append(WalRecord::UpsertPocket {
-            address: pocket.address(),
-            public_key: pocket.public_key(),
-            state: PocketState::new(
+        .append(WalRecord::UpsertAccount {
+            address: account.address(),
+            public_key: account.public_key(),
+            state: AccountState::new(
                 Amount::from_credits(100).unwrap(),
                 Amount::from_credits(100).unwrap(),
             ),
@@ -93,7 +93,7 @@ pub(super) fn world(name: &str) -> PoolWorld {
         dir,
         ledger,
         fees: 0,
-        pocket,
+        account,
         alice: SpendingKey::from_seed(&[0x72; 32]),
         bob: SpendingKey::from_seed(&[0x73; 32]),
         tree: NoteTree::new(),
@@ -101,15 +101,15 @@ pub(super) fn world(name: &str) -> PoolWorld {
     }
 }
 
-/// Alice shields `amount` from the Pocket (a contract operation: it takes no nullifier) and the
+/// Alice shields `amount` from the Account (a contract operation: it takes no nullifier) and the
 /// seal records the tree's root as an anchor. Returns her note's position.
 pub(super) fn shield(w: &mut PoolWorld, amount: u64, seed: u8) -> u32 {
     let c = chain();
     let out = create_note(&w.alice.address(), amount - FEE, b"", &[seed; 32]).unwrap();
     let deposit = Deposit {
-        from: w.pocket.address(),
+        from: w.account.address(),
         amount,
-        public_key: w.pocket.public_key(),
+        public_key: w.account.public_key(),
         signature: Vec::new(),
     };
     let mut tx = build_pool_tx(
@@ -124,7 +124,7 @@ pub(super) fn shield(w: &mut PoolWorld, amount: u64, seed: u8) -> u32 {
     )
     .unwrap();
     let sig = w
-        .pocket
+        .account
         .sign_publishing_key_bundle(tx.tx_id(&c).as_bytes())
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();

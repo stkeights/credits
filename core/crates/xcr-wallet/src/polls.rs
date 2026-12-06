@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, PollWireRecord};
 use xcr_sdk::{sign_poll_create, sign_poll_delegate, sign_poll_vote};
@@ -55,7 +55,7 @@ pub fn cli_create_poll(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let (actor, actor_pubkey, tx_id, sig65) = sign_poll_create(
+    let (actor, actor_pubkey, tx_id, signature_bytes) = sign_poll_create(
         &crate::cli_chain(),
         &seed,
         title,
@@ -79,7 +79,7 @@ pub fn cli_create_poll(
             deadline_unix,
             choice: 0,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -92,8 +92,8 @@ pub fn cli_poll_delegate(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let delegate = cli_resolve_pocket_address(delegate_str, node_addr)?;
-    let (actor, actor_pubkey, tx_id, sig65) =
+    let delegate = cli_resolve_account_address(delegate_str, node_addr)?;
+    let (actor, actor_pubkey, tx_id, signature_bytes) =
         sign_poll_delegate(&crate::cli_chain(), &seed, &delegate, salt);
     rpc_call(
         node_addr,
@@ -109,7 +109,7 @@ pub fn cli_poll_delegate(
             deadline_unix: 0,
             choice: 0,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -136,7 +136,7 @@ pub fn cli_poll_vote(
             ));
         }
     };
-    let (actor, actor_pubkey, tx_id, sig65) =
+    let (actor, actor_pubkey, tx_id, signature_bytes) =
         sign_poll_vote(&crate::cli_chain(), &seed, &poll_id, choice)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     rpc_call(
@@ -153,7 +153,7 @@ pub fn cli_poll_vote(
             deadline_unix: 0,
             choice,
             salt: [0u8; 16],
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

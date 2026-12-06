@@ -2,7 +2,7 @@
 
 # Credits (`XCR`) testing specification
 
-**Applies to:** `core-0.5.5` (December 2026) · **Status:** agreed design, being built · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
+**Applies to:** `core-0.5.8` (December 2026) · **Status:** active across all five layers · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
 
 This specification sets out how Credits proves that its code does what its documents say. It exists because a review in December 2026 found documented protections that were written and unit-tested but never called by the running node. The aim is that no document can promise something that a test does not prove, and that every safeguard is tested in the running network, not only in isolation.
 
@@ -46,7 +46,7 @@ The framework has five layers. Each change to the code or the documents must kee
 ## 4. Attack tests: every known weakness
 
 1. Each known weakness, and each weakness found later, becomes a test that attempts the attack against the real node and must fail. Examples:
-   - farming free transfers by hopping one coin through new Pockets;
+   - farming free transfers by hopping one coin through new Accounts;
    - catch-up sync that adopts a ledger without a seal certificate;
    - spoofed handshakes that force expensive key exchanges;
    - forged or colluding forwarding receipts, and deliberately slowing the network to raise forwarding pay;
@@ -67,11 +67,11 @@ The framework has five layers. Each change to the code or the documents must kee
 
 `xcr-crypto` implements its primitives from scratch, so besides the five layers it is checked three ways. None of them is a proof; the independent cryptography audit ([SECURITY.md](SECURITY.md) §4) is still needed.
 
-1. **Official test vectors, inside `cargo test`:** the full NIST CAVP SHA-3/SHAKE suite, every NIST ACVP ML-KEM (FIPS 203) and ML-DSA (FIPS 204) key-generation, signing, verification, encapsulation and decapsulation vector (`crates/xcr-crypto/tests/fips20{2,3,4}_nist_vectors.rs`, files unmodified in `tests/vectors/` with their provenance), the RFC vectors for SHA-256, X25519, ChaCha20-Poly1305, BLAKE2b and Argon2id, and the C2SP Wycheproof vectors for ML-KEM-768, ML-DSA-65 verification, X25519 and ChaCha20-Poly1305 (`crates/xcr-crypto/tests/wycheproof_vectors.rs`; Apache-2.0, files unmodified in `tests/vectors/wycheproof/` with the upstream licence, and their SHA-256 digests checked before use). Wycheproof's cases are built to catch known implementation mistakes: wrong-length, non-canonical and unreduced keys, malleated ciphertexts, bit-flipped signatures, malformed hint encodings, norm-bound violations, over-long contexts and low-order X25519 points. Every case must give its expected result, and for the invalid ML-KEM keys and low-order X25519 keys the stealth-address sender must refuse to pay too. Wycheproof's Ed25519 set is not run because `xcr-crypto` has no RFC 8032 Ed25519 (its Curve25519 signatures are Credits' own Schnorr construction).
+1. **Official test vectors, inside `cargo test`:** the full NIST CAVP SHA-3/SHAKE suite, every NIST ACVP ML-KEM (FIPS 203) and ML-DSA (FIPS 204) key-generation, signing, verification, encapsulation and decapsulation vector (`crates/crypto/xcr-crypto/tests/fips20{2,3,4}_nist_vectors.rs` in `xcr-immutable`, files unmodified in `tests/vectors/` with their provenance), the RFC vectors for SHA-256, X25519, ChaCha20-Poly1305, BLAKE2b and Argon2id, and the C2SP Wycheproof vectors for ML-KEM-768, ML-DSA-65 verification, X25519 and ChaCha20-Poly1305 (`crates/crypto/xcr-crypto/tests/wycheproof_vectors.rs` in `xcr-immutable`; Apache-2.0, files unmodified in `tests/vectors/wycheproof/` with the upstream licence, and their SHA-256 digests checked before use). Wycheproof's cases are built to catch known implementation mistakes: wrong-length, non-canonical and unreduced keys, malleated ciphertexts, bit-flipped signatures, malformed hint encodings, norm-bound violations, over-long contexts and low-order X25519 points. Every case must give its expected result, and for the invalid ML-KEM keys and low-order X25519 keys the stealth-address sender must refuse to pay too. Wycheproof's Ed25519 set is not run because `xcr-crypto` has no RFC 8032 Ed25519 (its Curve25519 signatures are Credits' own Schnorr construction).
 2. **Differential tests against independent implementations** (`tools/differential`, CI job `differential`): random inputs go to `xcr-crypto` and to RustCrypto `ml-kem`, `ml-dsa`, `sha2`, `sha3`, `shake`, `blake2`, `chacha20poly1305`, `argon2` and to `curve25519-dalek` / `x25519-dalek`, and every output byte and every accept/reject decision must agree (ML-KEM and ML-DSA at all three parameter sets, including implicit rejection and tampered signatures; scalar and point arithmetic; point decoding, where `xcr-crypto` must also refuse the non-canonical encodings dalek accepts). The NIST ACVP key-generation vectors and the Wycheproof ML-KEM-768 encapsulation, ML-DSA-65 verification and X25519 vectors go through both implementations too, and both must give the expected result. The tool is its own Cargo workspace with its own `Cargo.lock`, so those crates never enter `xcr-core`'s build, which stays free of third-party crates.
 3. **Statistical constant-time tests** (`crates/xcr-bench-fuzz/src/bin/ct_timing.rs`, CI job `constant-time`): a dependency-free test in the style of dudect. Each target times an operation on a fixed secret and on fresh random ones, interleaved at random, and Welch's t-test compares the two; it covers tag comparison, ChaCha20-Poly1305 tag checks, X25519, Edwards fixed- and variable-base multiplication, Schnorr signing, ML-KEM-768 decapsulation (valid against rejected ciphertexts, fixed against random message, fixed against random secret key, prepared keys) and ML-DSA-65 signing. A target fails above |t| = 10 in two runs one after the other, a conservative threshold because shared CI machines are noisy. It shows that no timing difference was measured on that machine and compiler, not that the code is constant-time everywhere; key generation is not measured because FIPS 203 and FIPS 204 allow its rejection sampling to vary. It found one real leak, now fixed: LLVM's x86 cmov converter had turned ML-KEM's masked conditional subtraction into data-dependent branches inside the NTT, so decapsulation time depended on the decrypted message.
 
-**Frozen key derivation.** Golden vectors pin what one public test recovery phrase gives, so a change to any derivation fails CI ([UPGRADES.md](UPGRADES.md) §8, CLAIM-REL-07): `crates/xcr-wallet/tests/frozen_seed_derivation.rs` here, and `crates/xcr-multichain/tests/frozen_seed_derivation.rs` in `xcr-ui`. The apps offer Bitcoin. Those vectors also pin Litecoin, Ethereum, Base, Arbitrum, Solana and XRPL, so a later review can turn one on without changing an address.
+**Frozen key derivation.** Golden vectors pin what one public test recovery phrase gives, so a change to any derivation fails CI ([UPGRADES.md](UPGRADES.md) §8, CLAIM-REL-07): `crates/xcr-wallet/tests/frozen_seed_derivation.rs` here, and `crates/xcr-multichain/tests/frozen_seed_derivation.rs` in `xcr-ui`. The shipping apps offer Bitcoin and Litecoin. Those vectors also pin Ethereum, Base, Arbitrum, Solana and XRPL, so a later review can turn one on without changing an address.
 
 A Valgrind-based check (ctgrind / TIMECOP, marking secrets as undefined memory) is not used: it needs Valgrind client requests, which `xcr-crypto` cannot make without `unsafe` code or a third-party crate.
 
@@ -91,9 +91,9 @@ A Valgrind-based check (ctgrind / TIMECOP, marking secrets as undefined memory) 
 
 A launch-readiness report lists every claim in the ledger with its status and the result of its tests. Mainnet ships only when every claim marked as required for launch is active and proven, and every launch-blocking attack test passes.
 
-## Order of work
+## Ongoing discipline
 
-1. Build the claims ledger and its CI check, and record every current claim with its true status.
-2. Build the wiring-test and network-test harnesses.
+1. Keep the claims ledger (`crates/xcr-claims`, [CLAIMS.md](CLAIMS.md)) and its CI check in lockstep with every documentation and code change.
+2. Exercise every active consensus and node safeguard through real-node wiring and `xcr-testnet` harnesses.
 3. Make each code change test-first: write the failing claim test, then the code, then promote the claim.
-4. Add the attack tests and simulations alongside the changes they cover.
+4. Keep attack tests (`crates/xcr-testnet/tests/attacks.rs`) and 1,000-year simulations (`crates/xcr-sim`) passing alongside the changes they cover.

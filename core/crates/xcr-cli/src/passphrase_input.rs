@@ -155,6 +155,59 @@ impl PassphraseInput {
             Arc::new(move |p: &Path| input.next(&format!("Passphrase for {}: ", p.display())));
         WalletFile::asking(path, prompt)
     }
+
+    /// Resolves a secret CLI flag value (`--preimage`, `--shares-list`, `--cards`, `--duress-pin`,
+    /// `--viewing-key`, `--executor-key`, `--session-key`, `--voucher`, `--check`, `--code`, etc.)
+    /// so passing `"-"` reads one line from standard input instead of exposing secrets in `argv`.
+    pub(crate) fn resolve_secret_arg(&self, flag: &str, value: &str) -> io::Result<String> {
+        if value != "-" {
+            return Ok(value.to_owned());
+        }
+        match self {
+            Self::Stdin(lines) => {
+                let next = lines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{flag} -: no line left on standard input"),
+                        )
+                    })?;
+                let trimmed = next.as_str().trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{flag} -: standard input line is empty"),
+                    ));
+                }
+                Ok(trimmed)
+            }
+            Self::Terminal => {
+                let mut line = String::new();
+                io::stdin().lock().read_line(&mut line)?;
+                let wrapped = ZeroizingPassphrase::new(line);
+                let trimmed = wrapped.as_str().trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{flag} -: standard input is empty"),
+                    ));
+                }
+                Ok(trimmed)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_lines_for_test(lines: &[&str]) -> Self {
+        let q = lines
+            .iter()
+            .map(|s| ZeroizingPassphrase::new((*s).to_owned()))
+            .collect();
+        Self::Stdin(Arc::new(Mutex::new(q)))
+    }
 }
 
 fn terminal_prompt() -> PassphrasePrompt {
@@ -234,4 +287,29 @@ fn read_hidden(label: &str) -> io::Result<ZeroizingPassphrase> {
     let text = String::from_utf8(core::mem::take(&mut bytes))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "passphrase is not UTF-8"))?;
     Ok(ZeroizingPassphrase::new(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_secret_arg_reads_dash_from_stdin_queue_and_passes_literals() {
+        let input =
+            PassphraseInput::from_lines_for_test(&["wallet-pass", "  deadbeef01  ", "9876"]);
+        let _wallet = input.wallet(PathBuf::from("test.wallet")).unwrap();
+        assert_eq!(
+            input.resolve_secret_arg("--preimage", "literal").unwrap(),
+            "literal"
+        );
+        assert_eq!(
+            input.resolve_secret_arg("--preimage", "-").unwrap(),
+            "deadbeef01"
+        );
+        assert_eq!(
+            input.resolve_secret_arg("--duress-pin", "-").unwrap(),
+            "9876"
+        );
+        assert!(input.resolve_secret_arg("--shares-list", "-").is_err());
+    }
 }

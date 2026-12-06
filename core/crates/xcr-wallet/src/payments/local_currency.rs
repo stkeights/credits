@@ -134,7 +134,7 @@ pub(super) fn pay_local_currency(
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
     let inv = read_local_invoice(link)?;
-    let recipient = cli_resolve_pocket_address(&inv.recipient, ctx.node).map_err(|_| {
+    let recipient = cli_resolve_account_address(&inv.recipient, ctx.node).map_err(|_| {
         format!(
             "Couldn't find `{}` on the network. A local-currency invoice is paid to a public address or an @handle.",
             inv.recipient
@@ -149,7 +149,7 @@ pub(super) fn pay_local_currency(
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let salt = xcr_sdk::random_salt16("XCR.WALLET.LOCAL_CURRENCY.V1");
     let feed_id = inv.feed_id();
-    let (payer, payer_pubkey, tx_id, sig65) = xcr_sdk::sign_local_currency_payment(
+    let (payer, payer_pubkey, tx_id, signature_bytes) = xcr_sdk::sign_local_currency_payment(
         &crate::cli_chain(),
         &seed,
         &recipient,
@@ -172,7 +172,7 @@ pub(super) fn pay_local_currency(
             max_xcr_spend: max_xcr,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         RPC_TIMEOUT,
     );

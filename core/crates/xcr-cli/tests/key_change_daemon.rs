@@ -107,15 +107,15 @@ fn spawn_daemon(data_dir: &Path) -> DaemonGuard {
 }
 
 /// `(balance, nonce, key record)`.
-fn pocket(addr: Address, node: SocketAddr) -> (u64, u64, bool) {
+fn account_status(addr: Address, node: SocketAddr) -> (u64, u64, bool) {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
         Duration::from_secs(8),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             nonce,
@@ -172,7 +172,7 @@ fn the_wallet_builds_a_key_change_and_a_devnet_node_refuses_it_until_switched_on
     };
     let (old_w, account) = wallet("old");
     let (new_w, _) = wallet("new");
-    let before = pocket(account, node);
+    let before = account_status(account, node);
 
     let new_arg = new_w.to_string_lossy().into_owned();
     for args in [
@@ -189,7 +189,7 @@ fn the_wallet_builds_a_key_change_and_a_devnet_node_refuses_it_until_switched_on
             "xcr-cli {args:?}: {stderr}"
         );
     }
-    assert_eq!(pocket(account, node), before);
+    assert_eq!(account_status(account, node), before);
 
     let (ok, stdout, stderr) = try_cli(&old_w, node, &["key-record"]);
     assert!(ok, "{stderr}");

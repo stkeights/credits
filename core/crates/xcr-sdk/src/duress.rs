@@ -270,16 +270,18 @@ fn seal_legacy_slot(
     } else {
         derive_passphrase_kek(passphrase, &salt16)
     };
-    let ks = keystream(&kek, salt, nonce);
+    let mut ks = keystream(&kek, salt, nonce);
     let mut ct = [0u8; 32];
     for i in 0..32 {
         ct[i] = seed[i] ^ ks[i];
     }
+    xcr_secrets::wipe_bytes(&mut ks);
     let check = check_value(magic, role, &kek, salt, nonce, &ct);
     wipe(&mut kek);
 
     let mut out = [0u8; LEGACY_SLOT_LEN];
     out[..24].copy_from_slice(&salt_nonce);
+    xcr_secrets::wipe_bytes(&mut salt_nonce);
     out[24..56].copy_from_slice(&ct);
     out[56..72].copy_from_slice(&check[..16]);
     Ok(out)
@@ -329,12 +331,15 @@ fn open_legacy_slot(
         }
     }
     let out = found.map(|role| {
-        let ks = keystream(&kek, &salt16, nonce);
+        let mut ks = keystream(&kek, &salt16, nonce);
         let mut seed = [0u8; 32];
         for i in 0..32 {
             seed[i] = ct[i] ^ ks[i];
         }
-        (ZeroizingSeed::new(seed), role)
+        wipe(&mut ks);
+        let z = ZeroizingSeed::new(seed);
+        wipe(&mut seed);
+        (z, role)
     });
     wipe(&mut kek);
     out

@@ -230,7 +230,7 @@ fn a_certificate_replayed_on_another_network_or_genesis_proves_nothing() {
     );
 }
 
-/// A deposit into the pool takes money from a Pocket and stays a contract operation, where the
+/// A deposit into the pool takes money from an Account and stays a contract operation, where the
 /// deposit gate applies. Nothing on the fast path takes one: not the vote, not the node that
 /// coordinates it, and not a seal's list, even one naming a forged entry.
 /// Proves CLAIM-PRIV-11.
@@ -251,9 +251,9 @@ fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
         &[out],
         FEE,
         Some(Deposit {
-            from: w.pocket.address(),
+            from: w.account.address(),
             amount: 4_000,
-            public_key: w.pocket.public_key(),
+            public_key: w.account.public_key(),
             signature: Vec::new(),
         }),
         None,
@@ -261,7 +261,7 @@ fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
     )
     .unwrap();
     let sig = w
-        .pocket
+        .account
         .sign_publishing_key_bundle(tx.tx_id(&c).as_bytes())
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
@@ -271,7 +271,7 @@ fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
     assert!(PoolSpend::decode(&c, &tx.to_bytes()).is_none());
 
     // Refused: a forged entry (built without `decode`) is refused at the vote and at the seal,
-    // and the Pocket and the pool are untouched.
+    // and the Account and the pool are untouched.
     let forged = PoolSpend {
         id: tx.tx_id(&c),
         bytes: tx.to_bytes(),
@@ -280,14 +280,17 @@ fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
     };
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
     assert!(check_spend(&c, &forged, &w.ledger, FEE, &anchors, true).is_err());
-    let pocket = w.ledger.pockets[&w.pocket.address()].state.balance;
+    let account = w.ledger.accounts[&w.account.address()].state.balance;
     let pool = w.ledger.pq_pool_balance;
     let outcomes = apply(&mut w, &list_of(&[&forged]), &[&forged]);
     assert_eq!(
         state_of(&outcomes, &forged.id),
         Some(xcr_net_link::POOL_SPEND_REFUSED)
     );
-    assert_eq!(w.ledger.pockets[&w.pocket.address()].state.balance, pocket);
+    assert_eq!(
+        w.ledger.accounts[&w.account.address()].state.balance,
+        account
+    );
     assert_eq!(w.ledger.pq_pool_balance, pool);
 
     // Allowed: an ordinary spend from the same pool is still taken.

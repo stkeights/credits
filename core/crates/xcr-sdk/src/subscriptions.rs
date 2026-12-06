@@ -38,7 +38,7 @@
 //! smart-contract custody risk:
 //! - Users authorize a local `SubscriptionMandate` (`merchant`, `recipient`, `amount_per_cycle`,
 //!   `interval_secs`, optional `max_cycles`), stored AEAD-encrypted in `<wallet>.subs`.
-//! - Merchants have **zero pull access** to the user's `Pocket` or `Vault`.
+//! - Merchants have **zero pull access** to the user's `Account` or `Vault`.
 //! - Cancelling is an **instant 1-click local state toggle** (`cancel(id)`), immediately stopping
 //!   all future cycles without asking the merchant's permission.
 
@@ -86,16 +86,11 @@ impl SubscriptionBook {
     }
 
     pub fn save(&self, path: &Path, master_seed: &[u8; 32]) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1);
-        xcr_durable_fs::replace_file_durably(path, &self.encrypt_bytes(master_seed, nonce))
+        xcr_secrets::write_owner_only_file(path, &self.encrypt_bytes(master_seed, nonce))
     }
 
     pub fn add_mandate(

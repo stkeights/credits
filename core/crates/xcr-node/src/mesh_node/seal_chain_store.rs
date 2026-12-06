@@ -357,34 +357,29 @@ impl SealChainStore {
         self.handovers.get(&epoch.0)
     }
 
-    /// The latest checkpoint seal up to which every checkpoint has its handover, so a chain can
-    /// reach it from Epoch 0 one checkpoint at a time (Epoch 0 when none has one), no later
-    /// than `epoch`.
-    fn handed_over_up_to(&self, epoch: u64) -> u64 {
-        let interval = self.interval();
-        let mut covered = 0;
-        while covered + interval <= epoch && self.handovers.contains_key(&(covered + interval)) {
-            covered += interval;
-        }
-        covered
-    }
-
-    /// The chain a joiner needs to check a snapshot taken right after the seal of `at`: Epoch
-    /// 0's seal, the checkpoint seals as far as they are handed over (each by its handover),
-    /// and every seal after the last of them through the seal after `at`, whose certificate
-    /// attests the snapshot. `None` if a seal it needs is not kept.
+    /// The chain a joiner needs to check a snapshot taken right after the seal of `at`
+    /// (`docs/SELF_REGULATION.md` §2.2 `SR-04`): Epoch 0's seal, segmented checkpoint skip links
+    /// (`SealProof::Handover`) across every checkpoint interval `[c, c + interval]` that holds a
+    /// handover, individual `Certified` seals across any un-handed-over gap interval, and every
+    /// seal after the last checkpoint through `at + 1`. `None` if a seal it needs is not kept.
     pub(super) fn chain_for(&self, at: EpochId) -> Option<Vec<SealLink>> {
-        let covered = self.handed_over_up_to(at.0);
         let interval = self.interval();
         let mut out = vec![self.links.get(&0)?.clone()];
-        let mut checkpoint = interval;
-        while checkpoint <= covered {
-            let mut link = self.links.get(&checkpoint)?.clone();
-            link.proof = SealProof::Handover(self.handovers.get(&checkpoint)?.clone());
-            out.push(link);
-            checkpoint += interval;
+        let mut cur = 0u64;
+        while cur + interval <= at.0 {
+            let next_cp = cur + interval;
+            if let Some(handover) = self.handovers.get(&next_cp) {
+                let mut link = self.links.get(&next_cp)?.clone();
+                link.proof = SealProof::Handover(handover.clone());
+                out.push(link);
+            } else {
+                for epoch in cur + 1..=next_cp {
+                    out.push(self.links.get(&epoch)?.clone());
+                }
+            }
+            cur = next_cp;
         }
-        for epoch in covered + 1..=at.0 + 1 {
+        for epoch in cur + 1..=at.0 + 1 {
             out.push(self.links.get(&epoch)?.clone());
         }
         Some(out)
@@ -468,17 +463,32 @@ impl SealChainStore {
         Ok(true)
     }
 
-    /// The earliest checkpoint seal this node holds without a handover, with the seal of the
-    /// checkpoint before it (the one whose committee signs the handover). Until it has one, the
-    /// node keeps every seal after it.
-    pub(super) fn checkpoint_awaiting_handover(&self) -> Option<(&SealLink, &SealLink)> {
+    /// All checkpoint intervals `(from, to)` currently awaiting a handover, newest first, so an
+    /// older permanently un-handed-over day never blocks live daily handovers (`SR-04`).
+    pub(super) fn checkpoints_awaiting_handover(&self) -> Vec<(&SealLink, &SealLink)> {
         let interval = self.interval();
-        let (_, to) = self.links.iter().find(|(epoch, _)| {
-            **epoch > 0
-                && is_checkpoint(self.network, EpochId(**epoch))
-                && !self.handovers.contains_key(epoch)
-        })?;
-        Some((self.links.get(&(to.header.epoch.0 - interval))?, to))
+        self.links
+            .iter()
+            .rev()
+            .filter_map(|(epoch, to)| {
+                if *epoch == 0
+                    || !is_checkpoint(self.network, EpochId(*epoch))
+                    || self.handovers.contains_key(epoch)
+                {
+                    return None;
+                }
+                let from = self.links.get(&epoch.checked_sub(interval)?)?;
+                Some((from, to))
+            })
+            .collect()
+    }
+
+    /// The latest checkpoint seal this node holds without a handover, with the seal of the
+    /// checkpoint before it (the one whose committee signs the handover).
+    #[cfg(test)]
+    #[cfg(test)]
+    pub(super) fn checkpoint_awaiting_handover(&self) -> Option<(&SealLink, &SealLink)> {
+        self.checkpoints_awaiting_handover().into_iter().next()
     }
 
     fn append_record(&self, record: &[u8]) -> io::Result<()> {
@@ -496,26 +506,37 @@ impl SealChainStore {
         xcr_durable_fs::sync_parent_dir(&self.path)
     }
 
-    /// Drops the seals no joiner needs any more (see the module documentation), and the key
-    /// bundles only they named, and rewrites the file if anything went.
+    /// Drops interior seals of every handed-over checkpoint segment `[c, c + interval]` at least
+    /// `RECENT_SEALS_KEPT` behind `last` (`SR-04` segmented pruning), even if an earlier gap
+    /// interval lacked a handover.
     fn prune(&mut self) {
         let Some(last) = self.last().map(|l| l.header.epoch.0) else {
             return;
         };
-        let floor = self.handed_over_up_to(last.saturating_sub(RECENT_SEALS_KEPT));
+        let prunable_limit = last.saturating_sub(RECENT_SEALS_KEPT);
+        let interval = self.interval();
         let network = self.network;
+        let handovers = &self.handovers;
         let before = self.links.len();
-        self.links
-            .retain(|&epoch, _| epoch >= floor || is_checkpoint(network, EpochId(epoch)));
+        self.links.retain(|&epoch, _| {
+            if epoch == 0 || is_checkpoint(network, EpochId(epoch)) || epoch > prunable_limit {
+                return true;
+            }
+            let next_cp = (epoch / interval) * interval + interval;
+            !(next_cp <= prunable_limit && handovers.contains_key(&next_cp))
+        });
         // A handed-over checkpoint travels with its handover; its own certificate is not needed.
+        let mut proof_upgraded = false;
         for (epoch, handover) in &self.handovers {
-            if let Some(link) = self.links.get_mut(epoch)
-                && *epoch <= floor
+            if *epoch <= prunable_limit
+                && let Some(link) = self.links.get_mut(epoch)
+                && !matches!(link.proof, SealProof::Handover(_))
             {
                 link.proof = SealProof::Handover(handover.clone());
+                proof_upgraded = true;
             }
         }
-        if self.links.len() == before {
+        if self.links.len() == before && !proof_upgraded {
             return;
         }
         let named: BTreeSet<Address> = self

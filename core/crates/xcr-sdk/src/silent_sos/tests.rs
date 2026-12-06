@@ -33,13 +33,13 @@
 // ============================================================================================== //
 
 use super::*;
-use crate::wallet_keys::{pocket_keypair, stealth_keypair};
+use crate::wallet_keys::{account_keypair, stealth_keypair};
 use xcr_crypto::{open_stealth_memo, seal_stealth_memo};
 
 const NOW: u64 = 1_800_000_000;
 
 fn pack_for(owner_seed: &[u8; 32], key: [u8; 32], first: u64, count: u16) -> GuardianPack {
-    let mut kp = pocket_keypair(owner_seed);
+    let mut kp = account_keypair(owner_seed);
     let mut n = 0u8;
     GuardianPack::create(
         &crate::TEST_CHAIN,
@@ -58,7 +58,7 @@ fn pack_for(owner_seed: &[u8; 32], key: [u8; 32], first: u64, count: u16) -> Gua
 }
 
 fn msg(owner_seed: &[u8; 32], reason: SosReason, id: u64, time: u64, nonce: u8) -> SosMessage {
-    let owner = pocket_keypair(owner_seed).address();
+    let owner = account_keypair(owner_seed).address();
     SosMessage::new(reason, &owner, id, time, [nonce; 8])
 }
 
@@ -116,7 +116,7 @@ fn a_changed_or_ordinary_note_is_not_an_sos() {
 
 #[test]
 fn tickets_are_the_owners_own_cancellations_and_nothing_else() {
-    let mut owner = pocket_keypair(&[1; 32]);
+    let mut owner = account_keypair(&[1; 32]);
     let pk = owner.public_key();
     let t = CancelTicket::sign(&crate::TEST_CHAIN, &mut owner, 4, [5; 16]);
     assert!(t.verify(&crate::TEST_CHAIN, &pk));
@@ -131,7 +131,7 @@ fn tickets_are_the_owners_own_cancellations_and_nothing_else() {
     let mut other_salt = t.clone();
     other_salt.salt = [6; 16];
     assert!(!other_salt.verify(&crate::TEST_CHAIN, &pk));
-    assert!(!t.verify(&crate::TEST_CHAIN, &pocket_keypair(&[2; 32]).public_key()));
+    assert!(!t.verify(&crate::TEST_CHAIN, &account_keypair(&[2; 32]).public_key()));
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn pack_opens_only_for_its_guardian_and_only_if_the_owner_signed_it() {
     let guardian = stealth_keypair(&[3; 32]);
     let stranger = stealth_keypair(&[4; 32]);
     let pack = pack_for(&[1; 32], [7; 32], 1, 3);
-    assert_eq!(pack.owner(), pocket_keypair(&[1; 32]).address());
+    assert_eq!(pack.owner(), account_keypair(&[1; 32]).address());
     assert_eq!(
         pack.tickets
             .iter()
@@ -168,14 +168,14 @@ fn pack_opens_only_for_its_guardian_and_only_if_the_owner_signed_it() {
 
     // A pack that names one vault but carries another key's signatures is refused.
     let mut forged = pack_for(&[2; 32], [7; 32], 1, 3);
-    forged.owner_pubkey = pocket_keypair(&[1; 32]).public_key();
+    forged.owner_pubkey = account_keypair(&[1; 32]).public_key();
     let code = forged.seal(&guardian.meta_address(), [9; 32]).unwrap();
     assert_eq!(
         GuardianPack::open(&crate::TEST_CHAIN, &code, &guardian),
         Err(SosError::BadSignature)
     );
 
-    let mut kp = pocket_keypair(&[1; 32]);
+    let mut kp = account_keypair(&[1; 32]);
     for (first, count) in [(1, 0), (1, MAX_SOS_TICKETS + 1), (0, 1)] {
         assert_eq!(
             GuardianPack::create(
@@ -214,8 +214,8 @@ fn courier_is_its_own_account() {
     assert_eq!(courier, sos_courier_seed(&decoy));
     assert_ne!(courier, sos_courier_seed(&[8u8; 32]));
     assert_ne!(
-        pocket_keypair(&courier).address(),
-        pocket_keypair(&decoy).address()
+        account_keypair(&courier).address(),
+        account_keypair(&decoy).address()
     );
 }
 
@@ -410,7 +410,7 @@ fn a_refused_note_is_reported_once_and_the_memory_of_them_is_bounded() {
     for i in 0..(MAX_JUDGED_NOTES as u64 + 10) {
         let m = SosMessage::new(
             SosReason::Drill,
-            &pocket_keypair(&[1; 32]).address(),
+            &account_keypair(&[1; 32]).address(),
             0,
             NOW,
             i.to_le_bytes(),
@@ -455,7 +455,7 @@ fn guardian_book_keeps_wards_apart_and_round_trips() {
     book.add_ward(pack_for(&[2; 32], [8; 32], 6, 2), Some("Robin"), NOW + 1)
         .unwrap();
     assert_eq!(book.wards.len(), 2);
-    let robin = pocket_keypair(&[2; 32]).address();
+    let robin = account_keypair(&[2; 32]).address();
     assert!(book.ward(&robin).unwrap().ticket_for(5).is_none());
     assert!(book.ward(&robin).unwrap().ticket_for(7).is_some());
 
@@ -488,7 +488,7 @@ fn guardian_book_keeps_wards_apart_and_round_trips() {
 fn old_alerts_are_dropped_but_never_fresh_ones() {
     let key = [7u8; 32];
     let mut book = book_guarding(&[1; 32], key);
-    let owner = pocket_keypair(&[1; 32]).address();
+    let owner = account_keypair(&[1; 32]).address();
     let total = MAX_OLD_ALERTS as u64 + 40;
     for i in 0..total {
         let m = SosMessage::new(SosReason::Drill, &owner, 0, NOW + i, i.to_le_bytes());

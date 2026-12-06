@@ -36,18 +36,18 @@
 
 use super::*;
 
-pub(super) fn pocket_balance(address: &Address, node: SocketAddr) -> Result<Amount, String> {
+pub(super) fn account_balance(address: &Address, node: SocketAddr) -> Result<Amount, String> {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: *address },
+        &NodeRpcRequest::GetAccount { address: *address },
         RPC_TIMEOUT,
     ) {
-        Ok(NodeRpcResponse::PocketInfo {
+        Ok(NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
         }) => Ok(balance),
-        Ok(NodeRpcResponse::PocketInfo { found: false, .. }) => Ok(Amount::ZERO),
+        Ok(NodeRpcResponse::AccountInfo { found: false, .. }) => Ok(Amount::ZERO),
         Ok(other) => Err(format!("unexpected reply {other:?}")),
         Err(e) => Err(net_err(&e)),
     }
@@ -83,8 +83,8 @@ pub fn build_reserves(
     .map_err(|e| e.to_string())?;
     let mut funded = Vec::with_capacity(wallets.len());
     for seed in wallets {
-        let addr = xcr_sdk::pocket_keypair(seed).address();
-        funded.push((*seed, pocket_balance(&addr, node)?));
+        let addr = xcr_sdk::account_keypair(seed).address();
+        funded.push((*seed, account_balance(&addr, node)?));
     }
     let report = ReservesReport::build(
         &crate::cli_chain(),
@@ -133,7 +133,7 @@ pub fn load_reserves_report(source: &str) -> Result<ReservesReport, String> {
     ReservesReport::from_text(&text).map_err(|e| e.to_string())
 }
 
-/// Checks a report, reading the pockets' balances from `node`, and with `entry` (an
+/// Checks a report, reading the accounts' balances from `node`, and with `entry` (an
 /// `xcrreserve1_` code) that this customer's balance is in it.
 ///
 /// An entry is only ever checked against what the customer says about themselves:
@@ -177,7 +177,7 @@ pub fn check_reserves(
         message,
     };
     let summary = match verify_reserves(&crate::cli_chain(), &report, &mut |a| {
-        pocket_balance(a, node)
+        account_balance(a, node)
     }) {
         Ok(s) => s,
         Err(e) => return Ok(fail(e.to_string())),

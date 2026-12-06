@@ -72,9 +72,9 @@ pub(super) fn prepare_presigned(
     if amount.is_zero() {
         return Err("Enter an amount.".into());
     }
-    let sender = cli_resolve_pocket_address(from, ctx.node)
+    let sender = cli_resolve_account_address(from, ctx.node)
         .map_err(|_| format!("Couldn't find `{}` on the network.", from.trim()))?;
-    let recipient = cli_resolve_pocket_address(to, ctx.node).map_err(|_| {
+    let recipient = cli_resolve_account_address(to, ctx.node).map_err(|_| {
         format!(
             "Couldn't find `{}` on the network. A pre-signed transfer goes to a public address (address:…) or an @handle.",
             to.trim()
@@ -113,7 +113,7 @@ pub fn read_presigned_any(code: &str) -> Result<PresignedTransfer, String> {
 pub(super) fn cancel_presigned(ctx: &PaymentsCtx<'_>, code: &str) -> Result<String, String> {
     let seed = need_seed(ctx)?;
     let t = read_presigned_any(code)?;
-    let (me, pk, tx_id, sig65) = xcr_sdk::sign_parallel_lane_pay(
+    let (me, pk, tx_id, signature_bytes) = xcr_sdk::sign_parallel_lane_pay(
         &crate::cli_chain(),
         &seed,
         &t.sender,
@@ -137,7 +137,7 @@ pub(super) fn cancel_presigned(ctx: &PaymentsCtx<'_>, code: &str) -> Result<Stri
             lane_seq: t.lane_seq,
             amount: Amount::from_bits(1),
             fee: t.fee,
-            sig65,
+            signature_bytes,
         },
         RPC_TIMEOUT,
     );
@@ -168,7 +168,7 @@ pub(super) fn broadcast_presigned(ctx: &PaymentsCtx<'_>, code: &str) -> Result<S
             lane_seq: t.lane_seq,
             amount: t.amount,
             fee: t.fee,
-            sig65: s.sig.clone(),
+            signature_bytes: s.sig.clone(),
         },
         RPC_TIMEOUT,
     );

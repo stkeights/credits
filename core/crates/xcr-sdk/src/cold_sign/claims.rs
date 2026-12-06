@@ -36,23 +36,23 @@
 //! reply).
 //!
 //! A private payment lands on a one-time address that only the recipient's stealth spend key
-//! can sweep into their Pocket, and that key comes from the seed, which a cold wallet keeps
+//! can sweep into their Account, and that key comes from the seed, which a cold wallet keeps
 //! offline. So claiming crosses the air gap too:
 //!
 //! 1. **Once, on the offline device:** export the wallet's view key ([`view_key_to_uri`],
 //!    `xcrview1_`) to the online device. It finds and reads the wallet's private payments but
 //!    can't claim or spend anything. It does show which payments are yours, so keep it private.
 //! 2. **Online:** scan the network's unclaimed outputs with it and put the ones that are yours
-//!    in a [`ColdClaimRequest`]: each one-time address, its claim witness (`kdf`) and amount,
-//!    and the Pocket to claim into (one QR code for one payment, two for eight).
+//!    in a [`ColdClaimRequest`]: each one-time address, its claim witness (`stealth_tweak`) and amount,
+//!    and the Account to claim into (one QR code for one payment, two for eight).
 //! 3. **Offline:** [`ColdClaimRequest::sign_offline`] refuses a request that claims into any
-//!    Pocket but this wallet's own, or a payment that isn't this wallet's, and otherwise signs
+//!    Account but this wallet's own, or a payment that isn't this wallet's, and otherwise signs
 //!    each claim with the stealth spend key ([`SignedColdClaims`], hybrid signatures of 5,359
 //!    bytes each, shown as QR parts).
 //! 4. **Online:** a [`ColdClaimReplyCollector`] joins the parts, checks every signature the way
 //!    a node does ([`xcr_crypto::verify_stealth_claim`]), and hands back the claims to send.
 //!
-//! A claim moves money only into the Pocket it names, which the offline device checked is its
+//! A claim moves money only into the Account it names, which the offline device checked is its
 //! own, so the amounts the online device reports can't redirect anything: they are shown for
 //! information.
 
@@ -92,7 +92,7 @@ pub fn view_key_from_uri(uri: &str) -> Option<StealthViewKey> {
 pub struct ColdClaim {
     pub one_time_address: Address,
     /// The claim witness the view key found for it.
-    pub kdf: [u8; 32],
+    pub stealth_tweak: [u8; 32],
     /// What the online device's node says the output holds.
     pub amount: Amount,
 }
@@ -102,7 +102,7 @@ const CLAIM_BYTES: usize = 32 + 32 + 8;
 
 /// The online device's request to claim up to [`MAX_COLD_CLAIMS`] private payments into
 /// `claimant` (`xcrclaimreq1_<url-safe base64: claimant (32) ‖ count (1) ‖ count × (one-time
-/// address (32) ‖ kdf (32) ‖ amount (8))>`).
+/// address (32) ‖ stealth_tweak (32) ‖ amount (8))>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColdClaimRequest {
     claimant: Address,
@@ -129,7 +129,7 @@ impl ColdClaimRequest {
         Ok(Self { claimant, claims })
     }
 
-    /// The Pocket the payments go to.
+    /// The Account the payments go to.
     pub const fn claimant(&self) -> Address {
         self.claimant
     }
@@ -152,7 +152,7 @@ impl ColdClaimRequest {
         raw.push(self.claims.len() as u8);
         for c in &self.claims {
             raw.extend_from_slice(c.one_time_address.as_bytes());
-            raw.extend_from_slice(&c.kdf);
+            raw.extend_from_slice(&c.stealth_tweak);
             raw.extend_from_slice(&c.amount.bits().to_le_bytes());
         }
         raw
@@ -191,7 +191,7 @@ impl ColdClaimRequest {
             .iter()
             .map(|c| ColdClaim {
                 one_time_address: Address::from_bytes(c[..32].try_into().unwrap_or_default()),
-                kdf: c[32..64].try_into().unwrap_or_default(),
+                stealth_tweak: c[32..64].try_into().unwrap_or_default(),
                 amount: Amount::from_bits(u64::from_le_bytes(
                     c[64..72].try_into().unwrap_or_default(),
                 )),
@@ -205,12 +205,12 @@ impl ColdClaimRequest {
         split_into_parts(&self.to_uri(), QR_PART_CHARS).unwrap_or_default()
     }
 
-    /// The offline device's check: the payments go into this wallet's own Pocket
-    /// ([`ColdSignError::ClaimToAnotherPocket`]), and each one-time address is this wallet's,
+    /// The offline device's check: the payments go into this wallet's own Account
+    /// ([`ColdSignError::ClaimToAnotherAccount`]), and each one-time address is this wallet's,
     /// made from its own spend key and the witness given ([`ColdSignError::NotYourPayment`]).
     pub fn check(&self, master_seed: &[u8; 32]) -> Result<(), ColdSignError> {
-        if crate::wallet_keys::pocket_keypair(master_seed).address() != self.claimant {
-            return Err(ColdSignError::ClaimToAnotherPocket);
+        if crate::wallet_keys::account_keypair(master_seed).address() != self.claimant {
+            return Err(ColdSignError::ClaimToAnotherAccount);
         }
         let spend_pub = crate::wallet_keys::stealth_view_key(master_seed).spend_pub();
         self.check_spend_pub(&spend_pub)
@@ -220,7 +220,7 @@ impl ColdClaimRequest {
         if self
             .claims
             .iter()
-            .all(|c| one_time_address_for(spend_pub, &c.kdf) == c.one_time_address)
+            .all(|c| one_time_address_for(spend_pub, &c.stealth_tweak) == c.one_time_address)
         {
             Ok(())
         } else {
@@ -432,7 +432,7 @@ impl ColdClaimReplyCollector {
 
     /// Checks a whole reply against the request: it names this request, holds one signature
     /// per payment, and each signature is a valid claim of that payment into the request's
-    /// Pocket by the wallet's spend key.
+    /// Account by the wallet's spend key.
     pub fn verify(
         &self,
         signed: &SignedColdClaims,
@@ -452,7 +452,7 @@ impl ColdClaimReplyCollector {
                     &claim.one_time_address,
                     &self.request.claimant,
                     &self.spend_pub,
-                    &claim.kdf,
+                    &claim.stealth_tweak,
                     signature,
                 ) {
                     Ok(VerifiedColdClaim {

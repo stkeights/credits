@@ -663,3 +663,90 @@ fn an_ipv6_dht_walk_follows_nodes6_to_a_peer() {
     assert_eq!(found, vec![SocketAddr::V6(advertised)]);
     server.join().unwrap();
 }
+
+#[test]
+fn lan_beacon_and_krpc_reject_public_wan_and_special_ip_ranges_node_07_15() {
+    // `NODE-07`: LAN beacon source filter accepts RFC1918/loopback/link-local/ULA and rejects public WAN:
+    for lan_ok in [
+        "127.0.0.1",
+        "10.0.4.12",
+        "172.16.5.9",
+        "192.168.1.44",
+        "169.254.10.20",
+        "::1",
+        "fe80::1234",
+        "fd12:3456::1",
+        "::ffff:192.168.0.5",
+    ] {
+        assert!(
+            super::lan::is_lan_or_loopback_ip(lan_ok.parse().unwrap()),
+            "expected LAN/loopback allowed: {lan_ok}"
+        );
+    }
+    for wan_bad in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "203.0.113.42",
+        "0.0.0.0",
+        "224.0.0.1",
+        "240.0.0.1",
+        "2001:4860:4860::8888",
+        "::ffff:8.8.8.8",
+    ] {
+        assert!(
+            !super::lan::is_lan_or_loopback_ip(wan_bad.parse().unwrap()),
+            "expected WAN/special rejected on LAN beacon: {wan_bad}"
+        );
+    }
+
+    // `NODE-15`: `is_public_ip` and KRPC decoder drop private, multicast, reserved (`0/8`, `240/4`),
+    // 6to4 (`2002::/16`), Teredo (`2001::/32`), NAT64 (`64:ff9b::/96`), and IPv4-mapped IPv6:
+    for special in [
+        "0.12.34.56",
+        "10.1.2.3",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "192.0.0.1",
+        "192.88.99.1",
+        "192.168.1.1",
+        "224.0.0.251",
+        "240.1.2.3",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "::ffff:203.0.113.7",
+        "64:ff9b::1.2.3.4",
+        "100::1",
+        "2001::1",
+        "2002:cb00:7101::1",
+        "fc00::1",
+        "fe80::1",
+        "ff02::1",
+    ] {
+        assert!(
+            !crate::dht::is_public_ip(&special.parse().unwrap()),
+            "special IP classified as public: {special}"
+        );
+    }
+
+    // KRPC `values` / `nodes` filter drops private, multicast, and reserved peers while keeping public ones:
+    let good_pub: SocketAddrV4 = "8.8.4.4:9501".parse().unwrap();
+    let bad_priv: SocketAddrV4 = "10.0.0.8:9501".parse().unwrap();
+    let bad_zero: SocketAddrV4 = "0.5.6.7:9501".parse().unwrap();
+    let bad_class_e: SocketAddrV4 = "245.1.2.3:9501".parse().unwrap();
+    let bad_mcast_node = MainlineDhtNode {
+        node_id: [0x33; 20],
+        addr: "224.0.0.1:6881".parse().unwrap(),
+    };
+    let pkt = encode_get_peers_response(
+        b"z1",
+        &[0x55; 20],
+        &[good_pub, bad_priv, bad_zero, bad_class_e],
+        &[bad_mcast_node],
+        b"t",
+    );
+    let decoded = decode_krpc_peers_and_nodes(&pkt).expect("decode filtered KRPC");
+    assert_eq!(decoded.peers, vec![SocketAddr::V4(good_pub)]);
+    assert!(decoded.nodes.is_empty());
+}

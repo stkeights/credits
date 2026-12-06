@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Creating and crediting Pockets**: the node's side of `xcr_request_handlers::account_ops`, which has
+//! **Creating and crediting Accounts**: the node's side of `xcr_request_handlers::account_ops`, which has
 //! the rules (`docs/CONSENSUS_PONC.md` §4.2).
 //!
 //! The rules decide what a registration or a stealth claim writes. The node adds what is its
@@ -56,7 +56,7 @@ use xcr_crypto::PublicKey;
 #[cfg(test)]
 use xcr_net_link::NodeRpcResponse;
 
-/// Runs `req` if it creates or credits a Pocket; `None` if it is some other request.
+/// Runs `req` if it creates or credits an Account; `None` if it is some other request.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_account_rpc(
     chain: &ChainDomain,
@@ -71,7 +71,7 @@ pub fn execute_account_rpc(
 ) -> io::Result<Option<PoolRpcOutcome>> {
     let ctx = xcr_request_handlers::Ctx::new(rules_now, now_unix);
     match req {
-        NodeRpcRequest::RegisterPocket { .. } => {
+        NodeRpcRequest::RegisterAccount { .. } => {
             // The one operation that makes money: a test network's capped starting grant
             // (none on Mainnet). It charges no fee.
             let outcome =
@@ -122,7 +122,7 @@ mod tests {
         daily_limit: Amount,
         signature: Vec<u8>,
     ) -> NodeRpcResponse {
-        let req = NodeRpcRequest::RegisterPocket {
+        let req = NodeRpcRequest::RegisterAccount {
             address,
             public_key,
             grant_from_miner: Amount::ZERO,
@@ -147,17 +147,17 @@ mod tests {
     }
 
     #[test]
-    fn nobody_but_the_pockets_own_key_can_open_it_or_choose_its_limit() {
-        use xcr_contracts::pocket_registration::sign_pocket_registration;
+    fn nobody_but_the_accounts_own_key_can_open_it_or_choose_its_limit() {
+        use xcr_contracts::account_registration::sign_account_registration;
         let mut ledger = ledger("third_party");
         let chain = crate::test_chain();
         let victim = [0x61; 32];
         let attacker = [0x62; 32];
-        let victim_kp = xcr_contracts::keys::pocket_keypair(&victim);
+        let victim_kp = xcr_contracts::keys::account_keypair(&victim);
         let tiny = Amount::from_bits(1);
 
         // A third party presents the victim's address and key with its own signature.
-        let (_, _, attacker_sig) = sign_pocket_registration(&chain, &attacker, tiny, Amount::ZERO);
+        let (_, _, attacker_sig) = sign_account_registration(&chain, &attacker, tiny, Amount::ZERO);
         let resp = register(
             &mut ledger,
             victim_kp.address(),
@@ -178,17 +178,17 @@ mod tests {
         // Replaying the owner's own registration with another limit.
         let limit = Amount::from_credits(40).unwrap();
         let (address, public_key, sig) =
-            sign_pocket_registration(&chain, &victim, limit, Amount::ZERO);
+            sign_account_registration(&chain, &victim, limit, Amount::ZERO);
         let resp = register(&mut ledger, address, public_key, tiny, sig.clone());
         assert!(matches!(resp, NodeRpcResponse::Error(_)), "{resp:?}");
-        assert!(!ledger.pockets.contains_key(&address));
+        assert!(!ledger.accounts.contains_key(&address));
 
         // The owner's own registration opens it with the limit the owner signed.
         let resp = register(&mut ledger, address, public_key, limit, sig);
         assert!(
-            matches!(resp, NodeRpcResponse::PocketInfo { found: true, daily_limit, .. } if daily_limit == limit),
+            matches!(resp, NodeRpcResponse::AccountInfo { found: true, daily_limit, .. } if daily_limit == limit),
             "{resp:?}"
         );
-        assert_eq!(ledger.pockets[&address].state.daily_limit, limit);
+        assert_eq!(ledger.accounts[&address].state.daily_limit, limit);
     }
 }

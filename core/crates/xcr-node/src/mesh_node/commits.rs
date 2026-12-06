@@ -89,7 +89,7 @@ pub(super) struct CommitTracker {
     marked: BTreeSet<(Address, u64)>,
     store: Option<side_log::SideLog>,
     /// Certified payments this node cannot apply yet: an earlier payment of the sender, the
-    /// seal that creates or funds the sender's Pocket, or the seal that opens the payment's
+    /// seal that creates or funds the sender's Account, or the seal that opens the payment's
     /// epoch has not arrived. A certified payment is final, so it waits here until it applies;
     /// it is never dropped.
     pub(super) deferred: BTreeMap<(Address, u64), CertifiedCommit>,
@@ -311,13 +311,13 @@ impl CommitTracker {
         let sender = *from;
         let tx_nonce = *nonce;
 
-        let local_nonce = ledger.pockets.get(&sender).map(|sp| sp.state.nonce);
+        let local_nonce = ledger.accounts.get(&sender).map(|sp| sp.state.nonce);
         if local_nonce.is_some_and(|cur| cur > tx_nonce) {
             // A payment with this number was applied already.
             return Ok(false);
         }
         // Whatever stops it applying now (an earlier payment, the seal that creates or funds
-        // the Pocket, or the seal that opens its epoch has not arrived), it waits.
+        // the Account, or the seal that opens its epoch has not arrived), it waits.
         self.deferred.insert((sender, tx_nonce), commit.clone());
         let before = ledger.finalized_txs.len();
         self.drain_deferred_for_sender(sender, ledger, locks, unsettled_fee_bits, rules)?;
@@ -325,7 +325,7 @@ impl CommitTracker {
     }
 
     /// Applies every waiting payment that can now be applied. Called after a seal, which may
-    /// have created or funded a Pocket, or opened the epoch a payment was certified in.
+    /// have created or funded an Account, or opened the epoch a payment was certified in.
     pub(super) fn retry_deferred(
         &mut self,
         ledger: &mut PersistentLedger,
@@ -333,11 +333,11 @@ impl CommitTracker {
         unsettled_fee_bits: &mut i64,
         rules: &RuleSchedule,
     ) -> io::Result<()> {
-        // A payment whose number the Pocket has passed can never apply: another payment with
+        // A payment whose number the Account has passed can never apply: another payment with
         // that number was certified and applied, which only a dishonest committee allows.
         self.deferred.retain(|(sender, nonce), _| {
             ledger
-                .pockets
+                .accounts
                 .get(sender)
                 .is_none_or(|sp| sp.state.nonce <= *nonce)
         });
@@ -356,7 +356,7 @@ impl CommitTracker {
         unsettled_fee_bits: &mut i64,
         rules: &RuleSchedule,
     ) -> io::Result<()> {
-        while let Some(expected_nonce) = ledger.pockets.get(&sender).map(|sp| sp.state.nonce) {
+        while let Some(expected_nonce) = ledger.accounts.get(&sender).map(|sp| sp.state.nonce) {
             let key = (sender, expected_nonce);
             let Some(queued) = self.deferred.get(&key) else {
                 break;
@@ -369,12 +369,13 @@ impl CommitTracker {
                 break;
             };
             // The payment is charged by the rules of the epoch it was certified in.
-            let supply_floor_bps = rules.rules_at(queued.certificate.epoch).supply_floor_bps;
+            let legacy_supply_floor_bps =
+                effective_legacy_floor_bps(rules.rules_at(queued.certificate.epoch));
             if !apply_finalized_tx_to_wal(
                 &queued.tx,
                 queued.certificate.epoch,
                 day,
-                supply_floor_bps,
+                legacy_supply_floor_bps,
                 ledger,
                 locks,
             )? {
@@ -385,7 +386,7 @@ impl CommitTracker {
             // The payment's record burned the fee's burned share; the seal settles the rest.
             crate::add_unsettled_fee(
                 unsettled_fee_bits,
-                &crate::charge_split(supply_floor_bps, applied.tx.fee()),
+                &crate::charge_split(legacy_supply_floor_bps, applied.tx.fee()),
             );
             self.record_committed(&applied);
         }

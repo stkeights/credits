@@ -40,8 +40,9 @@ use super::*;
 #[cfg(test)]
 pub(super) use xcr_net_operator::epoch::share_reward_key_allowed;
 pub(super) use xcr_net_operator::epoch::{
-    derive_epoch_difficulty_q8, derive_epoch_seed, new_share_dag, new_share_dag_with_history,
-    own_share_reward, take_peer_share,
+    consensus_silence_intervals, derive_decayed_difficulty_q8, derive_epoch_difficulty_q8,
+    derive_epoch_seed, new_share_dag, new_share_dag_with_history, own_share_reward,
+    take_peer_share,
 };
 
 #[cfg(test)]

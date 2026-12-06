@@ -81,7 +81,7 @@ pub fn split_estate_seal_with_seed(
     entropy: &[u8; 32],
 ) -> io::Result<Vec<EstateCard>> {
     let kit = EstateKit {
-        owner: xcr_sdk::pocket_keypair(seed).address(),
+        owner: xcr_sdk::account_keypair(seed).address(),
         legacy_key: pool_spending_key(seed).legacy_sweep_key().to_bytes(),
         letter: letter.trim().to_owned(),
     };
@@ -99,7 +99,7 @@ pub fn cli_estate_seal_split(
     let seed = load_wallet_seed(wallet_path)?;
     let entropy = domain_hash("XCR.WALLET.ESTATE_SEAL.ENTROPY.V1", &[&os_random_32()]).0;
     let cards = split_estate_seal_with_seed(&seed, threshold, total_cards, letter, &entropy)?;
-    Ok((xcr_sdk::pocket_keypair(&seed).address(), cards))
+    Ok((xcr_sdk::account_keypair(&seed).address(), cards))
 }
 
 /// File name of one card: `estate-<estate id>-card-<i>-of-<n>.txt`.

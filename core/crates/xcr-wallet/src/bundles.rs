@@ -45,7 +45,7 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::{decode_hex32_cli, invalid_input};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 /// Parses `--batch "xcr:<to>:<dec>;asset:<aid>:<to>:<units>;buy:<aid>:<units>:<max_price>;sell:<aid>:<units>:<min_price>"`.
@@ -62,7 +62,7 @@ pub fn cli_execute_bundle(
         let segs: Vec<&str> = part.split(':').collect();
         match segs.first().copied() {
             Some("xcr") if segs.len() == 3 => {
-                let to = cli_resolve_pocket_address(segs[1], node_addr)?;
+                let to = cli_resolve_account_address(segs[1], node_addr)?;
                 let amt = parse_decimal_xcr(segs[2]).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid xcr batch amount")
                 })?;
@@ -72,7 +72,7 @@ pub fn cli_execute_bundle(
                 let aid = Hash32::from_bytes(decode_hex32_cli(segs[1]).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid batch asset-id")
                 })?);
-                let to = cli_resolve_pocket_address(segs[2], node_addr)?;
+                let to = cli_resolve_account_address(segs[2], node_addr)?;
                 let units: u64 = segs[3].parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid batch units")
                 })?;
@@ -126,7 +126,7 @@ pub fn cli_execute_bundle(
 }
 
 /// Signs and submits a bundle built in an app: resolves each step's recipient (`@handle`
-/// or `address:…`) to its Pocket, then signs the steps in order with `max_xcr_debit`, which the
+/// or `address:…`) to its Account, then signs the steps in order with `max_xcr_debit`, which the
 /// apps take from `xcr_sdk::check_bundle`.
 pub fn cli_run_bundle_steps_with_seed(
     seed: &[u8; 32],
@@ -139,7 +139,7 @@ pub fn cli_run_bundle_steps_with_seed(
     for (i, s) in steps.iter().enumerate() {
         let to = match s.recipient() {
             Some(r) => Some(
-                cli_resolve_pocket_address(r, node_addr)
+                cli_resolve_account_address(r, node_addr)
                     .map_err(|e| io::Error::new(e.kind(), format!("step {}: {e}", i + 1)))?,
             ),
             None => None,
@@ -166,7 +166,7 @@ pub fn cli_execute_bundle_ops_with_seed(
         }
     }
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, ops_bytes, batch_id, sig65) =
+    let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
         sign_bundle(&crate::cli_chain(), seed, ops, max_xcr_debit, fee, salt)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     rpc_call(
@@ -179,7 +179,7 @@ pub fn cli_execute_bundle_ops_with_seed(
             max_xcr_debit,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

@@ -101,6 +101,8 @@ fn body_of(b: &Bench, shares: SealShares, time_unix: u64, fees: u64) -> SealBody
         prev_seal_id: Hash32::ZERO,
         endurance: SecurityEndurancePool::new(),
         supply: Default::default(),
+        current_committee: None,
+        proven_miners: BTreeSet::new(),
     };
     let (header, next_committee) = header_of(
         &place,
@@ -209,18 +211,18 @@ fn the_seal_id_changes_with_any_part_of_the_seal() {
     let swapped = [ops[1], ops[0]];
     // So is what the seal reserves for them.
     let none = SealReserves::default();
-    let pocket = SealReserves {
-        pockets: vec![(Address::from_bytes([4; 32]), 2)],
+    let account = SealReserves {
+        account_nonce_pins: vec![(Address::from_bytes([4; 32]), 2)],
         stealth: Vec::new(),
         pool: None,
     };
     let later = SealReserves {
-        pockets: vec![(Address::from_bytes([4; 32]), 3)],
+        account_nonce_pins: vec![(Address::from_bytes([4; 32]), 3)],
         stealth: Vec::new(),
         pool: None,
     };
     let output = SealReserves {
-        pockets: Vec::new(),
+        account_nonce_pins: Vec::new(),
         stealth: vec![(Address::from_bytes([4; 32]), Amount::from_bits(2))],
         pool: None,
     };
@@ -244,7 +246,7 @@ fn the_seal_id_changes_with_any_part_of_the_seal() {
             &b.seed,
             NOW,
             &ops,
-            &pocket,
+            &account,
             fees,
             &shares,
         ),
@@ -387,7 +389,7 @@ fn the_seal_id_changes_with_any_part_of_the_seal() {
             &b.seed,
             NOW,
             &ops,
-            &pocket,
+            &account,
             fees,
             &shares
         ),
@@ -716,7 +718,7 @@ fn consensus_time_moves_at_least_a_second_and_at_most_three_epochs_per_seal() {
     assert!(!practice.rules_at(EpochId(0)).seal_time_cap);
     assert!(
         practice
-            .rules_at(xcr_consensus::PRACTICE_SUPPLY_FLOOR_EPOCH)
+            .rules_at(xcr_consensus::PRACTICE_RULES_V2_EPOCH)
             .seal_time_cap
     );
 }
@@ -762,6 +764,7 @@ fn a_validators_votes_survive_a_restart() {
     let mut state = SealSafetyState {
         epoch: EpochId(41),
         locked: Some((1, id)),
+        valid: None,
         signed: BTreeMap::new(),
     };
     state.signed.insert((0, SealVoteKind::Prevote), None);

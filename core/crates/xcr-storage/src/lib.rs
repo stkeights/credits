@@ -34,7 +34,7 @@
 
 //! Crash-Safe Append-Only **Write-Ahead Log (`XCRWAL01`)** & Materialized Ledger Store.
 //!
-//! - Every state transition (`Pocket` registration, `1-RTT` finality settlement, `Epoch` PoNC
+//! - Every state transition (`Account` registration, `1-RTT` finality settlement, `Epoch` PoNC
 //!   payout, `Vault` update, and spent Privacy Pool `nullifier`) is journaled with a 16-byte
 //!   domain-separated SHA-256 authentication tag and `sync_data()` (`fsync`).
 //! - On startup, `PersistentLedger::open` replays all valid records and automatically truncates
@@ -55,8 +55,8 @@ pub mod wal_follow;
 pub mod wal_scrub;
 
 pub use xcr_state::{
-    LedgerState, archival, cancel_copilots, cancellable_sends, ledger_apply, ledger_queries,
-    legacy_splits, milestone_pledges, offline_allowances, pocket_spending, pq_pool_check,
+    LedgerState, account_spending, archival, cancel_copilots, cancellable_sends, ledger_apply,
+    ledger_queries, legacy_splits, milestone_pledges, offline_allowances, pq_pool_check,
     radix_merkle, records, state_leaves, state_root, trade_keys, wal_record,
 };
 
@@ -66,8 +66,9 @@ pub use wal_scrub::{
     SCRUB_SECTOR_BYTES, SCRUB_STRIPE_SECTORS, parity_sidecar_path, verify_and_heal_wal_file,
     write_wal_parity_sidecar,
 };
+pub use xcr_state::account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use xcr_state::archival::{
-    ArchiveInclusionProof, ArchiveRecord, ArchivedBatch, ArchivedPocketLeaf, ArchivedPocketStub,
+    ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, ArchivedBatch,
     DEFAULT_DORMANT_THRESHOLD_EPOCHS, DormantArchiveTree, EpochNullifierArchive, MAX_ARCHIVE_BATCH,
     RevivalError, TAG_ARCHIVE,
 };
@@ -90,7 +91,6 @@ pub use xcr_state::milestone_pledges::{
 pub use xcr_state::offline_allowances::{
     StoredOfflineAllowance, StoredOfflineClaim, merge_partitioned_allowances,
 };
-pub use xcr_state::pocket_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use xcr_state::radix_merkle::{
     RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,
 };
@@ -113,3 +113,12 @@ mod tests;
 mod wal_damage_tests;
 #[cfg(test)]
 mod wal_writer_tests;
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(deprecated)]
+pub use xcr_state::archival::ArchivedPocketLeaf;
+#[allow(deprecated)]
+pub use xcr_state::archival::ArchivedPocketStub;
+#[allow(deprecated)]
+pub use xcr_state::pocket_spending;
+// xcr-rename: keep-end

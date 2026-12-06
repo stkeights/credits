@@ -79,7 +79,7 @@ pub(crate) fn member_vote_cap(max_committee_members: usize) -> usize {
 }
 
 /// Whether a pool transaction goes through the fast path: it spends notes, takes nothing from
-/// a Pocket (a deposit stays a contract operation) and is no estate sweep.
+/// an Account (a deposit stays a contract operation) and is no estate sweep.
 pub(crate) fn is_fast_spend(tx: &PoolTx) -> bool {
     !tx.nullifiers.is_empty() && tx.deposit.is_none() && tx.legacy_sweep.is_none()
 }
@@ -135,7 +135,7 @@ pub(crate) fn current_note_root(ledger: &PersistentLedger) -> Option<Hash32> {
 /// The checks a member makes before it votes, and every node again when a seal applies the
 /// spend, against the ledger as the seal that opened the epoch left it: not recorded already,
 /// the fee, the turnstile, a root among `anchors`, nullifiers unspent and not frozen, the
-/// withdrawal's Pocket, and (with `verify_proof`) the proof.
+/// withdrawal's Account, and (with `verify_proof`) the proof.
 pub(crate) fn check_spend(
     chain: &ChainDomain,
     spend: &PoolSpend,
@@ -171,7 +171,7 @@ pub(crate) fn check_spend(
         }
     }
     if let Some(w) = &spend.tx.withdrawal
-        && !ledger.pockets.contains_key(&w.to)
+        && !ledger.accounts.contains_key(&w.to)
     {
         return Err("withdrawal recipient Pocket not found");
     }

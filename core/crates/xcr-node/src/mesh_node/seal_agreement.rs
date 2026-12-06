@@ -57,9 +57,9 @@
 //! - the fees it settles are fees the member has itself seen paid;
 //! - the member holds every contract operation the seal lists, so the committee never decides
 //!   on a seal whose operations nobody can produce;
-//! - the Pockets and stealth outputs the seal reserves for those operations stand on the
+//! - the Accounts and stealth outputs the seal reserves for those operations stand on the
 //!   member's own ledger exactly as the seal says, and the member has voted for no payment from
-//!   those Pockets that it has not seen applied (`payment_guards`).
+//!   those Accounts that it has not seen applied (`payment_guards`).
 
 use super::*;
 use xcr_consensus::{
@@ -71,8 +71,10 @@ use xcr_net_link::MAX_SEAL_SHARES_WIRE_BYTES;
 
 #[cfg(test)]
 use xcr_net_operator::seal::SEAL_TIME_MAX_BEHIND_SECS;
+#[cfg(test)]
+pub(crate) use xcr_net_operator::seal::seal_body_digest;
 use xcr_net_operator::seal::{SEAL_TIME_MAX_AHEAD_SECS, SealShares};
-pub(crate) use xcr_net_operator::seal::{seal_body_digest, seal_header_id};
+pub(crate) use xcr_net_operator::seal::{seal_body_digest_for_epoch, seal_header_id};
 
 /// Where a validator keeps what it has voted for in the epoch being sealed.
 const SEAL_VOTES_FILE: &str = "seal_votes.bin";
@@ -131,8 +133,8 @@ use judging::{Verdict, *};
 use known_work::*;
 
 /// The agreement on the active epoch's seal.
-struct SealRound {
-    engine: SealEngine,
+pub(in crate::mesh_node) struct SealRound {
+    pub(in crate::mesh_node) engine: SealEngine,
     /// Whether this node has begun voting (its own epoch timer has run out).
     started: bool,
     bodies: BTreeMap<Hash32, SealBody>,
@@ -154,6 +156,9 @@ struct SealRound {
     certificate: Option<SealCertificate>,
     /// Decided seals this node has already reported it cannot run.
     complained: BTreeSet<Hash32>,
+    /// Signed leader proposals received before this validator's epoch seal window opened or for a
+    /// future round (`NODE-02`), buffered without side effects (`<= 1` per round).
+    deferred_proposals: BTreeMap<u32, (SocketAddr, P2pMessage)>,
 }
 
 /// A seal this node applied, kept for peers that missed it.
@@ -167,7 +172,7 @@ struct DecidedSeal {
 /// Everything the node keeps about sealing: the vote on the active epoch's seal, the work it
 /// expects that seal to credit, and the last few seals for peers that missed them.
 pub(crate) struct SealAgreement {
-    round: Option<SealRound>,
+    pub(in crate::mesh_node) round: Option<SealRound>,
     known_work: KnownWork,
     /// The time carried by the last seal this node applied (0 if it has applied none).
     pub(crate) last_seal_time_unix: u64,
@@ -233,6 +238,8 @@ impl NodeState {
             prev_seal_id: self.seal_chain.last_seal_id(&self.chain),
             endurance: self.endurance_pool,
             supply: supply_before_seal(&self.ledger),
+            current_committee: self.committee.as_ref(),
+            proven_miners: proven_miners_of(&self.ledger),
         }
     }
 }

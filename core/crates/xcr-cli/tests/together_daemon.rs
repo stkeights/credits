@@ -124,17 +124,17 @@ fn now() -> u64 {
 fn balance(addr: Address, node: SocketAddr) -> Amount {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
         Duration::from_secs(8),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
         } => balance,
-        NodeRpcResponse::PocketInfo { found: false, .. } => Amount::ZERO,
+        NodeRpcResponse::AccountInfo { found: false, .. } => Amount::ZERO,
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -186,7 +186,7 @@ fn together_features_on_a_real_daemon() {
         cli_init_wallet(&WalletFile::new(dir.join("bob.wallet")), bob_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let bob_seed = xcr_cli::cli_keys_seed(&bob_seed);
-    let carol = xcr_sdk::pocket_keypair(&carol_seed).address();
+    let carol = xcr_sdk::account_keypair(&carol_seed).address();
     let book = community_book_path(&dir, &alice, "practice");
 
     // --- Group pledge that reaches its goal: everything goes to the beneficiary. ---
@@ -367,7 +367,7 @@ fn together_features_on_a_real_daemon() {
     };
     assert!(!check_burn(&doctored.to_uri(), node).unwrap().on_chain);
 
-    // --- Held payments: Carol isn't registered; she claims, and her pocket is created. ---
+    // --- Held payments: Carol isn't registered; she claims, and her account is created. ---
     let _carol_hex = xcr_sdk::hex_encode(carol.as_bytes());
     let to_carol = held_payment_recipient(&xcr_sdk::format_payable_address(&carol), node).unwrap();
     assert_eq!(to_carol, carol);

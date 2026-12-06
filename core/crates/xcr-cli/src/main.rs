@@ -952,6 +952,25 @@ fn main() {
         .wallet(wallet_path.clone())
         .unwrap_or_else(|e| fail(&format!("{e}")));
 
+    // Allow passing `-` to read sensitive secrets/shares/keys from stdin instead of argv:
+    let resolve_stdin_secret = |flag: &str, slot: &mut String| {
+        if slot == "-" {
+            *slot = passphrases
+                .resolve_secret_arg(flag, slot)
+                .unwrap_or_else(|e| fail(&format!("{e}")));
+        }
+    };
+    resolve_stdin_secret("--viewing-key", &mut viewing_key);
+    resolve_stdin_secret("--voucher", &mut voucher_uri);
+    resolve_stdin_secret("--shares-list", &mut shares_list);
+    resolve_stdin_secret("--signatures", &mut multisig_signatures_csv);
+    resolve_stdin_secret("--preimage", &mut preimage_hex);
+    resolve_stdin_secret("--session-key", &mut limited_key_uri);
+    resolve_stdin_secret("--check", &mut check_uri);
+    resolve_stdin_secret("--code", &mut code_arg);
+    resolve_stdin_secret("--duress-pin", &mut duress_pin);
+    resolve_stdin_secret("--executor-key", &mut executor_key_uri);
+
     if node_list.is_empty() {
         if use_testnet {
             node_list = xcr_consensus::TESTNET_SEED_NODES
@@ -1289,7 +1308,7 @@ fn main() {
         "btc-htlc-script" => cmd_btc_htlc_script(&opts),
         "raw-lane-hex" => cmd_raw_lane_hex(&opts),
         "unlock-genesis" => cmd_unlock_genesis(&opts),
-        "pocket-id" => cmd_pocket_id(&opts),
+        "pocket-id" => cmd_account_id(&opts),
         "release-keygen" => match cli_release_keygen(&wallet)
             .and_then(|_| xcr_cli::release_cli::cli_release_authority(&wallet))
         {

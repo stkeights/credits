@@ -29,8 +29,8 @@ For protocols (DeFi, bridges, staking) see [CRYPTO_PROTOCOL_COMPARISON.md](CRYPT
 | **Supply over time** | 52.56 M after year 1 · 80.15 M after year 2 · 109.9 M after year 5 · 126.1 M after year 10. Then a permanent tail of 2.628 M a year (about 2.1% in year 10, falling slowly), less the 15% of fees that are burned. |
 | **Consensus** | Proof of Network Compute (memory-hard CPU work, with GPU proving and paid traffic forwarding defined for later) elects committees. Batched hybrid-signed BFT votes. |
 | **Finality** | About 150–250 ms for single-owner payments. Contract operations, new accounts and stealth claims confirm at the next epoch seal, within a minute. |
-| **Fees** | Sub-tenth-cent target. 70% to workers, 15% to an endurance pool, 15% burned. Three free transfers a day per Pocket. |
-| **Privacy** | Public Pockets (`address:`) and private stealth addresses (`address/private:`), which hide the recipient. An optional quantum-safe shielded pool with viewing keys, which hides sender, recipient and amount. |
+| **Fees** | Sub-tenth-cent target. 70% to workers, 15% to an endurance pool, 15% burned. Three free transfers a day per Account. |
+| **Privacy** | Public Accounts (`address:`) and private stealth addresses (`address/private:`), which hide the recipient. An optional quantum-safe shielded pool with viewing keys, which hides sender, recipient and amount. |
 | **Quantum status** | Accounts, validator votes, multisig, transport and stealth addresses use hybrid classical + post-quantum cryptography (ML-DSA-65, ML-KEM-768). |
 | **Smart contracts** | A fixed set of built-in contract types (HTLCs, payment channels, vaults, AMM, order book, escrows, metered cheques, milestone pledges, native assets). There's no general-purpose virtual machine. |
 | **Maturity** | Pre-launch. The post-quantum cryptography and the STARK pool are written from scratch, checked against official test vectors, and **not yet externally audited**. On Mainnet the shielded pool accepts deposits only after an external audit of `xcr-stark`. |
@@ -162,7 +162,7 @@ Each entry gives the main advantages, the main disadvantages, and how Credits co
 ### 11. Monero (`XMR`)
 - **Advantages:** Private by default (ring signatures, stealth addresses, confidential amounts). CPU-friendly mining (RandomX), similar in spirit to Credits' laptop participation.
 - **Disadvantages:** Delisted from most regulated exchanges, and the AMLR exchange ban applies from July 2027. Ring signatures give limited anonymity sets. The cryptography is elliptic-curve.
-- **vs Credits:** Credits shares Monero's ethos but keeps transparent public Pockets for exchanges, aiming to stay listable. Monero has battle-tested privacy.
+- **vs Credits:** Credits shares Monero's ethos but keeps transparent public Accounts for exchanges, aiming to stay listable. Monero has battle-tested privacy.
 
 ### 12. Dogecoin (`DOGE`)
 - **Advantages:** Brand recognition, low fees, a simple proof-of-work chain merge-mined with Litecoin.
@@ -212,7 +212,7 @@ Each entry gives the main advantages, the main disadvantages, and how Credits co
 ### 21. Litecoin (`LTC`)
 - **Advantages:** A long-running proof-of-work coin, with 2.5-minute blocks, optional privacy (MWEB) and wide exchange support.
 - **Disadvantages:** Little differentiation from Bitcoin. Privacy is opt-in and rarely used.
-- **vs Credits:** A useful precedent: Litecoin's optional privacy kept its listings, which supports Credits' approach of private payments alongside transparent public Pockets.
+- **vs Credits:** A useful precedent: Litecoin's optional privacy kept its listings, which supports Credits' approach of private payments alongside transparent public Accounts.
 
 ### 22. Canton (`CC`)
 - **Advantages:** A privacy-preserving network for regulated institutions (built by Digital Asset), used for tokenised assets and settlement by large financial firms.
@@ -367,7 +367,7 @@ Each entry gives the main advantages, the main disadvantages, and how Credits co
 
 1. **Post-quantum accounts from day one.** None of the top 50 has this for ordinary accounts by default. Bitcoin and Ethereum need multi-year migrations, and coins with exposed public keys may never fully migrate.
 2. **Speed with participation open to laptops.** Solana, Sui, Avalanche and Hedera are as fast but need servers or permissioned nodes. Credits aims for sub-second finality with ordinary computers taking part.
-3. **Privacy that stays listable.** Monero and Zcash show the demand for privacy, and their delistings show the cost. Credits' private stealth addresses and shielded pool, plus transparent public Pockets for exchanges, are its answer. A lawyer has to confirm it works under AMLR (see [FINANCIAL_REGULATION.md](FINANCIAL_REGULATION.md)).
+3. **Privacy that stays listable.** Monero and Zcash show the demand for privacy, and their delistings show the cost. Credits' private stealth addresses and shielded pool, plus transparent public Accounts for exchanges, are its answer. A lawyer has to confirm it works under AMLR (see [FINANCIAL_REGULATION.md](FINANCIAL_REGULATION.md)).
 4. **A fair launch and no issuer.** Most of the top 50 have a company, foundation or insiders holding large supply.
 
 **Where Credits is behind, honestly:**

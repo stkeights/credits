@@ -147,7 +147,7 @@ pub(crate) fn cmd_pool_shield(opts: &CliOpts) {
                 fee,
                 node_addr,
             ),
-            _ => xcr_cli::cli_resolve_pocket_address(&recipient, node_addr).and_then(|to| {
+            _ => xcr_cli::cli_resolve_account_address(&recipient, node_addr).and_then(|to| {
                 xcr_cli::pq_wallet::cli_pool_unshield(&wallet_path, to, amount, fee, node_addr)
             }),
         };

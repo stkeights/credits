@@ -172,6 +172,7 @@ impl NodeSwarmUpdater {
             .extend(rotation, active_epoch)
             .map_err(|why| format!("SECURITY ALERT: refused release policy rotation: {why}"))?;
         if added {
+            self.note_custodian_activity(active_epoch);
             let dir = self.releases_dir();
             let _ = fs::create_dir_all(&dir);
             let _ = durable_write(&dir.join(AUTHORITY_CHAIN_FILE), &self.chain.to_text());
@@ -215,25 +216,43 @@ impl NodeSwarmUpdater {
         Ok(added)
     }
 
-    /// Whether the keys have allowed this update to be sent. The same check in both phases:
-    /// the current authority signed it. A single founder key is refused from its sunset on.
+    pub(super) fn note_custodian_activity(&mut self, epoch: u64) {
+        if epoch > self.last_custodian_activity_epoch {
+            self.last_custodian_activity_epoch = epoch;
+            self.save_handover_state();
+        }
+    }
+
+    /// Whether the keys (or, after 5 years of total custodian silence, an 85% compute
+    /// supermajority under `SR-13`) have allowed this update to be sent.
     pub(super) fn release_authorized(&self, manifest: &NodeReleaseManifest, epoch: u64) -> bool {
-        verify_release_authority_at_epoch(
+        if verify_release_authority_at_epoch(
             epoch,
             manifest,
             self.chain.head(),
             ReleaseAuthorityPhase::Keyholders,
             None,
-        )
+        ) {
+            return true;
+        }
+        // `SR-13` Custodian-Extinction Sunset: if all `k`-of-`n` custodians have been silent for
+        // `>= 5 years` (`2,628,000` epochs) AND the 30-day decentralized compute vote is active
+        // and backs `manifest`'s reproducible build at `>= 85%`, allow the release to proceed
+        // through the full 30-day grace, constitution, and shadow-run checks so the network can
+        // never permanently freeze.
+        self.compute_window.requires_supermajority()
+            && epoch
+                >= self
+                    .last_custodian_activity_epoch
+                    .saturating_add(xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS)
+            && self.build_backed(&manifest.reproducible_build_hash())
     }
 
     /// Whether `manifest` may replace the running binary at `epoch`.
     ///
-    /// The keys must have allowed it to be sent. There is no second phase. While this node's
-    /// window is too small or too concentrated for an 85% vote to mean a network, the keys and
-    /// the shadow run are the install rule, and compute cannot veto. Once the window is full
-    /// and the vote counts, 85% must have signalled for this build and stayed there for the
-    /// grace period.
+    /// Unanimous `n`-of-`n` threshold emergency patches (`SR-13`) backed by `>= 85%` compute may
+    /// install after [`xcr_release::EMERGENCY_PATCH_GRACE_EPOCHS`] (`24h`) instead of waiting the
+    /// standard 30-day grace period, while still passing constitution and shadow-run verification.
     pub(super) fn release_installable(&self, manifest: &NodeReleaseManifest, epoch: u64) -> bool {
         if !self.release_authorized(manifest, epoch) {
             return false;
@@ -242,10 +261,18 @@ impl NodeSwarmUpdater {
             return true;
         }
         let build_hash = manifest.reproducible_build_hash();
+        let required_grace = if manifest.verify_unanimous_threshold_signatures(self.chain.head()) {
+            self.handover_rules
+                .grace_epochs
+                .min(xcr_release::EMERGENCY_PATCH_GRACE_EPOCHS)
+        } else {
+            self.handover_rules.grace_epochs
+        };
         self.build_backed(&build_hash)
-            && self.backed_since.get(&build_hash).is_some_and(|since| {
-                epoch >= since.saturating_add(self.handover_rules.grace_epochs)
-            })
+            && self
+                .backed_since
+                .get(&build_hash)
+                .is_some_and(|since| epoch >= since.saturating_add(required_grace))
     }
 
     /// 85% of the window's compute signalled for `build_hash`, measured over a whole window.
@@ -331,15 +358,24 @@ impl NodeSwarmUpdater {
     }
 
     fn save_handover_state(&self) {
-        let ReleaseAuthorityPhase::Network {
+        let mut text = String::new();
+        if let ReleaseAuthorityPhase::Network {
             keys_retired_at_epoch,
         } = self.phase
-        else {
-            return;
-        };
-        let mut text = format!("keys_retired_at_epoch={keys_retired_at_epoch}\n");
+        {
+            text.push_str(&format!("keys_retired_at_epoch={keys_retired_at_epoch}\n"));
+        }
+        if self.last_custodian_activity_epoch > 0 {
+            text.push_str(&format!(
+                "last_custodian_activity_epoch={}\n",
+                self.last_custodian_activity_epoch
+            ));
+        }
         for (b, since) in &self.backed_since {
             text.push_str(&format!("backed={} {since}\n", b.to_hex()));
+        }
+        if text.is_empty() {
+            return;
         }
         let dir = self.releases_dir();
         let _ = fs::create_dir_all(&dir);
@@ -358,12 +394,19 @@ impl NodeSwarmUpdater {
             );
         }
         if let Ok(text) = fs::read_to_string(dir.join(HANDOVER_FILE)) {
+            let mut saw_phase_marker = false;
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix("keys_retired_at_epoch=") {
+                    saw_phase_marker = true;
                     // A damaged epoch still means the keys retired: never back to Phase 1.
                     self.phase = ReleaseAuthorityPhase::Network {
                         keys_retired_at_epoch: v.trim().parse().unwrap_or(0),
                     };
+                } else if let Some(v) = line.strip_prefix("last_custodian_activity_epoch=") {
+                    if let Ok(ep) = v.trim().parse::<u64>() {
+                        self.last_custodian_activity_epoch =
+                            self.last_custodian_activity_epoch.max(ep);
+                    }
                 } else if let Some((b, since)) =
                     line.strip_prefix("backed=").and_then(|v| v.split_once(' '))
                     && let (Some(b), Ok(since)) =
@@ -372,7 +415,15 @@ impl NodeSwarmUpdater {
                     self.backed_since.insert(Hash32(b), since);
                 }
             }
-            if self.phase == ReleaseAuthorityPhase::Keyholders && !text.trim().is_empty() {
+            if self.phase == ReleaseAuthorityPhase::Keyholders
+                && !saw_phase_marker
+                && !text.trim().is_empty()
+                && !text.lines().all(|l| {
+                    l.trim().is_empty()
+                        || l.starts_with("last_custodian_activity_epoch=")
+                        || l.starts_with("backed=")
+                })
+            {
                 self.phase = ReleaseAuthorityPhase::Network {
                     keys_retired_at_epoch: 0,
                 };

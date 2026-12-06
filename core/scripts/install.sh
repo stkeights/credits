@@ -108,7 +108,8 @@ fi
 fetch() {
   case "$1" in
     file://*) cp "${1#file://}" "$2" ;;
-    *) curl --proto '=https' --tlsv1.2 -fsSL "$1" -o "$2" ;;
+    https://*) curl --proto '=https' --proto-redir '=https' --tlsv1.2 --globoff -fsSL -o "$2" -- "$1" ;;
+    *) echo "error: refusing non-HTTPS download URL: $1" >&2; return 1 ;;
   esac
 }
 

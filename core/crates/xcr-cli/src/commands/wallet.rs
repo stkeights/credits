@@ -38,7 +38,7 @@ use std::process;
 
 use xcr_cli::{
     cli_combine_shamir_backup, cli_decrypt_wallet_file, cli_encrypt_wallet_file,
-    cli_export_backup_words, cli_export_century_backup, cli_export_pocket_identity,
+    cli_export_account_identity, cli_export_backup_words, cli_export_century_backup,
     cli_init_wallet, cli_recover_from_century_backup, cli_recover_from_words,
     cli_split_shamir_backup,
 };
@@ -57,7 +57,7 @@ pub(crate) fn cmd_init_wallet(opts: &CliOpts) {
     {
         let seed = xcr_sdk::new_master_seed();
         match cli_init_wallet(&wallet_path, seed, node_addr) {
-            Ok((addr, NodeRpcResponse::PocketInfo { balance, nonce, .. })) => {
+            Ok((addr, NodeRpcResponse::AccountInfo { balance, nonce, .. })) => {
                 println!("Initialized wallet : {}", wallet_path.display());
                 println!("Pocket Address     : {addr}");
                 println!("Balance            : {}", balance.format_symbolic());
@@ -122,13 +122,13 @@ pub(crate) fn cmd_combine_backup(opts: &CliOpts) {
             fail("pass `--shares-list \"xcrshare1_...,xcrshare1_...\"`");
         }
         match cli_combine_shamir_backup(&wallet_path, &uris) {
-            Ok((pocket_addr, stealth_uri)) => {
+            Ok((account_addr, stealth_uri)) => {
                 println!(
                     "Reconstructed wallet from {} Guardian Shares -> {}",
                     uris.len(),
                     wallet_path.display()
                 );
-                println!("Pocket Address : {pocket_addr}");
+                println!("Pocket Address : {account_addr}");
                 println!("Stealth URI    : {stealth_uri}");
             }
             Err(e) => fail(&format!("combine-backup failed: {e}")),
@@ -376,9 +376,9 @@ pub(crate) fn cmd_recover(opts: &CliOpts) {
         .recovery_words("The 24 recovery words: ")
         .unwrap_or_else(|e| fail(&format!("recover: {e}")));
     match cli_recover_from_words(&opts.wallet_path, words.as_str()) {
-        Ok((pocket_addr, stealth_uri)) => {
+        Ok((account_addr, stealth_uri)) => {
             println!("Recovered wallet : {}", opts.wallet_path.display());
-            println!("Pocket Address   : {pocket_addr}");
+            println!("Pocket Address   : {account_addr}");
             println!("Stealth URI      : {stealth_uri}");
         }
         Err(e) => fail(&format!("recover failed: {e}")),
@@ -410,19 +410,19 @@ pub(crate) fn cmd_century_recover(opts: &CliOpts) {
         )
         .unwrap_or_else(|e| fail(&format!("century-recover: {e}")));
     match cli_recover_from_century_backup(&opts.wallet_path, plate.as_str()) {
-        Ok((pocket_addr, stealth_uri)) => {
+        Ok((account_addr, stealth_uri)) => {
             println!("Recovered wallet : {}", opts.wallet_path.display());
-            println!("Pocket Address   : {pocket_addr}");
+            println!("Pocket Address   : {account_addr}");
             println!("Stealth URI      : {stealth_uri}");
         }
         Err(e) => fail(&format!("century-recover failed: {e}")),
     }
 }
 
-/// `xcr-cli pocket-id`.
-pub(crate) fn cmd_pocket_id(opts: &CliOpts) {
+/// `xcr-cli account-id`.
+pub(crate) fn cmd_account_id(opts: &CliOpts) {
     let CliOpts { wallet_path, .. } = opts.clone();
-    match cli_export_pocket_identity(&wallet_path) {
+    match cli_export_account_identity(&wallet_path) {
         Ok((addr, pk_hex66)) => {
             println!("Pocket Address : {}", xcr_types::Hash32(addr.0));
             println!("Short Pocket   : {}", addr.short_hex());
@@ -431,3 +431,15 @@ pub(crate) fn cmd_pocket_id(opts: &CliOpts) {
         Err(e) => fail(&format!("pocket-id failed: {e}")),
     };
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `cmd_account_id` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub(crate) fn cmd_pocket_id(opts: &CliOpts) {
+    cmd_account_id(opts)
+}
+// xcr-rename: keep-end

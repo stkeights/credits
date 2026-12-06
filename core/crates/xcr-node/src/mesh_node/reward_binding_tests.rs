@@ -122,7 +122,7 @@ fn seal(
 
 fn balance(ledger: &PersistentLedger, who: &Keypair) -> Amount {
     ledger
-        .pockets
+        .accounts
         .get(&who.address())
         .map_or(Amount::ZERO, |p| p.state.balance)
 }

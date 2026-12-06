@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
 use xcr_net_link::{DeedWireRecord, EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{deed_content_hash, sign_deed_issue, sign_deed_transfer};
@@ -116,10 +116,10 @@ pub fn issue_deed_with_seed(
     salt: [u8; 16],
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_pocket_address(recipient, node)?;
+    let recipient = cli_resolve_account_address(recipient, node)?;
     let content_hash = deed_content_hash(content);
     let fee = deed_fee();
-    let (actor, actor_pubkey, deed_id, sig65) = sign_deed_issue(
+    let (actor, actor_pubkey, deed_id, signature_bytes) = sign_deed_issue(
         &crate::cli_chain(),
         seed,
         &recipient,
@@ -144,7 +144,7 @@ pub fn issue_deed_with_seed(
             content_hash,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -158,9 +158,9 @@ pub fn send_deed_with_seed(
     salt: [u8; 16],
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_pocket_address(recipient, node)?;
+    let recipient = cli_resolve_account_address(recipient, node)?;
     let fee = deed_fee();
-    let (actor, actor_pubkey, tx_id, sig65) =
+    let (actor, actor_pubkey, tx_id, signature_bytes) =
         sign_deed_transfer(&crate::cli_chain(), seed, &deed_id, &recipient, fee, salt);
     rpc_call(
         node,
@@ -176,7 +176,7 @@ pub fn send_deed_with_seed(
             content_hash: Hash32::ZERO,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -224,7 +224,7 @@ pub fn cli_list_deeds_and_endorsements(
     let owner = wallet_opt.and_then(|p| {
         load_wallet_seed(p)
             .ok()
-            .map(|s| xcr_sdk::pocket_keypair(&s).address())
+            .map(|s| xcr_sdk::account_keypair(&s).address())
     });
     match rpc_call(
         node_addr,

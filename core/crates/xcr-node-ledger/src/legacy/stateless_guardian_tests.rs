@@ -41,7 +41,7 @@ use xcr_contracts::legacy::build_direct_legacy_allocation;
 use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_sdk::guardian_keys::StatelessGuardianKey;
 use xcr_storage::StoredGuardianKey;
-use xcr_types::{LegacySplitPolicy, MIN_BASE_FEE_BITS, PocketState};
+use xcr_types::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 
 const GUARDIAN_SEED: [u8; 32] = [0x5A; 32];
 const OTHER_GUARDIAN_SEED: [u8; 32] = [0x5B; 32];
@@ -55,7 +55,7 @@ struct Fixture {
     fees: i64,
 }
 
-/// An owner with 1,000 XCR in its Pocket and a registered stateless guardian key.
+/// An owner with 1,000 XCR in its Account and a registered stateless guardian key.
 fn fixture(tag: &str) -> Fixture {
     let dir = std::env::temp_dir().join(format!(
         "xcr_stateless_guardian_{tag}_{}",
@@ -76,10 +76,10 @@ fn fixture(tag: &str) -> Fixture {
         })
         .unwrap();
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: owner.address(),
             public_key: owner.public_key(),
-            state: PocketState::new(minted, Amount::from_credits(1_000).unwrap()),
+            state: AccountState::new(minted, Amount::from_credits(1_000).unwrap()),
         })
         .unwrap();
     let guardian = StatelessGuardianKey::derive(&GUARDIAN_SEED, &owner.address(), 1);

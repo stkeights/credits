@@ -80,13 +80,8 @@ impl EncryptedActivityLog {
     }
 
     pub fn save(&self, history_path: &Path, master_seed: &[u8; 32], nonce: u64) -> io::Result<()> {
-        if let Some(parent) = history_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let sealed = self.encrypt_bytes(master_seed, nonce);
-        xcr_durable_fs::replace_file_durably(history_path, &sealed)
+        xcr_secrets::write_owner_only_file(history_path, &sealed)
     }
 
     pub fn record_now(
@@ -246,7 +241,7 @@ pub fn kind_for_private_payment(memo: Option<&str>) -> &'static str {
     }
 }
 
-/// How an entry of `kind` moves the pocket balance: its CSV direction and sign (+1, -1 or 0).
+/// How an entry of `kind` moves the account balance: its CSV direction and sign (+1, -1 or 0).
 fn flow(kind: &str) -> (&'static str, i8) {
     match kind {
         KIND_SENT | "voucher_out" | KIND_FEE_OR_OTHER => ("out", -1),
@@ -260,7 +255,7 @@ fn flow(kind: &str) -> (&'static str, i8) {
 /// Balance readings in a row that may pass before an action's expected change is given up on.
 const MAX_WAITS_FOR_PENDING: u32 = 10;
 
-/// Keeps a wallet's encrypted history in step with its pocket balance, so every change to the
+/// Keeps a wallet's encrypted history in step with its account balance, so every change to the
 /// balance is written down exactly once and the history adds up to the real balance.
 ///
 /// The app calls [`record`](Self::record) for what it does itself (a send, a private payment it
@@ -269,7 +264,7 @@ const MAX_WAITS_FOR_PENDING: u32 = 10;
 /// payments, mining rewards, trades), a fall as [`KIND_FEE_OR_OTHER`]. The last balance seen is
 /// kept beside the history, so money that arrives while the app is closed is still recorded.
 #[derive(Debug)]
-pub struct PocketBook {
+pub struct AccountBook {
     history_path: PathBuf,
     last_balance: Option<Amount>,
     /// Net change, in bits, of the entries recorded since the last reading that moved.
@@ -277,7 +272,7 @@ pub struct PocketBook {
     waits: u32,
 }
 
-impl PocketBook {
+impl AccountBook {
     pub fn open(history_path: impl Into<PathBuf>) -> Self {
         let history_path = history_path.into();
         let last_balance = fs::read_to_string(Self::baseline_path(&history_path))
@@ -327,7 +322,7 @@ impl PocketBook {
         self.expected += i128::from(flow(kind).1) * i128::from(amount.bits());
     }
 
-    /// A fresh pocket balance. Writes down any change the recorded entries don't explain, and
+    /// A fresh account balance. Writes down any change the recorded entries don't explain, and
     /// returns what it wrote (its kind and amount), so the app can raise an alert.
     pub fn observe(
         &mut self,
@@ -386,10 +381,7 @@ impl PocketBook {
         }
         self.last_balance = Some(balance);
         let path = Self::baseline_path(&self.history_path);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, balance.bits().to_string());
+        let _ = xcr_secrets::write_owner_only_file(&path, balance.bits().to_string().as_bytes());
     }
 }
 
@@ -515,6 +507,15 @@ fn take_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
     *pos += len;
     String::from_utf8(s.to_vec()).ok()
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `AccountBook` (docs/NAMING_MIGRATION.md)"
+)]
+pub type PocketBook = AccountBook;
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -671,7 +672,7 @@ mod tests {
     fn the_book_explains_every_balance_change_once() {
         let seed = [0x55; 32];
         let path = temp_history("explain");
-        let mut book = PocketBook::open(&path);
+        let mut book = AccountBook::open(&path);
 
         book.observe(&seed, xcr(10)); // first reading: nothing to explain yet
         assert!(book.entries(&seed).is_empty());
@@ -697,8 +698,8 @@ mod tests {
     fn money_that_arrives_while_the_app_is_closed_is_recorded() {
         let seed = [0x56; 32];
         let path = temp_history("closed");
-        PocketBook::open(&path).observe(&seed, xcr(3));
-        let mut reopened = PocketBook::open(&path);
+        AccountBook::open(&path).observe(&seed, xcr(3));
+        let mut reopened = AccountBook::open(&path);
         reopened.observe(&seed, xcr(8));
         let e = reopened.entries(&seed);
         assert_eq!(
@@ -712,7 +713,7 @@ mod tests {
     fn an_action_that_never_lands_is_given_up_on() {
         let seed = [0x57; 32];
         let path = temp_history("never");
-        let mut book = PocketBook::open(&path);
+        let mut book = AccountBook::open(&path);
         book.observe(&seed, xcr(10));
         book.record(&seed, KIND_SENT, xcr(4), "address:bb", "");
         for _ in 0..MAX_WAITS_FOR_PENDING {

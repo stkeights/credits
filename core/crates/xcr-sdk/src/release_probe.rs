@@ -10,9 +10,9 @@ use xcr_zk::{EpochStateHeader, SuccinctEpochProof};
 
 use crate::guardian_keys::DeviceGuardianKey;
 use crate::{
-    Bolt11Invoice, CredOp, CredScript, DigitalCheck, EndorsementProof, EstateKit, FileLeafStore,
-    Keypair, LimitOrder, MeteredCheck, PublicKey, QrCode, ShamirShare, SignatureScheme, SosMessage,
-    SosReason, SubscriptionBook, TokenIssue, VaultState,
+    Bolt11Invoice, CredOp, CredScript, DigitalCheque, EndorsementProof, EstateKit, FileLeafStore,
+    Keypair, LimitOrder, MeteredCheque, PublicKey, QrCode, ShamirShare, SignatureScheme,
+    SosMessage, SosReason, SubscriptionBook, TokenIssue, VaultState,
 };
 
 /// Mnemonic test vector already used by `mnemonic` tests. Not an invented phrase.
@@ -39,8 +39,8 @@ fn chain() -> ChainDomain {
     ChainDomain::new("xcr-sdk-release-probe", Hash32::from_bytes([0x5d; 32]))
 }
 
-fn pocket(seed: &[u8; 32]) -> Keypair {
-    Keypair::from_seed(SignatureScheme::PocketSchnorr25519, *seed)
+fn keypair_for(seed: &[u8; 32]) -> Keypair {
+    Keypair::from_seed(SignatureScheme::AccountSchnorr25519, *seed)
 }
 
 fn hybrid_pk(tag: u8) -> PublicKey {
@@ -66,6 +66,7 @@ fn plain_wallet(seed: &[u8; 32]) -> [u8; 40] {
 }
 
 /// Runs every module decision and returns one stable line per module.
+#[allow(clippy::vec_init_then_push)]
 pub fn release_probe() -> Result<Vec<String>, String> {
     let path = std::env::temp_dir().join(format!("xcr-sdk-release-probe-{}", std::process::id()));
     std::fs::create_dir_all(&path).map_err(|e| format!("release_probe temp_dir {e}"))?;
@@ -88,7 +89,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(desktop_update()?);
     lines.push(duress()?);
     lines.push(estate_seal()?);
-    lines.push(family_pockets()?);
+    lines.push(family_accounts()?);
     lines.push(free_transfers()?);
     lines.push(group_pledges()?);
     lines.push(group_tabs()?);
@@ -118,7 +119,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(payment_plans()?);
     lines.push(payment_receipts()?);
     lines.push(payment_uri()?);
-    lines.push(pocket_registration()?);
+    lines.push(account_registration()?);
     lines.push(polls()?);
     lines.push(restricted_keys()?);
     lines.push(price_feeds()?);
@@ -146,9 +147,9 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 }
 
 fn address_check() -> Result<String, String> {
-    let good = crate::format_payable_address(&pocket(&SEED).address());
+    let good = crate::format_payable_address(&keypair_for(&SEED).address());
     let bad = flip_last_hex(&good);
-    if crate::parse_payable_address(&good) != Some(pocket(&SEED).address()) {
+    if crate::parse_payable_address(&good) != Some(keypair_for(&SEED).address()) {
         return fail("address_check", "accept_well_formed");
     }
     if crate::parse_payable_address(&bad).is_some() {
@@ -286,12 +287,12 @@ fn checkout() -> Result<String, String> {
 
 fn checks() -> Result<String, String> {
     let chain = chain();
-    let payee = pocket(&OTHER).address();
-    match DigitalCheck::issue(&chain, &SEED, payee, Amount::ZERO, 0, [1; 16]) {
+    let payee = keypair_for(&OTHER).address();
+    match DigitalCheque::issue(&chain, &SEED, payee, Amount::ZERO, 0, [1; 16]) {
         Err("check max_amount must be > 0") => {}
         _ => return fail("checks", "refuse_zero"),
     }
-    if DigitalCheck::issue(&chain, &SEED, payee, Amount::from_bits(1), 0, [1; 16]).is_err() {
+    if DigitalCheque::issue(&chain, &SEED, payee, Amount::from_bits(1), 0, [1; 16]).is_err() {
         return fail("checks", "accept_issue");
     }
     Ok(row("checks", "positive_max", "zero_max"))
@@ -322,7 +323,7 @@ fn cold_sign() -> Result<String, String> {
     if crate::require_quantum_safe_account(&hybrid_pk(4)).is_err() {
         return fail("cold_sign", "accept_hybrid");
     }
-    if crate::require_quantum_safe_account(&pocket(&SEED).public_key()).is_ok() {
+    if crate::require_quantum_safe_account(&keypair_for(&SEED).public_key()).is_ok() {
         return fail("cold_sign", "refuse_pocket");
     }
     Ok(row(
@@ -400,7 +401,7 @@ fn duress() -> Result<String, String> {
 
 fn estate_seal() -> Result<String, String> {
     let kit = EstateKit {
-        owner: pocket(&SEED).address(),
+        owner: keypair_for(&SEED).address(),
         legacy_key: vec![1, 2, 3, 4],
         letter: "for the heirs".into(),
     };
@@ -422,20 +423,20 @@ fn estate_seal() -> Result<String, String> {
     Ok(row("estate_seal", "2_of_2", "tampered_card"))
 }
 
-fn family_pockets() -> Result<String, String> {
-    if crate::family_pockets::clip_name("Ada", 40) != "Ada" {
+fn family_accounts() -> Result<String, String> {
+    if crate::family_accounts::clip_name("Ada", 40) != "Ada" {
         return fail("family_pockets", "accept_name");
     }
-    if !crate::family_pockets::clip_name("  ", 40).is_empty() {
+    if !crate::family_accounts::clip_name("  ", 40).is_empty() {
         return fail("family_pockets", "refuse_blank_name");
     }
-    let child = pocket(&OTHER).public_key();
-    if crate::family_pockets::issue_family_grant(&chain(), &SEED, &child, Amount::ZERO, 1, SEED)
+    let child = keypair_for(&OTHER).public_key();
+    if crate::family_accounts::issue_family_grant(&chain(), &SEED, &child, Amount::ZERO, 1, SEED)
         .is_ok()
     {
         return fail("family_pockets", "refuse_zero_cap");
     }
-    if crate::family_pockets::issue_family_grant(
+    if crate::family_accounts::issue_family_grant(
         &chain(),
         &SEED,
         &child,
@@ -451,7 +452,7 @@ fn family_pockets() -> Result<String, String> {
 }
 
 fn free_transfers() -> Result<String, String> {
-    let to = pocket(&OTHER).address();
+    let to = keypair_for(&OTHER).address();
     if crate::sign_free_transfer(&chain(), &SEED, &to, 1, 0, Amount::from_bits(1)).is_err() {
         return fail("free_transfers", "accept_slot");
     }
@@ -462,8 +463,8 @@ fn free_transfers() -> Result<String, String> {
 }
 
 fn group_pledges() -> Result<String, String> {
-    let a = pocket(&SEED).address();
-    let b = pocket(&OTHER).address();
+    let a = keypair_for(&SEED).address();
+    let b = keypair_for(&OTHER).address();
     let ok = crate::group_pledges::group_pledge_total(&[
         (a, Amount::from_bits(1)),
         (b, Amount::from_bits(2)),
@@ -482,8 +483,8 @@ fn group_pledges() -> Result<String, String> {
 }
 
 fn group_tabs() -> Result<String, String> {
-    let me = pocket(&SEED).address();
-    let them = pocket(&OTHER).address();
+    let me = keypair_for(&SEED).address();
+    let them = keypair_for(&OTHER).address();
     if crate::Group::create("friends", me, "me", 1, [1; 16]).is_err() {
         return fail("group_tabs", "accept_create");
     }
@@ -600,10 +601,10 @@ fn htlc_offers() -> Result<String, String> {
 }
 
 fn key_rotation() -> Result<String, String> {
-    let account = crate::pocket_keypair(&SEED).address();
+    let account = crate::account_keypair(&SEED).address();
     crate::key_rotation::plan_key_change(&chain(), &account, None, &SEED, &OTHER, EpochId(1))
         .map_err(|e| format!("key_rotation accept_change {e}"))?;
-    let wrong = crate::pocket_keypair(&OTHER).address();
+    let wrong = crate::account_keypair(&OTHER).address();
     if crate::key_rotation::plan_key_change(&chain(), &wrong, None, &SEED, &OTHER, EpochId(1))
         .is_ok()
     {
@@ -646,7 +647,7 @@ fn lanes() -> Result<String, String> {
 }
 
 fn legacy() -> Result<String, String> {
-    let dest = pocket(&OTHER).address();
+    let dest = keypair_for(&OTHER).address();
     let sealed = crate::seal_legacy_note_512(&SEED, &dest, &OTHER, "a letter");
     match crate::open_legacy_note_512(&SEED, &dest, &sealed) {
         Some(text) if text == "a letter" => {}
@@ -719,16 +720,16 @@ fn liquidity_pools() -> Result<String, String> {
 }
 
 fn metered_checks() -> Result<String, String> {
-    let payee = pocket(&OTHER).address();
+    let payee = keypair_for(&OTHER).address();
     let meter = hybrid_pk(6);
     if meter.to_address() == payee {
         return fail("metered_checks", "meter_collided");
     }
-    match MeteredCheck::issue(&chain(), &SEED, payee, Amount::ZERO, 0, meter, [1; 16]) {
-        Err(crate::MeteredCheckError::ZeroCeiling) => {}
+    match MeteredCheque::issue(&chain(), &SEED, payee, Amount::ZERO, 0, meter, [1; 16]) {
+        Err(crate::MeteredChequeError::ZeroCeiling) => {}
         _ => return fail("metered_checks", "refuse_zero"),
     }
-    if MeteredCheck::issue(
+    if MeteredCheque::issue(
         &chain(),
         &SEED,
         payee,
@@ -798,7 +799,7 @@ fn multisig() -> Result<String, String> {
     if crate::policy_from_uri("xcrmsig1_00").is_some() {
         return fail("multisig", "refuse_uri");
     }
-    if xcr_crypto::MultisigPolicy::new(1, vec![pocket(&SEED).public_key()]).is_some() {
+    if xcr_crypto::MultisigPolicy::new(1, vec![keypair_for(&SEED).public_key()]).is_some() {
         return fail("multisig", "refuse_pocket_member");
     }
     Ok(row("multisig", "hybrid_1_of_2", "pocket_member"))
@@ -905,7 +906,7 @@ fn ownership() -> Result<String, String> {
 
 fn paychan() -> Result<String, String> {
     let id = Hash32::from_bytes([5; 32]);
-    let payer = crate::pocket_keypair(&SEED);
+    let payer = crate::account_keypair(&SEED);
     let sig = crate::sign_paychan_reclaim(&chain(), &SEED, &id);
     if !crate::verify_paychan_reclaim(&chain(), &id, &payer.public_key(), &sig) {
         return fail("paychan", "accept_reclaim");
@@ -961,14 +962,14 @@ fn payment_uri() -> Result<String, String> {
     Ok(row("payment_uri", "xcr_alice", "not_a_uri"))
 }
 
-fn pocket_registration() -> Result<String, String> {
+fn account_registration() -> Result<String, String> {
     let limit = Amount::from_bits(10);
     let grant = Amount::ZERO;
-    let (address, key, sig) = crate::sign_pocket_registration(&chain(), &SEED, limit, grant);
-    if !crate::verify_pocket_registration(&chain(), &address, &key, limit, grant, &sig) {
+    let (address, key, sig) = crate::sign_account_registration(&chain(), &SEED, limit, grant);
+    if !crate::verify_account_registration(&chain(), &address, &key, limit, grant, &sig) {
         return fail("pocket_registration", "accept_sig");
     }
-    if crate::verify_pocket_registration(
+    if crate::verify_account_registration(
         &chain(),
         &address,
         &key,
@@ -1045,7 +1046,7 @@ fn qr() -> Result<String, String> {
 }
 
 fn recipient() -> Result<String, String> {
-    let good = crate::format_payable_address(&pocket(&SEED).address());
+    let good = crate::format_payable_address(&keypair_for(&SEED).address());
     if crate::parse_recipient(&good).is_err() {
         return fail("recipient", "accept_address");
     }
@@ -1137,7 +1138,13 @@ fn shamir() -> Result<String, String> {
 }
 
 fn silent_sos() -> Result<String, String> {
-    let msg = SosMessage::new(SosReason::Drill, &pocket(&SEED).address(), 1, 1, [2; 8]);
+    let msg = SosMessage::new(
+        SosReason::Drill,
+        &keypair_for(&SEED).address(),
+        1,
+        1,
+        [2; 8],
+    );
     let memo = msg.to_memo(&SEED);
     if !crate::looks_like_sos_memo(&memo) {
         return fail("silent_sos", "accept_memo");
@@ -1206,13 +1213,13 @@ fn vault_ledger() -> Result<String, String> {
 }
 
 fn wallet_keys() -> Result<String, String> {
-    let mut kp = pocket(&SEED);
+    let mut kp = keypair_for(&SEED);
     let digest = Hash32::from_bytes([9; 32]);
     let sig = crate::sign_self_contained(&mut kp, digest.as_bytes());
-    if !crate::verify_pocket_sig(&kp.public_key(), &kp.address(), &digest, &sig) {
+    if !crate::verify_address_sig(&kp.public_key(), &kp.address(), &digest, &sig) {
         return fail("wallet_keys", "accept_sig");
     }
-    if crate::verify_pocket_sig(&kp.public_key(), &kp.address(), &digest, &[]) {
+    if crate::verify_address_sig(&kp.public_key(), &kp.address(), &digest, &[]) {
         return fail("wallet_keys", "refuse_empty_sig");
     }
     Ok(row("wallet_keys", "pocket_sig", "empty_sig"))
@@ -1235,7 +1242,7 @@ fn wallet_notebook() -> Result<String, String> {
     {
         return fail("wallet_notebook", "refuse_over_limit");
     }
-    let good = crate::format_payable_address(&pocket(&SEED).address());
+    let good = crate::format_payable_address(&keypair_for(&SEED).address());
     if book.add_contact("Ada", &good, now).is_err() {
         return fail("wallet_notebook", "accept_contact");
     }

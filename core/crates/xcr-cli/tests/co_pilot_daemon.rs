@@ -137,12 +137,12 @@ fn now() -> u64 {
 fn balance(addr: Address, node: SocketAddr) -> Amount {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
         Duration::from_secs(8),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
@@ -463,7 +463,7 @@ fn the_shield_and_the_co_pilot_on_a_real_daemon() {
     );
     match send_with_shield(
         &alice_seed,
-        &Recipient::Pocket(hex(&bob)),
+        &Recipient::Account(hex(&bob)),
         xcr(8),
         fee(),
         "",
@@ -581,7 +581,7 @@ fn the_shield_and_the_co_pilot_on_a_real_daemon() {
     // --- 5. Sent through the shield, it leaves as a cancellable send and Carol is told. ---
     let shielded = match send_with_shield(
         &alice_seed,
-        &Recipient::Pocket(hex(&mallory)),
+        &Recipient::Account(hex(&mallory)),
         xcr(6),
         fee(),
         "",

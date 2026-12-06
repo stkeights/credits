@@ -222,7 +222,7 @@ pub fn run(cmd: OwnershipCommand, ctx: &OwnershipCtx<'_>) -> OwnershipUpdate {
         now_unix,
         needs_load,
     } = *ctx;
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     let mut u = OwnershipUpdate::default();
     let mut reload = true;
     match cmd {

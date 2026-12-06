@@ -77,11 +77,11 @@ pub fn cli_export_view_key(wallet_path: &Path) -> io::Result<String> {
 }
 
 /// The online device's half of a prepared claim: the request the offline device signs, the
-/// Pocket key the claims name, and the spend key commitment the signatures are checked against.
+/// Account key the claims name, and the spend key commitment the signatures are checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColdClaimBundle {
     pub request: ColdClaimRequest,
-    /// The cold wallet's Pocket key: the payments go to its address.
+    /// The cold wallet's Account key: the payments go to its address.
     pub account_key: PublicKey,
     /// Commitment to the cold wallet's stealth spend key (from its view key).
     pub spend_pub: [u8; 32],
@@ -181,18 +181,18 @@ fn scan_with_view_key(
                     view_tag: *view_tag,
                     one_time_address: *one_time_address,
                 };
-                let (kdf, memo_key) = view.scan_and_open_with_memo_key(&candidate)?;
+                let (stealth_tweak, memo_key) = view.scan_and_open_with_memo_key(&candidate)?;
                 // Older outputs used the retired cipher: read-only legacy fallback.
                 let memo = open_stealth_memo(&memo_key, memo)
                     .or_else(|| open_legacy_stealth_memo_v1(&memo_key, memo))
-                    .or_else(|| open_legacy_stealth_memo_v1(&kdf, memo));
+                    .or_else(|| open_legacy_stealth_memo_v1(&stealth_tweak, memo));
                 Some((
                     FoundColdPayment {
                         one_time_address: *one_time_address,
                         amount: *amount,
                         memo,
                     },
-                    kdf,
+                    stealth_tweak,
                 ))
             })
             .collect()
@@ -219,7 +219,7 @@ fn scan_with_view_key(
 
 /// Online watch-only claim step 1, in memory: finds the cold wallet's unclaimed private
 /// payments with its view key (`xcrview1_...`, from `export-view-key`) and prepares the claim
-/// of up to [`MAX_COLD_CLAIMS`] of them into the Pocket of `account_key_hex66` (from
+/// of up to [`MAX_COLD_CLAIMS`] of them into the Account of `account_key_hex66` (from
 /// `export-pubkey`). Needs no private key.
 pub fn cold_claim_prepare(
     view_key_uri: &str,
@@ -243,9 +243,9 @@ pub fn cold_claim_prepare(
     let claims: Vec<ColdClaim> = hits
         .iter()
         .take(MAX_COLD_CLAIMS)
-        .map(|(p, kdf)| ColdClaim {
+        .map(|(p, stealth_tweak)| ColdClaim {
             one_time_address: p.one_time_address,
-            kdf: *kdf,
+            stealth_tweak: *stealth_tweak,
             amount: p.amount,
         })
         .collect();
@@ -286,9 +286,9 @@ pub fn cli_cold_claim_prepare(
 pub struct ColdClaimOutcome {
     pub one_time_address: Address,
     pub accepted: bool,
-    /// What reached the Pocket (zero if refused).
+    /// What reached the Account (zero if refused).
     pub claimed: Amount,
-    pub new_pocket_balance: Amount,
+    pub new_account_balance: Amount,
     pub message: String,
 }
 
@@ -304,10 +304,10 @@ pub fn cold_claim_submit(
             node_addr,
             &NodeRpcRequest::ClaimStealthUtxo {
                 one_time_address: c.claim.one_time_address,
-                claimant_pocket: bundle.request.claimant(),
+                claimant_account: bundle.request.claimant(),
                 claimant_pubkey: bundle.account_key,
                 spend_pub: bundle.spend_pub,
-                kdf: c.claim.kdf,
+                stealth_tweak: c.claim.stealth_tweak,
                 claim_signature: c.signature.clone(),
             },
             DEFAULT_RPC_TIMEOUT,
@@ -316,7 +316,7 @@ pub fn cold_claim_submit(
             NodeRpcResponse::StealthClaimReceipt {
                 accepted,
                 claimed_amount,
-                new_pocket_balance,
+                new_account_balance,
                 message,
                 ..
             } => ColdClaimOutcome {
@@ -327,14 +327,14 @@ pub fn cold_claim_submit(
                 } else {
                     Amount::ZERO
                 },
-                new_pocket_balance,
+                new_account_balance,
                 message,
             },
             other => ColdClaimOutcome {
                 one_time_address: c.claim.one_time_address,
                 accepted: false,
                 claimed: Amount::ZERO,
-                new_pocket_balance: Amount::ZERO,
+                new_account_balance: Amount::ZERO,
                 message: format!("unexpected reply: {other:?}"),
             },
         });
@@ -344,7 +344,7 @@ pub fn cold_claim_submit(
 
 /// Online watch-only claim step 3, in memory: checks the offline device's reply (the whole
 /// `xcrclaimsig1_...` text or its QR parts in any order) and sends the claims. Nothing is sent
-/// unless every signature is a valid claim into the bundle's Pocket.
+/// unless every signature is a valid claim into the bundle's Account.
 pub fn cold_claim_broadcast(
     bundle: &ColdClaimBundle,
     signed_reply: &str,

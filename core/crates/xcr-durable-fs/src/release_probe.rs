@@ -36,11 +36,14 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(windows)]
         relax(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
 fn relax(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -76,16 +79,16 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 }
 
 fn names() -> Result<(), String> {
-    if sibling_tmp_path(Path::new("a/wallet.dat")) != PathBuf::from("a/wallet.dat.tmp") {
+    if sibling_tmp_path(Path::new("a/wallet.dat")) != Path::new("a/wallet.dat.tmp") {
         return fail("a temporary name dropped the original extension");
     }
-    if sibling_tmp_path(Path::new("x")) != PathBuf::from("x.tmp") {
+    if sibling_tmp_path(Path::new("x")) != Path::new("x.tmp") {
         return fail("a temporary name did not add .tmp to a bare file");
     }
-    if sibling_tmp_path(Path::new("a.b.c")) != PathBuf::from("a.b.c.tmp") {
+    if sibling_tmp_path(Path::new("a.b.c")) != Path::new("a.b.c.tmp") {
         return fail("a temporary name replaced the extension instead of adding .tmp");
     }
-    if sibling_tmp_path(Path::new("")) != PathBuf::from(".tmp") {
+    if sibling_tmp_path(Path::new("")) != Path::new(".tmp") {
         return fail("a temporary name of an empty path was not .tmp");
     }
     Ok(())

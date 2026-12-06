@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Milestone pledges against a real ledger: funding, tranche releases at seal times, the
-//! backer veto and its refund, Pockets that are missing when money is due, and the plain
+//! backer veto and its refund, Accounts that are missing when money is due, and the plain
 //! pledge beside them.
 
 use super::*;
@@ -56,7 +56,7 @@ const BEN: [u8; 32] = [0xBE; 32];
 const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB1; 32];
 const CAROL: [u8; 32] = [0xCA; 32];
-/// Someone with a Pocket who backs nothing.
+/// Someone with an Account who backs nothing.
 const MALLORY: [u8; 32] = [0x3F; 32];
 const T0: u64 = 1_900_000_000;
 const DEADLINE: u64 = T0 + 1_000;
@@ -73,7 +73,7 @@ fn bits(n: u64) -> Amount {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_sdk::pocket_keypair(seed).address()
+    xcr_sdk::account_keypair(seed).address()
 }
 
 /// 25% at funding, 35% at [`SECOND`], 40% at [`THIRD`].
@@ -105,7 +105,7 @@ struct World {
 
 impl World {
     /// Alice, Bob, Carol and Mallory hold 100 XCR each; the creator and the beneficiary hold
-    /// a Pocket with nothing in it.
+    /// an Account with nothing in it.
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("xcr_milestone_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -128,11 +128,11 @@ impl World {
             (CREATOR, 10),
             (BEN, 0),
         ] {
-            let kp = xcr_sdk::pocket_keypair(&seed);
-            l.append(WalRecord::UpsertPocket {
+            let kp = xcr_sdk::account_keypair(&seed);
+            l.append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(credits), xcr(1_000)),
+                state: AccountState::new(xcr(credits), xcr(1_000)),
             })
             .unwrap();
         }
@@ -146,7 +146,7 @@ impl World {
     }
 
     fn balance(&self, seed: &[u8; 32]) -> u64 {
-        self.l.pockets[&addr(seed)].state.balance.bits()
+        self.l.accounts[&addr(seed)].state.balance.bits()
     }
 
     fn pledge(&self, id: &Hash32) -> &StoredMilestonePledge {
@@ -157,7 +157,7 @@ impl World {
         self.l.supply_check_report().locked_contracts_total.bits()
     }
 
-    /// The supply check, exact: what the ledger accounts for (Pockets, archived Pockets and
+    /// The supply check, exact: what the ledger accounts for (Accounts, archived Accounts and
     /// money held by contracts) plus the fees its users paid is what it started with.
     fn check(&self) {
         assert_eq!(
@@ -219,7 +219,7 @@ impl World {
     /// What every node does after a seal's operations: pays what has fallen due by `now`.
     /// Checks that it only ever credits. Returns how many pledges changed.
     fn settle(&mut self, now: u64) -> usize {
-        self.l.watch_spenders();
+        self.l.track_debited_accounts();
         let changed = settle_milestone_pledges(&mut self.l, now).unwrap();
         assert!(
             self.l.end_spend_guard().is_empty(),
@@ -260,14 +260,14 @@ impl World {
         self.check();
     }
 
-    /// Archives the Pocket of `seed`: the address has no Pocket until it is revived.
+    /// Archives the Account of `seed`: the address has no Account until it is revived.
     fn archive(&mut self, seed: &[u8; 32]) -> ArchivedBatch {
         let batch = self
             .l
-            .archive_pockets(&[addr(seed)], EpochId(2), false)
+            .archive_accounts(&[addr(seed)], EpochId(2), false)
             .unwrap()
             .unwrap();
-        assert!(!self.l.pockets.contains_key(&addr(seed)));
+        assert!(!self.l.accounts.contains_key(&addr(seed)));
         self.check();
         batch
     }
@@ -275,7 +275,7 @@ impl World {
     fn revive(&mut self, seed: &[u8; 32], batch: &ArchivedBatch) {
         let (leaf, proof) = batch.tree.prove(&addr(seed)).unwrap();
         self.l
-            .revive_archived_pocket(batch.tree.root(), &leaf, &proof, None)
+            .revive_archived_account(batch.tree.root(), &leaf, &proof, None)
             .unwrap();
         self.check();
     }
@@ -298,7 +298,7 @@ fn create_req(
     deadline: u64,
     salt: u8,
 ) -> (NodeRpcRequest, Hash32) {
-    let (creator, creator_pubkey, id, sig65) = sign_milestone_pledge_create(
+    let (creator, creator_pubkey, id, signature_bytes) = sign_milestone_pledge_create(
         &crate::test_chain(),
         &CREATOR,
         &addr(&BEN),
@@ -325,14 +325,14 @@ fn create_req(
                 .collect(),
             fee: bits(FEE),
             salt: [salt; 16],
-            sig65,
+            signature_bytes,
         },
         id,
     )
 }
 
 fn join_req(seed: &[u8; 32], id: &Hash32, amount: Amount, salt: u8) -> NodeRpcRequest {
-    let (backer, backer_pubkey, pledge_id, sig65) = sign_group_pledge_join(
+    let (backer, backer_pubkey, pledge_id, signature_bytes) = sign_group_pledge_join(
         &crate::test_chain(),
         seed,
         id,
@@ -348,12 +348,12 @@ fn join_req(seed: &[u8; 32], id: &Hash32, amount: Amount, salt: u8) -> NodeRpcRe
         amount,
         fee: bits(FEE),
         salt: [salt; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
 fn veto_req(seed: &[u8; 32], id: &Hash32, withdraw: bool, salt: u8) -> NodeRpcRequest {
-    let (backer, backer_pubkey, veto_id, sig65) = sign_group_pledge_veto(
+    let (backer, backer_pubkey, veto_id, signature_bytes) = sign_group_pledge_veto(
         &crate::test_chain(),
         seed,
         id,
@@ -369,7 +369,7 @@ fn veto_req(seed: &[u8; 32], id: &Hash32, withdraw: bool, salt: u8) -> NodeRpcRe
         withdraw,
         fee: bits(FEE),
         salt: [salt; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -474,25 +474,25 @@ fn a_seal_long_after_several_unlocks_pays_them_together() {
 }
 
 #[test]
-fn a_beneficiary_without_a_pocket_is_paid_once_it_has_one() {
+fn a_beneficiary_without_an_account_is_paid_once_it_has_one() {
     let mut w = World::new("nopocket");
     let id = w.create(xcr(40), 1);
-    // The beneficiary's Pocket is archived after the pledge was created.
+    // The beneficiary's Account is archived after the pledge was created.
     let batch = w.archive(&BEN);
     w.ok(&join_req(&ALICE, &id, xcr(10), 1), T0 + 10);
     w.ok(&join_req(&BOB, &id, xcr(30), 1), T0 + 10);
     assert_eq!(w.pledge(&id).status, MILESTONE_FUNDED);
 
-    // Nothing is released, nothing is lost, and no Pocket appears for the address.
+    // Nothing is released, nothing is lost, and no Account appears for the address.
     for now in [T0 + 10, SECOND, SECOND + 1] {
         assert_eq!(w.settle(now), 0);
         assert_eq!(w.pledge(&id).released_tranches, 0);
         assert_eq!(w.locked(), xcr(40).bits());
-        assert!(!w.l.pockets.contains_key(&addr(&BEN)));
+        assert!(!w.l.accounts.contains_key(&addr(&BEN)));
     }
     w.reopen_and_compact();
 
-    // The Pocket comes back: the next seal pays both tranches that are due by then.
+    // The Account comes back: the next seal pays both tranches that are due by then.
     w.revive(&BEN, &batch);
     assert_eq!(w.settle(SECOND + 2), 1);
     assert_eq!(w.pledge(&id).released_tranches, 2);
@@ -641,7 +641,7 @@ fn vetoes_that_must_be_refused() {
     let nowhere = Hash32::from_bytes([9; 32]);
     w.refused(&veto_req(&ALICE, &nowhere, false, 1), T0 + 20, "not found");
     // A fee below the minimum.
-    let (backer, backer_pubkey, veto_id, sig65) = sign_group_pledge_veto(
+    let (backer, backer_pubkey, veto_id, signature_bytes) = sign_group_pledge_veto(
         &crate::test_chain(),
         &ALICE,
         &id,
@@ -657,17 +657,23 @@ fn vetoes_that_must_be_refused() {
         withdraw: false,
         fee: bits(FEE - 1),
         salt: [1; 16],
-        sig65,
+        signature_bytes,
     };
     w.refused(&cheap, T0 + 20, "fee below");
     // Mallory's signature under Alice's name.
-    let NodeRpcRequest::VetoGroupPledge { sig65: forged, .. } = veto_req(&MALLORY, &id, false, 1)
+    let NodeRpcRequest::VetoGroupPledge {
+        signature_bytes: forged,
+        ..
+    } = veto_req(&MALLORY, &id, false, 1)
     else {
         unreachable!()
     };
     let mut forgery = veto_req(&ALICE, &id, false, 1);
-    if let NodeRpcRequest::VetoGroupPledge { sig65, .. } = &mut forgery {
-        *sig65 = forged;
+    if let NodeRpcRequest::VetoGroupPledge {
+        signature_bytes, ..
+    } = &mut forgery
+    {
+        *signature_bytes = forged;
     }
     w.refused(&forgery, T0 + 20, "invalid veto signature");
     // A veto sent as a withdrawal: the signature is over the other digest.
@@ -692,7 +698,7 @@ fn vetoes_that_must_be_refused() {
     assert_eq!(w.pledge(&id).vetoes, vec![addr(&ALICE)]);
 
     // A plain pledge has no veto, and a milestone pledge has no manual finalize.
-    let (creator, creator_pubkey, plain_id, sig65) = sign_group_pledge_create(
+    let (creator, creator_pubkey, plain_id, signature_bytes) = sign_group_pledge_create(
         &crate::test_chain(),
         &CREATOR,
         &addr(&BEN),
@@ -714,7 +720,7 @@ fn vetoes_that_must_be_refused() {
             deadline_unix: DEADLINE,
             fee: bits(FEE),
             salt: [3; 16],
-            sig65,
+            signature_bytes,
         },
         T0 + 24,
     );
@@ -777,19 +783,19 @@ fn a_veto_can_be_withdrawn_until_the_threshold_is_crossed() {
 }
 
 #[test]
-fn a_backer_without_a_pocket_does_not_block_a_veto_refund_and_is_paid_later() {
+fn a_backer_without_an_account_does_not_block_a_veto_refund_and_is_paid_later() {
     let mut w = World::new("owed");
     let id = w.create(xcr(40), 1);
     w.ok(&join_req(&ALICE, &id, xcr(10), 1), T0 + 10);
     w.ok(&join_req(&BOB, &id, xcr(10), 1), T0 + 10);
     w.ok(&join_req(&CAROL, &id, xcr(20), 1), T0 + 10);
     assert_eq!(w.settle(T0 + 10), 1);
-    // Carol's Pocket is archived while her money is in the pledge.
+    // Carol's Account is archived while her money is in the pledge.
     let batch = w.archive(&CAROL);
 
     w.ok(&veto_req(&ALICE, &id, false, 1), T0 + 20);
     w.ok(&veto_req(&BOB, &id, false, 1), T0 + 20);
-    // Exactly half: Carol would have to veto too, and without a Pocket she cannot pay to.
+    // Exactly half: Carol would have to veto too, and without an Account she cannot pay to.
     assert_eq!(w.pledge(&id).status, MILESTONE_FUNDED);
     w.refused(
         &veto_req(&CAROL, &id, false, 1),
@@ -809,8 +815,8 @@ fn a_backer_without_a_pocket_does_not_block_a_veto_refund_and_is_paid_later() {
     assert_eq!(w.pledge(&id).owed, vec![(addr(&CAROL), xcr(15))]);
     assert!(w.pledge(&id).is_live());
     assert_eq!(w.locked(), xcr(15).bits());
-    assert!(!w.l.pockets.contains_key(&addr(&CAROL)));
-    // Later seals change nothing while she has no Pocket, and the pledge is never cleared
+    assert!(!w.l.accounts.contains_key(&addr(&CAROL)));
+    // Later seals change nothing while she has no Account, and the pledge is never cleared
     // away while it owes her.
     assert_eq!(w.settle(THIRD + 1_000_000), 0);
     assert_eq!(w.l.prune_closed_contracts(u64::MAX, 3_600), 0);
@@ -857,7 +863,7 @@ fn a_pledge_below_its_goal_is_refunded_at_the_deadline_by_the_seal() {
         "deadline has passed",
     );
 
-    // Alice has her 12 XCR back; Bob, who has no Pocket, is owed his 5 and blocks nobody.
+    // Alice has her 12 XCR back; Bob, who has no Account, is owed his 5 and blocks nobody.
     assert_eq!(w.settle(DEADLINE), 1);
     let p = w.pledge(&id).clone();
     assert_eq!(p.status, MILESTONE_REFUNDED);
@@ -978,30 +984,30 @@ fn creation_is_checked_and_cannot_be_replayed_after_the_pledge_is_cleared_away()
 }
 
 #[test]
-fn each_operation_lowers_only_the_pocket_that_pays_for_it() {
+fn each_operation_lowers_only_the_account_that_pays_for_it() {
     let mut w = World::new("spenders");
     let id = w.create(xcr(40), 1);
-    let spenders_of = |w: &mut World, req: &NodeRpcRequest, now: u64| {
-        w.l.watch_spenders();
+    let debited_accounts_of = |w: &mut World, req: &NodeRpcRequest, now: u64| {
+        w.l.track_debited_accounts();
         w.ok(req, now);
         w.l.end_spend_guard()
     };
     let only = |seed: &[u8; 32]| BTreeSet::from([addr(seed)]);
     assert_eq!(
-        spenders_of(&mut w, &join_req(&ALICE, &id, xcr(10), 1), T0 + 10),
+        debited_accounts_of(&mut w, &join_req(&ALICE, &id, xcr(10), 1), T0 + 10),
         only(&ALICE)
     );
     assert_eq!(
-        spenders_of(&mut w, &join_req(&BOB, &id, xcr(30), 1), T0 + 10),
+        debited_accounts_of(&mut w, &join_req(&BOB, &id, xcr(30), 1), T0 + 10),
         only(&BOB)
     );
     w.settle(T0 + 10);
     // Bob's veto passes and decides a refund of 22.5 XCR to Bob himself. The record still
-    // lowers his Pocket by the fee, so the seal reserves it; the refund is a later credit.
+    // lowers his Account by the fee, so the seal reserves it; the refund is a later credit.
     let before = w.balance(&BOB);
     let records = w.l.record_count();
     assert_eq!(
-        spenders_of(&mut w, &veto_req(&BOB, &id, false, 1), T0 + 20),
+        debited_accounts_of(&mut w, &veto_req(&BOB, &id, false, 1), T0 + 20),
         only(&BOB)
     );
     assert_eq!(w.l.record_count(), records + 1);
@@ -1105,7 +1111,7 @@ fn the_status_query_shows_the_schedule_the_vetoes_and_what_a_veto_would_refund()
 fn a_plain_pledge_works_as_before_beside_a_milestone_pledge() {
     let mut w = World::new("plain");
     let milestone = w.create(xcr(40), 1);
-    let (creator, creator_pubkey, plain, sig65) = sign_group_pledge_create(
+    let (creator, creator_pubkey, plain, signature_bytes) = sign_group_pledge_create(
         &crate::test_chain(),
         &CREATOR,
         &addr(&BEN),
@@ -1128,7 +1134,7 @@ fn a_plain_pledge_works_as_before_beside_a_milestone_pledge() {
             deadline_unix: DEADLINE,
             fee: bits(FEE),
             salt: [1; 16],
-            sig65,
+            signature_bytes,
         },
         T0,
     );
@@ -1163,7 +1169,7 @@ fn a_plain_pledge_works_as_before_beside_a_milestone_pledge() {
 #[test]
 fn a_plain_pledge_takes_no_backers_from_its_deadline_on() {
     let mut w = World::new("plain_late");
-    let (creator, creator_pubkey, plain, sig65) = sign_group_pledge_create(
+    let (creator, creator_pubkey, plain, signature_bytes) = sign_group_pledge_create(
         &crate::test_chain(),
         &CREATOR,
         &addr(&BEN),
@@ -1185,7 +1191,7 @@ fn a_plain_pledge_takes_no_backers_from_its_deadline_on() {
             deadline_unix: DEADLINE,
             fee: bits(FEE),
             salt: [2; 16],
-            sig65,
+            signature_bytes,
         },
         T0,
     );
@@ -1218,13 +1224,13 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
     let mut others = Vec::new();
     for n in 0..(MAX_PLEDGE_BACKERS as u64 - 1) {
         let key = xcr_crypto::PublicKey {
-            scheme: xcr_crypto::SignatureScheme::PocketSchnorr25519,
+            scheme: xcr_crypto::SignatureScheme::AccountSchnorr25519,
             merkle_root: xcr_crypto::domain_hash("XCR.TEST.MILESTONE.BACKER", &[&n.to_le_bytes()]),
         };
-        w.l.append_nosync(WalRecord::UpsertPocket {
+        w.l.append_nosync(WalRecord::UpsertAccount {
             address: key.to_address(),
             public_key: key,
-            state: PocketState::new(Amount::ZERO, xcr(10)),
+            state: AccountState::new(Amount::ZERO, xcr(10)),
         })
         .unwrap();
         others.push((key.to_address(), bits(50_003 + 7 * n)));
@@ -1241,7 +1247,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
         w.l.append(WalRecord::UpsertMilestonePledge {
             tx_id: id,
             pledge,
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();
@@ -1291,7 +1297,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
     let decided = WalRecord::UpsertMilestonePledge {
         tx_id: id,
         pledge: vetoed.clone(),
-        pocket_updates: vec![(addr(&ALICE), bits(w.balance(&ALICE)))],
+        account_updates: vec![(addr(&ALICE), bits(w.balance(&ALICE)))],
         fee_burned: Amount::ZERO,
     };
     assert!(decided.payload_size_hint() < 64 * 1024);
@@ -1315,7 +1321,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
     );
     w.reopen_and_compact();
 
-    // One settlement record credits all 500 Pockets, each with exactly its share.
+    // One settlement record credits all 500 Accounts, each with exactly its share.
     let alice_before = w.balance(&ALICE);
     let records = w.l.record_count();
     assert_eq!(w.settle(T0 + 9), 1);
@@ -1328,7 +1334,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
             0
         };
         assert_eq!(
-            w.l.pockets[backer].state.balance.bits(),
+            w.l.accounts[backer].state.balance.bits(),
             before + share.bits()
         );
         paid += share.bits();
@@ -1337,7 +1343,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
     let paid_record = WalRecord::UpsertMilestonePledge {
         tx_id: id,
         pledge: w.pledge(&id).clone(),
-        pocket_updates: vetoed.owed.clone(),
+        account_updates: vetoed.owed.clone(),
         fee_burned: Amount::ZERO,
     };
     assert!(paid_record.payload_size_hint() < 64 * 1024);
@@ -1354,7 +1360,7 @@ fn plain_create_req(
     fee: Amount,
     salt: u8,
 ) -> (NodeRpcRequest, Hash32) {
-    let (creator, creator_pubkey, id, sig65) = sign_group_pledge_create(
+    let (creator, creator_pubkey, id, signature_bytes) = sign_group_pledge_create(
         &crate::test_chain(),
         seed,
         &addr(&BEN),
@@ -1376,7 +1382,7 @@ fn plain_create_req(
             deadline_unix: deadline,
             fee,
             salt: [salt; 16],
-            sig65,
+            signature_bytes,
         },
         id,
     )
@@ -1389,7 +1395,7 @@ fn plain_create_req(
 fn creating_a_pledge_costs_the_fee_and_its_deadline_is_bounded() {
     let mut w = World::new("create_fee");
     let year = xcr_contracts::group_pledges::MAX_GROUP_PLEDGE_SPAN_SECS;
-    // Below the minimum fee, or from a Pocket that cannot pay it: refused.
+    // Below the minimum fee, or from an Account that cannot pay it: refused.
     let (cheap, _) = plain_create_req(&CREATOR, DEADLINE, bits(FEE - 1), 1);
     w.refused(&cheap, T0, "fee below");
     let (broke, _) = plain_create_req(&BEN, DEADLINE, bits(FEE), 1);

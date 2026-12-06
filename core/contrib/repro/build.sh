@@ -50,7 +50,8 @@
 #   --jobs <n>            limit parallel compile jobs (the result is the same either way)
 #
 # Needs Docker or Podman (XCR_CONTAINER=podman to choose), about 15 GB of disk space, and an
-# x86-64 machine (or emulation). Network access is used only to build the image.
+# x86-64 machine (or emulation). Network access is used to build the image and fetch the pinned
+# xcr-immutable commit.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -83,26 +84,62 @@ if ! git -C "$ROOT" diff --quiet "$REF" -- contrib/repro; then
     exit 1
 fi
 
+IMM_REV="$(git -C "$ROOT" show "$REF:contrib/repro/xcr-immutable.rev" 2>/dev/null | sed -e 's/#.*//' -e 's/[[:space:]]//g' | grep -v '^$' | head -n 1 || true)"
+[ -n "$IMM_REV" ] || { echo "error: $REF has no revision in contrib/repro/xcr-immutable.rev" >&2; exit 1; }
+case "$IMM_REV" in
+    HEAD)
+        case "$REF" in
+            v* | refs/tags/v*)
+                echo "error: release tag $REF must pin a 40-hex commit SHA in contrib/repro/xcr-immutable.rev, not HEAD" >&2
+                exit 1
+                ;;
+        esac
+        if git -C "$ROOT" rev-parse -q --verify "refs/tags/$REF" >/dev/null; then
+            case "$REF" in
+                v*)
+                    echo "error: release tag $REF must pin a 40-hex commit SHA in contrib/repro/xcr-immutable.rev, not HEAD" >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+        ;;
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+        ;;
+    *)
+        echo "error: invalid xcr-immutable revision '$IMM_REV' in contrib/repro/xcr-immutable.rev" >&2
+        exit 1
+        ;;
+esac
+
 [ -n "$OUT" ] || OUT="$PWD/repro-$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '_')"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
+RULES="${XCR_IMMUTABLE_HOST:-$(dirname "$ROOT")/xcr-immutable}"
+if [ ! -f "$RULES/Cargo.toml" ]; then
+    RULES="$OUT/xcr-immutable-src"
+    if [ ! -d "$RULES/.git" ]; then
+        echo "==> Cloning https://github.com/xcr-org/xcr-immutable.git into $RULES"
+        git clone --quiet https://github.com/xcr-org/xcr-immutable.git "$RULES"
+    fi
+    if [ "$IMM_REV" != HEAD ] && ! git -C "$RULES" cat-file -e "$IMM_REV^{commit}" 2>/dev/null; then
+        git -C "$RULES" fetch --quiet origin "$IMM_REV"
+    fi
+fi
+RULES="$(cd "$RULES" && pwd)"
+
 # The image is named after the Dockerfile's hash, so a changed environment is never confused
 # with an old one.
 IMAGE="xcr-core-repro:$(sha256sum "$ROOT/contrib/repro/Dockerfile" | cut -c1-16)"
-RULES="$(dirname "$ROOT")/xcr-immutable"
-if [ ! -f "$RULES/Cargo.toml" ]; then
-    echo "error: check out https://github.com/xcr-org/xcr-immutable next to xcr-core" >&2
-    exit 1
-fi
 
 echo "==> Preparing the build environment ($IMAGE)"
 "$ENGINE" build -t "$IMAGE" -f "$ROOT/contrib/repro/Dockerfile" "$ROOT/contrib/repro"
 
 echo "==> Building $REF"
 "$ENGINE" run --rm --user "$(id -u):$(id -g)" \
-    -e HOME=/tmp -e XCR_REF="$REF" -e XCR_TARGETS="${XCR_TARGETS:-}" -e XCR_JOBS="${XCR_JOBS:-}" \
-    -v "$ROOT:/xcr:ro" -v "$(dirname "$ROOT")/xcr-immutable:/xcr-immutable:ro" -v "$OUT:/out" \
+    -e HOME=/tmp -e XCR_REF="$REF" -e XCR_IMMUTABLE_SRC=/xcr-immutable \
+    -e XCR_TARGETS="${XCR_TARGETS:-}" -e XCR_JOBS="${XCR_JOBS:-}" \
+    -v "$ROOT:/xcr:ro" -v "$RULES:/xcr-immutable:ro" -v "$OUT:/out" \
     "$IMAGE" sh /xcr/contrib/repro/build-inside.sh
 
 echo "==> $OUT/dist/SHA256SUMS"

@@ -37,8 +37,8 @@ use xcr_contracts::vault::sign_guardian_cancel;
 use xcr_crypto::{EphemeralLeafStore, Keypair, SignatureScheme};
 use xcr_storage::StoredGuardianKey;
 use xcr_storage::WalRecord;
+use xcr_types::{AccountState, MIN_BASE_FEE_BITS};
 use xcr_types::{Amount, Hash32};
-use xcr_types::{MIN_BASE_FEE_BITS, PocketState};
 
 fn temp_ledger(tag: &str) -> (std::path::PathBuf, PersistentLedger) {
     let dir = std::env::temp_dir().join(format!("xcr_vault_legacy_{tag}_{}", std::process::id()));
@@ -72,17 +72,17 @@ fn safety_vault_deposit_queue_and_wots_guardian_emergency_cancel_conserve_supply
         })
         .unwrap();
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: owner_kp.address(),
             public_key: owner_kp.public_key(),
-            state: PocketState::new(minted, Amount::from_credits(25).unwrap()),
+            state: AccountState::new(minted, Amount::from_credits(25).unwrap()),
         })
         .unwrap();
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: thief_kp.address(),
             public_key: thief_kp.public_key(),
-            state: PocketState::new(Amount::ZERO, Amount::from_credits(25).unwrap()),
+            state: AccountState::new(Amount::ZERO, Amount::from_credits(25).unwrap()),
         })
         .unwrap();
     ledger
@@ -101,7 +101,7 @@ fn safety_vault_deposit_queue_and_wots_guardian_emergency_cancel_conserve_supply
     let mut fees = 0i64;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
 
-    // 1. Deposit 800 XCR into Safety Vault (even though Pocket daily_limit is 25 XCR!).
+    // 1. Deposit 800 XCR into Safety Vault (even though Account daily_limit is 25 XCR!).
     let dep_amt = Amount::from_credits(800).unwrap();
     let dep_salt = [1u8; 16];
     let dep_id = vault_deposit_digest(

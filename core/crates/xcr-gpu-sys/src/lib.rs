@@ -170,7 +170,7 @@ __kernel void zk_fold_search(__global const uint* params, __global volatile uint
 pub const MAX_OPENCL_BATCH_THREADS: u32 = 0x00ff_fffe;
 
 #[inline]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) const fn unpack_opencl_winner(base_nonce: u64, packed: u32) -> (u64, u32) {
     let zeros = packed >> 24;
     let gid = (packed & 0x00ff_ffff) as u64;
@@ -178,7 +178,7 @@ pub(crate) const fn unpack_opencl_winner(base_nonce: u64, packed: u32) -> (u64, 
 }
 
 #[inline]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) fn clamp_work_sizes(
     batch_threads: u32,
     max_work_group_size: usize,
@@ -215,14 +215,24 @@ pub fn component_probe() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+/// Trusted absolute OpenCL ICD loader paths on Linux (`NODE-19`: never bare `libOpenCL.so.1`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const LINUX_OPENCL_SYSTEM_PATHS: &[&std::ffi::CStr] = &[
+    c"/usr/lib/x86_64-linux-gnu/libOpenCL.so.1",
+    c"/usr/lib/aarch64-linux-gnu/libOpenCL.so.1",
+    c"/usr/lib64/libOpenCL.so.1",
+    c"/usr/lib/libOpenCL.so.1",
+    c"/usr/local/cuda/lib64/libOpenCL.so.1",
+    c"/opt/rocm/opencl/lib/libOpenCL.so.1",
+];
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod imp {
     use super::{OPENCL_ZK_FOLD_KERNEL_SRC, clamp_work_sizes, unpack_opencl_winner};
     use std::ffi::{CStr, c_char, c_void};
     use std::ptr;
     use std::sync::Mutex;
 
-    const RTLD_NOW: i32 = 2;
     const CL_SUCCESS: i32 = 0;
     const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
     const CL_DEVICE_MAX_WORK_GROUP_SIZE: u32 = 0x1004;
@@ -231,6 +241,10 @@ mod imp {
     const CL_MEM_READ_ONLY: u64 = 1 << 2;
     const CL_MEM_READ_WRITE: u64 = 1 << 0;
 
+    #[cfg(target_os = "linux")]
+    const RTLD_NOW: i32 = 2;
+
+    #[cfg(target_os = "linux")]
     #[link(name = "dl")]
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
@@ -238,12 +252,99 @@ mod imp {
         fn dlclose(handle: *mut c_void) -> i32;
     }
 
-    type FnGetPlatformIDs = unsafe extern "C" fn(u32, *mut *mut c_void, *mut u32) -> i32;
+    /// Windows `LoadLibraryExW` flag restricting DLL search strictly to `%SystemRoot%\System32`
+    /// (`NODE-19`), preventing CWD / `PATH` DLL planting attacks.
+    #[cfg(target_os = "windows")]
+    pub(crate) const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    #[cfg(target_os = "windows")]
+    const OPENCL_DLL_WIDE: [u16; 11] = [
+        b'O' as u16,
+        b'p' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b'C' as u16,
+        b'L' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+
+    #[cfg(target_os = "windows")]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) unsafe fn load_system32_dll(wide_nul_name: &[u16]) -> *mut c_void {
+        if wide_nul_name.last() != Some(&0) {
+            return ptr::null_mut();
+        }
+        unsafe {
+            LoadLibraryExW(
+                wide_nul_name.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) unsafe fn close_dll(lib: *mut c_void) {
+        if !lib.is_null() {
+            let _ = unsafe { FreeLibrary(lib) };
+        }
+    }
+
+    unsafe fn open_opencl_library() -> *mut c_void {
+        #[cfg(target_os = "linux")]
+        {
+            for c in super::LINUX_OPENCL_SYSTEM_PATHS {
+                if c.to_bytes().first() != Some(&b'/') {
+                    continue;
+                }
+                let lib = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
+                if !lib.is_null() {
+                    return lib;
+                }
+            }
+            ptr::null_mut()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            unsafe { load_system32_dll(&OPENCL_DLL_WIDE) }
+        }
+    }
+
+    unsafe fn close_opencl_library(lib: *mut c_void) {
+        if lib.is_null() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = dlclose(lib);
+        }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let _ = FreeLibrary(lib);
+        }
+    }
+
+    type FnGetPlatformIDs = unsafe extern "system" fn(u32, *mut *mut c_void, *mut u32) -> i32;
     type FnGetDeviceIDs =
-        unsafe extern "C" fn(*mut c_void, u64, u32, *mut *mut c_void, *mut u32) -> i32;
+        unsafe extern "system" fn(*mut c_void, u64, u32, *mut *mut c_void, *mut u32) -> i32;
     type FnGetDeviceInfo =
-        unsafe extern "C" fn(*mut c_void, u32, usize, *mut c_void, *mut usize) -> i32;
-    type FnCreateContext = unsafe extern "C" fn(
+        unsafe extern "system" fn(*mut c_void, u32, usize, *mut c_void, *mut usize) -> i32;
+    type FnCreateContext = unsafe extern "system" fn(
         *const isize,
         u32,
         *const *mut c_void,
@@ -252,15 +353,15 @@ mod imp {
         *mut i32,
     ) -> *mut c_void;
     type FnCreateCommandQueue =
-        unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut i32) -> *mut c_void;
-    type FnCreateProgramWithSource = unsafe extern "C" fn(
+        unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut i32) -> *mut c_void;
+    type FnCreateProgramWithSource = unsafe extern "system" fn(
         *mut c_void,
         u32,
         *const *const c_char,
         *const usize,
         *mut i32,
     ) -> *mut c_void;
-    type FnBuildProgram = unsafe extern "C" fn(
+    type FnBuildProgram = unsafe extern "system" fn(
         *mut c_void,
         u32,
         *const *mut c_void,
@@ -268,12 +369,19 @@ mod imp {
         *const c_void,
         *mut c_void,
     ) -> i32;
-    type FnCreateKernel = unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) -> *mut c_void;
-    type FnGetKernelWorkGroupInfo =
-        unsafe extern "C" fn(*mut c_void, *mut c_void, u32, usize, *mut c_void, *mut usize) -> i32;
+    type FnCreateKernel =
+        unsafe extern "system" fn(*mut c_void, *const c_char, *mut i32) -> *mut c_void;
+    type FnGetKernelWorkGroupInfo = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        usize,
+        *mut c_void,
+        *mut usize,
+    ) -> i32;
     type FnCreateBuffer =
-        unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void, *mut i32) -> *mut c_void;
-    type FnEnqueueWriteBuffer = unsafe extern "C" fn(
+        unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void, *mut i32) -> *mut c_void;
+    type FnEnqueueWriteBuffer = unsafe extern "system" fn(
         *mut c_void,
         *mut c_void,
         u32,
@@ -284,7 +392,7 @@ mod imp {
         *const *mut c_void,
         *mut *mut c_void,
     ) -> i32;
-    type FnEnqueueReadBuffer = unsafe extern "C" fn(
+    type FnEnqueueReadBuffer = unsafe extern "system" fn(
         *mut c_void,
         *mut c_void,
         u32,
@@ -295,8 +403,8 @@ mod imp {
         *const *mut c_void,
         *mut *mut c_void,
     ) -> i32;
-    type FnSetKernelArg = unsafe extern "C" fn(*mut c_void, u32, usize, *const c_void) -> i32;
-    type FnEnqueueNDRangeKernel = unsafe extern "C" fn(
+    type FnSetKernelArg = unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void) -> i32;
+    type FnEnqueueNDRangeKernel = unsafe extern "system" fn(
         *mut c_void,
         *mut c_void,
         u32,
@@ -307,8 +415,8 @@ mod imp {
         *const *mut c_void,
         *mut *mut c_void,
     ) -> i32;
-    type FnFinish = unsafe extern "C" fn(*mut c_void) -> i32;
-    type FnReleaseHandle = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnFinish = unsafe extern "system" fn(*mut c_void) -> i32;
+    type FnReleaseHandle = unsafe extern "system" fn(*mut c_void) -> i32;
 
     struct OpenClSession {
         lib: *mut c_void,
@@ -341,11 +449,12 @@ mod imp {
                 let _ = (self.rel_prog)(self.program);
                 let _ = (self.rel_queue)(self.queue);
                 let _ = (self.rel_ctx)(self.ctx);
-                let _ = dlclose(self.lib);
+                close_opencl_library(self.lib);
             }
         }
     }
 
+    #[cfg(target_os = "linux")]
     unsafe extern "C" {
         fn prctl(option: i32, ...) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -360,6 +469,7 @@ mod imp {
     /// - The protocol moves to a private copy of file descriptor 1, and descriptor 1 is pointed
     ///   at descriptor 2 (`/dev/null` from the node), so a driver that prints to standard output
     ///   cannot corrupt a reply.
+    #[cfg(target_os = "linux")]
     pub(crate) fn prepare_worker_process() -> std::io::Result<Box<dyn std::io::Write>> {
         use std::ffi::c_ulong;
         use std::os::fd::FromRawFd;
@@ -399,8 +509,16 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn prepare_worker_process() -> std::io::Result<Box<dyn std::io::Write>> {
+        Ok(Box::new(std::io::stdout()))
+    }
+
     unsafe fn load_sym<T>(lib: *mut c_void, symbol: &CStr) -> Option<T> {
+        #[cfg(target_os = "linux")]
         let raw = unsafe { dlsym(lib, symbol.as_ptr()) };
+        #[cfg(target_os = "windows")]
+        let raw = unsafe { GetProcAddress(lib, symbol.as_ptr()) };
         if raw.is_null() {
             None
         } else {
@@ -416,20 +534,7 @@ mod imp {
 
     impl HeadlessLinuxGpu {
         pub fn probe() -> Option<Self> {
-            let candidates: &[&CStr] = &[
-                c"libOpenCL.so.1",
-                c"/usr/lib/x86_64-linux-gnu/libOpenCL.so.1",
-                c"/usr/lib/aarch64-linux-gnu/libOpenCL.so.1",
-                c"/usr/lib64/libOpenCL.so.1",
-                c"/usr/local/cuda/lib64/libOpenCL.so.1",
-            ];
-            let mut lib = ptr::null_mut();
-            for c in candidates {
-                lib = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
-                if !lib.is_null() {
-                    break;
-                }
-            }
+            let lib = unsafe { open_opencl_library() };
             if lib.is_null() {
                 return None;
             }
@@ -437,90 +542,90 @@ mod imp {
             unsafe {
                 let Some(get_platforms) = load_sym::<FnGetPlatformIDs>(lib, c"clGetPlatformIDs")
                 else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(get_devices) = load_sym::<FnGetDeviceIDs>(lib, c"clGetDeviceIDs") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(get_info) = load_sym::<FnGetDeviceInfo>(lib, c"clGetDeviceInfo") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(create_ctx) = load_sym::<FnCreateContext>(lib, c"clCreateContext") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(create_queue) =
                     load_sym::<FnCreateCommandQueue>(lib, c"clCreateCommandQueue")
                 else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(create_prog) =
                     load_sym::<FnCreateProgramWithSource>(lib, c"clCreateProgramWithSource")
                 else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(build_prog) = load_sym::<FnBuildProgram>(lib, c"clBuildProgram") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(create_kernel) = load_sym::<FnCreateKernel>(lib, c"clCreateKernel") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(create_buf) = load_sym::<FnCreateBuffer>(lib, c"clCreateBuffer") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(enqueue_write) =
                     load_sym::<FnEnqueueWriteBuffer>(lib, c"clEnqueueWriteBuffer")
                 else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(enqueue_read) =
                     load_sym::<FnEnqueueReadBuffer>(lib, c"clEnqueueReadBuffer")
                 else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(set_arg) = load_sym::<FnSetKernelArg>(lib, c"clSetKernelArg") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(enqueue_nd) =
                     load_sym::<FnEnqueueNDRangeKernel>(lib, c"clEnqueueNDRangeKernel")
                 else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(finish) = load_sym::<FnFinish>(lib, c"clFinish") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(rel_mem) = load_sym::<FnReleaseHandle>(lib, c"clReleaseMemObject") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(rel_kernel) = load_sym::<FnReleaseHandle>(lib, c"clReleaseKernel") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(rel_prog) = load_sym::<FnReleaseHandle>(lib, c"clReleaseProgram") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(rel_queue) = load_sym::<FnReleaseHandle>(lib, c"clReleaseCommandQueue")
                 else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
                 let Some(rel_ctx) = load_sym::<FnReleaseHandle>(lib, c"clReleaseContext") else {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 };
 
@@ -529,7 +634,7 @@ mod imp {
                 if get_platforms(8, platforms.as_mut_ptr(), &mut num_platforms) != CL_SUCCESS
                     || num_platforms == 0
                 {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
 
@@ -546,7 +651,7 @@ mod imp {
                     }
                 }
                 if chosen_dev.is_null() {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
 
@@ -575,14 +680,14 @@ mod imp {
                     &mut err,
                 );
                 if ctx.is_null() || err != CL_SUCCESS {
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
 
                 let queue = create_queue(ctx, chosen_dev, 0, &mut err);
                 if queue.is_null() || err != CL_SUCCESS {
                     let _ = rel_ctx(ctx);
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
 
@@ -592,7 +697,7 @@ mod imp {
                 if program.is_null() || err != CL_SUCCESS {
                     let _ = rel_queue(queue);
                     let _ = rel_ctx(ctx);
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
                 if build_prog(
@@ -607,7 +712,7 @@ mod imp {
                     let _ = rel_prog(program);
                     let _ = rel_queue(queue);
                     let _ = rel_ctx(ctx);
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
 
@@ -616,7 +721,7 @@ mod imp {
                     let _ = rel_prog(program);
                     let _ = rel_queue(queue);
                     let _ = rel_ctx(ctx);
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
 
@@ -663,12 +768,17 @@ mod imp {
                     let _ = rel_prog(program);
                     let _ = rel_queue(queue);
                     let _ = rel_ctx(ctx);
-                    let _ = dlclose(lib);
+                    close_opencl_library(lib);
                     return None;
                 }
 
+                #[cfg(target_os = "linux")]
+                let label = format!("{device_name} (Linux Headless OpenCL)");
+                #[cfg(target_os = "windows")]
+                let label = format!("{device_name} (Windows Headless OpenCL)");
+
                 Some(Self {
-                    device_name: format!("{device_name} (Linux Headless OpenCL)"),
+                    device_name: label,
                     max_work_group_size,
                     inner: Mutex::new(OpenClSession {
                         lib,
@@ -805,7 +915,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod imp {
     /// Other systems have no OpenCL path here: the worker only reports that it has no device.
     pub(crate) fn prepare_worker_process() -> std::io::Result<Box<dyn std::io::Write>> {
@@ -879,5 +989,38 @@ mod tests {
         assert_eq!(c2, 500);
         assert_eq!(lws2, 128);
         assert_eq!(gws2, 512);
+    }
+
+    #[test]
+    fn opencl_dynamic_loader_enforces_system32_and_absolute_paths_node_19() {
+        for candidate in LINUX_OPENCL_SYSTEM_PATHS {
+            assert_eq!(
+                candidate.to_bytes().first(),
+                Some(&b'/'),
+                "Linux OpenCL candidate {candidate:?} must be an absolute system path"
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(imp::LOAD_LIBRARY_SEARCH_SYSTEM32, 0x0000_0800);
+            let dir = std::env::temp_dir().join(format!("xcr-gpu-node19-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let planted = dir.join("XcrPlantedOpenClTest.dll");
+            std::fs::write(&planted, b"MZ-not-in-system32").unwrap();
+            let mut planted_wide: Vec<u16> = "XcrPlantedOpenClTest.dll".encode_utf16().collect();
+            planted_wide.push(0);
+            let h = unsafe { imp::load_system32_dll(&planted_wide) };
+            assert!(
+                h.is_null(),
+                "LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32) must not load non-System32 DLL"
+            );
+            let mut kernel32_wide: Vec<u16> = "kernel32.dll".encode_utf16().collect();
+            kernel32_wide.push(0);
+            let k32 = unsafe { imp::load_system32_dll(&kernel32_wide) };
+            assert!(!k32.is_null(), "System32 kernel32.dll must load cleanly");
+            unsafe { imp::close_dll(k32) };
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

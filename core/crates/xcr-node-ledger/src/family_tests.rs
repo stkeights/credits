@@ -32,16 +32,17 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Tests of Family Pockets on one node and on a second node that runs the same requests.
+//! Tests of Family Accounts on one node and on a second node that runs the same requests.
 
 use std::collections::BTreeMap;
 
 use super::*;
 use xcr_contracts::limited_keys::sign_limited_key_adjust;
 use xcr_sdk::{
-    family_pockets::ChildKey, family_pockets::issue_family_grant, family_pockets::sign_family_spend,
+    family_accounts::ChildKey, family_accounts::issue_family_grant,
+    family_accounts::sign_family_spend,
 };
-use xcr_types::{MIN_BASE_FEE_BITS, PocketState};
+use xcr_types::{AccountState, MIN_BASE_FEE_BITS};
 
 fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
@@ -60,12 +61,12 @@ fn ledger_with(tag: &str, seeds: &[[u8; 32]]) -> PersistentLedger {
     std::fs::create_dir_all(&dir).unwrap();
     let mut ledger = PersistentLedger::open(dir.join("ledger.wal")).unwrap();
     for seed in seeds {
-        let kp = xcr_contracts::keys::pocket_keypair(seed);
+        let kp = xcr_contracts::keys::account_keypair(seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                state: AccountState::new(xcr(50), xcr(50)),
             })
             .unwrap();
     }
@@ -94,7 +95,7 @@ fn spend(
     amount: Amount,
     salt: u8,
 ) -> NodeRpcRequest {
-    let (spend_id, actor_sig65) = sign_family_spend(
+    let (spend_id, actor_signature_bytes) = sign_family_spend(
         &crate::test_chain(),
         child,
         key,
@@ -114,7 +115,7 @@ fn spend(
         fee: fee(),
         spend_salt: [salt; 16],
         actor_pubkey: grant.session_pubkey,
-        actor_sig65,
+        actor_signature_bytes,
         sponsor: None,
     }
 }
@@ -138,19 +139,19 @@ fn adjust(
     })
 }
 
-fn pocket_record(ledger: &PersistentLedger, id: &Hash32) -> FamilyPocketWire {
-    match family_pocket_record(ledger, id) {
-        NodeRpcResponse::FamilyPocketRecord(f) => f,
+fn account_record(ledger: &PersistentLedger, id: &Hash32) -> FamilyAccountWire {
+    match family_account_record(ledger, id) {
+        NodeRpcResponse::FamilyAccountRecord(f) => f,
         other => panic!("{other:?}"),
     }
 }
 
 #[test]
-fn a_family_pocket_spends_within_its_cap_and_the_parent_changes_or_ends_it() {
+fn a_family_account_spends_within_its_cap_and_the_parent_changes_or_ends_it() {
     let parent = [0x41; 32];
     let child = [0x42; 32];
     let shop_seed = [0x43; 32];
-    let shop = xcr_contracts::keys::pocket_keypair(&shop_seed).address();
+    let shop = xcr_contracts::keys::account_keypair(&shop_seed).address();
     let mut ledger = ledger_with("family", &[parent, child, shop_seed]);
     let now = now_unix();
     let key = ChildKey::create();
@@ -192,7 +193,7 @@ fn a_family_pocket_spends_within_its_cap_and_the_parent_changes_or_ends_it() {
         .0
     );
 
-    let f = pocket_record(&ledger, &grant.session_id);
+    let f = account_record(&ledger, &grant.session_id);
     let used = xcr(5).saturating_add(fee()).saturating_add(fee());
     assert_eq!(f.spent, used);
     assert_eq!(f.limits, Some((xcr(10), now + 7 * 86_400, 1)));
@@ -230,11 +231,11 @@ fn a_family_pocket_spends_within_its_cap_and_the_parent_changes_or_ends_it() {
         fee: Amount::ZERO,
         spend_salt: [0; 16],
         actor_pubkey: owner_pk,
-        actor_sig65: sig,
+        actor_signature_bytes: sig,
         sponsor: None,
     };
     assert!(run(&mut ledger, &revoke).0);
-    assert!(pocket_record(&ledger, &grant.session_id).revoked);
+    assert!(account_record(&ledger, &grant.session_id).revoked);
     assert!(
         !run(
             &mut ledger,
@@ -249,7 +250,7 @@ fn a_moved_end_date_is_enforced() {
     let parent = [0x51; 32];
     let child = [0x52; 32];
     let shop_seed = [0x53; 32];
-    let shop = xcr_contracts::keys::pocket_keypair(&shop_seed).address();
+    let shop = xcr_contracts::keys::account_keypair(&shop_seed).address();
     let mut ledger = ledger_with("family-expiry", &[parent, child, shop_seed]);
     let now = now_unix();
     let key = ChildKey::create();

@@ -755,3 +755,89 @@ fn an_endpoint_dials_only_unicast_addresses_of_its_family() {
         assert!(!ep.can_dial(&no.parse().unwrap()), "{no}");
     }
 }
+
+/// Regression test (`NODE-04`): once an active `SessionCipher` secret is bound via
+/// [`UdpQuicEndpoint::set_peer_session_key`], multi-fragment consensus messages (`SealProposal`)
+/// use per-fragment authenticated `XQF3` MACs, and blind off-path spoofed `XQF2` or forged-MAC
+/// `XQF3` datagrams claiming `src == validator_addr` cannot evict in-flight `known_pending` slots.
+#[test]
+fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal_node_04() {
+    let mut validator_a =
+        UdpQuicEndpoint::bind_loopback(0x8101, Duration::from_millis(60)).unwrap();
+    let mut validator_b =
+        UdpQuicEndpoint::bind_loopback(0x8202, Duration::from_millis(60)).unwrap();
+    let (addr_a, addr_b) = (validator_a.local_addr(), validator_b.local_addr());
+
+    let shared_session_secret = [0x5au8; 32];
+    validator_a.set_peer_session_key(addr_b, shared_session_secret);
+    validator_b.set_peer_session_key(addr_a, shared_session_secret);
+
+    let seal_proposal_frame = WireFrame {
+        channel: ChannelTag::P2pEncryptedMesh,
+        payload: (0..28_000usize).map(|i| ((i * 29) % 251) as u8).collect(),
+    };
+    let raw_quic = QuicPacket {
+        connection_id: 0x8101,
+        packet_number: 1,
+        frame: seal_proposal_frame.clone(),
+    }
+    .encode();
+
+    let frag_key = validator_a
+        .peers
+        .get(&addr_b)
+        .and_then(|s| s.frag_auth_key)
+        .expect("session frag key active");
+    let auth_frags =
+        fragment_packet_authenticated(0x1122_3344_5566_7788, &frag_key, &raw_quic).unwrap();
+    assert!(auth_frags.len() > 20);
+    assert_eq!(&auth_frags[0][..4], &FRAG_AUTH_MAGIC);
+
+    let now = Instant::now();
+    let mid = auth_frags.len() / 2;
+    for f in &auth_frags[..mid] {
+        assert!(validator_b.on_datagram(addr_a, f, now).is_none());
+    }
+    assert_eq!(validator_b.reassembler.known_pending.len(), 1);
+
+    // Off-path attacker spoofs `src == addr_a` (the honest validator's IP:port!) and floods
+    // 64 unauthenticated `XQF2` fragments + 64 forged-MAC `XQF3` fragments with distinct `message_id`s:
+    let wrong_key = [0xeeu8; 32];
+    for msg_id in 0..64u64 {
+        let spoof_xqf2 = fragment_packet(
+            0xdead_0000 + msg_id,
+            FragmentCookies::default(),
+            &[0x77; 4_000],
+        )
+        .unwrap();
+        assert!(
+            validator_b
+                .on_datagram(addr_a, &spoof_xqf2[0], now)
+                .is_none()
+        );
+
+        let forged_xqf3 =
+            fragment_packet_authenticated(0xbeef_0000 + msg_id, &wrong_key, &[0x88; 4_000])
+                .unwrap();
+        assert!(
+            validator_b
+                .on_datagram(addr_a, &forged_xqf3[0], now)
+                .is_none()
+        );
+    }
+
+    // Neither `known_pending` nor `unknown_pending` was polluted or evicted!
+    assert_eq!(validator_b.reassembler.known_pending.len(), 1);
+    assert_eq!(validator_b.reassembler.unknown_pending.len(), 0);
+
+    // Remaining authentic `XQF3` fragments arrive and reassemble the `SealProposal` cleanly:
+    let (last, rest) = auth_frags[mid..].split_last().unwrap();
+    for f in rest {
+        assert!(validator_b.on_datagram(addr_a, f, now).is_none());
+    }
+    let completed = validator_b
+        .on_datagram(addr_a, last, now)
+        .expect("SealProposal reassembled intact");
+    assert_eq!(completed.frame, seal_proposal_frame);
+    assert_eq!(validator_b.reassembler.known_pending.len(), 0);
+}

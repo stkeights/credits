@@ -2,7 +2,7 @@
 
 # Quantum readiness
 
-**Status:** items 1–16 are done in code. Desktop and node update manifests (`DesktopUpdateManifest` V3, `NodeReleaseManifest`) require a hybrid Schnorr + ML-DSA-65 signature alongside the pinned classical key; the hybrid release key is not yet pinned (item 15). The quantum-safe pool (item 14) and the `clean_origin` STARK proofs are live in the code and pass cheating-prover tests; on Mainnet the pool takes deposits only after an external audit (`shielded_pool_deposits`); `xcr-stark` has not had an external audit. · **Last updated:** 4 December 2026 · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
+**Status:** items 1–16 are done in code (`xcr-crypto`, `xcr-zk`, `xcr-stark` and `xcr-contracts` live in `xcr-immutable`; `xcr-release`, `xcr-node`, `xcr-node-ledger`, `xcr-node-update-daemon`, `xcr-sdk` and `xcr-wallet` live in `xcr-core`). Desktop and node update manifests (`DesktopUpdateManifest` V3, `NodeReleaseManifest`) require a hybrid Schnorr + ML-DSA-65 signature (or `k`-of-`n` `HybridMultisig` policy) alongside the pinned classical key; the 3-of-5 release authority is not yet pinned (item 15). The quantum-safe pool (item 14) and the `clean_origin` STARK proofs are live in the code and pass cheating-prover tests; on Mainnet the pool takes deposits only after an external audit (`shielded_pool_deposits`); `xcr-stark` has not had an external audit. · **Last updated:** 6 December 2026 · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
 
 This document records how quantum computing affects Credits (`XCR`), what we found when we
 checked the claims against the code, and the decisions we made, including *why* each one was
@@ -42,8 +42,8 @@ which transaction.
 
 | Component | Location | Primitive | Quantum status |
 |---|---|---|---|
-| Account signatures | `xcr-crypto/src/hybrid.rs` | Hybrid Schnorr + ML-DSA-65 (`HybridSchnorr25519MlDsa65`, enforcing `EdwardsPoint::is_prime_order()` on key bundles); mainnet accepts only hybrid and hybrid-multisig accounts | Quantum-resistant (item 6). The classical `PocketSchnorr25519` and `Ed25519` schemes remain for legacy testnet keys only |
-| Vault guardian keys (`WotsPlusMerkle`) | `xcr-crypto`, `xcr-contracts`, `xcr-sdk`, `xcr-headless-node` | WOTS+ / Merkle (hash-based), 1,024 signatures per key; registered on the network by the hybrid account key | Quantum-resistant. Key reuse **fixed** (§3.1); fresh keys for restored wallets (item 12) |
+| Account signatures | `xcr-crypto/src/hybrid.rs` | Hybrid Schnorr + ML-DSA-65 (`HybridSchnorr25519MlDsa65`, enforcing `EdwardsPoint::is_prime_order()` on key bundles); mainnet accepts only hybrid and hybrid-multisig accounts | Quantum-resistant (item 6). The classical `AccountSchnorr25519` and `Ed25519` schemes remain for legacy testnet keys only |
+| Vault guardian keys (`WotsPlusMerkle`) | `xcr-crypto`, `xcr-contracts`, `xcr-sdk`, `xcr-node` (`xcr-node-ledger`) | WOTS+ / Merkle (hash-based), 1,024 signatures per key; registered on the network by the hybrid account key; stateless hybrid guardian keys also supported (`CLAIM-SAFE-20`) | Quantum-resistant. Key reuse **fixed** (§3.1); fresh keys for restored wallets (item 12) |
 | P2P transport handshake | `xcr-crypto/src/aead.rs` | 4x X25519 plus ML-KEM-768; both peers prove a hybrid (Schnorr + ML-DSA-65) identity over the whole transcript (handshake version 2, §6.4) | Quantum-resistant (item 8) |
 | Session encryption | `xcr-crypto/src/chacha20poly1305.rs` | ChaCha20-Poly1305 (RFC 8439) with 256-bit keys | Safe (Grover only: 128-bit post-quantum security) |
 | Stealth addresses | `xcr-crypto` | X25519 plus ML-KEM-768, hybrid claim signature (`address/private:`) | Quantum-resistant (item 9). Outputs become linkable once claimed |
@@ -55,7 +55,7 @@ which transaction.
 | SHA-3 / SHAKE (building block for ML-DSA and ML-KEM) | `xcr-crypto/src/keccak.rs` | FIPS 202 Keccak-f[1600] | Safe (Grover only). Passes every NIST CAVP vector (§9, item 4) |
 | ML-DSA-65 signatures (for hybrid accounts) | `xcr-crypto/src/ml_dsa.rs` | FIPS 204 module lattices | Quantum-safe. Passes every applicable NIST ACVP vector (§9, item 5). Used by every hybrid account, validator vote and multisig member |
 | ML-KEM-768 key exchange | `xcr-crypto/src/ml_kem.rs` | FIPS 203 module lattices | Quantum-safe. Passes every NIST ACVP vector (item 8). Used by the transport, stealth addresses, pool notes and Heartbeat Legacy Split personal notes |
-| Desktop & P2P node release signing (`XCR_UPDATE_V1` V3 & `XCR_NODE_RELEASE_V1`) | `xcr-release`, `xcr-node/src/self_update.rs`, `xcr-desktop/src/updater.rs` | V3 Hybrid Schnorr + ML-DSA-65 (and optional `k`-of-`n` `HybridMultisig`) alongside Curve25519 Schnorr + `32 KiB` chunk Merkle trees | Implemented across `xcr-release`, `xcr-headless-node` and `xcr-desktop` (item 15); the hybrid release key (`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`) is not yet pinned |
+| Desktop & P2P node release signing (`XCR_UPDATE_V1` V3 & `XCR_NODE_RELEASE_V1`) | `xcr-release`, `xcr-node-update-daemon`, `xcr-node/src/self_update/`, `xcr-desktop/src/updater.rs` | V3 Hybrid Schnorr + ML-DSA-65 (and `k`-of-`n` `HybridMultisig`) alongside Curve25519 Schnorr + `32 KiB` chunk Merkle trees | Implemented across `xcr-release`, `xcr-node` (`xcr-headless-node`) and `xcr-desktop` (item 15); the 3-of-5 release authority (`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`) is not yet pinned |
 
 ---
 
@@ -105,7 +105,7 @@ account's hybrid key, and signs with that.
 
 | Old name | New name | What it actually is |
 |---|---|---|
-| `PasskeyP256` | **`PocketSchnorr25519`** | Schnorr over edwards25519 with SHA-256 challenges. It never used NIST P-256, so it can't be held in a FaceID/TouchID secure enclave. |
+| `PasskeyP256` | **`AccountSchnorr25519`** | Schnorr over edwards25519 with SHA-256 challenges. It never used NIST P-256, so it can't be held in a FaceID/TouchID secure enclave. |
 | `HybridPqMlDsa65` | **`WotsPlusMerkle`** | Hash-based WOTS+/Merkle one-time signatures. It never contained ML-DSA. |
 
 - The numeric wire IDs (`1`, `2`, `3`) didn't change, so addresses and encodings stay the same.
@@ -117,7 +117,7 @@ account's hybrid key, and signs with that.
 
 ### 3.3 Validator vote weight counted without a signature check: fixed (2026-11-29)
 
-In `xcr-consensus/src/committee.rs`, `Ed25519` and `PocketSchnorr25519` validators get their weight
+In `xcr-consensus/src/committee.rs`, `Ed25519` and `AccountSchnorr25519` validators get their weight
 counted when a locally held keypair matches the committee entry. **They never sign or verify
 anything.** That's acceptable in an in-process simulation, but it isn't real quorum
 verification. It gets fixed as part of batched voting (§6.3).
@@ -148,7 +148,7 @@ cryptographic randomness.** Secrets are derived from the current time instead, f
 **Why it matters:**
 - The creation time of an on-chain account is roughly public, so an attacker only has to try
   the nanosecond timestamps around it, times about 2^16 process IDs. That's roughly 2^40–2^50
-  guesses, which is feasible on ordinary hardware. For each guess they compute the pocket
+  guesses, which is feasible on ordinary hardware. For each guess they compute the account
   address and compare it with registered accounts, **recovering the wallet seed and stealing
   its funds**.
 - Drop secrets and swap preimages are guessable the same way.
@@ -204,13 +204,11 @@ only replaced, so the software now recognises them and moves people off them:
 
 **Operator steps before mainnet** (code can't do these; all done 2026-11-30):
 
-1. **Release-signing key: replaced 2026-11-30.** The original key (`7c597663533b…`) predated the
-   OS-CSPRNG fix. The replacement version-marked key (`5209f3b37291…`) is stored strictly offline
+1. **Release-signing key: replaced 2026-11-30 (and rotated again in December 2026).** The original key (`7c597663533b…`) predated the
+   OS-CSPRNG fix and was replaced on 2026-11-30 (`5209f3b37291…`), then superseded by the current
+   version-marked classical authentication key (`595bf972fe2a…`), stored strictly offline
    with an air-gapped 24-word paper backup, and `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX` pins it. The
-   handover release, build 117 (`0.4.117.696abc1`), was signed with the old key and published to
-   the `desktop-binaries` branch, since removed, so installed apps accept it and from then on trust only the new
-   key. Every later release is signed with the new key. An app that missed build 117 can't update
-   itself again; it needs a fresh download.
+   handover release, build 117 (`0.4.117.696abc1`), rotated installed apps off the pre-CSPRNG key.
 2. **Validators: replaced 2026-11-30.** All three seed validators run build 119
    (`0.4.119.00c561c`, the release workflow's Linux build). Each mainnet node earns into a fresh,
    version-marked `node.wallet` backed up offline with a 24-word recovery phrase (the earlier
@@ -357,10 +355,10 @@ advance, and still favours those doing more work. Rewards stay with every miner.
 
 ## 6. Component plan
 
-### 6.1 Accounts, Pocket and Vault (**genesis-critical**)
+### 6.1 Accounts, Account and Vault (**genesis-critical**)
 - Hybrid Schnorr + ML-DSA-65 (D2) for all spending, with hash-of-key-bundle addresses (D4).
 - **Hardware passkeys:** phone and laptop secure enclaves only support P-256 today, which isn't
-  quantum-safe, so the quantum-safe key lives in software. The Pocket's **daily spending limit**
+  quantum-safe, so the quantum-safe key lives in software. The Account's **daily spending limit**
   caps the damage if a software key leaks. The Vault's **24-hour withdrawal delay** and
   emergency cancel still apply.
 
@@ -557,7 +555,7 @@ advance, and still favours those doing more work. Rewards stay with every miner.
 
 ## 8. Known limitations we're accepting for now
 
-1. **No hardware-enclave protection for the quantum-safe key.** Software keys, with Pocket
+1. **No hardware-enclave protection for the quantum-safe key.** Software keys, with Account
    limits and Vault delays as backstops (§6.1).
 2. ~~**The original RingCT shielded pool isn't quantum-safe.**~~ Resolved by removing it (1
    December 2026, §6.7). The STARK pool that replaces it is quantum-safe by design and awaits an
@@ -578,8 +576,8 @@ advance, and still favours those doing more work. Rewards stay with every miner.
    Wallets spread the work across cores and skip what they have already scanned.
 9. **Account keys cannot be rotated yet.** An account's address commits to one key bundle for
    life (D4) until key rotation is switched on. Rotation is built into every node (the rule in
-   `xcr-contracts/src/key_rotation.rs`, the key record in the ledger, committed through
-   `PocketState::aux_commitment`, and the requests that run it), dormant until a signalled
+   `xcr-contracts/src/key_rotation/`, the key record in the ledger, committed through
+   `AccountState::aux_commitment`, and the requests that run it), dormant until a signalled
    upgrade; it is not available on any network until then
    ([KEY_ROTATION_PLAN.md](KEY_ROTATION_PLAN.md)). Until it is switched on, the remedy for a leaked
    account key is to move funds to a new wallet ([GETTING_STARTED.md](GETTING_STARTED.md)
@@ -699,7 +697,7 @@ add test coverage at no extra risk.
      that match its accounts. The mesh test sends a bundle-less hybrid spend through a
      late-joining peer, which only succeeds with the synced bundle. **Wire change:** peers
      older than this can't receive fragmented packets, so testnet upgrades together.
-  4. **Wallets (done 2026-11-29):** `pocket_keypair` (`xcr-contracts/src/keys.rs`, re-exported
+  4. **Wallets (done 2026-11-29):** `account_keypair` (`xcr-contracts/src/keys.rs`, re-exported
      as `xcr_sdk::wallet_keys`) now derives a
      `HybridSchnorr25519MlDsa65` key (`ACCOUNT_SCHEME`), so the CLI, desktop, gateway, mobile
      wallet and node `node.wallet` all create hybrid accounts. Mainnet refuses to register or
@@ -709,7 +707,7 @@ add test coverage at no extra risk.
 
   **Consequences to know about:**
   - **Every wallet's address changes.** The same seed now yields a different (hybrid)
-    address. `legacy_pocket_keypair` keeps the old derivation so testnet funds at old
+    address. `legacy_account_keypair` keeps the old derivation so testnet funds at old
     addresses can be swept, but no wallet has a sweep button yet.
   - **Offline instruments no longer fit one QR code.** Hybrid checks, vouchers, cold-signed
     transfers and swap offers are about 5.4 KB; they need file transfer or animated QR.
@@ -719,7 +717,7 @@ add test coverage at no extra risk.
     mainnet won't register; k-of-n hybrid multisig replaces it.
   - **Contract signatures always carry the key bundle** (5.4 KB). Using the bundle already in
     chain state would cut that to 3.4 KB; it's an optimization, not a correctness issue.
-  - **Open follow-ups:** a wallet "sweep old address" action using `legacy_pocket_keypair`, file
+  - **Open follow-ups:** a wallet "sweep old address" action using `legacy_account_keypair`, file
     or animated-QR transfer for the other offline instruments (cold signing has it, item 16),
     contract verification against the stored bundle.
 
@@ -778,7 +776,7 @@ with no dependencies, for all three parameter sets (Credits uses ML-KEM-768).
 
 **Item 9 (done 2026-11-29):** stealth addresses are hybrid end to end.
 - **Address (`address/private:`):** an X25519 scan key, an ML-KEM-768 scan key (1,184 bytes) and the
-  commitment of a hybrid Schnorr + ML-DSA-65 spend key: 1,248 bytes, 2,508 URI characters.
+  commitment of a hybrid Schnorr + ML-DSA-65 spend key: 1,248 bytes, 2,520 URI characters.
   Legacy stealth URI prefixes are refused. Parsing checks the ML-KEM key (FIPS 203 §7.2).
 - **Outputs:** the sender combines an X25519 exchange **and** an ML-KEM-768 encapsulation
   (1,088-byte ciphertext per output) into the output's secret, over the ephemeral key, the
@@ -786,7 +784,7 @@ with no dependencies, for all three parameter sets (Credits uses ML-KEM-768).
   combined secret, so even a quantum attacker who breaks X25519 can't test which outputs belong
   to whom. A second, independent key from the same exchange, the memo key, seals the memo
   (ChaCha20-Poly1305, up to 64 bytes plus a 16-byte tag) and seeds the amount's Pedersen
-  blinding and Bulletproof. None of these come from the claim witness `kdf`, which the
+  blinding and Bulletproof. None of these come from the claim witness `stealth_tweak`, which the
   recipient publishes when claiming (XCR-07). Memos sealed by the retired SHA-256 keystream
   cipher open only through `open_legacy_stealth_memo_v1`, and nothing writes them any more.
 - **Claims:** the recipient signs with the hybrid spend key; the 5,359-byte signature embeds
@@ -798,7 +796,7 @@ with no dependencies, for all three parameter sets (Credits uses ML-KEM-768).
   are never misread. Handles now hold a full `address/private:` address (the limit was 200
   characters; the WAL now stores its length in two bytes).
 - **Tests:** unlinkability, tampering with either half of the key exchange, URI parsing and
-  rejection of old or broken addresses, claim binding to pocket and output, forged and
+  rejection of old or broken addresses, claim binding to account and output, forged and
   half-corrupted claims, and wire round trips for every stealth message. The multi-process
   daemon test sends, scans and claims a hybrid stealth payment.
 - **Known limits:**
@@ -902,7 +900,7 @@ as run 3.
 - **Tests:** SDK tests of the record rules (first key, replacement delay, superseding,
   generations, reused keys, clock check, signer); node tests where a guardian key and another
   account's key fail to register a replacement and a relaying peer reaches the same state root;
-  a real-daemon test (`xcr-cli/tests/family_and_guardian_daemon.rs`) where a restored wallet is
+  a real-daemon test (`xcr-cli/tests/guardian_daemon.rs`) where a restored wallet is
   refused, registers a fresh key, waits, and then signs a recovery that verifies while the old
   key's no longer does.
 - **Known limit:** the old key stays in force for 24 hours after a replacement is registered
@@ -1002,7 +1000,7 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
   the proof bytes, and that a wrong digest, a broken round or a non-zero capacity can't be
   proven. A 32-step chain (the depth of a tree of 2^32 notes) gives a 43 KB proof, proves in
   about 1 s and verifies in 0.7 ms (release build).
-- **Stage 4, the pool (2026-11-30):** `src/pool.rs` (keys, notes, tree, encryption, viewing
+- **Stage 4, the pool (2026-11-30):** `src/pool/` (keys, notes, tree, encryption, viewing
   keys) and `src/pool_air/` (the spend circuit).
   - **Keys from one seed:** the spend secret `ask`, the nullifier key `nk` and an ML-KEM-768
     key pair. Address = `owner = H(H(ask), H(nk))` plus the ML-KEM encapsulation key. Every
@@ -1047,8 +1045,8 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
 - **Stage 5, ledger, node and wallets (2026-11-30):**
   - **Transaction** (`xcr-stark/src/pool_tx.rs`): one format covers shielding, private
     transfers and unshielding. It carries the statement, each output's encrypted note, a fee,
-    an optional public deposit from a Pocket (signed by its hybrid key over the transaction
-    id) and an optional withdrawal to a Pocket. `withdrawal + fee - deposit` must equal the
+    an optional public deposit from an Account (signed by its hybrid key over the transaction
+    id) and an optional withdrawal to an Account. `withdrawal + fee - deposit` must equal the
     proven value balance, and the proof's binding covers every other byte. A shield
     transaction is about 53 KB. Deposits use a proof with no inputs.
   - **Network binding (2026-12-04, external audit):** the binding (`XCR.POOL.TX.BINDING.V2`)
@@ -1057,28 +1055,28 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
     public statement, so it enters the STARK's Fiat-Shamir transcript, and the deposit
     signature covers the id. A pool transaction made for one network, or for an earlier run
     of it, fails its proof and its deposit signature on any other; before, a deposit from a
-    Pocket key used on two networks could be replayed on the second. `build_pool_tx`,
+    Account key used on two networks could be replayed on the second. `build_pool_tx`,
     `build_legacy_sweep_pool_tx`, `PoolTx::{binding, statement, legacy_statement, tx_id,
     verify_proof}` take the network; the node passes its own, the wallet `cli_chain()`.
   - **Ledger** (`xcr-storage`): a new `UpsertPqPool` WAL record (tag 24) holds the new notes,
-    nullifiers, the new root and the tree frontier, the pool balance, Pocket updates and the
+    nullifiers, the new root and the tree frontier, the pool balance, Account updates and the
     burned fee. Nullifiers live in the ledger's existing spent set under their own domain key.
     Every past root is kept as a valid anchor. The frontier makes each append `O(depth)`. The
     pool's notes and balance are part of the state root and the locked-supply total. Replay
     and compaction rebuild the pool exactly; the compaction test fails if the pool's
     compaction block is switched off.
   - **Node** (the rules in `xcr-request-handlers/src/pq_pool.rs`, run by `xcr-node-ledger/src/pq_pool.rs`): it checks the fee, the anchor, the nullifiers (new
-    and distinct), the deposit signature and balance, that the withdrawal Pocket exists, and
+    and distinct), the deposit signature and balance, that the withdrawal Account exists, and
     the turnstile. Then it verifies the proof and writes the record.
   - **Pool conservation in every build (E18, 2026-12-04):** the node's check that the new pool
     balance is exactly `old + deposit - withdrawal (or legacy sweep) - fee` was a
     `debug_assert`; it now refuses the transaction in release builds too. The ledger checks
     the same rule on its own (`xcr-state/src/pq_pool_check.rs`) for every `UpsertPqPool`
     record it appends and for every one it reads back from the WAL at start-up:
-    `pool_after + Pockets_after + fee_burned <= pool_before + Pockets_before` over the Pockets
+    `pool_after + Accounts_after + fee_burned <= pool_before + Accounts_before` over the Accounts
     the record updates. A record that would create money is refused on append and stops the
     node on replay, leaving the file untouched. A restatement written by compaction or sync
-    (anchored to an already-spent id) may set the pool's state but not move a Pocket or burn.
+    (anchored to an already-spent id) may set the pool's state but not move an Account or burn.
     Adversarial tests: a valid proof against a note tree the node never had (a forged root
     with a million-credit note) is refused as an unknown root; two different transactions
     spending one note carry the same nullifier and the second is a double spend; an estate
@@ -1090,11 +1088,11 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
     meant every hybrid-signed contract RPC (3.4-5.4 KB of signature) never reached other
     nodes. The cap is now 101 KiB.
   - **Wallet** (`xcr-wallet/src/pq_wallet.rs`): pool keys derive from the wallet seed, separate
-    from its Pocket keys. Scanning downloads every note and rebuilds the tree locally, so the
+    from its Account keys. Scanning downloads every note and rebuilds the tree locally, so the
     node never learns which notes are the wallet's. It checks the rebuilt root against the
     node's, decrypts with the incoming viewing key and asks which nullifiers are spent. CLI:
     `pool-keys` (the `address/shielded:` address and `xcrivk1_` / `xcrfvk1_` viewing keys),
-    `pool-shield`, `pool-send --to address/shielded:...`, `pool-unshield --to <Pocket>`,
+    `pool-shield`, `pool-send --to address/shielded:...`, `pool-unshield --to <Account>`,
     `pool-balance`, `pool-audit --viewing-key ...` and `pool-status --to <TX_ID>` (where a
     private payment stands and what it paid this wallet; `pool-send` prints the id). Where the
     pool fast path is on (CONSENSUS_PONC.md §4.3.1), a spend is final when the node answers and
@@ -1123,7 +1121,7 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
   - **Miner reward tallies now sync too (fixed 2026-11-30).** `miner_balances`, each
     validator's lifetime record of epoch rewards, didn't reach late joiners, which kept only
     the epochs settled after they joined. The rewards themselves are paid straight into
-    Pockets, which already synced, so no balance was ever wrong, and nothing reads the tally
+    Accounts, which already synced, so no balance was ever wrong, and nothing reads the tally
     except compaction. Sync now sends each tally (`MinerBalance`, tag 14), and the joiner
     records them with a settlement record that mints and burns nothing. They stay outside the
     state root: adding them would change the root for every node, and nothing depends on
@@ -1259,7 +1257,7 @@ nothing else, and it crosses the air gap as QR codes (`xcr-sdk/src/cold_sign.rs`
   review saying the recipient was not checked. Multisig members check the same way.
 - **Claiming on a cold wallet (`xcrview1_`, `xcrclaimreq1_`, `xcrclaimsig1_`):** the online
   device finds the cold wallet's private payments with its view key (which can't claim or
-  spend) and asks for their claim; the offline device refuses a claim into any Pocket but its
+  spend) and asks for their claim; the offline device refuses a claim into any Account but its
   own or of a payment that isn't its own, and signs each claim with its hybrid stealth spend key
   for the network (`export-view-key`, `cold-claim-prepare`, `cold-sign`,
   `cold-claim-broadcast`).

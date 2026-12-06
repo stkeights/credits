@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Family Pockets**: a child's or teen's wallet spends on its own key, within a cap and an end
+//! **Family Accounts**: a child's or teen's wallet spends on its own key, within a cap and an end
 //! date set by a parent, and asks the parent to approve anything larger.
 //!
 //! Built on limited keys ([`crate::limited_keys`]), which the network already enforces:
@@ -54,11 +54,11 @@
 //!    parent approves it by paying from the parent's own wallet. Both sign: the child's key the
 //!    request, the parent's key the payment.
 //! 6. **Seeing the spending.** The network keeps each limited key's latest payments, so the
-//!    parent's app lists what the child spent, where, and when (`GetFamilyPocket`).
+//!    parent's app lists what the child spent, where, and when (`GetFamilyAccount`).
 //! 7. **Ending it.** The parent revokes the key (the limited key revoke). Nothing more can be
 //!    spent, at once.
 //!
-//! A child's key is a hybrid Schnorr + ML-DSA-65 key like every account key, so a Family Pocket
+//! A child's key is a hybrid Schnorr + ML-DSA-65 key like every account key, so a Family Account
 //! is quantum-safe from the start.
 
 use xcr_crypto::{Keypair, PublicKey, Signature, domain_hash};
@@ -78,7 +78,7 @@ pub const MAX_FAMILY_NAME_BYTES: usize = 32;
 /// Longest note on a request to a parent, in bytes.
 pub const MAX_ASK_NOTE_BYTES: usize = 80;
 
-/// The child's Family Pocket key: rebuilt from the child's wallet seed and 32 bytes of
+/// The child's Family Account key: rebuilt from the child's wallet seed and 32 bytes of
 /// randomness the child's device keeps. Holds no secret itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildKey {
@@ -116,7 +116,7 @@ pub fn key_fingerprint(key: &PublicKey) -> String {
     [&hex[0..4], &hex[4..8], &hex[8..12], &hex[12..16]].join("-")
 }
 
-/// What the child's app shows the parent: the child's name, Family Pocket key and own address.
+/// What the child's app shows the parent: the child's name, Family Account key and own address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FamilyJoinCode {
     pub name: String,
@@ -186,7 +186,7 @@ pub fn issue_family_grant(
     if cap.is_zero() {
         return Err("the cap must be more than zero");
     }
-    let mut owner_kp = crate::wallet_keys::pocket_keypair(parent_seed);
+    let mut owner_kp = crate::wallet_keys::account_keypair(parent_seed);
     let owner = owner_kp.address();
     let owner_pubkey = owner_kp.public_key();
     let mut salt = [0u8; 16];
@@ -201,7 +201,7 @@ pub fn issue_family_grant(
         expiry_unix,
         &salt,
     );
-    let owner_sig65 = sign_self_contained(&mut owner_kp, session_id.as_bytes());
+    let owner_signature_bytes = sign_self_contained(&mut owner_kp, session_id.as_bytes());
     Ok(LimitedKeyGrant {
         session_id,
         owner,
@@ -211,12 +211,12 @@ pub fn issue_family_grant(
         allowed_recipient: None,
         expiry_unix,
         salt,
-        owner_sig65,
+        owner_signature_bytes,
         session_secret: None,
     })
 }
 
-/// The child signs a payment from the Family Pocket. Returns `(spend_id, signature)` for
+/// The child signs a payment from the Family Account. Returns `(spend_id, signature)` for
 /// `ExecuteLimitedKey`.
 pub fn sign_family_spend(
     chain: &ChainDomain,
@@ -240,7 +240,7 @@ pub fn sign_family_spend(
 /// Longest recipient text in a request: a private `address/private:` address fits.
 pub const MAX_ASK_RECIPIENT_BYTES: usize = 4_096;
 
-/// A child's signed request for the parent to pay something larger than the Family Pocket
+/// A child's signed request for the parent to pay something larger than the Family Account
 /// allows. `recipient` is what the child typed (an @handle, an `address:` address or a private
 /// `address/private:` address); the parent's app pays it the way it pays anyone.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,7 +320,7 @@ impl FamilyAsk {
         })
     }
 
-    /// True if the request was signed by the Family Pocket key `child_key`.
+    /// True if the request was signed by the Family Account key `child_key`.
     pub fn verify(&self, child_key: &PublicKey) -> bool {
         Signature::from_bytes(&self.sig).is_some_and(|s| child_key.verify(self.id().as_bytes(), &s))
     }
@@ -397,7 +397,7 @@ mod tests {
         let child = [0x72; 32];
         let key = ChildKey::create();
         let child_pk = key.public_key(&child);
-        let child_addr = crate::wallet_keys::pocket_keypair(&child).address();
+        let child_addr = crate::wallet_keys::account_keypair(&child).address();
 
         let join = FamilyJoinCode {
             name: clip_name(
@@ -442,7 +442,7 @@ mod tests {
         )
         .unwrap();
         assert!(child_pk.verify(spend_id.as_bytes(), &Signature::from_bytes(&sig).unwrap()));
-        // Another device's key can't spend from this pocket.
+        // Another device's key can't spend from this account.
         assert!(
             sign_family_spend(
                 &crate::TEST_CHAIN,
@@ -509,11 +509,11 @@ mod tests {
         assert!(FamilyJoinCode::parse("xcrfamilyjoin1_zz").is_none());
         assert!(FamilyJoinCode::parse("xcrlimitkey1_00").is_none());
         assert!(FamilyAsk::parse("xcrfamilyask1_00").is_none());
-        // A Schnorr-only key isn't accepted for a Family Pocket.
+        // A Schnorr-only key isn't accepted for a Family Account.
         let join = FamilyJoinCode {
             name: "A".into(),
             child_key: PublicKey {
-                scheme: xcr_crypto::SignatureScheme::PocketSchnorr25519,
+                scheme: xcr_crypto::SignatureScheme::AccountSchnorr25519,
                 merkle_root: Hash32([1; 32]),
             },
             child_address: Address::from_bytes([2; 32]),

@@ -39,8 +39,8 @@
 //! While an estate's window is open, each heir's share waits where only that heir can take it:
 //! - an heir named by a one-time stealth address finds it in that stealth output, as before;
 //! - any other heir gets a held payment from the estate ([`heir_escrow_claim_id`], wave 0) that
-//!   later payouts top up until the heir claims it, even if the heir already has a Pocket. After
-//!   that, later payouts go to the next wave. No payout writes a Pocket's balance, so none can
+//!   later payouts top up until the heir claims it, even if the heir already has an Account. After
+//!   that, later payouts go to the next wave. No payout writes an Account's balance, so none can
 //!   race a payment from it.
 //!
 //! Taking it is the heir's proof of life, and the ledger keeps it for good: the stealth claim's
@@ -296,13 +296,13 @@ fn take_back_unclaimed_share(
         if taken.is_zero() {
             return Ok(Amount::ZERO);
         }
-        // The output is emptied into no Pocket (the zero address has none), under a nullifier
+        // The output is emptied into no Account (the zero address has none), under a nullifier
         // of its own, so the heir's own claim stays possible for anything else paid into it.
         ledger.append_nosync(WalRecord::ClaimStealthUtxo {
             tx_id,
             one_time_address: alloc.destination,
-            claimant_pocket: Address::from_bytes([0u8; 32]),
-            new_pocket_balance: Amount::ZERO,
+            claimant_account: Address::from_bytes([0u8; 32]),
+            new_account_balance: Amount::ZERO,
             fee_burned: Amount::ZERO,
             claim_nullifier: domain_hash(
                 "XCR.LEGACY.CASCADE_TAKE_BACK_NULL.V1",

@@ -126,7 +126,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -195,7 +195,7 @@ fn offline_payments_settle_and_a_double_spend_never_pays_twice() {
     // The keys come from the wallet's seed on the network the CLI runs for.
     let carol_seed = xcr_cli::cli_keys_seed(&carol_seed);
     // The walker has never been online: no account.
-    let walker = xcr_sdk::pocket_keypair(&walker_seed).address();
+    let walker = xcr_sdk::account_keypair(&walker_seed).address();
     let payer_start = balance(&payer_w, node);
     let shop_start = balance(&shop_w, node);
     let carol_start = balance(&carol_w, node);
@@ -306,12 +306,12 @@ fn offline_payments_settle_and_a_double_spend_never_pays_twice() {
     assert!(msg.contains("Paid"), "{msg}");
     let walker_balance = match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: walker },
+        &NodeRpcRequest::GetAccount { address: walker },
         std::time::Duration::from_secs(5),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     };
     assert_eq!(walker_balance, xcr(2));

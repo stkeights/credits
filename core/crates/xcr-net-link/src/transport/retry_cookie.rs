@@ -120,6 +120,7 @@ impl StatelessCookieGuard {
 }
 
 pub(crate) fn compute_addr_cookie(secret: &[u8; 32], src: SocketAddr) -> [u8; 8] {
+    let src = crate::transport::canonical_peer_addr(src);
     let mut addr_buf = [0u8; 19];
     let addr_len = match src {
         SocketAddr::V4(v4) => {

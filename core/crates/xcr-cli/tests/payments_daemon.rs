@@ -126,7 +126,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -321,7 +321,7 @@ fn covered_fee_request_settles_only_when_someone_covers_it() {
                 fee: Amount::from_bits(fee_bits),
                 spend_salt: req.spend_salt,
                 actor_pubkey: req.grant.session_pubkey,
-                actor_sig65: req.spend_sig.clone(),
+                actor_signature_bytes: req.spend_sig.clone(),
                 sponsor: None,
             },
             Duration::from_secs(8),

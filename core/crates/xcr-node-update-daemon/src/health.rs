@@ -172,7 +172,20 @@ pub fn rollback_reason(
     confirmations_ms: &[u64],
     since_last_seal: Duration,
 ) -> Option<String> {
-    if since_last_seal >= NO_SEAL_ROLLBACK {
+    rollback_reason_with_peers(watch, meter, confirmations_ms, since_last_seal, 1)
+}
+
+/// Peer-connectivity-aware rollback check (`docs/SELF_REGULATION.md` §4.1 `SR-13`): suppresses
+/// `NO_SEAL_ROLLBACK` (and permanent build blacklisting) when `connected_peers == 0` because a
+/// local ISP/router outage disconnected the node rather than the new build breaking consensus.
+pub fn rollback_reason_with_peers(
+    watch: &HealthWatch,
+    meter: &HealthMeter,
+    confirmations_ms: &[u64],
+    since_last_seal: Duration,
+    connected_peers: usize,
+) -> Option<String> {
+    if connected_peers > 0 && since_last_seal >= NO_SEAL_ROLLBACK {
         return Some(format!(
             "no seal for {} minutes after switching to build {}",
             since_last_seal.as_secs() / 60,
@@ -259,6 +272,15 @@ impl NodeSwarmUpdater {
     /// Checks the watch at `active_epoch`: ends it once its epoch is reached, and says why the
     /// node must go back to its previous release if it must.
     pub fn health_rollback_due(&mut self, active_epoch: u64) -> Option<String> {
+        self.health_rollback_due_with_peers(active_epoch, 1)
+    }
+
+    /// [`Self::health_rollback_due`] conditioned on active P2P connectivity (`SR-13`).
+    pub fn health_rollback_due_with_peers(
+        &mut self,
+        active_epoch: u64,
+        connected_peers: usize,
+    ) -> Option<String> {
         let watch = self.safeguards.watch.as_ref()?;
         if active_epoch >= watch.until_epoch {
             eprintln!(
@@ -275,11 +297,12 @@ impl NodeSwarmUpdater {
             .last_seal
             .unwrap_or(self.safeguards.switched_at)
             .elapsed();
-        rollback_reason(
+        rollback_reason_with_peers(
             watch,
             &self.safeguards.health,
             &recent_confirmations(HEALTH_SAMPLE),
             since_last_seal,
+            connected_peers,
         )
     }
 
@@ -370,8 +393,13 @@ mod tests {
         );
         // Confirmations twice as slow and half a second slower: go back.
         assert!(rollback_reason(&w, &meter(60_000, 60), &[1_000; 30], quick).is_some());
-        // Seals stopped for ten minutes: go back.
+        // Seals stopped for ten minutes while connected: go back; if disconnected (`0` peers),
+        // do NOT blacklist a healthy build during a local ISP outage (`SR-13`).
         assert!(rollback_reason(&w, &meter(60_000, 1), &[], NO_SEAL_ROLLBACK).is_some());
+        assert_eq!(
+            rollback_reason_with_peers(&w, &meter(60_000, 1), &[], NO_SEAL_ROLLBACK, 0),
+            None
+        );
         // The watch survives a restart as text.
         assert_eq!(HealthWatch::from_text(&w.to_text()), Some(w));
     }

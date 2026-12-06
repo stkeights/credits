@@ -153,7 +153,7 @@ pub(super) struct InFlightWanSync {
     pub(super) unsettled_fee_bits: i64,
     /// The time of the seal that opened `active_epoch`.
     pub(super) seal_time_unix: u64,
-    pub(super) pockets: BTreeMap<Address, StoredPocket>,
+    pub(super) accounts: BTreeMap<Address, StoredAccount>,
     pub(super) stealth_utxos: BTreeMap<Address, Amount>,
     pub(super) spent_nullifiers: BTreeSet<Hash32>,
     pub(super) finalized_txs: BTreeSet<Hash32>,
@@ -167,6 +167,11 @@ pub(super) struct InFlightWanSync {
     pub(super) seal_body: Option<SyncedSealBody>,
     /// Tag of the first critical item the peer sent that this release doesn't know.
     pub(super) unrecognized_critical_tag: Option<u8>,
+    /// Whether the peer's leading `SealLink` / `HandoverSealLink` chain has already been
+    /// cryptographically verified before staging multi-megabyte ledger chunks (`NODE-06`).
+    pub(super) chain_verified: bool,
+    /// Set as soon as any non-link / non-validator-bundle item arrives on the sync stream.
+    pub(super) saw_state_item: bool,
 }
 
 impl InFlightWanSync {
@@ -207,6 +212,7 @@ impl InFlightWanSync {
     /// the peer's word. An empty page is ignored. Page 0 of a different snapshot replaces
     /// what was gathered, but it does not count as progress: the stall timer stays where the
     /// previous snapshot left it, so a peer cannot postpone the stall by restarting forever.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn accept(
         &mut self,
         snapshot_id: u64,
@@ -228,6 +234,7 @@ impl InFlightWanSync {
 
     /// [`Self::accept`] with the page-count and byte caps passed in, so tests can trip them
     /// without building a snapshot of hundreds of megabytes.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn accept_bounded(
         &mut self,
         snapshot_id: u64,
@@ -263,9 +270,8 @@ impl InFlightWanSync {
         } else if total_pages != self.total_pages
             || page < self.next_apply
             || self.received.contains_key(&page)
+            || page.saturating_sub(self.next_apply) >= SYNC_PAGE_WINDOW as u32
         {
-            return SyncProgress::Ignored;
-        } else if page.saturating_sub(self.next_apply) >= SYNC_PAGE_WINDOW as u32 {
             return SyncProgress::Ignored;
         } else if self.held_bytes.saturating_add(page_bytes) > max_bytes {
             return SyncProgress::OverLimit;
@@ -324,6 +330,9 @@ impl InFlightWanSync {
     pub(super) fn absorb(&mut self, items: Vec<SyncItem>) {
         let digest = self.items_digest.get_or_insert_with(SnapshotDigest::new);
         for item in items {
+            if SnapshotDigest::covers(&item) || matches!(item, SyncItem::KeyBundle { .. }) {
+                self.saw_state_item = true;
+            }
             digest.add(&item);
             match item {
                 SyncItem::Header {
@@ -348,13 +357,13 @@ impl InFlightWanSync {
                 // The committee comes from the chain of seals, and shares of the epoch from
                 // gossip: a peer's word for either is not taken.
                 SyncItem::CommitteeMember { .. } | SyncItem::ActiveShare { .. } => {}
-                SyncItem::Pocket {
+                SyncItem::Account {
                     address,
                     public_key,
                     state,
                 } => {
-                    self.pockets
-                        .insert(address, StoredPocket { public_key, state });
+                    self.accounts
+                        .insert(address, StoredAccount { public_key, state });
                 }
                 SyncItem::StealthUtxo { address, amount } => {
                     self.stealth_utxos.insert(address, amount);
@@ -452,6 +461,9 @@ pub(super) const MAX_SYNC_PAGES: u32 = 65_536;
 /// the snapshot is refused. The cap belongs to this node, not to consensus: a later
 /// release can raise it when honest ledgers grow past it.
 pub(super) const MAX_UNCERTIFIED_SYNC_BYTES: usize = 512 * 1024 * 1024;
+/// Tight pre-certificate byte bound (`4 MiB`) allowed before the peer's leading `SealLink`
+/// quorum certificates have been verified (`NODE-06`).
+pub(super) const MAX_PRE_CERT_SYNC_BYTES: usize = 4 * 1024 * 1024;
 /// How long a joiner waits for a page before asking for it again.
 pub(super) const SYNC_PAGE_RETRY: Duration = Duration::from_millis(300);
 
@@ -582,7 +594,7 @@ pub(super) fn build_sync_items(
     ledger: &PersistentLedger,
     body: SyncItem,
 ) -> Vec<SyncItem> {
-    let mut items = Vec::with_capacity(2 + ledger.pockets.len() + ledger.stealth_utxos.len() + 8);
+    let mut items = Vec::with_capacity(2 + ledger.accounts.len() + ledger.stealth_utxos.len() + 8);
     items.push(SyncItem::Header {
         active_epoch,
         settled_epoch: ledger.latest_epoch,
@@ -594,8 +606,8 @@ pub(super) fn build_sync_items(
         seal_time_unix,
     });
     items.push(body);
-    for (&address, sp) in &ledger.pockets {
-        items.push(SyncItem::Pocket {
+    for (&address, sp) in &ledger.accounts {
+        items.push(SyncItem::Account {
             address,
             public_key: sp.public_key,
             state: sp.state.clone(),

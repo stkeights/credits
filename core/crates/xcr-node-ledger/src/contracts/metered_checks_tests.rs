@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use xcr_types::FeeSplit;
 
 use xcr_sdk::metered_checks::{
-    MeterReading, MeteredCheck, meter_keypair, meter_reading_digest, metered_cash_digest,
+    MeterReading, MeteredCheque, meter_keypair, meter_reading_digest, metered_cash_digest,
     sign_metered_cancel,
 };
 use xcr_sdk::{sign_check_cancel, sign_check_cash, sign_self_contained};
@@ -49,7 +49,7 @@ use xcr_types::Address;
 const ALICE: [u8; 32] = [0xA8; 32];
 const BOB: [u8; 32] = [0xB8; 32];
 const MALLORY: [u8; 32] = [0x3F; 32];
-/// Someone with a wallet and no Pocket on the ledger.
+/// Someone with a wallet and no Account on the ledger.
 const NEWCOMER: [u8; 32] = [0x4F; 32];
 const METER: [u8; 32] = [0x11; 32];
 const OTHER_METER: [u8; 32] = [0x22; 32];
@@ -62,11 +62,11 @@ fn xcr(credits: u64) -> Amount {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_sdk::pocket_keypair(seed).address()
+    xcr_sdk::account_keypair(seed).address()
 }
 
 fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> u64 {
-    l.pockets[&addr(seed)].state.balance.bits()
+    l.accounts[&addr(seed)].state.balance.bits()
 }
 
 /// Runs `req` at seal time `now` under `rules`: `(accepted, message, changed the ledger)`.
@@ -126,12 +126,12 @@ fn ledger(name: &str) -> (PersistentLedger, PathBuf) {
         })
         .unwrap();
     for (seed, credits) in [(ALICE, 50), (BOB, 10), (MALLORY, 10)] {
-        let kp = xcr_sdk::pocket_keypair(&seed);
+        let kp = xcr_sdk::account_keypair(&seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(credits), xcr(50)),
+                state: AccountState::new(xcr(credits), xcr(50)),
             })
             .unwrap();
     }
@@ -143,8 +143,8 @@ fn done(path: PathBuf) {
 }
 
 /// Alice's metered cheque to `payee` up to `max`, metered by [`METER`].
-fn cheque_to(payee: &[u8; 32], max: Amount, salt: u8) -> MeteredCheck {
-    MeteredCheck::issue(
+fn cheque_to(payee: &[u8; 32], max: Amount, salt: u8) -> MeteredCheque {
+    MeteredCheque::issue(
         &crate::test_chain(),
         &ALICE,
         addr(payee),
@@ -157,13 +157,13 @@ fn cheque_to(payee: &[u8; 32], max: Amount, salt: u8) -> MeteredCheck {
 }
 
 /// Alice's cheque to Bob up to 20 XCR.
-fn cheque() -> MeteredCheck {
+fn cheque() -> MeteredCheque {
     cheque_to(&BOB, xcr(20), 7)
 }
 
 /// A reading of `total` for `chk`, signed by the meter key of `meter_secret` whatever the
 /// cheque says its meter is.
-fn reading_by(meter_secret: &[u8; 32], chk: &MeteredCheck, total: Amount) -> MeterReading {
+fn reading_by(meter_secret: &[u8; 32], chk: &MeteredCheque, total: Amount) -> MeterReading {
     let mut kp = meter_keypair(meter_secret);
     let digest = meter_reading_digest(&crate::test_chain(), &chk.check_id, total);
     MeterReading {
@@ -176,12 +176,12 @@ fn reading_by(meter_secret: &[u8; 32], chk: &MeteredCheck, total: Amount) -> Met
 /// A cash of `amount` against `reading`, signed by `signer` over exactly what it sends, with
 /// none of the wallet's own checks.
 fn cash(
-    chk: &MeteredCheck,
+    chk: &MeteredCheque,
     reading: &MeterReading,
     amount: Amount,
     signer: &[u8; 32],
 ) -> NodeRpcRequest {
-    let mut kp = xcr_sdk::pocket_keypair(signer);
+    let mut kp = xcr_sdk::account_keypair(signer);
     let digest = metered_cash_digest(
         &crate::test_chain(),
         &chk.check_id,
@@ -200,7 +200,7 @@ fn cash(
     }
 }
 
-fn cancel(chk: &MeteredCheck, signer: &[u8; 32]) -> NodeRpcRequest {
+fn cancel(chk: &MeteredCheque, signer: &[u8; 32]) -> NodeRpcRequest {
     let (actor_pubkey, actor_sig) =
         sign_metered_cancel(&crate::test_chain(), signer, &chk.check_id);
     NodeRpcRequest::CashOrCancelMeteredCheck {
@@ -306,7 +306,7 @@ fn a_reading_signed_by_another_key_is_refused() {
         );
     }
     // Bob's account key, used directly as if it were the meter.
-    let mut bob = xcr_sdk::pocket_keypair(&BOB);
+    let mut bob = xcr_sdk::account_keypair(&BOB);
     let by_account_key = MeterReading {
         check_id: chk.check_id,
         cumulative_amount: xcr(8),
@@ -361,7 +361,7 @@ fn plain_and_metered_cheques_are_refused_by_the_request_of_the_other_kind() {
     let (mut l, path) = ledger("cross");
     let metered = cheque();
     let reading = reading_by(&METER, &metered, xcr(8));
-    let plain = DigitalCheck::issue(
+    let plain = DigitalCheque::issue(
         &crate::test_chain(),
         &ALICE,
         addr(&BOB),
@@ -373,7 +373,7 @@ fn plain_and_metered_cheques_are_refused_by_the_request_of_the_other_kind() {
 
     // A plain cheque's bytes in the metered request, with Bob's signatures made as well as he
     // can make them.
-    let mut bob = xcr_sdk::pocket_keypair(&BOB);
+    let mut bob = xcr_sdk::account_keypair(&BOB);
     let digest = metered_cash_digest(&crate::test_chain(), &plain.check_id, xcr(8), xcr(8));
     let plain_as_metered = NodeRpcRequest::CashOrCancelMeteredCheck {
         is_cancel: false,
@@ -402,7 +402,7 @@ fn plain_and_metered_cheques_are_refused_by_the_request_of_the_other_kind() {
 
     // A metered cheque's bytes in the plain request: Bob would take the whole ceiling with no
     // reading at all if this worked.
-    let lookalike = DigitalCheck {
+    let lookalike = DigitalCheque {
         check_id: metered.check_id,
         drawer: metered.drawer,
         drawer_pubkey: metered.drawer_pubkey,
@@ -410,7 +410,7 @@ fn plain_and_metered_cheques_are_refused_by_the_request_of_the_other_kind() {
         max_amount: metered.max_amount,
         expiry_unix: metered.expiry_unix,
         salt: metered.salt,
-        drawer_sig65: metered.drawer_sig.clone(),
+        drawer_signature_bytes: metered.drawer_sig.clone(),
     };
     let (bob_pk, bob_sig) =
         sign_check_cash(&crate::test_chain(), &BOB, &lookalike, xcr(20)).unwrap();
@@ -421,7 +421,7 @@ fn plain_and_metered_cheques_are_refused_by_the_request_of_the_other_kind() {
             check_id: metered.check_id,
             actor_pubkey: bob_pk,
             actual_amount: xcr(20),
-            actor_sig65: bob_sig.clone(),
+            actor_signature_bytes: bob_sig.clone(),
         };
         refused(&mut l, &metered_as_plain, T0, "invalid or tampered");
     }
@@ -589,7 +589,7 @@ fn the_state_root_is_the_same_after_the_log_is_reopened() {
 }
 
 #[test]
-fn a_cheque_bounces_when_the_pocket_is_short_and_stays_good_for_later() {
+fn a_cheque_bounces_when_the_account_is_short_and_stays_good_for_later() {
     let (mut l, path) = ledger("bounce");
     // Nothing was locked when Alice wrote a cheque for more than she holds.
     let chk = cheque_to(&BOB, xcr(80), 7);
@@ -606,7 +606,7 @@ fn a_cheque_bounces_when_the_pocket_is_short_and_stays_good_for_later() {
 }
 
 #[test]
-fn a_payee_with_no_pocket_is_refused_and_no_pocket_is_opened() {
+fn a_payee_with_no_account_is_refused_and_no_account_is_opened() {
     let (mut l, path) = ledger("no_pocket");
     let chk = cheque_to(&NEWCOMER, xcr(20), 7);
     let reading = reading_by(&METER, &chk, xcr(8));
@@ -616,7 +616,7 @@ fn a_payee_with_no_pocket_is_refused_and_no_pocket_is_opened() {
         T0,
         "no Pocket to be paid into",
     );
-    assert!(!l.pockets.contains_key(&addr(&NEWCOMER)));
+    assert!(!l.accounts.contains_key(&addr(&NEWCOMER)));
     assert_eq!(balance(&l, &ALICE), 50_000_000);
     done(path);
 }
@@ -632,10 +632,10 @@ fn a_cheque_to_oneself_costs_the_fee_and_moves_nothing_else() {
     done(path);
 }
 
-/// A seal reserves the Pockets an operation's first record takes money from. A cash writes
-/// one record, and the only Pocket it takes money from is the drawer's.
+/// A seal reserves the Accounts an operation's first record takes money from. A cash writes
+/// one record, and the only Account it takes money from is the drawer's.
 #[test]
-fn a_cash_spends_from_the_pocket_of_the_drawer_and_no_other() {
+fn a_cash_spends_from_the_account_of_the_drawer_and_no_other() {
     let (mut l, path) = ledger("spenders");
     let chk = cheque();
     let reading = reading_by(&METER, &chk, xcr(8));
@@ -655,27 +655,24 @@ fn a_cash_spends_from_the_pocket_of_the_drawer_and_no_other() {
 
     // The dry run a node makes before it lists the operation.
     let records = l.record_count();
-    l.watch_spenders();
-    let (outcome, stopped) = l.check_only(attempt);
+    l.track_debited_accounts();
+    let (outcome, stopped) = l.preflight(attempt);
     let spenders = l.end_spend_guard();
-    assert!(stopped && xcr_storage::is_check_only_stop(&outcome.unwrap_err()));
+    assert!(stopped && xcr_storage::is_preflight_stop(&outcome.unwrap_err()));
     assert_eq!(spenders, BTreeSet::from([addr(&ALICE)]));
     assert_eq!(l.record_count(), records);
 
-    // A seal that reserved some other Pocket: the cash is refused whole.
-    l.allow_spenders(BTreeSet::from([addr(&BOB)]));
+    // A seal that reserved some other Account: the cash is refused whole.
+    l.restrict_debited_accounts(BTreeSet::from([addr(&BOB)]));
     let refusal = attempt(&mut l).unwrap_err();
     l.end_spend_guard();
-    assert_eq!(
-        xcr_storage::undeclared_spender(&refusal),
-        Some(addr(&ALICE))
-    );
+    assert_eq!(xcr_storage::undeclared_debit(&refusal), Some(addr(&ALICE)));
     assert_eq!(l.record_count(), records);
     assert_eq!(balance(&l, &ALICE), 50_000_000);
     assert!(!l.spent_nullifiers.contains(&chk.check_id));
 
-    // A seal that reserved the drawer's Pocket: one record, and the cash is done.
-    l.allow_spenders(BTreeSet::from([addr(&ALICE)]));
+    // A seal that reserved the drawer's Account: one record, and the cash is done.
+    l.restrict_debited_accounts(BTreeSet::from([addr(&ALICE)]));
     let (_, mutated) = attempt(&mut l).unwrap();
     l.end_spend_guard();
     assert!(mutated);
@@ -689,9 +686,11 @@ fn a_cash_spends_from_the_pocket_of_the_drawer_and_no_other() {
 #[test]
 fn a_classical_meter_key_is_refused_on_a_quantum_safe_network() {
     let (mut l, path) = ledger("classical_meter");
-    let mut meter =
-        xcr_crypto::Keypair::from_seed(xcr_crypto::SignatureScheme::PocketSchnorr25519, [0x33; 32]);
-    let chk = MeteredCheck::issue(
+    let mut meter = xcr_crypto::Keypair::from_seed(
+        xcr_crypto::SignatureScheme::AccountSchnorr25519,
+        [0x33; 32],
+    );
+    let chk = MeteredCheque::issue(
         &crate::test_chain(),
         &ALICE,
         addr(&BOB),
@@ -773,7 +772,7 @@ fn a_request_that_names_another_id_or_carries_rubbish_is_refused() {
 #[test]
 fn cancelling_a_plain_cheque_costs_the_drawer_the_fee() {
     let (mut l, path) = ledger("plain_cancel");
-    let plain = DigitalCheck::issue(
+    let plain = DigitalCheque::issue(
         &crate::test_chain(),
         &ALICE,
         addr(&BOB),
@@ -782,7 +781,7 @@ fn cancelling_a_plain_cheque_costs_the_drawer_the_fee() {
         [9; 16],
     )
     .unwrap();
-    let cancel_by = |seed: &[u8; 32], chk: &DigitalCheck| {
+    let cancel_by = |seed: &[u8; 32], chk: &DigitalCheque| {
         let (_, pk, sig) = sign_check_cancel(&crate::test_chain(), seed, &chk.check_id);
         NodeRpcRequest::CashOrCancelCheck {
             is_cancel: true,
@@ -790,7 +789,7 @@ fn cancelling_a_plain_cheque_costs_the_drawer_the_fee() {
             check_id: chk.check_id,
             actor_pubkey: pk,
             actual_amount: Amount::ZERO,
-            actor_sig65: sig,
+            actor_signature_bytes: sig,
         }
     };
     refused(
@@ -810,16 +809,16 @@ fn cancelling_a_plain_cheque_costs_the_drawer_the_fee() {
     assert!(!mutated);
     assert_eq!(balance(&l, &ALICE), 50_000_000 - FEE);
 
-    // A drawer whose Pocket cannot pay the fee cannot cancel.
+    // A drawer whose Account cannot pay the fee cannot cancel.
     let broke = [0x5A; 32];
-    let kp = xcr_sdk::pocket_keypair(&broke);
-    l.append(WalRecord::UpsertPocket {
+    let kp = xcr_sdk::account_keypair(&broke);
+    l.append(WalRecord::UpsertAccount {
         address: kp.address(),
         public_key: kp.public_key(),
-        state: PocketState::new(Amount::from_bits(FEE - 1), xcr(50)),
+        state: AccountState::new(Amount::from_bits(FEE - 1), xcr(50)),
     })
     .unwrap();
-    let theirs = DigitalCheck::issue(
+    let theirs = DigitalCheque::issue(
         &crate::test_chain(),
         &broke,
         addr(&BOB),
@@ -867,7 +866,7 @@ fn the_chain_tells_a_cashed_cheque_from_a_cancelled_one() {
     let (mut l, path) = ledger("status");
     let cashed = cheque_to(&BOB, xcr(20), 1);
     let cancelled = cheque_to(&BOB, xcr(20), 2);
-    let plain = DigitalCheck::issue(
+    let plain = DigitalCheque::issue(
         &crate::test_chain(),
         &ALICE,
         addr(&BOB),
@@ -889,7 +888,7 @@ fn the_chain_tells_a_cashed_cheque_from_a_cancelled_one() {
         check_id: plain.check_id,
         actor_pubkey: pk,
         actual_amount: Amount::ZERO,
-        actor_sig65: sig,
+        actor_signature_bytes: sig,
     };
     assert!(run(&mut l, &plain_cancel, T0).0);
     assert_eq!(status(&mut l, cashed.check_id), CHECK_STATUS_CASHED);

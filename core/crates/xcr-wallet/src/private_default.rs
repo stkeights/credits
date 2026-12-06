@@ -38,11 +38,11 @@
 //! pool does not take deposits yet (Mainnet until the external audit of `xcr-stark`), payments
 //! stay public and the wallet says why in one line.
 //!
-//! **Auto-shield.** Money reaches the pool from the wallet's Pocket. Each time the wallet checks
+//! **Auto-shield.** Money reaches the pool from the wallet's Account. Each time the wallet checks
 //! its balance or makes a private payment, and only while deposits are open at the node's
-//! epoch, it tops its private balance up to a target the user sets, by default the Pocket's
-//! daily limit, with one deposit of at most what the Pocket holds and its daily limit allows.
-//! Money above the target stays in the Pocket, under its daily limit and Safety Vault rescue.
+//! epoch, it tops its private balance up to a target the user sets, by default the Account's
+//! daily limit, with one deposit of at most what the Account holds and its daily limit allows.
+//! Money above the target stays in the Account, under its daily limit and Safety Vault rescue.
 //! A target of 0 turns auto-shield off. The target is kept beside the wallet
 //! (`<wallet>.pooltarget`).
 
@@ -87,7 +87,7 @@ pub enum PayChoice {
 pub enum PayRoute {
     /// A pool spend: sender, recipient and amount are hidden.
     Private,
-    /// A public Pocket payment; `why` is the line to show when the payer did not choose it.
+    /// A public Account payment; `why` is the line to show when the payer did not choose it.
     Public { why: Option<&'static str> },
 }
 
@@ -148,7 +148,7 @@ pub fn pool_target_path(wallet_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The private-balance target the user set, in bits; `None` for the default (the Pocket's
+/// The private-balance target the user set, in bits; `None` for the default (the Account's
 /// daily limit).
 pub fn load_pool_target(wallet_path: &Path) -> io::Result<Option<Amount>> {
     match fs::read_to_string(pool_target_path(wallet_path)) {
@@ -164,24 +164,24 @@ pub fn load_pool_target(wallet_path: &Path) -> io::Result<Option<Amount>> {
 
 /// Sets the private-balance target; 0 turns auto-shield off.
 pub fn save_pool_target(wallet_path: &Path, target: Amount) -> io::Result<()> {
-    fs::write(
-        pool_target_path(wallet_path),
-        format!("{}\n", target.bits()),
+    xcr_sdk::owner_only::write_owner_only_file(
+        &pool_target_path(wallet_path),
+        format!("{}\n", target.bits()).as_bytes(),
     )
 }
 
 /// How much one auto-shield deposit moves (fee included), or `None` when there is nothing
-/// worth moving: the gap up to `target`, no more than the Pocket holds or its daily limit
+/// worth moving: the gap up to `target`, no more than the Account holds or its daily limit
 /// allows, and more than the fee.
 pub fn auto_shield_amount(
     target: Amount,
     private: Amount,
-    pocket_balance: Amount,
+    account_balance: Amount,
     daily_limit: Amount,
     fee: Amount,
 ) -> Option<Amount> {
     let gap = target.bits().saturating_sub(private.bits());
-    let bits = gap.min(pocket_balance.bits()).min(daily_limit.bits());
+    let bits = gap.min(account_balance.bits()).min(daily_limit.bits());
     (bits > fee.bits()).then_some(Amount::from_bits(bits))
 }
 
@@ -192,11 +192,11 @@ pub enum AutoShield {
     PoolClosed,
     /// The user's target is 0.
     Off,
-    /// The private balance is at its target, or the Pocket has nothing to move.
+    /// The private balance is at its target, or the Account has nothing to move.
     UpToTarget,
     /// A deposit of `amount` (fee included) was confirmed at the seal.
     Shielded { amount: Amount, tx_id: Hash32 },
-    /// The node refused the deposit (for example, the Pocket's daily limit is spent).
+    /// The node refused the deposit (for example, the Account's daily limit is spent).
     Refused(String),
 }
 
@@ -214,7 +214,7 @@ impl AutoShield {
     }
 }
 
-/// Tops the wallet's private balance up to its target from its Pocket, if the pool takes
+/// Tops the wallet's private balance up to its target from its Account, if the pool takes
 /// deposits at the node's epoch (see the module notes). Returns once the deposit is sealed.
 pub fn cli_auto_shield(
     wallet_path: &WalletFile,
@@ -228,7 +228,7 @@ pub fn cli_auto_shield(
     if target.is_some_and(|t| t.is_zero()) {
         return Ok(AutoShield::Off);
     }
-    let NodeRpcResponse::PocketInfo {
+    let NodeRpcResponse::AccountInfo {
         found: true,
         balance,
         daily_limit,
@@ -277,7 +277,7 @@ pub struct PaySent {
 }
 
 /// Pays `amount` to `to` the way `choice` and the network's rules say (see [`route_payment`]):
-/// privately through the pool, after an auto-shield, or publicly from the Pocket.
+/// privately through the pool, after an auto-shield, or publicly from the Account.
 pub fn cli_pay(
     wallet_path: &WalletFile,
     to: &str,
@@ -384,7 +384,7 @@ mod tests {
         assert!(pool_deposits_open(NetworkProfile::LocalDevnet, EpochId(0)));
     }
 
-    /// Auto-shield moves the gap up to the target, never more than the Pocket holds or its
+    /// Auto-shield moves the gap up to the target, never more than the Account holds or its
     /// daily limit allows, and nothing not worth the fee.
     #[test]
     fn auto_shield_tops_up_to_the_target_and_no_further() {

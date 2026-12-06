@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pocket limits and spend notes through the ledger store.
+//! Family Account limits and spend notes through the ledger store.
 
 use xcr_state::WalRecord;
 use xcr_types::{Address, Amount, Hash32};

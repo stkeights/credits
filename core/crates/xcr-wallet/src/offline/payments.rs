@@ -103,7 +103,7 @@ pub(super) fn set_aside(s: &mut Session<'_>, amount: Amount, days: u64) -> Resul
             pay_until_unix: terms.pay_until_unix,
             fee,
             salt,
-            sig65: sig,
+            signature_bytes: sig,
         },
         RPC_TIMEOUT,
     );

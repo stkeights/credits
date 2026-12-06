@@ -116,7 +116,8 @@ impl NodeState {
                     });
                     self.vote_queue_since.get_or_insert_with(Instant::now);
                 } else if let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind {
-                    let local_nonce = self.ledger.pockets.get(from).map(|sp| sp.state.nonce);
+                    let local_nonce = self.ledger.accounts.get(from).map(|sp| sp.state.nonce);
+                    let min_fee_bits = self.fast_pay_min_fee_bits();
                     if local_nonce.is_none_or(|cur| cur < *nonce) {
                         let _ = send_encrypted(
                             &mut self.endpoint,
@@ -134,7 +135,7 @@ impl NodeState {
                         &self.ledger,
                         &mut self.non_equivocation_locks,
                         false,
-                        self.rules.rules_at(self.active_epoch).min_base_fee_bits,
+                        min_fee_bits,
                         self.seal.last_seal_time_unix / 86_400,
                         self.payment_guards.frozen_in(self.active_epoch),
                     )
@@ -152,20 +153,33 @@ impl NodeState {
                             });
                             self.vote_queue_since.get_or_insert_with(Instant::now);
                         } else if let Some(waiters) = self.in_flight_peer_votes.get_mut(&tx.id) {
-                            if !waiters.contains(&(src, request_id)) {
+                            if waiters.len() < 64 && !waiters.contains(&(src, request_id)) {
                                 waiters.push((src, request_id));
                             }
-                        } else if let Some(sender) = SenderKey::of(&tx, &self.ledger) {
-                            self.in_flight_peer_votes
-                                .insert(tx.id, vec![(src, request_id)]);
-                            let _ = self.bp_pool.job_tx.send(VerifyTask::PeerVote {
-                                peer_addr: src,
-                                request_id,
-                                tx,
-                                sender,
-                                value_commitment,
-                                bulletproof_672,
-                            });
+                        } else if self.in_flight_peer_votes.len() < MAX_PENDING_BP_VERIFY_JOBS
+                            && !self.in_flight_sender_nonces.contains(&(*from, *nonce))
+                            && let Some(sender) = SenderKey::of(&tx, &self.ledger)
+                            && check_fast_transfer_signature(&self.chain, &tx, &sender).is_ok()
+                        {
+                            let sender_nonce = (*from, *nonce);
+                            let tx_id = tx.id;
+                            if self
+                                .bp_pool
+                                .job_tx
+                                .try_send(VerifyTask::PeerVote {
+                                    peer_addr: src,
+                                    request_id,
+                                    tx,
+                                    sender,
+                                    value_commitment,
+                                    bulletproof_672,
+                                })
+                                .is_ok()
+                            {
+                                self.in_flight_peer_votes
+                                    .insert(tx_id, vec![(src, request_id)]);
+                                self.in_flight_sender_nonces.insert(sender_nonce);
+                            }
                         }
                     }
                 }

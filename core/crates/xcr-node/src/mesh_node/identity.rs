@@ -157,9 +157,9 @@ pub(super) fn load_or_create_node_wallet_pubkey(
     };
     // The key for this network ([`xcr_secrets::network_seed`]): `xcr-cli --testnet` (or `--devnet`)
     // spends from the same file with the same key.
-    let pocket_seed =
-        xcr_contracts::keys::pocket_secret(&xcr_secrets::network_seed(&master, network));
-    Ok(Keypair::from_seed(xcr_contracts::keys::ACCOUNT_SCHEME, pocket_seed).public_key())
+    let account_seed =
+        xcr_contracts::keys::account_secret(&xcr_secrets::network_seed(&master, network));
+    Ok(Keypair::from_seed(xcr_contracts::keys::ACCOUNT_SCHEME, account_seed).public_key())
 }
 
 /// File in the node data folder that names the wallet new rewards should reach.

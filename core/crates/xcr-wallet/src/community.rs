@@ -64,7 +64,7 @@ use xcr_sdk::{
 };
 use xcr_types::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 
-use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_pocket_address};
+use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_account_address};
 
 pub use xcr_sdk::BurnReceipt;
 
@@ -196,8 +196,8 @@ pub fn group_pledge_create_with_seed(
     if goal.is_zero() {
         return Err(invalid("The goal must be more than zero."));
     }
-    let beneficiary = cli_resolve_pocket_address(beneficiary, node_addr)?;
-    let (creator, creator_pubkey, group_pledge_id, sig65) = sign_group_pledge_create(
+    let beneficiary = cli_resolve_account_address(beneficiary, node_addr)?;
+    let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_group_pledge_create(
         &crate::cli_chain(),
         seed,
         &beneficiary,
@@ -220,7 +220,7 @@ pub fn group_pledge_create_with_seed(
             deadline_unix,
             fee: Amount::from_bits(MIN_BASE_FEE_BITS),
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -240,7 +240,7 @@ pub fn group_pledge_join_with_seed(
     }
     crate::co_pilot::gate(seed, &crate::co_pilot::ShieldTo::nobody(), amount)?;
     let fee = fee();
-    let (backer, backer_pubkey, pledge_id, sig65) = sign_group_pledge_join(
+    let (backer, backer_pubkey, pledge_id, signature_bytes) = sign_group_pledge_join(
         &crate::cli_chain(),
         seed,
         group_pledge_id,
@@ -258,7 +258,7 @@ pub fn group_pledge_join_with_seed(
             amount,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -384,7 +384,7 @@ pub fn poll_create_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, NodeRpcResponse)> {
-    let (actor, actor_pubkey, tx_id, sig65) = sign_poll_create(
+    let (actor, actor_pubkey, tx_id, signature_bytes) = sign_poll_create(
         &crate::cli_chain(),
         seed,
         title,
@@ -408,7 +408,7 @@ pub fn poll_create_with_seed(
             deadline_unix,
             choice: 0,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -423,7 +423,7 @@ pub fn poll_vote_with_seed(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let choice = choice as u8;
-    let (actor, actor_pubkey, tx_id, sig65) =
+    let (actor, actor_pubkey, tx_id, signature_bytes) =
         sign_poll_vote(&crate::cli_chain(), seed, poll_id, choice).map_err(invalid)?;
     rpc_call(
         node_addr,
@@ -439,7 +439,7 @@ pub fn poll_vote_with_seed(
             deadline_unix: 0,
             choice,
             salt: [0u8; 16],
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -452,8 +452,8 @@ pub fn poll_delegate_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let delegate = cli_resolve_pocket_address(delegate, node_addr)?;
-    let (actor, actor_pubkey, tx_id, sig65) =
+    let delegate = cli_resolve_account_address(delegate, node_addr)?;
+    let (actor, actor_pubkey, tx_id, signature_bytes) =
         sign_poll_delegate(&crate::cli_chain(), seed, &delegate, salt);
     rpc_call(
         node_addr,
@@ -469,7 +469,7 @@ pub fn poll_delegate_with_seed(
             deadline_unix: 0,
             choice: 0,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -521,7 +521,7 @@ pub fn burn_with_seed(
         return Err(invalid("The amount must be more than zero."));
     }
     let fee = fee();
-    let (burner, burner_pubkey, burn_id, sig65) = sign_burn_receipt(
+    let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt(
         &crate::cli_chain(),
         seed,
         asset_id.as_ref(),
@@ -549,7 +549,7 @@ pub fn burn_with_seed(
             memo: memo.to_owned(),
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -672,7 +672,7 @@ pub fn held_payment_recipient(text: &str, node_addr: SocketAddr) -> io::Result<A
     if let Some(addr) = xcr_crypto::parse_payable_address(t) {
         return Ok(addr);
     }
-    cli_resolve_pocket_address(t, node_addr)
+    cli_resolve_account_address(t, node_addr)
 }
 
 /// Holds `amount` for `recipient` until they claim it; refundable by the sender after
@@ -686,7 +686,7 @@ pub fn held_payment_create_with_seed(
     node_addr: SocketAddr,
 ) -> io::Result<(HeldPaymentRecord, NodeRpcResponse)> {
     crate::co_pilot::gate(seed, &crate::co_pilot::ShieldTo::address(recipient), amount)?;
-    let (_, sender_pubkey, claim_id, sig65) = sign_held_payment_create(
+    let (_, sender_pubkey, claim_id, signature_bytes) = sign_held_payment_create(
         &crate::cli_chain(),
         seed,
         &recipient,
@@ -707,7 +707,7 @@ pub fn held_payment_create_with_seed(
             expiry_unix,
             fee: fee(),
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -895,7 +895,7 @@ pub fn refresh_community(
     epoch: u64,
     node_addr: SocketAddr,
 ) -> CommunitySnapshot {
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     let book = CommunityBook::load(book_path, seed);
     let mut errors = Vec::new();
     let pledges = list_group_pledges(node_addr).unwrap_or_else(|e| {
@@ -987,7 +987,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let seed = [0x21; 32];
-        let me = xcr_sdk::pocket_keypair(&seed).address();
+        let me = xcr_sdk::account_keypair(&seed).address();
         let path = community_book_path(&dir, &me, "practice");
         let rec = HeldPaymentRecord {
             claim_id: Hash32([1; 32]),

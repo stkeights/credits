@@ -73,15 +73,61 @@ pub const STEALTH_RECORD_BYTES: usize = 65 + STEALTH_KEM_CT_BYTES;
 /// Hybrid stealth announcements. Earlier builds wrote a shorter record to a different file.
 pub const STEALTH_OUTPUTS_FILE: &str = "stealth_outputs_v2.bin";
 
-/// Appends one announcement to the node's stealth file and syncs it.
-pub fn append_stealth_announcement(
+/// Canonical low-order Curve25519 u-coordinates `< 2^255 - 19` (`NODE-03`).
+const X25519_LOW_ORDER_POINTS: [[u8; 32]; 5] = [
+    [0u8; 32],
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    // `p - 1` (`2^255 - 20`):
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // Order-8 points `< p`:
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+];
+
+/// Validates that `ephemeral_pub` is a canonical (`< 2^255 - 19`), non-low-order Curve25519
+/// u-coordinate and `kem_ciphertext` has exact `ML-KEM-768` ciphertext length (`NODE-03`).
+pub fn is_valid_stealth_announcement(ephemeral_pub: &[u8; 32], kem_ciphertext: &[u8]) -> bool {
+    if kem_ciphertext.len() != STEALTH_KEM_CT_BYTES {
+        return false;
+    }
+    if (ephemeral_pub[31] & 0x80) != 0 {
+        return false;
+    }
+    // Reject non-canonical encodings `>= 2^255 - 19` (`ed ff .. ff 7f`):
+    if ephemeral_pub[31] == 0x7f
+        && ephemeral_pub[1..31].iter().all(|&b| b == 0xff)
+        && ephemeral_pub[0] >= 0xed
+    {
+        return false;
+    }
+    !X25519_LOW_ORDER_POINTS.contains(ephemeral_pub)
+}
+
+/// Appends one announcement to the node's stealth file without a synchronous `fdatasync`, so the
+/// node event loop can coalesce disk flushes via [`sync_stealth_announcements_file`] (`NODE-03`).
+pub fn append_stealth_announcement_nosync(
     data_dir: &Path,
     one_time_address: &xcr_types::Address,
     ephemeral_pub: &[u8; 32],
     view_tag: u8,
     kem_ciphertext: &[u8],
 ) {
-    if kem_ciphertext.len() != STEALTH_KEM_CT_BYTES {
+    if !is_valid_stealth_announcement(ephemeral_pub, kem_ciphertext) {
         return;
     }
     let path = data_dir.join(STEALTH_OUTPUTS_FILE);
@@ -92,8 +138,36 @@ pub fn append_stealth_announcement(
         buf.push(view_tag);
         buf.extend_from_slice(kem_ciphertext);
         let _ = f.write_all(&buf);
+    }
+}
+
+/// Flushes pending OS page-cache writes on `stealth_outputs_v2.bin` to stable storage (`NODE-03`).
+pub fn sync_stealth_announcements_file(data_dir: &Path) {
+    let path = data_dir.join(STEALTH_OUTPUTS_FILE);
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
         let _ = f.sync_data();
     }
+}
+
+/// Appends one announcement to the node's stealth file and syncs it.
+pub fn append_stealth_announcement(
+    data_dir: &Path,
+    one_time_address: &xcr_types::Address,
+    ephemeral_pub: &[u8; 32],
+    view_tag: u8,
+    kem_ciphertext: &[u8],
+) {
+    if !is_valid_stealth_announcement(ephemeral_pub, kem_ciphertext) {
+        return;
+    }
+    append_stealth_announcement_nosync(
+        data_dir,
+        one_time_address,
+        ephemeral_pub,
+        view_tag,
+        kem_ciphertext,
+    );
+    sync_stealth_announcements_file(data_dir);
 }
 
 /// How a fee is split when it is charged: one rule for every handler, kept with the sealed
@@ -109,9 +183,9 @@ pub fn add_unsettled_fee(unsettled_fee_bits: &mut i64, split: &xcr_types::FeeSpl
     *unsettled_fee_bits = unsettled_fee_bits.saturating_add(split.unburned().bits() as i64);
 }
 
-/// Everything a node accounts for: the money in the ledger (Pockets, stealth outputs, money
-/// locked in contracts, archived Pockets), every burned bit and the fees waiting for the seal.
-/// An operation moves money among these and never changes their sum: a fee leaves a Pocket and
+/// Everything a node accounts for: the money in the ledger (Accounts, stealth outputs, money
+/// locked in contracts, archived Accounts), every burned bit and the fees waiting for the seal.
+/// An operation moves money among these and never changes their sum: a fee leaves an Account and
 /// becomes part burned, part unsettled, to the bit.
 fn conserved_bits(ledger: &PersistentLedger, unsettled_fee_bits: i64) -> u128 {
     ledger.total_live_accounted_bits()
@@ -121,7 +195,7 @@ fn conserved_bits(ledger: &PersistentLedger, unsettled_fee_bits: i64) -> u128 {
 
 /// Runs the contract operation `op`, and makes sure the fees it charged are counted only if
 /// it wrote something: a handler counts its fee before it appends its first record, so an
-/// operation the ledger refused whole (a dry run's stop, a Pocket over its daily limit, a
+/// operation the ledger refused whole (a dry run's stop, an Account over its daily limit, a
 /// spender its seal did not reserve) has its fee taken back here. In debug builds (every test)
 /// it then checks that the operation conserved [`conserved_bits`] to the bit, so every
 /// fee-charging operation every test runs is a conservation test.

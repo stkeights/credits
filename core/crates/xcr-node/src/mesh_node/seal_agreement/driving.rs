@@ -77,6 +77,20 @@ impl NodeState {
             self.run_seal_actions(actions, None)?;
         }
 
+        // Replay any signed leader proposal that arrived before this validator's seal window
+        // opened or for a round this validator just entered (`NODE-02`):
+        if let Some((src, deferred_msg)) = self.seal.round.as_mut().and_then(|round| {
+            round
+                .started
+                .then(|| round.deferred_proposals.remove(&round.engine.round()))
+                .flatten()
+        }) {
+            self.on_seal_proposal(src, deferred_msg)?;
+            if self.seal.round.is_none() {
+                return Ok(());
+            }
+        }
+
         // Timeouts the engine asked for.
         let mut due = Vec::new();
         if let Some(round) = self.seal.round.as_mut() {
@@ -138,7 +152,7 @@ impl NodeState {
         }
 
         // A decided seal held back for the contract operations it lists, or for payments of
-        // the Pockets it reserves.
+        // the Accounts it reserves.
         let decided_held = self.seal.round.as_ref().is_some_and(|round| {
             round
                 .certificate
@@ -214,6 +228,21 @@ impl NodeState {
         verified: &VerifiedSeal,
         link: SealLink,
     ) -> io::Result<()> {
+        let epoch_fast_pay_count = self
+            .ledger
+            .finalized_txs
+            .len()
+            .saturating_sub(self.epoch_start_tx_count);
+        let pool_spend_count = if self.rules.rules_at(epoch).fast_pool_spends {
+            self.seal_pool_list(reserves).map_or(0, |l| l.spends.len())
+        } else {
+            0
+        };
+        let sealed_epoch_q8 = xcr_net_operator::derive_epoch_difficulty_bounded_q8(
+            self.rules.rules_at(epoch),
+            self.last_epoch_difficulty_q8,
+            &self.last_seal_shares,
+        );
         let elects = link.header.next_committee_root;
         self.seal_chain.append(link, &self.validator_bundles)?;
         // The supply the seal's outcome was computed with: before its own operations.
@@ -246,10 +275,20 @@ impl NodeState {
             &mut self.epoch_started_at,
             &mut self.has_mined_current_epoch,
         )?;
+        self.last_epoch_difficulty_q8 = Some(sealed_epoch_q8);
+        let next_bounded_q8 = xcr_net_operator::derive_epoch_difficulty_bounded_q8(
+            self.rules.rules_at(self.active_epoch),
+            self.last_epoch_difficulty_q8,
+            &self.last_seal_shares,
+        );
+        self.share_dag.set_min_difficulty_q8(next_bounded_q8);
         self.after_seal_pool_spends(epoch)?;
         self.ledger.commit_group()?;
         tidy_ledger_after_seal(&mut self.ledger, epoch, time_unix);
         self.tidy_pool_spends(epoch);
+        self.fee_rooms
+            .on_epoch_sealed(epoch_fast_pay_count, ops.len(), pool_spend_count);
+        self.epoch_start_tx_count = self.ledger.finalized_txs.len();
         self.on_post_epoch_sealed(epoch);
         debug_assert!(
             self.committee
@@ -274,7 +313,29 @@ impl NodeState {
         self.seal_chain.note_root(&self.cfg.data_dir, root);
         self.seal.round = None;
         self.seal.last_seal_time_unix = time_unix;
-        // The seal opened an epoch and may have created or funded Pockets: certified payments
+        if self.consensus_clock.current_mtp_unix == 0 {
+            self.consensus_clock = xcr_consensus::consensus_clock::ConsensusClock {
+                current_mtp_unix: time_unix,
+                last_epoch: epoch,
+            };
+        } else if self.cfg.epoch_interval >= Duration::from_secs(1) {
+            let sample = xcr_consensus::consensus_clock::ValidatorTimeSample {
+                validator: self.local_address,
+                weight: 1,
+                reported_unix: time_unix,
+            };
+            let _ = self
+                .consensus_clock
+                .advance_from_quorum(epoch, &[sample], 1);
+            if time_unix > self.consensus_clock.current_mtp_unix {
+                self.consensus_clock.current_mtp_unix = time_unix;
+            }
+        } else {
+            self.consensus_clock.current_mtp_unix =
+                self.consensus_clock.current_mtp_unix.max(time_unix);
+            self.consensus_clock.last_epoch = epoch;
+        }
+        // The seal opened an epoch and may have created or funded Accounts: certified payments
         // that waited for either can be applied now.
         self.commit_tracker
             .note_epoch_opened(self.active_epoch, time_unix);
@@ -284,7 +345,7 @@ impl NodeState {
             &mut self.unsettled_fee_bits,
             &self.rules,
         )?;
-        // The epoch this validator's seal votes froze Pockets in is over, and payments it voted
+        // The epoch this validator's seal votes froze Accounts in is over, and payments it voted
         // for may have been applied.
         self.prune_payment_guards();
         self.seal.behind_since = None;
@@ -328,6 +389,7 @@ impl NodeState {
                 last_gossip: Instant::now(),
                 certificate: None,
                 complained: BTreeSet::new(),
+                deferred_proposals: BTreeMap::new(),
             });
         }
         // Members' quantum-safe keys may arrive after the committee is known.

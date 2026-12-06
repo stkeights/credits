@@ -8,7 +8,7 @@
 
 ## Overview
 
-Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **29 crates in this core repository** (protocol rules, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
+Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **16 crates in this core repository** and the 13 rules crates in [`xcr-immutable`](https://github.com/xcr-org/xcr-immutable) (protocol rules, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
 
 | | |
 | :--- | :--- |
@@ -19,12 +19,13 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 | **Settlement** | About 150–250 ms for ordinary payments, and for private payments through the shielded pool once the wallet has made its proof (private by default from pool activation, decided by Sam on 2026-12-04). Contract operations, new accounts and claims confirm when the 60-second epoch is sealed. |
 | **Fees** | A fraction of a cent, after 3 free transfers a day. 70% goes to network workers, 15% to a long-term security pool and 15% is burned. |
 | **Quantum security** | Accounts, validator votes, multisig, network encryption and stealth addresses all combine classical and post-quantum cryptography (ML-DSA-65, ML-KEM-768). |
-| **Safety and licence** | `unsafe` code is forbidden in 26 of the 29 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
+| **Safety and licence** | `unsafe` code is forbidden in 14 of the 16 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
 
 ### Ecosystem repositories
 
 | Repository | Contents |
 | :--- | :--- |
+| **[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable)** | Zero-dependency deterministic rules layer (13 crates: money types, codecs, post-quantum cryptography, `PoNC`, Bulletproofs, STARKs, consensus, contracts, wire protocol, sealing kernel and ledger state) |
 | **[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)** *(this repository)* | Zero-dependency core protocol, the node (`xcr-node`; a Linux server runs it as `xcr-headless-node`), `xcr-cli`, the wallet libraries (`xcr-sdk`, `xcr-wallet`) and the protocol specifications (`docs/`) |
 | **[`xcr-org/xcr-tui`](https://github.com/xcr-org/xcr-tui)** | Shared behaviour of the text wallet and the text node |
 | **[`xcr-org/xcr-tui-linux`](https://github.com/xcr-org/xcr-tui-linux)** | Linux package: `xcr-tui-wallet` and `xcr-tui-node`, one install |
@@ -36,7 +37,7 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 
 1. **A fair launch, open to ordinary computers.** There is no premine, venture allocation or token sale. Laptops and desktops earn by running a memory-hard CPU workload. GPUs and servers earn by producing proofs when there are transactions to prove, and stay idle otherwise. Rewards are shared out every 60 seconds by the protocol itself, so nobody needs a mining pool.
 
-2. **Fast settlement and sustainable fees.** A payment from a single owner settles in one network round trip (about 150–250 ms), with no public mempool for others to front-run. Operations on shared state (orders, pool swaps, vault withdrawals, opening an account) run in one agreed order when the epoch is sealed, within a minute. Fees are split 70% to the workers in that epoch, 15% to an on-chain Security Endurance Pool that pays out gradually over a year, and 15% burned.
+2. **Fast settlement and sustainable fees.** A payment from a single owner settles in one network round trip (about 150–250 ms), with no public mempool for others to front-run. Operations on shared state (orders, pool swaps, vault withdrawals, opening an account) run in one agreed order when the epoch is sealed, within a minute. Fees are split 70% to the workers in that epoch, 15% to an on-chain Security Endurance Pool that pays out gradually (rationed over up to three years when fee income is quiet), and 15% burned.
 
 3. **Privacy built in, with disclosure on the user's terms.**
    - The base layer has no freeze or blacklist keys.
@@ -48,28 +49,28 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 
 5. **Self-custody and a built-in exchange.**
    - **Wallet:**
-     - An everyday Spending Pocket with daily limits.
+     - An everyday Spending Account with daily limits.
      - A Safety Vault whose withdrawals wait 24 hours and can be cancelled.
      - Encrypted keystores, Shamir backup shares, k-of-n multisig (`xcrmsig1_`) and offline QR signing.
      - Optional safeguards: cancellable sends, a new-recipient shield with a co-pilot, and a duress PIN with guardians who can cancel a forced vault withdrawal.
    - **Exchange:**
      - Tokens, an on-chain order book and liquidity pools, with swaps routed to the best price.
      - Trade-only market-making keys, bound to price and volume limits that you set.
-     - Atomic swaps with Bitcoin (on-chain and Lightning) and Ethereum tokens.
+     - Atomic swaps with Bitcoin (on-chain and Lightning) and Litecoin (open on Mainnet), plus EVM swap support on the practice network pending external contract audit.
      - Two-of-three peer-to-peer escrows for cash trades.
 
 ---
 
 ## Core workspace (zero external dependencies)
 
-The rules every node must compute identically live in [xcr-immutable](https://github.com/xcr-org/xcr-immutable). This workspace keeps the node, the wallets and the operating-system random source, and calls those crates by the same names. `xcr-immutable` checks that its crates stay on the rules layer.
+The rules every node must compute identically live in [xcr-immutable](https://github.com/xcr-org/xcr-immutable). This workspace keeps the node, the wallets and the verification suites, and calls those rules crates by the same names. `xcr-immutable` checks that its crates stay on the rules layer.
 
 | Crate | Purpose |
 | :--- | :--- |
 | **Rules, in xcr-immutable** | |
-| `xcr-types` (Money) | Amounts, the 70/15/15 fee split, the Security Endurance Pool, Pocket and Vault state |
+| `xcr-types` (Money) | Amounts, the 70/15/15 fee split, the Security Endurance Pool, Account and Vault state |
 | `xcr-codec` (Messages) | Text and byte codecs (hex, base64url, wire encoding) with no access to the operating system |
-| `crates/xcr-os-rng` | Operating-system randomness for every key, nonce and salt. Stays in this repository |
+| `xcr-os-rng` (Crypto) | Operating-system randomness, volatile memory wipes, and dual-stack UDP socket setup |
 | `xcr-crypto` (Crypto) | SHA-256, SHA-3/SHAKE, ML-DSA (FIPS 204), ML-KEM (FIPS 203), hybrid accounts and multisig, hybrid stealth addresses, Curve25519, the hybrid network handshake, WOTS+ |
 | `xcr-ponc` (Consensus) | Proof of Network Compute: the CPU workload and the epoch reward ledger (Share-DAG) |
 | `xcr-zk` (Proofs) | Pedersen commitments, Bulletproofs, epoch headers, Privacy Pools, ISO 20022 receipts |
@@ -99,7 +100,7 @@ The rules every node must compute identically live in [xcr-immutable](https://gi
 | `crates/xcr-sim` | Deterministic long-horizon simulations of the economic and permanent rules over 1,000 years and more (testing layer 5) |
 | `crates/xcr-testnet` | Network and attack tests: a private network of real `xcr-headless-node` processes on one machine, behind a relay that adds latency and packet loss and splits the network (testing layers 3 and 4) |
 
-`xcr-os-rng` and `xcr-gpu-sys` contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, and load OpenCL on Linux. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. The workspace lint `unsafe_code = "forbid"` applies to the other 26 crates.
+`xcr-os-rng` (in `xcr-immutable`) and `xcr-gpu-sys` (in `xcr-core`) contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, set dual-stack UDP socket options, and load OpenCL on Linux. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. The workspace lint `unsafe_code = "forbid"` applies to the other 26 crates across the two repositories (14 of 16 in `xcr-core` and 12 of 13 in `xcr-immutable`).
 
 ---
 
@@ -107,7 +108,7 @@ The rules every node must compute identically live in [xcr-immutable](https://gi
 
 ### Install a release build
 
-**Release order.** At launch, Credits publishes the node and a text wallet for Linux and Windows. The wallet makes or restores a wallet, shows the balance, sends, receives, and talks to a node. The windowed desktop follows, Linux first and then Windows. Android follows those. Mac, iPhone and iPad are last, and they are looked at together. Each step waits until the one before it has been out long enough to see how people use it. The public repositories are this one and the three text-app repositories above.
+**Release order.** At launch, Credits publishes the headless node (`xcr-headless-node`), `xcr-cli`, and the text wallet and text node (`xcr-tui-wallet` and `xcr-tui-node`) for Linux and Windows. The text wallet makes or restores a wallet, shows the balance, sends, receives, and talks to a node. The windowed desktop follows, Linux first and then Windows. Android follows those. Mac, iPhone and iPad are last, and they are looked at together. Each step waits until the one before it has been out long enough to see how people use it. The five public launch repositories are listed above (`xcr-immutable`, `xcr-core`, `xcr-tui`, `xcr-tui-linux` and `xcr-tui-windows`).
 
 Take the install script from a release tag (`<tag>` as listed on the [releases page](https://github.com/xcr-org/xcr-core/releases), for example `v0.5.2-testnet`), read it, then run it. Never pipe a script from the `main` branch into a shell: `main` changes with every push, and a tag does not.
 
@@ -126,13 +127,15 @@ notepad install.ps1                  # read it
 $env:XCR_VERSION = "<tag>"; powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The text wallet and the text node are built from source. Check out `xcr-core`, `xcr-tui`, and either `xcr-tui-linux` or `xcr-tui-windows` as sibling directories, then run that package's `install.sh` or `install.ps1`. The steps are in [Getting started](docs/GETTING_STARTED.md). There is no published executable to download.
+The text wallet and the text node are built from source. Check out `xcr-immutable`, `xcr-core`, `xcr-tui`, and either `xcr-tui-linux` or `xcr-tui-windows` as sibling directories, then run that package's `install.sh` or `install.ps1`. The steps are in [Getting started](docs/GETTING_STARTED.md). There is no published executable to download.
 
 What these commands trust: the script as it is at that tag. It installs the updated version `XCR_VERSION` names (without it, the newest updated version on a channel, `XCR_CHANNEL`, `testnet` until Mainnet launches, named by a signed archive manifest), and checks the manifest and the archive with `xcr-release-verify`, a small program whose SHA-256 the script pins, under the authentication key and the release key the script pins. A forged or changed archive is refused even if whoever changed it also changed the checksum next to it. **Until the release key is pinned** (it is not yet) there is no authorisation key to check: for a testnet updated version the script says so in a warning and checks the archive only against the SHA-256 file published with that [updated version](https://github.com/xcr-org/xcr-core/releases), which catches a damaged download but not a forged one. **A Mainnet updated version is never installed that way:** asked for the `mainnet` channel or a tag without `testnet` in it, a script that can't check the authentication key and the release key installs nothing and exits with status 1.
 
 Building from source, described below, needs no download other than the source itself.
 
 ### Build from source (Rust 1.88 or later)
+
+When building offline against a sibling `../xcr-immutable` checkout instead of fetching `xcr-org/xcr-immutable` from GitHub, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1` on Windows) first.
 
 ```bash
 # Run the full test suite, including fuzzing and multi-process network tests
@@ -193,6 +196,7 @@ Run it as the user that owns the node; run it as root only to have it install th
 | [Governance and release process](docs/GOVERNANCE.md) | Improvement proposals, pull request review, release branches and candidates, reproducible builds, signing, and the private security-fix route |
 | [Testing](docs/TESTING.md) | How the project proves the code does what the documents say: claims ledger, wiring, network, attack and long-horizon tests |
 | [Supply management](docs/SUPPLY_MANAGEMENT.md) | The supply line: why fee burns never take supply below a year of fees, its proofs and 1,000-year simulations, and the designs compared before it was chosen |
+| [Self-regulation and simulations](docs/SELF_REGULATION.md) | Living specification and 29.4-billion-epoch simulations from launch to Year 1,000 across difficulty, committee cohorts, handovers, fee rooms, endurance rationing and state hygiene |
 | [Long-term sustainability](docs/LONG_TERM_SUSTAINABILITY.md) | The long-horizon risks a currency faces over 50 to 1,000 years, the safeguard for each, and whether it is active, library only or reserved |
 | [Formal specification](docs/FORMAL_SPECIFICATION.md) | Language-independent mathematical Yellowpaper and pinned golden test vectors for future client re-implementations |
 | [Offline payments](docs/OFFLINE.md) | In-person offline payments, pre-funded allowances, and mesh relay |
@@ -212,6 +216,6 @@ Thank you for your interest in Credits. Code reviews, security reports, bug repo
 
 Credits is free and open-source software, licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`), including an explicit patent grant. Individuals, wallets, merchants, exchanges, hardware signers and app-store publishers can use, study, modify, integrate and distribute it without copyleft restrictions or a separate contributor licence agreement; see [LICENSING.md](LICENSING.md).
 
-Files copied from other projects keep their own licences, as noted beside them (for example the [RPO reference files](crates/xcr-stark/tests/vectors/rpo/README.md)).
+Files copied from other projects keep their own licences, as noted beside them (for example the [RPO reference files](https://github.com/xcr-org/xcr-immutable/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
 
 Apache-2.0 does not grant trademark rights (Section 6). Use of the **Credits** and **XCR** names and the `∀` mark is covered by the [trademark and brand policy](TRADEMARK.md).

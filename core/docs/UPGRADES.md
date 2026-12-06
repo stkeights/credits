@@ -2,12 +2,11 @@
 
 # Upgrades
 
-**Applies to:** `core-0.5.5` · **Last updated:** 4 December 2026
+**Applies to:** `core-0.5.8` · **Last updated:** 6 December 2026
 
-**Status.** The rule schedule, compute signalling and the peer-to-peer node updater are
-implemented and tested. No updated version defines a signalled deployment yet, and two things must be
-finished before one can: the release key must be pinned (§7), and the signalling tally
-must survive a restart (§9). §9 says exactly what works today.
+**Status.** The rule schedule, compute signalling (`SetSignalTally`) and the peer-to-peer node updater are
+implemented and tested. No updated version defines a signalled deployment yet, and the 3-of-5 release authority
+must be pinned before Mainnet self-updates activate (§7, §11). §9 says exactly what works today.
 
 **Mainnet launch.** The official Mainnet launch is 1 January 2027 at 00:00 UTC
 (`2027-01-01T00:00:00Z`), or earlier if the network is ready. Where this document shows calendar
@@ -30,11 +29,11 @@ rules can never change, and what node operators and upgrade authors need to do.
 - Software that is too old says so and refuses what it doesn't understand. It never quietly
   drops or misreads newer data.
 - **Upgrades can't touch the money** (§12). The running node checks every updated version against the
-  money rules and refuses one that changes them, whoever signed it and however the vote went;
-  runs it in a shadow on live traffic before switching; returns to the previous updated version by
+  money rules (`--constitution-report`) and refuses one that changes them, whoever signed it and however the vote went;
+  runs it in a shadow on live traffic before switching (`--shadow-replay`); returns to the previous updated version by
   itself if the network gets slower; and installs nothing without a public notice period. Coin
-  holders can refuse a rule change privately, but never start one. These safeguards are being
-  built.
+  holders can refuse a rule change privately, never start one (two-sided holder consent is being
+  built; the node safeguards run today).
 
 ---
 
@@ -111,9 +110,8 @@ The examples in this document count epochs from the genesis time
    that users can read the change before it applies to them. Nodes that are behind warn during
    this period (§7).
 5. **Activation.** From the first epoch after the grace period, the new rules apply. Every
-   upgraded node is meant to switch at exactly that epoch, because each computes the tally from
-   the same sealed shares. §9 lists what is still missing for that to hold for a node that
-   restarts or joins during a window.
+   upgraded node switches at exactly that epoch, because each computes the tally from
+   the same sealed shares and persists it in the ledger state root (`SetSignalTally`, §9).
 
 ### A worked example
 
@@ -149,9 +147,9 @@ through §3.
 Before Mainnet launches there is one exception. When a safeguard is added to Mainnet's genesis
 rules, the practice network receives the same rule through a fixed-epoch entry well ahead of its
 current epoch, so that it keeps running without a restart and every practice node can upgrade
-first. Signalled activation is not ready for a real deployment yet (§9), and the practice
+first. No release defines a signalled deployment yet (§9), and the practice
 network carries no real value. The first such entry is version 2, at epoch 1,000,000
-(`PRACTICE_SUPPLY_FLOOR_EPOCH`).
+(`PRACTICE_RULES_V2_EPOCH`).
 
 ### What counts as a consensus bug
 
@@ -229,7 +227,7 @@ rules, the rule schedule has no place for one, and a chain that changes them is 
 Holders and nodes running Credits software keep the original rules. The software already refuses
 polls about them (`check_poll_parameter` in `xcr-contracts`). Beyond that, every running node
 checks each new release against the money rules before installing it and refuses one that
-changes them, whoever signed it and however compute signalled (§12, being built).
+changes them, whoever signed it and however compute signalled (§12).
 
 ---
 
@@ -344,7 +342,7 @@ restarts. Its place in the rollout waves is the wait that remains.
      start twice before it reaches its normal running loop, the next start restores
      `xcr-headless-node.prev` and sets the failed binary aside (`update_boot_guard.txt` in the data
      directory keeps the count). It also goes back by itself if seals or confirmations get
-     clearly slower in the day after the switch (§12 item 4, being built).
+     clearly slower in the day after the switch (§12 item 4).
    - **Modes** (`--auto-update=<mode>` or `XCR_AUTO_UPDATE`):
      - `canary` (default): the waves above.
      - `locked-in`: as `canary`, but an updated version with a newer protocol version installs only once
@@ -400,7 +398,7 @@ The practice network can instead start again from epoch 0 when a release changes
 upgrade it in place. It has done so four times: for the release that introduced the rule
 schedule (run 2), the release that removed the original RingCT shielded pool (run 3), the
 release in which epochs are sealed only by committee certificate (run 4), and the release in
-which contract operations run only in the order a seal lists them, on Pockets the seal reserves
+which contract operations run only in the order a seal lists them, on Accounts the seal reserves
 (run 5, the current run). A restart leaves the old chain and its test coins behind.
 
 - **Runs.** `PRACTICE_NETWORK_RUN` (`crates/xcr-consensus/src/lifecycle.rs`) names the current run. A
@@ -457,18 +455,18 @@ who had not kept their recovery words could not get back in. Decided December 20
 
 - **Derivation is frozen.** The domain strings and paths that turn the 24 words into the XCR keys
   and the keys for the seven other chains (Bitcoin, Litecoin, Ethereum, Base, Arbitrum, Solana and
-  XRPL, in `xcr-multichain`) never change. The apps offer Bitcoin. The other paths stay frozen and are not offered until that coin has been reviewed. A new key type gets a new domain string.
+  XRPL) never change. The shipping `xcr-multichain` crate and apps offer Bitcoin and Litecoin; the other five chains live outside the shipping crate until reviewed, while their frozen derivation vectors remain pinned. A new key type gets a new domain string.
 - **Golden vectors guard it.** A fixed test phrase must give the same addresses on all eight
   chains in every release, and a release whose tests give anything else does not ship. The
   phrase is public test data (the seed `01 02 … 20`): `amberborn april grainborn …`. In
   `xcr-core`, `crates/xcr-wallet/tests/frozen_seed_derivation.rs` pins, for Mainnet and the
-  practice network, the network seed, the Pocket address and key commitment, the legacy Pocket
+  practice network, the network seed, the Account address and key commitment, the legacy Account
   address, the stealth meta-address and view key, the guardian and escape keys and the
   shielded-pool keys, plus the word list and every `XCR.WALLET.*` domain string and network id.
   In `xcr-ui`, `crates/xcr-multichain/tests/frozen_seed_derivation.rs` pins the same phrase's
   Bitcoin, Litecoin, Ethereum, Base, Arbitrum, Solana and XRPL addresses on both networks, the
   exported keys, and every BIP-32 / SLIP-0010 path and HMAC key. A failing test says "this would
-  lose users' funds; add a new versioned derivation instead". The XCR Pocket and stealth values
+  lose users' funds; add a new versioned derivation instead". The XCR Account and stealth values
   and every other-chain address were also computed by independent code (Python with hashlib,
   `cryptography`, dilithium-py, kyber-py, bip_utils and xrpl-py), not only by this code.
 - **Every wallet file says its format.** Each `.wallet` format starts with its own 8-byte header
@@ -501,9 +499,9 @@ This table is the authority on what works now.
 
 | Part | Status |
 | :--- | :--- |
-| Per-network rule schedule (`RuleSchedule`, `crates/xcr-consensus/src/rules.rs`) | **Built and enforced.** Every check reads the rules of the epoch it concerns. Mainnet's and the local development network's tables hold one entry, their genesis rules, which include recording the release handover (`records_release_handover`, §11 item 4). The practice network's adds a second (version 2, fixed at epoch 1,000,000, `PRACTICE_SUPPLY_FLOOR_EPOCH`) with safeguards Mainnet has from genesis: the supply line of [SUPPLY_MANAGEMENT.md](SUPPLY_MANAGEMENT.md), the pool fast path of [CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.3.1, handle release and expiry, stateless guardian keys, the heirs' claim window, pool note eras and the seal-time cap ([LONG_TERM_SUSTAINABILITY.md](LONG_TERM_SUSTAINABILITY.md) §3). |
-| Planned Mainnet deployment: shielded-pool deposits | **Decided, not defined yet.** Mainnet launches with `shielded_pool_deposits: false`, so its nodes refuse deposits into the shielded pool ([ZK_COMPLIANCE.md](ZK_COMPLIANCE.md) §3). Once an external audit of `xcr-stark` signs off, a release adds a second `MAINNET_TABLE` entry, a signalled one (§3) that changes nothing but `shielded_pool_deposits: true`, and deposits open at the epoch it activates. It needs the signalling tally to survive restarts first (below). The practice network and local devnets have deposits open from genesis. |
-| Fixed-epoch activation (§4) | **Built and tested** with local test schedules. Used once, on the practice network only, for the entry above; signalled activation is not ready for a real deployment yet (below). No Mainnet entry uses one. |
+| Per-network rule schedule (`RuleSchedule`, `crates/xcr-consensus/src/rules.rs`) | **Built and enforced.** Every check reads the rules of the epoch it concerns. Mainnet's and the local development network's tables hold one entry, their genesis rules, which include recording the release handover (`records_release_handover`, §11 item 4). The practice network's adds a second (version 2, fixed at epoch 1,000,000, `PRACTICE_RULES_V2_EPOCH`) with safeguards Mainnet has from genesis: the supply line of [SUPPLY_MANAGEMENT.md](SUPPLY_MANAGEMENT.md), the pool fast path of [CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.3.1, handle release and expiry, stateless guardian keys, the heirs' claim window, pool note eras and the seal-time cap ([LONG_TERM_SUSTAINABILITY.md](LONG_TERM_SUSTAINABILITY.md) §3). |
+| Planned Mainnet deployment: shielded-pool deposits | **Decided, not defined yet.** Mainnet launches with `shielded_pool_deposits: false`, so its nodes refuse deposits into the shielded pool ([ZK_COMPLIANCE.md](ZK_COMPLIANCE.md) §3). Once an external audit of `xcr-stark` signs off, a release adds a second `MAINNET_TABLE` entry, a signalled one (§3) that changes nothing but `shielded_pool_deposits: true`, and deposits open at the epoch it activates. The practice network and local devnets have deposits open from genesis. |
+| Fixed-epoch activation (§4) | **Built and tested** with local test schedules. Used once, on the practice network only, for the entry above; no release defines a signalled deployment yet (below). No Mainnet entry uses one. |
 | Signalled activation: 85% over 30 days, then 30 days of grace (§3) | **Built and tested; no release defines a deployment yet.** Miners set `signal_bits` in their shares, and the node adds them up at every seal (`record_epoch_share_signals`), locks in at 8,500 basis points and activates after `grace_epochs`. From the first seal of a window the tally is a ledger record (`SetSignalTally`, tag 62) and a leaf of the state root, so a restart, a compaction and a catch-up all keep it, and a node that has not seen the window cannot invent one. Before any window the record is absent and the state root is unchanged. No release defines a deployment today. |
 | Stale-version weighting (`effective_governance_weight`, `crates/xcr-consensus/src/governance.rs`) | **Built and enforced.** Shares carry their release's highest known protocol version in the top byte of `signal_bits`; the tally counts a share more than three versions behind the version in force at half its weight for each further version (`record_seal_signals`). Shares that name no version (relay and proving work, and releases before this rule) count in full. `UpgradeGovernanceEngine` is library code the node does not use. |
 | Update status (`GetNodeUpdateStatus`, request tag 192; `NodeUpdateStatus`, reply tag 113) and peer version tracking in the `Hello` message | **Built.** |
@@ -534,25 +532,25 @@ The release keys do two jobs: they allow a **node** binary to be sent, and a nod
 
 A button does not go through the node path. The node cannot see that a new binary only changed a log line, so the way to avoid the keys, the shadow run, and the vote is to keep the change out of `xcr-headless-node`. Credits Desktop still checks the pinned keys before it offers **Update now**; a screen change that should not wait on the custodians is published for people to download, and is not pushed out as a node release.
 
-Credits is split into seven repositories ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md)), so most updates and security patches ship without a chain reset and without the 60-day signalling cycle:
+Credits is split across dedicated repositories ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md)), so most updates and security patches ship without a chain reset and without the 60-day signalling cycle:
 
 | Tier | Repositories and scope | Network coordination needed |
 | :--- | :--- | :--- |
-| **Tier 1: screens and a person's own tools** | `xcr-websites`, `xcr-ios`, `xcr-android`, `xcr-ui`, `xcr-gateway`, `xcr-desktop`, and the CLI, wallet, and SDK when the change does not alter what a node computes | **None.** No release keys. Publish or redeploy at any time. No node restarts. |
+| **Tier 1: screens and a person's own tools** | `xcr-websites`, `xcr-ios`, `xcr-android`, `xcr-ui`, `xcr-gateway`, `xcr-desktop`, `xcr-tui` (`xcr-tui-linux`, `xcr-tui-windows`), `xcr-keys`, and the CLI, wallet, and SDK when the change does not alter what a node computes | **None.** No release keys. Publish or redeploy at any time. No node restarts. |
 | **Tier 2: a new node binary that does not change consensus** | `xcr-core` changes outside the rules layer (P2P and RPC denial-of-service guards, catch-up validation, performance, added client RPC tags) | **The release keys, the shadow run, and the compute vote when it counts (§11).** Patched and unpatched nodes still compute the same state roots. The node is updated in place and keeps its data directory. |
-| **Tier 3: consensus and wire rule additions** | `xcr-core` changes to `state_merkle_root()`, PoNC share validity, what a contract operation does, ZK or STARK verifiers, or the meaning of a WAL record | **Gated by epoch in `RuleSchedule`:** §3 signalling for features, §4 fixed epoch for consensus bug fixes. Mainnet never resets. |
+| **Tier 3: consensus and wire rule additions** | `xcr-immutable` (the 13 rules crates) and `xcr-core` seal-ordering changes affecting `state_merkle_root()`, PoNC share validity, what a contract operation does, ZK or STARK verifiers, or the meaning of a WAL record | **Gated by epoch in `RuleSchedule`:** §3 signalling for features, §4 fixed epoch for consensus bug fixes. Mainnet never resets. |
 
-### Where each tier's code lives in `xcr-core`
+### Where each tier's code lives across `xcr-immutable` and `xcr-core`
 
-The workspace is kept in three layers. A crate may use the layers above it in this table and never one below; `crates/xcr-contracts/tests/layers.rs` fails the build's tests if one does, or if a new crate is added without a layer.
+The codebase is kept in three layers across `xcr-immutable` (rules) and `xcr-core` (node and client). A crate may use the layers above it in this table and never one below; `xcr-immutable/crates/contracts/xcr-contracts/tests/layers.rs` enforces that every crate in `xcr-immutable` stays on the rules layer, while `xcr-core/crates/xcr-claims/tests/workspace.rs` checks the `xcr-core` workspace.
 
 | Layer | Crates | What a change here means |
 | :--- | :--- | :--- |
-| **Rules** | `xcr-types`, `xcr-codec`, `xcr-crypto` (with `xcr-os-rng`), `xcr-ponc`, `xcr-zk`, `xcr-stark`, `xcr-consensus`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`, `xcr-state`, `xcr-request-handlers` | What every node must compute identically, including how an epoch is sealed (`xcr-net-operator`), the ledger state, its records and its root (`xcr-state`), what each contract request writes to the ledger (`xcr-request-handlers`), and every message nodes and wallets exchange (`xcr-net-protocol`). A change to what these compute, or to an existing message, is **Tier 3**; a new message is additive. `xcr-codec`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`, `xcr-state` and `xcr-request-handlers` are sealed: `crates/xcr-contracts/tests/firewall.rs` fails if one names a file, socket, clock, thread or random-number API outside its tests (`xcr-net-protocol` may carry an IP address as a value, never open a socket). `xcr-request-handlers` also uses `xcr-stark`, which is not sealed, to verify the shielded pool's proofs (`xcr-request-handlers/src/pq_pool.rs`). The firewall lets `xcr-stark` name such an API only on the lines it lists: the scoped threads in `par.rs`, whose results do not depend on the number of threads, and the solvency prover's random seed, which verifying never reads. |
-| **Node** | `xcr-net-link`, `xcr-durable-fs`, `xcr-storage`, `xcr-node`, `xcr-node-ledger`, `xcr-node-update-daemon`, `xcr-release`, `xcr-secrets`, `xcr-gpu-sys` | How a node talks, stores and updates itself: sockets, the encrypted transport, the DHT and the RPC client (`xcr-net-link`), the requests a seal applies (`xcr-node-ledger`), the release swarm and rollback (`xcr-node-update-daemon`), and the daemon. Most changes are **Tier 2**. One thing in this layer is still Tier 3, because nodes must agree on it: the order in which the node applies the rules at a seal (`xcr-node`). |
-| **Client** | `xcr-sdk`, `xcr-wallet`, `xcr-cli`, `xcr-bench-fuzz` | Wallets and tools. No node links them (`xcr-node` uses `xcr-sdk` only in its tests), so they change with **no** release keys and **no** network coordination. |
+| **Rules** (`xcr-immutable`) | `xcr-types`, `xcr-codec`, `xcr-crypto` (with `xcr-os-rng`), `xcr-ponc`, `xcr-zk`, `xcr-stark`, `xcr-consensus`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`, `xcr-state`, `xcr-request-handlers` | What every node must compute identically, including how an epoch is sealed (`xcr-net-operator`), the ledger state, its records and its root (`xcr-state`), what each contract request writes to the ledger (`xcr-request-handlers`), and every message nodes and wallets exchange (`xcr-net-protocol`). A change to what these compute, or to an existing message, is **Tier 3**; a new message is additive. `xcr-codec`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`, `xcr-state` and `xcr-request-handlers` are sealed: `xcr-immutable/crates/contracts/xcr-contracts/tests/firewall.rs` fails if one names a file, socket, clock, thread or random-number API outside its tests (`xcr-net-protocol` may carry an IP address as a value, never open a socket). `xcr-request-handlers` also uses `xcr-stark`, which is not sealed, to verify the shielded pool's proofs (`xcr-request-handlers/src/pq_pool.rs`). The firewall lets `xcr-stark` name such an API only on the lines it lists: the scoped threads in `par.rs`, whose results do not depend on the number of threads, and the solvency prover's random seed, which verifying never reads. |
+| **Node** (`xcr-core`) | `xcr-net-link`, `xcr-durable-fs`, `xcr-storage`, `xcr-node`, `xcr-node-ledger`, `xcr-node-update-daemon`, `xcr-release`, `xcr-secrets`, `xcr-gpu-sys` | How a node talks, stores and updates itself: sockets, the encrypted transport, the DHT and the RPC client (`xcr-net-link`), the requests a seal applies (`xcr-node-ledger`), the release swarm and rollback (`xcr-node-update-daemon`), and the daemon. Most changes are **Tier 2**. One thing in this layer is still Tier 3, because nodes must agree on it: the order in which the node applies the rules at a seal (`xcr-node`). |
+| **Client & Verification** (`xcr-core`) | `xcr-sdk`, `xcr-wallet`, `xcr-cli`, `xcr-bench-fuzz`, `xcr-claims`, `xcr-sim`, `xcr-testnet` | Wallets, tools, and verification suites. No node links them (`xcr-node` uses `xcr-sdk` only in its tests), so they change with **no** release keys and **no** network coordination. |
 
-Every byte that nodes exchange or store is written as one table line per message or record and pinned by a file of examples: signing digests (`crates/xcr-sdk/tests/vectors/signing_digests.txt`), node requests and replies (`crates/xcr-net-protocol/tests/vectors/rpc_wire.txt`), peer messages (`p2p_wire.txt` beside it), log records (`crates/xcr-state/tests/vectors/wal_records.txt`) and the state leaves they produce (`wal_leaf_hashes.txt` beside it). A change that leaves these files untouched cannot have changed a format. A change that needs one re-written (`XCR_BLESS_VECTORS=1`) is a format change, and the diff of the file shows exactly which messages it touches: an added line is a new message or record, and a changed line alters one that nodes already exchange or store, which is always Tier 3.
+Every byte that nodes exchange or store is written as one table line per message or record and pinned by a file of examples: signing digests (`xcr-core/crates/xcr-sdk/tests/vectors/signing_digests.txt`), node requests and replies (`xcr-immutable/crates/messages/xcr-net-protocol/tests/vectors/rpc_wire.txt`), peer messages (`p2p_wire.txt` beside it), log records (`xcr-immutable/crates/ledger/xcr-state/tests/vectors/wal_records.txt`) and the state leaves they produce (`wal_leaf_hashes.txt` beside it). A change that leaves these files untouched cannot have changed a format. A change that needs one re-written (`XCR_BLESS_VECTORS=1`) is a format change, and the diff of the file shows exactly which messages it touches: an added line is a new message or record, and a changed line alters one that nodes already exchange or store, which is always Tier 3.
 
 ### Four ways to ship a security fix between wider upgrades
 
@@ -855,7 +853,7 @@ or if it prints anything other than a checkpoint, an alive line, or a failure
 (`crates/xcr-node-update-daemon/src/shadow.rs`, `trial.rs`).
 
 Just before every seal opens it reports the ledger's state root and its money totals: supply
-in circulation, everything burned, the shielded pool, Pockets, stealth outputs and archived
+in circulation, everything burned, the shielded pool, Accounts, stealth outputs and archived
 balances (contracts are covered by the root). The running node takes the same checkpoint of its
 own ledger at the same point and compares. Until a release's new rules activate it may change
 nothing that nodes compute (§8), so every report must match exactly. The shadow also applies the

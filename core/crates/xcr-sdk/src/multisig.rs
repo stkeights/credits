@@ -35,7 +35,7 @@
 //! **k-of-n multisig wallets** over the air-gapped cold-transfer flow (`docs/QUANTUM_READINESS.md`
 //! item 10). Replaces FROST, which split one Schnorr key and was not quantum-safe.
 //!
-//! 1. The members exchange their hybrid pocket public keys and build a [`MultisigPolicy`]
+//! 1. The members exchange their hybrid account public keys and build a [`MultisigPolicy`]
 //!    (`xcrmsig1_`). Its account key and address follow from the policy alone.
 //! 2. The online watch-only wallet prepares an `xcrunsigned2_` transfer from that address
 //!    ([`crate::cold_sign::ColdTransferRequest`]).
@@ -118,7 +118,7 @@ pub fn multisig_sign_cold_transfer(
     if unsigned.from != policy.account_public_key().to_address() {
         return Err("the transfer is not from this multisig account");
     }
-    let mut kp = crate::wallet_keys::pocket_keypair(member_master_seed);
+    let mut kp = crate::wallet_keys::account_keypair(member_master_seed);
     let tx_id = unsigned.signing_digest(chain);
     let (member_index, signature) = policy
         .sign_share(&mut kp, tx_id.as_bytes())
@@ -178,7 +178,7 @@ pub fn multisig_combine_cold_transfer(
 mod tests {
     use super::*;
     use crate::cold_sign::{ColdReplyCollector, ColdReplyProgress};
-    use crate::wallet_keys::pocket_keypair;
+    use crate::wallet_keys::account_keypair;
     use xcr_types::{Address, Amount};
 
     fn unsigned_from(from: Address) -> UnsignedColdTransfer {
@@ -198,7 +198,7 @@ mod tests {
         let seeds = [[0xA1; 32], [0xA2; 32], [0xA3; 32]];
         let members = seeds
             .iter()
-            .map(|s| pocket_keypair(s).public_key())
+            .map(|s| account_keypair(s).public_key())
             .collect();
         let policy = MultisigPolicy::new(2, members).unwrap();
         let policy = policy_from_uri(&policy_to_uri(&policy)).unwrap();
@@ -279,7 +279,7 @@ mod tests {
                 .attach_verified_signature(
                     &crate::TEST_CHAIN,
                     &signed,
-                    &pocket_keypair(&seeds[0]).public_key()
+                    &account_keypair(&seeds[0]).public_key()
                 )
                 .is_err()
         );
@@ -288,19 +288,19 @@ mod tests {
     #[test]
     fn schnorr_only_keys_and_signatures_have_no_way_in() {
         use crate::cold_sign::ColdSignError;
-        use crate::wallet_keys::legacy_pocket_keypair;
+        use crate::wallet_keys::legacy_account_keypair;
 
         let seeds = [[0xC1; 32], [0xC2; 32]];
         let hybrid: Vec<_> = seeds
             .iter()
-            .map(|s| pocket_keypair(s).public_key())
+            .map(|s| account_keypair(s).public_key())
             .collect();
         let policy = MultisigPolicy::new(2, hybrid.clone()).unwrap();
         let unsigned = unsigned_from(policy.account_public_key().to_address());
         let tx_id = unsigned.signing_digest(&crate::TEST_CHAIN);
 
         // A Schnorr-only key can't be a member of a policy.
-        let mut classical = legacy_pocket_keypair(&seeds[1]);
+        let mut classical = legacy_account_keypair(&seeds[1]);
         assert!(MultisigPolicy::new(2, vec![hybrid[0], classical.public_key()]).is_none());
         assert!(MultisigPolicy::new(1, vec![classical.public_key()]).is_none());
 
@@ -356,7 +356,7 @@ mod tests {
         let seeds = [[0xB1; 32], [0xB2; 32]];
         let members = seeds
             .iter()
-            .map(|s| pocket_keypair(s).public_key())
+            .map(|s| account_keypair(s).public_key())
             .collect();
         let policy = MultisigPolicy::new(2, members).unwrap();
         let unsigned = unsigned_from(policy.account_public_key().to_address());

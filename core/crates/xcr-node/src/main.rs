@@ -465,7 +465,7 @@ fn main() {
         });
         let before_root = ledger.state_merkle_root();
         let epochs = ledger.latest_epoch.0;
-        let pockets = ledger.pockets.len();
+        let accounts = ledger.accounts.len();
         let txs = ledger.finalized_txs.len();
         if let Err(e) = ledger.compact_checkpoint() {
             eprintln!("compact_checkpoint failed: {e}");
@@ -484,7 +484,7 @@ fn main() {
         }
         println!("WAL Path          : {}", wal_path.display());
         println!("Settled Epoch     : {epochs}");
-        println!("Pockets / Txs     : {pockets} pockets | {txs} finalized txs");
+        println!("Pockets / Txs     : {accounts} pockets | {txs} finalized txs");
         println!("Compacted Bytes   : {before_bytes} B -> {after_bytes} B");
         println!("Verified Root     : {after_root} (100% lossless match)");
         return;

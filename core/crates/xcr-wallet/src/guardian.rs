@@ -140,7 +140,7 @@ pub fn run(
     let seed = ctx
         .seed
         .ok_or_else(|| String::from("Unlock your wallet first."))?;
-    let owner = xcr_sdk::pocket_keypair(&seed).address();
+    let owner = xcr_sdk::account_keypair(&seed).address();
     match action {
         GuardianAction::Refresh => {
             let record = fetch_record(ctx.node, &owner)?;
@@ -341,7 +341,7 @@ pub fn authorize_vault_recovery_with_pubkey(
     let seed = ctx
         .seed
         .ok_or_else(|| String::from("Unlock your wallet first."))?;
-    let owner = xcr_sdk::pocket_keypair(&seed).address();
+    let owner = xcr_sdk::account_keypair(&seed).address();
     let record = fetch_record(ctx.node, &owner)?
         .ok_or_else(|| String::from("This wallet has no guardian key on the network."))?;
     let root = record

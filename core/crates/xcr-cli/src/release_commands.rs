@@ -278,6 +278,7 @@ pub fn cli_release_archives_sign(
             target,
             channel: Some(channel),
             tag: Some(tag),
+            min_tag: None,
         };
         manifest.check_archive(&authority, &expect, bytes).is_ok()
     });
@@ -333,6 +334,7 @@ fn verify_archive_manifest(
                     target: &a.target,
                     channel: None,
                     tag: None,
+                    min_tag: None,
                 };
                 manifest.check_archive(authority, &expect, &bytes).is_ok()
             }

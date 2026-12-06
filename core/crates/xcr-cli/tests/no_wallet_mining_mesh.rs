@@ -132,7 +132,7 @@ fn a_node_refuses_to_hand_out_or_take_wallet_mining_work() {
     fs::create_dir_all(&base).unwrap();
     let node = spawn_peer(&base.join("node"));
 
-    let phone = xcr_sdk::pocket_keypair(&[0x6d; 32]);
+    let phone = xcr_sdk::account_keypair(&[0x6d; 32]);
     let job = refusal(node.addr, &NodeRpcRequest::GetMiningJob);
     assert!(job.contains("only for nodes"), "{job}");
     let share = refusal(

@@ -269,7 +269,7 @@ pub(crate) fn cmd_cold_claim_broadcast(opts: &CliOpts) {
             for o in outcomes {
                 println!(
                     "{} claimed: {} {} ({}); Pocket balance {}",
-                    o.one_time_address, o.accepted, o.claimed, o.message, o.new_pocket_balance
+                    o.one_time_address, o.accepted, o.claimed, o.message, o.new_account_balance
                 );
             }
         }

@@ -49,7 +49,7 @@ pub(super) fn build_fee_cover_request(
     if amount.is_zero() {
         return Err("Enter an amount.".into());
     }
-    let recipient = cli_resolve_pocket_address(to, ctx.node).map_err(|_| {
+    let recipient = cli_resolve_account_address(to, ctx.node).map_err(|_| {
         format!(
             "Couldn't find `{}` on the network. A covered-fee payment goes to a public address (address:…) or an @handle.",
             to.trim()
@@ -97,7 +97,7 @@ pub fn read_covered_link(link: &str) -> Result<CoveredLink, String> {
     let parsed = xcr_sdk::parse_recipient(link).map_err(|e| e.to_string())?;
     if !matches!(
         parsed.recipient,
-        xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_)
+        xcr_sdk::Recipient::Account(_) | xcr_sdk::Recipient::Handle(_)
     ) {
         return Err("A covered-fee payment goes to a public address or an @handle.".into());
     }
@@ -179,7 +179,7 @@ pub fn cover_fee_with_seed(
             fee,
             spend_salt: req.spend_salt,
             actor_pubkey: req.grant.session_pubkey,
-            actor_sig65: req.spend_sig.clone(),
+            actor_signature_bytes: req.spend_sig.clone(),
             sponsor: Some(sponsor),
         },
         RPC_TIMEOUT,

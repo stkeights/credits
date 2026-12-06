@@ -71,7 +71,7 @@ use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::{Address, Amount, DEFAULT_POCKET_DAILY_LIMIT, EpochId, Hash32};
+use xcr_types::{Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_wallet::WalletFile;
 
 /// The network every test network runs: the development network's profile.
@@ -145,10 +145,10 @@ pub struct NodeStatus {
     pub validator: Address,
 }
 
-/// A Pocket the harness opened, with the seed its key is made from.
+/// An Account the harness opened, with the seed its key is made from.
 #[derive(Clone, Copy, Debug)]
-pub struct Pocket {
-    /// The seed of the Pocket's key (`xcr_contracts::keys::pocket_keypair`), already for
+pub struct Account {
+    /// The seed of the Account's key (`xcr_contracts::keys::account_keypair`), already for
     /// [`NETWORK`].
     pub seed: [u8; 32],
     pub address: Address,
@@ -215,7 +215,7 @@ pub fn node_binary() -> &'static Path {
             "--quiet",
             "--message-format=json",
             "-p",
-            "xcr-headless-node",
+            "xcr-node",
             "--bin",
             "xcr-headless-node",
         ]);
@@ -570,45 +570,45 @@ impl Testnet {
         }
     }
 
-    /// Asks node `via` to open a Pocket for the key made from `seed` (a seed for [`NETWORK`]),
-    /// signed by that key, with a starting grant of `grant` (test networks only). The Pocket
+    /// Asks node `via` to open an Account for the key made from `seed` (a seed for [`NETWORK`]),
+    /// signed by that key, with a starting grant of `grant` (test networks only). The Account
     /// exists from the next seal on.
-    pub fn open_pocket(&self, seed: [u8; 32], grant: Amount, via: usize) -> Pocket {
+    pub fn open_account(&self, seed: [u8; 32], grant: Amount, via: usize) -> Account {
         let (address, public_key, signature) =
-            xcr_contracts::pocket_registration::sign_pocket_registration(
+            xcr_contracts::account_registration::sign_account_registration(
                 &NETWORK.chain_domain(),
                 &seed,
-                DEFAULT_POCKET_DAILY_LIMIT,
+                DEFAULT_ACCOUNT_DAILY_LIMIT,
                 grant,
             );
         let resp = rpc_call(
             self.addr(via),
-            &NodeRpcRequest::RegisterPocket {
+            &NodeRpcRequest::RegisterAccount {
                 address,
                 public_key,
                 grant_from_miner: grant,
-                daily_limit: DEFAULT_POCKET_DAILY_LIMIT,
+                daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
                 signature,
             },
             xcr_net_link::CONTRACT_SEAL_PATIENCE,
         )
         .expect("the node answers a registration");
         assert!(
-            matches!(resp, NodeRpcResponse::PocketInfo { found: true, .. }),
+            matches!(resp, NodeRpcResponse::AccountInfo { found: true, .. }),
             "the Pocket was not opened: {resp:?}"
         );
-        Pocket { seed, address }
+        Account { seed, address }
     }
 
-    /// A Pocket's balance on node `i`, or `None` if the node has no such Pocket or does not
+    /// An Account's balance on node `i`, or `None` if the node has no such Account or does not
     /// answer.
     pub fn balance(&self, address: &Address, i: usize) -> Option<Amount> {
         match rpc_call(
             self.addr(i),
-            &NodeRpcRequest::GetPocket { address: *address },
+            &NodeRpcRequest::GetAccount { address: *address },
             RPC_TIMEOUT,
         ) {
-            Ok(NodeRpcResponse::PocketInfo {
+            Ok(NodeRpcResponse::AccountInfo {
                 found: true,
                 balance,
                 ..
@@ -617,7 +617,7 @@ impl Testnet {
         }
     }
 
-    /// Waits until every node in `nodes` holds the Pocket at `address` with `balance`.
+    /// Waits until every node in `nodes` holds the Account at `address` with `balance`.
     pub fn wait_for_balance(
         &self,
         address: &Address,
@@ -634,15 +634,15 @@ impl Testnet {
         }
     }
 
-    /// Makes a wallet file named `name` from `entropy` and opens its Pocket through node
+    /// Makes a wallet file named `name` from `entropy` and opens its Account through node
     /// `via`, with the test networks' starting grant of 20 XCR. Returns the file and the
-    /// Pocket's address.
+    /// Account's address.
     pub fn new_wallet(&self, name: &str, entropy: [u8; 32], via: usize) -> (WalletFile, Address) {
         let file = WalletFile::new(self.base.join(format!("{name}.wallet")));
         let (address, resp) = xcr_wallet::cli_init_wallet(&file, entropy, self.addr(via))
             .expect("the node answers a wallet's registration");
         assert!(
-            matches!(resp, NodeRpcResponse::PocketInfo { found: true, .. }),
+            matches!(resp, NodeRpcResponse::AccountInfo { found: true, .. }),
             "the wallet's Pocket was not opened: {resp:?}"
         );
         (file, address)
@@ -671,7 +671,7 @@ impl Testnet {
         match xcr_wallet::cli_get_balance(&self.node_wallet(i), self.addr(via)) {
             Ok((
                 _,
-                NodeRpcResponse::PocketInfo {
+                NodeRpcResponse::AccountInfo {
                     found: true,
                     balance,
                     ..
@@ -760,3 +760,23 @@ impl Drop for Testnet {
         }
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `Account` (docs/NAMING_MIGRATION.md)"
+)]
+pub type Pocket = Account;
+#[allow(dead_code, clippy::too_many_arguments)]
+impl Testnet {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `open_account` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn open_pocket(&self, seed: [u8; 32], grant: Amount, via: usize) -> Account {
+        Self::open_account(self, seed, grant, via)
+    }
+}
+// xcr-rename: keep-end

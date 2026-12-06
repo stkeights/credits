@@ -77,11 +77,6 @@ impl LocalHandleBook {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let mut buf = String::new();
         for (alias, uri) in &self.entries {
             buf.push_str(alias);
@@ -89,7 +84,7 @@ impl LocalHandleBook {
             buf.push_str(uri);
             buf.push('\n');
         }
-        xcr_durable_fs::replace_file_durably(path, buf.as_bytes())
+        xcr_secrets::write_owner_only_file(path, buf.as_bytes())
     }
 
     pub fn upsert(&mut self, alias: &str, stealth_uri: &str) -> bool {

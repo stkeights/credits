@@ -42,7 +42,7 @@
 //! total signed for each cheque, so the wallet never signs a lower one.
 //!
 //! What to tell the people using it. Nothing is locked for a cheque, so it can bounce if the
-//! Pocket is empty when the payee cashes it, or be cancelled first; the payee decides how much
+//! Account is empty when the payee cashes it, or be cancelled first; the payee decides how much
 //! service to give against that. The payer's device has to be there to sign readings: if it
 //! stops, the payee can cash the last total it holds and no more. Signing readings needs no
 //! network. A cheque is cashed once, at the end.
@@ -57,12 +57,12 @@ use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::hex::{hex_decode_array, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::metered_checks::{
-    MeterReading, MeteredCheck, meter_keypair, sign_metered_cancel, sign_metered_cash,
+    MeterReading, MeteredCheque, meter_keypair, sign_metered_cancel, sign_metered_cash,
 };
 use xcr_types::{Address, Amount, Hash32};
 
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 
 const KIND_WRITTEN: &str = "metered_check";
@@ -88,8 +88,8 @@ pub struct WrittenMeteredCheck {
 impl WrittenMeteredCheck {
     /// Signs the cheque again from what the book holds. The id it gets is compared with the
     /// one stored, so a damaged entry is refused and never signed for.
-    pub fn rebuild(&self, seed: &[u8; 32]) -> io::Result<MeteredCheck> {
-        let check = MeteredCheck::issue(
+    pub fn rebuild(&self, seed: &[u8; 32]) -> io::Result<MeteredCheque> {
+        let check = MeteredCheque::issue(
             &crate::cli_chain(),
             seed,
             self.payee,
@@ -175,8 +175,8 @@ impl MeterBook {
 /// The id of the cheque `reference` names: its `xcrmeter1_` text or its 64-hex id.
 pub fn metered_check_id_of(reference: &str) -> Option<Hash32> {
     let text = reference.trim();
-    if text.starts_with(MeteredCheck::PREFIX) {
-        return MeteredCheck::from_uri(&crate::cli_chain(), text).map(|c| c.check_id);
+    if text.starts_with(MeteredCheque::PREFIX) {
+        return MeteredCheque::from_uri(&crate::cli_chain(), text).map(|c| c.check_id);
     }
     hex_decode_array::<32>(text).map(Hash32::from_bytes)
 }
@@ -211,7 +211,7 @@ pub fn cli_metered_check_issue(
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, String)> {
     let seed = load_wallet_seed(wallet_path)?;
-    let payee = cli_resolve_pocket_address(payee_str, node_addr)?;
+    let payee = cli_resolve_account_address(payee_str, node_addr)?;
     crate::co_pilot::gate(
         &seed,
         &crate::co_pilot::ShieldTo::both(payee_str, payee),
@@ -219,7 +219,7 @@ pub fn cli_metered_check_issue(
     )?;
     let meter_secret = os_random_32();
     let salt = os_random_16();
-    let check = MeteredCheck::issue(
+    let check = MeteredCheque::issue(
         &crate::cli_chain(),
         &seed,
         payee,
@@ -252,7 +252,7 @@ fn written_check(
     wallet_path: &Path,
     seed: &[u8; 32],
     reference: &str,
-) -> io::Result<(WrittenMeteredCheck, MeteredCheck)> {
+) -> io::Result<(WrittenMeteredCheck, MeteredCheque)> {
     let book = MeterBook::load(&meter_book_path(wallet_path), seed);
     let written = book.find(reference).cloned().ok_or_else(|| {
         invalid(
@@ -305,7 +305,7 @@ pub fn cli_metered_check_cash(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(payee_wallet)?;
-    let check = MeteredCheck::from_uri(&crate::cli_chain(), check_uri)
+    let check = MeteredCheque::from_uri(&crate::cli_chain(), check_uri)
         .ok_or_else(|| invalid("that is not a valid xcrmeter1_ metered cheque"))?;
     let reading = MeterReading::from_uri(reading_uri)
         .ok_or_else(|| invalid("that is not a valid xcrreading1_ meter reading"))?;
@@ -337,7 +337,7 @@ pub fn cli_metered_check_cancel(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(drawer_wallet)?;
-    let check = match MeteredCheck::from_uri(&crate::cli_chain(), check_reference) {
+    let check = match MeteredCheque::from_uri(&crate::cli_chain(), check_reference) {
         Some(check) => check,
         None => written_check(drawer_wallet, &seed, check_reference)?.1,
     };
@@ -374,13 +374,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("alice.meters");
         let seed = [0x42; 32];
-        let payee = xcr_sdk::pocket_keypair(&[0x43; 32]).address();
+        let payee = xcr_sdk::account_keypair(&[0x43; 32]).address();
         assert_eq!(MeterBook::load(&path, &seed), MeterBook::default());
 
         let mut cheques = Vec::new();
         for n in 1..=2u8 {
             let (secret, salt) = ([n; 32], [n; 16]);
-            let check = MeteredCheck::issue(
+            let check = MeteredCheque::issue(
                 &crate::cli_chain(),
                 &seed,
                 payee,

@@ -90,17 +90,23 @@ impl NodeState {
         {
             return Ok(());
         }
-        let Some((from, to)) = self
+        let awaiting: Vec<(SealLink, SealLink)> = self
             .seal_chain
-            .checkpoint_awaiting_handover()
+            .checkpoints_awaiting_handover()
+            .into_iter()
             .map(|(from, to)| (from.clone(), to.clone()))
-        else {
+            .collect();
+        if awaiting.is_empty() {
             return Ok(());
-        };
+        }
         self.handovers.last_sent = Some(Instant::now());
-        let (from_seal_id, to_seal_id) = (from.seal_id(&self.chain), to.seal_id(&self.chain));
+        // Rotate missing-certificate queries across un-handed-over checkpoints so peers that have
+        // any missing handover can supply it, while always signing our own vote on the newest
+        // checkpoint we belong to (`SR-04`).
+        let (_, query_to) = &awaiting[self.handovers.asked % awaiting.len()];
+        let query_to_id = query_to.seal_id(&self.chain);
         let behind_it = self.seal_chain.last().map_or(0, |last| {
-            last.header.epoch.0.saturating_sub(to.header.epoch.0)
+            last.header.epoch.0.saturating_sub(query_to.header.epoch.0)
         });
         if behind_it >= 2
             && let Some(&peer) = self
@@ -116,18 +122,21 @@ impl NodeState {
                 &mut self.sessions,
                 peer,
                 &P2pMessage::RequestSeal {
-                    epoch: to.header.epoch,
-                    seal_id: to_seal_id,
+                    epoch: query_to.header.epoch,
+                    seal_id: query_to_id,
                 },
             );
+        } else {
+            self.handovers.asked = self.handovers.asked.wrapping_add(1);
         }
-        if !from
-            .next_committee
-            .iter()
-            .any(|(member, _, _)| *member == self.local_address)
-        {
+        let Some((from, to)) = awaiting.into_iter().find(|(from, _)| {
+            from.next_committee
+                .iter()
+                .any(|(member, _, _)| *member == self.local_address)
+        }) else {
             return Ok(());
-        }
+        };
+        let (from_seal_id, to_seal_id) = (from.seal_id(&self.chain), to.seal_id(&self.chain));
         let message = seal_handover_message(
             &self.chain,
             from.header.epoch,

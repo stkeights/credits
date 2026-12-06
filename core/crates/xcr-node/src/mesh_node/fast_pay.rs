@@ -78,14 +78,14 @@ pub(super) fn validate_fast_transfer_state(
     {
         return Err(PaymentRejection::EquivocationLock);
     }
-    // This validator voted for a seal that reserves the sender's Pocket: it votes for none of
-    // the Pocket's payments until the epoch is sealed (`payment_guards`, rule 2).
+    // This validator voted for a seal that reserves the sender's Account: it votes for none of
+    // the Account's payments until the epoch is sealed (`payment_guards`, rule 2).
     if frozen.is_some_and(|frozen| frozen.contains(from)) {
         return Err(PaymentRejection::HeldForSeal);
     }
 
     let stored = ledger
-        .pockets
+        .accounts
         .get(from)
         .ok_or(PaymentRejection::UnknownSender)?;
     if tx.id != tx_signing_digest(chain, &tx.kind) {
@@ -135,13 +135,13 @@ pub(super) fn check_fast_transfer_signature(
 /// Writes a certified payment to the log. `epoch` is the epoch it was certified in and `day`
 /// the day that epoch opened, so every node writes the same record whenever it applies it.
 /// The record burns the fee's burned share, as the rules of `epoch` split it
-/// ([`crate::charge_split`] with their `supply_floor_bps`); the caller counts the rest as
+/// ([`crate::charge_split`] with their `legacy_supply_floor_bps`); the caller counts the rest as
 /// unsettled ([`crate::add_unsettled_fee`]).
 pub(super) fn apply_finalized_tx_to_wal(
     tx: &Transaction,
     epoch: EpochId,
     day: u64,
-    supply_floor_bps: u16,
+    legacy_supply_floor_bps: u16,
     ledger: &mut PersistentLedger,
     locks: &mut BTreeMap<(Address, u64), Hash32>,
 ) -> io::Result<bool> {
@@ -158,8 +158,8 @@ pub(super) fn apply_finalized_tx_to_wal(
         return Ok(false);
     };
 
-    if let Some(stored) = ledger.pockets.get(from) {
-        let split = crate::charge_split(supply_floor_bps, *fee);
+    if let Some(stored) = ledger.accounts.get(from) {
+        let split = crate::charge_split(legacy_supply_floor_bps, *fee);
         let mut next_state = stored.state.clone();
         let Some(debit) = amount.checked_add(*fee) else {
             return Ok(false);
@@ -232,7 +232,7 @@ impl NodeState {
             }
             if self.ledger.finalized_txs.contains(&tx.id) {
                 let fs = crate::charge_split(
-                    self.rules.rules_at(self.active_epoch).supply_floor_bps,
+                    effective_legacy_floor_bps(self.rules.rules_at(self.active_epoch)),
                     tx.fee(),
                 );
                 let _ = send_rpc_reply(
@@ -266,6 +266,7 @@ impl NodeState {
                 );
                 return Ok(Flow::Continue);
             }
+            let min_fee_bits = self.fast_pay_min_fee_bits();
             if let Err(reason) = validate_fast_transfer_state(
                 &self.chain,
                 &tx,
@@ -273,7 +274,7 @@ impl NodeState {
                 &self.ledger,
                 &mut self.non_equivocation_locks,
                 false,
-                self.rules.rules_at(self.active_epoch).min_base_fee_bits,
+                min_fee_bits,
                 self.seal.last_seal_time_unix / 86_400,
                 self.payment_guards.frozen_in(self.active_epoch),
             ) {
@@ -292,16 +293,92 @@ impl NodeState {
                 );
                 return Ok(Flow::Continue);
             }
-            if let Some(sender) = SenderKey::of(&tx, &self.ledger)
-                && self.in_flight_client_txs.insert(tx.id)
+            let Some(sender) = SenderKey::of(&tx, &self.ledger) else {
+                let _ = send_rpc_reply(
+                    &mut self.endpoint,
+                    src,
+                    &NodeRpcResponse::FastPayReceipt {
+                        accepted: false,
+                        tx_id: tx.id,
+                        finality_latency_ms: 0,
+                        fee_worker: Amount::ZERO,
+                        fee_burned: Amount::ZERO,
+                        new_state_root: self.ledger.state_merkle_root(),
+                        message: PaymentRejection::UnknownSender.to_string(),
+                    },
+                );
+                return Ok(Flow::Continue);
+            };
+            // `NODE-10`: Verify account signature BEFORE inserting into `in_flight_client_txs` or
+            // queuing expensive Bulletproof verification, and enforce bounded queue + per-(sender, nonce) dedup.
+            if let Err(reason) = check_fast_transfer_signature(&self.chain, &tx, &sender) {
+                let _ = send_rpc_reply(
+                    &mut self.endpoint,
+                    src,
+                    &NodeRpcResponse::FastPayReceipt {
+                        accepted: false,
+                        tx_id: tx.id,
+                        finality_latency_ms: 0,
+                        fee_worker: Amount::ZERO,
+                        fee_burned: Amount::ZERO,
+                        new_state_root: self.ledger.state_merkle_root(),
+                        message: reason.to_string(),
+                    },
+                );
+                return Ok(Flow::Continue);
+            }
+            let sender_nonce = match &tx.kind {
+                TransactionKind::FastTransfer { from, nonce, .. } => (*from, *nonce),
+                _ => unreachable!("checked in validate_fast_transfer_state"),
+            };
+            if self.in_flight_client_txs.contains(&tx.id) {
+                return Ok(Flow::Continue);
+            }
+            if self.in_flight_client_txs.len() >= MAX_PENDING_BP_VERIFY_JOBS
+                || self.in_flight_sender_nonces.contains(&sender_nonce)
             {
-                let _ = self.bp_pool.job_tx.send(VerifyTask::ClientFastPay {
-                    client_addr: src,
-                    tx,
-                    sender,
-                    value_commitment,
-                    bulletproof_672,
-                });
+                let _ = send_rpc_reply(
+                    &mut self.endpoint,
+                    src,
+                    &NodeRpcResponse::FastPayReceipt {
+                        accepted: false,
+                        tx_id: tx.id,
+                        finality_latency_ms: 0,
+                        fee_worker: Amount::ZERO,
+                        fee_burned: Amount::ZERO,
+                        new_state_root: self.ledger.state_merkle_root(),
+                        message: "rejected: verifier queue busy or sender nonce already in flight"
+                            .to_owned(),
+                    },
+                );
+                return Ok(Flow::Continue);
+            }
+            match self.bp_pool.job_tx.try_send(VerifyTask::ClientFastPay {
+                client_addr: src,
+                tx: tx.clone(),
+                sender,
+                value_commitment,
+                bulletproof_672,
+            }) {
+                Ok(()) => {
+                    self.in_flight_client_txs.insert(tx.id);
+                    self.in_flight_sender_nonces.insert(sender_nonce);
+                }
+                Err(_) => {
+                    let _ = send_rpc_reply(
+                        &mut self.endpoint,
+                        src,
+                        &NodeRpcResponse::FastPayReceipt {
+                            accepted: false,
+                            tx_id: tx.id,
+                            finality_latency_ms: 0,
+                            fee_worker: Amount::ZERO,
+                            fee_burned: Amount::ZERO,
+                            new_state_root: self.ledger.state_merkle_root(),
+                            message: "rejected: verifier queue full; retry shortly".to_owned(),
+                        },
+                    );
+                }
             }
         }
         Ok(Flow::Continue)

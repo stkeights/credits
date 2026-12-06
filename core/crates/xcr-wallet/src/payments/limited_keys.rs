@@ -83,7 +83,7 @@ pub(super) fn load_issued_keys(
     seed: &[u8; 32],
     ask_network: bool,
 ) -> Vec<IssuedKey> {
-    let owner = xcr_sdk::pocket_keypair(seed).address();
+    let owner = xcr_sdk::account_keypair(seed).address();
     let mut keys: Vec<IssuedKey> =
         read_issued_keys(&issued_keys_path(ctx.dir, &owner, ctx.network))
             .into_iter()
@@ -144,7 +144,7 @@ pub(super) fn issue_limited_key(
     let allowed = if recipient.trim().is_empty() {
         None
     } else {
-        Some(cli_resolve_pocket_address(recipient, ctx.node).map_err(|_| {
+        Some(cli_resolve_account_address(recipient, ctx.node).map_err(|_| {
             format!(
                 "Couldn't find `{}` on the network. A limited key pays a public address (address:…) or an @handle.",
                 recipient.trim()
@@ -192,14 +192,14 @@ pub(super) fn revoke_limited_key(
     session_id: Hash32,
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
-    let owner = xcr_sdk::pocket_keypair(&seed).address();
+    let owner = xcr_sdk::account_keypair(&seed).address();
     let Some((label, grant)) = read_issued_keys(&issued_keys_path(ctx.dir, &owner, ctx.network))
         .into_iter()
         .find(|(_, g)| g.session_id == session_id)
     else {
         return Err("This wallet didn't issue that key.".into());
     };
-    let (_, actor_pubkey, actor_sig65) =
+    let (_, actor_pubkey, actor_signature_bytes) =
         sign_limited_key_revoke(&crate::cli_chain(), &seed, &session_id);
     let res = rpc_call(
         ctx.node,
@@ -213,7 +213,7 @@ pub(super) fn revoke_limited_key(
             fee: Amount::ZERO,
             spend_salt: [0u8; 16],
             actor_pubkey,
-            actor_sig65,
+            actor_signature_bytes,
             sponsor: None,
         },
         RPC_TIMEOUT,

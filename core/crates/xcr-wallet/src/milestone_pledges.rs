@@ -59,7 +59,7 @@ use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -145,8 +145,8 @@ pub fn milestone_pledge_create_with_seed(
     let title = title.trim();
     validate_schedule(tranches, deadline_unix)
         .map_err(|e| invalid(format!("That schedule is not allowed: {e}.")))?;
-    let beneficiary = cli_resolve_pocket_address(beneficiary, node_addr)?;
-    let (creator, creator_pubkey, group_pledge_id, sig65) = sign_milestone_pledge_create(
+    let beneficiary = cli_resolve_account_address(beneficiary, node_addr)?;
+    let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_milestone_pledge_create(
         &crate::cli_chain(),
         seed,
         &beneficiary,
@@ -174,7 +174,7 @@ pub fn milestone_pledge_create_with_seed(
                 .collect(),
             fee: Amount::from_bits(MIN_BASE_FEE_BITS),
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -217,7 +217,7 @@ pub fn milestone_pledge_veto_with_seed(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (backer, backer_pubkey, veto_id, sig65) = sign_group_pledge_veto(
+    let (backer, backer_pubkey, veto_id, signature_bytes) = sign_group_pledge_veto(
         &crate::cli_chain(),
         seed,
         group_pledge_id,
@@ -235,7 +235,7 @@ pub fn milestone_pledge_veto_with_seed(
             withdraw,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -459,7 +459,7 @@ pub fn cli_list_milestone_pledges(
     node_addr: SocketAddr,
 ) -> io::Result<(Vec<MilestonePledgeEntry>, bool)> {
     let seed = load_wallet_seed(wallet_path)?;
-    list_milestone_pledges(&xcr_sdk::pocket_keypair(&seed).address(), node_addr)
+    list_milestone_pledges(&xcr_sdk::account_keypair(&seed).address(), node_addr)
 }
 
 /// [`milestone_pledge_status`] with the pledge's id as 64 hex characters, answering for the
@@ -473,7 +473,7 @@ pub fn cli_milestone_pledge_status(
     let backer = wallet_path.and_then(|path| {
         load_wallet_seed(path)
             .ok()
-            .map(|seed| xcr_sdk::pocket_keypair(&seed).address())
+            .map(|seed| xcr_sdk::account_keypair(&seed).address())
     });
     milestone_pledge_status(&id, backer, node_addr)
 }

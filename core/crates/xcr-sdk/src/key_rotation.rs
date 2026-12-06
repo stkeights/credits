@@ -43,7 +43,7 @@
 
 pub use xcr_contracts::key_rotation::*;
 
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_crypto::{KeyRotationCert, PublicKey};
 use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32};
 
@@ -61,7 +61,7 @@ pub fn plan_key_change(
     new_seed: &[u8; 32],
     epoch: EpochId,
 ) -> Result<KeyRotationCert, String> {
-    let current = pocket_keypair(current_seed).public_key();
+    let current = account_keypair(current_seed).public_key();
     if !authorised_spend_key(account, record, &current) {
         return Err(format!(
             "this wallet's key is not the current key of account {}: open the wallet that \
@@ -69,7 +69,7 @@ pub fn plan_key_change(
             account.short_hex()
         ));
     }
-    if pocket_keypair(new_seed).public_key() == current {
+    if account_keypair(new_seed).public_key() == current {
         return Err("the new wallet holds the same key as the current one".to_owned());
     }
     if record.is_some_and(|r| r.escape_signed_only) {
@@ -148,10 +148,10 @@ mod tests {
 
     #[test]
     fn a_wallet_builds_a_key_change_only_with_the_accounts_current_key() {
-        let account = pocket_keypair(&OLD).address();
+        let account = account_keypair(&OLD).address();
         let cert = plan_key_change(&CHAIN, &account, None, &OLD, &NEW, EpochId(3)).unwrap();
         assert_eq!(cert.generation, 1);
-        assert_eq!(cert.new_pubkey, pocket_keypair(&NEW).public_key());
+        assert_eq!(cert.new_pubkey, account_keypair(&NEW).public_key());
         let record = check_key_rotation(
             &CHAIN,
             &account,
@@ -196,7 +196,7 @@ mod tests {
     fn an_escape_key_is_registered_once_before_the_first_change() {
         let fee = Amount::from_bits(10);
         let reg = plan_escape_registration(&CHAIN, &OLD, None, fee, true).unwrap();
-        assert_eq!(reg.account, pocket_keypair(&OLD).address());
+        assert_eq!(reg.account, account_keypair(&OLD).address());
         assert_eq!(reg.escape_root, escape_keypair(&OLD).public_key().root);
         assert!(
             check_escape_root_registration(
@@ -213,7 +213,7 @@ mod tests {
         );
         let rotated = KeyRecord {
             generation: 1,
-            active_pubkey: pocket_keypair(&NEW).public_key(),
+            active_pubkey: account_keypair(&NEW).public_key(),
             escape_root: None,
             escape_signed_only: false,
         };

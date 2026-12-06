@@ -125,9 +125,9 @@ fn accepted(resp: NodeRpcResponse) -> String {
     }
 }
 
-fn pocket_balance(wallet: &Path, node: SocketAddr) -> u64 {
+fn account_balance(wallet: &Path, node: SocketAddr) -> u64 {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance.bits(),
+        NodeRpcResponse::AccountInfo { balance, .. } => balance.bits(),
         other => panic!("{other:?}"),
     }
 }
@@ -156,14 +156,14 @@ fn quantum_safe_pool_on_a_real_daemon() {
         let node = d.addr;
         cli_init_wallet(&alice, [0xA1; 32], node).unwrap();
         cli_init_wallet(&bob, [0xB2; 32], node).unwrap();
-        let alice_start = pocket_balance(&alice, node);
-        let bob_start = pocket_balance(&bob, node);
+        let alice_start = account_balance(&alice, node);
+        let bob_start = account_balance(&bob, node);
 
         // Alice shields 10 credits (the 500-bit fee comes out of it).
         let msg = accepted(cli_pool_shield(&alice, credits(10), fee, node).unwrap());
         assert!(msg.contains("shielded"), "{msg}");
         assert_eq!(
-            pocket_balance(&alice, node),
+            account_balance(&alice, node),
             alice_start - credits(10).bits()
         );
         let alice_view = cli_pool_scan(&alice, node).unwrap();
@@ -220,16 +220,16 @@ fn quantum_safe_pool_on_a_real_daemon() {
             other => panic!("double spend accepted: {other:?}"),
         }
 
-        // Bob unshields 3 credits to his own Pocket.
-        let bob_pocket = cli_get_balance(&bob, node).unwrap().0;
+        // Bob unshields 3 credits to his own Account.
+        let bob_account = cli_get_balance(&bob, node).unwrap().0;
         accepted(
             wait_receipt_settled(
-                cli_pool_unshield(&bob, bob_pocket, credits(3), fee, node).unwrap(),
+                cli_pool_unshield(&bob, bob_account, credits(3), fee, node).unwrap(),
                 node,
             )
             .unwrap(),
         );
-        assert_eq!(pocket_balance(&bob, node), bob_start + credits(3).bits());
+        assert_eq!(account_balance(&bob, node), bob_start + credits(3).bits());
         let bob_view = cli_pool_scan(&bob, node).unwrap();
         bob_left = credits(1).bits() - FEE;
         assert_eq!(bob_view.unspent_value(), bob_left);

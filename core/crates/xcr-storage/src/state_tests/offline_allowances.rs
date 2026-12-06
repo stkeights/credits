@@ -37,7 +37,7 @@
 use xcr_crypto::PublicKey;
 use xcr_state::WalRecord;
 use xcr_state::offline_allowances::*;
-use xcr_types::{Address, Amount, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::SignatureScheme;
@@ -86,12 +86,12 @@ fn record_round_trips_and_claims_stay_sorted() {
     let rec = WalRecord::UpsertOfflineAllowance {
         tx_id: Hash32::from_bytes([5; 32]),
         allowance: a.clone(),
-        auto_onboard_pocket: Some((
+        auto_onboard_account: Some((
             Address::from_bytes([6; 32]),
             a.owner_pubkey,
-            PocketState::new(Amount::from_bits(100), Amount::from_bits(5)),
+            AccountState::new(Amount::from_bits(100), Amount::from_bits(5)),
         )),
-        pocket_updates: vec![(Address::from_bytes([8; 32]), Amount::from_bits(42))],
+        account_updates: vec![(Address::from_bytes([8; 32]), Amount::from_bits(42))],
         fee_burned: Amount::from_bits(3),
     };
     let mut payload = Vec::new();
@@ -116,8 +116,8 @@ fn compaction_and_replay_keep_open_allowances_and_the_root() {
         l.append(WalRecord::UpsertOfflineAllowance {
             tx_id: Hash32::from_bytes([0x50 + i as u8; 32]),
             allowance: a,
-            auto_onboard_pocket: None,
-            pocket_updates: Vec::new(),
+            auto_onboard_account: None,
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();

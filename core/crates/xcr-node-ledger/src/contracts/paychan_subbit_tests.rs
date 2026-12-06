@@ -55,11 +55,11 @@ fn bits(n: u64) -> Amount {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_contracts::keys::pocket_keypair(seed).address()
+    xcr_contracts::keys::account_keypair(seed).address()
 }
 
 fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> u64 {
-    l.pockets[&addr(seed)].state.balance.bits()
+    l.accounts[&addr(seed)].state.balance.bits()
 }
 
 /// Runs `req` at seal time `now`: `(accepted, message, changed the ledger)`.
@@ -100,12 +100,12 @@ fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u64) {
         })
         .unwrap();
     for (seed, credits) in [(ALICE, 50), (BOB, 10), (MALLORY, 10)] {
-        let kp = xcr_contracts::keys::pocket_keypair(&seed);
+        let kp = xcr_contracts::keys::account_keypair(&seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(credits).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -113,7 +113,7 @@ fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u64) {
             .unwrap();
     }
     let fee = bits(MIN_BASE_FEE_BITS);
-    let (payer, payer_pubkey, channel_id, sig65) = sign_paychan_open(
+    let (payer, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
         &crate::test_chain(),
         &ALICE,
         &addr(&BOB),
@@ -131,7 +131,7 @@ fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u64) {
         fee,
         expiry_unix: EXPIRY,
         salt: [9u8; 16],
-        sig65,
+        signature_bytes,
     };
     let (ok, msg, mutated) = run(&mut ledger, &open, T0);
     assert!(ok && mutated, "{msg}");
@@ -155,18 +155,18 @@ fn whole_bit_close(signer: &[u8; 32], channel_id: Hash32, amount_bits: u64) -> N
     NodeRpcRequest::ClosePayChannel {
         channel_id,
         cumulative_amount: v.cumulative_amount,
-        voucher_sig65: v.signature_65,
+        voucher_signature_bytes: v.signature_bytes,
     }
 }
 
 fn reclaim(signer: &[u8; 32], channel_id: Hash32) -> NodeRpcRequest {
     NodeRpcRequest::ReclaimPayChannel {
         channel_id,
-        sig65: sign_paychan_reclaim(&crate::test_chain(), signer, &channel_id),
+        signature_bytes: sign_paychan_reclaim(&crate::test_chain(), signer, &channel_id),
     }
 }
 
-/// Pockets, the channel's deposit and burned fees together: a close never changes the sum.
+/// Accounts, the channel's deposit and burned fees together: a close never changes the sum.
 fn accounted(l: &PersistentLedger) -> u128 {
     l.total_live_accounted_bits() + l.total_burned.bits() as u128
 }
@@ -334,7 +334,7 @@ fn a_forged_misplaced_or_worthless_sub_bit_voucher_is_refused() {
         let crossed = NodeRpcRequest::ClosePayChannelSubBit {
             channel_id: cid,
             cumulative_pico_xcr_le: claimed.to_le_bytes(),
-            voucher_sig: whole.signature_65.clone(),
+            voucher_sig: whole.signature_bytes.clone(),
         };
         let (ok, msg, mutated) = run(&mut l, &crossed, T0 + 1);
         assert!(!ok && !mutated && msg.contains("signature"), "{msg}");
@@ -344,7 +344,7 @@ fn a_forged_misplaced_or_worthless_sub_bit_voucher_is_refused() {
     let crossed = NodeRpcRequest::ClosePayChannel {
         channel_id: cid,
         cumulative_amount: bits(1_000_000),
-        voucher_sig65: sub.signature,
+        voucher_signature_bytes: sub.signature,
     };
     let (ok, msg, mutated) = run(&mut l, &crossed, T0 + 1);
     assert!(!ok && !mutated && msg.contains("signature"), "{msg}");
@@ -417,7 +417,7 @@ fn whole_bit_close_is_unchanged_and_counts_on_the_same_total() {
     let unsigned = NodeRpcRequest::ClosePayChannel {
         channel_id: cid,
         cumulative_amount: Amount::ZERO,
-        voucher_sig65: Vec::new(),
+        voucher_signature_bytes: Vec::new(),
     };
     for now in [T0 + 6, EXPIRY, paychan_reclaim_opens_at(EXPIRY)] {
         let (ok, msg, mutated) = run(&mut l, &unsigned, now);
@@ -443,7 +443,7 @@ fn whole_bit_close_is_unchanged_and_counts_on_the_same_total() {
     assert_eq!(balance(&l, &ALICE), alice + DEPOSIT_BITS - 1_250_000);
 }
 
-/// A sub-bit close takes money from no Pocket, and a node that restarts after one comes back
+/// A sub-bit close takes money from no Account, and a node that restarts after one comes back
 /// to the same state root; two nodes that run the same closes agree.
 #[test]
 fn sub_bit_close_only_credits_and_the_state_root_survives_a_wal_reopen() {
@@ -451,7 +451,7 @@ fn sub_bit_close_only_credits_and_the_state_root_survives_a_wal_reopen() {
     let (mut b, _, cid_b, _) = open_channel("reopen_b");
     assert_eq!(cid, cid_b);
     let close = sub_bit_close(&ALICE, cid, 1_500_000 * PICO_PER_BIT + 123);
-    a.watch_spenders();
+    a.track_debited_accounts();
     assert!(run(&mut a, &close, T0 + 5).2);
     assert!(a.end_spend_guard().is_empty());
     assert!(run(&mut b, &close, T0 + 5).2);
@@ -487,7 +487,7 @@ fn after_expiry_the_payee_voucher_wins_until_the_payer_signs_a_reclaim() {
         NodeRpcRequest::ClosePayChannel {
             channel_id: cid,
             cumulative_amount: Amount::ZERO,
-            voucher_sig65: Vec::new(),
+            voucher_signature_bytes: Vec::new(),
         },
     ] {
         let (ok, msg, mutated) = run(&mut l, &stale, EXPIRY);
@@ -504,7 +504,7 @@ fn after_expiry_the_payee_voucher_wins_until_the_payer_signs_a_reclaim() {
             &mut l,
             &NodeRpcRequest::ReclaimPayChannel {
                 channel_id: cid,
-                sig65: Vec::new(),
+                signature_bytes: Vec::new(),
             },
             now,
         );

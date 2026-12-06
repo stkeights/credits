@@ -54,7 +54,7 @@ use xcr_stark::pool_innocence::{
 use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx, note_from_bytes};
 use xcr_stark::rpo::Digest;
 use xcr_storage::{PersistentLedger, WalRecord};
-use xcr_types::{Amount, ChainDomain, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain};
 
 use crate::pq_pool::execute_pq_pool_rpc;
 
@@ -73,7 +73,7 @@ struct World {
     chain: ChainDomain,
     ledger: PersistentLedger,
     fees: i64,
-    pocket: Keypair,
+    account: Keypair,
     alice: SpendingKey,
     /// The pool's note tree, as the node holds it.
     tree: NoteTree,
@@ -85,12 +85,12 @@ impl World {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
-        let pocket = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa1; 32]);
+        let account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa1; 32]);
         ledger
-            .append(WalRecord::UpsertPocket {
-                address: pocket.address(),
-                public_key: pocket.public_key(),
-                state: PocketState::new(
+            .append(WalRecord::UpsertAccount {
+                address: account.address(),
+                public_key: account.public_key(),
+                state: AccountState::new(
                     Amount::from_credits(100).unwrap(),
                     Amount::from_credits(100).unwrap(),
                 ),
@@ -101,7 +101,7 @@ impl World {
             chain: crate::test_chain(),
             ledger,
             fees: 0,
-            pocket,
+            account,
             alice: alice(),
             tree: NoteTree::new(),
         }
@@ -128,13 +128,13 @@ impl World {
         }
     }
 
-    /// Deposits `amount` from the Pocket into a note for Alice; returns its spend input.
+    /// Deposits `amount` from the Account into a note for Alice; returns its spend input.
     fn deposit(&mut self, amount: u64, seed: u8) -> SpendInput {
         let out = create_note(&self.alice.address(), amount - FEE, b"", &[seed; 32]).unwrap();
         let deposit = Deposit {
-            from: self.pocket.address(),
+            from: self.account.address(),
             amount,
-            public_key: self.pocket.public_key(),
+            public_key: self.account.public_key(),
             signature: Vec::new(),
         };
         let mut tx = build_pool_tx(
@@ -149,7 +149,7 @@ impl World {
         )
         .unwrap();
         let sig = self
-            .pocket
+            .account
             .sign_publishing_key_bundle(tx.tx_id(&self.chain).as_bytes())
             .unwrap();
         tx.deposit.as_mut().unwrap().signature = sig.to_bytes();

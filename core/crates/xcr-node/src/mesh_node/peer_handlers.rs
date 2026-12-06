@@ -37,18 +37,125 @@
 use super::*;
 
 impl NodeState {
+    /// Whether `peer_id` or `sock` belongs to an active/recent `QuorumCommittee` member, anchor,
+    /// or configured seed peer protected against Sybil session eviction (`NODE-08`).
+    pub(super) fn is_protected_session_peer(&self, sock: &SocketAddr, peer_id: &Address) -> bool {
+        self.committee
+            .as_ref()
+            .is_some_and(|c| c.get_member(peer_id).is_some())
+            || self
+                .committee_history
+                .iter()
+                .any(|c| c.get_member(peer_id).is_some())
+            || self.anchors.contains(sock)
+            || self
+                .cfg
+                .seed_peers
+                .iter()
+                .any(|&s| xcr_net_link::canonical_peer_addr(s) == *sock)
+    }
+
+    /// Admits an authenticated `EstablishedPeer` into `self.sessions` under strict total
+    /// (`<= 2,048`), per-IP (`<= 4`), and per-subnet (`/24` IPv4 / `/48` IPv6 `<= 16`) bounds
+    /// while deduplicating by `peer.address` and protecting `QuorumCommittee` members (`NODE-08`),
+    /// and binds the secret `SessionCipher` fragment key on `self.endpoint` (`NODE-04`).
+    pub(super) fn admit_established_session(
+        &mut self,
+        src: SocketAddr,
+        peer: EstablishedPeer,
+    ) -> bool {
+        let src = xcr_net_link::canonical_peer_addr(src);
+        let protected = self.is_protected_session_peer(&src, &peer.address);
+        let session_secret = *peer.cipher.session_id.as_bytes();
+
+        // 1. Deduplicate per `PeerIdentity` (`peer.address`) so one identity cannot open 1,000 sockets:
+        let stale_same_id: Vec<SocketAddr> = self
+            .sessions
+            .iter()
+            .filter(|(s_addr, existing)| **s_addr != src && existing.address == peer.address)
+            .map(|(&s_addr, _)| s_addr)
+            .collect();
+        for old_sock in stale_same_id {
+            self.sessions.remove(&old_sock);
+            self.endpoint.clear_peer_session(&old_sock);
+        }
+
+        // 2. Enforce per-IP and per-subnet limits on non-loopback unprotected sessions:
+        if !src.ip().is_loopback() && !protected && !self.sessions.contains_key(&src) {
+            let same_ip_count = self
+                .sessions
+                .keys()
+                .filter(|s| s.ip() == src.ip())
+                .count();
+            if same_ip_count >= MAX_SESSIONS_PER_IP {
+                if !peer.outbound {
+                    return false;
+                }
+                if let Some(evict) = self
+                    .sessions
+                    .iter()
+                    .filter(|(s, p)| {
+                        s.ip() == src.ip() && !self.is_protected_session_peer(s, &p.address)
+                    })
+                    .min_by_key(|(_, p)| (p.hello.is_some(), p.outbound, p.last_heard))
+                    .map(|(&s, _)| s)
+                {
+                    self.sessions.remove(&evict);
+                    self.endpoint.clear_peer_session(&evict);
+                } else {
+                    return false;
+                }
+            }
+            let bucket = session_subnet_bucket(src.ip());
+            let same_subnet_count = self
+                .sessions
+                .keys()
+                .filter(|s| !s.ip().is_loopback() && session_subnet_bucket(s.ip()) == bucket)
+                .count();
+            if same_subnet_count >= MAX_SESSIONS_PER_SUBNET && !peer.outbound {
+                return false;
+            }
+        }
+
+        // 3. Enforce global `MAX_ESTABLISHED_SESSIONS = 2_048`, never evicting protected committee peers:
+        while !self.sessions.contains_key(&src) && self.sessions.len() >= MAX_ESTABLISHED_SESSIONS {
+            let evict = self
+                .sessions
+                .iter()
+                .filter(|(s, p)| !self.is_protected_session_peer(s, &p.address))
+                .min_by_key(|(_, p)| (p.hello.is_some(), p.outbound, p.last_heard))
+                .map(|(&s, _)| s);
+            if let Some(victim) = evict {
+                self.sessions.remove(&victim);
+                self.endpoint.clear_peer_session(&victim);
+            } else {
+                return false;
+            }
+        }
+
+        self.sessions.insert(src, peer);
+        self.endpoint.set_peer_session_key(src, session_secret);
+        if protected {
+            self.endpoint.set_peer_protected(src, true);
+        }
+        self.dial_failures.remove(&src);
+        true
+    }
+
     /// Exchange LAN/DHT peers and re-gossip this epoch's shares every second.
     pub(super) fn gossip_peers(&mut self) -> io::Result<()> {
         if self.last_peer_gossip.elapsed() >= Duration::from_millis(1_000) {
             if let Some(ref lan) = self.lan_beacon {
                 let _ = lan.send_beacon();
                 for desc in lan.poll_discovered_peers() {
+                    let addr = xcr_net_link::canonical_peer_addr(desc.socket_addr);
                     if desc.address != self.local_address
-                        && desc.socket_addr != self.actual_bind
+                        && addr != self.actual_bind
+                        && addr.port() != 0
+                        && xcr_net_link::is_lan_or_loopback_ip(addr.ip())
                         && self.known_targets.len() < MAX_KNOWN_TARGETS
                     {
-                        self.known_targets
-                            .insert(xcr_net_link::canonical_peer_addr(desc.socket_addr));
+                        self.known_targets.insert(addr);
                     }
                 }
             }
@@ -167,32 +274,28 @@ impl NodeState {
                         let remote_addr = remote.address();
                         if remote_addr != self.local_address {
                             self.pending_handshakes.remove(&src);
-                            // Into the routing table and the dial list only once it says
-                            // `Hello` ([`Self::on_hello`]).
-                            self.sessions.insert(
-                                src,
-                                EstablishedPeer {
-                                    address: remote_addr,
-                                    static_x25519: remote.static_pub,
-                                    cipher,
-                                    last_heard: Instant::now(),
-                                    hello: None,
-                                    hello_sent: false,
-                                    hello_sent_at: Instant::now(),
-                                    since: Instant::now(),
-                                    outbound: false,
-                                },
-                            );
-                            self.endpoint.mark_peer_authenticated(src);
-                            self.peers_seen.insert(remote_addr, Instant::now());
-                            // New session: we owe this peer our validator bundle again.
-                            self.bundle_sent_to.remove(&src);
-                            let reply_payload = P2pHandshakePacket::ResponderAuth(reply).encode();
-                            let _ = self.endpoint.send_1rtt_raw(
-                                src,
-                                ChannelTag::P2pHandshake,
-                                &reply_payload,
-                            );
+                            let peer = EstablishedPeer {
+                                address: remote_addr,
+                                static_x25519: remote.static_pub,
+                                cipher,
+                                last_heard: Instant::now(),
+                                hello: None,
+                                hello_sent: false,
+                                hello_sent_at: Instant::now(),
+                                since: Instant::now(),
+                                outbound: false,
+                            };
+                            if self.admit_established_session(src, peer) {
+                                self.peers_seen.insert(remote_addr, Instant::now());
+                                self.bundle_sent_to.remove(&src);
+                                let reply_payload =
+                                    P2pHandshakePacket::ResponderAuth(reply).encode();
+                                let _ = self.endpoint.send_1rtt_raw(
+                                    src,
+                                    ChannelTag::P2pHandshake,
+                                    &reply_payload,
+                                );
+                            }
                         }
                     }
                 }
@@ -212,44 +315,38 @@ impl NodeState {
                     {
                         let remote_addr = remote.address();
                         self.inbound_handshakes.forget(&src);
-                        self.sessions.insert(
-                            src,
-                            EstablishedPeer {
-                                address: remote_addr,
-                                static_x25519: remote.static_pub,
-                                cipher,
-                                last_heard: Instant::now(),
-                                hello: None,
-                                hello_sent: false,
-                                hello_sent_at: Instant::now(),
-                                since: Instant::now(),
-                                outbound: true,
-                            },
-                        );
-                        self.endpoint.mark_peer_authenticated(src);
-                        self.peers_seen.insert(remote_addr, Instant::now());
-                        // Announce our network, run and protocol version first: the responder
-                        // takes nothing else from us until it has, and answers with its own.
-                        self.send_hello(src);
-                        let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            src,
-                            &P2pMessage::DiscoverPing {
-                                target: self.local_address,
-                            },
-                        );
-                        // Share our hybrid validator bundle; the responder answers with its own.
-                        let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            src,
-                            &P2pMessage::ValidatorKeyBundle {
-                                bundle: self.identity.validator_key_bundle().clone(),
-                            },
-                        );
-                        self.bundle_sent_to.insert(src);
-                        // Catch-up sync starts once this peer has said `Hello` (`on_hello`).
+                        let peer = EstablishedPeer {
+                            address: remote_addr,
+                            static_x25519: remote.static_pub,
+                            cipher,
+                            last_heard: Instant::now(),
+                            hello: None,
+                            hello_sent: false,
+                            hello_sent_at: Instant::now(),
+                            since: Instant::now(),
+                            outbound: true,
+                        };
+                        if self.admit_established_session(src, peer) {
+                            self.peers_seen.insert(remote_addr, Instant::now());
+                            self.send_hello(src);
+                            let _ = send_encrypted(
+                                &mut self.endpoint,
+                                &mut self.sessions,
+                                src,
+                                &P2pMessage::DiscoverPing {
+                                    target: self.local_address,
+                                },
+                            );
+                            let _ = send_encrypted(
+                                &mut self.endpoint,
+                                &mut self.sessions,
+                                src,
+                                &P2pMessage::ValidatorKeyBundle {
+                                    bundle: self.identity.validator_key_bundle().clone(),
+                                },
+                            );
+                            self.bundle_sent_to.insert(src);
+                        }
                     }
                 }
             }
@@ -312,6 +409,7 @@ impl NodeState {
                 "[upgrade] {src} is on a different network (chain id mismatch); disconnecting"
             );
             self.sessions.remove(&src);
+            self.endpoint.clear_peer_session(&src);
             self.known_targets.remove(&src);
             return Ok(Flow::Continue);
         }
@@ -331,8 +429,11 @@ impl NodeState {
             socket_addr: src,
         };
         self.dht.upsert_peer(descriptor);
-        self.known_targets.insert(src);
+        if self.known_targets.len() < MAX_KNOWN_TARGETS {
+            self.known_targets.insert(src);
+        }
         self.hello_backoff.remove(&src);
+        self.dial_failures.remove(&src);
         self.send_hello(src);
         if self.awaiting_initial_sync && self.wan_sync.peer.is_none() {
             self.wan_sync.begin(src);
@@ -447,26 +548,32 @@ impl NodeState {
 
     pub(super) fn on_hole_punch_rendezvous(
         &mut self,
-        _src: SocketAddr,
+        src: SocketAddr,
         msg: P2pMessage,
     ) -> io::Result<Flow> {
         let P2pMessage::HolePunchRendezvous { peer } = msg else {
             unreachable!("dispatched by message type")
         };
+        let addr = xcr_net_link::canonical_peer_addr(peer.socket_addr);
+        // `NODE-07`: Never insert unverified `PeerDescriptor`s into `self.dht` (only `on_hello`
+        // after mutual PQ handshake may do so!), require a routable public IP when introduced by
+        // a public peer, and enforce `MAX_KNOWN_TARGETS`.
+        let allowed_family = !xcr_net_link::is_public_ip(&src.ip())
+            || xcr_net_link::is_public_ip(&addr.ip());
+        if peer.address != self.local_address
+            && addr != self.actual_bind
+            && self.endpoint.can_dial(&addr)
+            && allowed_family
+            && (self.known_targets.contains(&addr) || self.known_targets.len() < MAX_KNOWN_TARGETS)
         {
-            if peer.address != self.local_address && peer.socket_addr != self.actual_bind {
-                self.dht.upsert_peer(peer);
-                self.known_targets.insert(peer.socket_addr);
-                let probe_payload = P2pHandshakePacket::HolePunchProbe {
-                    sender: self.local_address,
-                }
-                .encode();
-                let _ = self.endpoint.send_1rtt_raw(
-                    peer.socket_addr,
-                    ChannelTag::P2pHandshake,
-                    &probe_payload,
-                );
+            self.known_targets.insert(addr);
+            let probe_payload = P2pHandshakePacket::HolePunchProbe {
+                sender: self.local_address,
             }
+            .encode();
+            let _ = self
+                .endpoint
+                .send_1rtt_raw(addr, ChannelTag::P2pHandshake, &probe_payload);
         }
         Ok(Flow::Continue)
     }

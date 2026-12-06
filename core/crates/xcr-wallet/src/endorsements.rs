@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use crate::deeds::DeedView;
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
 use xcr_net_link::{EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{
@@ -112,10 +112,10 @@ pub fn issue_endorsement_with_seed(
     salt: [u8; 16],
     node: SocketAddr,
 ) -> io::Result<(EndorsementProof, NodeRpcResponse)> {
-    let subject = cli_resolve_pocket_address(subject, node)?;
+    let subject = cli_resolve_account_address(subject, node)?;
     let claim_commitment = compute_claim_commitment(claim, &salt);
     let fee = crate::deeds::deed_fee();
-    let (endorser, endorser_pubkey, endorsement_id, sig65) = sign_endorsement_issue(
+    let (endorser, endorser_pubkey, endorsement_id, signature_bytes) = sign_endorsement_issue(
         &crate::cli_chain(),
         seed,
         &subject,
@@ -140,7 +140,7 @@ pub fn issue_endorsement_with_seed(
             expiry_unix,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -158,7 +158,7 @@ pub fn revoke_endorsement_with_seed(
     endorsement_id: Hash32,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let (endorser, endorser_pubkey, tx_id, sig65) =
+    let (endorser, endorser_pubkey, tx_id, signature_bytes) =
         sign_endorsement_revoke(&crate::cli_chain(), seed, &endorsement_id);
     rpc_call(
         node,
@@ -174,7 +174,7 @@ pub fn revoke_endorsement_with_seed(
             expiry_unix: 0,
             fee: Amount::ZERO,
             salt: [0u8; 16],
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -291,7 +291,7 @@ pub fn load_wallet_holdings(
     journal: &std::path::Path,
     node: SocketAddr,
 ) -> io::Result<WalletHoldings> {
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     let (deeds, endorsements) = list_deeds_and_endorsements(Some(me), node)?;
     let deeds: Vec<DeedView> = deeds.into_iter().filter(|d| d.holder == me).collect();
     let held: Vec<Hash32> = deeds.iter().map(|d| d.id).collect();

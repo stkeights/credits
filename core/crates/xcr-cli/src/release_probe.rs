@@ -53,13 +53,14 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     let path = std::env::temp_dir().join(format!("xcr-cli-release-probe-{}", std::process::id()));
     std::fs::create_dir_all(&path).map_err(|e| format!("release_probe temp_dir {e}"))?;
     let _scratch = Scratch(path.clone());
-    let mut lines = Vec::new();
-    lines.push(audit_bench()?);
-    lines.push(node_update_cli(&path)?);
-    lines.push(release_cli()?);
-    lines.push(release_commands(&path)?);
-    lines.push(amount()?);
-    lines.push(address()?);
+    let mut lines = vec![
+        audit_bench()?,
+        node_update_cli(&path)?,
+        release_cli()?,
+        release_commands(&path)?,
+        amount()?,
+        address()?,
+    ];
     let n = lines.len();
     lines.insert(
         0,
@@ -158,7 +159,7 @@ fn amount() -> Result<String, String> {
 }
 
 fn address() -> Result<String, String> {
-    let good = xcr_sdk::format_payable_address(&xcr_sdk::pocket_keypair(&SEED).address());
+    let good = xcr_sdk::format_payable_address(&xcr_sdk::account_keypair(&SEED).address());
     if xcr_sdk::parse_payable_address(&good).is_none() || xcr_sdk::parse_recipient(&good).is_err() {
         return fail("address", "accept_payable");
     }

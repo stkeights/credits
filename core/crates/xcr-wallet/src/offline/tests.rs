@@ -71,7 +71,7 @@ fn give_allowance(
         Amount::from_bits(10),
         [3; 16],
     );
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let path = offline_book_path(dir, &me, "practice");
     let mut book = match OfflineBook::load(&path, &seed) {
         BookLoad::Loaded(b) => b,
@@ -103,7 +103,7 @@ fn pay_offline_and_receive_offline_with_no_network() {
     let (payer, shop) = ([0x11; 32], [0x22; 32]);
     let now = 1_900_000_000;
     let terms = give_allowance(&payer_dir, payer, xcr(20), now + 86_400);
-    let shop_addr = xcr_sdk::pocket_keypair(&shop).address();
+    let shop_addr = xcr_sdk::account_keypair(&shop).address();
     let link = offline_receive_link(&shop_addr, None);
 
     let mut pv = OfflineView::default();
@@ -242,7 +242,7 @@ fn a_damaged_record_stops_offline_payments() {
     let dir = temp("damaged");
     let payer = [0x11; 32];
     give_allowance(&dir, payer, xcr(10), 1_900_100_000);
-    let me = xcr_sdk::pocket_keypair(&payer).address();
+    let me = xcr_sdk::account_keypair(&payer).address();
     fs::write(offline_book_path(&dir, &me, "practice"), b"garbage").unwrap();
     let mut v = OfflineView::default();
     let c = ctx(&dir, payer, 1_900_000_000);
@@ -482,7 +482,7 @@ fn on(dir: &Path, seed: [u8; 32], node: SocketAddr, now: u64) -> OfflineCtx<'_> 
 }
 
 fn load_book(dir: &Path, seed: [u8; 32]) -> OfflineBook {
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     match OfflineBook::load(&offline_book_path(dir, &me, "practice"), &seed) {
         BookLoad::Loaded(b) => b,
         _ => panic!("no readable record"),
@@ -490,7 +490,7 @@ fn load_book(dir: &Path, seed: [u8; 32]) -> OfflineBook {
 }
 
 fn save_book(dir: &Path, seed: [u8; 32], book: &OfflineBook) {
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     book.save(&offline_book_path(dir, &me, "practice"), &seed, 1)
         .unwrap();
 }
@@ -518,13 +518,13 @@ fn a_phone_with_no_connection_keeps_a_code_to_pass_on() {
         (o.tx_id, o.mine, o.offline_payment),
         (code.id, false, false)
     );
-    assert_eq!(o.from, xcr_sdk::pocket_keypair(&sender).address());
+    assert_eq!(o.from, xcr_sdk::account_keypair(&sender).address());
     assert_eq!((o.status.clone(), o.tries), (RelayStatus::Waiting, 1));
     assert_eq!(o.next_try_unix, now + RELAY_RETRY_WAITS_SECS[0]);
     assert_eq!(v.next_relay_try(), Some(now + RELAY_RETRY_WAITS_SECS[0]));
 
     // Read back with the load action, which reads only: the file is not touched.
-    let me = xcr_sdk::pocket_keypair(&relay).address();
+    let me = xcr_sdk::account_keypair(&relay).address();
     let path = offline_book_path(&relay_dir, &me, "practice");
     let bytes = fs::read(&path).unwrap();
     let mut fresh = OfflineView::default();
@@ -551,7 +551,7 @@ fn an_unreadable_record_is_never_written_over() {
     let (sender_dir, relay_dir) = (temp("unreadable_sender"), temp("unreadable_relay"));
     let relay = [0x34; 32];
     let code = signed_for_relay(&sender_dir, [0x33; 32], 1);
-    let me = xcr_sdk::pocket_keypair(&relay).address();
+    let me = xcr_sdk::account_keypair(&relay).address();
     let path = offline_book_path(&relay_dir, &me, "practice");
     fs::write(&path, b"someone else's record").unwrap();
     let c = ctx(&relay_dir, relay, 1_900_000_000);
@@ -890,7 +890,7 @@ fn an_outbox_written_before_tries_were_kept_still_reads() {
     log.record_now(K_HEADER_V1, Amount::ZERO, "", "");
     record_long(&mut log, K_OUTBOX, o.amount, &code.text, v1_memo.clone());
     log.record_now(K_LIMIT, xcr(7), "", "");
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let path = offline_book_path(&dir, &me, "practice");
     log.save(&path, &seed, 9).unwrap();
 

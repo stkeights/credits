@@ -212,7 +212,7 @@ pub(crate) fn cmd_legacy_export_executor_card(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_legacy_sweep_pool(opts: &CliOpts) {
-    let target = xcr_cli::cli_resolve_pocket_address(&opts.owner_arg, opts.node_addr)
+    let target = xcr_cli::cli_resolve_account_address(&opts.owner_arg, opts.node_addr)
         .unwrap_or_else(|e| fail(&format!("pass `--owner <address>`: {e}")));
     let key_uri = if !opts.executor_key_uri.trim().is_empty() {
         opts.executor_key_uri.trim().to_owned()

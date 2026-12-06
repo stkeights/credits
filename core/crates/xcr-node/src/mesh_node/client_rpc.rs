@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Client RPC: routing a request to its handler, and the status, peers, Pocket and shutdown handlers.
+//! Client RPC: routing a request to its handler, and the status, peers, Account and shutdown handlers.
 
 use super::*;
 
@@ -57,7 +57,10 @@ impl NodeState {
         req: &NodeRpcRequest,
         now_unix: u64,
     ) -> io::Result<(NodeRpcResponse, bool)> {
-        let rules_now = *self.rules.rules_at(self.active_epoch);
+        let mut rules_now = *self.rules.rules_at(self.active_epoch);
+        if rules_now.elastic_fee_rooms {
+            rules_now.min_base_fee_bits = 1;
+        }
         let (resp, mutated, new_anns) = run_contract_request(
             &self.chain,
             req,
@@ -78,6 +81,8 @@ impl NodeState {
             } = req
             && !self.ledger.stealth_utxos.contains_key(one_time_address)
         {
+            self.stealth_announcements.remove(one_time_address);
+            self.stealth_extra_candidates.remove(one_time_address);
             self.stealth_memos.remove(one_time_address);
         }
         for (addr, (eph, vt, kem_ct)) in new_anns {
@@ -119,12 +124,20 @@ impl NodeState {
                 }
                 other => (false, false, other),
             };
-            // Stateless anti-amplification guard: non-loopback UDP requests that can produce large
-            // multi-packet replies must echo a valid 8-byte HMAC cookie (`RetryWithCookie`).
+            // Stateless anti-amplification & anti-spoofing guard (`NODE-10`, `NODE-14`, `NODE-16`,
+            // `NODE-17`): non-loopback UDP requests that trigger multi-packet replies, verifier
+            // queues, or per-IP rate limits must echo a valid 8-byte HMAC cookie (`RetryWithCookie`).
             let needs_cookie = !src.ip().is_loopback()
                 && matches!(
                     &req,
-                    NodeRpcRequest::GetPqPoolNotes { .. }
+                    NodeRpcRequest::RegisterAccount { .. }
+                        | NodeRpcRequest::SubmitBulletproofFastPay { .. }
+                        | NodeRpcRequest::PqPoolTransact { .. }
+                        | NodeRpcRequest::PublishStealthAddress { .. }
+                        | NodeRpcRequest::AnnounceStealthOutput { .. }
+                        | NodeRpcRequest::AnnounceStealthOutputV2 { .. }
+                        | NodeRpcRequest::PostSwapOffer { .. }
+                        | NodeRpcRequest::GetPqPoolNotes { .. }
                         | NodeRpcRequest::GetStealthOutputs
                         | NodeRpcRequest::GetStealthOutputsV2
                         | NodeRpcRequest::GetStealthOutputsAfter { .. }
@@ -176,10 +189,10 @@ impl NodeState {
                         &NodeRpcResponse::Error(NO_WALLET_MINING.to_owned()),
                     );
                 }
-                req @ NodeRpcRequest::RegisterPocket { .. } => {
-                    return self.rpc_register_pocket(src, req);
+                req @ NodeRpcRequest::RegisterAccount { .. } => {
+                    return self.rpc_register_account(src, req);
                 }
-                req @ NodeRpcRequest::GetPocket { .. } => return self.rpc_get_pocket(src, req),
+                req @ NodeRpcRequest::GetAccount { .. } => return self.rpc_get_account(src, req),
                 NodeRpcRequest::PqPoolTransact { ref tx_bytes }
                     if self.takes_fast_pool_spend(tx_bytes) =>
                 {
@@ -462,10 +475,10 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
-    /// A new account. Creating a Pocket is a contract operation: it takes effect at the next
-    /// seal, on every node at once, so every node agrees which Pockets exist when it runs the
+    /// A new account. Creating an Account is a contract operation: it takes effect at the next
+    /// seal, on every node at once, so every node agrees which Accounts exist when it runs the
     /// operations that pay into them.
-    pub(super) fn rpc_register_pocket(
+    pub(super) fn rpc_register_account(
         &mut self,
         src: SocketAddr,
         req: NodeRpcRequest,
@@ -480,7 +493,7 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        if !src.ip().is_loopback() && !pocket_registration_allowed(src.ip(), Instant::now()) {
+        if !src.ip().is_loopback() && !account_registration_allowed(src.ip(), Instant::now()) {
             let _ = send_rpc_reply(
                 &mut self.endpoint,
                 src,
@@ -493,23 +506,23 @@ impl NodeState {
         self.submit_contract_op(src, &req)
     }
 
-    pub(super) fn rpc_get_pocket(
+    pub(super) fn rpc_get_account(
         &mut self,
         src: SocketAddr,
         req: NodeRpcRequest,
     ) -> io::Result<Flow> {
-        let NodeRpcRequest::GetPocket { address } = req else {
+        let NodeRpcRequest::GetAccount { address } = req else {
             unreachable!("dispatched by message type")
         };
         {
-            let resp = match self.ledger.pockets.get(&address) {
-                Some(sp) => NodeRpcResponse::PocketInfo {
+            let resp = match self.ledger.accounts.get(&address) {
+                Some(sp) => NodeRpcResponse::AccountInfo {
                     found: true,
                     balance: sp.state.balance,
                     nonce: sp.state.nonce,
                     daily_limit: sp.state.daily_limit,
                 },
-                None => NodeRpcResponse::PocketInfo {
+                None => NodeRpcResponse::AccountInfo {
                     found: false,
                     balance: Amount::ZERO,
                     nonce: 0,
@@ -542,6 +555,10 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             self.ledger.flush_wal()?;
+            if self.stealth_disk_dirty {
+                self.stealth_disk_dirty = false;
+                sync_stealth_files(&self.cfg.data_dir);
+            }
             self.seal_snapshot_writer.finish();
             self.epoch_state_writer.finish(EpochStateSnapshot::capture(
                 self.active_epoch,
@@ -573,7 +590,8 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         if is_contract_query(&req) {
-            let (resp, _) = self.execute_unified_contract_rpc(&req, current_unix_secs())?;
+            let query_unix = current_unix_secs().max(self.consensus_clock.current_mtp_unix);
+            let (resp, _) = self.execute_unified_contract_rpc(&req, query_unix)?;
             let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
             return Ok(Flow::Continue);
         }

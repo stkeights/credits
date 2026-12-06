@@ -88,7 +88,7 @@ pub fn run(
     let seed = ctx
         .seed
         .ok_or_else(|| String::from("Unlock your wallet first."))?;
-    let kp = xcr_sdk::pocket_keypair(&seed);
+    let kp = xcr_sdk::account_keypair(&seed);
     let me = kp.address();
     let path = offline_book_path(ctx.dir, &me, ctx.network);
     let (book, unreadable) = match OfflineBook::load(&path, &seed) {

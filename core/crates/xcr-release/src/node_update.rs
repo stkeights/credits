@@ -161,6 +161,17 @@ impl PlatformTarget {
 /// deciding when an update can be sent (`docs/UPGRADES.md` §11).
 pub const FOUNDER_RELEASE_KEY_SUNSET_EPOCHS: u64 = 5_256_000;
 
+/// Emergency security patch notice window (`24 hours` = `1,440` 1-minute epochs) when a release
+/// carries unanimous `n`-of-`n` threshold custodian signatures AND `>= 85%` compute supermajority
+/// (`docs/SELF_REGULATION.md` §4.1 `SR-13`).
+pub const EMERGENCY_PATCH_GRACE_EPOCHS: u64 = 1_440;
+
+/// Custodian-extinction dead-man sunset (`5 years` = `2,628,000` 1-minute epochs): if the
+/// threshold release authority goes completely silent for `5 years` (e.g. simultaneous loss of
+/// `> n - k` custodian keys), nodes allow pure `>= 85%` compute-supermajority + full `30-day`
+/// grace + constitution + shadow-verified releases so the network can never freeze (`SR-13`).
+pub const CUSTODIAN_INACTIVITY_SUNSET_EPOCHS: u64 = 2_628_000;
+
 /// Share of the window's compute (`85.00% = 8,500 bps`) that must signal for a build before a
 /// node installs it, in both phases. The keys still decide when the update can be sent.
 pub const REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS: u64 = 8_500;
@@ -678,6 +689,23 @@ impl NodeReleaseManifest {
         } else {
             ct_eq_slice(&self.hybrid_commitment, authority.commitment())
         }
+    }
+
+    /// `true` when `authority` is a multi-member `k`-of-`n` threshold policy (`n >= 2`),
+    /// [`Self::verify_signatures`] holds, and **all `n` of `n`** members signed (`SR-13`
+    /// emergency security patch fast-lane).
+    pub fn verify_unanimous_threshold_signatures(&self, authority: &ReleaseAuthority) -> bool {
+        if !authority.is_threshold() || !self.verify_signatures(authority) {
+            return false;
+        }
+        let Some(ms_bytes) = &self.multisig_sig else {
+            return false;
+        };
+        matches!(
+            Signature::from_bytes(ms_bytes),
+            Some(Signature::Multisig { policy, shares })
+                if policy.members().len() >= 2 && shares.len() == policy.members().len()
+        )
     }
 
     /// Computes `(CanaryWave, unlock_epoch)` for `node_id` starting from `first_seen_epoch`.

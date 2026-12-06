@@ -45,7 +45,7 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 /// Holds a payment for `recipient_address`, which may not be registered yet; refunded after expiry.
@@ -61,7 +61,7 @@ pub fn cli_held_payment_create(
     let recipient = if let Some(addr) = xcr_crypto::parse_payable_address(recipient_str.trim()) {
         addr
     } else {
-        cli_resolve_pocket_address(recipient_str, node_addr)?
+        cli_resolve_account_address(recipient_str, node_addr)?
     };
     crate::co_pilot::gate(
         &seed,
@@ -69,7 +69,7 @@ pub fn cli_held_payment_create(
         amount,
     )?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, claim_id, sig65) = sign_held_payment_create(
+    let (sender, sender_pubkey, claim_id, signature_bytes) = sign_held_payment_create(
         &crate::cli_chain(),
         &seed,
         &recipient,
@@ -90,13 +90,13 @@ pub fn cli_held_payment_create(
             expiry_unix,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
 }
 
-/// Claims a held payment, creating and funding the recipient's Pocket in one round trip.
+/// Claims a held payment, creating and funding the recipient's Account in one round trip.
 pub fn cli_held_payment_claim(
     wallet_path: &WalletFile,
     claim_id_hex: &str,
@@ -114,7 +114,7 @@ pub fn cli_held_payment_claim_with_seed(
     let claim_id = Hash32::from_bytes(decode_hex32_cli(claim_id_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "claim-id must be 64 hex chars")
     })?);
-    let (actor, actor_pubkey, _, sig65) =
+    let (actor, actor_pubkey, _, signature_bytes) =
         sign_held_payment_claim(&crate::cli_chain(), seed, &claim_id);
     rpc_call(
         node_addr,
@@ -122,7 +122,7 @@ pub fn cli_held_payment_claim_with_seed(
             claim_id,
             actor,
             actor_pubkey,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

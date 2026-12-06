@@ -478,7 +478,7 @@ impl ReturnAddress {
     /// Makes a one-time return address for the wallet whose private address is `own`.
     pub fn new(own: &StealthMetaAddress, entropy: [u8; 32], note: &str) -> Option<Self> {
         let eph = domain_hash("XCR.REFUND.RETURN_ADDRESS.V1", &[&entropy]).0;
-        let (output, _kdf, memo_key) = derive_stealth_output_with_memo_key(own, &eph)?;
+        let (output, _stealth_tweak, memo_key) = derive_stealth_output_with_memo_key(own, &eph)?;
         Some(Self {
             output,
             sealed_memo: seal_stealth_memo(&memo_key, note),
@@ -544,7 +544,7 @@ pub enum PaymentEvidence {
         commitment: Hash32,
         output: StealthOutput,
     },
-    /// A transfer to a public pocket (an exchange's deposit pocket). The exchange matches it
+    /// A transfer to a public account (an exchange's deposit account). The exchange matches it
     /// against the deposit it saw.
     Public {
         tx_id: Hash32,
@@ -775,13 +775,13 @@ impl PaymentReceipt {
     pub fn seal(&self, to: &StealthMetaAddress, entropy: [u8; 32]) -> Result<String, ReceiptError> {
         self.check()?;
         let eph = domain_hash("XCR.RECEIPT.EPHEMERAL.V1", &[&entropy]).0;
-        let (envelope, kdf) = derive_stealth_output(to, &eph).ok_or_else(|| {
+        let (envelope, stealth_tweak) = derive_stealth_output(to, &eph).ok_or_else(|| {
             ReceiptError::Invalid("The shop's private address has an invalid key.".into())
         })?;
         let mut header = vec![VERSION];
         write_output(&mut header, &envelope);
         let mut body = self.to_bytes();
-        let (key, nonce) = envelope_key(&kdf);
+        let (key, nonce) = envelope_key(&stealth_tweak);
         let tag = xcr_crypto::chacha20poly1305::seal_in_place(&key, &nonce, &header, &mut body);
         let mut raw = header;
         raw.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -810,10 +810,10 @@ impl PaymentReceipt {
         let mut body = r.take(n)?.to_vec();
         let tag = r.array::<16>()?;
         r.end()?;
-        let kdf = recipient
+        let stealth_tweak = recipient
             .scan_and_open(&envelope)
             .ok_or(ReceiptError::NotForThisWallet)?;
-        let (key, nonce) = envelope_key(&kdf);
+        let (key, nonce) = envelope_key(&stealth_tweak);
         if !xcr_crypto::chacha20poly1305::open_in_place(
             &key,
             &nonce,
@@ -829,10 +829,10 @@ impl PaymentReceipt {
     }
 }
 
-fn envelope_key(kdf: &[u8; 32]) -> ([u8; 32], [u8; 12]) {
-    let key = domain_hash("XCR.RECEIPT.KEY.V1", &[kdf]).0;
+fn envelope_key(stealth_tweak: &[u8; 32]) -> ([u8; 32], [u8; 12]) {
+    let key = domain_hash("XCR.RECEIPT.KEY.V1", &[stealth_tweak]).0;
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&domain_hash("XCR.RECEIPT.NONCE.V1", &[kdf]).0[..12]);
+    nonce.copy_from_slice(&domain_hash("XCR.RECEIPT.NONCE.V1", &[stealth_tweak]).0[..12]);
     (key, nonce)
 }
 
@@ -845,7 +845,7 @@ pub fn receipt_url(link: &str) -> Option<String> {
     link_param(link, "receipt").filter(|u| u.starts_with("http://") || u.starts_with("https://"))
 }
 
-/// The private address to seal a receipt to, when the link pays a public pocket (`rkey=`): a
+/// The private address to seal a receipt to, when the link pays a public account (`rkey=`): a
 /// full `address/private:` address or a published short code (`xcrsid1_`).
 pub fn receipt_key(link: &str) -> Option<String> {
     link_param(link, "rkey")
@@ -1075,11 +1075,11 @@ mod tests {
         let customer = StealthKeypair::from_seed(&[0x62; 32]);
         let r = receipt(&shop.meta_address(), &customer.meta_address());
         let ra = r.return_address.unwrap();
-        let (kdf, memo_key) = customer
+        let (stealth_tweak, memo_key) = customer
             .scan_and_open_with_memo_key(&ra.output)
             .expect("customer's own output");
-        // Sealed under the memo key, never under the `kdf` a claim publishes.
-        assert_eq!(open_stealth_memo(&kdf, &ra.sealed_memo), None);
+        // Sealed under the memo key, never under the `stealth_tweak` a claim publishes.
+        assert_eq!(open_stealth_memo(&stealth_tweak, &ra.sealed_memo), None);
         assert_eq!(
             open_stealth_memo(&memo_key, &ra.sealed_memo).as_deref(),
             Some("Refund: POS-17")

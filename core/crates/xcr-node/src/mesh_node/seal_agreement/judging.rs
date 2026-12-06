@@ -39,7 +39,7 @@ use super::*;
 
 pub(in crate::mesh_node) use xcr_net_operator::seal::SupplyBeforeSeal;
 pub(super) use xcr_net_operator::seal::Verdict;
-use xcr_net_operator::seal::{SealToJudge, ValidatorView, seal_header, seal_outcome};
+use xcr_net_operator::seal::{SealToJudge, ValidatorView, seal_header, seal_outcome_with_context};
 
 /// A proposed seal whose shares have all been verified.
 pub(super) struct SealBody {
@@ -48,7 +48,7 @@ pub(super) struct SealBody {
     pub(super) time_unix: u64,
     /// The contract operations the seal runs, in order.
     pub(super) ops: Vec<Hash32>,
-    /// The Pockets and stealth outputs those operations may spend from, as they must stand
+    /// The Accounts and stealth outputs those operations may spend from, as they must stand
     /// when the operations run.
     pub(super) reserves: SealReserves,
     pub(super) settled_fees: Amount,
@@ -96,6 +96,8 @@ pub(in crate::mesh_node) struct SealPlace<'a> {
     pub(in crate::mesh_node) endurance: SecurityEndurancePool,
     /// The money supply before the seal ([`SupplyBeforeSeal`]).
     pub(in crate::mesh_node) supply: SupplyBeforeSeal,
+    pub(in crate::mesh_node) current_committee: Option<&'a QuorumCommittee>,
+    pub(in crate::mesh_node) proven_miners: BTreeSet<Address>,
 }
 
 /// The header of a seal with these verified contents at `place`, and the committee it elects:
@@ -109,7 +111,7 @@ pub(in crate::mesh_node) fn header_of(
     shares: &[(ComputeShare, PublicKey, PublicKey)],
     verified: &VerifiedSeal,
 ) -> (SealHeader, QuorumCommittee) {
-    let outcome = seal_outcome(
+    let outcome = seal_outcome_with_context(
         place.rules,
         place.epoch,
         &place.epoch_seed,
@@ -117,6 +119,8 @@ pub(in crate::mesh_node) fn header_of(
         place.supply,
         verified,
         place.endurance,
+        place.current_committee,
+        Some(&place.proven_miners),
     );
     let header = seal_header(
         place.epoch,
@@ -165,7 +169,19 @@ pub(super) fn judge_seal(
         share_meta,
         unsettled_fee_bits,
     };
-    xcr_net_operator::seal::judge_seal(&seal, first_proposal, &view)
+    let ops_requiring_fee = if unsettled_fee_bits > 0 {
+        body.ops.len()
+    } else {
+        0
+    };
+    let matured_fee_floor = u64::from(unsettled_fee_bits > 0);
+    xcr_net_operator::seal::judge_seal_with_ops(
+        &seal,
+        first_proposal,
+        &view,
+        ops_requiring_fee,
+        matured_fee_floor,
+    )
 }
 
 /// A node's verdict on Epoch 0's seal from a peer while the node itself is still in Epoch 0

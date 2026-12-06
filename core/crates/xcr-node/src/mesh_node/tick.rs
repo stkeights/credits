@@ -42,6 +42,8 @@ impl NodeState {
     pub(super) fn step(&mut self) -> io::Result<Flow> {
         self.drain_verified_work()?;
 
+        self.flush_private_relay(Instant::now());
+
         self.flush_log()?;
 
         if let Some(new_exe) = self.maintenance()? {
@@ -83,6 +85,9 @@ impl NodeState {
                     ..
                 } => {
                     self.in_flight_client_txs.remove(&tx.id);
+                    if let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind {
+                        self.in_flight_sender_nonces.remove(&(*from, *nonce));
+                    }
                     if let Err(reason) = verdict {
                         let _ = send_rpc_reply(
                             &mut self.endpoint,
@@ -107,7 +112,7 @@ impl NodeState {
 
                     if self.ledger.finalized_txs.contains(&tx.id) {
                         let fs = crate::charge_split(
-                            self.rules.rules_at(self.active_epoch).supply_floor_bps,
+                            effective_legacy_floor_bps(self.rules.rules_at(self.active_epoch)),
                             tx.fee(),
                         );
                         let _ = send_rpc_reply(
@@ -141,6 +146,7 @@ impl NodeState {
                         );
                         continue;
                     };
+                    let min_fee_bits = self.fast_pay_min_fee_bits();
                     if let Err(reason) = validate_fast_transfer_state(
                         &self.chain,
                         &tx,
@@ -148,7 +154,7 @@ impl NodeState {
                         &self.ledger,
                         &mut self.non_equivocation_locks,
                         true,
-                        self.rules.rules_at(self.active_epoch).min_base_fee_bits,
+                        min_fee_bits,
                         self.seal.last_seal_time_unix / 86_400,
                         self.payment_guards.frozen_in(self.active_epoch),
                     ) {
@@ -224,6 +230,9 @@ impl NodeState {
                     ..
                 } => {
                     let mut waiters = self.in_flight_peer_votes.remove(&tx.id).unwrap_or_default();
+                    if let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind {
+                        self.in_flight_sender_nonces.remove(&(*from, *nonce));
+                    }
                     if !waiters.contains(&(peer_addr, request_id)) {
                         waiters.push((peer_addr, request_id));
                     }
@@ -239,6 +248,7 @@ impl NodeState {
                         continue;
                     }
                     let applied = self.ledger.finalized_txs.contains(&tx.id);
+                    let min_fee_bits = self.fast_pay_min_fee_bits();
                     let votable = !applied
                         && validate_fast_transfer_state(
                             &self.chain,
@@ -247,7 +257,7 @@ impl NodeState {
                             &self.ledger,
                             &mut self.non_equivocation_locks,
                             true,
-                            self.rules.rules_at(self.active_epoch).min_base_fee_bits,
+                            min_fee_bits,
                             self.seal.last_seal_time_unix / 86_400,
                             self.payment_guards.frozen_in(self.active_epoch),
                         )
@@ -269,11 +279,20 @@ impl NodeState {
             }
         }
 
+        self.drain_verified_pool_spends()?;
+        self.promote_pending_stealth_gossip();
+
         Ok(())
     }
 
     /// Flush the write-ahead log every 25 ms, and save the epoch state with it.
     pub(super) fn flush_log(&mut self) -> io::Result<()> {
+        if self.stealth_disk_dirty && self.last_stealth_flush.elapsed() >= Duration::from_millis(500)
+        {
+            self.stealth_disk_dirty = false;
+            self.last_stealth_flush = Instant::now();
+            sync_stealth_files(&self.cfg.data_dir);
+        }
         // Group-commit WAL durability flush every 25ms (eliminates per-tx fsync bottlenecks):
         if self.last_wal_flush.elapsed() >= Duration::from_millis(25) {
             self.last_wal_flush = Instant::now();
@@ -299,6 +318,12 @@ impl NodeState {
     pub(super) fn maintenance(&mut self) -> io::Result<Option<PathBuf>> {
         if self.last_maintenance.elapsed() >= Duration::from_millis(75) {
             self.last_maintenance = Instant::now();
+            self.flush_private_relay(self.last_maintenance);
+            if self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix {
+                self.consensus_clock.current_mtp_unix = self.seal.last_seal_time_unix;
+                self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
+                self.last_epoch_difficulty_q8 = None;
+            }
             self.check_peer_versions();
             self.dial_peers()?;
             self.drive_sync()?;
@@ -331,7 +356,10 @@ impl NodeState {
         }
         // A release this node switched to that made seals or confirmations clearly slower is
         // put back by the node itself, before any new rule of its activates (§12).
-        if let Some(why) = self.swarm_updater.health_rollback_due(self.active_epoch.0) {
+        if let Some(why) = self
+            .swarm_updater
+            .health_rollback_due_with_peers(self.active_epoch.0, connected.len())
+        {
             self.ledger.flush_wal()?;
             let previous = self.swarm_updater.roll_back_to_previous(&why)?;
             return Ok(Some(previous));
@@ -432,23 +460,49 @@ impl NodeState {
             let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &msg);
         }
 
-        // 1. Dial discovered DHT peers not yet connected (expiring unanswered handshakes after 1.5s):
-        self.pending_handshakes
-            .retain(|_, (_, t)| t.elapsed() < Duration::from_millis(1_500));
+        // 1. Dial discovered DHT peers not yet connected (expiring unanswered handshakes after 1.5s),
+        // applying exponential failure backoff and evicting dead non-seed/non-anchor targets (`NODE-07`):
+        let now_dial = Instant::now();
+        self.pending_handshakes.retain(|addr, (_, t)| {
+            if t.elapsed() < Duration::from_millis(1_500) {
+                true
+            } else {
+                let entry = self.dial_failures.entry(*addr).or_insert((0, now_dial));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = now_dial;
+                false
+            }
+        });
         let targets: Vec<SocketAddr> = self.known_targets.iter().copied().collect();
         for target_addr in targets {
-            // Only a unicast address of a family this node's socket speaks (IPv6 sockets reach
-            // IPv4 peers too): a multicast or unspecified address would never be a peer, and
-            // an unspecified one would reach this very host.
+            if self.sessions.contains_key(&target_addr) {
+                self.dial_failures.remove(&target_addr);
+                continue;
+            }
+            if let Some(&(fails, last_try)) = self.dial_failures.get(&target_addr) {
+                let is_pinned = self.anchors.contains(&target_addr)
+                    || self
+                        .cfg
+                        .seed_peers
+                        .iter()
+                        .any(|&s| xcr_net_link::canonical_peer_addr(s) == target_addr);
+                if !is_pinned && fails >= MAX_TARGET_DIAL_FAILURES {
+                    self.known_targets.remove(&target_addr);
+                    self.dial_failures.remove(&target_addr);
+                    continue;
+                }
+                let backoff = Duration::from_secs(1u64 << fails.min(5));
+                if now_dial.saturating_duration_since(last_try) < backoff {
+                    continue;
+                }
+            }
             if target_addr != self.actual_bind
                 && self.endpoint.can_dial(&target_addr)
-                && !self.sessions.contains_key(&target_addr)
                 && !self.pending_handshakes.contains_key(&target_addr)
-                && !self
-                    .inbound_handshakes
-                    .contains(&target_addr, Instant::now())
+                && !self.inbound_handshakes.contains(&target_addr, now_dial)
                 && !self.hello_backoff.contains_key(&target_addr)
             {
+                let had_cookie = self.endpoint.peer_cookie(&target_addr).is_some();
                 let _ = initiate_handshake(
                     &mut self.endpoint,
                     &self.identity,
@@ -457,6 +511,11 @@ impl NodeState {
                     &mut self.pending_handshakes,
                     &mut self.handshake_counter,
                 );
+                if !had_cookie {
+                    let entry = self.dial_failures.entry(target_addr).or_insert((0, now_dial));
+                    entry.0 = entry.0.saturating_add(1);
+                    entry.1 = now_dial;
+                }
             }
         }
 

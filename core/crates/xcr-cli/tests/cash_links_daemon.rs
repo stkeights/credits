@@ -123,21 +123,21 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// A Pocket's balance, or `None` when the address has no Pocket.
-fn pocket(addr: Address, node: SocketAddr) -> Option<Amount> {
+/// An Account's balance, or `None` when the address has no Account.
+fn account(addr: Address, node: SocketAddr) -> Option<Amount> {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
         Duration::from_secs(8),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
         } => Some(balance),
-        NodeRpcResponse::PocketInfo { found: false, .. } => None,
+        NodeRpcResponse::AccountInfo { found: false, .. } => None,
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -172,15 +172,15 @@ fn cash_links_on_a_real_daemon() {
         cli_init_wallet(&WalletFile::new(dir.join("alice.wallet")), [0x71; 32], node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let alice_seed = xcr_cli::cli_keys_seed(&[0x71; 32]);
-    // Carol has only a seed: no wallet file, no Pocket, nothing on chain.
+    // Carol has only a seed: no wallet file, no Account, nothing on chain.
     let carol_seed = [0x73; 32];
-    let carol = xcr_sdk::pocket_keypair(&carol_seed).address();
+    let carol = xcr_sdk::account_keypair(&carol_seed).address();
     let mallory_seed = [0x74; 32];
-    let mallory = xcr_sdk::pocket_keypair(&mallory_seed).address();
-    assert_eq!(pocket(carol, node), None);
+    let mallory = xcr_sdk::account_keypair(&mallory_seed).address();
+    assert_eq!(account(carol, node), None);
 
     // --- Alice makes a link for 3 XCR with a PIN, at the default derivation cost. ---
-    let before = pocket(alice, node).unwrap();
+    let before = account(alice, node).unwrap();
     let made = cash_link_create_with_seed(
         &alice_seed,
         xcr(3),
@@ -195,13 +195,13 @@ fn cash_links_on_a_real_daemon() {
     .unwrap();
     assert_eq!(made.total_cost, xcr(3).checked_add(two_fees).unwrap());
     assert_eq!(
-        pocket(alice, node).unwrap(),
+        account(alice, node).unwrap(),
         before.checked_sub(made.total_cost).unwrap()
     );
     assert!(made.url.starts_with("https://xcr-credits.com/claim#k="));
     assert!(made.text.starts_with("xcrcash1_"));
     // The one-time account does not exist until the link is claimed.
-    assert_eq!(pocket(made.record.recipient, node), None);
+    assert_eq!(account(made.record.recipient, node), None);
     assert_eq!(
         held_payment_status(&made.record, &alice, node),
         HeldStatus::Waiting
@@ -245,12 +245,12 @@ fn cash_links_on_a_real_daemon() {
             claim_id: observed.claim_id,
             actor: mallory,
             actor_pubkey: observed.actor_pubkey,
-            sig65: observed.sig65.clone(),
+            signature_bytes: observed.signature_bytes.clone(),
         },
         Duration::from_secs(8),
     ));
     assert!(copied.is_err(), "a copied claim was paid: {copied:?}");
-    let mut mallory_kp = xcr_sdk::pocket_keypair(&mallory_seed);
+    let mut mallory_kp = xcr_sdk::account_keypair(&mallory_seed);
     let own_sig = sign_self_contained(
         &mut mallory_kp,
         held_payment_claim_digest(&xcr_cli::cli_chain(), &link.claim_id, &mallory).as_bytes(),
@@ -261,13 +261,13 @@ fn cash_links_on_a_real_daemon() {
             claim_id: link.claim_id,
             actor: mallory,
             actor_pubkey: mallory_kp.public_key(),
-            sig65: own_sig,
+            signature_bytes: own_sig,
         },
         Duration::from_secs(8),
     ));
     assert!(own.is_err(), "a stranger's claim was paid: {own:?}");
-    assert_eq!(pocket(mallory, node), None);
-    assert_eq!(pocket(one_time, node), None);
+    assert_eq!(account(mallory, node), None);
+    assert_eq!(account(one_time, node), None);
     assert_eq!(
         held_payment_status(&made.record, &alice, node),
         HeldStatus::Waiting
@@ -275,14 +275,14 @@ fn cash_links_on_a_real_daemon() {
     // Alice cannot take it back early either.
     assert!(cash_link_take_back_with_seed(&alice_seed, &link.claim_id, node).is_err());
 
-    // --- Carol claims with the PIN: her Pocket is created holding exactly 3 XCR. ---
+    // --- Carol claims with the PIN: her Account is created holding exactly 3 XCR. ---
     let got = cash_link_claim_with_seed(&carol_seed, &link, Some(" 4821 "), node).unwrap();
     assert_eq!(got.amount, xcr(3));
     assert_eq!(got.destination, carol);
     assert_eq!(got.one_time_address, one_time);
-    assert_eq!(pocket(carol, node), Some(xcr(3)));
+    assert_eq!(account(carol, node), Some(xcr(3)));
     // The one-time account was emptied: the held amount went on as 3 XCR plus the sweep's fee.
-    assert_eq!(pocket(one_time, node), Some(Amount::ZERO));
+    assert_eq!(account(one_time, node), Some(Amount::ZERO));
     assert_eq!(
         held_payment_status(&made.record, &alice, node),
         HeldStatus::Claimed
@@ -297,7 +297,7 @@ fn cash_links_on_a_real_daemon() {
         cash_link_claim_with_seed(&carol_seed, &link, Some("4821"), node).unwrap(),
         got
     );
-    assert_eq!(pocket(carol, node), Some(xcr(3)));
+    assert_eq!(account(carol, node), Some(xcr(3)));
     assert_eq!(
         cash_link_claim_with_seed(&mallory_seed, &link, Some("4821"), node).unwrap_err(),
         CashLinkClaimError::AlreadyClaimed
@@ -306,7 +306,7 @@ fn cash_links_on_a_real_daemon() {
         cash_link_claim_with_seed(&mallory_seed, &link, Some("0000"), node).unwrap_err(),
         CashLinkClaimError::AlreadyClaimed
     );
-    assert_eq!(pocket(mallory, node), None);
+    assert_eq!(account(mallory, node), None);
     // The sweep can never be taken back by the one-time key, which Mallory can now derive.
     let sweep_reclaim = receipt_result(xcr_cli::cli_held_payment_claim_with_seed(
         one_time_seed.as_bytes(),
@@ -344,11 +344,11 @@ fn cash_links_on_a_real_daemon() {
     );
     let got = cash_link_claim_with_seed(&carol_seed, &open_link, None, node).unwrap();
     assert_eq!(got.amount, xcr(1));
-    assert_eq!(pocket(carol, node), Some(xcr(4)));
+    assert_eq!(account(carol, node), Some(xcr(4)));
 
     // --- A link nobody claims comes back to Alice by itself, but only after it expires. ---
     let expiry = now() + 3;
-    let before = pocket(alice, node).unwrap();
+    let before = account(alice, node).unwrap();
     let lost = cash_link_create_with_seed(
         &alice_seed,
         xcr(2),
@@ -385,7 +385,7 @@ fn cash_links_on_a_real_daemon() {
         std::thread::sleep(Duration::from_millis(250));
     }
     assert_eq!(
-        pocket(alice, node).unwrap(),
+        account(alice, node).unwrap(),
         before.checked_sub(fee).unwrap()
     );
     let reclaimed = held_payment_status(&lost.record, &alice, node);
@@ -408,7 +408,7 @@ fn cash_links_on_a_real_daemon() {
         .unwrap_err(),
         CashLinkClaimError::TakenBack
     );
-    assert_eq!(pocket(carol, node), Some(xcr(4)));
+    assert_eq!(account(carol, node), Some(xcr(4)));
 
     // --- A link whose payment this network never saw. ---
     let mut unknown = lost_link.clone();

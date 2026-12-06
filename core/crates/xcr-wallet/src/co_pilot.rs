@@ -80,7 +80,7 @@ use crate::cancellable::{
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::safe_send::{SafeSendError, SafeSendOutcome, cli_send_to_recipient_with_seed};
 use crate::transfers::{
-    cli_resolve_pocket_address, lookup_onchain_handle, send_bulletproof_payment_with_memo_inner,
+    cli_resolve_account_address, lookup_onchain_handle, send_bulletproof_payment_with_memo_inner,
 };
 use crate::wallet_file::{cli_network, cli_sidecar_path};
 
@@ -348,7 +348,8 @@ pub fn set_co_pilot(
             "You can't be your own co-pilot: name someone else you trust.",
         ));
     }
-    let name = xcr_sdk::family_pockets::clip_name(name, xcr_sdk::co_pilot::MAX_CO_PILOT_NAME_BYTES);
+    let name =
+        xcr_sdk::family_accounts::clip_name(name, xcr_sdk::co_pilot::MAX_CO_PILOT_NAME_BYTES);
     if name.is_empty() {
         return Err(refused("Give your co-pilot a name."));
     }
@@ -459,7 +460,7 @@ pub fn shield_route_with_window(
     let resolved = if is_private {
         None
     } else {
-        cli_resolve_pocket_address(text, node_addr).ok()
+        cli_resolve_account_address(text, node_addr).ok()
     };
     let to = ShieldTo {
         text: Some(text),
@@ -752,7 +753,7 @@ pub struct SyncReport {
 /// - **as an owner**: the co-pilot's requests to undo, each checked for the token only a reader
 ///   of this wallet's note has; and any note the co-pilot couldn't be sent earlier.
 ///
-/// Incoming private payments are collected into the pocket on the way, as `xcr-cli scan` does.
+/// Incoming private payments are collected into the account on the way, as `xcr-cli scan` does.
 /// `wallet_path`, when the wallet is a file, lets payments collected here show in its history
 /// and lets memos an earlier `scan` collected count too.
 pub fn sync(
@@ -942,7 +943,7 @@ pub fn add_ward(
     private_address: &str,
     node_addr: SocketAddr,
 ) -> io::Result<Address> {
-    let address = cli_resolve_pocket_address(who, node_addr)?;
+    let address = cli_resolve_account_address(who, node_addr)?;
     let private = if private_address.trim().is_empty() {
         who
     } else {
@@ -953,7 +954,7 @@ pub fn add_ward(
             "couldn't find the private address to send a request to undo to ({e}); give their address/private: address"
         ))
     })?;
-    if address == xcr_sdk::pocket_keypair(seed).address() {
+    if address == xcr_sdk::account_keypair(seed).address() {
         return Err(refused("You can't watch over your own wallet."));
     }
     update_book(path, seed, |b| b.add_ward(name, address, &stealth_uri))?.map_err(refused)?;

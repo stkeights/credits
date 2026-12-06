@@ -55,7 +55,7 @@ pub(crate) fn read_exact_or_torn(reader: &mut impl Read, mut dst: &mut [u8]) -> 
     Ok(true)
 }
 
-/// The error for a WAL frame whose MAC verifies but which this build cannot decode. Such a frame
+/// The error for a WAL frame whose checksum verifies but which this build cannot decode. Such a frame
 /// was written whole, so it is never treated as a torn tail.
 pub(crate) fn undecodable_wal_frame(wal_path: &Path, offset: u64, seq: u64, tag: u8) -> io::Error {
     let msg = if is_retired_wal_tag(tag) {
@@ -99,12 +99,12 @@ pub(crate) fn write_buffered_frame<W: Write>(
 
 /// Writing a record as a log frame.
 pub trait WalFrame {
-    /// Appends the record's WAL frame (sequence number, length, tag, payload, MAC) to `buf`.
+    /// Appends the record's WAL frame (sequence number, length, tag, payload, checksum) to `buf`.
     ///
     /// A frame is only ever written if this build can read it back: the payload must be within
     /// the size replay accepts and must decode to this same record. Otherwise nothing is
     /// appended and the error names the record. Without this check a record with, say, a text
-    /// longer than its field allows would be written with a valid MAC and then stop the node at
+    /// longer than its field allows would be written with a valid checksum and then stop the node at
     /// its next start as an intact record that does not decode, and a payload over the size
     /// limit would be taken for a torn tail and cut off together with everything after it.
     fn encode_frame_into(&self, seq: u64, buf: &mut Vec<u8>) -> io::Result<()>;
@@ -140,8 +140,8 @@ impl WalFrame for WalRecord {
         let payload_len = (buf.len() - payload_start) as u32; // <= MAX_WAL_PAYLOAD_LEN
         buf[frame_start + 8..frame_start + 12].copy_from_slice(&payload_len.to_le_bytes());
         buf[frame_start + 12] = tag;
-        let mac = record_mac_16(seq, tag, &buf[payload_start..]);
-        buf.extend_from_slice(&mac);
+        let checksum = record_checksum_16(seq, tag, &buf[payload_start..]);
+        buf.extend_from_slice(&checksum);
         Ok(())
     }
 }

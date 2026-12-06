@@ -58,19 +58,19 @@ struct PrebuiltTx {
     req: NodeRpcRequest,
 }
 
-/// A registration of `kp`'s own Pocket, signed by `kp` for this network.
-fn register_pocket_request(
+/// A registration of `kp`'s own Account, signed by `kp` for this network.
+fn register_account_request(
     kp: &mut Keypair,
     grant_from_miner: Amount,
     daily_limit: Amount,
 ) -> NodeRpcRequest {
-    let (address, public_key, signature) = xcr_sdk::sign_pocket_registration_with_key(
+    let (address, public_key, signature) = xcr_sdk::sign_account_registration_with_key(
         &xcr_wallet::cli_chain(),
         kp,
         daily_limit,
         grant_from_miner,
     );
-    NodeRpcRequest::RegisterPocket {
+    NodeRpcRequest::RegisterAccount {
         address,
         public_key,
         grant_from_miner,
@@ -94,12 +94,12 @@ fn build_signed_bp_tx_to_meta(
         &[master_seed, &nonce.to_le_bytes(), recipient_tag],
     )
     .0;
-    let (stealth_out, _kdf, memo_key) =
+    let (stealth_out, _stealth_tweak, memo_key) =
         derive_stealth_output_with_memo_key(recipient_meta, &eph_seed).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid stealth recipient")
         })?;
 
-    // From the per-output memo key, never from the published `kdf` (XCR-07).
+    // From the per-output memo key, never from the published `stealth_tweak` (XCR-07).
     let gamma = Scalar::hash_from_parts("XCR.CLI.BP_GAMMA.V2", &[&memo_key, &nonce.to_le_bytes()]);
     let bp_seed = domain_hash("XCR.CLI.BP_SEED.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
     let (v_commit, bp_proof) = BulletproofRange64::prove(amount, gamma, 64, &bp_seed)
@@ -152,17 +152,21 @@ fn build_signed_bp_tx(
     )
 }
 
-fn wait_for_pocket_across_nodes(address: Address, nodes: &[SocketAddr], timeout: Duration) -> bool {
+fn wait_for_account_across_nodes(
+    address: Address,
+    nodes: &[SocketAddr],
+    timeout: Duration,
+) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let mut all_found = true;
         for &node in nodes {
             match rpc_call(
                 node,
-                &NodeRpcRequest::GetPocket { address },
+                &NodeRpcRequest::GetAccount { address },
                 Duration::from_millis(1_500),
             ) {
-                Ok(NodeRpcResponse::PocketInfo { found: true, .. }) => {}
+                Ok(NodeRpcResponse::AccountInfo { found: true, .. }) => {}
                 _ => {
                     all_found = false;
                     break;
@@ -203,20 +207,20 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     // Attack 1: Simultaneous Cross-Ocean Double-Spend Equivocation Race
     // -------------------------------------------------------------------------
     let ds_master = domain_hash("XCR.AUDIT.DS_MASTER.V1", &[&run_nonce.to_le_bytes()]).0;
-    let mut kp_a = xcr_sdk::pocket_keypair(&ds_master);
-    let mut kp_b = xcr_sdk::pocket_keypair(&ds_master);
+    let mut kp_a = xcr_sdk::account_keypair(&ds_master);
+    let mut kp_b = xcr_sdk::account_keypair(&ds_master);
     let ds_addr = kp_a.address();
 
     rpc_call(
         primary,
-        &register_pocket_request(
+        &register_account_request(
             &mut kp_a,
             Amount::from_credits(20).unwrap(),
             Amount::from_credits(25).unwrap(),
         ),
         BENCH_RPC_TIMEOUT,
     )?;
-    let _ = wait_for_pocket_across_nodes(ds_addr, nodes, Duration::from_secs(4));
+    let _ = wait_for_account_across_nodes(ds_addr, nodes, Duration::from_secs(4));
 
     let spend_amt = Amount::from_credits(5).unwrap();
     let fee = Amount::from_bits(500);
@@ -265,14 +269,14 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     let mut max_observed_nonce = 0u64;
     let mut min_observed_balance = Amount::from_credits(20).unwrap();
     for &node in nodes {
-        if let Ok(NodeRpcResponse::PocketInfo {
+        if let Ok(NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             nonce,
             ..
         }) = rpc_call(
             node,
-            &NodeRpcRequest::GetPocket { address: ds_addr },
+            &NodeRpcRequest::GetAccount { address: ds_addr },
             BENCH_RPC_TIMEOUT,
         ) {
             max_observed_nonce = max_observed_nonce.max(nonce);
@@ -301,18 +305,18 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     // Attack 2: Tampered 672-Byte Bulletproof Bit-Flip
     // -------------------------------------------------------------------------
     let bp_master = domain_hash("XCR.AUDIT.BP_TAMPER.V1", &[&run_nonce.to_le_bytes()]).0;
-    let mut kp_tamper = xcr_sdk::pocket_keypair(&bp_master);
+    let mut kp_tamper = xcr_sdk::account_keypair(&bp_master);
     let tamper_addr = kp_tamper.address();
     rpc_call(
         primary,
-        &register_pocket_request(
+        &register_account_request(
             &mut kp_tamper,
             Amount::from_credits(20).unwrap(),
             Amount::from_credits(25).unwrap(),
         ),
         BENCH_RPC_TIMEOUT,
     )?;
-    let _ = wait_for_pocket_across_nodes(tamper_addr, nodes, Duration::from_secs(4));
+    let _ = wait_for_account_across_nodes(tamper_addr, nodes, Duration::from_secs(4));
 
     let mut tampered_req = build_signed_bp_tx(
         &mut kp_tamper,
@@ -352,18 +356,18 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     // Attack 3: Inflated / Mismatched Pedersen Commitment (999,999 XCR vs 1 XCR)
     // -------------------------------------------------------------------------
     let inf_master = domain_hash("XCR.AUDIT.BP_INFLATE.V1", &[&run_nonce.to_le_bytes()]).0;
-    let mut kp_inflate = xcr_sdk::pocket_keypair(&inf_master);
+    let mut kp_inflate = xcr_sdk::account_keypair(&inf_master);
     let inf_addr = kp_inflate.address();
     rpc_call(
         primary,
-        &register_pocket_request(
+        &register_account_request(
             &mut kp_inflate,
             Amount::from_credits(20).unwrap(),
             Amount::from_credits(25).unwrap(),
         ),
         BENCH_RPC_TIMEOUT,
     )?;
-    let _ = wait_for_pocket_across_nodes(inf_addr, nodes, Duration::from_secs(4));
+    let _ = wait_for_account_across_nodes(inf_addr, nodes, Duration::from_secs(4));
 
     let mut mismatch_req = build_signed_bp_tx(
         &mut kp_inflate,
@@ -417,10 +421,10 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         )
     };
     let ovf_master = domain_hash("XCR.AUDIT.OVERFLOW.V1", &[&run_nonce.to_le_bytes()]).0;
-    let mut ovf_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, ovf_master);
+    let mut ovf_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, ovf_master);
     let ovf_resp = rpc_call(
         primary,
-        &register_pocket_request(
+        &register_account_request(
             &mut ovf_kp,
             Amount::from_bits(u64::MAX / 2),
             Amount::from_bits(u64::MAX / 2),
@@ -429,7 +433,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     )?;
     let max_testnet_grant = Amount::from_credits(25).unwrap();
     let (grant_clamped, clamped_bal) = match ovf_resp {
-        NodeRpcResponse::PocketInfo { balance, .. } => {
+        NodeRpcResponse::AccountInfo { balance, .. } => {
             (balance.bits() <= max_testnet_grant.bits(), balance)
         }
         _ => (false, Amount::ZERO),
@@ -481,18 +485,18 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
 
     // Prove immediate post-flood liveness with a clean valid 672B Bulletproof payment:
     let live_master = domain_hash("XCR.AUDIT.POST_FUZZ_LIVE.V1", &[&run_nonce.to_le_bytes()]).0;
-    let mut kp_live = xcr_sdk::pocket_keypair(&live_master);
+    let mut kp_live = xcr_sdk::account_keypair(&live_master);
     let live_addr = kp_live.address();
     rpc_call(
         primary,
-        &register_pocket_request(
+        &register_account_request(
             &mut kp_live,
             Amount::from_credits(20).unwrap(),
             Amount::from_credits(25).unwrap(),
         ),
         BENCH_RPC_TIMEOUT,
     )?;
-    let _ = wait_for_pocket_across_nodes(live_addr, nodes, Duration::from_secs(4));
+    let _ = wait_for_account_across_nodes(live_addr, nodes, Duration::from_secs(4));
 
     let valid_req = build_signed_bp_tx(
         &mut kp_live,
@@ -569,23 +573,23 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
             &[&run_id.to_le_bytes(), &(w as u64).to_le_bytes()],
         )
         .0;
-        let mut kp = xcr_sdk::pocket_keypair(&master);
+        let mut kp = xcr_sdk::account_keypair(&master);
         let addr = kp.address();
         let target = nodes[w % nodes.len()];
         rpc_call(
             target,
-            &register_pocket_request(
+            &register_account_request(
                 &mut kp,
                 Amount::from_credits(25).unwrap(),
                 Amount::from_credits(25).unwrap(),
             ),
             BENCH_RPC_TIMEOUT,
         )?;
-        wallet_seeds.push((master, xcr_sdk::pocket_secret(&master), addr));
+        wallet_seeds.push((master, xcr_sdk::account_secret(&master), addr));
     }
 
     for &(_, _, addr) in &wallet_seeds {
-        let _ = wait_for_pocket_across_nodes(addr, nodes, Duration::from_secs(5));
+        let _ = wait_for_account_across_nodes(addr, nodes, Duration::from_secs(5));
     }
 
     // 2. Phase 1 — Parallel multi-core 672B Bulletproof pre-signing in RAM across all CPU cores:
@@ -633,7 +637,7 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
                             *slot = Some((
                                 w,
                                 // The same hybrid key the wallet registered with.
-                                xcr_sdk::pocket_keypair(&master),
+                                xcr_sdk::account_keypair(&master),
                             ));
                             &mut slot.as_mut().unwrap().1
                         }

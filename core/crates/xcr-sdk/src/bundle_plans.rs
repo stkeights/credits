@@ -375,7 +375,7 @@ pub fn draft_step(
         }
         let ok = matches!(
             crate::parse_recipient(to).map(|p| p.recipient),
-            Ok(crate::Recipient::Pocket(_) | crate::Recipient::Handle(_))
+            Ok(crate::Recipient::Account(_) | crate::Recipient::Handle(_))
         );
         if !ok {
             return Err(String::from("Use an @handle or address: address"));

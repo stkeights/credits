@@ -138,17 +138,17 @@ fn now() -> u64 {
 fn balance(addr: Address, node: SocketAddr) -> Amount {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
         Duration::from_secs(8),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
         } => balance,
-        NodeRpcResponse::PocketInfo { found: false, .. } => Amount::ZERO,
+        NodeRpcResponse::AccountInfo { found: false, .. } => Amount::ZERO,
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -221,7 +221,7 @@ impl Device {
     }
 
     fn address(&self) -> Address {
-        xcr_sdk::pocket_keypair(&self.seed()).address()
+        xcr_sdk::account_keypair(&self.seed()).address()
     }
 
     fn private_address(&self) -> String {
@@ -270,12 +270,16 @@ impl Owner {
             decoy_seed: cli_keys_seed(&decoy),
         };
         for seed in [&owner.real_seed, &owner.decoy_seed] {
-            let kp = xcr_sdk::pocket_keypair(seed);
-            let (address, public_key, signature) =
-                xcr_sdk::sign_pocket_registration(&xcr_wallet::cli_chain(), seed, xcr(25), xcr(20));
+            let kp = xcr_sdk::account_keypair(seed);
+            let (address, public_key, signature) = xcr_sdk::sign_account_registration(
+                &xcr_wallet::cli_chain(),
+                seed,
+                xcr(25),
+                xcr(20),
+            );
             rpc_call(
                 node,
-                &NodeRpcRequest::RegisterPocket {
+                &NodeRpcRequest::RegisterAccount {
                     address,
                     public_key,
                     grant_from_miner: xcr(20),
@@ -291,7 +295,7 @@ impl Owner {
     }
 
     fn decoy_address(&self) -> Address {
-        xcr_sdk::pocket_keypair(&self.decoy_seed).address()
+        xcr_sdk::account_keypair(&self.decoy_seed).address()
     }
 
     fn try_as(&self, password: &str, args: &[&str]) -> (bool, String, String) {
@@ -436,7 +440,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     );
     assert_eq!(sam.kit_bytes().len(), SOS_KIT_FILE_LEN);
 
-    let real_address = xcr_sdk::pocket_keypair(&sam.real_seed).address();
+    let real_address = xcr_sdk::account_keypair(&sam.real_seed).address();
     // The decoy's vault has been used before: one withdrawal was queued and cancelled in calm
     // times, so number 1 is gone and appears in no list.
     for step in [
@@ -1011,7 +1015,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     assert!(ana.cli(&["sos-watch"]).contains("No SOS."));
     assert_eq!(alerts(), known + 1);
 
-    // Forced again, with the co-pilot in place: the notes and the SOS leave the same pocket in
+    // Forced again, with the co-pilot in place: the notes and the SOS leave the same account in
     // the same run. The guardians hear of it once, and the co-pilot gets its notes (one may
     // have had to wait for the next look).
     let out = sam.duress(&[

@@ -42,7 +42,7 @@
 //!   debt. The commitments are the leaves of a Merkle sum tree: each node hashes its children
 //!   and adds their commitments, so the root commits to the total owed without revealing it.
 //!   A leaf names its customer only by a salted tag, so it says nothing about who they are.
-//! - **What it holds.** A list of public pockets, each with an ownership proof (`xcrown1_`)
+//! - **What it holds.** A list of public accounts, each with an ownership proof (`xcrown1_`)
 //!   signed over a challenge that names this report's liability root and asset total, so a
 //!   proof can't be lifted from another report. Their balances are on chain for anyone to read.
 //!
@@ -51,7 +51,7 @@
 //! that opens their own leaf, so they can check their balance was counted as it should be.
 //!
 //! Anyone can run [`verify_reserves`]; a customer also runs [`check_entry`]. Neither needs
-//! anything from the shop beyond the report, plus a node to read the pockets' balances.
+//! anything from the shop beyond the report, plus a node to read the accounts' balances.
 
 use std::fmt;
 use xcr_types::ChainDomain;
@@ -61,7 +61,7 @@ use xcr_types::{Address, Amount, Hash32};
 use xcr_zk::{BulletproofRange64, PedersenCommitment};
 
 use crate::hex::{hex_decode, hex_encode};
-use crate::ownership::{prove_pocket_ownership, verify_ownership};
+use crate::ownership::{prove_account_ownership, verify_ownership};
 
 /// Text form of a report.
 pub const RESERVES_REPORT_PREFIX: &str = "xcrreserves1_";
@@ -69,7 +69,7 @@ pub const RESERVES_REPORT_PREFIX: &str = "xcrreserves1_";
 pub const RESERVES_ENTRY_PREFIX: &str = "xcrreserve1_";
 /// Most customers (leaves) a report may list.
 pub const MAX_RESERVES_LEAVES: usize = 200_000;
-/// Most pockets a report may count as assets.
+/// Most accounts a report may count as assets.
 pub const MAX_RESERVES_ADDRESSES: usize = 64;
 /// Longest report label (the shop's name).
 pub const MAX_RESERVES_LABEL_BYTES: usize = 64;
@@ -92,15 +92,15 @@ pub enum ReservesError {
     Short { assets: Amount, liabilities: Amount },
     /// A customer's balance proof doesn't check out.
     BadLiabilityProof(usize),
-    /// A pocket's ownership proof doesn't check out.
+    /// An account's ownership proof doesn't check out.
     BadOwnershipProof(Address),
-    /// A pocket now holds less than the report counted for it.
+    /// An account now holds less than the report counted for it.
     BalanceMoved {
         address: Address,
         counted: Amount,
         now: Amount,
     },
-    /// The balance of a pocket couldn't be read.
+    /// The balance of an account couldn't be read.
     Lookup(String),
     /// The proof that assets cover liabilities doesn't check out.
     BadSurplusProof,
@@ -208,7 +208,7 @@ impl LiabilityLeaf {
     }
 }
 
-/// A pocket counted as assets.
+/// An account counted as assets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetClaim {
     pub address: Address,
@@ -236,7 +236,7 @@ pub struct ReservesSummary {
     pub as_of_unix: u64,
     /// Leaves in the report: customers plus any padding the shop added to hide the count.
     pub entries: usize,
-    /// What the pockets held when the report was made.
+    /// What the accounts held when the report was made.
     pub asset_total: Amount,
     /// What they hold now, as the node reported.
     pub asset_total_now: Amount,
@@ -256,7 +256,7 @@ pub struct ReservesEntry {
     pub blinding: Scalar,
 }
 
-/// The liability half of a report, before the pockets sign it.
+/// The liability half of a report, before the accounts sign it.
 #[derive(Clone, Debug)]
 pub struct LiabilitySet {
     pub label: String,
@@ -446,7 +446,7 @@ pub fn commit_liabilities(
     })
 }
 
-/// Root of the Merkle sum tree over `leaves`: the hash the pockets sign, and the commitment to
+/// Root of the Merkle sum tree over `leaves`: the hash the accounts sign, and the commitment to
 /// the total owed. `None` if a commitment isn't the canonical encoding of a prime-order-subgroup
 /// point (XCR-20: a torsion pair `C1 + T`, `C2 - T` would otherwise cancel in the sum).
 pub fn liabilities_root(leaves: &[LiabilityLeaf]) -> Option<(Hash32, EdwardsPoint)> {
@@ -491,7 +491,7 @@ pub fn liabilities_root(leaves: &[LiabilityLeaf]) -> Option<(Hash32, EdwardsPoin
 }
 
 impl ReservesReport {
-    /// The text each pocket signs. It names the report, its liability root and the asset total,
+    /// The text each account signs. It names the report, its liability root and the asset total,
     /// so an ownership proof only ever vouches for this one report.
     pub fn challenge(label: &str, as_of_unix: u64, root: &Hash32, asset_total: Amount) -> String {
         format!(
@@ -504,8 +504,8 @@ impl ReservesReport {
     }
 
     /// Signs the asset side with each wallet seed and proves the surplus. `wallets` pairs a
-    /// seed with its pocket's current balance. Fails with [`ReservesError::Short`] when the
-    /// pockets hold less than customers are owed.
+    /// seed with its account's current balance. Fails with [`ReservesError::Short`] when the
+    /// accounts hold less than customers are owed.
     pub fn build(
         chain: &ChainDomain,
         set: &LiabilitySet,
@@ -533,13 +533,13 @@ impl ReservesReport {
         let challenge = Self::challenge(&set.label, set.as_of_unix, &root, asset_total);
         let mut assets = Vec::with_capacity(wallets.len());
         for (seed, balance) in wallets {
-            let address = crate::wallet_keys::pocket_keypair(seed).address();
+            let address = crate::wallet_keys::account_keypair(seed).address();
             if assets.iter().any(|a: &AssetClaim| a.address == address) {
                 return Err(ReservesError::Invalid(
                     "The same pocket is listed twice.".into(),
                 ));
             }
-            let ownership_proof = prove_pocket_ownership(chain, seed, &challenge)
+            let ownership_proof = prove_account_ownership(chain, seed, &challenge)
                 .map_err(|e| ReservesError::Invalid(e.to_string()))?;
             assets.push(AssetClaim {
                 address,
@@ -654,8 +654,8 @@ impl ReservesReport {
 }
 
 /// Checks a whole report: every customer balance is a valid non-negative amount, the tree adds
-/// up, each pocket's owner signed this report, each pocket still holds at least what was
-/// counted (read through `balance_now`), and the pockets cover the hidden total owed.
+/// up, each account's owner signed this report, each account still holds at least what was
+/// counted (read through `balance_now`), and the accounts cover the hidden total owed.
 pub fn verify_reserves(
     chain: &ChainDomain,
     report: &ReservesReport,
@@ -701,8 +701,8 @@ pub fn verify_reserves(
     }
     let (root, liabilities) = liabilities_root(&report.leaves).ok_or(ReservesError::Malformed)?;
 
-    // Each pocket counts once. Every ownership proof in a report signs the same challenge, so
-    // without this a pocket listed ten times with one proof would count ten times.
+    // Each account counts once. Every ownership proof in a report signs the same challenge, so
+    // without this an account listed ten times with one proof would count ten times.
     let mut distinct = std::collections::BTreeSet::new();
     for a in &report.assets {
         if !distinct.insert(a.address) {
@@ -712,7 +712,7 @@ pub fn verify_reserves(
         }
     }
 
-    // The pockets: owned, signed for this report, and still funded.
+    // The accounts: owned, signed for this report, and still funded.
     let asset_total = report.asset_total().ok_or(ReservesError::Malformed)?;
     let challenge = ReservesReport::challenge(&report.label, report.as_of_unix, &root, asset_total);
     let mut addresses = Vec::with_capacity(report.assets.len());
@@ -992,11 +992,11 @@ mod tests {
         );
     }
 
-    /// XCR-19: a shop holding 50 lists that pocket twice, signs the doubled total with the
-    /// pocket's own key, and proves a surplus against it. Every signature and proof is genuine;
+    /// XCR-19: a shop holding 50 lists that account twice, signs the doubled total with the
+    /// account's own key, and proves a surplus against it. Every signature and proof is genuine;
     /// only the duplicate check stands between it and a report claiming 100.
     #[test]
-    fn a_pocket_cannot_be_counted_twice() {
+    fn an_account_cannot_be_counted_twice() {
         let owed = vec![Liability {
             customer_id: "alice@example".into(),
             balance: xcr(90),
@@ -1006,9 +1006,9 @@ mod tests {
         let claimed_total = xcr(100);
         let challenge = ReservesReport::challenge(&set.label, set.as_of_unix, &root, claimed_total);
         let claim = AssetClaim {
-            address: crate::wallet_keys::pocket_keypair(&HOT).address(),
+            address: crate::wallet_keys::account_keypair(&HOT).address(),
             balance: xcr(50),
-            ownership_proof: prove_pocket_ownership(&crate::TEST_CHAIN, &HOT, &challenge).unwrap(),
+            ownership_proof: prove_account_ownership(&crate::TEST_CHAIN, &HOT, &challenge).unwrap(),
         };
         let surplus = claimed_total.checked_sub(set.total).unwrap();
         let (_, surplus_proof) =
@@ -1048,14 +1048,14 @@ mod tests {
     fn tampering_and_moved_funds_are_caught() {
         let (r, set) = report(0, xcr(50), xcr(20));
 
-        // Overstating a pocket's balance breaks its signature over the challenge.
+        // Overstating an account's balance breaks its signature over the challenge.
         let mut inflated = r.clone();
         inflated.assets[0].balance = xcr(500);
         let err =
             verify_reserves(&crate::TEST_CHAIN, &inflated, &mut chain(&inflated)).unwrap_err();
         assert!(matches!(err, ReservesError::BadOwnershipProof(_)), "{err}");
 
-        // Dropping a customer changes the root the pockets signed.
+        // Dropping a customer changes the root the accounts signed.
         let mut dropped = r.clone();
         dropped.leaves.pop();
         let err = verify_reserves(&crate::TEST_CHAIN, &dropped, &mut chain(&r)).unwrap_err();

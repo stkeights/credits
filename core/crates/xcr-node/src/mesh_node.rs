@@ -38,7 +38,7 @@
 //! and auto-generated spendable **`node.wallet`** (`XCRSEED1`), discovers peers via Kademlia XOR DHT
 //! and STUN reflection + UDP hole-punching, encrypts all mesh traffic with quadruple-DH Noise
 //! `SessionCipher`s, continuously mines & seals PoNC epochs (`Epoch 0 -> 1 -> 2 -> ...`) with
-//! automatic solo-miner `Pocket` payouts and `70/15/15` `SecurityEndurancePool` smoothing, settles
+//! automatic solo-miner `Account` payouts and `70/15/15` `SecurityEndurancePool` smoothing, settles
 //! 1-RTT `FastTransfer` Bulletproof payments, and syncs arbitrarily large ledgers in **`<1,200-byte`
 //! MTU-safe WAN chunks**.
 //!
@@ -90,9 +90,9 @@ use xcr_ponc::{
     ComputeShare, EpochShareDag, MIN_ZK_ZERO_BITS, PoncVmConfig, WorkProof,
     canonical_cpu_share_weight_at_q8, execute_ponc_vm, share_worker, zk_fold_context_hash,
 };
-use xcr_storage::{PersistentLedger, StoredPocket, WalRecord};
+use xcr_storage::{PersistentLedger, StoredAccount, WalRecord};
 #[cfg(test)]
-use xcr_types::PocketState;
+use xcr_types::AccountState;
 use xcr_types::{
     AccountError, Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool,
     Transaction, TransactionKind,
@@ -127,6 +127,7 @@ mod peers;
 mod ponc_miner;
 mod pool_spend_handlers;
 mod pool_spends;
+mod private_relay;
 mod rate_limits;
 mod seal_agreement;
 mod seal_apply;
@@ -139,7 +140,7 @@ mod stealth_store;
 mod vote;
 
 pub(crate) use xcr_node_ledger::{
-    STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES, StealthAnnouncement, append_stealth_announcement,
+    STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES, StealthAnnouncement,
 };
 mod sync_handlers;
 mod tick;
@@ -201,12 +202,15 @@ struct NodeState {
     commit_tracker: CommitTracker,
     committee: Option<QuorumCommittee>,
     committee_history: VecDeque<QuorumCommittee>,
+    consensus_clock: xcr_consensus::consensus_clock::ConsensusClock,
     dht: KademliaRoutingTable,
+    dial_failures: BTreeMap<SocketAddr, (u32, Instant)>,
     endpoint: UdpQuicEndpoint,
     endurance_pool: SecurityEndurancePool,
     epoch_start_tx_count: usize,
     epoch_started_at: Instant,
     epoch_state_writer: EpochStateWriter,
+    fee_rooms: xcr_types::LaneFeeMarket,
     failed_sync_peers: BTreeMap<SocketAddr, Instant>,
     genesis_headers_file: PathBuf,
     /// The proof this node unlocked `Epoch 0` with, in its shortest form, kept to hand to peers
@@ -224,6 +228,8 @@ struct NodeState {
     identity: PeerIdentity,
     in_flight_client_txs: BTreeSet<Hash32>,
     in_flight_peer_votes: BTreeMap<Hash32, Vec<(SocketAddr, u64)>>,
+    in_flight_pool_spends: BTreeMap<Hash32, PendingPoolVerify>,
+    in_flight_sender_nonces: BTreeSet<(Address, u64)>,
     /// Handshakes other nodes started with us that haven't proven an identity yet. A peer gets
     /// a session only once its handshake has (`xcr_net_link::handshake`).
     inbound_handshakes: InboundHandshakes,
@@ -241,12 +247,14 @@ struct NodeState {
     rehandshake_at: BTreeMap<SocketAddr, Instant>,
     lan_beacon: Option<LanRendezvousBeacon>,
     last_anti_entropy: Instant,
+    last_epoch_difficulty_q8: Option<u32>,
     last_maintenance: Instant,
     last_peer_gossip: Instant,
     last_peer_sweep: Instant,
     last_seal_shares: Vec<(ComputeShare, PublicKey, PublicKey)>,
     /// When `check_peer_versions` last warned that an upgrade is needed.
     last_upgrade_warning: Option<Instant>,
+    last_stealth_flush: Instant,
     last_wal_flush: Instant,
     ledger: PersistentLedger,
     local_address: Address,
@@ -262,8 +270,13 @@ struct NodeState {
     pending_votes: BTreeMap<u64, PendingQuorumRequest>,
     /// Pool spends this node collects committee votes for (`pool_spend_handlers.rs`).
     pending_pool_votes: BTreeMap<u64, PendingPoolSpend>,
+    pending_stealth_gossip: VecDeque<(Address, StealthAnnouncement, Vec<u8>, Instant)>,
+    pool_bad_proof_sources: BTreeMap<std::net::IpAddr, Instant>,
     /// Pool spends, their certificates, this member's votes and seals' lists (`pool_spends.rs`).
     pool_book: PoolSpendBook,
+    /// Single-hop outbound peer forwarding with `350 ms` fallback broadcast (`private_relay.rs`).
+    private_relay: private_relay::PrivateRelay,
+    reserved_seal_accounts: Option<BTreeSet<Address>>,
     /// The protocol rules this release defines for the network, looked up by epoch.
     rules: RuleSchedule,
     saved_epoch_state: Option<EpochStateSnapshot>,
@@ -284,8 +297,12 @@ struct NodeState {
     share_dag: EpochShareDag,
     share_meta: BTreeMap<Address, (PublicKey, PublicKey)>,
     standby_locked: bool,
+    stark_pool: PoolStarkVerifierPool,
     stealth_announcements: BTreeMap<Address, StealthAnnouncement>,
+    stealth_dir_order: VecDeque<Hash32>,
     stealth_directory: BTreeMap<Hash32, Vec<u8>>,
+    stealth_disk_dirty: bool,
+    stealth_extra_candidates: StealthExtraCandidates,
     stealth_id_requests: BTreeMap<Hash32, Instant>,
     stealth_memos: BTreeMap<Address, Vec<u8>>,
     swap_offers: BTreeMap<Hash32, (u64, Vec<u8>)>,
@@ -306,6 +323,70 @@ struct NodeState {
     vote_queue: Vec<QueuedVote>,
     vote_queue_since: Option<Instant>,
     wan_sync: InFlightWanSync,
+}
+
+/// Effective `legacy_supply_floor_bps` passed to `charge_split`: when `rules.supply_line` is enabled,
+/// fees never burn at charge time (leaving 100% of fees for the epoch seal to split).
+pub(super) const fn effective_legacy_floor_bps(rules: &ProtocolRules) -> u16 {
+    if rules.supply_line && rules.legacy_supply_floor_bps == 0 {
+        1
+    } else {
+        rules.legacy_supply_floor_bps
+    }
+}
+
+impl NodeState {
+    pub(super) fn fast_pay_min_fee_bits(&self) -> u64 {
+        let r = self.rules.rules_at(self.active_epoch);
+        if r.elastic_fee_rooms {
+            self.fee_rooms.fast_pay.base_fee().bits()
+        } else {
+            r.min_base_fee_bits
+        }
+    }
+
+    pub(super) fn contract_min_fee_bits(&self) -> u64 {
+        let r = self.rules.rules_at(self.active_epoch);
+        if r.elastic_fee_rooms {
+            self.fee_rooms.contract_seal.base_fee().bits()
+        } else {
+            r.min_base_fee_bits
+        }
+    }
+
+    pub(super) fn pool_room_min_fee_bits(&self) -> u64 {
+        let r = self.rules.rules_at(self.active_epoch);
+        if r.elastic_fee_rooms {
+            self.fee_rooms.shielded_pool.base_fee().bits()
+        } else {
+            r.min_base_fee_bits
+        }
+    }
+
+    /// Local proposed `seal_time_unix` kept strictly monotonic above `consensus_clock.current_mtp_unix`
+    /// (`>= current_mtp_unix + 1`, `SR-21`) and within the active `seal_time_cap` window.
+    pub(super) fn next_proposed_seal_time(&self) -> u64 {
+        let now = current_unix_secs();
+        let effective_now = if self.consensus_clock.current_mtp_unix > 0 {
+            let mtp_floor = self.consensus_clock.current_mtp_unix.saturating_add(1);
+            if self.cfg.epoch_interval >= Duration::from_secs(1)
+                || mtp_floor
+                    <= now.saturating_add(xcr_net_operator::seal::SEAL_TIME_MAX_AHEAD_SECS / 2)
+            {
+                now.max(mtp_floor)
+            } else {
+                now.max(self.consensus_clock.current_mtp_unix)
+            }
+        } else {
+            now
+        };
+        xcr_net_operator::seal::proposed_seal_time(
+            effective_now,
+            self.seal.last_seal_time_unix,
+            self.seal_time_cap_epoch()
+                .map(seal_agreement::epoch_interval_ms),
+        )
+    }
 }
 
 /// Whether the event loop keeps going after a step.

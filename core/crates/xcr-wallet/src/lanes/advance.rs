@@ -54,7 +54,7 @@ pub fn cli_lane_advance(
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, tx_id, sig65) =
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
         sign_lane_advance(&crate::cli_chain(), &seed, lane_id, new_seq, fee)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     rpc_call(
@@ -66,7 +66,7 @@ pub fn cli_lane_advance(
             lane_id,
             new_seq,
             fee,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

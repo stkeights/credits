@@ -559,7 +559,8 @@ dependencies = [
 
 [[package]]
 name = "xcr-crypto"
-version = "0.5.5"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?tag=immutable-0.5.7#4c86034fe9f63781e54f038e3a1c746420e1b112"
 dependencies = [
  "xcr-os-rng",
  "xcr-types",
@@ -585,11 +586,13 @@ dependencies = [
 
 [[package]]
 name = "xcr-os-rng"
-version = "0.5.5"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?tag=immutable-0.5.7#4c86034fe9f63781e54f038e3a1c746420e1b112"
 
 [[package]]
 name = "xcr-types"
-version = "0.5.5"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?tag=immutable-0.5.7#4c86034fe9f63781e54f038e3a1c746420e1b112"
 
 [[package]]
 name = "zeroize"

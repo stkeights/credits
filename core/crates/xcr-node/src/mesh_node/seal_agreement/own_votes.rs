@@ -53,27 +53,31 @@ impl NodeState {
             Some(_) => None,
             None => {
                 let shares = select_seal_shares(&self.share_dag, &self.share_meta);
-                let Ok(verified) = verify_seal_shares(
+                // The clock, kept strictly monotonic above `consensus_clock.current_mtp_unix`
+                // (`SR-21`) and within the floor and cap from the last seal (§4.2.4): after a halt
+                // the seal is dated at the cap and consensus time catches up seal by seal.
+                let time_unix = self.next_proposed_seal_time();
+                let max_silence = consensus_silence_intervals(
+                    self.seal.last_seal_time_unix,
+                    time_unix,
+                    self.cfg.epoch_interval.as_secs().max(1),
+                    round,
+                );
+                let Ok(verified) = verify_seal_shares_with_decay(
                     &self.rules,
                     epoch,
                     &self.active_epoch_seed,
                     &self.last_seal_shares,
                     &shares,
+                    max_silence,
                 ) else {
                     return Vec::new();
                 };
                 if verified.voting_author_count() == 0 {
                     return Vec::new();
                 }
-                // The clock, kept within the floor and cap from the last seal (§4.2.4): after a
-                // halt the seal is dated at the cap and consensus time catches up seal by seal.
-                let time_unix = xcr_net_operator::seal::proposed_seal_time(
-                    current_unix_secs(),
-                    self.seal.last_seal_time_unix,
-                    self.seal_time_cap_epoch().map(epoch_interval_ms),
-                );
                 let settled_fees = Amount::from_bits(self.unsettled_fee_bits.max(0) as u64);
-                let (ops, mut reserves) = self.choose_seal_ops();
+                let (ops, mut reserves) = self.choose_seal_ops_at(time_unix);
                 // Every pool spend this node holds for the epoch, its own votes first
                 // (`docs/CONSENSUS_PONC.md` §4.3.1). Proposing is voting: from now on it votes
                 // for no more pool spends of this epoch.
@@ -81,12 +85,14 @@ impl NodeState {
                     if self.pool_book.begin_seal(epoch).is_err() {
                         return Vec::new();
                     }
-                    let list = self.pool_book.build_list(
-                        &self.chain,
-                        epoch,
-                        &self.ledger,
-                        self.rules.rules_at(epoch).min_base_fee_bits,
-                    );
+                    let min_pool_fee = if self.rules.rules_at(epoch).elastic_fee_rooms {
+                        1
+                    } else {
+                        self.rules.rules_at(epoch).min_base_fee_bits
+                    };
+                    let list =
+                        self.pool_book
+                            .build_list(&self.chain, epoch, &self.ledger, min_pool_fee);
                     reserves.pool = list.reference();
                     if !list.is_empty() {
                         broadcast_encrypted(
@@ -143,7 +149,7 @@ impl NodeState {
             signature,
         };
         // Proposing a seal is voting for it: the same promise not to vote for payments from
-        // the Pockets it reserves comes first.
+        // the Accounts it reserves comes first.
         let reserves = match &fresh {
             Some((_, _, reserves, ..)) => Some(reserves.clone()),
             None => self
@@ -199,17 +205,22 @@ impl NodeState {
     }
 
     /// Binds this validator to a seal it is about to accept as valid, and so may vote for
-    /// (`payment_guards`). Refuses if it has voted for a payment from a Pocket the seal
+    /// (`payment_guards`). Refuses if it has voted for a payment from an Account the seal
     /// reserves and has not seen that payment applied: the payment may already be final, and
     /// the seal's operations would run ahead of it. Otherwise records, on disk, that it will
-    /// vote for no payment from those Pockets until the epoch is sealed. Returns whether the
+    /// vote for no payment from those Accounts until the epoch is sealed. Returns whether the
     /// validator may accept the seal.
     pub(super) fn bind_to_seal(&mut self, reserves: &SealReserves) -> bool {
-        if let Some((pocket, number)) = self.reserve_blocked_by_payment(reserves) {
-            self.adopt_unfinished_payment(pocket, number);
+        if let Some((account, number)) = self.reserve_blocked_by_payment(reserves) {
+            self.adopt_unfinished_payment(account, number);
             return false;
         }
-        match self.freeze_reserved_pockets(reserves.pockets.iter().map(|(pocket, _)| *pocket)) {
+        match self.freeze_reserved_accounts(
+            reserves
+                .account_nonce_pins
+                .iter()
+                .map(|(account, _)| *account),
+        ) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!(
@@ -309,7 +320,7 @@ impl NodeState {
             }
             return Ok(());
         };
-        // The seal's operations run only on the Pockets and stealth outputs it reserves, as
+        // The seal's operations run only on the Accounts and stealth outputs it reserves, as
         // they stood when the committee voted: wait for payments this node has yet to apply.
         let mut held_back = self.request_missing_ops(&body.ops, from);
         // And every pool spend it lists, and the list itself.
@@ -332,7 +343,7 @@ impl NodeState {
         }
         if !held_back {
             let check = check_reserves(&body.reserves, &self.ledger);
-            if let Some(pocket) = check.pocket_ahead {
+            if let Some(account) = check.account_ahead {
                 // More than two thirds of the committee would have had to break their word for
                 // this. The node cannot run the seal on its ledger; it stays here until it
                 // syncs the state the rest of the network holds.
@@ -341,7 +352,7 @@ impl NodeState {
                         "[seal] the seal decided for epoch {} reserves Pocket {} at an earlier \
                          payment than this node has applied; waiting to sync",
                         certificate.epoch.0,
-                        pocket.short_hex()
+                        account.short_hex()
                     );
                 }
                 held_back = true;

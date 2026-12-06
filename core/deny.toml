@@ -78,8 +78,11 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# No registry and no git repository: every crate is a path crate in this workspace.
+# No registry at all, and Git only from xcr-org (xcr-immutable's release tags).
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = []
 allow-git = []
+
+[sources.allow-org]
+github = ["xcr-org"]

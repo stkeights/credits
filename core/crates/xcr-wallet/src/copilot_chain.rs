@@ -42,7 +42,7 @@
 //! key once ([`register_copilot`]). From then on every cancellable send the owner makes
 //! carries that key, and the co-pilot's wallet can cancel such a send by itself while its
 //! window is open ([`copilot_cancel`]), even if the owner is on the phone with a scammer and
-//! will not listen. A cancelled send goes back to the owner's own Pocket and nowhere else:
+//! will not listen. A cancelled send goes back to the owner's own Account and nowhere else:
 //! the co-pilot can stop a payment and can never direct one.
 //!
 //! Adding a co-pilot is in force at once. Replacing or removing one waits for the network's
@@ -67,7 +67,7 @@ use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 /// The code this wallet gives to someone who wants it as their co-pilot (`xcrcopilot1_…`).
 /// It is a public key: it lets nobody spend or sign anything.
 pub fn my_copilot_key_code(seed: &[u8; 32]) -> String {
-    copilot_key_code(&xcr_sdk::pocket_keypair(seed).public_key())
+    copilot_key_code(&xcr_sdk::account_keypair(seed).public_key())
 }
 
 fn fresh_salt() -> [u8; 16] {

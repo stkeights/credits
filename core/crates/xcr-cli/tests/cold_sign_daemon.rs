@@ -56,7 +56,7 @@ use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::run_node_daemon;
 use xcr_sdk::{
     ColdSignRequest, ColdTransferRequest, RECIPIENT_NOT_CHECKED, SignedColdTransfer, hex_encode,
-    legacy_pocket_keypair,
+    legacy_account_keypair,
 };
 use xcr_types::Amount;
 
@@ -129,9 +129,9 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn pocket(wallet: &Path, node: SocketAddr) -> (Amount, u64) {
+fn account(wallet: &Path, node: SocketAddr) -> (Amount, u64) {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, nonce, .. } => (balance, nonce),
+        NodeRpcResponse::AccountInfo { balance, nonce, .. } => (balance, nonce),
         other => panic!("{other:?}"),
     }
 }
@@ -173,7 +173,7 @@ fn cold_signed_transfers_cross_the_air_gap_as_qr_parts_and_finalize() {
     cli_init_wallet(&WalletFile::new(&shop_w), [0x5B; 32], node).unwrap();
     let (_, shop_stealth) = cli_stealth_address(&WalletFile::new(&shop_w)).unwrap();
     let (cold_addr, watch_key) = cli_export_watch_pubkey_hex(&WalletFile::new(&cold_w)).unwrap();
-    let (start, nonce) = pocket(&WalletFile::new(&cold_w), node);
+    let (start, nonce) = account(&WalletFile::new(&cold_w), node);
     assert_eq!(nonce, 0);
 
     // 1. Watch-only: prepare. The request names the recipient, as three QR codes.
@@ -270,7 +270,7 @@ fn cold_signed_transfers_cross_the_air_gap_as_qr_parts_and_finalize() {
     let mut mixed = parts.clone();
     mixed[4] = other_parts[4];
     assert!(cli_cold_broadcast(&bundle, &mixed.join(" "), node).is_err());
-    assert_eq!(pocket(&WalletFile::new(&cold_w), node), (start, 0));
+    assert_eq!(account(&WalletFile::new(&cold_w), node), (start, 0));
 
     // 4. The real reply, parts out of order, with repeats, separated by commas and new lines.
     let mut shuffled: Vec<&str> = parts.iter().rev().copied().collect();
@@ -283,7 +283,7 @@ fn cold_signed_transfers_cross_the_air_gap_as_qr_parts_and_finalize() {
         .unwrap()
         .checked_sub(fee())
         .unwrap();
-    assert_eq!(pocket(&WalletFile::new(&cold_w), node), (after_first, 1));
+    assert_eq!(account(&WalletFile::new(&cold_w), node), (after_first, 1));
 
     // 5. A second transfer, when the account's key bundle is already on chain, pasted whole.
     let (unsigned_uri, _) = cli_cold_prepare(
@@ -307,11 +307,11 @@ fn cold_signed_transfers_cross_the_air_gap_as_qr_parts_and_finalize() {
         .unwrap()
         .checked_sub(fee())
         .unwrap();
-    assert_eq!(pocket(&WalletFile::new(&cold_w), node), (after_second, 2));
+    assert_eq!(account(&WalletFile::new(&cold_w), node), (after_second, 2));
 
     // The same reply again moves nothing more.
     let _ = cli_cold_broadcast(&bundle, &out.reply, node);
-    assert_eq!(pocket(&WalletFile::new(&cold_w), node), (after_second, 2));
+    assert_eq!(account(&WalletFile::new(&cold_w), node), (after_second, 2));
 }
 
 #[test]
@@ -336,9 +336,9 @@ fn schnorr_only_accounts_and_replies_are_refused_even_where_the_node_registers_t
 
     // The same seed's Schnorr-only account, as wallets had before hybrid keys. This devnet node
     // registers and funds it.
-    let mut classical = legacy_pocket_keypair(&cli_keys_seed(&cold_master));
+    let mut classical = legacy_account_keypair(&cli_keys_seed(&cold_master));
     let (classical_addr, classical_pk, registration_sig) =
-        xcr_sdk::sign_pocket_registration_with_key(
+        xcr_sdk::sign_account_registration_with_key(
             &xcr_wallet::cli_chain(),
             &mut classical,
             xcr(25),
@@ -346,7 +346,7 @@ fn schnorr_only_accounts_and_replies_are_refused_even_where_the_node_registers_t
         );
     let registered = rpc_call(
         node,
-        &NodeRpcRequest::RegisterPocket {
+        &NodeRpcRequest::RegisterAccount {
             address: classical_addr,
             public_key: classical_pk,
             grant_from_miner: xcr(20),
@@ -358,14 +358,14 @@ fn schnorr_only_accounts_and_replies_are_refused_even_where_the_node_registers_t
     .unwrap();
     let classical_balance = || match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket {
+        &NodeRpcRequest::GetAccount {
             address: classical_addr,
         },
         std::time::Duration::from_secs(5),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             nonce,
@@ -452,7 +452,7 @@ fn schnorr_only_accounts_and_replies_are_refused_even_where_the_node_registers_t
 
     // Nothing moved.
     assert_eq!(classical_balance(), (start, 0));
-    assert_eq!(pocket(&WalletFile::new(&cold_w), node).1, 0);
+    assert_eq!(account(&WalletFile::new(&cold_w), node).1, 0);
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn a_cold_wallet_claims_its_private_payments_across_the_air_gap() {
     let (_, watch_key) = cli_export_watch_pubkey_hex(&WalletFile::new(&cold_w)).unwrap();
     let view_key = cli_export_view_key(&cold_w).unwrap();
     assert!(view_key.starts_with("xcrview1_"));
-    let (start, _) = pocket(&WalletFile::new(&cold_w), node);
+    let (start, _) = account(&WalletFile::new(&cold_w), node);
 
     // Nothing to claim yet: no bundle is written.
     let prepared = cli_cold_claim_prepare(&view_key, &watch_key, &bundle, node).unwrap();
@@ -509,7 +509,7 @@ fn a_cold_wallet_claims_its_private_payments_across_the_air_gap() {
     let request = prepared.bundle.unwrap().request;
     assert_eq!(request.claims().len(), 2);
 
-    // A request to claim into another Pocket is refused by the offline device.
+    // A request to claim into another Account is refused by the offline device.
     let (_, shop_key) = cli_export_watch_pubkey_hex(&WalletFile::new(&shop_w)).unwrap();
     let to_shop = xcr_cli::cold_claim_prepare(&view_key, &shop_key, node)
         .unwrap()
@@ -533,7 +533,7 @@ fn a_cold_wallet_claims_its_private_payments_across_the_air_gap() {
         .unwrap();
     assert!(claimed > xcr(5) && claimed <= xcr(6), "{claimed}");
     assert_eq!(
-        pocket(&WalletFile::new(&cold_w), node).0,
+        account(&WalletFile::new(&cold_w), node).0,
         start.checked_add(claimed).unwrap()
     );
 

@@ -81,6 +81,9 @@ pub struct NodeSwarmUpdater {
     pub(super) signals: ReleaseSignalTally,
     /// The epoch each build was first seen backed by 85% of compute, in both phases.
     pub(super) backed_since: BTreeMap<Hash32, u64>,
+    /// Latest epoch at which a valid custodian-signed manifest or policy rotation was observed
+    /// (`SR-13` 5-year custodian-extinction sunset).
+    pub(super) last_custodian_activity_epoch: u64,
     /// Verified manifests keyed by `build_number`.
     pub(super) manifests: BTreeMap<u64, NodeReleaseManifest>,
     /// Epoch when each `build_number` was first observed by this node.
@@ -137,6 +140,7 @@ impl NodeSwarmUpdater {
             compute_window: SealedComputeWindow::new(ReleaseHandoverRules::PHASE2.window_epochs),
             signals: ReleaseSignalTally::default(),
             backed_since: BTreeMap::new(),
+            last_custodian_activity_epoch: 0,
             manifests: BTreeMap::new(),
             first_seen_epoch: BTreeMap::new(),
             epochs_sealed_since_seen: BTreeMap::new(),
@@ -287,6 +291,15 @@ impl NodeSwarmUpdater {
     ) -> Result<bool, String> {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
+        }
+        if xcr_release::verify_release_authority_at_epoch(
+            active_epoch,
+            &manifest,
+            self.chain.head(),
+            ReleaseAuthorityPhase::Keyholders,
+            None,
+        ) {
+            self.note_custodian_activity(active_epoch);
         }
         let build = manifest.build_number;
         let is_new = !self.manifests.contains_key(&build);

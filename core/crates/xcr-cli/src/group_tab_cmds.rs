@@ -60,7 +60,7 @@ fn open(opts: &CliOpts) -> ([u8; 32], std::path::PathBuf) {
 /// The name this wallet goes by in a group: `--as`, or its short address.
 fn my_name(opts: &CliOpts, seed: &[u8; 32]) -> String {
     if opts.member_name.trim().is_empty() {
-        xcr_sdk::pocket_keypair(seed).address().short_hex()
+        xcr_sdk::account_keypair(seed).address().short_hex()
     } else {
         opts.member_name.clone()
     }

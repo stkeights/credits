@@ -103,7 +103,11 @@ impl KademliaRoutingTable {
     /// Inserts or refreshes `peer` in its corresponding XOR distance bucket, enforcing per-bucket
     /// subnet diversity (`<= 2` public peers per `/16` IPv4 or `/32` IPv6) while allowing unlimited
     /// loopback/private addresses for local multi-node mesh tests.
-    pub fn upsert_peer(&mut self, peer: PeerDescriptor) -> bool {
+    pub fn upsert_peer(&mut self, mut peer: PeerDescriptor) -> bool {
+        peer.socket_addr = crate::transport::canonical_peer_addr(peer.socket_addr);
+        if peer.socket_addr.port() == 0 || !is_routable_dht_ip(&peer.socket_addr.ip()) {
+            return false;
+        }
         let Some(idx) = bucket_index(&self.local_address, &peer.address) else {
             return false; // Ignore self
         };
@@ -428,9 +432,49 @@ pub fn network_range(ip: &IpAddr) -> [u8; 5] {
     }
 }
 
+/// Rejects unspecified (`0.0.0.0/8`, `::`), broadcast, multicast, Class E (`240.0.0.0/4`),
+/// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), NAT64 (`64:ff9b::/96`), and RFC 6666 discard
+/// (`100::/64`) addresses from Kademlia routing (`NODE-15`), while still allowing loopback and
+/// private LAN addresses for local multi-node meshes.
+pub fn is_routable_dht_ip(ip: &IpAddr) -> bool {
+    let ip = match *ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && o[0] != 0
+                && o[0] < 240
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let first = segs[0];
+            let is_teredo = first == 0x2001 && segs[1] == 0x0000;
+            let is_6to4 = first == 0x2002;
+            let is_nat64 = first == 0x0064 && segs[1] == 0xff9b;
+            let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_teredo
+                && !is_6to4
+                && !is_nat64
+                && !is_discard
+        }
+    }
+}
+
 /// Whether `ip` is reachable from the public internet: not loopback, private, link-local,
 /// unspecified, broadcast, multicast, CGNAT (`100.64.0.0/10`), documentation, benchmarking,
-/// or IPv6 unique-local. IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unwrapped first.
+/// reserved (`0.0.0.0/8`, `240.0.0.0/4`, `192.0.0.0/24`, `192.88.99.0/24`), 6to4 (`2002::/16`),
+/// Teredo (`2001:0000::/32`), NAT64 (`64:ff9b::/96`), discard (`100::/64`), or IPv6 unique-local.
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unwrapped first.
 pub fn is_public_ip(ip: &IpAddr) -> bool {
     let mut ip = *ip;
     if let IpAddr::V6(v6) = ip
@@ -441,6 +485,10 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
+            let is_zero_net = o[0] == 0;
+            let is_reserved_class_e = o[0] >= 240;
+            let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            let is_6to4_relay = o[0] == 192 && o[1] == 88 && o[2] == 99;
             let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
             let is_benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
             !(v4.is_loopback()
@@ -450,6 +498,10 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
+                || is_zero_net
+                || is_reserved_class_e
+                || is_ietf_protocol
+                || is_6to4_relay
                 || is_cgnat
                 || is_benchmarking)
         }
@@ -457,10 +509,20 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
             let segs = v6.segments();
             let first = segs[0];
             let is_documentation = first == 0x2001 && segs[1] == 0x0db8;
+            let is_teredo = first == 0x2001 && segs[1] == 0x0000;
+            let is_6to4 = first == 0x2002;
+            let is_nat64 = first == 0x0064 && segs[1] == 0xff9b;
+            let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_v4_compat = segs[0..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified();
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_documentation
+                || is_teredo
+                || is_6to4
+                || is_nat64
+                || is_discard
+                || is_v4_compat
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80)
         }

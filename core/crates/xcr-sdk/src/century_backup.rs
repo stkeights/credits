@@ -213,7 +213,7 @@ fn interpolate_data_polynomial(
 }
 
 /// Encodes a 32-byte master seed into 44 systematic `RS(44, 36)` bytes (`0..=255`).
-pub fn encode_century_bytes(seed: &[u8; 32]) -> [u8; CENTURY_BACKUP_TOTAL_GROUPS] {
+pub fn encode_century_rs_codeword(seed: &[u8; 32]) -> [u8; CENTURY_BACKUP_TOTAL_GROUPS] {
     let mut data = [0u8; CENTURY_BACKUP_DATA_GROUPS];
     data[..32].copy_from_slice(seed);
     data[32..36].copy_from_slice(&compute_seed_tag4(seed));
@@ -238,7 +238,7 @@ pub fn encode_century_bytes(seed: &[u8; 32]) -> [u8; CENTURY_BACKUP_TOTAL_GROUPS
 /// Formats a 32-byte master seed as 11 four-group rows (`000-000-000-000`) suitable for engraving
 /// on steel plates without relying on any natural language.
 pub fn format_century_backup_plate(seed: &[u8; 32]) -> String {
-    let mut codeword = encode_century_bytes(seed);
+    let mut codeword = encode_century_rs_codeword(seed);
     let mut out = String::with_capacity(260);
     for (row_idx, chunk) in codeword.as_chunks::<4>().0.iter().enumerate() {
         if row_idx > 0 {
@@ -255,7 +255,7 @@ pub fn format_century_backup_plate(seed: &[u8; 32]) -> String {
 
 /// Encodes a 32-byte master seed as a single-line `xcrcentury1_<000>-...` string.
 pub fn encode_century_backup_uri(seed: &[u8; 32]) -> String {
-    let mut codeword = encode_century_bytes(seed);
+    let mut codeword = encode_century_rs_codeword(seed);
     let mut out = String::with_capacity(CENTURY_BACKUP_URI_PREFIX.len() + 44 * 4);
     out.push_str(CENTURY_BACKUP_URI_PREFIX);
     for (i, &b) in codeword.iter().enumerate() {
@@ -474,6 +474,18 @@ pub fn recover_century_backup(input: &str) -> Result<ZeroizingSeed, CenturyBacku
     Err(CenturyBackupError::UncorrectableDamage)
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `encode_century_rs_codeword` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn encode_century_bytes(seed: &[u8; 32]) -> [u8; CENTURY_BACKUP_TOTAL_GROUPS] {
+    encode_century_rs_codeword(seed)
+}
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,7 +510,7 @@ mod tests {
         for (i, b) in seed.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(37).wrapping_add(11);
         }
-        let code = encode_century_bytes(&seed);
+        let code = encode_century_rs_codeword(&seed);
         // Destroy 8 scattered groups across seed, tag, and parity (`???`):
         let erased_indices = [0usize, 5, 11, 19, 27, 31, 34, 41];
         let damaged: String = code
@@ -542,7 +554,7 @@ mod tests {
         for (i, b) in seed.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(91) ^ 0xc3;
         }
-        let mut corrupted = encode_century_bytes(&seed);
+        let mut corrupted = encode_century_rs_codeword(&seed);
         // Silently corrupt 4 arbitrary unmarked positions (seed, checksum tag, and parity!):
         corrupted[2] ^= 0xff;
         corrupted[14] ^= 0x73;
@@ -557,7 +569,7 @@ mod tests {
         assert_eq!(recovered.as_bytes(), &seed);
 
         // Mixed damage: 4 erasures (`???`) + 2 silent errors (`2*2 + 4 == 8`):
-        let mut mixed = encode_century_bytes(&seed);
+        let mut mixed = encode_century_rs_codeword(&seed);
         mixed[7] ^= 0x55;
         mixed[28] ^= 0xfe;
         let mixed_text: String = mixed

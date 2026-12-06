@@ -36,7 +36,7 @@
 //! compaction.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -46,7 +46,7 @@ use xcr_types::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger::PersistentLedger;
 use crate::ledger_queries::key_bundle_matches;
-use crate::records::{StoredOrder, StoredPocket};
+use crate::records::{StoredAccount, StoredOrder};
 use crate::wal_codec::write_buffered_frame;
 use crate::wal_record::{MAX_NULLIFIERS_PER_RECORD, WAL_MAGIC, WalRecord};
 use crate::wal_scrub;
@@ -60,7 +60,7 @@ impl PersistentLedger {
         latest_epoch: EpochId,
         circulating_supply: Amount,
         total_burned: Amount,
-        pockets: BTreeMap<Address, StoredPocket>,
+        accounts: BTreeMap<Address, StoredAccount>,
         stealth_utxos: BTreeMap<Address, Amount>,
         spent_nullifiers: BTreeSet<Hash32>,
         finalized_txs: BTreeSet<Hash32>,
@@ -71,15 +71,15 @@ impl PersistentLedger {
             .key_bundles
             .iter()
             .filter(|(addr, bundle)| {
-                pockets
+                accounts
                     .get(addr)
                     .is_some_and(|p| key_bundle_matches(&p.public_key, bundle))
             })
             .map(|(&addr, bundle)| (addr, bundle.clone()))
             .collect();
-        let tmp_path = self.wal_path.with_extension("wal.sync.tmp");
-        {
-            let mut tmp = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
+        let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&self.wal_path)?;
+        let write_res: io::Result<u64> = (|| {
+            let mut tmp = BufWriter::with_capacity(64 * 1024, tmp_file);
             tmp.write_all(&WAL_MAGIC)?;
             let mut seq = 1u64;
 
@@ -101,8 +101,8 @@ impl PersistentLedger {
             write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &epoch_rec)?;
             seq += 1;
 
-            for (&address, stored) in &pockets {
-                let rec = WalRecord::UpsertPocket {
+            for (&address, stored) in &accounts {
+                let rec = WalRecord::UpsertAccount {
                     address,
                     public_key: stored.public_key,
                     state: stored.state.clone(),
@@ -172,15 +172,26 @@ impl PersistentLedger {
             }
             tmp.flush()?;
             tmp.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-            self.next_seq = seq;
+            Ok(seq)
+        })();
+        match write_res {
+            Ok(seq) => self.next_seq = seq,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
         }
-        xcr_durable_fs::rename_durably(&tmp_path, &self.wal_path)?;
-        // Reload from the file just written, so memory holds exactly what the log holds. The
-        // rewritten log has no reward tallies or contract records (the caller appends the
-        // peer's), and keeping the old in-memory copies let them drift from the disk: a joiner
-        // that synced twice counted its tallies twice in memory and lost them on restart.
+        // Remove stale `.parity` and `.pending` sidecars from the replaced WAL BEFORE reopening
+        // (`NODE-05`), then generate fresh RAID-6 parity syndromes for the newly imported WAL.
+        let _ = std::fs::remove_file(wal_scrub::parity_sidecar_path(&self.wal_path));
+        let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
+        if let Err(e) = xcr_durable_fs::rename_durably(&tmp_path, &self.wal_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
         let wal_path = self.wal_path.clone();
-        *self = Self::open(wal_path)?;
+        *self = Self::open(&wal_path)?;
+        let _ = wal_scrub::write_wal_parity_sidecar(&wal_path);
         debug_assert_eq!(self.latest_epoch, latest_epoch);
         debug_assert_eq!(self.circulating_supply, circulating_supply);
         Ok(())
@@ -194,12 +205,13 @@ impl PersistentLedger {
             .write(true)
             .open(staged_path)?
             .sync_all()?;
-        xcr_durable_fs::rename_durably(staged_path, &self.wal_path)?;
-        // The pending file belongs to the log just replaced. Left in place, the next open
-        // would read it as this log's unfinished group.
+        // Remove stale `.parity` and `.pending` sidecars belonging to the replaced WAL (`NODE-05`).
+        let _ = std::fs::remove_file(wal_scrub::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
+        xcr_durable_fs::rename_durably(staged_path, &self.wal_path)?;
         let wal_path = self.wal_path.clone();
-        *self = Self::open(wal_path)?;
+        *self = Self::open(&wal_path)?;
+        let _ = wal_scrub::write_wal_parity_sidecar(&wal_path);
         Ok(())
     }
 
@@ -257,12 +269,14 @@ impl PersistentLedger {
         self.locked_contracts_total_bits -= pruned_dex_escrow;
         let dex_evicted = before - self.book_orders.len();
         if dex_evicted > 0 {
-            self.max_order_seq = self
+            let highest_live = self
                 .book_orders
                 .values()
                 .map(|o| o.seq_priority)
                 .max()
                 .unwrap_or(0);
+            // Never reset `max_order_seq` downward when closed orders are evicted (`STATE-04`).
+            self.state.max_order_seq = self.state.max_order_seq.max(highest_live);
         }
         evicted += dex_evicted;
 
@@ -271,10 +285,8 @@ impl PersistentLedger {
         evicted += before - self.amm_lp_shares.len();
 
         let cur_day = now_unix / 86_400;
-        let before = self.free_transfers_used_today.len();
-        self.free_transfers_used_today
-            .retain(|&(_, day), _| day >= cur_day);
-        evicted += before - self.free_transfers_used_today.len();
+        // Prune expired free-transfer slots through `LedgerState` so `state_tree` stays synchronized (`STATE-01`).
+        evicted += self.state.prune_free_transfers_before_day(cur_day);
 
         let before = self.held_payments.len();
         self.held_payments.retain(|_, c| !c.closed);
@@ -318,7 +330,7 @@ impl PersistentLedger {
                     tx_id: None,
                     owner,
                     vault: vault.clone(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 });
             }
@@ -326,7 +338,7 @@ impl PersistentLedger {
         for htlc in self.htlcs.values() {
             let rec = WalRecord::UpsertHtlc {
                 htlc: htlc.clone(),
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             };
             out.push(rec);
@@ -334,7 +346,7 @@ impl PersistentLedger {
         for ch in self.pay_channels.values().filter(|c| !c.closed) {
             let rec = WalRecord::UpsertPayChan {
                 channel: ch.clone(),
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             };
             out.push(rec);
@@ -342,7 +354,7 @@ impl PersistentLedger {
         for sv in self.script_vaults.values().filter(|v| !v.spent) {
             let rec = WalRecord::UpsertScriptVault {
                 vault: sv.clone(),
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             };
             out.push(rec);
@@ -361,7 +373,7 @@ impl PersistentLedger {
                 let rec = WalRecord::UpsertSessionState {
                     tx_id: anchor_tx,
                     state: st.clone(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -371,7 +383,7 @@ impl PersistentLedger {
                     tx_id: anchor_tx,
                     asset: Some(a.clone()),
                     balance_updates: Vec::new(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -387,7 +399,7 @@ impl PersistentLedger {
                     tx_id: anchor_tx,
                     asset: None,
                     balance_updates: chunk.to_vec(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -396,7 +408,7 @@ impl PersistentLedger {
                 let rec = WalRecord::UpsertGroupPledge {
                     tx_id: anchor_tx,
                     group_pledge: c.clone(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -412,16 +424,19 @@ impl PersistentLedger {
                     tx_id: anchor_tx,
                     order_updates: chunk.to_vec(),
                     asset_updates: Vec::new(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
+                out.push(rec);
+            }
+            if let Some(rec) = self.state.order_seq_snapshot_record(anchor_tx) {
                 out.push(rec);
             }
             for h in self.handles.values() {
                 let rec = WalRecord::UpsertHandle {
                     tx_id: anchor_tx,
                     handle: h.clone(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -432,7 +447,7 @@ impl PersistentLedger {
                     lane_update: Some((owner, lid, lseq)),
                     order_updates: Vec::new(),
                     asset_updates: Vec::new(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -442,7 +457,7 @@ impl PersistentLedger {
                     tx_id: anchor_tx,
                     deed: Some(art.clone()),
                     endorsement: None,
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -452,7 +467,7 @@ impl PersistentLedger {
                     tx_id: anchor_tx,
                     deed: None,
                     endorsement: Some(att.clone()),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -463,7 +478,7 @@ impl PersistentLedger {
                     poll: Some(prop.clone()),
                     delegate_update: None,
                     shield: None,
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -474,7 +489,7 @@ impl PersistentLedger {
                     poll: None,
                     delegate_update: Some((del, delegate)),
                     shield: None,
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -485,7 +500,7 @@ impl PersistentLedger {
                     poll: None,
                     delegate_update: None,
                     shield: Some(sh.clone()),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -507,7 +522,7 @@ impl PersistentLedger {
                         roots: root_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
                         frontier: self.pq_pool_frontier.clone(),
                         new_pool_balance: self.pq_pool_balance,
-                        pocket_updates: Vec::new(),
+                        account_updates: Vec::new(),
                         fee_burned: Amount::ZERO,
                     };
                     out.push(rec);
@@ -522,7 +537,7 @@ impl PersistentLedger {
                         lp_updates: Vec::new(),
                         order_updates: Vec::new(),
                         asset_updates: Vec::new(),
-                        pocket_updates: Vec::new(),
+                        account_updates: Vec::new(),
                         fee_burned: Amount::ZERO,
                     };
                     out.push(rec);
@@ -541,7 +556,7 @@ impl PersistentLedger {
                     lp_updates: chunk.to_vec(),
                     order_updates: Vec::new(),
                     asset_updates: Vec::new(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
@@ -552,7 +567,7 @@ impl PersistentLedger {
                         tx_id: anchor_tx,
                         oracle_report: Some((feed.clone(), rep, price, ts)),
                         free_slot: None,
-                        pocket_updates: Vec::new(),
+                        account_updates: Vec::new(),
                         fee_burned: Amount::ZERO,
                     };
                     out.push(rec);
@@ -563,34 +578,34 @@ impl PersistentLedger {
                     tx_id: anchor_tx,
                     oracle_report: None,
                     free_slot: Some((snd, day, used)),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 };
                 out.push(rec);
             }
             for cl in self.held_payments.values().filter(|c| !c.closed) {
-                let rec = WalRecord::UpsertHeldGiftOrBurn {
+                let rec = WalRecord::UpsertHeldFundsOrBurn {
                     tx_id: anchor_tx,
                     held_payment: Some(cl.clone()),
                     drop_entry: None,
-                    auto_onboard_pocket: None,
+                    auto_onboard_account: None,
                     asset_supply_update: None,
                     asset_updates: Vec::new(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     total_burned_delta: Amount::ZERO,
                 };
                 out.push(rec);
             }
             self.offline_allowance_snapshot(anchor_tx, &mut out);
             for rp in self.drops.values().filter(|r| r.remaining_claims > 0) {
-                let rec = WalRecord::UpsertHeldGiftOrBurn {
+                let rec = WalRecord::UpsertHeldFundsOrBurn {
                     tx_id: anchor_tx,
                     held_payment: None,
                     drop_entry: Some(rp.clone()),
-                    auto_onboard_pocket: None,
+                    auto_onboard_account: None,
                     asset_supply_update: None,
                     asset_updates: Vec::new(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     total_burned_delta: Amount::ZERO,
                 };
                 out.push(rec);
@@ -603,7 +618,7 @@ impl PersistentLedger {
                         poll: None,
                         order_updates: Vec::new(),
                         asset_updates: Vec::new(),
-                        pocket_updates: Vec::new(),
+                        account_updates: Vec::new(),
                         fee_burned: Amount::ZERO,
                     };
                     out.push(rec);
@@ -621,6 +636,7 @@ impl PersistentLedger {
         self.push_key_record_snapshot(&mut out);
         self.push_archive_snapshot(&mut out);
         self.push_release_handover_snapshot(&mut out);
+        self.push_fee_year_snapshot(&mut out);
 
         out
     }
@@ -637,9 +653,9 @@ impl PersistentLedger {
             .find(|tx| self.state.spent_nullifiers.contains(tx))
             .copied()
             .or_else(|| self.state.spent_nullifiers.iter().next().copied());
-        let tmp_path = self.wal_path.with_extension("wal.tmp");
-        {
-            let mut tmp = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
+        let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&self.wal_path)?;
+        let write_res: io::Result<u64> = (|| {
+            let mut tmp = BufWriter::with_capacity(64 * 1024, tmp_file);
             tmp.write_all(&WAL_MAGIC)?;
             let mut seq = 1u64;
 
@@ -712,8 +728,8 @@ impl PersistentLedger {
                 seq += 1;
             }
 
-            for (&address, stored) in &self.state.pockets {
-                let rec = WalRecord::UpsertPocket {
+            for (&address, stored) in &self.state.accounts {
+                let rec = WalRecord::UpsertAccount {
                     address,
                     public_key: stored.public_key,
                     state: stored.state.clone(),
@@ -736,9 +752,19 @@ impl PersistentLedger {
 
             tmp.flush()?;
             tmp.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-            self.next_seq = seq;
+            Ok(seq)
+        })();
+        match write_res {
+            Ok(seq) => self.next_seq = seq,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
         }
-        xcr_durable_fs::rename_durably(&tmp_path, &self.wal_path)?;
+        if let Err(e) = xcr_durable_fs::rename_durably(&tmp_path, &self.wal_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
         let _ = wal_scrub::write_wal_parity_sidecar(&self.wal_path);
         self.wal_file = OpenOptions::new()
             .read(true)

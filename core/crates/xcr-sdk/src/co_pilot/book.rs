@@ -104,7 +104,7 @@ pub struct CoPilotBook {
 }
 
 pub(super) fn clip(name: &str) -> String {
-    crate::family_pockets::clip_name(name, MAX_CO_PILOT_NAME_BYTES)
+    crate::family_accounts::clip_name(name, MAX_CO_PILOT_NAME_BYTES)
 }
 
 impl CoPilotBook {

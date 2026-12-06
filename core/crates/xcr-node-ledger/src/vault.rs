@@ -113,7 +113,7 @@ pub fn execute_vault_rpc(
 }
 
 /// Releases any queued Safety Vault withdrawals whose cooling window has elapsed
-/// (`xcr_request_handlers::vault::settle_matured`), and returns how many it paid into a Pocket.
+/// (`xcr_request_handlers::vault::settle_matured`), and returns how many it paid into an Account.
 pub fn settle_matured_vault_withdrawals(
     ledger: &mut PersistentLedger,
     now_ms: u64,

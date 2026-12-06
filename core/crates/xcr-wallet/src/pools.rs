@@ -82,7 +82,7 @@ pub fn cli_pool_liquidity_with_seed(
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (provider, provider_pubkey, tx_id, sig65) = sign_pool_liquidity(
+    let (provider, provider_pubkey, tx_id, signature_bytes) = sign_pool_liquidity(
         &crate::cli_chain(),
         seed,
         is_remove,
@@ -105,7 +105,7 @@ pub fn cli_pool_liquidity_with_seed(
             asset_units_or_lp_shares: units_or_lp_shares,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -146,7 +146,7 @@ pub fn cli_best_price_swap_with_seed(
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (trader, trader_pubkey, tx_id, sig65) = sign_best_price_swap(
+    let (trader, trader_pubkey, tx_id, signature_bytes) = sign_best_price_swap(
         &crate::cli_chain(),
         seed,
         &asset_id,
@@ -169,7 +169,7 @@ pub fn cli_best_price_swap_with_seed(
             min_out_units_or_bits,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

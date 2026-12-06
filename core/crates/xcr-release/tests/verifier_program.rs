@@ -433,3 +433,43 @@ fn on_mainnet_the_verifier_refuses_a_single_key_or_the_placeholder() {
             .success()
     );
 }
+
+#[test]
+fn the_verifier_enforces_min_tag_floor_and_caps_oversized_archives() {
+    let r = Release::new("min-tag-and-cap");
+    // Release is v1.0.0-testnet:
+    assert!(
+        r.verify(&["--target", "linux-x86_64", "--min-tag", "v0.9.9-testnet"])
+            .status
+            .success()
+    );
+    assert!(
+        r.verify(&["--target", "linux-x86_64", "--min-tag", "v1.0.0-testnet"])
+            .status
+            .success()
+    );
+    // Older than required floor -> exit 1:
+    refused(
+        &r.verify(&["--target", "linux-x86_64", "--min-tag", "v1.0.1-testnet"]),
+        "older than the minimum allowed release",
+    );
+    // Malformed --min-tag -> usage error exit 2:
+    let bad_arg = r.verify(&["--target", "linux-x86_64", "--min-tag", "not_a_semver"]);
+    assert_eq!(bad_arg.status.code(), Some(2));
+
+    // Sparse file exceeding MAX_DESKTOP_FILE_BYTES (512 MiB) is rejected by read_capped without OOM:
+    let huge = r.dir.join("oversized.tar.gz");
+    let f = std::fs::File::create(&huge).unwrap();
+    f.set_len(512 * 1024 * 1024 + 1).unwrap();
+    drop(f);
+    refused(
+        &r.verify(&[
+            "--target",
+            "linux-x86_64",
+            "--archive",
+            huge.to_str().unwrap(),
+        ]),
+        "too big to be a release archive",
+    );
+    let _ = std::fs::remove_dir_all(&r.dir);
+}

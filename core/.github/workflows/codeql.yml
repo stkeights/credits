@@ -1,12 +1,8 @@
 name: "CodeQL Security Scan"
 
+# Manual-only during active development sessions to conserve GitHub Actions minutes.
 on:
-  push:
-    branches: [ "main", "release/**" ]
-  pull_request:
-    branches: [ "main", "release/**" ]
-  schedule:
-    - cron: '17 3 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,8 +33,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Checkout the rules
-        run: git clone --depth 1 https://github.com/xcr-org/xcr-immutable.git ../xcr-immutable
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:

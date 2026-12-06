@@ -44,7 +44,7 @@ use xcr_stark::pool::{NoteTree, SpendingKey, create_note};
 use xcr_stark::pool_air::SpendInput;
 use xcr_stark::pool_tx::{Deposit, PoolTx, Withdrawal, build_pool_tx, note_from_bytes};
 use xcr_storage::{PersistentLedger, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain, Hash32};
 
 use crate::pq_pool::execute_pq_pool_rpc;
 
@@ -59,16 +59,16 @@ struct Node {
 }
 
 impl Node {
-    fn new(name: &str, pocket: &Keypair) -> Self {
+    fn new(name: &str, account: &Keypair) -> Self {
         let dir = std::env::temp_dir().join(format!("xcr_turnstile_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
         ledger
-            .append(WalRecord::UpsertPocket {
-                address: pocket.address(),
-                public_key: pocket.public_key(),
-                state: PocketState::new(
+            .append(WalRecord::UpsertAccount {
+                address: account.address(),
+                public_key: account.public_key(),
+                state: AccountState::new(
                     Amount::from_bits(START_BITS),
                     Amount::from_bits(START_BITS),
                 ),
@@ -108,16 +108,16 @@ impl Node {
         self.submit_with(tx, &crate::test_genesis_rules())
     }
 
-    /// Pocket balances, the pool, everything burned and the fees waiting for the seal: all the
+    /// Account balances, the pool, everything burned and the fees waiting for the seal: all the
     /// money there is, since these tests issue none.
     fn all_money(&self) -> u128 {
-        let pockets: u128 = self
+        let accounts: u128 = self
             .ledger
-            .pockets
+            .accounts
             .values()
             .map(|p| u128::from(p.state.balance.bits()))
             .sum();
-        pockets
+        accounts
             + u128::from(self.ledger.pq_pool_balance.bits())
             + u128::from(self.ledger.total_burned.bits())
             + u128::try_from(self.fees).unwrap()
@@ -158,7 +158,7 @@ impl Node {
     }
 }
 
-fn pocket() -> Keypair {
+fn account() -> Keypair {
     Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xc1; 32])
 }
 
@@ -170,13 +170,13 @@ fn chain() -> ChainDomain {
     crate::test_chain()
 }
 
-/// A deposit of `amount` from `pocket` into a note for Alice worth `amount - FEE`.
-fn deposit_tx(node: &Node, pocket: &mut Keypair, amount: u64, seed: u8) -> PoolTx {
+/// A deposit of `amount` from `account` into a note for Alice worth `amount - FEE`.
+fn deposit_tx(node: &Node, account: &mut Keypair, amount: u64, seed: u8) -> PoolTx {
     let out = create_note(&alice().address(), amount - FEE, b"", &[seed; 32]).unwrap();
     let deposit = Deposit {
-        from: pocket.address(),
+        from: account.address(),
         amount,
-        public_key: pocket.public_key(),
+        public_key: account.public_key(),
         signature: Vec::new(),
     };
     let mut tx = build_pool_tx(
@@ -190,7 +190,7 @@ fn deposit_tx(node: &Node, pocket: &mut Keypair, amount: u64, seed: u8) -> PoolT
         [seed; 32],
     )
     .unwrap();
-    let sig = pocket
+    let sig = account
         .sign_publishing_key_bundle(tx.tx_id(&chain()).as_bytes())
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
@@ -226,7 +226,7 @@ fn spend_tx(node: &Node, pos: u32, withdraw: u64, to: Address, seed: u8) -> Pool
 /// node, whose pool covers it.
 #[test]
 fn a_withdrawal_the_pool_cannot_cover_is_refused_by_every_node() {
-    let mut key = pocket();
+    let mut key = account();
     let mut nodes: Vec<Node> = ["a", "b", "honest"]
         .iter()
         .map(|n| Node::new(&format!("cover_{n}"), &key))
@@ -248,7 +248,7 @@ fn a_withdrawal_the_pool_cannot_cover_is_refused_by_every_node() {
                 roots: Vec::new(),
                 frontier: Vec::new(),
                 new_pool_balance: short,
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })
             .unwrap();
@@ -301,13 +301,13 @@ fn xorshift(s: &mut u64) -> u64 {
 }
 
 /// Proves CLAIM-PRIV-05: after random deposits, private transfers, withdrawals, overdrawn
-/// deposits and double spends, Pocket balances plus the pool's total plus everything burned plus
+/// deposits and double spends, Account balances plus the pool's total plus everything burned plus
 /// the fees waiting for the seal equal the money there was at the start, to the bit, after every
 /// step; the pool's total is the sum of the unspent notes; and a restart from the log, and again
 /// after compaction, gives the same total and state root.
 #[test]
 fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
-    let mut key = pocket();
+    let mut key = account();
     let mut node = Node::new("conserve", &key);
     let to = key.address();
     let start = node.all_money();
@@ -341,9 +341,9 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
                 let pos = node.ledger.pq_pool_notes.len() as u32 - 1;
                 notes.push((pos, amount - FEE));
             }
-            // A deposit of more than the Pocket holds.
+            // A deposit of more than the Account holds.
             1 => {
-                let held = node.ledger.pockets[&key.address()].state.balance.bits();
+                let held = node.ledger.accounts[&key.address()].state.balance.bits();
                 let tx = deposit_tx(&node, &mut key, held + 1, seed);
                 assert!(!node.submit(&tx).0, "step {step}");
                 assert_eq!(node.snapshot(), before);
@@ -440,7 +440,7 @@ fn a_deposit_before_the_pool_opens_is_refused_but_spends_and_withdrawals_are_not
         ..open
     };
 
-    let mut key = pocket();
+    let mut key = account();
     let mut node = Node::new("gate", &key);
     // A note from before (on Mainnet there is none until deposits open).
     let first = deposit_tx(&node, &mut key, 500_000, 0x40);
@@ -485,13 +485,13 @@ fn a_deposit_before_the_pool_opens_is_refused_but_spends_and_withdrawals_are_not
     assert_eq!(node.snapshot(), before);
 
     // Private transfers and withdrawals of the note that exists still go through.
-    let pocket_before = node.ledger.pockets[&key.address()].state.balance;
+    let account_before = node.ledger.accounts[&key.address()].state.balance;
     let spend = spend_tx(&node, 0, 200_000, key.address(), 0x43);
     let (accepted, msg) = node.submit_with(&spend, &closed);
     assert!(accepted, "{msg}");
     assert_eq!(
-        node.ledger.pockets[&key.address()].state.balance,
-        pocket_before
+        node.ledger.accounts[&key.address()].state.balance,
+        account_before
             .checked_add(Amount::from_bits(200_000))
             .unwrap()
     );

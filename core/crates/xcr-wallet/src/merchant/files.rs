@@ -40,7 +40,7 @@ pub(super) const TRAVEL_PROFILE_PURPOSE: &str = "XCR.TRAVEL_RULE.PROFILE.V1";
 pub(super) const RECEIPT_BOOK_PURPOSE: &str = "XCR.RECEIPTS.BOOK.V1";
 
 pub(super) fn wallet_tag(seed: &[u8; 32]) -> String {
-    xcr_sdk::pocket_keypair(seed).address().short_hex()
+    xcr_sdk::account_keypair(seed).address().short_hex()
 }
 
 /// Where the apps keep a wallet's own travel-rule details.
@@ -59,14 +59,7 @@ pub fn load_travel_profile(dir: &Path, seed: &[u8; 32]) -> Option<TravelRulePart
 }
 
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    xcr_durable_fs::write_synced(&tmp, bytes)?;
-    xcr_durable_fs::rename_durably(&tmp, path)
+    xcr_sdk::owner_only::write_owner_only_file(path, bytes)
 }
 
 /// One receipt a shop holds.

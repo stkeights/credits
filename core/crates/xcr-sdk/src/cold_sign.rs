@@ -93,9 +93,9 @@ pub enum ColdSignError {
     SignatureNotHybrid,
     /// The account key is not a hybrid key or a multisig of hybrid keys.
     AccountNotQuantumSafe,
-    /// The signing wallet does not own the transfer's `from` Pocket.
+    /// The signing wallet does not own the transfer's `from` Account.
     WrongWallet,
-    /// The account key does not hash to the transfer's `from` Pocket.
+    /// The account key does not hash to the transfer's `from` Account.
     WrongAccountKey,
     /// The reply answers a different transfer.
     DifferentTransfer,
@@ -112,8 +112,8 @@ pub enum ColdSignError {
     AmountOverflow,
     /// A claim request names a payment this wallet's stealth keys did not receive.
     NotYourPayment,
-    /// A claim request would sweep payments into a Pocket that isn't this wallet's own.
-    ClaimToAnotherPocket,
+    /// A claim request would sweep payments into an Account that isn't this wallet's own.
+    ClaimToAnotherAccount,
     /// A claim request or reply with no payment, or more than [`MAX_COLD_CLAIMS`].
     TooManyClaims,
     /// The claim reply answers a different claim request.
@@ -151,7 +151,7 @@ impl ColdSignError {
             Self::NotYourPayment => {
                 "the claim request names a payment that wasn't sent to this wallet"
             }
-            Self::ClaimToAnotherPocket => {
+            Self::ClaimToAnotherAccount => {
                 "the claim request would move the payments into a Pocket that isn't this wallet's own, so it is refused"
             }
             Self::TooManyClaims => "a claim request holds between 1 and 8 payments",
@@ -303,7 +303,7 @@ impl UnsignedColdTransfer {
         QrCode::encode_str(&self.to_uri())
     }
 
-    /// Signs this transfer on the air-gapped device with the wallet's hybrid pocket key (zero
+    /// Signs this transfer on the air-gapped device with the wallet's hybrid account key (zero
     /// network I/O). The signature carries the key bundle, so the watch-only device checks both
     /// halves with no chain state and a node accepts it whether or not this is the account's
     /// first spend. There is no fallback to any other kind of signature.
@@ -312,7 +312,7 @@ impl UnsignedColdTransfer {
         chain: &ChainDomain,
         master_seed: &[u8; 32],
     ) -> Result<SignedColdTransfer, ColdSignError> {
-        let mut kp = crate::wallet_keys::pocket_keypair(master_seed);
+        let mut kp = crate::wallet_keys::account_keypair(master_seed);
         if kp.address() != self.from {
             return Err(ColdSignError::WrongWallet);
         }
@@ -582,7 +582,7 @@ mod checked_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wallet_keys::{legacy_pocket_keypair, pocket_keypair};
+    use crate::wallet_keys::{account_keypair, legacy_account_keypair};
     use xcr_crypto::{HYBRID_SIGNATURE_BYTES, Keypair, SignatureScheme};
 
     const COLD_SEED: [u8; 32] = [0x81; 32];
@@ -600,7 +600,7 @@ mod tests {
     }
 
     fn cold_account() -> (Keypair, UnsignedColdTransfer) {
-        let kp = pocket_keypair(&COLD_SEED);
+        let kp = account_keypair(&COLD_SEED);
         let unsigned = unsigned_from(kp.address(), 7);
         (kp, unsigned)
     }
@@ -932,10 +932,10 @@ mod tests {
     #[test]
     fn a_schnorr_only_reply_is_refused_everywhere() {
         // The account an attacker would want: one whose key is Schnorr-only.
-        let mut classical = legacy_pocket_keypair(&COLD_SEED);
+        let mut classical = legacy_account_keypair(&COLD_SEED);
         assert_eq!(
             classical.public_key().scheme,
-            SignatureScheme::PocketSchnorr25519
+            SignatureScheme::AccountSchnorr25519
         );
         let unsigned = unsigned_from(classical.address(), 7);
         let tx_id = unsigned.signing_digest(&crate::TEST_CHAIN);
@@ -1038,7 +1038,7 @@ mod tests {
             panic!("cold replies are hybrid");
         };
         let lone_schnorr = Signature::FastSchnorr {
-            scheme: SignatureScheme::PocketSchnorr25519,
+            scheme: SignatureScheme::AccountSchnorr25519,
             sig64,
         };
         assert_eq!(
@@ -1084,7 +1084,7 @@ mod tests {
         }
 
         // Another wallet's hybrid signature over the same transfer id doesn't verify either.
-        let mut stranger = pocket_keypair(&[0x99; 32]);
+        let mut stranger = account_keypair(&[0x99; 32]);
         let foreign = SignedColdTransfer::new(
             tx_id,
             stranger
@@ -1154,7 +1154,7 @@ mod tests {
 
         // A node holding a different account's bundle, or checking a different transfer,
         // refuses the same bytes.
-        let stranger = pocket_keypair(&[0x99; 32]);
+        let stranger = account_keypair(&[0x99; 32]);
         assert!(
             verify_account_spend(&key, digest.as_bytes(), &sig, stranger.hybrid_key_bundle())
                 .is_err()

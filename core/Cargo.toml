@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/xcr-os-rng",
     "crates/xcr-net-link",
     "crates/xcr-storage",
     "crates/xcr-release",
@@ -20,7 +19,6 @@ members = [
     "crates/xcr-testnet",
 ]
 default-members = [
-    "crates/xcr-os-rng",
     "crates/xcr-net-link",
     "crates/xcr-storage",
     "crates/xcr-release",
@@ -40,7 +38,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/xcr-org/xcr-core"

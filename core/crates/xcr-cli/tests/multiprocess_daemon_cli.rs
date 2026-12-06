@@ -172,7 +172,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
             cli_init_wallet(&WalletFile::new(&wallet_file), [0x55; 32], node_addr).unwrap();
         assert!(matches!(
             init_resp,
-            NodeRpcResponse::PocketInfo {
+            NodeRpcResponse::AccountInfo {
                 found: true,
                 nonce: 0,
                 ..
@@ -209,11 +209,11 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
         assert_eq!(queried_addr, alice_addr);
         assert_eq!(
             bal_resp,
-            NodeRpcResponse::PocketInfo {
+            NodeRpcResponse::AccountInfo {
                 found: true,
                 balance: Amount::from_bits(15_049_500), // 20.000000 - 4.950000 - 0.000500 XCR
                 nonce: 1,
-                daily_limit: xcr_types::DEFAULT_POCKET_DAILY_LIMIT,
+                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
             }
         );
 
@@ -267,11 +267,11 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
         let (_, bal_resp_2) = cli_get_balance(&WalletFile::new(&wallet_file), node_addr_2).unwrap();
         assert_eq!(
             bal_resp_2,
-            NodeRpcResponse::PocketInfo {
+            NodeRpcResponse::AccountInfo {
                 found: true,
                 balance: Amount::from_bits(15_049_500),
                 nonce: 1,
-                daily_limit: xcr_types::DEFAULT_POCKET_DAILY_LIMIT,
+                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
             }
         );
 
@@ -302,7 +302,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
                 .unwrap();
         assert!(carol_matches.is_empty());
 
-        // Bob scans & claims via Curve25519 Schnorr spend-key proof into Bob's Pocket:
+        // Bob scans & claims via Curve25519 Schnorr spend-key proof into Bob's Account:
         let (_, bob_claimed) =
             cli_scan_and_claim_stealth(&WalletFile::new(&bob_wallet), node_addr_2, true).unwrap();
         assert_eq!(bob_claimed.len(), 1);
@@ -312,7 +312,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
         let (_, bob_bal) = cli_get_balance(&WalletFile::new(&bob_wallet), node_addr_2).unwrap();
         assert!(matches!(
             bob_bal,
-            NodeRpcResponse::PocketInfo {
+            NodeRpcResponse::AccountInfo {
                 found: true,
                 balance,
                 ..

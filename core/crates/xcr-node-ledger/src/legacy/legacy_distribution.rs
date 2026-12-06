@@ -39,7 +39,7 @@ use std::collections::BTreeSet;
 use super::*;
 
 /// Credits `payout_amount` across `allocations` by exact `share_bps` (`sum == 10,000`), recording
-/// stealth UTXOs + announcements for stealth-blinded recipients and Pocket/HeldPayment credits for
+/// stealth UTXOs + announcements for stealth-blinded recipients and Account/HeldPayment credits for
 /// direct recipients. Preserves `total_live_accounted_bits` to the single micro-credit.
 pub fn distribute_amount_to_legacy_allocations(
     tx_anchor: Hash32,
@@ -51,7 +51,7 @@ pub fn distribute_amount_to_legacy_allocations(
     data_dir: Option<&Path>,
 ) -> io::Result<Vec<(Address, StealthAnnouncement)>> {
     let mut new_announcements = Vec::new();
-    let mut direct_pocket_credits: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut direct_account_credits: BTreeMap<Address, Amount> = BTreeMap::new();
     let mut held_onboards: Vec<(Hash32, StoredHeldPayment)> = Vec::new();
 
     for (idx, (alloc, (_dest_addr, share_amt))) in allocations.iter().zip(splits).enumerate() {
@@ -68,17 +68,17 @@ pub fn distribute_amount_to_legacy_allocations(
                 stealth_announcements,
                 data_dir,
             )?);
-        } else if let Some(cur) = direct_pocket_credits
+        } else if let Some(cur) = direct_account_credits
             .get(&alloc.destination)
             .copied()
             .or_else(|| {
                 ledger
-                    .pockets
+                    .accounts
                     .get(&alloc.destination)
                     .map(|p| p.state.balance)
             })
         {
-            direct_pocket_credits.insert(alloc.destination, cur.saturating_add(share_amt));
+            direct_account_credits.insert(alloc.destination, cur.saturating_add(share_amt));
         } else {
             let claim_id = domain_hash(
                 "XCR.LEGACY.HELD_PAYOUT.V1",
@@ -99,13 +99,13 @@ pub fn distribute_amount_to_legacy_allocations(
     }
 
     let _ = allocations;
-    if !direct_pocket_credits.is_empty() {
+    if !direct_account_credits.is_empty() {
         let credit_tx = domain_hash("XCR.LEGACY.DIRECT_POCKETS.V1", &[tx_anchor.as_bytes()]);
         ledger.append_nosync(WalRecord::UpsertPriceOrFreeTransfer {
             tx_id: credit_tx,
             oracle_report: None,
             free_slot: None,
-            pocket_updates: direct_pocket_credits.into_iter().collect(),
+            account_updates: direct_account_credits.into_iter().collect(),
             fee_burned: Amount::ZERO,
         })?;
     }
@@ -165,14 +165,14 @@ pub(super) fn pay_stealth_share(
 /// The record that writes `held` (an estate share waiting for its heir, or taken back) under
 /// `tx_id`.
 pub(super) fn held_share_record(tx_id: Hash32, held: StoredHeldPayment) -> WalRecord {
-    WalRecord::UpsertHeldGiftOrBurn {
+    WalRecord::UpsertHeldFundsOrBurn {
         tx_id,
         held_payment: Some(held),
         drop_entry: None,
-        auto_onboard_pocket: None,
+        auto_onboard_account: None,
         asset_supply_update: None,
         asset_updates: Vec::new(),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         total_burned_delta: Amount::ZERO,
     }
 }
@@ -215,9 +215,9 @@ pub(super) fn handle_finalize_legacy_distribution(
     };
 
     // Allow both initial finalization (once `grace_epochs` completes) AND late-inflow sweeps if
-    // already finalized and new XCR arrived in `target_owner`'s Pocket!
-    let pocket_bal = ledger
-        .pockets
+    // already finalized and new XCR arrived in `target_owner`'s Account!
+    let account_bal = ledger
+        .accounts
         .get(target_owner)
         .map_or(Amount::ZERO, |p| p.state.balance);
     let vault_total = ledger.vaults.get(target_owner).map_or(Amount::ZERO, |v| {
@@ -225,7 +225,7 @@ pub(super) fn handle_finalize_legacy_distribution(
             .iter()
             .fold(v.balance, |acc, w| acc.saturating_add(w.amount))
     });
-    let total_xcr = pocket_bal.saturating_add(vault_total);
+    let total_xcr = account_bal.saturating_add(vault_total);
 
     if st.is_finalized() && total_xcr.is_zero() {
         let id = domain_hash(
@@ -273,14 +273,14 @@ pub(super) fn handle_finalize_legacy_distribution(
         ],
     );
 
-    // 1. Zero out deceased owner's Pocket and Safety Vault (including any queued withdrawals).
-    // Both are cleared in one vault record: clearing an owner's own Pocket together with its
-    // own vault is not a spend against the Pocket's daily limit (`xcr_storage::pocket_spending`),
+    // 1. Zero out deceased owner's Account and Safety Vault (including any queued withdrawals).
+    // Both are cleared in one vault record: clearing an owner's own Account together with its
+    // own vault is not a spend against the Account's daily limit (`xcr_storage::account_spending`),
     // so an estate larger than one day's limit is still distributed whole.
-    if ledger.vaults.contains_key(target_owner) || !pocket_bal.is_zero() {
+    if ledger.vaults.contains_key(target_owner) || !account_bal.is_zero() {
         let tl = ledger.vaults.get(target_owner).map_or(0, |v| v.timelock_ms);
         let cleared_vault = VaultState::new(Amount::ZERO, tl, 0, Hash32::ZERO);
-        let pocket_updates = if ledger.pockets.contains_key(target_owner) {
+        let account_updates = if ledger.accounts.contains_key(target_owner) {
             vec![(*target_owner, Amount::ZERO)]
         } else {
             Vec::new()
@@ -289,12 +289,12 @@ pub(super) fn handle_finalize_legacy_distribution(
             tx_id: Some(dist_tx_id),
             owner: *target_owner,
             vault: cleared_vault,
-            pocket_updates,
+            account_updates,
             fee_burned: Amount::ZERO,
         })?;
     }
-    // Recorded after the record that empties the owner's Pocket, so that record is the first
-    // this operation writes: it is the one a seal must have reserved the Pocket for.
+    // Recorded after the record that empties the owner's Account, so that record is the first
+    // this operation writes: it is the one a seal must have reserved the Account for.
     if first_finalization {
         st.finalized_epoch = Some(active_epoch.0);
         ledger.append_nosync(WalRecord::UpsertLegacyState {
@@ -305,7 +305,7 @@ pub(super) fn handle_finalize_legacy_distribution(
         open_estate_escrow(rules, ledger, target_owner, &policy, active_epoch)?;
     }
 
-    // 2. Distribute 100% of divisible XCR (`Pocket + Safety Vault`) by exact basis points, or,
+    // 2. Distribute 100% of divisible XCR (`Account + Safety Vault`) by exact basis points, or,
     // once the heirs' claim window has closed, between the heirs who claimed.
     let mut new_announcements = Vec::new();
     if !total_xcr.is_zero() {
@@ -361,7 +361,7 @@ pub(super) fn handle_finalize_legacy_distribution(
             tx_id: tok_tx,
             asset: None,
             balance_updates,
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })?;
     }
@@ -389,7 +389,7 @@ pub(super) fn handle_finalize_legacy_distribution(
                 tx_id: deed_tx,
                 deed: Some(deed),
                 endorsement: None,
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })?;
         }
@@ -412,10 +412,10 @@ pub(super) fn handle_finalize_legacy_distribution(
     ))
 }
 
-/// Whether `owner` holds XCR in its Pocket or Safety Vault.
+/// Whether `owner` holds XCR in its Account or Safety Vault.
 fn holds_xcr(ledger: &PersistentLedger, owner: &Address) -> bool {
     ledger
-        .pockets
+        .accounts
         .get(owner)
         .is_some_and(|p| !p.state.balance.is_zero())
         || ledger
@@ -426,8 +426,8 @@ fn holds_xcr(ledger: &PersistentLedger, owner: &Address) -> bool {
 
 /// The owners whose estates the seal opening `next_epoch` pays out: plans whose grace window
 /// has ended, and finalized estates that have received XCR since. A seal pays an estate out
-/// only if it reserves the owner's Pocket (see [`advance_legacy_policies_at_epoch`]), so the
-/// proposer reserves the Pockets of these owners.
+/// only if it reserves the owner's Account (see [`advance_legacy_policies_at_epoch`]), so the
+/// proposer reserves the Accounts of these owners.
 pub fn estates_due_at(ledger: &PersistentLedger, next_epoch: EpochId) -> Vec<Address> {
     ledger
         .legacy_states
@@ -446,13 +446,13 @@ pub fn estates_due_at(ledger: &PersistentLedger, next_epoch: EpochId) -> Vec<Add
 /// foundations, or friends who had zero prior knowledge of the plan, the grace window begins and
 /// finalizes automatically once `inactivity_epochs + grace_epochs` elapses!
 ///
-/// Paying an estate out empties the owner's Pocket, so it is a spend like a seal's operations,
-/// and payments are not ordered by seals: a payment from that Pocket final at the same moment
+/// Paying an estate out empties the owner's Account, so it is a spend like a seal's operations,
+/// and payments are not ordered by seals: a payment from that Account final at the same moment
 /// would be applied before the payout on some nodes and after it on others, and they would
 /// pay the heirs different sums. An estate is therefore paid out only by a seal that reserves
-/// the owner's Pocket (`reserved`, CONSENSUS_PONC §4.2.2): every node then applies exactly the
+/// the owner's Account (`reserved`, CONSENSUS_PONC §4.2.2): every node then applies exactly the
 /// payments the seal counted before it, and none that could race it. An owner without a
-/// Pocket has nothing a payment could take. A due estate the seal did not reserve waits for a
+/// Account has nothing a payment could take. A due estate the seal did not reserve waits for a
 /// later seal, on every node alike.
 ///
 /// `rules` are those of the seal; under them a first distribution opens the heirs' claim
@@ -487,7 +487,7 @@ pub fn advance_legacy_policies_at_epoch(
     // once ask for either with an unsigned, free RPC; the seal now does both on every node.)
     let due_finalizations: Vec<Address> = estates_due_at(ledger, next_epoch)
         .into_iter()
-        .filter(|owner| reserved.contains(owner) || !ledger.pockets.contains_key(owner))
+        .filter(|owner| reserved.contains(owner) || !ledger.accounts.contains_key(owner))
         .collect();
     for owner in due_finalizations {
         let _ = handle_finalize_legacy_distribution(

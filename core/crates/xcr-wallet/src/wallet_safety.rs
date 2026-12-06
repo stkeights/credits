@@ -100,7 +100,7 @@ impl SafetyView {
         network: xcr_consensus::NetworkProfile,
     ) {
         let keys = xcr_sdk::network_seed(decoy_seed, network);
-        let addr = xcr_sdk::pocket_keypair(&keys).address().short_hex();
+        let addr = xcr_sdk::account_keypair(&keys).address().short_hex();
         self.new_decoy = Some((addr, encode_mnemonic_24(decoy_seed)));
     }
 }
@@ -216,7 +216,7 @@ pub fn after_send(view: &mut SafetyView, to: &str, amount: Amount, mainnet: bool
     true
 }
 
-/// A balance change the wallet's history noticed (`PocketBook::observe`), or a private payment
+/// A balance change the wallet's history noticed (`AccountBook::observe`), or a private payment
 /// it collected. Raises an alert if the user wants one. Returns the alert text.
 pub fn after_balance_change(view: &mut SafetyView, kind: &str, amount: Amount) -> Option<String> {
     let s = view.notebook.alerts;

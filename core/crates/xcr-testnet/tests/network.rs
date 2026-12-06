@@ -69,7 +69,7 @@ fn payments_confirm_across_the_network() {
     });
     net.wait_for_agreement(&all, WAIT);
 
-    // Alice opens her Pocket through node 2; it exists on every node from the next seal.
+    // Alice opens her Account through node 2; it exists on every node from the next seal.
     let (alice, alice_addr) = net.new_wallet("alice", [0x7a; 32], 2);
     net.wait_for_balance(&alice_addr, xcr(20), &all, WAIT);
 
@@ -249,8 +249,8 @@ fn a_partition_heals_into_one_network() {
 
 /// Proves CLAIM-PRIV-01: on a network whose pool takes deposits, an ordinary payment between
 /// two wallets is private by default. Alice's wallet tops her private balance up from her
-/// Pocket (auto-shield) and pays Bob's private address with a pool spend that is final in one
-/// round trip, well inside one epoch. No Pocket moves for it and the pool's public total moves
+/// Account (auto-shield) and pays Bob's private address with a pool spend that is final in one
+/// round trip, well inside one epoch. No Account moves for it and the pool's public total moves
 /// only by the fees, so sender, recipient and amount stay hidden; Bob's viewing key opens what
 /// he was paid and anyone else's opens nothing. Paying a public address is refused unless the
 /// payer chooses it (`--public`), and then it goes publicly.
@@ -290,7 +290,7 @@ fn an_ordinary_payment_is_private_by_default_and_final_in_one_round_trip() {
     );
     assert_eq!(net.balance(&alice_addr, 3), Some(xcr(20)));
 
-    // Allowed: Alice pays Bob's private address, by default. Her wallet shields her Pocket
+    // Allowed: Alice pays Bob's private address, by default. Her wallet shields her Account
     // first (below the default target, her daily limit), then spends from the pool.
     let sent = cli_pay(
         &alice,
@@ -346,7 +346,7 @@ fn an_ordinary_payment_is_private_by_default_and_final_in_one_round_trip() {
     }
     let agreed = net.wait_for_agreement(&all, WAIT);
 
-    // Hidden: neither Pocket moved for the payment, and the pool's public total moved only by
+    // Hidden: neither Account moved for the payment, and the pool's public total moved only by
     // the two fees (the deposit's and the spend's), never by the amount.
     for i in all.clone() {
         assert_eq!(net.balance(&alice_addr, i), Some(Amount::ZERO), "node {i}");

@@ -56,7 +56,7 @@ fn xcr(n: u64) -> Amount {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_contracts::keys::pocket_keypair(seed).address()
+    xcr_contracts::keys::account_keypair(seed).address()
 }
 
 /// Alice may spend 10 XCR a day; Bob has an inheritance plan, so his payments show him alive.
@@ -75,12 +75,12 @@ fn world(name: &str) -> (PersistentLedger, std::path::PathBuf) {
         })
         .unwrap();
     for (seed, balance) in [(&ALICE, xcr(100)), (&BOB, xcr(200))] {
-        let kp = xcr_contracts::keys::pocket_keypair(seed);
+        let kp = xcr_contracts::keys::account_keypair(seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(balance, xcr(10)),
+                state: AccountState::new(balance, xcr(10)),
             })
             .unwrap();
     }
@@ -131,7 +131,7 @@ fn free_transfer(amount: Amount, slot: u8) -> NodeRpcRequest {
 
 /// Alice's free transfer of `amount` to Bob in slot `slot` of `day`.
 fn free_transfer_on(day: u64, amount: Amount, slot: u8) -> NodeRpcRequest {
-    let (sender, sender_pubkey, tx_id, sig65) =
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
         sign_free_transfer(&crate::test_chain(), &ALICE, &addr(&BOB), day, slot, amount).unwrap();
     NodeRpcRequest::FreeDailyTransfer {
         tx_id,
@@ -141,7 +141,7 @@ fn free_transfer_on(day: u64, amount: Amount, slot: u8) -> NodeRpcRequest {
         utc_day: day,
         slot_index: slot,
         amount,
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -201,12 +201,12 @@ fn two_nodes_applying_the_same_seal_at_different_moments_reach_the_same_root() {
     apply_bob_payment(&mut b);
 
     assert_eq!(a.state_merkle_root(), b.state_merkle_root());
-    assert_eq!(a.pockets, b.pockets);
+    assert_eq!(a.accounts, b.accounts);
     assert_eq!(a.legacy_states, b.legacy_states);
     // Bob was alive at the epoch his payment was certified in, on both.
     assert_eq!(a.legacy_states[&addr(&BOB)].last_active_epoch, 5);
     // Alice's free transfer counted against her limit, on the seal's day.
-    let alice = &a.pockets[&addr(&ALICE)].state;
+    let alice = &a.accounts[&addr(&ALICE)].state;
     assert_eq!(
         (alice.balance, alice.daily_spent, alice.current_day),
         (xcr(97), xcr(3), DAY)
@@ -214,10 +214,10 @@ fn two_nodes_applying_the_same_seal_at_different_moments_reach_the_same_root() {
 
     // Replaying the log gives the same state: the seal's day is in it.
     let root = a.state_merkle_root();
-    let pockets = a.pockets.clone();
+    let accounts = a.accounts.clone();
     drop(a);
     let a = PersistentLedger::open(dir_a.join("credit.wal")).unwrap();
-    assert_eq!(a.pockets, pockets);
+    assert_eq!(a.accounts, accounts);
     assert_eq!(a.state_merkle_root(), root);
     let _ = fs::remove_dir_all(dir_a);
     let _ = fs::remove_dir_all(dir_b);
@@ -229,7 +229,7 @@ fn a_contract_spend_over_the_daily_limit_is_refused_and_the_next_seal_day_resets
     apply_seal_5(&mut ledger);
     // The dry run a node makes before listing an operation sees the same refusal.
     let refused = ledger.with_seal_clock(EpochId(6), SEAL_TIME + 60, |l| {
-        l.check_only(|l| run_op(l, &free_transfer(xcr(8), 1)))
+        l.preflight(|l| run_op(l, &free_transfer(xcr(8), 1)))
     });
     assert!(xcr_storage::over_daily_limit(&refused.0.unwrap_err()).is_some());
     // A seal on the next day: the limit is fresh.
@@ -240,7 +240,7 @@ fn a_contract_spend_over_the_daily_limit_is_refused_and_the_next_seal_day_resets
         })
         .unwrap();
     let next_day = (SEAL_TIME + 86_400) / 86_400;
-    let (sender, sender_pubkey, tx_id, sig65) = sign_free_transfer(
+    let (sender, sender_pubkey, tx_id, signature_bytes) = sign_free_transfer(
         &crate::test_chain(),
         &ALICE,
         &addr(&BOB),
@@ -257,7 +257,7 @@ fn a_contract_spend_over_the_daily_limit_is_refused_and_the_next_seal_day_resets
         utc_day: next_day,
         slot_index: 0,
         amount: xcr(8),
-        sig65,
+        signature_bytes,
     };
     let mutated = run_contract_request(
         &crate::test_chain(),
@@ -276,7 +276,7 @@ fn a_contract_spend_over_the_daily_limit_is_refused_and_the_next_seal_day_resets
     .unwrap()
     .1;
     assert!(mutated);
-    let alice = &ledger.pockets[&addr(&ALICE)].state;
+    let alice = &ledger.accounts[&addr(&ALICE)].state;
     assert_eq!((alice.daily_spent, alice.current_day), (xcr(8), next_day));
     let _ = fs::remove_dir_all(dir);
 }
@@ -304,12 +304,12 @@ fn a_free_transfer_runs_only_in_a_seal_of_its_own_day() {
         assert_eq!(ledger.record_count(), records, "nothing is written");
     }
     // The dry run a node makes before listing the operation sees the same refusal.
-    let checked = ledger.check_only(|l| run_op(l, &free_transfer_on(DAY + 1, xcr(1), 0)));
+    let checked = ledger.preflight(|l| run_op(l, &free_transfer_on(DAY + 1, xcr(1), 0)));
     assert!(xcr_storage::free_transfer_off_seal_day(&checked.0.unwrap_err()).is_some());
     for slot in 0..3 {
         assert!(run_op(&mut ledger, &free_transfer(xcr(1), slot)).unwrap());
     }
     ledger.commit_group().unwrap();
-    assert_eq!(ledger.pockets[&addr(&ALICE)].state.balance, xcr(97));
+    assert_eq!(ledger.accounts[&addr(&ALICE)].state.balance, xcr(97));
     let _ = fs::remove_dir_all(dir);
 }

@@ -38,7 +38,7 @@
 //! time: the order and the time come from the epoch's seal (`contract_ops`,
 //! `docs/CONSENSUS_PONC.md` §4.2.1). A handler must therefore decide everything from the
 //! request, the ledger and the `now_unix` it is given, and never from the node's own clock.
-//! Handlers do not change `PocketState::nonce`, so payment nonces never wait on a contract.
+//! Handlers do not change `AccountState::nonce`, so payment nonces never wait on a contract.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -47,7 +47,7 @@ use xcr_types::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
 #[cfg(test)]
-use xcr_contracts::checks::DigitalCheck;
+use xcr_contracts::checks::DigitalCheque;
 use xcr_contracts::htlc_offers::AtomicSwapOffer;
 #[cfg(test)]
 use xcr_contracts::paychan::{PayChanVoucher, SubBitPayChanVoucher};
@@ -55,9 +55,9 @@ use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
 use xcr_storage::PersistentLedger;
 #[cfg(test)]
 use xcr_storage::WalRecord;
-use xcr_types::{Amount, Hash32};
 #[cfg(test)]
-use xcr_types::{MIN_BASE_FEE_BITS, PocketState};
+use xcr_types::{AccountState, MIN_BASE_FEE_BITS};
+use xcr_types::{Amount, Hash32};
 
 /// Values each request handler may need, computed once per request.
 #[derive(Clone, Copy)]
@@ -151,15 +151,21 @@ fn execute_contract_rpc_unchecked(
         return write_outcome(ledger, unsettled_fee_bits, outcome);
     }
     match req {
-        req @ NodeRpcRequest::PostSwapOffer { .. } => {
-            handle_post_swap_offer(chain, req, ledger, swap_offers, unsettled_fee_bits, &ctx)
-        }
+        req @ NodeRpcRequest::PostSwapOffer { .. } => handle_post_swap_offer(
+            chain,
+            req,
+            ledger,
+            swap_offers,
+            unsettled_fee_bits,
+            rules,
+            &ctx,
+        ),
 
         NodeRpcRequest::GetSwapOffers => {
             let offers: Vec<Vec<u8>> = swap_offers
                 .values()
                 .filter(|(expiry_unix, _)| *expiry_unix > now_unix)
-                .take(32)
+                .take(20)
                 .map(|(_, raw)| raw.clone())
                 .collect();
             Ok((NodeRpcResponse::SwapOfferList { offers }, false))

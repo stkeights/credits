@@ -134,7 +134,7 @@ pub(crate) fn cmd_supply_check(opts: &CliOpts) {
     let CliOpts { node_addr, .. } = opts.clone();
     match cli_supply_check(node_addr) {
         Ok(NodeRpcResponse::SupplyAndContractsSummary {
-            pockets_total,
+            accounts_total,
             stealth_utxos_total,
             locked_contracts_total,
             circulating_supply,
@@ -146,7 +146,7 @@ pub(crate) fn cmd_supply_check(opts: &CliOpts) {
             println!("=== FORMAL CARDANO-STYLE SUPPLY & CONTRACT AUDIT ===");
             println!(
                 "Pockets Balance Sum   : {}",
-                pockets_total.format_symbolic()
+                accounts_total.format_symbolic()
             );
             println!(
                 "Stealth UTXOs Sum     : {}",

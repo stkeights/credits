@@ -215,6 +215,45 @@ pub(super) fn parse_bencode_value<'a>(
     }
 }
 
+fn is_acceptable_krpc_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    let loopback_disallowed = !cfg!(test) && ip.is_loopback();
+    !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !is_cgnat
+        && !loopback_disallowed
+        && o[0] != 0
+        && o[0] < 240
+}
+
+fn is_acceptable_krpc_v6(ip: Ipv6Addr) -> bool {
+    if ip.to_ipv4_mapped().is_some() {
+        return false;
+    }
+    let segs = ip.segments();
+    let first = segs[0];
+    let loopback_disallowed = !cfg!(test) && ip.is_loopback();
+    let is_teredo = first == 0x2001 && segs[1] == 0x0000;
+    let is_6to4 = first == 0x2002;
+    let is_nat64 = first == 0x0064 && segs[1] == 0xff9b;
+    let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let is_v4_compat = segs[0..6] == [0; 6] && !ip.is_loopback() && !ip.is_unspecified();
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !loopback_disallowed
+        && !is_teredo
+        && !is_6to4
+        && !is_nat64
+        && !is_discard
+        && !is_v4_compat
+        && (first & 0xfe00) != 0xfc00
+        && (first & 0xffc0) != 0xfe80
+}
+
 /// Safely parses a BEP-5 KRPC response or query packet (`<= 8 KiB`), extracting compact 6-byte
 /// IPv4 (and 18-byte IPv6) `values`, 26-byte `nodes`, 38-byte BEP-32 `nodes6`, `token`, and
 /// query arguments.
@@ -256,7 +295,7 @@ pub fn decode_krpc_peers_and_nodes(packet: &[u8]) -> Option<KrpcDecodedResponse>
                     if b.len() == 6 {
                         let port = u16::from_be_bytes([b[4], b[5]]);
                         let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-                        if port != 0 && !ip.is_unspecified() && !ip.is_broadcast() {
+                        if port != 0 && is_acceptable_krpc_v4(ip) {
                             let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
                             if !out.peers.contains(&sa) {
                                 out.peers.push(sa);
@@ -266,7 +305,7 @@ pub fn decode_krpc_peers_and_nodes(packet: &[u8]) -> Option<KrpcDecodedResponse>
                         let ip_octets: [u8; 16] = b[0..16].try_into().ok()?;
                         let port = u16::from_be_bytes([b[16], b[17]]);
                         let ip = Ipv6Addr::from(ip_octets);
-                        if port != 0 && !ip.is_unspecified() {
+                        if port != 0 && is_acceptable_krpc_v6(ip) {
                             let sa = SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0));
                             if !out.peers.contains(&sa) {
                                 out.peers.push(sa);
@@ -282,7 +321,7 @@ pub fn decode_krpc_peers_and_nodes(packet: &[u8]) -> Option<KrpcDecodedResponse>
                     let node_id: [u8; 20] = chunk[0..20].try_into().ok()?;
                     let ip = Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23]);
                     let port = u16::from_be_bytes([chunk[24], chunk[25]]);
-                    if port != 0 && !ip.is_unspecified() && !ip.is_broadcast() {
+                    if port != 0 && is_acceptable_krpc_v4(ip) {
                         out.nodes.push(MainlineDhtNode {
                             node_id,
                             addr: SocketAddrV4::new(ip, port),
@@ -298,7 +337,7 @@ pub fn decode_krpc_peers_and_nodes(packet: &[u8]) -> Option<KrpcDecodedResponse>
                     let octets: [u8; 16] = chunk[20..36].try_into().ok()?;
                     let ip = Ipv6Addr::from(octets);
                     let port = u16::from_be_bytes([chunk[36], chunk[37]]);
-                    if port != 0 && !ip.is_unspecified() && !ip.is_multicast() {
+                    if port != 0 && is_acceptable_krpc_v6(ip) {
                         out.nodes6.push(MainlineDhtNode6 {
                             node_id,
                             addr: SocketAddrV6::new(ip, port, 0, 0),

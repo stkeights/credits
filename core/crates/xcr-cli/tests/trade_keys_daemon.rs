@@ -145,7 +145,7 @@ fn wallet(dir: &Path, name: &str, node: SocketAddr) -> Wallet {
 
 fn balance(w: &Wallet, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(&w.path), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -228,7 +228,7 @@ fn trade_keys_on_a_real_daemon() {
         node,
     ));
     let gold_hex = gold.to_string();
-    let key_pubkey = xcr_sdk::pocket_keypair(&key.seed).public_key();
+    let key_pubkey = xcr_sdk::account_keypair(&key.seed).public_key();
     let key_hex = format!("{:02x}{}", key_pubkey.scheme as u8, key_pubkey.merkle_root);
 
     // Without limits the wallet refuses, saying what to add, and so does the node when asked
@@ -242,7 +242,7 @@ fn trade_keys_on_a_real_daemon() {
     )
     .unwrap_err();
     assert!(e.to_string().contains("--min-sell-bits"), "{e}");
-    let (owner, actor_pubkey, tx_id, sig65) = sign_restricted_key_bind(
+    let (owner, actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_bind(
         &xcr_cli::cli_chain(),
         &alice.seed,
         &key_pubkey,
@@ -265,7 +265,7 @@ fn trade_keys_on_a_real_daemon() {
             price_bits: 0,
             fee: fee(),
             salt: salt(2),
-            sig65,
+            signature_bytes,
         },
         Duration::from_secs(20),
     ));
@@ -340,7 +340,7 @@ fn trade_keys_on_a_real_daemon() {
     assert_eq!(balance(&alice, node), a3.checked_sub(fee()).unwrap());
     // A trade-only key without its limits: the command says what to add.
     let key2 = wallet(&dir, "key2", node);
-    let key2_pubkey = xcr_sdk::pocket_keypair(&key2.seed).public_key();
+    let key2_pubkey = xcr_sdk::account_keypair(&key2.seed).public_key();
     let key2_hex = format!(
         "{:02x}{}",
         key2_pubkey.scheme as u8, key2_pubkey.merkle_root

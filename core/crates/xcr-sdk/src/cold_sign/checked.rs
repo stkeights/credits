@@ -64,8 +64,8 @@ pub struct ColdPaymentOutput {
     /// with (the ephemeral key and the ML-KEM ciphertext, announced after the payment).
     pub stealth_output: StealthOutput,
     /// The output's claim witness.
-    pub kdf: [u8; 32],
-    /// The key the note to the recipient is sealed with, separate from `kdf` so claiming the
+    pub stealth_tweak: [u8; 32],
+    /// The key the note to the recipient is sealed with, separate from `stealth_tweak` so claiming the
     /// payment never reveals the note.
     pub memo_key: [u8; 32],
     /// Blinding of the amount's value commitment.
@@ -84,15 +84,16 @@ pub fn derive_cold_payment_output(
     amount: Amount,
     nonce: u64,
 ) -> Option<ColdPaymentOutput> {
-    let (stealth_output, kdf, memo_key) = derive_stealth_output_with_memo_key(recipient, entropy)?;
+    let (stealth_output, stealth_tweak, memo_key) =
+        derive_stealth_output_with_memo_key(recipient, entropy)?;
     let nonce_le = nonce.to_le_bytes();
-    // From the memo key, never from `kdf`, which the recipient publishes when claiming (XCR-07).
+    // From the memo key, never from `stealth_tweak`, which the recipient publishes when claiming (XCR-07).
     let gamma = Scalar::hash_from_parts("XCR.COLD.GAMMA.V2", &[&memo_key, &nonce_le]);
     let bulletproof_seed = domain_hash("XCR.COLD.BP.V2", &[&memo_key, &nonce_le]).0;
     let value_commitment = PedersenCommitment::commit(amount, gamma).to_bytes();
     Some(ColdPaymentOutput {
         stealth_output,
-        kdf,
+        stealth_tweak,
         memo_key,
         gamma,
         value_commitment,

@@ -93,7 +93,7 @@ pub(super) enum VerifyTask {
 ///
 /// The key is the one that may act for the address now: the key it hashes from, or after a
 /// key change the key record's active key (`docs/KEY_ROTATION_PLAN.md`). A key changes only in
-/// a seal that reserves the Pocket, and while a seal that reserves it is being decided no
+/// a seal that reserves the Account, and while a seal that reserves it is being decided no
 /// member votes for its payments (`payment_guards`), so a copy taken here cannot go stale
 /// under a vote that counts.
 pub(super) struct SenderKey {
@@ -106,11 +106,11 @@ impl SenderKey {
         let TransactionKind::FastTransfer { from, .. } = &tx.kind else {
             return None;
         };
-        let pocket = ledger.pockets.get(from)?;
+        let account = ledger.accounts.get(from)?;
         let public_key = ledger
             .key_records
             .get(from)
-            .map_or(pocket.public_key, |record| record.active_pubkey);
+            .map_or(account.public_key, |record| record.active_pubkey);
         Some(Self {
             public_key,
             bundle: ledger.key_bundles.get(from).cloned(),
@@ -138,7 +138,7 @@ pub(super) enum PaymentRejection {
     AmountOverflow,
     Account(AccountError),
     InvalidBulletproof,
-    /// The committee is deciding a seal whose operations spend from the sender's Pocket.
+    /// The committee is deciding a seal whose operations spend from the sender's Account.
     HeldForSeal,
 }
 
@@ -180,8 +180,11 @@ pub(super) fn verified_key(tx: &Transaction, value_commitment: &[u8; 32]) -> ([u
     )
 }
 
+/// Bounded Bulletproof verification queue capacity (`NODE-10`).
+pub(super) const MAX_PENDING_BP_VERIFY_JOBS: usize = 256;
+
 pub(super) struct BulletproofVerifierPool {
-    pub(super) job_tx: mpsc::Sender<VerifyTask>,
+    pub(super) job_tx: mpsc::SyncSender<VerifyTask>,
     pub(super) done_rx: mpsc::Receiver<(VerifyTask, Verdict)>,
 }
 
@@ -196,7 +199,7 @@ impl BulletproofVerifierPool {
                 .unwrap_or(1)
                 .clamp(1, 8)
         };
-        let (job_tx, job_rx) = mpsc::channel::<VerifyTask>();
+        let (job_tx, job_rx) = mpsc::sync_channel::<VerifyTask>(MAX_PENDING_BP_VERIFY_JOBS);
         let (done_tx, done_rx) = mpsc::channel::<(VerifyTask, Verdict)>();
         let shared_rx = Arc::new(Mutex::new(job_rx));
         for worker_idx in 0..workers {

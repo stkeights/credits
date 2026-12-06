@@ -32,19 +32,19 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pockets (RPC tags 122-123).
+//! Family Accounts (RPC tags 122-123).
 //!
 //! The requests are sealed operations (`xcr_request_handlers::family`), run through the
 //! node's contract dispatch. The read-only answer and the limit a spend is checked against
 //! are re-exported here for the rest of the node.
 
-pub use xcr_request_handlers::family::{MAX_LIMITED_KEY_LIFETIME_SECS, family_pocket_record};
+pub use xcr_request_handlers::family::{MAX_LIMITED_KEY_LIFETIME_SECS, family_account_record};
 pub use xcr_request_handlers::limited_keys::effective_limits;
 
 #[cfg(test)]
 use xcr_contracts::limited_keys::LimitedKeyGrant;
 #[cfg(test)]
-use xcr_net_link::{FamilyPocketWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse};
+use xcr_net_link::{FamilyAccountWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
 use xcr_storage::{PersistentLedger, WalRecord};
 #[cfg(test)]
@@ -62,3 +62,8 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 #[path = "family_tests.rs"]
 mod tests;
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(deprecated)]
+pub use xcr_request_handlers::family::family_pocket_record;
+// xcr-rename: keep-end

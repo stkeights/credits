@@ -928,6 +928,7 @@ fn archives() -> Result<(), String> {
         target: "linux-x86_64",
         channel: Some("testnet"),
         tag: Some("v1"),
+        min_tag: None,
     };
     decision(
         "xcr-release.archive an unsigned manifest was accepted",
@@ -948,6 +949,7 @@ fn archives() -> Result<(), String> {
                     target: "linux-x86_64",
                     channel: None,
                     tag: None,
+                    min_tag: None,
                 },
                 bytes,
             )

@@ -40,7 +40,7 @@ use xcr_contracts::cancel_copilot::{sign_copilot_cancel, sign_copilot_register};
 use xcr_contracts::cancellable_sends::{sign_cancellable_send, sign_cancellable_send_cancel};
 use xcr_crypto::PublicKey;
 use xcr_storage::CANCELLABLE_PENDING;
-use xcr_types::{EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, EpochId, Hash32};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
@@ -65,11 +65,11 @@ fn fee() -> Amount {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_contracts::keys::pocket_keypair(seed).address()
+    xcr_contracts::keys::account_keypair(seed).address()
 }
 
 fn key(seed: &[u8; 32]) -> PublicKey {
-    xcr_contracts::keys::pocket_keypair(seed).public_key()
+    xcr_contracts::keys::account_keypair(seed).public_key()
 }
 
 fn ledger(name: &str) -> (PersistentLedger, PathBuf) {
@@ -88,12 +88,12 @@ fn ledger(name: &str) -> (PersistentLedger, PathBuf) {
         })
         .unwrap();
     for seed in [ALICE, BOB, CAROL, DAVE, MALLORY] {
-        let kp = xcr_contracts::keys::pocket_keypair(&seed);
+        let kp = xcr_contracts::keys::account_keypair(&seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(200), xcr(1_000)),
+                state: AccountState::new(xcr(200), xcr(1_000)),
             })
             .unwrap();
     }
@@ -101,7 +101,7 @@ fn ledger(name: &str) -> (PersistentLedger, PathBuf) {
 }
 
 fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> Amount {
-    l.pockets[&addr(seed)].state.balance
+    l.accounts[&addr(seed)].state.balance
 }
 
 /// `owner`'s signed registration of `copilot` (`None` removes the co-pilot).
@@ -194,7 +194,7 @@ fn in_force(l: &PersistentLedger, at: u64) -> Option<PublicKey> {
     effective_copilot(l.copilot_record(&addr(&ALICE)).as_ref(), at)
 }
 
-/// Everything the ledger accounts for: Pockets, locked money and burned fees never change in
+/// Everything the ledger accounts for: Accounts, locked money and burned fees never change in
 /// sum, whatever a co-pilot does.
 fn accounted(l: &PersistentLedger) -> u128 {
     l.total_live_accounted_bits() + l.total_burned.bits() as u128
@@ -372,12 +372,12 @@ fn a_registration_needs_the_owners_own_signature_and_fee() {
 }
 
 /// The first record a registration writes takes its fee from the owner, and a co-pilot's cancel
-/// takes money from nobody: this is what lets a seal reserve the right Pockets for them
+/// takes money from nobody: this is what lets a seal reserve the right Accounts for them
 /// (`docs/CONSENSUS_PONC.md` §4.2.2).
 #[test]
 fn a_registration_spends_only_from_the_owner_and_a_copilot_cancel_from_nobody() {
     let (mut l, _) = ledger("spenders");
-    l.watch_spenders();
+    l.track_debited_accounts();
     assert!(run(&mut l, &register_req(&ALICE, Some(&CAROL), 1), T0).2);
     assert_eq!(
         l.end_spend_guard().into_iter().collect::<Vec<_>>(),
@@ -385,7 +385,7 @@ fn a_registration_spends_only_from_the_owner_and_a_copilot_cancel_from_nobody() 
     );
     let (create, id) = create_req(xcr(5), T0 + 3_600, 2);
     assert!(run(&mut l, &create, T0 + 1).2);
-    l.watch_spenders();
+    l.track_debited_accounts();
     assert!(run(&mut l, &copilot_cancel_req(&CAROL, &id), T0 + 2).2);
     assert!(l.end_spend_guard().is_empty());
 }
@@ -647,7 +647,7 @@ fn state_root_is_the_same_on_every_node_and_after_wal_reopen() {
     b.append(WalRecord::UpsertCancellableSend {
         tx_id: Hash32::from_bytes([0x99; 32]),
         send: other,
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     })
     .unwrap();

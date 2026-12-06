@@ -42,8 +42,9 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use crate::transport::fragments::{
-    FRAG_MAGIC, FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES, REASSEMBLY_TIMEOUT,
-    Reassembler, canonical_peer_addr, send_packet, send_to_peer,
+    FRAG_AUTH_MAGIC, FRAG_MAGIC, FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES,
+    REASSEMBLY_TIMEOUT, Reassembler, canonical_peer_addr, send_packet, send_packet_authenticated,
+    send_to_peer, verify_authenticated_fragment,
 };
 use crate::transport::packet::{QuicPacket, write_quic_header};
 use crate::transport::retry_cookie::{
@@ -111,17 +112,7 @@ impl Drop for ReceiveThread {
 /// an IPv4 peer that way so a node bound to `[::]` can reach it. The flag has to be cleared
 /// before the bind.
 fn bind_udp(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
-    if bind_addr.is_ipv4() {
-        return UdpSocket::bind(bind_addr);
-    }
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
-    let _ = socket.set_only_v6(false);
-    socket.bind(&bind_addr.into())?;
-    Ok(UdpSocket::from(socket))
+    xcr_os_rng::bind_dual_stack_udp(bind_addr)
 }
 
 impl UdpQuicEndpoint {
@@ -262,7 +253,8 @@ impl UdpQuicEndpoint {
     /// received within one [`COOKIE_ROTATION_WINDOW`]); `None` means ask for one
     /// ([`Self::request_cookie`]). A handshake initiator echoes it in flight 1.
     pub fn peer_cookie(&self, peer: &SocketAddr) -> Option<[u8; 8]> {
-        let (cookie, at) = self.peers.get(peer)?.send_cookie?;
+        let peer = canonical_peer_addr(*peer);
+        let (cookie, at) = self.peers.get(&peer)?.send_cookie?;
         (at.elapsed() < COOKIE_ROTATION_WINDOW).then_some(cookie)
     }
 
@@ -271,6 +263,7 @@ impl UdpQuicEndpoint {
     /// [`Self::recv_packet`] and is then readable with [`Self::peer_cookie`]. Returns whether
     /// a request went out.
     pub fn request_cookie(&mut self, peer: SocketAddr) -> io::Result<bool> {
+        let peer = canonical_peer_addr(peer);
         if !Self::is_unicast_peer(&peer) || !self.ensure_peer_capacity(peer) {
             return Ok(false);
         }
@@ -346,6 +339,7 @@ impl UdpQuicEndpoint {
     /// Marks `peer` as cryptographically authenticated once a Noise P2P handshake completes,
     /// protecting its session and fragment reassembly pool from unauthenticated peer eviction.
     pub fn mark_peer_authenticated(&mut self, peer: SocketAddr) {
+        let peer = canonical_peer_addr(peer);
         let now = Instant::now();
         if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
             let session = self
@@ -361,11 +355,50 @@ impl UdpQuicEndpoint {
         self.retry_stash.retain(|p| p.peer != peer);
     }
 
+    /// Binds a secret 256-bit `SessionCipher` secret (`session_id`) to `peer` so all multi-datagram
+    /// P2P payloads use per-fragment authenticated `XQF3` MACs verified before `Reassembler`
+    /// insertion (`NODE-04`), defeating blind off-path IP-spoofed fragment eviction attacks.
+    pub fn set_peer_session_key(&mut self, peer: SocketAddr, session_secret: [u8; 32]) {
+        let peer = canonical_peer_addr(peer);
+        let frag_key = xcr_crypto::domain_hash("XCR.NET.XQF3_KEY_DERIVE.V1", &[&session_secret]).0;
+        let now = Instant::now();
+        if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
+            let session = self
+                .peers
+                .entry(peer)
+                .or_insert_with(|| PeerSession::new(now));
+            session.established = true;
+            session.frag_auth_key = Some(frag_key);
+            session.last_active = now;
+        } else if let Some(session) = self.peers.get_mut(&peer) {
+            session.established = true;
+            session.frag_auth_key = Some(frag_key);
+            session.last_active = now;
+        }
+        self.retry_stash.retain(|p| p.peer != peer);
+    }
+
+    /// Clears `peer`'s authenticated session state and zeroizes its fragment key when disconnected.
+    pub fn clear_peer_session(&mut self, peer: &SocketAddr) {
+        let peer = canonical_peer_addr(*peer);
+        if let Some(session) = self.peers.get_mut(&peer) {
+            session.established = false;
+            if let Some(ref mut key) = session.frag_auth_key {
+                xcr_crypto::zeroize_bytes(key);
+            }
+            session.frag_auth_key = None;
+        }
+        self.reassembler
+            .known_pending
+            .retain(|(a, _), _| *a != peer);
+    }
+
     /// Protects `peer` from eviction when the peer table is full, or lifts that protection.
     /// A node protects the few long-standing outbound peers it keeps as anchors, so a flood of
     /// new peers, authenticated or not, cannot push them out. Protecting a peer not yet in the
     /// table adds it if there is room. Returns whether `peer` is now protected.
     pub fn set_peer_protected(&mut self, peer: SocketAddr, protected: bool) -> bool {
+        let peer = canonical_peer_addr(peer);
         if !protected {
             if let Some(session) = self.peers.get_mut(&peer) {
                 session.protected = false;
@@ -419,9 +452,18 @@ impl UdpQuicEndpoint {
     }
 
     fn is_unicast_peer(peer: &SocketAddr) -> bool {
+        let peer = canonical_peer_addr(*peer);
+        if peer.port() == 0 {
+            return false;
+        }
         match peer.ip() {
             std::net::IpAddr::V4(v4) => {
-                !v4.is_broadcast() && !v4.is_multicast() && !v4.is_unspecified()
+                let o = v4.octets();
+                !v4.is_broadcast()
+                    && !v4.is_multicast()
+                    && !v4.is_unspecified()
+                    && o[0] != 0
+                    && o[0] < 240
             }
             std::net::IpAddr::V6(v6) => !v6.is_multicast() && !v6.is_unspecified(),
         }
@@ -435,6 +477,7 @@ impl UdpQuicEndpoint {
         channel: ChannelTag,
         payload: &[u8],
     ) -> io::Result<u64> {
+        let peer = canonical_peer_addr(peer);
         let now = Instant::now();
         let pkt_num = if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
             let session = self
@@ -452,8 +495,39 @@ impl UdpQuicEndpoint {
         self.tx_buf.reserve(HEADER_LEN + 18 + payload.len());
         write_quic_header(&mut self.tx_buf, self.connection_id, pkt_num);
         WireFrame::encode_raw_into(channel, payload, &mut self.tx_buf);
+
+        let use_session_frag_auth = self.tx_buf.len() > MAX_DATAGRAM_BYTES
+            && !matches!(
+                channel,
+                ChannelTag::P2pHandshake
+                    | ChannelTag::ClientRpcRequest
+                    | ChannelTag::ClientRpcResponse
+            )
+            && self
+                .peers
+                .get(&peer)
+                .and_then(|s| s.frag_auth_key)
+                .is_some();
+
+        if use_session_frag_auth {
+            let frag_key = self
+                .peers
+                .get(&peer)
+                .and_then(|s| s.frag_auth_key)
+                .expect("checked Some");
+            send_packet_authenticated(
+                &self.socket,
+                self.local_addr.is_ipv6(),
+                &mut self.next_fragment_id,
+                &self.tx_buf,
+                peer,
+                &frag_key,
+            )?;
+            return Ok(pkt_num);
+        }
+
         let cookies = if self.tx_buf.len() > MAX_DATAGRAM_BYTES {
-            if !self.is_known_peer(&peer) {
+            if !self.is_known_peer(&peer) || self.peer_cookie(&peer).is_none() {
                 let packet = std::mem::take(&mut self.tx_buf);
                 self.stash_for_retry(peer, &packet, now);
                 self.tx_buf = packet;
@@ -582,8 +656,42 @@ impl UdpQuicEndpoint {
             self.on_cookie_reply(src, echo, cookie, now);
             return None;
         }
+        if datagram.starts_with(&FRAG_AUTH_MAGIC) {
+            let frag_key = self.peers.get(&src).and_then(|s| s.frag_auth_key)?;
+            if !verify_authenticated_fragment(datagram, &frag_key) {
+                return None;
+            }
+            let packet = self.reassembler.absorb(src, true, datagram, now)?;
+            return QuicPacket::decode(&packet);
+        }
         if datagram.starts_with(&FRAG_MAGIC) {
             let header = FragmentHeader::parse(datagram)?;
+            let has_session_key = self
+                .peers
+                .get(&src)
+                .is_some_and(|s| s.frag_auth_key.is_some());
+            if has_session_key {
+                // `NODE-04`: Once `src` has an active `SessionCipher` (`XQF3`), unauthenticated
+                // `XQF2` datagrams without a valid return-routability cookie are dropped before
+                // touching `Reassembler`, and cookie-verified `XQF2` datagrams (e.g. re-handshake
+                // or co-hosted RPC) use `unknown_pending` so they can never evict `known_pending`.
+                if !self
+                    .cookie_guard
+                    .verify_cookie_at(src, &header.cookies.echo, now)
+                {
+                    if header.index == 0 && datagram.len() == MAX_DATAGRAM_BYTES {
+                        let reply = encode_cookie_reply(
+                            header.cookies.ret,
+                            self.cookie_guard.cookie_for_at(src, now),
+                        );
+                        let _ = send_to_peer(&self.socket, self.local_addr.is_ipv6(), &reply, src);
+                    }
+                    return None;
+                }
+                self.store_send_cookie(src, header.cookies.ret, now);
+                let packet = self.reassembler.absorb(src, false, datagram, now)?;
+                return QuicPacket::decode(&packet);
+            }
             let known = self.is_known_peer(&src);
             let stored = self
                 .peers

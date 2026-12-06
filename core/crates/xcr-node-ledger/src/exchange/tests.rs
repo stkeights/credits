@@ -47,7 +47,7 @@ use xcr_contracts::order_book::{sign_converting_payment, sign_token_fee_transfer
 use xcr_contracts::polls::{sign_poll_create, sign_poll_delegate, sign_poll_vote};
 use xcr_contracts::tokens::TokenIssue;
 use xcr_crypto::domain_hash;
-use xcr_types::PocketState;
+use xcr_types::AccountState;
 
 #[test]
 fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
@@ -60,9 +60,9 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
     let bob_seed = [0xB2; 32];
     let zero_xcr_user = [0xC3; 32];
 
-    let akp = xcr_contracts::keys::pocket_keypair(&alice_seed);
-    let bkp = xcr_contracts::keys::pocket_keypair(&bob_seed);
-    let zkp = xcr_contracts::keys::pocket_keypair(&zero_xcr_user);
+    let akp = xcr_contracts::keys::account_keypair(&alice_seed);
+    let bkp = xcr_contracts::keys::account_keypair(&bob_seed);
+    let zkp = xcr_contracts::keys::account_keypair(&zero_xcr_user);
 
     let mut ledger = PersistentLedger::open(&wal_path).unwrap();
     ledger
@@ -76,10 +76,10 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
         .unwrap();
     for (kp, credits) in [(&akp, 50u64), (&bkp, 50u64), (&zkp, 0u64)] {
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(credits).unwrap(),
                     Amount::from_credits(100).unwrap(),
                 ),
@@ -113,7 +113,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             decimals: gold.decimals,
             fee: gold.fee,
             salt: gold.salt,
-            sig65: gold.sig65,
+            signature_bytes: gold.signature_bytes,
         },
         &mut ledger,
         &mut swap_offers,
@@ -142,7 +142,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             units: 50,
             fee,
             salt: [2u8; 16],
-            sig65: xsig,
+            signature_bytes: xsig,
         },
         &mut ledger,
         &mut swap_offers,
@@ -150,7 +150,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
     )
     .unwrap();
     assert!(m2);
-    assert!(ledger.pockets[&zkp.address()].state.balance.is_zero());
+    assert!(ledger.accounts[&zkp.address()].state.balance.is_zero());
 
     // Bob posts a resting Bid on GOLD: 100 units @ 10,000 bits (0.01 XCR) each -> escrows 1.00 XCR
     let bid = LimitOrder::sign_new(
@@ -177,7 +177,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             immediate_or_cancel: false,
             fee: bid.fee,
             salt: bid.salt,
-            sig65: bid.sig65,
+            signature_bytes: bid.signature_bytes,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -206,7 +206,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             units: 20,
             fee_token_units: 1,
             salt: [4u8; 16],
-            sig65: bsig,
+            signature_bytes: bsig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -244,7 +244,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             min_out_amount_or_units: 100_000,
             fee,
             salt: [5u8; 16],
-            sig65: br_sig,
+            signature_bytes: br_sig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -271,7 +271,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             stealth_uri: "address/private:test".to_owned(),
             fee: hfee,
             salt: [0u8; 16],
-            sig65: hsig,
+            signature_bytes: hsig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -301,7 +301,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
                 lane_seq: 0,
                 amount: Amount::from_chips(50).unwrap(),
                 fee,
-                sig65: lsig,
+                signature_bytes: lsig,
             },
             &mut ledger,
             &mut unsettled_fees,
@@ -340,7 +340,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             max_xcr_debit: Amount::from_credits(1).unwrap(),
             fee,
             salt: [6u8; 16],
-            sig65: bad_sig,
+            signature_bytes: bad_sig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -374,7 +374,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             max_xcr_debit: Amount::from_credits(3).unwrap(),
             fee,
             salt: [7u8; 16],
-            sig65: ok_sig,
+            signature_bytes: ok_sig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -408,7 +408,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             content_hash: chash,
             fee,
             salt: [8u8; 16],
-            sig65: asig,
+            signature_bytes: asig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -441,7 +441,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             expiry_unix: 1_900_000_000,
             fee,
             salt: [9u8; 16],
-            sig65: att_sig,
+            signature_bytes: att_sig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -463,7 +463,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             expiry_unix: 0,
             fee: Amount::ZERO,
             salt: [0u8; 16],
-            sig65: rsig,
+            signature_bytes: rsig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -487,7 +487,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             deadline_unix: 0,
             choice: 0,
             salt: [10u8; 16],
-            sig65: dsig,
+            signature_bytes: dsig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -517,7 +517,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
         deadline_unix: 1_900_000_000,
         choice: 0,
         salt: [11u8; 16],
-        sig65: psig,
+        signature_bytes: psig,
     };
     // Mainnet has no polls: the same valid poll is refused and changes nothing.
     let mainnet_rules =
@@ -556,7 +556,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             deadline_unix: 0,
             choice: 1,
             salt: [0u8; 16],
-            sig65: vsig,
+            signature_bytes: vsig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -583,7 +583,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             strict_allowlist_only: false,
             allowlist: Vec::new(),
             salt: [12u8; 16],
-            sig65: ssig,
+            signature_bytes: ssig,
         },
         &mut ledger,
         &mut unsettled_fees,
@@ -639,12 +639,12 @@ fn lane_ledger(name: &str) -> (PersistentLedger, std::path::PathBuf) {
         })
         .unwrap();
     for seed in [LANE_ALICE_SEED, LANE_BOB_SEED] {
-        let kp = xcr_contracts::keys::pocket_keypair(&seed);
+        let kp = xcr_contracts::keys::account_keypair(&seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(100).unwrap(),
                 ),
@@ -655,11 +655,11 @@ fn lane_ledger(name: &str) -> (PersistentLedger, std::path::PathBuf) {
 }
 
 fn lane_addr(seed: &[u8; 32]) -> Address {
-    xcr_contracts::keys::pocket_keypair(seed).address()
+    xcr_contracts::keys::account_keypair(seed).address()
 }
 
 fn lane_balance(ledger: &PersistentLedger, seed: &[u8; 32]) -> Amount {
-    ledger.pockets[&lane_addr(seed)].state.balance
+    ledger.accounts[&lane_addr(seed)].state.balance
 }
 
 /// Runs `req` at seal time `now_unix`: `(accepted, changed anything, message)`.
@@ -691,7 +691,7 @@ fn run_lane_op(
 fn lane_pay_v1(lane_id: u32, lane_seq: u64, amount: Amount) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let recipient = lane_addr(&LANE_BOB_SEED);
-    let (sender, sender_pubkey, tx_id, sig65) = sign_parallel_lane_pay(
+    let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::test_chain(),
         &LANE_ALICE_SEED,
         &recipient,
@@ -710,7 +710,7 @@ fn lane_pay_v1(lane_id: u32, lane_seq: u64, amount: Amount) -> NodeRpcRequest {
         lane_seq,
         amount,
         fee,
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -723,17 +723,18 @@ fn lane_pay_v2(
 ) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let recipient = lane_addr(&LANE_BOB_SEED);
-    let (sender, sender_pubkey, tx_id, sig65) = xcr_contracts::lanes::sign_parallel_lane_pay_v2(
-        &crate::test_chain(),
-        &LANE_ALICE_SEED,
-        &recipient,
-        lane_id,
-        lane_seq,
-        amount,
-        fee,
-        not_before_unix,
-    )
-    .unwrap();
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
+        xcr_contracts::lanes::sign_parallel_lane_pay_v2(
+            &crate::test_chain(),
+            &LANE_ALICE_SEED,
+            &recipient,
+            lane_id,
+            lane_seq,
+            amount,
+            fee,
+            not_before_unix,
+        )
+        .unwrap();
     NodeRpcRequest::ParallelLanePayV2 {
         tx_id,
         sender,
@@ -744,13 +745,13 @@ fn lane_pay_v2(
         amount,
         fee,
         not_before_unix,
-        sig65,
+        signature_bytes,
     }
 }
 
 fn lane_advance(seed: &[u8; 32], lane_id: u32, new_seq: u64) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, tx_id, sig65) =
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
         xcr_contracts::lanes::sign_lane_advance(&crate::test_chain(), seed, lane_id, new_seq, fee)
             .unwrap();
     NodeRpcRequest::LaneAdvance {
@@ -760,7 +761,7 @@ fn lane_advance(seed: &[u8; 32], lane_id: u32, new_seq: u64) -> NodeRpcRequest {
         lane_id,
         new_seq,
         fee,
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -788,7 +789,7 @@ fn a_lane_at_its_last_sequence_number_refuses_a_payment() {
             lane_update: Some((alice, 3, u64::MAX)),
             order_updates: Vec::new(),
             asset_updates: Vec::new(),
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();
@@ -885,13 +886,13 @@ fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
         amount,
         fee,
         not_before_unix,
-        sig65,
+        signature_bytes,
     } = good.clone()
     else {
         unreachable!()
     };
-    let rebuilt =
-        |tx_id, not_before_unix, amount, sender_pubkey, sig65| NodeRpcRequest::ParallelLanePayV2 {
+    let rebuilt = |tx_id, not_before_unix, amount, sender_pubkey, signature_bytes| {
+        NodeRpcRequest::ParallelLanePayV2 {
             tx_id,
             sender,
             sender_pubkey,
@@ -901,10 +902,11 @@ fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
             amount,
             fee,
             not_before_unix,
-            sig65,
-        };
-    let bob = xcr_contracts::keys::pocket_keypair(&LANE_BOB_SEED);
-    let mut bad_sig = sig65.clone();
+            signature_bytes,
+        }
+    };
+    let bob = xcr_contracts::keys::account_keypair(&LANE_BOB_SEED);
+    let mut bad_sig = signature_bytes.clone();
     let last = bad_sig.len() - 1;
     bad_sig[last] ^= 1;
     let earlier_id = xcr_contracts::lanes::parallel_lane_pay_v2_digest(
@@ -919,7 +921,7 @@ fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
     );
     let NodeRpcRequest::ParallelLanePay {
         tx_id: v1_id,
-        sig65: v1_sig,
+        signature_bytes: v1_sig,
         ..
     } = lane_pay_v1(5, 0, one)
     else {
@@ -927,15 +929,21 @@ fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
     };
     let forged = [
         // The time moved earlier under the same id, and under the id it would then have.
-        rebuilt(tx_id, 0, amount, sender_pubkey, sig65.clone()),
-        rebuilt(earlier_id, 0, amount, sender_pubkey, sig65.clone()),
+        rebuilt(tx_id, 0, amount, sender_pubkey, signature_bytes.clone()),
+        rebuilt(
+            earlier_id,
+            0,
+            amount,
+            sender_pubkey,
+            signature_bytes.clone(),
+        ),
         // More money under the same signature.
         rebuilt(
             tx_id,
             not_before_unix,
             Amount::from_credits(2).unwrap(),
             sender_pubkey,
-            sig65.clone(),
+            signature_bytes.clone(),
         ),
         // A damaged signature, and someone else's key.
         rebuilt(tx_id, not_before_unix, amount, sender_pubkey, bad_sig),
@@ -944,7 +952,7 @@ fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
             not_before_unix,
             amount,
             bob.public_key(),
-            sig65.clone(),
+            signature_bytes.clone(),
         ),
         // A payment signed the first way, presented as the second way.
         rebuilt(v1_id, 0, amount, sender_pubkey, v1_sig),
@@ -959,7 +967,7 @@ fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
             lane_seq,
             amount,
             fee,
-            sig65: sig65.clone(),
+            signature_bytes: signature_bytes.clone(),
         },
     ];
     for (i, req) in forged.iter().enumerate() {
@@ -1013,7 +1021,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
             amount: p.transfer.amount,
             fee: p.transfer.fee,
             not_before_unix: p.transfer.not_before_unix,
-            sig65: p.sig.clone(),
+            signature_bytes: p.sig.clone(),
         })
         .collect();
     let (accepted, mutated, message) = run_lane_op(&mut ledger, &mut fees, &payments[0], 1_000);
@@ -1024,7 +1032,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     let NodeRpcRequest::LaneAdvance {
         tx_id,
         sender_pubkey,
-        sig65,
+        signature_bytes,
         ..
     } = lane_advance(&LANE_BOB_SEED, 7, 3)
     else {
@@ -1037,7 +1045,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
         lane_id: 7,
         new_seq: 3,
         fee,
-        sig65,
+        signature_bytes,
     };
     let (accepted, mutated, message) = run_lane_op(&mut ledger, &mut fees, &stolen, 1_050);
     assert!(!accepted && !mutated, "{message}");
@@ -1085,14 +1093,15 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     for not_forward in [1, 2, 3] {
         // A fee of one bit more, so the request to stay at 3 is not the one that already ran.
         let more = Amount::from_bits(fee.bits() + 1);
-        let (sender, sender_pubkey, tx_id, sig65) = xcr_contracts::lanes::sign_lane_advance(
-            &crate::test_chain(),
-            &LANE_ALICE_SEED,
-            7,
-            not_forward,
-            more,
-        )
-        .unwrap();
+        let (sender, sender_pubkey, tx_id, signature_bytes) =
+            xcr_contracts::lanes::sign_lane_advance(
+                &crate::test_chain(),
+                &LANE_ALICE_SEED,
+                7,
+                not_forward,
+                more,
+            )
+            .unwrap();
         let back = NodeRpcRequest::LaneAdvance {
             tx_id,
             sender,
@@ -1100,7 +1109,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
             lane_id: 7,
             new_seq: not_forward,
             fee: more,
-            sig65,
+            signature_bytes,
         };
         let (accepted, mutated, message) = run_lane_op(&mut ledger, &mut fees, &back, 1_060);
         assert!(!accepted && !mutated, "{message}");
@@ -1123,7 +1132,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
             .unwrap();
             let tx_id =
                 xcr_contracts::lanes::lane_advance_digest(&crate::test_chain(), &sender, 0, 9, fee);
-            let mut kp = xcr_contracts::keys::pocket_keypair(&LANE_ALICE_SEED);
+            let mut kp = xcr_contracts::keys::account_keypair(&LANE_ALICE_SEED);
             NodeRpcRequest::LaneAdvance {
                 tx_id,
                 sender,
@@ -1131,7 +1140,10 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
                 lane_id: 0,
                 new_seq: 9,
                 fee,
-                sig65: xcr_contracts::keys::sign_self_contained(&mut kp, tx_id.as_bytes()),
+                signature_bytes: xcr_contracts::keys::sign_self_contained(
+                    &mut kp,
+                    tx_id.as_bytes(),
+                ),
             }
         },
         1_060,

@@ -136,7 +136,7 @@ pub(super) fn run_contract_request(
 pub(super) fn is_contract_request(req: &NodeRpcRequest) -> bool {
     matches!(
         req,
-        NodeRpcRequest::RegisterPocket { .. }
+        NodeRpcRequest::RegisterAccount { .. }
             | NodeRpcRequest::ClaimStealthUtxo { .. }
             | NodeRpcRequest::LockHtlc { .. }
             | NodeRpcRequest::ClaimHtlc { .. }
@@ -211,7 +211,7 @@ pub(super) fn is_contract_request(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::RegisterGuardianKey(_)
             | NodeRpcRequest::GetGuardianKey { .. }
             | NodeRpcRequest::AdjustLimitedKey(_)
-            | NodeRpcRequest::GetFamilyPocket { .. }
+            | NodeRpcRequest::GetFamilyAccount { .. }
             | NodeRpcRequest::CreateCancellableSend { .. }
             | NodeRpcRequest::CancelCancellableSend { .. }
             | NodeRpcRequest::RegisterCopilot { .. }
@@ -221,7 +221,7 @@ pub(super) fn is_contract_request(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::VaultEmergencyCancel(_)
             | NodeRpcRequest::GetVaultState { .. }
             | NodeRpcRequest::SetLegacySplitPolicy(_)
-            | NodeRpcRequest::HeartbeatPing(_)
+            | NodeRpcRequest::ProofOfLife(_)
             | NodeRpcRequest::CancelLegacyClaim(_)
             | NodeRpcRequest::GetFinalizedLegacies { .. }
             | NodeRpcRequest::GetOwnLegacyStatus(_)
@@ -255,7 +255,7 @@ pub(super) fn is_contract_query(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::CheckPqNullifiers { .. }
             | NodeRpcRequest::GetPoolsAndPrices
             | NodeRpcRequest::GetGuardianKey { .. }
-            | NodeRpcRequest::GetFamilyPocket { .. }
+            | NodeRpcRequest::GetFamilyAccount { .. }
             | NodeRpcRequest::GetKeyRecord { .. }
     ) || crate::vault::is_vault_read_rpc(req)
         || crate::legacy::is_legacy_read_rpc(req)

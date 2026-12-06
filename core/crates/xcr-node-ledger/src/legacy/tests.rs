@@ -41,8 +41,8 @@ use xcr_contracts::legacy::{
     scan_finalized_legacy_allocation,
 };
 use xcr_crypto::{Keypair, SignatureScheme, StealthKeypair};
-use xcr_storage::{StoredPocket, StoredToken};
-use xcr_types::{LegacySplitPolicy, MIN_BASE_FEE_BITS, PocketState};
+use xcr_storage::{StoredAccount, StoredToken};
+use xcr_types::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 
 fn temp_ledger(tag: &str) -> (std::path::PathBuf, PersistentLedger) {
     let dir = std::env::temp_dir().join(format!("xcr_vault_legacy_{tag}_{}", std::process::id()));
@@ -60,14 +60,14 @@ fn sign_hybrid(kp: &mut Keypair, digest: &Hash32) -> Vec<u8> {
 fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_split_exact_bps() {
     let (dir, mut ledger) = temp_ledger("legacy_splits");
     let rules = crate::test_genesis_rules();
-    // Rules without the heirs' claim window, under which an heir with a Pocket is paid into it
+    // Rules without the heirs' claim window, under which an heir with an Account is paid into it
     // (`estate_cascade_tests` covers the window).
     let before_windows = ProtocolRules {
         heir_claim_window_epochs: 0,
         ..rules
     };
     let mut owner_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x41; 32]);
-    let charity_pocket_kp =
+    let charity_account_kp =
         Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x42; 32]);
     let spouse_stealth = StealthKeypair::from_seed(&[0x43; 32]);
     let friend_stealth = StealthKeypair::from_seed(&[0x44; 32]);
@@ -83,12 +83,12 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         })
         .unwrap();
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: owner_kp.address(),
             public_key: owner_kp.public_key(),
-            state: StoredPocket {
+            state: StoredAccount {
                 public_key: owner_kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(400).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -106,15 +106,15 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
                 0,
                 Hash32::ZERO,
             ),
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();
     ledger
-        .append(WalRecord::UpsertPocket {
-            address: charity_pocket_kp.address(),
-            public_key: charity_pocket_kp.public_key(),
-            state: PocketState::new(Amount::ZERO, Amount::from_credits(25).unwrap()),
+        .append(WalRecord::UpsertAccount {
+            address: charity_account_kp.address(),
+            public_key: charity_account_kp.public_key(),
+            state: AccountState::new(Amount::ZERO, Amount::from_credits(25).unwrap()),
         })
         .unwrap();
     let asset_id = Hash32([0x77; 32]);
@@ -129,12 +129,12 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
                 decimals: 2,
             }),
             balance_updates: vec![(owner_kp.address(), asset_id, 10_000)],
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();
 
-    // 50% spouse (stealth + personal note), 30% friend (stealth + personal note), 20% charity (direct Pocket):
+    // 50% spouse (stealth + personal note), 30% friend (stealth + personal note), 20% charity (direct Account):
     let a_spouse = build_stealth_legacy_allocation(
         &spouse_stealth.meta_address(),
         5_000,
@@ -149,7 +149,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         &[0x82; 32],
     )
     .unwrap();
-    let a_charity = build_direct_legacy_allocation(charity_pocket_kp.address(), 2_000).unwrap();
+    let a_charity = build_direct_legacy_allocation(charity_account_kp.address(), 2_000).unwrap();
 
     let policy = LegacySplitPolicy {
         owner: owner_kp.address(),
@@ -256,7 +256,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         }
     );
 
-    // The seals below reserve the owner's Pocket, as a proposer does for a due estate.
+    // The seals below reserve the owner's Account, as a proposer does for a due estate.
     let reserved = BTreeSet::from([owner_kp.address()]);
     // Premature claim at epoch 15 (`10 + 5`) enters grace...
     advance_legacy_policies_at_epoch(
@@ -324,7 +324,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
     )
     .unwrap();
     assert!(ledger.legacy_states[&owner_kp.address()].is_claim_in_grace());
-    // A seal that does not reserve the owner's Pocket pays nothing out: a payment from it
+    // A seal that does not reserve the owner's Account pays nothing out: a payment from it
     // could be final at the same moment. The estate waits for a seal that reserves it.
     assert_eq!(
         crate::legacy::estates_due_at(&ledger, EpochId(24)),
@@ -377,7 +377,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
     assert_eq!(entries.len(), 1);
     let entry = &entries[0];
 
-    let (sp_dest, sp_bps, sp_kdf, sp_msg) =
+    let (sp_dest, sp_bps, sp_stealth_tweak, sp_msg) =
         scan_finalized_legacy_allocation(&spouse_stealth, &entry.allocations[0]).unwrap();
     assert_eq!(sp_bps, 5_000);
     assert_eq!(sp_msg, "All my love forever.");
@@ -393,32 +393,32 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
 
     let (fr_dest, fr_bps, _, fr_msg) =
         scan_finalized_legacy_allocation(&friend_stealth, &entry.allocations[1]).unwrap();
-    let _ = sp_kdf;
+    let _ = sp_stealth_tweak;
     assert_eq!(fr_bps, 3_000);
     assert_eq!(fr_msg, "Build the workshop we talked about.");
     assert_eq!(ledger.stealth_utxos[&fr_dest], expected_friend);
 
     assert_eq!(
-        ledger.pockets[&charity_pocket_kp.address()].state.balance,
+        ledger.accounts[&charity_account_kp.address()].state.balance,
         expected_charity
     );
     assert_eq!(ledger.asset_balances[&(sp_dest, asset_id)], 5_000);
     assert_eq!(ledger.asset_balances[&(fr_dest, asset_id)], 3_000);
     assert_eq!(
-        ledger.asset_balances[&(charity_pocket_kp.address(), asset_id)],
+        ledger.asset_balances[&(charity_account_kp.address(), asset_id)],
         2_000
     );
 
     // XCR that reaches the finalized account later is paid out at the next seal, on every
     // node, with nobody having to ask (the unsigned finalize RPC is gone).
     let late = Amount::from_credits(10).unwrap();
-    let mut pocket = ledger.pockets[&owner_kp.address()].state.clone();
-    pocket.balance = late;
+    let mut account = ledger.accounts[&owner_kp.address()].state.clone();
+    account.balance = late;
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: owner_kp.address(),
             public_key: owner_kp.public_key(),
-            state: pocket,
+            state: account,
         })
         .unwrap();
     advance_legacy_policies_at_epoch(
@@ -431,9 +431,9 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         &reserved,
     )
     .unwrap();
-    assert!(ledger.pockets[&owner_kp.address()].state.balance.is_zero());
+    assert!(ledger.accounts[&owner_kp.address()].state.balance.is_zero());
     assert_eq!(
-        ledger.pockets[&charity_pocket_kp.address()].state.balance,
+        ledger.accounts[&charity_account_kp.address()].state.balance,
         expected_charity
             .checked_add(Amount::from_bits(late.bits() / 5))
             .unwrap()
@@ -526,10 +526,10 @@ fn mainnet_legacy_plans_allow_a_25_year_window_and_no_longer() {
             Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x51; 32]);
         let heir_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x52; 32]);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: owner_kp.address(),
                 public_key: owner_kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(100).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),

@@ -57,7 +57,7 @@ pub enum ColdSignRequest {
     /// `xcrunsigned1_`: a transfer naming only a one-time address. Still signed, with
     /// [`RECIPIENT_NOT_CHECKED`] on the review screen.
     UncheckedTransfer(UnsignedColdTransfer),
-    /// `xcrclaimreq1_`: private payments to claim into this wallet's Pocket.
+    /// `xcrclaimreq1_`: private payments to claim into this wallet's Account.
     Claim(ColdClaimRequest),
 }
 
@@ -99,11 +99,11 @@ impl ColdSignRequest {
     /// Checks the request as far as this device can and describes it for the owner's review.
     ///
     /// A checked transfer is refused here if its output isn't the one its recipient, amount and
-    /// entropy make; a claim if it claims into another Pocket or a payment that isn't this
+    /// entropy make; a claim if it claims into another Account or a payment that isn't this
     /// wallet's. `contacts` (this device's own saved contacts) put a name to a recipient the
     /// owner saved earlier. Whether this wallet may sign the transfer at all (its `from`) is
     /// checked when signing, since a multisig member signs for an account that isn't its own
-    /// Pocket.
+    /// Account.
     pub fn review(
         &self,
         master_seed: &[u8; 32],
@@ -129,8 +129,8 @@ impl ColdSignRequest {
                 c.check(master_seed)?;
                 Ok(ColdReview {
                     from: None,
-                    recipient: ColdReviewRecipient::OwnPocket {
-                        pocket: c.claimant(),
+                    recipient: ColdReviewRecipient::OwnAccount {
+                        account: c.claimant(),
                     },
                     amount: c.total().ok_or(ColdSignError::AmountOverflow)?,
                     fee: Amount::ZERO,
@@ -144,7 +144,7 @@ impl ColdSignRequest {
     }
 
     /// Reviews ([`Self::review`]) and signs the request with this wallet's keys: a transfer with
-    /// its hybrid pocket key, a claim with its stealth spend key.
+    /// its hybrid account key, a claim with its stealth spend key.
     pub fn sign_offline(
         &self,
         chain: &ChainDomain,
@@ -226,8 +226,8 @@ pub enum ColdReviewRecipient {
     },
     /// Only a one-time address: who it belongs to was not checked.
     Unchecked { one_time_address: Address },
-    /// This wallet's own Pocket (claims).
-    OwnPocket { pocket: Address },
+    /// This wallet's own Account (claims).
+    OwnAccount { account: Address },
 }
 
 impl ColdReviewRecipient {
@@ -299,8 +299,8 @@ impl ColdReview {
             ColdReviewRecipient::Unchecked { one_time_address } => {
                 format!("one-time address {one_time_address} (recipient not checked)")
             }
-            ColdReviewRecipient::OwnPocket { pocket } => {
-                format!("this wallet's own Pocket {pocket}")
+            ColdReviewRecipient::OwnAccount { account } => {
+                format!("this wallet's own Pocket {account}")
             }
         }
     }

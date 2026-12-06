@@ -177,7 +177,7 @@ pub struct DecoyScratch {
 impl DecoyScratch {
     pub fn create() -> io::Result<Self> {
         let dir = std::env::temp_dir().join(xcr_sdk::hex_encode(&xcr_crypto::os_random_16()[..8]));
-        fs::create_dir_all(&dir)?;
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir)?;
         Ok(Self { dir })
     }
 

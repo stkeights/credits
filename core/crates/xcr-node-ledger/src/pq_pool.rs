@@ -61,7 +61,7 @@ fn corrupt(_: CorruptFrontier) -> io::Error {
 }
 
 /// Handles the pool's RPCs, for callers that keep no stealth announcements. A deposit is
-/// charged to its Pocket's daily limit by the ledger, on the day of the seal it runs in.
+/// charged to its Account's daily limit by the ledger, on the day of the seal it runs in.
 pub fn execute_pq_pool_rpc(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -237,7 +237,7 @@ mod tests {
     use xcr_stark::pool::{NoteFrontier, NoteTree, SpendingKey, anchor_key, create_note};
     use xcr_stark::pool_air::SpendInput;
     use xcr_stark::pool_tx::{Deposit, build_pool_tx, build_pool_tx_in_era};
-    use xcr_types::PocketState;
+    use xcr_types::AccountState;
 
     const FEE: u64 = 10;
 
@@ -245,7 +245,7 @@ mod tests {
         _dir: std::path::PathBuf,
         ledger: PersistentLedger,
         fees: i64,
-        pocket: Keypair,
+        account: Keypair,
         alice: SpendingKey,
         /// The note tree as the node holds it.
         tree: NoteTree,
@@ -256,12 +256,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
-        let pocket = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
+        let account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
         ledger
-            .append(WalRecord::UpsertPocket {
-                address: pocket.address(),
-                public_key: pocket.public_key(),
-                state: PocketState::new(
+            .append(WalRecord::UpsertAccount {
+                address: account.address(),
+                public_key: account.public_key(),
+                state: AccountState::new(
                     Amount::from_credits(100).unwrap(),
                     Amount::from_credits(100).unwrap(),
                 ),
@@ -271,7 +271,7 @@ mod tests {
             _dir: dir,
             ledger,
             fees: 0,
-            pocket,
+            account,
             alice: SpendingKey::from_seed(&[0x92; 32]),
             tree: NoteTree::new(),
         }
@@ -303,9 +303,9 @@ mod tests {
     fn deposit_tx(w: &mut World, chain: &ChainDomain, amount: u64, seed: u8) -> PoolTx {
         let out = create_note(&w.alice.address(), amount - FEE, b"", &[seed; 32]).unwrap();
         let deposit = Deposit {
-            from: w.pocket.address(),
+            from: w.account.address(),
             amount,
-            public_key: w.pocket.public_key(),
+            public_key: w.account.public_key(),
             signature: Vec::new(),
         };
         let mut tx = build_pool_tx(
@@ -320,7 +320,7 @@ mod tests {
         )
         .unwrap();
         let sig = w
-            .pocket
+            .account
             .sign_publishing_key_bundle(tx.tx_id(chain).as_bytes())
             .unwrap();
         tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
@@ -386,9 +386,9 @@ mod tests {
         .unwrap();
         let notes = vec![a.0.clone(), b.0.clone()];
         let deposit = Deposit {
-            from: w.pocket.address(),
+            from: w.account.address(),
             amount,
-            public_key: w.pocket.public_key(),
+            public_key: w.account.public_key(),
             signature: Vec::new(),
         };
         let mut tx = build_pool_tx(
@@ -403,7 +403,7 @@ mod tests {
         )
         .unwrap();
         let sig = w
-            .pocket
+            .account
             .sign_publishing_key_bundle(tx.tx_id(&chain).as_bytes())
             .unwrap();
         tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
@@ -448,7 +448,7 @@ mod tests {
                 roots: Vec::new(),
                 frontier: almost_full,
                 new_pool_balance: Amount::ZERO,
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })
             .unwrap();

@@ -46,7 +46,7 @@ use xcr_sdk::{
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 /// Publishes a signed price report (`price_micros`) for a reference price.
@@ -58,7 +58,7 @@ pub fn cli_submit_price_report(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let (reporter, reporter_pubkey, tx_id, sig65) = sign_price_report(
+    let (reporter, reporter_pubkey, tx_id, signature_bytes) = sign_price_report(
         &crate::cli_chain(),
         &seed,
         feed_id,
@@ -75,7 +75,7 @@ pub fn cli_submit_price_report(
             feed_id: feed_id.to_owned(),
             price_micros,
             timestamp_unix,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -93,7 +93,7 @@ pub fn cli_local_currency_pay(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     // The most this payment can cost is what the shield judges.
     crate::co_pilot::gate(
         &seed,
@@ -101,7 +101,7 @@ pub fn cli_local_currency_pay(
         max_xcr_spend,
     )?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (payer, payer_pubkey, tx_id, sig65) = sign_local_currency_payment(
+    let (payer, payer_pubkey, tx_id, signature_bytes) = sign_local_currency_payment(
         &crate::cli_chain(),
         &seed,
         &recipient,
@@ -124,13 +124,13 @@ pub fn cli_local_currency_pay(
             max_xcr_spend,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
 }
 
-/// Sends one of the Pocket's free daily transfers (`∀ 0.000000 XCR` fee).
+/// Sends one of the Account's free daily transfers (`∀ 0.000000 XCR` fee).
 pub fn cli_free_transfer(
     wallet_path: &WalletFile,
     recipient_str: &str,
@@ -149,13 +149,13 @@ pub fn cli_free_transfer_with_seed(
     now_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     let shield_to = crate::co_pilot::ShieldTo::both(recipient_str, recipient);
     crate::co_pilot::gate(seed, &shield_to, amount)?;
     let utc_day = now_unix / 86_400;
     let mut last_resp = None;
     for slot_index in 0..FREE_TRANSFERS_PER_DAY {
-        let (sender, sender_pubkey, tx_id, sig65) = sign_free_transfer(
+        let (sender, sender_pubkey, tx_id, signature_bytes) = sign_free_transfer(
             &crate::cli_chain(),
             seed,
             &recipient,
@@ -174,7 +174,7 @@ pub fn cli_free_transfer_with_seed(
                 utc_day,
                 slot_index,
                 amount,
-                sig65,
+                signature_bytes,
             },
             DEFAULT_RPC_TIMEOUT,
         )?;

@@ -54,7 +54,7 @@ fn h32(n: u8) -> Hash32 {
 }
 
 fn pk(n: u8) -> PublicKey {
-    xcr_sdk::pocket_keypair(&[n; 32]).public_key()
+    xcr_sdk::account_keypair(&[n; 32]).public_key()
 }
 
 /// The network every pinned vector is signed for.
@@ -144,7 +144,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "checks::DigitalCheck::compute_id",
-            xcr_sdk::checks::DigitalCheck::compute_id(
+            xcr_sdk::checks::DigitalCheque::compute_id(
                 &chain,
                 &addr(1),
                 &pk(2),
@@ -216,7 +216,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "family_pockets::limited_key_adjust_digest",
-            xcr_sdk::family_pockets::limited_key_adjust_digest(
+            xcr_sdk::family_accounts::limited_key_adjust_digest(
                 &chain,
                 &h32(1),
                 42,
@@ -226,7 +226,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "family_pockets::FamilyAsk::digest",
-            xcr_sdk::family_pockets::FamilyAsk::digest(
+            xcr_sdk::family_accounts::FamilyAsk::digest(
                 &h32(1),
                 "recipient-2",
                 Amount::from_bits(1021),
@@ -864,7 +864,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "metered_checks::MeteredCheck::compute_id",
-            xcr_sdk::metered_checks::MeteredCheck::compute_id(
+            xcr_sdk::metered_checks::MeteredCheque::compute_id(
                 &chain,
                 &addr(1),
                 &pk(2),
@@ -949,7 +949,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "pocket_registration::pocket_registration_digest",
-            xcr_sdk::pocket_registration::pocket_registration_digest(
+            xcr_sdk::account_registration::account_registration_digest(
                 &chain,
                 &addr(1),
                 Amount::from_bits(1029),

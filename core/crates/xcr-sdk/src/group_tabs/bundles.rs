@@ -109,7 +109,7 @@ impl SettlementBundle {
         fee: Amount,
         salt: [u8; 16],
     ) -> Result<SignedBundle, TabError> {
-        if pocket_keypair(seed).address() != self.payer {
+        if account_keypair(seed).address() != self.payer {
             return Err(TabError::NotThePayer);
         }
         let max_xcr_debit = self.max_xcr_debit(fee)?;

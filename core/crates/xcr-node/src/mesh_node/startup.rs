@@ -85,11 +85,15 @@ pub fn run_mesh_peer_with_reward_pubkey(
             format!("{}: {e}", wal_path.display()),
         )
     })?;
-    let mut stealth_announcements = load_stealth_announcements(&cfg.data_dir);
+    let (mut stealth_announcements, mut stealth_extra_candidates) =
+        load_stealth_announcements_with_extras(&cfg.data_dir);
     let mut stealth_memos = load_stealth_memos(&cfg.data_dir);
     prune_spent_stealth_entries(&ledger, &mut stealth_announcements, &mut stealth_memos);
+    stealth_extra_candidates
+        .retain(|addr, _| ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero()));
     // Content-addressed directory of published stealth addresses (short codes, `xcrsid1_`).
     let stealth_directory = load_stealth_directory(&cfg.data_dir);
+    let stealth_dir_order: VecDeque<Hash32> = stealth_directory.keys().copied().collect();
     // Ids recently asked of peers, so a lookup miss is relayed at most every few seconds.
     let stealth_id_requests: BTreeMap<Hash32, Instant> = BTreeMap::new();
 
@@ -200,24 +204,32 @@ pub fn run_mesh_peer_with_reward_pubkey(
         None
     };
 
-    let lan_beacon =
-        if cfg.network != NetworkProfile::LocalDevnet && !cfg.bind_addr.ip().is_loopback() {
-            LanRendezvousBeacon::bind_multicast(
-                cfg.network.chain_id(),
-                cfg.network.run(),
-                local_address,
-                identity.static_pub(),
-                actual_bind.port(),
-            )
-            .ok()
-        } else {
-            None
-        };
+    // `NODE-07`: Do not bind `0.0.0.0:9509` on public Mainnet/Testnet interfaces unless explicitly
+    // bound to a private LAN IP or opted in via `XCR_ENABLE_LAN_DISCOVERY=1`.
+    let explicit_lan_enable =
+        std::env::var_os("XCR_ENABLE_LAN_DISCOVERY").is_some_and(|v| v == "1");
+    let lan_bind_eligible = !cfg.bind_addr.ip().is_loopback()
+        && !cfg.bind_addr.ip().is_unspecified()
+        && xcr_net_link::is_lan_or_loopback_ip(cfg.bind_addr.ip());
+    let lan_beacon = if cfg.network != NetworkProfile::LocalDevnet
+        && (lan_bind_eligible || (explicit_lan_enable && !cfg.bind_addr.ip().is_loopback()))
+    {
+        LanRendezvousBeacon::bind_multicast(
+            cfg.network.chain_id(),
+            cfg.network.run(),
+            local_address,
+            identity.static_pub(),
+            actual_bind.port(),
+        )
+        .ok()
+    } else {
+        None
+    };
 
     let (last_seal_time_unix, last_seal_shares) = load_last_seal_shares(&cfg.data_dir);
     let mut share_dag =
         new_share_dag_with_history(&rules, active_epoch, active_epoch_seed, &last_seal_shares);
-    // Maps validator `author` -> `(validator_pubkey, miner_reward_pocket_pubkey)`.
+    // Maps validator `author` -> `(validator_pubkey, miner_reward_account_pubkey)`.
     let mut share_meta: BTreeMap<Address, (PublicKey, PublicKey)> = BTreeMap::new();
     let non_equivocation_locks: BTreeMap<(Address, u64), Hash32> = BTreeMap::new();
     let payment_guards = payment_guards::PaymentGuards::load(&cfg.data_dir);
@@ -350,6 +362,10 @@ pub fn run_mesh_peer_with_reward_pubkey(
     }
     let saved_epoch_state: Option<EpochStateSnapshot> = None;
     let epoch_state_writer = EpochStateWriter::spawn(cfg.data_dir.clone())?;
+    let fee_rooms = xcr_types::LaneFeeMarket::new_for_rules(
+        rules.rules_at(active_epoch).min_base_fee_bits,
+        rules.rules_at(active_epoch).elastic_fee_rooms,
+    );
     let seal_snapshots = seal_snapshot_store::load_seal_snapshots(&cfg.data_dir, active_epoch);
     let seal_snapshot_writer = seal_snapshot_store::SealSnapshotWriter::spawn(&cfg.data_dir)?;
     // Ids start at a random point, so a restarted node's gossip isn't taken for duplicates.
@@ -468,12 +484,24 @@ pub fn run_mesh_peer_with_reward_pubkey(
         commit_tracker,
         committee,
         committee_history,
+        consensus_clock: {
+            let init_mtp_unix = seal_chain
+                .last()
+                .map_or(last_seal_time_unix, |l| l.header.time_unix.max(last_seal_time_unix));
+            let mut clk = xcr_consensus::consensus_clock::ConsensusClock::new(init_mtp_unix);
+            if active_epoch.0 > 0 {
+                clk.last_epoch = EpochId(active_epoch.0 - 1);
+            }
+            clk
+        },
         dht,
+        dial_failures: BTreeMap::new(),
         endpoint,
         endurance_pool,
         epoch_start_tx_count,
         epoch_started_at,
         epoch_state_writer,
+        fee_rooms,
         failed_sync_peers,
         genesis_headers_file,
         genesis_proof,
@@ -485,6 +513,8 @@ pub fn run_mesh_peer_with_reward_pubkey(
         identity,
         in_flight_client_txs,
         in_flight_peer_votes,
+        in_flight_pool_spends: BTreeMap::new(),
+        in_flight_sender_nonces: BTreeSet::new(),
         inbound_handshakes,
         hello_backoff: BTreeMap::new(),
         saved_peers: Vec::new(),
@@ -493,11 +523,13 @@ pub fn run_mesh_peer_with_reward_pubkey(
         rehandshake_at: BTreeMap::new(),
         lan_beacon,
         last_anti_entropy,
+        last_epoch_difficulty_q8: None,
         last_maintenance,
         last_peer_gossip,
         last_peer_sweep,
         last_seal_shares,
         last_upgrade_warning: None,
+        last_stealth_flush: Instant::now(),
         last_wal_flush,
         ledger,
         local_address,
@@ -512,7 +544,11 @@ pub fn run_mesh_peer_with_reward_pubkey(
         pending_handshakes,
         pending_votes,
         pending_pool_votes: BTreeMap::new(),
+        pending_stealth_gossip: VecDeque::new(),
+        pool_bad_proof_sources: BTreeMap::new(),
         pool_book,
+        private_relay: private_relay::PrivateRelay::new(),
+        reserved_seal_accounts: None,
         rules,
         saved_epoch_state,
         seal: seal_agreement::SealAgreement::new(last_seal_time_unix),
@@ -525,8 +561,12 @@ pub fn run_mesh_peer_with_reward_pubkey(
         share_dag,
         share_meta,
         standby_locked,
+        stark_pool: PoolStarkVerifierPool::new(),
         stealth_announcements,
+        stealth_dir_order,
         stealth_directory,
+        stealth_disk_dirty: false,
+        stealth_extra_candidates,
         stealth_id_requests,
         stealth_memos,
         swap_offers,

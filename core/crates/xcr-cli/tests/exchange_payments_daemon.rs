@@ -129,7 +129,7 @@ fn wallet(dir: &Path, name: &str, byte: u8, node: SocketAddr) -> Wallet {
     let (addr, resp) = cli_init_wallet(&WalletFile::new(&path), [byte; 32], node).unwrap();
     assert!(matches!(
         resp,
-        NodeRpcResponse::PocketInfo { found: true, .. }
+        NodeRpcResponse::AccountInfo { found: true, .. }
     ));
     Wallet {
         // Its keys on the network the CLI runs for.
@@ -152,7 +152,7 @@ fn accepted(r: std::io::Result<NodeRpcResponse>) -> String {
 
 fn xcr(w: &Wallet, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(&w.path), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }

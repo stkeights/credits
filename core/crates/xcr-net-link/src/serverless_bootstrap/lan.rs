@@ -106,6 +106,26 @@ impl LanRendezvousFrame {
     }
 }
 
+/// Returns `true` strictly for loopback, RFC 1918 private, RFC 3927 link-local, RFC 4193 IPv6 ULA,
+/// or IPv6 link-local addresses (`NODE-07`), rejecting all public WAN, unspecified, broadcast, and
+/// multicast addresses so `LanRendezvousBeacon` can never be abused as a WAN UDP reflector.
+pub fn is_lan_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// Non-blocking Wi-Fi / Ethernet LAN rendezvous helper (`239.255.88.67:9509`) enabling automatic
 /// peer discovery with zero internet connectivity and zero bootstrap servers.
 pub struct LanRendezvousBeacon {
@@ -214,6 +234,9 @@ impl LanRendezvousBeacon {
         loop {
             match self.socket.recv_from(&mut buf) {
                 Ok((len, src)) => {
+                    if !is_lan_or_loopback_ip(src.ip()) {
+                        continue;
+                    }
                     let Some(frame) =
                         LanRendezvousFrame::decode(&buf[..len], &self.chain_id, self.run)
                     else {

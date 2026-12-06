@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! A Pocket whose daily limit has gone stale (below what it must move, even below the minimum
+//! An Account whose daily limit has gone stale (below what it must move, even below the minimum
 //! fee) can still sweep its money into its owner's own Safety Vault at a seal, and only there.
 
 use super::*;
@@ -55,7 +55,7 @@ fn xcr(n: u64) -> Amount {
 }
 
 fn keypair(seed: &[u8; 32]) -> Keypair {
-    xcr_contracts::keys::pocket_keypair(seed)
+    xcr_contracts::keys::account_keypair(seed)
 }
 
 /// Alice holds 100 XCR under a daily limit of one bit, set long ago: less than any fee.
@@ -76,10 +76,10 @@ fn world(name: &str) -> (PersistentLedger, std::path::PathBuf) {
     for (seed, balance) in [(&ALICE, xcr(100)), (&BOB, xcr(200))] {
         let kp = keypair(seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(balance, Amount::from_bits(1)),
+                state: AccountState::new(balance, Amount::from_bits(1)),
             })
             .unwrap();
     }
@@ -136,7 +136,7 @@ fn run_op(ledger: &mut PersistentLedger, req: &NodeRpcRequest) -> io::Result<boo
     .map(|(_, mutated, _)| mutated)
 }
 
-/// Proves CLAIM-SAFE-25: a Pocket whose daily limit (one bit) is below any fee sweeps 99 XCR
+/// Proves CLAIM-SAFE-25: an Account whose daily limit (one bit) is below any fee sweeps 99 XCR
 /// into its owner's own Safety Vault at a seal; the same stale limit still refuses a payment to
 /// anyone else, and a deposit into anyone else's vault is refused.
 #[test]
@@ -146,7 +146,7 @@ fn a_stale_daily_limit_sweeps_to_the_owners_own_vault_and_nowhere_else() {
     let bob = keypair(&BOB).address();
 
     // Refused: a payment to Bob is over the stale limit, and nothing moves.
-    let (sender, sender_pubkey, tx_id, sig65) =
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
         sign_free_transfer(&crate::test_chain(), &ALICE, &bob, DAY, 0, xcr(1)).unwrap();
     let to_bob = NodeRpcRequest::FreeDailyTransfer {
         tx_id,
@@ -156,23 +156,23 @@ fn a_stale_daily_limit_sweeps_to_the_owners_own_vault_and_nowhere_else() {
         utc_day: DAY,
         slot_index: 0,
         amount: xcr(1),
-        sig65,
+        signature_bytes,
     };
     let refused = run_op(&mut ledger, &to_bob).unwrap_err();
     assert_eq!(xcr_storage::over_daily_limit(&refused), Some(alice));
-    assert_eq!(ledger.pockets[&alice].state.balance, xcr(100));
+    assert_eq!(ledger.accounts[&alice].state.balance, xcr(100));
 
     // Refused: Alice cannot put her money in Bob's vault.
     assert!(!run_op(&mut ledger, &deposit(&ALICE, bob, xcr(50))).unwrap());
     assert!(!ledger.vaults.contains_key(&bob));
-    assert_eq!(ledger.pockets[&alice].state.balance, xcr(100));
+    assert_eq!(ledger.accounts[&alice].state.balance, xcr(100));
 
     // Allowed: she sweeps 99 XCR into her own vault, whatever her limit says.
     assert!(run_op(&mut ledger, &deposit(&ALICE, alice, xcr(99))).unwrap());
     assert_eq!(ledger.vaults[&alice].balance, xcr(99));
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
     assert_eq!(
-        ledger.pockets[&alice].state.balance,
+        ledger.accounts[&alice].state.balance,
         xcr(1).checked_sub(fee).unwrap()
     );
     let _ = fs::remove_dir_all(dir);

@@ -40,13 +40,13 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::held_payments::sign_held_payment_claim;
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::legacy::{
     build_direct_legacy_allocation, build_stealth_legacy_allocation,
     scan_finalized_legacy_allocation,
 };
 use xcr_crypto::{Keypair, SignatureScheme, StealthKeypair};
-use xcr_types::{LegacySplitPolicy, MIN_BASE_FEE_BITS, PocketState};
+use xcr_types::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 
 const WINDOW: u64 = 10;
 
@@ -62,7 +62,7 @@ fn rules_with_window(window: u64) -> ProtocolRules {
 }
 
 /// An estate of 700 XCR left 50% to the spouse and 30% to a friend (each at a one-time stealth
-/// address) and 20% to a charity's address, whose Pocket already exists.
+/// address) and 20% to a charity's address, whose Account already exists.
 struct Estate {
     dir: std::path::PathBuf,
     ledger: PersistentLedger,
@@ -85,13 +85,13 @@ impl Estate {
         let spouse = StealthKeypair::from_seed(&[0x62; 32]);
         let friend = StealthKeypair::from_seed(&[0x63; 32]);
         let charity_seed = [0x64; 32];
-        let charity = pocket_keypair(&charity_seed);
+        let charity = account_keypair(&charity_seed);
         for (kp, balance) in [(&owner, credits(700)), (&charity, Amount::ZERO)] {
             ledger
-                .append(WalRecord::UpsertPocket {
+                .append(WalRecord::UpsertAccount {
                     address: kp.address(),
                     public_key: kp.public_key(),
-                    state: PocketState::new(balance, credits(50)),
+                    state: AccountState::new(balance, credits(50)),
                 })
                 .unwrap();
         }
@@ -143,9 +143,9 @@ impl Estate {
     }
 
     fn stealth_dest(&self, heir: &StealthKeypair, idx: usize) -> (Address, [u8; 32]) {
-        let (dest, _, kdf, _) =
+        let (dest, _, stealth_tweak, _) =
             scan_finalized_legacy_allocation(heir, &self.policy.allocations[idx]).unwrap();
-        (dest, kdf)
+        (dest, stealth_tweak)
     }
 
     fn utxo(&self, dest: &Address) -> Amount {
@@ -156,20 +156,20 @@ impl Estate {
             .unwrap_or(Amount::ZERO)
     }
 
-    /// The heir claims their stealth output into a Pocket of their own, through the node's
+    /// The heir claims their stealth output into an Account of their own, through the node's
     /// handler, at a seal that reserved what the output holds.
-    fn stealth_claim(&mut self, heir: &StealthKeypair, idx: usize, pocket_seed: u8) -> bool {
-        let (dest, kdf) = self.stealth_dest(heir, idx);
+    fn stealth_claim(&mut self, heir: &StealthKeypair, idx: usize, account_seed: u8) -> bool {
+        let (dest, stealth_tweak) = self.stealth_dest(heir, idx);
         let claimant = Keypair::from_seed(
             SignatureScheme::HybridSchnorr25519MlDsa65,
-            [pocket_seed; 32],
+            [account_seed; 32],
         );
         let req = NodeRpcRequest::ClaimStealthUtxo {
             one_time_address: dest,
-            claimant_pocket: claimant.address(),
+            claimant_account: claimant.address(),
             claimant_pubkey: claimant.public_key(),
             spend_pub: heir.meta_address().spend_pub,
-            kdf,
+            stealth_tweak,
             claim_signature: heir.sign_claim(&crate::test_chain(), &dest, &claimant.address()),
         };
         let mut reserved = BTreeMap::from([(dest, self.utxo(&dest))]);
@@ -192,7 +192,7 @@ impl Estate {
 
     /// The charity claims a held payment through the node's handler.
     fn held_claim(&mut self, claim_id: Hash32) -> bool {
-        let (actor, actor_pubkey, _, sig65) =
+        let (actor, actor_pubkey, _, signature_bytes) =
             sign_held_payment_claim(&crate::test_chain(), &self.charity_seed, &claim_id);
         let mut fees = 0i64;
         let (_, mutated) = crate::pools::execute_pools_rpc_at(
@@ -201,7 +201,7 @@ impl Estate {
                 claim_id,
                 actor,
                 actor_pubkey,
-                sig65,
+                signature_bytes,
             },
             &mut self.ledger,
             &mut fees,
@@ -213,18 +213,18 @@ impl Estate {
     }
 
     fn charity(&self) -> Address {
-        pocket_keypair(&self.charity_seed).address()
+        account_keypair(&self.charity_seed).address()
     }
 
     fn charity_balance(&self) -> Amount {
-        self.ledger.pockets[&self.charity()].state.balance
+        self.ledger.accounts[&self.charity()].state.balance
     }
 
     fn fund_owner(&mut self, amount: Amount) {
-        let mut state = self.ledger.pockets[&self.owner.address()].state.clone();
+        let mut state = self.ledger.accounts[&self.owner.address()].state.clone();
         state.balance = amount;
         self.ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: self.owner.address(),
                 public_key: self.owner.public_key(),
                 state,
@@ -270,7 +270,7 @@ fn unclaimed_estate_shares_go_to_the_heirs_who_claimed_when_the_window_closes() 
     assert!(!escrow.cascaded);
     assert_eq!(e.utxo(&spouse_dest), credits(350));
     assert_eq!(e.utxo(&friend_dest), credits(210));
-    // The charity's share waits for it to claim, although it has a Pocket: claiming is its
+    // The charity's share waits for it to claim, although it has an Account: claiming is its
     // proof of life.
     assert!(e.charity_balance().is_zero());
     assert_eq!(e.open_held_to(e.charity()), vec![(escrow_id, credits(140))]);
@@ -317,7 +317,7 @@ fn unclaimed_estate_shares_go_to_the_heirs_who_claimed_when_the_window_closes() 
 
     // At 18 the seal takes back what the estate paid the friend (not the stranger's 5 XCR) and
     // splits it 50 : 20 between the spouse and the charity, whose part waits in its next wave.
-    // Nothing is made or lost, and no Pocket's balance is written.
+    // Nothing is made or lost, and no Account's balance is written.
     let supply = e.ledger.total_live_accounted_bits();
     e.seal(&rules, 18);
     assert_eq!(e.ledger.total_live_accounted_bits(), supply);
@@ -349,10 +349,10 @@ fn unclaimed_estate_shares_go_to_the_heirs_who_claimed_when_the_window_closes() 
     let friend = e.friend.clone();
     assert!(e.stealth_claim(&friend, 1, 0x92));
     assert!(e.utxo(&friend_dest).is_zero());
-    let friend_pocket =
+    let friend_account =
         Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x92; 32]).address();
     assert_eq!(
-        e.ledger.pockets[&friend_pocket].state.balance,
+        e.ledger.accounts[&friend_account].state.balance,
         credits(5)
             .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
             .unwrap()
@@ -385,7 +385,7 @@ fn shares_stay_where_they_were_paid_when_nobody_claims_or_the_rules_have_no_wind
     assert!(e.held_claim(heir_escrow_claim_id(&owner, 2, 0)));
     assert_eq!(e.charity_balance(), credits(140));
 
-    // Without a window in the rules the estate opens none, an heir with a Pocket is paid into
+    // Without a window in the rules the estate opens none, an heir with an Account is paid into
     // it at once, and nothing is ever taken back.
     let rules = rules_with_window(0);
     let mut e = Estate::new("no_window");

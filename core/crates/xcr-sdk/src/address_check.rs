@@ -86,11 +86,11 @@ pub enum RecipientCheck {
 }
 
 /// The form an address is compared in: a recipient as `parse_recipient` classifies it, with a
-/// full payable pocket compared by its raw 64-hex value (labeled `address:…` forms included).
+/// full payable account compared by its raw 64-hex value (labeled `address:…` forms included).
 /// Unrecognised text is trimmed and lower-cased.
 pub fn canonical_address(input: &str) -> String {
     match parse_recipient(input).map(|p| p.recipient) {
-        Ok(Recipient::Pocket(p)) => {
+        Ok(Recipient::Account(p)) => {
             if let Some(addr) = xcr_crypto::parse_payable_address(&p) {
                 addr.to_hex()
             } else {
@@ -116,7 +116,7 @@ fn split_kind(a: &str) -> (&str, &str) {
             return (prefix, rest);
         }
     }
-    // Raw 64-hex pockets share one kind so look-alike checks compare the hex body.
+    // Raw 64-hex accounts share one kind so look-alike checks compare the hex body.
     if a.len() == 64 && a.bytes().all(|b| b.is_ascii_hexdigit()) {
         return ("", a);
     }

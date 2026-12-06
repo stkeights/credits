@@ -121,6 +121,53 @@ fn the_install_scripts_pin_the_official_release_authority() {
     }
 }
 
+#[test]
+fn install_and_redeploy_scripts_enforce_https_tls_root_proc_ownership_and_clean_path() {
+    let redeploy = repo_file("scripts/redeploy-testnet-node.sh");
+    assert!(redeploy.contains("--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff"));
+    let uid_check = redeploy
+        .find("stat -c '%u' \"/proc/$PID\"")
+        .expect("redeploy checks /proc/$PID owner");
+    let exec_ver = redeploy
+        .find("version_of \"/proc/$PID/exe\"")
+        .expect("redeploy reads version_of");
+    assert!(
+        uid_check < exec_ver,
+        "/proc/$PID uid check must precede version_of /proc/$PID/exe"
+    );
+    assert!(redeploy.contains("has_control_chars \"$work_dir\""));
+    assert!(redeploy.contains("has_control_chars \"$run_args\""));
+    assert!(redeploy.contains("NoNewPrivileges=true"));
+
+    let install_sh = repo_file("scripts/install.sh");
+    assert!(install_sh.contains("--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff"));
+
+    let install_ps1 = repo_file("scripts/install.ps1");
+    assert!(install_ps1.contains(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12"
+    ));
+    assert!(install_ps1.contains("$Parts = @($UserPath -split ';' | Where-Object { $_ -ne '' })"));
+    assert!(install_ps1.contains("(($Parts + $InstallDir) -join ';')"));
+
+    let imm_rev = repo_file("contrib/repro/xcr-immutable.rev");
+    let rev = imm_rev
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .find(|l| !l.is_empty())
+        .expect("xcr-immutable.rev has a revision");
+    assert!(
+        rev == "HEAD"
+            || (rev.len() == 40
+                && rev
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+        "invalid xcr-immutable.rev: {rev}"
+    );
+    let build_inside = repo_file("contrib/repro/build-inside.sh");
+    assert!(build_inside.contains("IMMUTABLE_SRC=\"${XCR_IMMUTABLE_SRC:-/xcr-immutable}\""));
+    assert!(build_inside.contains("--remap-path-prefix=/build/xcr-immutable=/xcr-immutable"));
+}
+
 /// Runs `script` with `sh` and `settings`, in a fresh home folder, against an empty release
 /// folder (no manifest, no archive, nothing to verify a signature with). Returns the exit
 /// status, what it printed, and whether it installed anything.

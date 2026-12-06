@@ -46,14 +46,14 @@ use std::fs::File;
 use std::io::{self, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::wal_codec::{MAX_WAL_PAYLOAD_LEN, read_exact_or_torn, record_mac_16};
+use crate::wal_codec::{MAX_WAL_PAYLOAD_LEN, read_exact_or_torn, record_checksum_16};
 use crate::wal_record::{WAL_MAGIC, WalRecord};
 use xcr_state::ledger_state::LedgerState;
 
 /// Sequence number (8 bytes), payload length (4) and tag (1).
 const FRAME_HEADER_BYTES: usize = 13;
 /// The frame's check value, after the payload.
-const FRAME_MAC_BYTES: usize = 16;
+const FRAME_CHECKSUM_BYTES: usize = 16;
 
 /// What one [`WalFollower::poll`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub struct WalFollower {
     offset: u64,
     next_seq: u64,
     /// The check value of the last frame read, which ends at `offset`.
-    last_mac: Option<[u8; FRAME_MAC_BYTES]>,
+    last_checksum: Option<[u8; FRAME_CHECKSUM_BYTES]>,
 }
 
 impl WalFollower {
@@ -83,7 +83,7 @@ impl WalFollower {
             state: LedgerState::new(),
             offset: 0,
             next_seq: 1,
-            last_mac: None,
+            last_checksum: None,
         }
     }
 
@@ -96,20 +96,20 @@ impl WalFollower {
         self.state = LedgerState::new();
         self.offset = 0;
         self.next_seq = 1;
-        self.last_mac = None;
+        self.last_checksum = None;
     }
 
     /// `true` when the frame read last is still where it was: the file was only appended to.
     fn same_file(&self, file: &mut File, len: u64) -> io::Result<bool> {
-        let Some(mac) = self.last_mac else {
+        let Some(checksum) = self.last_checksum else {
             return Ok(true);
         };
         if len < self.offset {
             return Ok(false);
         }
-        let mut found = [0u8; FRAME_MAC_BYTES];
-        file.seek(SeekFrom::Start(self.offset - FRAME_MAC_BYTES as u64))?;
-        Ok(read_exact_or_torn(file, &mut found)? && found == mac)
+        let mut found = [0u8; FRAME_CHECKSUM_BYTES];
+        file.seek(SeekFrom::Start(self.offset - FRAME_CHECKSUM_BYTES as u64))?;
+        Ok(read_exact_or_torn(file, &mut found)? && found == checksum)
     }
 
     /// Reads every whole frame the log holds past what was read before, and applies each record
@@ -152,9 +152,9 @@ impl WalFollower {
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut hdr = [0u8; FRAME_HEADER_BYTES];
-        let mut mac = [0u8; FRAME_MAC_BYTES];
+        let mut checksum = [0u8; FRAME_CHECKSUM_BYTES];
         let mut payload = Vec::with_capacity(512);
-        let min_frame = (FRAME_HEADER_BYTES + FRAME_MAC_BYTES) as u64;
+        let min_frame = (FRAME_HEADER_BYTES + FRAME_CHECKSUM_BYTES) as u64;
         while self.offset + min_frame <= len {
             if !read_exact_or_torn(&mut reader, &mut hdr)? {
                 break;
@@ -169,8 +169,8 @@ impl WalFollower {
             }
             payload.resize(payload_len, 0);
             if !read_exact_or_torn(&mut reader, &mut payload)?
-                || !read_exact_or_torn(&mut reader, &mut mac)?
-                || mac != record_mac_16(seq, tag, &payload)
+                || !read_exact_or_torn(&mut reader, &mut checksum)?
+                || checksum != record_checksum_16(seq, tag, &payload)
             {
                 // Not whole yet, or being written: read again on the next poll.
                 break;
@@ -184,11 +184,27 @@ impl WalFollower {
                     ),
                 ));
             };
+            if seq != self.next_seq {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "WAL {} sequence gap: expected seq {}, found {seq}",
+                        self.path.display(),
+                        self.next_seq
+                    ),
+                ));
+            }
+            self.state.check_pq_pool_record(&record).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("WAL {} record seq {seq}: {e}", self.path.display()),
+                )
+            })?;
             before_apply(seq, &record, &self.state)?;
             self.state.apply_in_memory(record, true);
             self.offset += min_frame + payload_len as u64;
             self.next_seq = seq + 1;
-            self.last_mac = Some(mac);
+            self.last_checksum = Some(checksum);
             out.applied += 1;
         }
         Ok(out)

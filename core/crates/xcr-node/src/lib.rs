@@ -101,6 +101,7 @@ pub use xcr_request_handlers::account_ops::{
     MAX_TESTNET_STARTING_GRANT_XCR, capped_starting_grant,
 };
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -111,29 +112,41 @@ use xcr_storage::PersistentLedger;
 use xcr_types::{Address, Amount, EpochId, Hash32};
 use xcr_zk::{AuthenticatedStateTree, StateLeaf};
 
-type CachedStateTree = (usize, EpochId, Hash32, Arc<AuthenticatedStateTree>);
+const MAX_CACHED_STATE_TREES: usize = 8;
+type StateTreeCacheKey = (usize, EpochId, Hash32);
+type CachedStateTree = (StateTreeCacheKey, Arc<AuthenticatedStateTree>);
 
-static STATE_TREE_CACHE: OnceLock<Mutex<Option<CachedStateTree>>> = OnceLock::new();
+static STATE_TREE_CACHE: OnceLock<Mutex<VecDeque<CachedStateTree>>> = OnceLock::new();
 
-/// Builds a compact `O(log2 N)` Merkle `LightAccountProof` RPC reply from `ledger.pockets`.
+/// Builds a compact `O(log2 N)` Merkle `LightAccountProof` RPC reply from `ledger.accounts`,
+/// caching up to [`MAX_CACHED_STATE_TREES`] recent `AuthenticatedStateTree` snapshots keyed by
+/// `(accounts.len(), latest_epoch, state_merkle_root())` (`NODE-13`).
 pub fn build_light_account_proof(ledger: &PersistentLedger, address: &Address) -> NodeRpcResponse {
-    let key = (
-        ledger.pockets.len(),
+    let key: StateTreeCacheKey = (
+        ledger.accounts.len(),
         ledger.latest_epoch,
         ledger.state_merkle_root(),
     );
-    let cache_mutex = STATE_TREE_CACHE.get_or_init(|| Mutex::new(None));
-    let cached_tree = cache_mutex.lock().ok().and_then(|g| {
-        g.as_ref()
-            .filter(|(len, ep, root, _)| (*len, *ep, *root) == key)
-            .map(|(_, _, _, t)| Arc::clone(t))
-    });
+    let cache_mutex = STATE_TREE_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let cached_tree = {
+        let mut guard = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let entry = guard.remove(pos).expect("checked index");
+            let tree = Arc::clone(&entry.1);
+            guard.push_back(entry);
+            Some(tree)
+        } else {
+            None
+        }
+    };
 
-    let expected_sp = ledger.pockets.get(address);
+    let expected_sp = ledger.accounts.get(address);
     if let Some(tree) = cached_tree {
         let proof = tree.prove(address);
         let consistent = match (&proof, expected_sp) {
-            (Some((leaf, _)), Some(sp)) => *leaf == StateLeaf::of_pocket(*address, &sp.state),
+            (Some((leaf, _)), Some(sp)) => *leaf == StateLeaf::of_account(*address, &sp.state),
             (None, None) => true,
             _ => false,
         };
@@ -143,15 +156,22 @@ pub fn build_light_account_proof(ledger: &PersistentLedger, address: &Address) -
     }
 
     let leaves = ledger
-        .pockets
+        .accounts
         .iter()
-        .map(|(&addr, sp)| StateLeaf::of_pocket(addr, &sp.state))
+        .map(|(&addr, sp)| StateLeaf::of_account(addr, &sp.state))
         .collect();
     let tree = Arc::new(AuthenticatedStateTree::build(leaves));
     let authenticated_root = tree.root();
     let proof = tree.prove(address);
-    if let Ok(mut g) = cache_mutex.lock() {
-        *g = Some((key.0, key.1, key.2, tree));
+    {
+        let mut guard = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|(k, _)| *k != key);
+        if guard.len() >= MAX_CACHED_STATE_TREES {
+            guard.pop_front();
+        }
+        guard.push_back((key, tree));
     }
     light_account_proof_reply(authenticated_root, proof)
 }
@@ -176,8 +196,8 @@ fn light_account_proof_reply(
     }
 }
 
-/// An `InspectResult` for `address`'s Pocket with its light-client proof, if it has one.
-fn pocket_inspect_result(
+/// An `InspectResult` for `address`'s Account with its light-client proof, if it has one.
+fn account_inspect_result(
     ledger: &PersistentLedger,
     address: Address,
     target_hex: String,
@@ -211,7 +231,7 @@ fn pocket_inspect_result(
     })
 }
 
-/// An `InspectResult` that names no Pocket: `kind` 2 for a finalized transaction, 0 for
+/// An `InspectResult` that names no Account: `kind` 2 for a finalized transaction, 0 for
 /// nothing found.
 fn bare_inspect_result(
     ledger: &PersistentLedger,
@@ -269,7 +289,7 @@ fn hex_prefix_bounds_32(hex_part: &str) -> Option<([u8; 32], [u8; 32])> {
     Some((low, high))
 }
 
-/// Resolves an Explorer/CLI `InspectQuery` (`address:…`, hex prefix Pocket, or `64-hex` `Tx ID`)
+/// Resolves an Explorer/CLI `InspectQuery` (`address:…`, hex prefix Account, or `64-hex` `Tx ID`)
 /// into a cryptographically verifiable `<256B` Merkle account proof or finalized transaction
 /// confirmation.
 pub fn handle_inspect_query(
@@ -279,7 +299,7 @@ pub fn handle_inspect_query(
 ) -> NodeRpcResponse {
     if let Some(norm) = xcr_contracts::onchain_names::normalize_xcr_handle(raw_query)
         && let Some(h) = ledger.handles.get(&norm)
-        && let Some(result) = pocket_inspect_result(
+        && let Some(result) = account_inspect_result(
             ledger,
             h.owner,
             format!("@{}.xcr ({})", h.name, h.owner.short_hex()),
@@ -292,7 +312,7 @@ pub fn handle_inspect_query(
     let q = raw_query.trim().to_ascii_lowercase();
     if let Some(addr) = xcr_crypto::parse_payable_address(&q)
         && let Some(result) =
-            pocket_inspect_result(ledger, addr, format_payable_address(&addr), active_epoch)
+            account_inspect_result(ledger, addr, format_payable_address(&addr), active_epoch)
     {
         return result;
     }
@@ -312,10 +332,10 @@ pub fn handle_inspect_query(
         && let Some((low, high)) = hex_prefix_bounds_32(hex_part)
     {
         if let Some((&found_addr, _)) = ledger
-            .pockets
+            .accounts
             .range(Address::from_bytes(low)..=Address::from_bytes(high))
             .next()
-            && let Some(result) = pocket_inspect_result(
+            && let Some(result) = account_inspect_result(
                 ledger,
                 found_addr,
                 format_payable_address(&found_addr),
@@ -343,6 +363,39 @@ pub fn handle_inspect_query(
 mod key_rotation_inventory_tests;
 #[cfg(test)]
 mod key_rotation_tests;
+
+#[cfg(test)]
+mod btc_genesis {
+    pub(super) mod tests {
+        use xcr_consensus::btc_genesis::{
+            BITCOIN_MAINNET_HEADER_RULES, MAINNET_BTC_GENESIS_CHECKPOINT,
+            MAINNET_CHECKPOINT_MAX_LEAD_SECS, MAINNET_CHECKPOINT_MIN_LEAD_SECS,
+        };
+        use xcr_consensus::{MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX};
+
+        #[test]
+        #[ignore = "mainnet readiness gate: run with --ignored (release.yml enforces it)"]
+        fn mainnet_bitcoin_genesis_checkpoint_is_pinned() {
+            let Some(checkpoint) = MAINNET_BTC_GENESIS_CHECKPOINT else {
+                panic!(
+                    "MAINNET_BTC_GENESIS_CHECKPOINT is not pinned: this build can never unlock Mainnet \
+                     Epoch 0. Pin a Bitcoin block 24 to 48 hours older than {MAINNET_GENESIS_ISO8601} in \
+                     xcr-immutable/crates/consensus/xcr-consensus/src/btc_genesis.rs before the final \
+                     readiness release (docs/RELEASE_AND_OPERATIONS.md, \"Pinning the Bitcoin genesis checkpoint\")."
+                );
+            };
+            checkpoint
+                .check(&BITCOIN_MAINNET_HEADER_RULES, MAINNET_GENESIS_UNIX)
+                .expect("the pinned checkpoint must be a valid Bitcoin Mainnet header");
+            let lead = MAINNET_GENESIS_UNIX - u64::from(checkpoint.time());
+            assert!(
+                (MAINNET_CHECKPOINT_MIN_LEAD_SECS..=MAINNET_CHECKPOINT_MAX_LEAD_SECS)
+                    .contains(&lead),
+                "the pinned checkpoint is dated {lead}s before genesis; it must be between 12 and 72 hours before"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

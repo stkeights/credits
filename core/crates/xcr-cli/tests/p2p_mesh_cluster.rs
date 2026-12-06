@@ -40,7 +40,7 @@
 //! 1. `Peer 2` and `Peer 3` dial ONLY `--seed Peer1`, discover each other via Kademlia XOR DHT +
 //!    Noise quadruple-DH encrypted handshakes, gossip Epoch-0 PoNC shares, and converge on the
 //!    exact same Epoch-1 committee and `state_merkle_root`.
-//! 2. `xcr-cli` registers Alice's `Pocket` on `Peer 2` (replicated across the encrypted mesh)
+//! 2. `xcr-cli` registers Alice's `Account` on `Peer 2` (replicated across the encrypted mesh)
 //!    and submits a **672-byte 64-bit Logarithmic Bulletproof `FastTransfer`** to `Peer 1`—which
 //!    collects real cryptographic quorum votes from `Peer 2` and `Peer 3` over P2P UDP in 1 RTT!
 //! 3. `Peer 4` boots up cold **after** Epoch 0 and **after** Alice's payment, dials `--seed Peer2`,
@@ -315,7 +315,7 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     wait_past_genesis(&trio);
     wait_for_agreement(&trio, 0);
 
-    // 2. Register Alice's `Spending Pocket` on Peer 2. The Pocket exists from the next seal,
+    // 2. Register Alice's `Spending Account` on Peer 2. The Account exists from the next seal,
     // on every node at once.
     let wallet_path = base_dir.join("alice_mesh.wallet");
     let (alice_addr, _) =
@@ -323,15 +323,15 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
 
     // Peer 1 and Peer 3 have it as soon as they have applied that seal:
     for (label, target_peer) in [("Peer 1", peer1.addr), ("Peer 3", peer3.addr)] {
-        let pocket_deadline = Instant::now() + Duration::from_secs(8);
+        let account_deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            if let Ok((_, NodeRpcResponse::PocketInfo { found: true, .. })) =
+            if let Ok((_, NodeRpcResponse::AccountInfo { found: true, .. })) =
                 cli_get_balance(&WalletFile::new(&wallet_path), target_peer)
             {
                 break;
             }
             assert!(
-                Instant::now() < pocket_deadline,
+                Instant::now() < account_deadline,
                 "the Pocket did not reach {label}"
             );
             thread::sleep(Duration::from_millis(30));
@@ -378,11 +378,11 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     assert_eq!(queried_addr, alice_addr);
     assert_eq!(
         bal_on_peer4,
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance: Amount::from_bits(12_499_000), // 20.000000 - 7.500000 - 0.001000 XCR
             nonce: 1,
-            daily_limit: xcr_types::DEFAULT_POCKET_DAILY_LIMIT,
+            daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
         }
     );
 
@@ -452,7 +452,7 @@ fn scheduled_rule_change_activates_at_its_epoch_across_the_mesh() {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !matches!(
         cli_get_balance(&WalletFile::new(&wallet_path), peer1.addr),
-        Ok((_, NodeRpcResponse::PocketInfo { found: true, .. }))
+        Ok((_, NodeRpcResponse::AccountInfo { found: true, .. }))
     ) {
         assert!(
             Instant::now() < deadline,
@@ -566,7 +566,7 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
     assert!(miner1_wallet.exists());
     let (
         _,
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance: b1,
             ..
@@ -577,7 +577,7 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
     };
     let (
         _,
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance: b2,
             ..
@@ -588,7 +588,7 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
     };
     let (
         _,
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance: b3,
             ..
@@ -662,7 +662,7 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
     let (_, bal_79) = cli_get_balance(&WalletFile::new(&last_wallet), peer4.addr).unwrap();
     assert!(matches!(
         bal_79,
-        NodeRpcResponse::PocketInfo { found: true, .. }
+        NodeRpcResponse::AccountInfo { found: true, .. }
     ));
 
     // Peer 4 doesn't have miner1's published address; on the miss it asks its peers, and the
@@ -779,7 +779,7 @@ fn late_joiner_syncs_correctly_while_payments_keep_finalising() {
     for w in &wallets {
         while !matches!(
             cli_get_balance(&WalletFile::new(w), peer2.addr),
-            Ok((_, NodeRpcResponse::PocketInfo { found: true, .. }))
+            Ok((_, NodeRpcResponse::AccountInfo { found: true, .. }))
         ) {
             assert!(Instant::now() < deadline, "registrations did not settle");
             thread::sleep(Duration::from_millis(20));
@@ -851,9 +851,9 @@ fn late_joiner_syncs_correctly_while_payments_keep_finalising() {
     let _ = fs::remove_dir_all(&base_dir);
 }
 
-/// A Pocket's owner tries to spend one balance twice at the same moment: an instant payment
+/// An Account's owner tries to spend one balance twice at the same moment: an instant payment
 /// through one node and a contract operation (a burn) through another, each of which the
-/// Pocket can afford alone but not together. Whatever the timing, at most one of the two takes
+/// Account can afford alone but not together. Whatever the timing, at most one of the two takes
 /// the money, and every node ends with the same ledger (`docs/CONSENSUS_PONC.md` §4.2.2).
 #[test]
 fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
@@ -903,7 +903,7 @@ fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
     ) {
         Ok((
             _,
-            NodeRpcResponse::PocketInfo {
+            NodeRpcResponse::AccountInfo {
                 found: true,
                 balance,
                 ..

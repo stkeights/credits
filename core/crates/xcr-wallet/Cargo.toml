@@ -8,13 +8,13 @@ repository.workspace = true
 description = "Wallet library for Credits (XCR): holds a wallet file and talks to a node over UDP. Shared by the apps, the gateway and xcr-cli."
 
 [dependencies]
-xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
-xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
-xcr-zk = { path = "../../../xcr-immutable/crates/proofs/xcr-zk" }
-xcr-consensus = { path = "../../../xcr-immutable/crates/consensus/xcr-consensus" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-zk = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-net-link = { path = "../xcr-net-link" }
 xcr-sdk = { path = "../xcr-sdk" }
-xcr-stark = { path = "../../../xcr-immutable/crates/proofs/xcr-stark" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [lints]

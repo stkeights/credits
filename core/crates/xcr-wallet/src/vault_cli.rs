@@ -45,7 +45,7 @@ use crate::guardian::authorize_vault_recovery_with_pubkey;
 use crate::node_rpc::rpc_call;
 use crate::payments::PaymentsCtx;
 use crate::wallet_file::WalletFile;
-use crate::{cli_resolve_pocket_address, cli_sidecar_path, load_wallet_seed};
+use crate::{cli_resolve_account_address, cli_sidecar_path, load_wallet_seed};
 use xcr_crypto::os_random_16;
 use xcr_net_link::{
     NodeRpcRequest, NodeRpcResponse, VaultCancelWire, VaultDepositWire, VaultInfoWire,
@@ -58,8 +58,6 @@ use xcr_sdk::{
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
-
-/// Most waves of one estate share a scan claims (`heir_escrow_claim_id`): a payout tops up the
 
 fn bad_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -87,11 +85,11 @@ pub fn fetch_vault_state(node: SocketAddr, owner: &Address) -> io::Result<VaultI
 
 pub fn cli_vault_status(wallet_path: &WalletFile, node: SocketAddr) -> io::Result<VaultInfoWire> {
     let seed = load_wallet_seed(wallet_path)?;
-    let owner = xcr_sdk::pocket_keypair(&seed).address();
+    let owner = xcr_sdk::account_keypair(&seed).address();
     fetch_vault_state(node, &owner)
 }
 
-/// Deposits `amount` from `seed`'s Spending Pocket into its on-chain Safety Vault.
+/// Deposits `amount` from `seed`'s Spending Account into its on-chain Safety Vault.
 pub fn vault_deposit_with_seed(
     seed: &[u8; 32],
     amount: Amount,
@@ -99,7 +97,7 @@ pub fn vault_deposit_with_seed(
     fee: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let owner = kp.address();
     let tl = if timelock_ms == 0 {
         DEFAULT_SAFETY_VAULT_TIMELOCK_MS
@@ -160,7 +158,7 @@ pub fn vault_queue_withdrawal_with_seed(
     fee: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let owner = kp.address();
     let salt = os_random_16();
     let tx_id = vault_queue_withdrawal_digest(
@@ -195,9 +193,9 @@ pub fn cli_vault_withdraw(
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let self_addr = xcr_sdk::pocket_keypair(&seed).address();
+    let self_addr = xcr_sdk::account_keypair(&seed).address();
     let destination = match destination_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dest) if dest != "merchant-default" => cli_resolve_pocket_address(dest, node)?,
+        Some(dest) if dest != "merchant-default" => cli_resolve_account_address(dest, node)?,
         _ => self_addr,
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
@@ -212,7 +210,7 @@ pub fn vault_emergency_cancel_with_seed(
     guardian_ctx: Option<&PaymentsCtx<'_>>,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let owner = kp.address();
     let salt = os_random_16();
     let is_guardian_wots = guardian_ctx.is_some();

@@ -43,15 +43,54 @@
 //! - [`verify_and_heal_wal_file`] verifies every sector's `SHA-256` and **mathematically heals up
 //!   to 2 arbitrary corrupted `4 KiB` sectors per 16-sector (`64 KiB`) stripe group** in-place!
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use xcr_crypto::{domain_hash, sha256};
 
+use crate::wal_codec::{MAX_WAL_PAYLOAD_LEN, record_checksum_16};
+use crate::wal_record::{WAL_MAGIC, WalRecord};
+
 pub const SCRUB_MAGIC: [u8; 8] = *b"XCRSCRB1";
+pub const SCRUB_MAGIC_V2: [u8; 8] = *b"XCRSCRB2";
 pub const SCRUB_SECTOR_BYTES: usize = 4_096;
 pub const SCRUB_STRIPE_SECTORS: usize = 16;
+
+/// Returns `true` if `raw` is a complete, undamaged `XCRWAL01` log whose sequential frames
+/// verify from byte 0 to `raw.len()`. Used by `verify_and_heal_wal_file` so a stale `.parity`
+/// sidecar from an earlier WAL of the same byte length can never overwrite a valid WAL (`NODE-05`).
+fn wal_is_intact_xcrwal(raw: &[u8]) -> bool {
+    if raw.len() < WAL_MAGIC.len() || raw[..8] != WAL_MAGIC {
+        return false;
+    }
+    let mut off = WAL_MAGIC.len();
+    let mut expected_seq = 1u64;
+    while off < raw.len() {
+        if raw.len() - off < 29 {
+            return false;
+        }
+        let seq = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()) as usize;
+        let tag = raw[off + 12];
+        if seq != expected_seq
+            || payload_len > MAX_WAL_PAYLOAD_LEN
+            || raw.len() - off < 29 + payload_len
+        {
+            return false;
+        }
+        let payload = &raw[off + 13..off + 13 + payload_len];
+        let checksum = &raw[off + 13 + payload_len..off + 29 + payload_len];
+        if checksum != record_checksum_16(seq, tag, payload)
+            || WalRecord::decode(tag, payload).is_none()
+        {
+            return false;
+        }
+        off += 29 + payload_len;
+        expected_seq = expected_seq.saturating_add(1);
+    }
+    true
+}
 
 #[inline]
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -118,15 +157,17 @@ fn compute_stripe_pq(
 pub fn write_wal_parity_sidecar(wal_path: &Path) -> io::Result<()> {
     let raw = fs::read(wal_path)?;
     let total_len = raw.len() as u64;
+    let wal_digest = sha256(&raw);
     let total_sectors = raw.len().div_ceil(SCRUB_SECTOR_BYTES);
     let stripe_groups = total_sectors.div_ceil(SCRUB_STRIPE_SECTORS);
 
     let mut out = Vec::with_capacity(
-        32 + stripe_groups * (1 + SCRUB_STRIPE_SECTORS * 32 + 2 * SCRUB_SECTOR_BYTES + 64),
+        64 + stripe_groups * (1 + SCRUB_STRIPE_SECTORS * 32 + 2 * SCRUB_SECTOR_BYTES + 64),
     );
-    out.extend_from_slice(&SCRUB_MAGIC);
+    out.extend_from_slice(&SCRUB_MAGIC_V2);
     out.extend_from_slice(&total_len.to_le_bytes());
     out.extend_from_slice(&(stripe_groups as u32).to_le_bytes());
+    out.extend_from_slice(&wal_digest);
 
     for g in 0..stripe_groups {
         let start_sec = g * SCRUB_STRIPE_SECTORS;
@@ -152,17 +193,18 @@ pub fn write_wal_parity_sidecar(wal_path: &Path) -> io::Result<()> {
     out.extend_from_slice(tag.as_bytes());
 
     let sidecar = parity_sidecar_path(wal_path);
-    let tmp = sidecar.with_extension("parity.tmp");
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&out)?;
-        f.sync_all()?;
+    let (mut f, tmp) = xcr_durable_fs::open_unique_sibling_tmp(&sidecar)?;
+    if let Err(e) = f.write_all(&out).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    xcr_durable_fs::rename_durably(&tmp, &sidecar)
+    drop(f);
+    if let Err(e) = xcr_durable_fs::rename_durably(&tmp, &sidecar) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Scrubs `wal_path` against `<wal_path>.parity` (if present), healing up to 2 silently corrupted
@@ -174,30 +216,66 @@ pub fn verify_and_heal_wal_file(wal_path: &Path) -> io::Result<usize> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
-    if parity_bytes.len() < 20 + 32 || parity_bytes[..8] != SCRUB_MAGIC {
+    let is_v2 = parity_bytes.len() >= 52 + 32 && parity_bytes[..8] == SCRUB_MAGIC_V2;
+    let is_v1 = parity_bytes.len() >= 20 + 32 && parity_bytes[..8] == SCRUB_MAGIC;
+    if !is_v2 && !is_v1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "corrupt WAL parity sidecar header",
         ));
     }
     let body_end = parity_bytes.len() - 32;
-    let expected_mac = domain_hash("XCR.STORAGE.WAL_SCRUB_MAC.V1", &[&parity_bytes[..body_end]]);
-    if expected_mac.as_bytes() != &parity_bytes[body_end..] {
+    let expected_checksum =
+        domain_hash("XCR.STORAGE.WAL_SCRUB_MAC.V1", &[&parity_bytes[..body_end]]);
+    if expected_checksum.as_bytes() != &parity_bytes[body_end..] {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "WAL parity sidecar failed SHA-256 authentication",
         ));
     }
 
-    let expected_wal_len = u64::from_le_bytes(parity_bytes[8..16].try_into().unwrap()) as usize;
+    let raw_len_u64 = u64::from_le_bytes(parity_bytes[8..16].try_into().unwrap());
+    let Ok(expected_wal_len) = usize::try_from(raw_len_u64) else {
+        return Ok(0);
+    };
     let stripe_groups = u32::from_le_bytes(parity_bytes[16..20].try_into().unwrap()) as usize;
+    let expected_wal_digest: Option<[u8; 32]> = is_v2.then(|| {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(&parity_bytes[20..52]);
+        d
+    });
+
     let mut wal_raw = fs::read(wal_path)?;
     if wal_raw.len() != expected_wal_len {
         // WAL received newer appended records since last checkpoint parity snapshot; skip stale scrub.
         return Ok(0);
     }
 
-    let mut pos = 20usize;
+    let expected_groups = wal_raw
+        .len()
+        .div_ceil(SCRUB_SECTOR_BYTES)
+        .div_ceil(SCRUB_STRIPE_SECTORS);
+    if stripe_groups != expected_groups {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAL parity sidecar stripe group count mismatch",
+        ));
+    }
+
+    if let Some(expected_digest) = expected_wal_digest {
+        if sha256(&wal_raw) == expected_digest {
+            return Ok(0);
+        }
+        // `NODE-05`: If `wal_raw` is already a 100% valid, intact WAL with a different digest,
+        // the `.parity` sidecar belongs to an older replaced WAL of the same length; never overwrite!
+        if wal_is_intact_xcrwal(&wal_raw) {
+            return Ok(0);
+        }
+    } else if wal_is_intact_xcrwal(&wal_raw) {
+        return Ok(0);
+    }
+
+    let mut pos = if is_v2 { 52usize } else { 20usize };
     let mut healed_total = 0usize;
 
     for g in 0..stripe_groups {
@@ -248,6 +326,14 @@ pub fn verify_and_heal_wal_file(wal_path: &Path) -> io::Result<usize> {
         let q_ok = sha256(&q_blk) == q_hash;
 
         let start_sec = g * SCRUB_STRIPE_SECTORS;
+        let expected_count =
+            (wal_raw.len().div_ceil(SCRUB_SECTOR_BYTES) - start_sec).min(SCRUB_STRIPE_SECTORS);
+        if count != expected_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stripe sector count disagrees with WAL length",
+            ));
+        }
         let mut secs = Vec::with_capacity(count);
         let mut bad_indices = Vec::new();
         for (s, expected_h) in sec_hashes.iter().enumerate() {
@@ -351,17 +437,15 @@ pub fn verify_and_heal_wal_file(wal_path: &Path) -> io::Result<usize> {
     }
 
     if healed_total > 0 {
-        let tmp = wal_path.with_extension("wal.healed.tmp");
+        if let Some(expected_digest) = expected_wal_digest
+            && sha256(&wal_raw) != expected_digest
         {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
-            f.write_all(&wal_raw)?;
-            f.sync_all()?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "healed WAL failed full-file digest check",
+            ));
         }
-        xcr_durable_fs::rename_durably(&tmp, wal_path)?;
+        xcr_durable_fs::replace_file_durably(wal_path, &wal_raw)?;
     }
     Ok(healed_total)
 }

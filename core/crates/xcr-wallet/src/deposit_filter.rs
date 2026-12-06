@@ -53,7 +53,7 @@ use xcr_types::{
 };
 
 use crate::wallet_file::{WalletFile, load_wallet_seed};
-use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_pocket_address};
+use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_account_address};
 
 /// The most senders an allowlist holds.
 pub const MAX_ALLOWLIST: usize = 16;
@@ -166,7 +166,7 @@ pub fn check_before_paying(
     amount: Amount,
     node: SocketAddr,
 ) -> Option<String> {
-    let to = cli_resolve_pocket_address(recipient, node).ok()?;
+    let to = cli_resolve_account_address(recipient, node).ok()?;
     if to == *sender {
         return None;
     }
@@ -197,9 +197,9 @@ pub fn set_deposit_filter_with_seed(
     }
     let mut resolved = Vec::with_capacity(items.len());
     for item in items {
-        resolved.push(cli_resolve_pocket_address(item, node)?);
+        resolved.push(cli_resolve_account_address(item, node)?);
     }
-    let (owner, owner_pubkey, tx_id, sig65) = sign_deposit_filter(
+    let (owner, owner_pubkey, tx_id, signature_bytes) = sign_deposit_filter(
         &crate::cli_chain(),
         seed,
         min_deposit,
@@ -218,7 +218,7 @@ pub fn set_deposit_filter_with_seed(
             strict_allowlist_only: only_approved,
             allowlist: resolved,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

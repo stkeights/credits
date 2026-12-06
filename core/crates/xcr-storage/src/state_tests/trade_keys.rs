@@ -40,7 +40,7 @@ use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{EpochId, PocketState};
+use xcr_types::{AccountState, EpochId};
 
 fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
@@ -54,7 +54,7 @@ fn temp_wal(name: &str) -> std::path::PathBuf {
 }
 
 fn keypair(seed: u8) -> Keypair {
-    Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [seed; 32])
+    Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [seed; 32])
 }
 
 fn funded_ledger(path: &std::path::Path) -> (PersistentLedger, Address) {
@@ -70,10 +70,10 @@ fn funded_ledger(path: &std::path::Path) -> (PersistentLedger, Address) {
         .unwrap();
     let owner = keypair(1);
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: owner.address(),
             public_key: owner.public_key(),
-            state: PocketState::new(xcr(200), xcr(500)),
+            state: AccountState::new(xcr(200), xcr(500)),
         })
         .unwrap();
     (ledger, owner.address())
@@ -107,7 +107,7 @@ fn record(n: u8, key: StoredTradeKey) -> WalRecord {
         key,
         order_updates: Vec::new(),
         asset_updates: Vec::new(),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     }
 }
@@ -178,7 +178,7 @@ fn a_revoke_or_another_role_removes_the_band() {
             poll: None,
             order_updates: Vec::new(),
             asset_updates: Vec::new(),
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         };
         ledger.append(rebind).unwrap();

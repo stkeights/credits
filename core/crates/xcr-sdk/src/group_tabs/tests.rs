@@ -41,7 +41,7 @@ fn seed(n: u8) -> [u8; 32] {
 }
 
 fn addr_of(n: u8) -> Address {
-    pocket_keypair(&seed(n)).address()
+    account_keypair(&seed(n)).address()
 }
 
 fn no_terms() -> BundleTerms {
@@ -410,7 +410,7 @@ fn an_entry_needs_the_payer_and_every_debtor_and_nobody_else() {
     assert_eq!(s.sign(&seed(4)), Err(TabError::NotAParty));
     assert_eq!(sign_expense(&seed(9), &e), Err(TabError::NotAParty));
     // A signature from them made over the right digest is still refused.
-    let mut outsider_kp = pocket_keypair(&seed(4));
+    let mut outsider_kp = account_keypair(&seed(4));
     let outsider = ExpenseSignature {
         pubkey: outsider_kp.public_key(),
         sig: sign_self_contained(&mut outsider_kp, e.digest().as_bytes()),

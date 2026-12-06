@@ -83,7 +83,7 @@ pub(crate) fn cmd_key_change(opts: &CliOpts) {
         None
     } else {
         Some(
-            xcr_cli::cli_resolve_pocket_address(&address_arg, node_addr)
+            xcr_cli::cli_resolve_account_address(&address_arg, node_addr)
                 .unwrap_or_else(|e| fail(&format!("key-change failed: {e}"))),
         )
     };
@@ -121,9 +121,9 @@ pub(crate) fn cmd_key_record(opts: &CliOpts) {
     let account = if address_arg.trim().is_empty() {
         let seed = xcr_cli::load_wallet_seed(&wallet_path)
             .unwrap_or_else(|e| fail(&format!("key-record failed: {e}")));
-        xcr_sdk::pocket_keypair(&seed).address()
+        xcr_sdk::account_keypair(&seed).address()
     } else {
-        xcr_cli::cli_resolve_pocket_address(&address_arg, node_addr)
+        xcr_cli::cli_resolve_account_address(&address_arg, node_addr)
             .unwrap_or_else(|e| fail(&format!("key-record failed: {e}")))
     };
     match cli_key_record(&account, node_addr) {

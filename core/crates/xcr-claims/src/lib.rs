@@ -156,6 +156,8 @@ impl Proof {
             Self::Unit => true,
             Self::Wiring => {
                 test_path.starts_with("crates/xcr-node/")
+                    || test_path.starts_with("crates/xcr-node-ledger/")
+                    || test_path.starts_with("crates/xcr-node-update-daemon/")
                     || test_path.starts_with("crates/xcr-net-operator/")
             }
             Self::Network => test_path.starts_with("crates/xcr-testnet/"),
@@ -317,20 +319,21 @@ pub fn parse_ledger(text: &str) -> Result<Ledger, Vec<String>> {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
+        let bare = value.trim_start_matches(|c: char| !c.is_ascii() || c.is_whitespace());
         let at = format!("{LEDGER_PATH}:{line_no}");
         match key {
-            "status" => match Status::parse(value) {
+            "status" => match Status::parse(bare) {
                 Some(s) => claim.status = s,
                 None => problems.push(format!("{at}: unknown status `{value}`")),
             },
-            "launch" => match value {
+            "launch" => match bare {
                 "required" => claim.launch = true,
                 "not required" => claim.launch = false,
                 _ => problems.push(format!(
                     "{at}: launch must be `required` or `not required`, not `{value}`"
                 )),
             },
-            "proof" => match Proof::parse(value) {
+            "proof" => match Proof::parse(bare) {
                 Some(p) => claim.proof = p,
                 None => problems.push(format!("{at}: unknown proof `{value}`")),
             },
@@ -513,9 +516,88 @@ fn header_above(lines: &[&str], at: usize) -> String {
     lines[start..at].join("\n")
 }
 
+/// Finds the `xcr-immutable` checkout pinned in `Cargo.lock` (under `$CARGO_HOME/git/checkouts`),
+/// or a sibling `../xcr-immutable` directory when present.
+fn immutable_root(root: &Path) -> Option<PathBuf> {
+    let lock_sha = fs::read_to_string(root.join("Cargo.lock"))
+        .ok()
+        .and_then(|lock| {
+            lock.lines().find_map(|l| {
+                let s =
+                    l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-immutable.git")?;
+                let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;
+                Some(sha.to_owned())
+            })
+        });
+    if let Some(sha) = &lock_sha {
+        let cargo_home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join(".cargo"))
+            });
+        if let Some(home) = cargo_home
+            && let Ok(repos) = fs::read_dir(home.join("git").join("checkouts"))
+        {
+            for repo in repos.flatten() {
+                if !repo
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("xcr-immutable-")
+                {
+                    continue;
+                }
+                let Ok(revs) = fs::read_dir(repo.path()) else {
+                    continue;
+                };
+                for rev in revs.flatten() {
+                    let path = rev.path();
+                    let rev_name = rev.file_name();
+                    let rev_str = rev_name.to_string_lossy();
+                    if path.join("crates").is_dir()
+                        && !rev_str.is_empty()
+                        && sha.starts_with(rev_str.as_ref())
+                    {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    let sibling = root.join("../xcr-immutable");
+    sibling.join("crates").is_dir().then_some(sibling)
+}
+
+/// Resolves a `crates/<name>/...` test path in `root` or in `xcr-immutable/crates/<group>/<name>/...`.
+fn resolve_test_file(root: &Path, rel_path: &str) -> Option<PathBuf> {
+    let direct = root.join(rel_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let rest = rel_path.strip_prefix("crates/")?;
+    let (crate_name, sub_path) = rest.split_once('/')?;
+    let imm = immutable_root(root)?;
+    let groups = fs::read_dir(imm.join("crates")).ok()?;
+    for group in groups.flatten() {
+        if !group.path().is_dir() {
+            continue;
+        }
+        let candidate = group.path().join(crate_name).join(sub_path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn check_test(root: &Path, claim: &Claim, test: &TestRef, problems: &mut Vec<String>) {
     let who = format!("{} ({test})", claim.id);
-    let Ok(text) = fs::read_to_string(root.join(&test.path)) else {
+    let Some(file_path) = resolve_test_file(root, &test.path) else {
+        problems.push(format!("{who}: the test file does not exist"));
+        return;
+    };
+    let Ok(text) = fs::read_to_string(file_path) else {
         problems.push(format!("{who}: the test file does not exist"));
         return;
     };
@@ -531,7 +613,10 @@ fn check_test(root: &Path, claim: &Claim, test: &TestRef, problems: &mut Vec<Str
     for at in candidates {
         let header = header_above(&lines, at);
         let ignored = header.contains("#[ignore");
-        let problem = if !header.lines().any(|l| l.trim() == "#[test]") {
+        let problem = if !header
+            .lines()
+            .any(|l| matches!(l.trim(), "#[test]" | "#[cfg_attr(test, test)]"))
+        {
             "is not a #[test]".to_owned()
         } else if !claim_ids_in(&header).iter().any(|(_, id)| *id == claim.id) {
             format!("does not name {} in the comment above it", claim.id)
@@ -583,10 +668,30 @@ fn relative(root: &Path, path: &Path) -> String {
 
 /// Every test in the source tree that names claim IDs in the comment above it.
 fn tagged_tests(root: &Path, problems: &mut Vec<String>, ledger: &Ledger) {
-    let mut files = Vec::new();
-    rust_files(&root.join("crates"), &mut files);
-    for file in files {
-        let rel = relative(root, &file);
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut core_files = Vec::new();
+    rust_files(&root.join("crates"), &mut core_files);
+    for file in core_files {
+        files.push((relative(root, &file), file));
+    }
+    if let Some(imm) = immutable_root(root)
+        && let Ok(groups) = fs::read_dir(imm.join("crates"))
+    {
+        let mut group_paths: Vec<_> = groups.flatten().map(|e| e.path()).collect();
+        group_paths.sort();
+        for group in group_paths {
+            if !group.is_dir() {
+                continue;
+            }
+            let mut imm_files = Vec::new();
+            rust_files(&group, &mut imm_files);
+            for file in imm_files {
+                let rel_in_group = relative(&group, &file);
+                files.push((format!("crates/{rel_in_group}"), file));
+            }
+        }
+    }
+    for (rel, file) in files {
         if rel.starts_with("crates/xcr-claims/") {
             continue; // its own fixtures use made-up IDs
         }

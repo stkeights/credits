@@ -45,7 +45,7 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 pub fn cli_issue_token(
@@ -88,7 +88,7 @@ pub fn cli_issue_token_with_seed(
             decimals: mint.decimals,
             fee: mint.fee,
             salt: mint.salt,
-            sig65: mint.sig65,
+            signature_bytes: mint.signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -117,9 +117,9 @@ pub fn cli_send_token_with_seed(
     let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, xfer_id, sig65) = sign_token_send(
+    let (sender, sender_pubkey, xfer_id, signature_bytes) = sign_token_send(
         &crate::cli_chain(),
         seed,
         &asset_id,
@@ -139,7 +139,7 @@ pub fn cli_send_token_with_seed(
             units,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -152,7 +152,7 @@ pub fn cli_list_tokens(
     let owner = wallet_opt.and_then(|p| {
         load_wallet_seed(p)
             .ok()
-            .map(|s| xcr_sdk::pocket_keypair(&s).address())
+            .map(|s| xcr_sdk::account_keypair(&s).address())
     });
     match rpc_call(
         node_addr,
@@ -176,8 +176,8 @@ pub fn cli_create_group_pledge(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let beneficiary = cli_resolve_pocket_address(beneficiary_str, node_addr)?;
-    let (creator, creator_pubkey, group_pledge_id, sig65) = sign_group_pledge_create(
+    let beneficiary = cli_resolve_account_address(beneficiary_str, node_addr)?;
+    let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_group_pledge_create(
         &crate::cli_chain(),
         &seed,
         &beneficiary,
@@ -200,7 +200,7 @@ pub fn cli_create_group_pledge(
             deadline_unix,
             fee: Amount::from_bits(MIN_BASE_FEE_BITS),
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -223,7 +223,7 @@ pub fn cli_join_group_pledge(
         })?);
     crate::co_pilot::gate(&seed, &crate::co_pilot::ShieldTo::nobody(), amount)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (backer, backer_pubkey, pledge_id, sig65) = sign_group_pledge_join(
+    let (backer, backer_pubkey, pledge_id, signature_bytes) = sign_group_pledge_join(
         &crate::cli_chain(),
         &seed,
         &group_pledge_id,
@@ -241,7 +241,7 @@ pub fn cli_join_group_pledge(
             amount,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

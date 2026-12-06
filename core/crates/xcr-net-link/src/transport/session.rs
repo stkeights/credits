@@ -43,11 +43,21 @@ pub(crate) struct PeerSession {
     /// anchor ([`super::UdpQuicEndpoint::set_peer_protected`]).
     pub(super) protected: bool,
     pub(super) last_active: Instant,
+    /// Per-session fragment authentication key derived from `SessionCipher::session_id` (`NODE-04`).
+    pub(super) frag_auth_key: Option<[u8; 32]>,
     /// The return-routability cookie this peer handed us, and when: echoed in every fragment we
     /// send it, and readable through [`super::UdpQuicEndpoint::peer_cookie`].
     pub(super) send_cookie: Option<([u8; 8], Instant)>,
     /// When we last asked this peer for a cookie, so a dialler can't flood it with requests.
     pub(super) cookie_requested: Option<Instant>,
+}
+
+impl Drop for PeerSession {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.frag_auth_key {
+            xcr_crypto::zeroize_bytes(key);
+        }
+    }
 }
 
 impl PeerSession {
@@ -57,6 +67,7 @@ impl PeerSession {
             established: false,
             protected: false,
             last_active: now,
+            frag_auth_key: None,
             send_cookie: None,
             cookie_requested: None,
         }

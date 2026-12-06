@@ -723,7 +723,7 @@ pub fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wallet_keys::pocket_keypair;
+    use crate::wallet_keys::account_keypair;
 
     #[test]
     fn fee_cover_request_round_trips_and_is_tied_to_one_payment() {
@@ -741,7 +741,7 @@ mod tests {
             [3; 32],
         )
         .unwrap();
-        assert_eq!(req.payer(), pocket_keypair(&seed).address());
+        assert_eq!(req.payer(), account_keypair(&seed).address());
         assert!(
             req.grant.session_secret.is_none(),
             "the key's secret left the wallet"

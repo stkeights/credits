@@ -33,18 +33,18 @@
 // ============================================================================================== //
 
 //! `key_records` through the ledger store: an account's key record is logged, committed through
-//! its Pocket's slot, survives a restart, a compaction, a snapshot, an archive and a revival,
-//! and counts as spending from the Pocket.
+//! its Account's slot, survives a restart, a compaction, a snapshot, an archive and a revival,
+//! and counts as spending from the Account.
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
 use xcr_contracts::key_rotation::{KeyRecord, key_record_commitment};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_crypto::{HybridKeyBundle, Keypair, PublicKey, domain_hash};
 use xcr_state::{StoredOnchainHandle, WalRecord};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::*;
 
@@ -67,18 +67,18 @@ fn bundle(kp: &mut Keypair) -> HybridKeyBundle {
         .clone()
 }
 
-fn open_pocket(ledger: &mut PersistentLedger, address: Address, key: PublicKey, balance: Amount) {
+fn open_account(ledger: &mut PersistentLedger, address: Address, key: PublicKey, balance: Amount) {
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address,
             public_key: key,
-            state: PocketState::new(balance, xcr(25)),
+            state: AccountState::new(balance, xcr(25)),
         })
         .unwrap();
 }
 
 fn rotate(ledger: &mut PersistentLedger, address: Address, record: KeyRecord, fee: Amount) {
-    let balance = ledger.pockets[&address].state.balance;
+    let balance = ledger.accounts[&address].state.balance;
     ledger
         .append(WalRecord::SetKeyRecord {
             tx_id: Some(domain_hash(
@@ -88,22 +88,22 @@ fn rotate(ledger: &mut PersistentLedger, address: Address, record: KeyRecord, fe
             address,
             record,
             fee_burned: fee,
-            pocket_updates: vec![(address, balance.checked_sub(fee).unwrap())],
+            account_updates: vec![(address, balance.checked_sub(fee).unwrap())],
         })
         .unwrap();
 }
 
 /// Proves CLAIM-SAFE-04b: what a key change does to the ledger, and that it goes everywhere the
-/// Pocket goes.
+/// Account goes.
 #[test]
-fn a_key_record_moves_the_pocket_bundle_and_handles_to_the_new_key_and_travels() {
+fn a_key_record_moves_the_account_bundle_and_handles_to_the_new_key_and_travels() {
     let dir = temp_dir("travels");
     let path = dir.join("ledger.wal");
     let mut ledger = PersistentLedger::open(&path).unwrap();
-    let mut first = pocket_keypair(&[0x11; 32]);
-    let mut second = pocket_keypair(&[0x22; 32]);
+    let mut first = account_keypair(&[0x11; 32]);
+    let mut second = account_keypair(&[0x22; 32]);
     let addr = first.address();
-    open_pocket(&mut ledger, addr, first.public_key(), xcr(9));
+    open_account(&mut ledger, addr, first.public_key(), xcr(9));
     ledger
         .append(WalRecord::PublishKeyBundle {
             address: addr,
@@ -120,14 +120,14 @@ fn a_key_record_moves_the_pocket_bundle_and_handles_to_the_new_key_and_travels()
                 stealth_uri: "address/private:demo".to_owned(),
                 owner_since_epoch: 7,
             },
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();
     let root_before = ledger.state_merkle_root();
     // With no record, the slot is zero and nothing has changed.
     assert_eq!(ledger.key_commitment(&addr), Hash32::ZERO);
-    assert_eq!(ledger.pockets[&addr].state.aux_commitment, Hash32::ZERO);
+    assert_eq!(ledger.accounts[&addr].state.aux_commitment, Hash32::ZERO);
 
     let record = KeyRecord {
         generation: 1,
@@ -140,12 +140,12 @@ fn a_key_record_moves_the_pocket_bundle_and_handles_to_the_new_key_and_travels()
         address: addr,
         record,
         fee_burned: Amount::ZERO,
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
     };
-    // A key change spends from the Pocket even when it charges nothing: a seal must reserve it.
-    assert_eq!(ledger.spenders_of(&change), vec![addr]);
+    // A key change spends from the Account even when it charges nothing: a seal must reserve it.
+    assert_eq!(ledger.debited_accounts_of(&change), vec![addr]);
     rotate(&mut ledger, addr, record, Amount::from_bits(10));
-    let sp = &ledger.pockets[&addr];
+    let sp = &ledger.accounts[&addr];
     assert_eq!(sp.public_key, second.public_key());
     assert_eq!(
         sp.state.aux_commitment,
@@ -178,12 +178,12 @@ fn a_key_record_moves_the_pocket_bundle_and_handles_to_the_new_key_and_travels()
     assert!(ledger.key_bundles.contains_key(&addr));
     assert_eq!(ledger.state_merkle_root(), root);
 
-    // A joining node that imports the Pocket and the snapshot records holds the same record
-    // and the same Pocket (nullifiers and the rest of the state come by their own sync items).
+    // A joining node that imports the Account and the snapshot records holds the same record
+    // and the same Account (nullifiers and the rest of the state come by their own sync items).
     let mut joiner = PersistentLedger::open(dir.join("joiner.wal")).unwrap();
-    let sp = ledger.pockets[&addr].clone();
+    let sp = ledger.accounts[&addr].clone();
     joiner
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: addr,
             public_key: sp.public_key,
             state: sp.state,
@@ -196,23 +196,23 @@ fn a_key_record_moves_the_pocket_bundle_and_handles_to_the_new_key_and_travels()
             .unwrap();
     }
     assert_eq!(joiner.key_records[&addr], record);
-    assert_eq!(joiner.pockets[&addr], ledger.pockets[&addr]);
+    assert_eq!(joiner.accounts[&addr], ledger.accounts[&addr]);
     assert_eq!(joiner.key_commitment(&addr), ledger.key_commitment(&addr));
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Proves CLAIM-SAFE-04b: the record outlives the Pocket (`docs/KEY_ROTATION_PLAN.md` §4, problems
-/// 4 and 6): an archived rotated account comes back under its active key, and a Pocket created
+/// Proves CLAIM-SAFE-04b: the record outlives the Account (`docs/KEY_ROTATION_PLAN.md` §4, problems
+/// 4 and 6): an archived rotated account comes back under its active key, and an Account created
 /// again at the address by a payment never answers to the first key.
 #[test]
 fn a_rotated_account_survives_archiving_and_never_returns_to_its_first_key() {
     let dir = temp_dir("archive");
     let mut ledger = PersistentLedger::open(dir.join("ledger.wal")).unwrap();
-    let first = pocket_keypair(&[0x31; 32]);
-    let second = pocket_keypair(&[0x32; 32]);
-    let third = pocket_keypair(&[0x33; 32]);
+    let first = account_keypair(&[0x31; 32]);
+    let second = account_keypair(&[0x32; 32]);
+    let third = account_keypair(&[0x33; 32]);
     let addr = first.address();
-    open_pocket(&mut ledger, addr, first.public_key(), xcr(9));
+    open_account(&mut ledger, addr, first.public_key(), xcr(9));
     let r1 = KeyRecord {
         generation: 1,
         active_pubkey: second.public_key(),
@@ -221,25 +221,25 @@ fn a_rotated_account_survives_archiving_and_never_returns_to_its_first_key() {
     };
     rotate(&mut ledger, addr, r1, Amount::ZERO);
     let batch = ledger
-        .archive_pockets(&[addr], EpochId(5), false)
+        .archive_accounts(&[addr], EpochId(5), false)
         .unwrap()
         .unwrap();
-    assert!(!ledger.pockets.contains_key(&addr));
-    // The record stays while the Pocket is archived.
+    assert!(!ledger.accounts.contains_key(&addr));
+    // The record stays while the Account is archived.
     assert_eq!(ledger.key_records[&addr], r1);
     let (leaf, proof) = batch.tree.prove(&addr).unwrap();
     assert_eq!(leaf.public_key, second.public_key());
     assert_eq!(leaf.aux_commitment, key_record_commitment(&addr, Some(&r1)));
 
-    // Something pays into the address and writes a Pocket under the first key: the Pocket
+    // Something pays into the address and writes an Account under the first key: the Account
     // takes the record's key and commitment instead.
-    open_pocket(&mut ledger, addr, first.public_key(), xcr(1));
-    assert_eq!(ledger.pockets[&addr].public_key, second.public_key());
+    open_account(&mut ledger, addr, first.public_key(), xcr(1));
+    assert_eq!(ledger.accounts[&addr].public_key, second.public_key());
     assert_eq!(
-        ledger.pockets[&addr].state.aux_commitment,
+        ledger.accounts[&addr].state.aux_commitment,
         key_record_commitment(&addr, Some(&r1))
     );
-    // The account rotates again from its hot Pocket; the archived leaf names an older key,
+    // The account rotates again from its hot Account; the archived leaf names an older key,
     // and the revival still comes back under the current one.
     let r2 = KeyRecord {
         generation: 2,
@@ -248,9 +248,9 @@ fn a_rotated_account_survives_archiving_and_never_returns_to_its_first_key() {
     };
     rotate(&mut ledger, addr, r2, Amount::ZERO);
     ledger
-        .revive_archived_pocket(batch.tree.root(), &leaf, &proof, None)
+        .revive_archived_account(batch.tree.root(), &leaf, &proof, None)
         .unwrap();
-    let sp = &ledger.pockets[&addr];
+    let sp = &ledger.accounts[&addr];
     assert_eq!(sp.public_key, third.public_key());
     assert_eq!(
         sp.state.aux_commitment,

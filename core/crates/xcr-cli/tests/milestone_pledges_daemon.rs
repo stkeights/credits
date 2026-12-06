@@ -120,12 +120,12 @@ fn spawn_daemon(data_dir: &Path) -> DaemonGuard {
 fn balance(addr: Address, node: SocketAddr) -> u64 {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
         Duration::from_secs(8),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..

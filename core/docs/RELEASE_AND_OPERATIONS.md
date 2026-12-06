@@ -2,11 +2,11 @@
 
 # Multi-repository release, operations and security runbook
 
-**Applies to:** `core-0.5.5` (December 2026) · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
+**Applies to:** `core-0.5.8` (December 2026) · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
 
-This runbook describes how the seven `xcr-org` repositories fit together, which of them can be updated without network-wide coordination, the order in which a release is tagged, the invariants CI enforces, how security patches roll out between wider upgrades, and the steps that remain before Mainnet can launch.
+This runbook describes how the `xcr-org` repositories fit together, which of them can be updated without network-wide coordination, the order in which a release is tagged, the invariants CI enforces, how security patches roll out between wider upgrades, and the steps that remain before Mainnet can launch.
 
-**Release order.** At launch, Credits publishes the node (`xcr-headless-node` for Linux x86-64 and ARM64) and a small command-line wallet for Linux and Windows. That wallet is the desktop app cut down to what gets a person onto the network: make or restore a wallet, see the balance, send, receive, and talk to a node. The windowed desktop follows, Linux first and then Windows. Android follows those. Mac, iPhone and iPad are last, and they are looked at together. Each step waits until the one before it has been out long enough to see how people use it. The next release is not scheduled on top of the last. The later apps stay in the open repositories and are not released until their step. `ci.yml` in each repository still builds and tests every platform; a release workflow publishes only the step that is current.
+**Release order.** At launch, Credits publishes the headless node (`xcr-headless-node` for Linux x86-64 and ARM64), `xcr-cli`, and the text wallet and text node (`xcr-tui-wallet` and `xcr-tui-node`, built from source on Linux and Windows): make or restore a wallet, see the balance, send, receive, and talk to a node. The windowed desktop follows, Linux first and then Windows. Android follows those. Mac, iPhone and iPad are last, and they are looked at together. Each step waits until the one before it has been out long enough to see how people use it. The next release is not scheduled on top of the last. The later apps stay in their repositories and are not released until their step. `ci.yml` in each repository still builds and tests every platform; a release workflow publishes only the step that is current.
 
 Who decides what goes into a release, the `release/X.Y` branches, release candidates on the practice network and the private security route are in [GOVERNANCE.md](GOVERNANCE.md).
 
@@ -14,29 +14,37 @@ Who decides what goes into a release, the `release/X.Y` branches, release candid
 
 ---
 
-## 1. Seven-repository dependency graph
+## 1. Multi-repository dependency graph
 
-Credits is split into seven repositories. The node and the gateway build without third-party Rust crates, shared interface code is written once, and the iOS and Android bindings are kept apart from each other and from the desktop code:
+Credits is split across dedicated repositories. The rules layer, the node and the gateway build without third-party Rust crates, shared interface code is written once, and the iOS and Android bindings are kept apart from each other and from the desktop code:
 
 ```text
-xcr-org/xcr-core  (tag: core-X.Y.Z; 29 crates, no external crates in Cargo.lock)
- ├──► xcr-org/xcr-gateway  (pins core-X.Y.Z; no crates.io crates; swaps/CreditAtomicSwap.sol)
- ├──► xcr-org/xcr-ui       (pins core-X.Y.Z; tag: ui-X.Y.Z; xcr-ui, xcr-mobile, xcr-multichain)
- │     ├──► xcr-org/xcr-desktop  (pins both core-X.Y.Z and ui-X.Y.Z; tag: desktop-X.Y.N)
- │     ├──► xcr-org/xcr-ios      (pins ui-X.Y.Z)
- │     └──► xcr-org/xcr-android  (pins ui-X.Y.Z)
- └──► xcr-org/xcr-websites      (checks its CLI, RPC, HTTP and SDK reference against xcr-core and xcr-gateway)
+xcr-org/xcr-immutable  (tag: immutable-X.Y.Z; 13 rules crates, no external crates in Cargo.lock)
+ └──► xcr-org/xcr-core  (tag: core-X.Y.Z; 16 crates, no external third-party crates in Cargo.lock)
+       ├──► xcr-org/xcr-tui          (shared terminal wallet & node logic)
+       │     ├──► xcr-org/xcr-tui-linux    (source-built Linux xcr-tui-wallet & xcr-tui-node)
+       │     └──► xcr-org/xcr-tui-windows  (source-built Windows xcr-tui-wallet & xcr-tui-node)
+       ├──► xcr-org/xcr-keys         (air-gapped custodian key utility)
+       ├──► xcr-org/xcr-gateway      (pins xcr-immutable & xcr-core; no crates.io crates; swaps/CreditAtomicSwap.sol)
+       ├──► xcr-org/xcr-ui           (pins xcr-immutable & xcr-core; tag: ui-X.Y.Z; xcr-ui, xcr-mobile, xcr-multichain)
+       │     ├──► xcr-org/xcr-desktop  (pins xcr-immutable, xcr-core & xcr-ui; tag: desktop-X.Y.N)
+       │     ├──► xcr-org/xcr-ios      (pins xcr-ui)
+       │     └──► xcr-org/xcr-android  (pins xcr-ui)
+       └──► xcr-org/xcr-websites     (checks its CLI, RPC, HTTP and SDK reference against xcr-immutable, xcr-core and xcr-gateway)
 ```
 
-**How a repository pins another.** A downstream `Cargo.toml` names each upstream crate by Git tag, for example `xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.5" }`. A downstream repository therefore moves to a new core or UI release only when its own `Cargo.toml` is edited. At the time of writing `xcr-gateway`, `xcr-ui` and `xcr-desktop` pin `core-0.5.5`; `xcr-desktop`, `xcr-ios` and `xcr-android` pin `ui-0.5.4`.
+**How a repository pins another.** Downstream `Cargo.toml` manifests (and `contrib/repro/xcr-immutable.rev` in `xcr-core`) pin exact upstream Git commit `rev` hashes (updated across repositories via `scripts/pin-revs.sh` or `scripts/pin-revs.ps1`), alongside release tags (`immutable-X.Y.Z`, `core-X.Y.Z`, `ui-X.Y.Z`). During offline multi-repo development, `scripts/enable-local-patch.sh` (or `.ps1`) points Cargo at sibling checkouts without mutating committed `Cargo.toml` files.
 
 ### Release tagging and push order
 
 Follow these steps for a release `X.Y.Z` that crosses repositories.
 
+0. **`xcr-immutable`** (whenever a rules crate changed)
+   1. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, confirming `Cargo.lock` contains no `source =` line.
+   2. Commit, push `main`, tag `immutable-X.Y.Z`, and run `scripts/pin-revs.sh` in `xcr-core` (updating `Cargo.toml`, `Cargo.lock` and `contrib/repro/xcr-immutable.rev`).
 1. **`xcr-core`**
    1. Set `[workspace.package] version = "X.Y.Z"` in `Cargo.toml` and add one to `BUILD_NUMBER`.
-   2. Confirm that `Cargo.lock` contains no `source =` line (no external crate).
+   2. Confirm that `Cargo.lock` contains no third-party crate (`grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-immutable'`).
    3. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Until the two values above are pinned, expect exactly those two tests to fail.
    4. Commit, push `main`, and push the tag `core-X.Y.Z`. Downstream repositories pin this tag.
    5. To publish node and CLI binaries, also push a tag that starts with `v`. `.github/workflows/release.yml` runs only on `v*` tags. It publishes `credits-<tag>-<platform>.tar.gz` (with `xcr-headless-node` and `xcr-cli`) and `xcr-headless-node-linux-<arch>.tar.gz` to a GitHub Release, each with a `.sha256` file, and the verifier `xcr-release-verify-<platform>` the install scripts use. Its packaging job runs the workspace's library tests first, so it fails until both values are pinned.
@@ -59,9 +67,9 @@ Follow these steps for a release `X.Y.Z` that crosses repositories.
       ```
    2. Commit the regenerated HTML and JSON files and push `main`.
 
-### Publishing Credits Desktop
+### Publishing Credits Desktop (post-launch desktop step)
 
-Desktop binaries are built by CI and published as a GitHub Release. No signing key is ever in CI. The procedure is in `xcr-desktop` (`.github/workflows/release.yml`, `scripts/publish-desktop-release.ps1`):
+Until the windowed desktop release step arrives (after the text-app launch), `xcr-desktop` is built from source and has no published binary workflow on `main`. When windowed desktop releases begin, desktop binaries are built by CI and published as a GitHub Release with no signing key in CI (`scripts/publish-desktop-release.ps1` and `scripts/install-desktop.{sh,ps1}` in `xcr-desktop`):
 
 1. Add one to `BUILD_NUMBER`, commit, and push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>` (for example `desktop-0.5.204`).
 2. The release workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than that of the newest published release, and that the app pins the real release authority. It builds the tag with `--locked` for Windows and Linux (x86-64), signs the Windows executable with the project's Authenticode certificate (see *Windows code signing* below), records a build-provenance attestation for each binary, and stages a **draft** release with the binaries, `SHA256SUMS.txt` and the installers. A draft is not offered to anyone.
@@ -144,9 +152,9 @@ Each release has an archive manifest, `credits-archives.manifest` (`XCR_ARCHIVES
 
 ## 2. Repository and CI invariants
 
-1. **No external crates in the node or the gateway.**
-   - `xcr-core/Cargo.lock` must contain no `source =` line, and `xcr-gateway/Cargo.lock` no `registry+` entry (its only sources are the `xcr-core` Git tag). For `xcr-core`, the CI job `supply-chain` runs `cargo deny check` with `deny.toml`, which refuses any crate from a registry or a Git repository and any workspace crate not under Apache-2.0. For `xcr-gateway` it is a release step (§1) and can be checked by hand (`rg "registry+" Cargo.lock`).
-   - `xcr-core` sets `unsafe_code = "forbid"` for the whole workspace (`[workspace.lints.rust]` in `Cargo.toml`). Two crates opt out to call the operating system: `xcr-os-rng` (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix, and the volatile writes that wipe secrets from memory) and `xcr-gpu-sys` (optional OpenCL through `dlopen` on Linux). `xcr-secrets` sets `unsafe_code = "deny"` and allows it on one module only, `owner_only::windows_acl` (owner-only access-control lists for secret files on Windows); a test checks that no other file in the crate uses `unsafe`. Platform bindings also live in `xcr-ios` (UIKit, Keychain, AVFoundation) and `xcr-android` (JNI, Keystore, NDK Camera2).
+1. **No external crates in the rules, node or gateway.**
+   - `xcr-immutable/Cargo.lock` must contain no `source =` line, `xcr-core/Cargo.lock` only `xcr-org/xcr-immutable`, and `xcr-gateway/Cargo.lock` no `registry+` entry (its only sources are `xcr-immutable` and `xcr-core`). For `xcr-core`, the CI job `supply-chain` runs `cargo deny check` with `deny.toml`, which refuses any crate from a registry or an unlisted Git repository and any workspace crate not under Apache-2.0. For `xcr-gateway` it is a release step (§1) and can be checked by hand (`rg "registry+" Cargo.lock`).
+   - `xcr-immutable` and `xcr-core` both set `unsafe_code = "forbid"` for the workspace (`[workspace.lints.rust]` in `Cargo.toml`). Two crates opt out to call the operating system: `xcr-os-rng` in `xcr-immutable` (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix, dual-stack UDP socket setup, and the volatile writes that wipe secrets from memory) and `xcr-gpu-sys` in `xcr-core` (optional OpenCL through `dlopen` on Linux). `xcr-secrets` in `xcr-core` sets `unsafe_code = "deny"` and allows it on one module only, `owner_only::windows_acl` (owner-only access-control lists for secret files on Windows); a test checks that no other file in the crate uses `unsafe`. Platform bindings also live in `xcr-ios` (UIKit, Keychain, AVFoundation) and `xcr-android` (JNI, Keystore, NDK Camera2).
 2. **Bundled open-source licence notices (`cargo fetch`, not `cargo update`).**
    - `xcr-mobile`, `xcr-ios` and `xcr-android` each have `tests/licence_notices.rs` (`bundled_notices_match_*`), which checks `assets/licences.txt` against `Cargo.lock` on every `cargo test`.
    - When moving to a new `core-X.Y.Z` or `ui-X.Y.Z`, run `cargo fetch` so that third-party interface and graphics crates keep their versions. Run `cargo update` only when you mean to update third-party dependencies, and regenerate `assets/licences.txt` in the same change.
@@ -158,7 +166,7 @@ Each release has an archive manifest, `credits-archives.manifest` (`XCR_ARCHIVES
    - A new JSON-RPC method (`jsonrpc.rs`) or HTTP route (`live_wallet.rs`) in `xcr-gateway` needs an entry in `JSONRPC_DOCS` or `HTTP_DOCS`.
    - A new `NodeRpcRequest` or `NodeRpcResponse` variant is picked up automatically, with its tag read from `crates/xcr-net-protocol/src/rpc/request_table.rs` or `response_table.rs`.
    - Any "<number> crates" in `xcr-websites`'s README, `docs/` or `web/` must equal the number of crates in this workspace, and the `xcr-credits.org` pages generated from these documents (`web/org/tools/build.rs`) must match a rebuild from `main`. So a new crate, or a change to `WHITEPAPER.md`, `CONSENSUS_PONC.md`, `QUANTUM_READINESS.md`, `ZK_COMPLIANCE.md`, `UPGRADES.md`, `SECURITY.md`, `LICENSING.md` or `TRADEMARK.md`, turns `xcr-websites`'s CI red until the site is regenerated.
-5. **Layers and pinned formats (`xcr-core`).** `crates/xcr-contracts/tests/layers.rs` fails if a crate depends on a lower layer or has no layer, and the vector files under `crates/*/tests/vectors/` pin every wire and storage format ([UPGRADES.md](UPGRADES.md) §10).
+5. **Layers and pinned formats (`xcr-immutable` and `xcr-core`).** `crates/contracts/xcr-contracts/tests/layers.rs` in `xcr-immutable` fails if a rules crate depends on a lower layer or is unlisted, `crates/xcr-claims/tests/workspace.rs` checks `xcr-core`, and the vector files under `xcr-immutable/crates/*/*/tests/vectors/` and `xcr-core/crates/*/tests/vectors/` pin every wire and storage format ([UPGRADES.md](UPGRADES.md) §10).
 6. **Workflows run pinned code with the least rights.** Every GitHub Action in every repository is named by a full commit SHA, with the release it came from in a comment (`uses: actions/checkout@fbc6…09 # v5.1.0`), so a moved tag can't change what runs. To update one, look up the new release's commit (`git ls-remote https://github.com/<owner>/<action> refs/tags/<tag>`, using the `^{}` line for an annotated tag) and change the SHA and the comment together. A workflow's top-level `permissions` is `contents: read`; only the jobs that publish a release ask for `contents: write`. CodeQL scans each repository's Rust and workflow files. For Rust, `build-mode: none` is the only mode CodeQL supports; it still compiles and runs build scripts and expands macros through rust-analyzer.
 
 ---
@@ -169,9 +177,9 @@ Each release has an archive manifest, `credits-archives.manifest` (`XCR_ARCHIVES
 
 | Tier | Scope | Coordination required |
 | :--- | :--- | :--- |
-| **Tier 1: screens and a person's own tools** | `xcr-websites`, `xcr-ios`, `xcr-android`, `xcr-ui`, `xcr-gateway`, `xcr-desktop`, and the CLI, wallet, and SDK when a node computes the same things | **None.** No release keys. Ship at any time. No node restarts and no effect on the protocol. |
+| **Tier 1: screens and a person's own tools** | `xcr-websites`, `xcr-ios`, `xcr-android`, `xcr-ui`, `xcr-gateway`, `xcr-desktop`, `xcr-tui` (`xcr-tui-linux`, `xcr-tui-windows`), `xcr-keys`, and the CLI, wallet, and SDK when a node computes the same things | **None.** No release keys. Ship at any time. No node restarts and no effect on the protocol. |
 | **Tier 2: a new node binary that does not change consensus** | `xcr-core` changes outside consensus (P2P and RPC denial-of-service guards, sync checks, performance, added client RPC tags) | **The release keys, the shadow run, and the compute vote when the window is wide enough** ([UPGRADES.md](UPGRADES.md) §10 and §11). No epoch change. Nodes are updated in place and keep their data directory. |
-| **Tier 3: consensus and wire rule additions** | `xcr-core` changes to `state_merkle_root()`, PoNC share rules, what a contract operation does, ZK or STARK verifiers, or the meaning of a WAL record | **Gated by epoch in `RuleSchedule`:** 85% compute signalling over 30 days and 30 days of grace for features, or a fixed epoch for a consensus bug fix only. New tags only; an existing wire or WAL tag is never redefined ([UPGRADES.md](UPGRADES.md)). |
+| **Tier 3: consensus and wire rule additions** | `xcr-immutable` and `xcr-core` seal-ordering changes affecting `state_merkle_root()`, PoNC share rules, what a contract operation does, ZK or STARK verifiers, or the meaning of a WAL record | **Gated by epoch in `RuleSchedule`:** 85% compute signalling over 30 days and 30 days of grace for features, or a fixed epoch for a consensus bug fix only. New tags only; an existing wire or WAL tag is never redefined ([UPGRADES.md](UPGRADES.md)). |
 
 ---
 
@@ -193,8 +201,8 @@ Each release has an archive manifest, `credits-archives.manifest` (`XCR_ARCHIVES
    - Add the smallest rule fix to `RuleSchedule` at a fixed epoch *N* ([UPGRADES.md](UPGRADES.md) §4), set `required_by_epoch = N` in the `XCR_NODE_RELEASE_V1` and `XCR_UPDATE_V1` manifests, and withhold the details of the exploit until after epoch *N*. All upgraded nodes switch at epoch *N*. History is not rewritten.
 5. **An account key is exposed (a user's, a node operator's reward wallet, a gateway's shop wallet, or a release signer's wallet).**
    - **Key rotation is built but not active yet, on Mainnet at launch or any other network.** An address is the hash of the key it was opened with. Changing that key while keeping the address is built into every node, dormant until a signalled upgrade switches it on; until then no network accepts a rotation ([KEY_ROTATION_PLAN.md](KEY_ROTATION_PLAN.md)). An exposed key therefore cannot be retired. The only response is to move the funds to a new wallet before the holder of the key does.
-   - Move at once. Pay the Pocket balance to the new wallet's private address. Queue a Safety Vault withdrawal for the rest, and watch it through the 24-hour wait: the key's other holder can queue and cancel withdrawals too. Then point the node's reward address, the gateway's wallet (`xcr-gateway --wallet`), handles and published payment codes at the new wallet. For a release signer, replace the key in the signing policy ([UPGRADES.md](UPGRADES.md) §11); that part does not depend on account key rotation.
-   - **What the move leaks, and how to reduce it.** The old Pocket emptying and the Vault withdrawal are public, and their timing tells observers that the key was probably exposed. A public payment also links the old and new addresses and shows the amount. Use private payments only. Do not move several wallets in the same epoch. Let the funds sit before spending them from a public Pocket, and in amounts that differ from the old balance. Do not re-register the same `@handle` unless the link does not matter. Users get the same advice in [GETTING_STARTED.md](GETTING_STARTED.md) §6.
+   - Move at once. Pay the Account balance to the new wallet's private address. Queue a Safety Vault withdrawal for the rest, and watch it through the 24-hour wait: the key's other holder can queue and cancel withdrawals too. Then point the node's reward address, the gateway's wallet (`xcr-gateway --wallet`), handles and published payment codes at the new wallet. For a release signer, replace the key in the signing policy ([UPGRADES.md](UPGRADES.md) §11); that part does not depend on account key rotation.
+   - **What the move leaks, and how to reduce it.** The old Account emptying and the Vault withdrawal are public, and their timing tells observers that the key was probably exposed. A public payment also links the old and new addresses and shows the amount. Use private payments only. Do not move several wallets in the same epoch. Let the funds sit before spending them from a public Account, and in amounts that differ from the old balance. Do not re-register the same `@handle` unless the link does not matter. Users get the same advice in [GETTING_STARTED.md](GETTING_STARTED.md) §6.
 
 ---
 

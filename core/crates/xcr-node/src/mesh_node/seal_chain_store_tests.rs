@@ -223,3 +223,31 @@ fn a_seal_no_longer_kept_is_proven_by_a_link_the_asker_checks_from_its_own_chain
     assert!(server.proof_of(EpochId(31)).is_none());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn segmented_handovers_prune_later_intervals_even_when_an_earlier_checkpoint_missed_handover() {
+    let chain = NETWORK.chain_domain();
+    let dir = temp_dir("xcr_seal_chain_segmented_gap");
+    let mut store = SealChainStore::open(&dir, chain, NETWORK, EpochId(0));
+    let mut all: Vec<SealLink> = Vec::new();
+    for epoch in 0..=30 {
+        let link = link_after(&chain, all.last(), epoch);
+        store.append(link.clone(), &BTreeMap::new()).unwrap();
+        all.push(link);
+    }
+    // Suppose Day 1 (`0 -> 8`) never achieved a handover, while `8 -> 16` and `16 -> 24` DO!
+    for checkpoint in [16, 24] {
+        let cert = handover(&chain, &all[checkpoint - 8], &all[checkpoint]);
+        assert!(store.add_handover(&chain, cert).unwrap());
+    }
+    // Gap interval `1..=8` stays certified, while `9..=15` and `17..=23` ARE pruned!
+    assert!(store.get(EpochId(4)).is_some());
+    assert!(store.get(EpochId(12)).is_none());
+    assert!(store.get(EpochId(20)).is_none());
+    let served = store.chain_for(EpochId(29)).expect("segmented chain");
+    assert_eq!(
+        epochs(&served),
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 25, 26, 27, 28, 29, 30]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

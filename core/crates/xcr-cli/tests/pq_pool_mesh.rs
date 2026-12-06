@@ -166,9 +166,9 @@ fn pool_state(node: SocketAddr) -> Option<(u32, u64, [u8; 32])> {
     }
 }
 
-fn pocket(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account(wallet: &Path, node: SocketAddr) -> Option<u64> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
@@ -234,10 +234,10 @@ fn quantum_safe_pool_across_a_mesh() {
     cli_init_wallet(&bob, [0xB2; 32], p2.addr).unwrap();
     for &p in &peers {
         wait_until("Pockets on every peer", || {
-            pocket(&alice, p).is_some() && pocket(&bob, p).is_some()
+            account(&alice, p).is_some() && account(&bob, p).is_some()
         });
     }
-    let bob_start = pocket(&bob, p1.addr).unwrap();
+    let bob_start = account(&bob, p1.addr).unwrap();
 
     // Alice shields on Peer 1; every peer gets the note.
     accepted(cli_pool_shield(&alice, credits(10), fee, p1.addr).unwrap());
@@ -277,22 +277,22 @@ fn quantum_safe_pool_across_a_mesh() {
         }
     }
 
-    // Bob unshields 3 credits through Peer 3; his Pocket updates everywhere.
+    // Bob unshields 3 credits through Peer 3; his Account updates everywhere.
     assert_eq!(
         cli_pool_scan(&bob, p3.addr).unwrap().unspent_value(),
         credits(4).bits()
     );
-    let bob_pocket = cli_get_balance(&bob, p3.addr).unwrap().0;
-    accepted(cli_pool_unshield(&bob, bob_pocket, credits(3), fee, p3.addr).unwrap());
+    let bob_account = cli_get_balance(&bob, p3.addr).unwrap().0;
+    accepted(cli_pool_unshield(&bob, bob_account, credits(3), fee, p3.addr).unwrap());
     for &p in &peers {
         wait_until("the withdrawal on every peer", || {
-            pocket(&bob, p) == Some(bob_start + credits(3).bits())
+            account(&bob, p) == Some(bob_start + credits(3).bits())
         });
     }
 
     // Other contract state too: Alice locks an HTLC for Bob on Peer 1.
     let (_, hashlock) = cli_generate_htlc_secret([0x33; 32]);
-    let bob_hex: String = bob_pocket
+    let bob_hex: String = bob_account
         .as_bytes()
         .iter()
         .map(|b| format!("{b:02x}"))

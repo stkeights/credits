@@ -195,7 +195,7 @@ impl PaymentRequestUri {
 ///
 /// Locks funds into a deterministic one-time Curve25519 Schnorr stealth UTXO derived from
 /// `secret`. Anyone who scans the QR code or opens the link can sweep the funds into their
-/// own sovereign `Pocket` in `~250 ms` without prior wallet registration (and the creator can
+/// own sovereign `Account` in `~250 ms` without prior wallet registration (and the creator can
 /// reclaim unclaimed funds using the same link).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BearerVoucher {
@@ -215,19 +215,19 @@ impl BearerVoucher {
         }
     }
 
-    /// Derives the deterministic `(StealthOutput, kdf, spend_pub)` locked by this voucher's secret
+    /// Derives the deterministic `(StealthOutput, stealth_tweak, spend_pub)` locked by this voucher's secret
     /// so the redeemer can claim in `O(1)` without scanning all network stealth outputs.
     pub fn derive_claim_material(&self) -> (StealthOutput, [u8; 32], [u8; 32], StealthKeypair) {
         let kp = StealthKeypair::from_seed(&self.secret);
         let eph_seed = domain_hash("XCR.VOUCHER.EPH.V1", &[&self.secret]).0;
-        let (out, kdf) = derive_stealth_output(&kp.meta_address(), &eph_seed)
+        let (out, stealth_tweak) = derive_stealth_output(&kp.meta_address(), &eph_seed)
             .expect("a meta-address derived from a seed has a valid ML-KEM key");
         let spend_pub = kp.meta_address().spend_pub;
-        (out, kdf, spend_pub, kp)
+        (out, stealth_tweak, spend_pub, kp)
     }
 
     /// The memo key of this voucher's output: the funding payment's Pedersen blinding, its
-    /// Bulletproof seed and its sealed memo all derive from it, never from the `kdf` that the
+    /// Bulletproof seed and its sealed memo all derive from it, never from the `stealth_tweak` that the
     /// claim publishes (XCR-07).
     pub fn claim_memo_key(&self) -> [u8; 32] {
         let kp = StealthKeypair::from_seed(&self.secret);
@@ -237,16 +237,21 @@ impl BearerVoucher {
             .2
     }
 
-    /// Signs the hybrid claim sweeping this voucher into `claimant_pocket`:
-    /// `(one_time_address, spend_pub, kdf, claim_signature)`.
+    /// Signs the hybrid claim sweeping this voucher into `claimant_account`:
+    /// `(one_time_address, spend_pub, stealth_tweak, claim_signature)`.
     pub fn sign_claim_for(
         &self,
         chain: &ChainDomain,
-        claimant_pocket: &Address,
+        claimant_account: &Address,
     ) -> (Address, [u8; 32], [u8; 32], Vec<u8>) {
-        let (out, kdf, spend_pub, kp) = self.derive_claim_material();
-        let claim_signature = kp.sign_claim(chain, &out.one_time_address, claimant_pocket);
-        (out.one_time_address, spend_pub, kdf, claim_signature)
+        let (out, stealth_tweak, spend_pub, kp) = self.derive_claim_material();
+        let claim_signature = kp.sign_claim(chain, &out.one_time_address, claimant_account);
+        (
+            out.one_time_address,
+            spend_pub,
+            stealth_tweak,
+            claim_signature,
+        )
     }
 
     pub fn to_uri(&self) -> String {
@@ -409,14 +414,14 @@ mod tests {
         assert!(v_parsed.to_qr_code().is_ok());
 
         let claimant = Address::from_bytes([0x77; 32]);
-        let (ot_addr, spend_pub, kdf, sig64) =
+        let (ot_addr, spend_pub, stealth_tweak, sig64) =
             v_parsed.sign_claim_for(&crate::TEST_CHAIN, &claimant);
         assert!(verify_stealth_claim(
             &crate::TEST_CHAIN,
             &ot_addr,
             &claimant,
             &spend_pub,
-            &kdf,
+            &stealth_tweak,
             &sig64
         ));
     }

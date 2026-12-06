@@ -84,16 +84,17 @@ pub fn cli_drop_create_with_seed(
         Amount::from_bits(each_amount.bits().saturating_mul(u64::from(max_claims))),
     )?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (creator, creator_pubkey, drop_id, claim_key_root, uri, sig65) = sign_drop_create(
-        &crate::cli_chain(),
-        seed,
-        each_amount,
-        max_claims,
-        drop_secret,
-        expiry_unix,
-        fee,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let (creator, creator_pubkey, drop_id, claim_key_root, uri, signature_bytes) =
+        sign_drop_create(
+            &crate::cli_chain(),
+            seed,
+            each_amount,
+            max_claims,
+            drop_secret,
+            expiry_unix,
+            fee,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::CreateDrop {
@@ -105,7 +106,7 @@ pub fn cli_drop_create_with_seed(
             claim_key_root,
             expiry_unix,
             fee,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -129,7 +130,7 @@ pub fn cli_drop_claim_with_seed(
 ) -> io::Result<NodeRpcResponse> {
     let (drop_id, drop_secret) = decode_drop_uri(drop_uri)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid `xcrdrop1_...` URI"))?;
-    // The secret stays here: the node gets only the claim key's signature for this Pocket.
+    // The secret stays here: the node gets only the claim key's signature for this Account.
     let c = sign_drop_claim(&crate::cli_chain(), &drop_secret, &drop_id, seed);
     rpc_call(
         node_addr,
@@ -170,14 +171,15 @@ pub fn cli_drop_reclaim_with_seed(
             )
         })?),
     };
-    let (creator, creator_pubkey, sig65) = sign_drop_reclaim(&crate::cli_chain(), seed, &drop_id);
+    let (creator, creator_pubkey, signature_bytes) =
+        sign_drop_reclaim(&crate::cli_chain(), seed, &drop_id);
     rpc_call(
         node_addr,
         &NodeRpcRequest::ReclaimDrop {
             drop_id,
             creator,
             creator_pubkey,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -200,7 +202,7 @@ pub fn cli_burn_with_receipt(
         _ => None,
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (burner, burner_pubkey, burn_id, sig65) = sign_burn_receipt(
+    let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt(
         &crate::cli_chain(),
         &seed,
         asset_id.as_ref(),
@@ -220,7 +222,7 @@ pub fn cli_burn_with_receipt(
             memo: memo.to_owned(),
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )

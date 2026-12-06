@@ -53,7 +53,7 @@
 //!
 //! The payments are made by the **courier** account ([`xcr_sdk::silent_sos::sos_courier_seed`]),
 //! which [`fund_courier`] fills from the real wallet, so the decoy's balance doesn't move. Only
-//! if the courier has run dry are they paid from the decoy's own pocket: an alarm that shows
+//! if the courier has run dry are they paid from the decoy's own account: an alarm that shows
 //! in the balance is better than none.
 //!
 //! **Guardian**: [`add_ward`] takes in a pack; [`watch`] reads the notes of the payments this
@@ -139,14 +139,7 @@ pub fn sos_guard_book_path(wallet_path: &Path) -> PathBuf {
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    xcr_durable_fs::write_synced(&tmp, bytes)?;
-    xcr_durable_fs::rename_durably(&tmp, path)
+    xcr_sdk::owner_only::write_owner_only_file(path, bytes)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -219,7 +212,7 @@ pub fn enrol_guardian(
     now_unix: u64,
 ) -> Result<Enrolment, String> {
     let mut kit = open_kit(kit_path, decoy_seed).unwrap_or_default();
-    let mut owner = xcr_sdk::pocket_keypair(decoy_seed);
+    let mut owner = xcr_sdk::account_keypair(decoy_seed);
     let vault_owner = owner.address();
     let key = os_random_32();
     let guardian = SosGuardian {
@@ -298,7 +291,7 @@ pub fn set_transfer_threshold(
 pub type SosDeliveries = Vec<(String, Result<(), String>)>;
 
 /// Sends one SOS to every guardian in `kit`, each as a private payment of
-/// [`SOS_CARRIER_AMOUNT`] from `payer_seed`'s pocket with the message as its note. The message
+/// [`SOS_CARRIER_AMOUNT`] from `payer_seed`'s account with the message as its note. The message
 /// is authenticated by the guardian's shared secret, so it doesn't matter who pays. Returns, per
 /// guardian, whether the network took the payment. Records nothing.
 fn raise(
@@ -339,8 +332,8 @@ fn raise_unwatched(
             let memo = SosMessage::new(reason, vault_owner, withdrawal_id, now_unix, nonce)
                 .to_memo(&g.key);
             let to = g.meta.to_uri();
-            // More than once: the pocket's nonce may just have moved under a payment made beside
-            // this (when the decoy itself pays, the co-pilot's notes leave the same pocket).
+            // More than once: the account's nonce may just have moved under a payment made beside
+            // this (when the decoy itself pays, the co-pilot's notes leave the same account).
             let mut outcome = Err(String::from("not sent"));
             for attempt in 0..SOS_SEND_ATTEMPTS {
                 if attempt > 0 {
@@ -413,18 +406,18 @@ impl Drop for Quiet {
     }
 }
 
-fn pocket_balance(address: &Address, node: SocketAddr) -> Result<Amount, String> {
+fn account_balance(address: &Address, node: SocketAddr) -> Result<Amount, String> {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: *address },
+        &NodeRpcRequest::GetAccount { address: *address },
         RPC_TIMEOUT,
     ) {
-        Ok(NodeRpcResponse::PocketInfo {
+        Ok(NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
         }) => Ok(balance),
-        Ok(NodeRpcResponse::PocketInfo { found: false, .. }) => Ok(Amount::ZERO),
+        Ok(NodeRpcResponse::AccountInfo { found: false, .. }) => Ok(Amount::ZERO),
         Ok(other) => Err(format!("Unexpected reply from the network: {other:?}")),
         Err(e) => Err(format!("Couldn't reach the network ({e}). Try again.")),
     }
@@ -441,11 +434,11 @@ pub fn courier_balance(
     decoy_seed: &[u8; 32],
     node: SocketAddr,
 ) -> Result<(Address, Amount), String> {
-    let address = xcr_sdk::pocket_keypair(&sos_courier_seed(decoy_seed)).address();
-    Ok((address, pocket_balance(&address, node)?))
+    let address = xcr_sdk::account_keypair(&sos_courier_seed(decoy_seed)).address();
+    Ok((address, account_balance(&address, node)?))
 }
 
-/// Puts `amount` in the decoy's courier account from `payer_seed`'s pocket (the real wallet's):
+/// Puts `amount` in the decoy's courier account from `payer_seed`'s account (the real wallet's):
 /// a private payment to the courier, which the courier then claims. Returns the courier's new
 /// balance. The network's records connect the payer to the courier, never the decoy to either.
 pub fn fund_courier(
@@ -512,7 +505,7 @@ pub fn sweep_courier(
 /// cancellations must start. The network says it in its answer about the vault; nothing is
 /// queued, paid or changed to learn it.
 pub fn next_withdrawal_number(decoy_seed: &[u8; 32], node: SocketAddr) -> Result<u64, String> {
-    let owner = xcr_sdk::pocket_keypair(decoy_seed).address();
+    let owner = xcr_sdk::account_keypair(decoy_seed).address();
     fetch_vault_state(node, &owner)
         .map(|vault| vault.next_withdrawal_id)
         .map_err(|e| format!("Couldn't reach the network ({e}). Try again."))
@@ -698,7 +691,7 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
     ("SubmitPriceReport", "a price report"),
     ("SetDepositFilter", "a setting about receiving"),
     ("PublishStealthAddress", "publishes an address"),
-    ("RegisterPocket", "registers the wallet"),
+    ("RegisterAccount", "registers the wallet"),
     (
         "RegisterEscapeKey",
         "registers the wallet's own escape key, made from its own seed; moves nothing",
@@ -707,7 +700,7 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
         "RegisterGuardianKey",
         "replaces the wallet's own guardian key, a day later; SOS cancellations don't use it",
     ),
-    ("HeartbeatPing", "a sign of life"),
+    ("ProofOfLife", "a sign of life"),
     (
         "CancelLegacyClaim",
         "keeps the wallet's own money where it is",
@@ -847,7 +840,7 @@ fn armed_for(kit_path: &Path, seed: &[u8; 32]) -> Option<Armed> {
         .map(|kit| Armed {
             kit,
             seed: *seed,
-            owner: xcr_sdk::pocket_keypair(seed).address(),
+            owner: xcr_sdk::account_keypair(seed).address(),
         })
 }
 
@@ -939,7 +932,7 @@ pub fn send_drill(
             "The courier that pays for SOS messages is empty. Fill it first.",
         ));
     }
-    let owner = xcr_sdk::pocket_keypair(decoy_seed).address();
+    let owner = xcr_sdk::account_keypair(decoy_seed).address();
     Ok(raise(
         &kit,
         &sos_courier_seed(decoy_seed),
@@ -1044,14 +1037,14 @@ fn unclaimed_notes(seed: &[u8; 32], node: SocketAddr) -> io::Result<Vec<String>>
         .into_iter()
         .zip(&outputs)
         .filter_map(|(opened, (.., sealed, _))| {
-            let (_kdf, memo_key) = opened?;
+            let (_stealth_tweak, memo_key) = opened?;
             open_sos_memo(&memo_key, sealed)
         })
         .collect())
 }
 
 /// Opens a note's memo with the output's `memo_key` only: a ChaCha20-Poly1305 memo, or one
-/// sealed by a wallet from before that switch under the same key. Never under `kdf`: the
+/// sealed by a wallet from before that switch under the same key. Never under `stealth_tweak`: the
 /// recipient publishes it when claiming, so a memo keyed by it proves nothing about who wrote
 /// it and is readable by anyone once claimed.
 fn open_sos_memo(memo_key: &[u8; 32], sealed: &[u8]) -> Option<String> {
@@ -1350,7 +1343,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             enrolled.vault_owner,
-            xcr_sdk::pocket_keypair(&decoy).address()
+            xcr_sdk::account_keypair(&decoy).address()
         );
         let sealed = fs::read(&kit_path).unwrap();
         assert_eq!(sealed.len(), SOS_KIT_FILE_LEN);
@@ -1440,7 +1433,7 @@ mod tests {
         assert!(!book_path.exists());
         let ward = add_ward(&book_path, &ana_seed, &pack, None, 1).unwrap();
         assert_eq!(ward.label, "Sam");
-        assert_eq!(ward.owner(), xcr_sdk::pocket_keypair(&decoy).address());
+        assert_eq!(ward.owner(), xcr_sdk::account_keypair(&decoy).address());
         assert_eq!(guardian_book(&book_path, &ana_seed).unwrap().wards.len(), 1);
         // The file is sealed: another wallet can't read it, and is told so rather than shown
         // an empty book it might overwrite.
@@ -1603,7 +1596,7 @@ mod tests {
     }
 
     fn queue(owner: Address, destination: Address, amount: Amount) -> NodeRpcRequest {
-        let kp = xcr_sdk::pocket_keypair(&[9u8; 32]);
+        let kp = xcr_sdk::account_keypair(&[9u8; 32]);
         NodeRpcRequest::VaultQueueWithdrawal(xcr_net_link::VaultQueueWire {
             tx_id: xcr_types::Hash32([1; 32]),
             owner,
@@ -1618,8 +1611,8 @@ mod tests {
 
     #[test]
     fn what_the_decoy_is_made_to_do_is_recognised_by_what_it_sends() {
-        let me = xcr_sdk::pocket_keypair(&[7u8; 32]).address();
-        let other = xcr_sdk::pocket_keypair(&[8u8; 32]).address();
+        let me = xcr_sdk::account_keypair(&[7u8; 32]).address();
+        let other = xcr_sdk::account_keypair(&[8u8; 32]).address();
         let five = Amount::from_credits(5).unwrap();
 
         assert_eq!(
@@ -1653,7 +1646,7 @@ mod tests {
         assert_eq!(coerced(&refund, &me), None);
         for read in [
             NodeRpcRequest::GetStatus,
-            NodeRpcRequest::GetPocket { address: me },
+            NodeRpcRequest::GetAccount { address: me },
             NodeRpcRequest::GetVaultState { owner: me },
         ] {
             assert_eq!(coerced(&read, &me), None);
@@ -1747,7 +1740,7 @@ mod tests {
         )
         .unwrap();
         let armed = armed_for(&kit_path, &decoy).expect("the decoy is armed");
-        assert_eq!(armed.owner, xcr_sdk::pocket_keypair(&decoy).address());
+        assert_eq!(armed.owner, xcr_sdk::account_keypair(&decoy).address());
         assert_eq!(armed.kit.guardians.len(), 1);
         assert!(
             armed_for(&kit_path, &real).is_none(),
@@ -1799,7 +1792,7 @@ mod tests {
 
     #[test]
     fn alerts_read_plainly() {
-        let owner = xcr_sdk::pocket_keypair(&[7u8; 32]).address();
+        let owner = xcr_sdk::account_keypair(&[7u8; 32]).address();
         let alert = |reason, id, state| SosAlert {
             owner,
             message: SosMessage::new(reason, &owner, id, 1_800_000_000, [1; 8]),
@@ -1830,17 +1823,20 @@ mod tests {
         assert!(paid.contains("reach them another way"), "{paid}");
     }
 
-    /// A note's memo is read with the output's `memo_key` alone: a memo sealed under `kdf` (the
+    /// A note's memo is read with the output's `memo_key` alone: a memo sealed under `stealth_tweak` (the
     /// witness the recipient publishes when claiming) is not taken as an alert, in the current
     /// format or the retired one; the retired format under `memo_key` still opens.
     #[test]
     fn sos_memos_open_under_the_memo_key_only_never_the_claim_witness() {
         let kp = xcr_crypto::StealthKeypair::from_seed(&[0x51; 32]);
-        let (out, kdf, memo_key) =
+        let (out, stealth_tweak, memo_key) =
             xcr_crypto::derive_stealth_output_with_memo_key(&kp.meta_address(), &[0x0f; 32])
                 .unwrap();
-        let (scan_kdf, scan_memo_key) = kp.scan_and_open_with_memo_key(&out).unwrap();
-        assert_eq!((scan_kdf, scan_memo_key), (kdf, memo_key));
+        let (scan_stealth_tweak, scan_memo_key) = kp.scan_and_open_with_memo_key(&out).unwrap();
+        assert_eq!(
+            (scan_stealth_tweak, scan_memo_key),
+            (stealth_tweak, memo_key)
+        );
 
         let alert = "SOS test alert";
         let sealed = xcr_crypto::seal_stealth_memo(&memo_key, alert);
@@ -1848,8 +1844,8 @@ mod tests {
             open_sos_memo(&scan_memo_key, &sealed).as_deref(),
             Some(alert)
         );
-        let under_kdf = xcr_crypto::seal_stealth_memo(&kdf, alert);
-        assert_eq!(open_sos_memo(&scan_memo_key, &under_kdf), None);
+        let under_stealth_tweak = xcr_crypto::seal_stealth_memo(&stealth_tweak, alert);
+        assert_eq!(open_sos_memo(&scan_memo_key, &under_stealth_tweak), None);
 
         // The retired SHA-256 keystream format (`XCR.STEALTH.MEMO_ENC.V1`), as old wallets sealed it.
         let legacy = |key: &[u8; 32]| {
@@ -1863,6 +1859,6 @@ mod tests {
             open_sos_memo(&scan_memo_key, &legacy(&memo_key)).as_deref(),
             Some(alert)
         );
-        assert_eq!(open_sos_memo(&scan_memo_key, &legacy(&kdf)), None);
+        assert_eq!(open_sos_memo(&scan_memo_key, &legacy(&stealth_tweak)), None);
     }
 }

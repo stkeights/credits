@@ -53,23 +53,23 @@ use xcr_types::{Address, Amount};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 
-/// Exports the wallet's `Pocket` address and shareable `address/private:...` Stealth Meta-Address URI.
+/// Exports the wallet's `Account` address and shareable `address/private:...` Stealth Meta-Address URI.
 pub fn cli_stealth_address(wallet_path: &WalletFile) -> io::Result<(Address, String)> {
     let master = load_wallet_seed(wallet_path)?;
-    let pocket_seed = xcr_sdk::pocket_secret(&master);
-    let pocket_addr = Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, pocket_seed).address();
+    let account_seed = xcr_sdk::account_secret(&master);
+    let account_addr = Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, account_seed).address();
     let stealth_kp = xcr_sdk::stealth_keypair(&master);
-    Ok((pocket_addr, stealth_kp.meta_address().to_uri()))
+    Ok((account_addr, stealth_kp.meta_address().to_uri()))
 }
 
-/// Tuple `(one_time_address, amount, was_claimed, updated_pocket_balance, decrypted_memo)` returned by `cli_scan_and_claim_stealth_v2`.
+/// Tuple `(one_time_address, amount, was_claimed, updated_account_balance, decrypted_memo)` returned by `cli_scan_and_claim_stealth_v2`.
 pub type StealthScanMatchV2 = (Address, Amount, bool, Amount, Option<String>);
 
-///Tuple `(one_time_address, amount, was_claimed, updated_pocket_balance)` returned by `cli_scan_and_claim_stealth`.
+///Tuple `(one_time_address, amount, was_claimed, updated_account_balance)` returned by `cli_scan_and_claim_stealth`.
 pub type StealthScanMatch = (Address, Amount, bool, Amount);
 
 /// Scans unspent network stealth outputs using the wallet's `1-byte` view tag (`99.6%` fast reject),
-/// decrypts any attached X25519 memo, and optionally sweeps matching outputs into `Pocket`.
+/// decrypts any attached X25519 memo, and optionally sweeps matching outputs into `Account`.
 pub fn cli_scan_and_claim_stealth_v2(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
@@ -111,13 +111,14 @@ pub(crate) fn scan_stealth_slice(
             view_tag: *view_tag,
             one_time_address: *one_time_address,
         };
-        if let Some((kdf, memo_key)) = stealth_kp.scan_and_open_with_memo_key(&candidate) {
+        if let Some((stealth_tweak, memo_key)) = stealth_kp.scan_and_open_with_memo_key(&candidate)
+        {
             // Current senders seal under the memo key. Outputs announced before XCR-07 used the
-            // retired cipher, under the memo key or (oldest) under `kdf`: read-only fallback.
+            // retired cipher, under the memo key or (oldest) under `stealth_tweak`: read-only fallback.
             let dec_memo = open_stealth_memo(&memo_key, enc_memo)
                 .or_else(|| open_legacy_stealth_memo_v1(&memo_key, enc_memo))
-                .or_else(|| open_legacy_stealth_memo_v1(&kdf, enc_memo));
-            hits.push((*one_time_address, *utxo_amt, kdf, dec_memo));
+                .or_else(|| open_legacy_stealth_memo_v1(&stealth_tweak, enc_memo));
+            hits.push((*one_time_address, *utxo_amt, stealth_tweak, dec_memo));
         } else if record_non_mine {
             rejected.push(*one_time_address);
         }
@@ -159,8 +160,8 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
     claim_matches: bool,
     mut skip_non_mine: Option<&mut HashSet<Address>>,
 ) -> io::Result<(usize, Vec<StealthScanMatchV2>)> {
-    let pocket_kp = xcr_sdk::pocket_keypair(master);
-    let pocket_addr = pocket_kp.address();
+    let account_kp = xcr_sdk::account_keypair(master);
+    let account_addr = account_kp.address();
 
     let stealth_kp = xcr_sdk::stealth_keypair(master);
 
@@ -213,20 +214,20 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
     }
 
     let mut matched = Vec::with_capacity(hits.len());
-    for (one_time_address, utxo_amt, kdf, dec_memo) in hits {
+    for (one_time_address, utxo_amt, stealth_tweak, dec_memo) in hits {
         if !claim_matches {
             matched.push((one_time_address, utxo_amt, false, Amount::ZERO, dec_memo));
             continue;
         }
-        let sig64 = stealth_kp.sign_claim(&crate::cli_chain(), &one_time_address, &pocket_addr);
+        let sig64 = stealth_kp.sign_claim(&crate::cli_chain(), &one_time_address, &account_addr);
         let claim_resp = rpc_call(
             node_addr,
             &NodeRpcRequest::ClaimStealthUtxo {
                 one_time_address,
-                claimant_pocket: pocket_addr,
-                claimant_pubkey: pocket_kp.public_key(),
+                claimant_account: account_addr,
+                claimant_pubkey: account_kp.public_key(),
                 spend_pub: stealth_kp.meta_address().spend_pub,
-                kdf,
+                stealth_tweak,
                 claim_signature: sig64,
             },
             DEFAULT_RPC_TIMEOUT,
@@ -235,7 +236,7 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
             NodeRpcResponse::StealthClaimReceipt {
                 accepted: true,
                 claimed_amount,
-                new_pocket_balance,
+                new_account_balance,
                 ..
             } => {
                 if let Some(wp) = wallet_path_opt {
@@ -252,7 +253,7 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
                     one_time_address,
                     claimed_amount,
                     true,
-                    new_pocket_balance,
+                    new_account_balance,
                     dec_memo,
                 ));
             }
@@ -263,7 +264,7 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
 }
 
 /// Scans unspent network stealth outputs using the wallet's `1-byte` view tag (`99.6%` fast reject)
-/// and optionally sweeps/claims matching outputs into the wallet's spendable `Pocket`.
+/// and optionally sweeps/claims matching outputs into the wallet's spendable `Account`.
 pub fn cli_scan_and_claim_stealth(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,

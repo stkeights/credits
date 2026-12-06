@@ -89,6 +89,26 @@ pub(super) const SAVED_PEERS_MAX: usize = 128;
 /// Most addresses kept to dial. A peer can only suggest a few at a time, but many of them could
 /// otherwise grow the list without bound.
 pub(super) const MAX_KNOWN_TARGETS: usize = 512;
+/// Hard cap on concurrent established sessions (`NODE-08`), plus per-IP and per-subnet limits.
+pub(super) const MAX_ESTABLISHED_SESSIONS: usize = 2_048;
+pub(super) const MAX_SESSIONS_PER_IP: usize = 4;
+pub(super) const MAX_SESSIONS_PER_SUBNET: usize = 16;
+/// Maximum unanswered dial attempts before a non-seed/non-anchor target is evicted (`NODE-07`).
+pub(super) const MAX_TARGET_DIAL_FAILURES: u32 = 5;
+
+/// Computes the `/24` IPv4 or `/48` IPv6 subnet bucket key for Sybil session rate-limiting (`NODE-08`).
+pub(super) fn session_subnet_bucket(ip: std::net::IpAddr) -> [u8; 7] {
+    match xcr_net_link::canonical_peer_addr(SocketAddr::new(ip, 1)).ip() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            [4, o[0], o[1], o[2], 0, 0, 0]
+        }
+        std::net::IpAddr::V6(v6) => {
+            let o = v6.octets();
+            [6, o[0], o[1], o[2], o[3], o[4], o[5]]
+        }
+    }
+}
 /// Most peers from one network range in a wallet's introductions ([`xcr_net_link::varied_sample`]).
 pub(super) const PEERS_PER_RANGE: usize = 2;
 

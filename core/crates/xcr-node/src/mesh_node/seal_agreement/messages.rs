@@ -47,41 +47,30 @@ impl NodeState {
         let Some(state) = self.seal.round.as_ref() else {
             return Ok(());
         };
-        // What a member makes of the seal's pool spends (`docs/CONSENSUS_PONC.md` §4.3.1).
-        let pool_reserves = state
-            .bodies
-            .get(&proposal.seal_id)
-            .filter(|_| state.engine.is_validator() && !state.rejected.contains(&proposal.seal_id))
-            .map(|body| body.reserves.clone());
-        let pool_verdict = match pool_reserves {
-            Some(reserves) => self.judge_seal_pool_spends(&reserves, from),
-            None => None,
-        };
-        let Some(state) = self.seal.round.as_ref() else {
+        // `NODE-02`: Never evaluate or bind reserves/pool_book for an unstarted epoch seal window
+        // or a future round ahead of `state.engine.round()`.
+        if !state.started || proposal.round > state.engine.round() {
             return Ok(());
-        };
+        }
         let mut reserve_check = None;
-        let mut reserves = None;
-        let verdict = if state.rejected.contains(&proposal.seal_id) {
+        let mut candidate_body: Option<(Vec<Hash32>, SealReserves, u64)> = None;
+        let base_verdict = if state.rejected.contains(&proposal.seal_id) {
             Verdict::Invalid
         } else if let Some(body) = state.bodies.get(&proposal.seal_id) {
             if !state.engine.is_validator() {
                 Verdict::Valid
             } else if !self.contract_ops.missing(&body.ops).is_empty() {
                 Verdict::AwaitingOps
-            } else if let Some(pool_verdict) = pool_verdict {
-                pool_verdict
             } else {
                 let check = check_reserves(&body.reserves, &self.ledger);
-                if check.pocket_ahead.is_some() {
-                    // A payment from a reserved Pocket became final after the seal was built.
+                if check.account_ahead.is_some() {
+                    // A payment from a reserved Account became final after the seal was built.
                     Verdict::Invalid
                 } else if !check.ready() {
                     reserve_check = Some(check);
                     Verdict::AwaitingReserves
                 } else {
-                    reserves = Some(body.reserves.clone());
-                    judge_seal(
+                    let judged = judge_seal(
                         body,
                         proposal.valid_round.is_none(),
                         now_unix,
@@ -91,17 +80,43 @@ impl NodeState {
                         &self.share_dag,
                         &self.share_meta,
                         self.unsettled_fee_bits,
-                    )
+                    );
+                    if judged == Verdict::Valid {
+                        candidate_body = Some((
+                            body.ops.clone(),
+                            body.reserves.clone(),
+                            body.time_unix,
+                        ));
+                    }
+                    judged
                 }
             }
         } else {
             return Ok(());
         };
-        // A validator that finds a seal valid may go on to vote for it, in this round or a
-        // later one, so its promise about the Pockets the seal reserves is made now.
-        let verdict = match (verdict, reserves) {
-            (Verdict::Valid, Some(reserves)) if !self.bind_to_seal(&reserves) => Verdict::Invalid,
-            (verdict, _) => verdict,
+
+        // `NODE-02`: Execute `judge_seal` AND canonical `SealReserves` verification BEFORE
+        // touching `pool_book.begin_seal` or `bind_to_seal` (`SealReserves` Account freezes)!
+        let verdict = match (base_verdict, candidate_body) {
+            (Verdict::Valid, Some((ops, reserves, seal_time_unix))) => {
+                if !self.verify_canonical_seal_reserves(&ops, &reserves, seal_time_unix) {
+                    Verdict::Invalid
+                } else if let Some(pool_verdict) = self.judge_seal_pool_spends(&reserves, from) {
+                    pool_verdict
+                } else {
+                    if self.rules.rules_at(self.active_epoch).fast_pool_spends
+                        && let Err(e) = self.pool_book.begin_seal(self.active_epoch)
+                    {
+                        eprintln!("[pool] not accepting seal: could not save seal_began ({e})");
+                        Verdict::Invalid
+                    } else if !self.bind_to_seal(&reserves) {
+                        Verdict::Invalid
+                    } else {
+                        Verdict::Valid
+                    }
+                }
+            }
+            (other, _) => other,
         };
         if matches!(
             verdict,
@@ -204,12 +219,43 @@ impl NodeState {
         {
             return Ok(Flow::Continue);
         }
+        // `NODE-02`: Reject/defer `SealProposal` before the epoch's seal window has opened
+        // (`!state.started`) or for a future round (`proposal.round > state.engine.round()`)
+        // without running share checks, `pool_book.begin_seal`, or `bind_to_seal`!
+        if (!state.started || proposal.round > state.engine.round()) && !decided_on_it {
+            if state.deferred_proposals.len()
+                <= xcr_consensus::MAX_PROPOSAL_ROUNDS_AHEAD as usize + 1
+            {
+                state.deferred_proposals.entry(proposal.round).or_insert((
+                    src,
+                    P2pMessage::SealProposal {
+                        proposal,
+                        time_unix,
+                        settled_fees,
+                        shares,
+                        ops,
+                        reserves,
+                        next_epoch_seed,
+                        next_committee_root,
+                        endurance_after,
+                    },
+                ));
+            }
+            return Ok(Flow::Continue);
+        }
         let claimed = SealHeader {
             epoch: proposal.epoch,
             epoch_seed: self.active_epoch_seed,
             prev_seal_id,
             time_unix,
-            body_digest: seal_body_digest(&ops, &reserves, settled_fees, &shares),
+            body_digest: seal_body_digest_for_epoch(
+                self.rules.rules_at(proposal.epoch),
+                self.ledger.trailing_fee_ems_bits,
+                &ops,
+                &reserves,
+                settled_fees,
+                &shares,
+            ),
             next_epoch_seed,
             next_committee_root,
             endurance_after,
@@ -242,12 +288,19 @@ impl NodeState {
                     state.relayed.retain(|(_, seen)| *seen != oldest);
                 }
             }
-            match verify_seal_shares(
+            let max_silence = consensus_silence_intervals(
+                self.seal.last_seal_time_unix,
+                time_unix,
+                self.cfg.epoch_interval.as_secs().max(1),
+                proposal.round,
+            );
+            match verify_seal_shares_with_decay(
                 &self.rules,
                 proposal.epoch,
                 &self.active_epoch_seed,
                 &self.last_seal_shares,
                 &shares,
+                max_silence,
             ) {
                 Ok(verified) => {
                     let place = SealPlace {
@@ -257,6 +310,8 @@ impl NodeState {
                         prev_seal_id,
                         endurance: self.endurance_pool,
                         supply: supply_before_seal(&self.ledger),
+                        current_committee: self.committee.as_ref(),
+                        proven_miners: proven_miners_of(&self.ledger),
                     };
                     let (header, next_committee) = header_of(
                         &place,

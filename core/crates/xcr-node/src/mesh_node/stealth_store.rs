@@ -36,36 +36,82 @@
 
 use super::*;
 
+/// Maximum distinct candidate announcements retained per funded `one_time_address` (`NODE-03`).
+pub(super) const MAX_STEALTH_CANDIDATES_PER_UTXO: usize = 4;
+
+/// Extra candidate announcements (`#2..=#4`) per `one_time_address`: `(announcement, encrypted_memo)`.
+pub(super) type StealthExtraCandidates = BTreeMap<Address, Vec<(StealthAnnouncement, Vec<u8>)>>;
+
 /// One page of unclaimed stealth outputs, in address order, starting after `after` (or from the
 /// first). At most `STEALTH_OUTPUTS_PER_PAGE`, about 80 KB.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn stealth_output_page(
     ledger: &PersistentLedger,
     announcements: &BTreeMap<Address, StealthAnnouncement>,
     memos: &BTreeMap<Address, Vec<u8>>,
     after: Option<Address>,
 ) -> Vec<xcr_net_link::StealthOutputRecordV2> {
-    use std::ops::Bound;
-    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-    ledger
-        .stealth_utxos
-        .range((from, Bound::Unbounded))
-        .filter(|(_, amt)| !amt.is_zero())
-        .filter_map(|(&addr, &amt)| {
-            let (eph, vt, kem_ct) = announcements.get(&addr)?;
-            let memo = memos.get(&addr).cloned().unwrap_or_default();
-            Some((addr, amt, *eph, *vt, memo, kem_ct.clone()))
-        })
-        .take(xcr_net_link::STEALTH_OUTPUTS_PER_PAGE)
-        .collect()
+    let empty_extra = StealthExtraCandidates::new();
+    stealth_output_page_with_candidates(ledger, announcements, &empty_extra, memos, after)
 }
 
+/// Paginated unclaimed stealth outputs emitting all `1..=4` distinct candidate announcements per
+/// funded `one_time_address` without splitting an address across page boundaries (`NODE-03`).
+pub(super) fn stealth_output_page_with_candidates(
+    ledger: &PersistentLedger,
+    announcements: &BTreeMap<Address, StealthAnnouncement>,
+    extra_candidates: &StealthExtraCandidates,
+    memos: &BTreeMap<Address, Vec<u8>>,
+    after: Option<Address>,
+) -> Vec<xcr_net_link::StealthOutputRecordV2> {
+    use std::ops::Bound;
+    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let mut out = Vec::with_capacity(xcr_net_link::STEALTH_OUTPUTS_PER_PAGE);
+    for (&addr, &amt) in ledger.stealth_utxos.range((from, Bound::Unbounded)) {
+        if amt.is_zero() {
+            continue;
+        }
+        let Some((eph, vt, kem_ct)) = announcements.get(&addr) else {
+            continue;
+        };
+        let extras = extra_candidates.get(&addr).map_or(&[][..], Vec::as_slice);
+        let needed = 1 + extras.len().min(MAX_STEALTH_CANDIDATES_PER_UTXO - 1);
+        if !out.is_empty() && out.len() + needed > xcr_net_link::STEALTH_OUTPUTS_PER_PAGE {
+            break;
+        }
+        let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
+        out.push((addr, amt, *eph, *vt, primary_memo, kem_ct.clone()));
+        for ((ex_eph, ex_vt, ex_ct), ex_memo) in extras
+            .iter()
+            .take(MAX_STEALTH_CANDIDATES_PER_UTXO - 1)
+        {
+            out.push((addr, amt, *ex_eph, *ex_vt, ex_memo.clone(), ex_ct.clone()));
+        }
+        if out.len() >= xcr_net_link::STEALTH_OUTPUTS_PER_PAGE {
+            break;
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 pub(super) fn load_stealth_announcements(
     data_dir: &Path,
 ) -> BTreeMap<Address, StealthAnnouncement> {
-    let mut map = BTreeMap::new();
+    load_stealth_announcements_with_extras(data_dir).0
+}
+
+pub(super) fn load_stealth_announcements_with_extras(
+    data_dir: &Path,
+) -> (
+    BTreeMap<Address, StealthAnnouncement>,
+    StealthExtraCandidates,
+) {
+    let mut map: BTreeMap<Address, StealthAnnouncement> = BTreeMap::new();
+    let mut extras: StealthExtraCandidates = BTreeMap::new();
     let path = data_dir.join(STEALTH_OUTPUTS_FILE);
     let Ok(raw) = fs::read(&path) else {
-        return map;
+        return (map, extras);
     };
     let clean_len = (raw.len() / STEALTH_RECORD_BYTES) * STEALTH_RECORD_BYTES;
     if clean_len < raw.len()
@@ -75,16 +121,33 @@ pub(super) fn load_stealth_announcements(
         let _ = f.sync_all();
     }
     for rec in raw[..clean_len].as_chunks::<STEALTH_RECORD_BYTES>().0 {
-        let mut addr = [0u8; 32];
-        addr.copy_from_slice(&rec[..32]);
+        let mut addr_bytes = [0u8; 32];
+        addr_bytes.copy_from_slice(&rec[..32]);
         let mut eph = [0u8; 32];
         eph.copy_from_slice(&rec[32..64]);
-        map.insert(
-            Address::from_bytes(addr),
-            (eph, rec[64], rec[65..].to_vec()),
-        );
+        let vt = rec[64];
+        let ct = rec[65..].to_vec();
+        if !xcr_node_ledger::is_valid_stealth_announcement(&eph, &ct) {
+            continue;
+        }
+        let addr = Address::from_bytes(addr_bytes);
+        if let Some(first) = map.get(&addr) {
+            if first.0 == eph && first.1 == vt && first.2 == ct {
+                continue;
+            }
+            let list = extras.entry(addr).or_default();
+            if list.len() < MAX_STEALTH_CANDIDATES_PER_UTXO - 1
+                && !list
+                    .iter()
+                    .any(|((e, v, c), _)| *e == eph && *v == vt && *c == ct)
+            {
+                list.push(((eph, vt, ct), Vec::new()));
+            }
+        } else if map.len() < 32_768 {
+            map.insert(addr, (eph, vt, ct));
+        }
     }
-    map
+    (map, extras)
 }
 
 /// Most published stealth addresses a node keeps (about 125 MB at 1,248 bytes each).
@@ -105,17 +168,34 @@ pub(crate) fn load_stealth_directory(data_dir: &Path) -> BTreeMap<Hash32, Vec<u8
         let _ = f.sync_all();
     }
     for rec in raw[..clean_len].as_chunks::<STEALTH_META_ADDRESS_BYTES>().0 {
-        if StealthMetaAddress::from_bytes(rec).is_some() && map.len() < MAX_STEALTH_DIRECTORY {
-            map.insert(stealth_address_id(rec), rec.to_vec());
+        if StealthMetaAddress::from_bytes(rec).is_some() {
+            let id = stealth_address_id(rec);
+            if !map.contains_key(&id) && map.len() >= MAX_STEALTH_DIRECTORY {
+                if let Some(evict) = map.keys().next().copied() {
+                    map.remove(&evict);
+                }
+            }
+            map.insert(id, rec.to_vec());
         }
     }
     map
 }
 
-/// Stores a published stealth address under its id if it parses (with a valid ML-KEM key) and
-/// there's room. Returns `(id, newly_added)`, or `None` if it was refused.
+/// Stores a published stealth address under its id if it parses (with a valid ML-KEM key).
+/// Evicts an older entry when [`MAX_STEALTH_DIRECTORY`] is full and omits synchronous per-packet
+/// `fdatasync` (`NODE-17`; flushed periodically via [`sync_stealth_directory_file`]).
 pub(crate) fn accept_stealth_address(
     directory: &mut BTreeMap<Hash32, Vec<u8>>,
+    data_dir: &Path,
+    meta_bytes: &[u8],
+) -> Option<(Hash32, bool)> {
+    let mut no_order = VecDeque::new();
+    accept_stealth_address_ordered(directory, &mut no_order, data_dir, meta_bytes)
+}
+
+pub(crate) fn accept_stealth_address_ordered(
+    directory: &mut BTreeMap<Hash32, Vec<u8>>,
+    order: &mut VecDeque<Hash32>,
     data_dir: &Path,
     meta_bytes: &[u8],
 ) -> Option<(Hash32, bool)> {
@@ -124,19 +204,36 @@ pub(crate) fn accept_stealth_address(
     if directory.contains_key(&id) {
         return Some((id, false));
     }
-    if directory.len() >= MAX_STEALTH_DIRECTORY {
-        return None;
+    while directory.len() >= MAX_STEALTH_DIRECTORY {
+        let evict = order
+            .pop_front()
+            .or_else(|| directory.keys().next().copied());
+        let Some(evict_id) = evict else {
+            break;
+        };
+        directory.remove(&evict_id);
     }
     directory.insert(id, meta_bytes.to_vec());
+    order.push_back(id);
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(data_dir.join(STEALTH_DIRECTORY_FILE))
     {
         let _ = f.write_all(meta_bytes);
-        let _ = f.sync_data();
     }
     Some((id, true))
+}
+
+/// Flushes pending writes on `stealth_outputs_v2.bin`, `stealth_memos.bin`, and
+/// `stealth_directory.bin` once per batch interval instead of per packet (`NODE-03`, `NODE-17`).
+pub(super) fn sync_stealth_files(data_dir: &Path) {
+    xcr_node_ledger::sync_stealth_announcements_file(data_dir);
+    for name in [STEALTH_DIRECTORY_FILE, "stealth_memos.bin"] {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(data_dir.join(name)) {
+            let _ = f.sync_data();
+        }
+    }
 }
 
 pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> {

@@ -46,7 +46,7 @@ use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex33_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 /// Prepares a pre-signed transfer (`xcrpresigned1_...`) on its own payment lane.
@@ -58,9 +58,9 @@ pub fn cli_presigned_prepare(
     node_addr: SocketAddr,
 ) -> io::Result<String> {
     let seed = load_wallet_seed(wallet_path)?;
-    let sk = xcr_sdk::pocket_secret(&seed);
+    let sk = xcr_sdk::account_secret(&seed);
     let sender = Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, sk).address();
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     let NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. } = rpc_call(
         node_addr,
         &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -95,8 +95,8 @@ pub fn cli_presigned_prepare_not_before(
     node_addr: SocketAddr,
 ) -> io::Result<String> {
     let seed = load_wallet_seed(wallet_path)?;
-    let sender = xcr_sdk::pocket_keypair(&seed).address();
-    let recipient = cli_resolve_pocket_address(recipient_str, node_addr)?;
+    let sender = xcr_sdk::account_keypair(&seed).address();
+    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
     let NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. } = rpc_call(
         node_addr,
         &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -134,14 +134,14 @@ pub fn cli_presigned_sign_offline(
             &crate::co_pilot::ShieldTo::address(req.recipient),
             req.amount,
         )?;
-        let (pk, sig65) = req
+        let (pk, signature_bytes) = req
             .sign_offline(&crate::cli_chain(), &seed)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         return Ok(format!(
             "{:02x}{}:{}",
             pk.scheme as u8,
             pk.merkle_root,
-            hex_encode(&sig65)
+            hex_encode(&signature_bytes)
         ));
     }
     let req = PresignedTransfer::from_uri(presigned_uri).ok_or_else(|| {
@@ -156,10 +156,10 @@ pub fn cli_presigned_sign_offline(
         &crate::co_pilot::ShieldTo::address(req.recipient),
         req.amount,
     )?;
-    let (pk, sig65) = req
+    let (pk, signature_bytes) = req
         .sign_offline(&crate::cli_chain(), &seed)
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
-    let sig_hex = hex_encode(&sig65);
+    let sig_hex = hex_encode(&signature_bytes);
     Ok(format!(
         "{:02x}{}:{}",
         pk.scheme as u8, pk.merkle_root, sig_hex
@@ -199,7 +199,7 @@ pub fn cli_presigned_broadcast(
         scheme,
         merkle_root: Hash32::from_bytes(pk_raw[1..33].try_into().unwrap()),
     };
-    let sig65 = hex_decode(sig_hex)
+    let signature_bytes = hex_decode(sig_hex)
         .filter(|b| !b.is_empty() && b.len() <= xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sig must be valid hex"))?;
     let request = match (v1, v2) {
@@ -213,7 +213,7 @@ pub fn cli_presigned_broadcast(
             amount: req.amount,
             fee: req.fee,
             not_before_unix: req.not_before_unix,
-            sig65,
+            signature_bytes,
         },
         (Some(req), None) => NodeRpcRequest::ParallelLanePay {
             tx_id: req.signing_digest(&crate::cli_chain()),
@@ -224,7 +224,7 @@ pub fn cli_presigned_broadcast(
             lane_seq: req.lane_seq,
             amount: req.amount,
             fee: req.fee,
-            sig65,
+            signature_bytes,
         },
         (None, None) => unreachable!("one of the two forms was read above"),
     };

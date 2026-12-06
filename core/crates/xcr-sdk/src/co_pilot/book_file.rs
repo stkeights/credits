@@ -310,16 +310,9 @@ impl CoPilotBook {
         }
     }
 
-    /// Seals and saves the book through a temp file.
+    /// Seals and saves the book as an owner-only file.
     pub fn save(&self, path: &Path, seed: &[u8; 32]) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("copilot-tmp");
-        xcr_durable_fs::write_synced(&tmp, &self.seal(seed))?;
-        xcr_durable_fs::rename_durably(&tmp, path)
+        xcr_secrets::write_owner_only_file(path, &self.seal(seed))
     }
 }
 

@@ -70,10 +70,10 @@ impl ExpenseSignature {
     }
 }
 
-/// Signs `expense` with the wallet's pocket key. The wallet must be its payer or one of its
+/// Signs `expense` with the wallet's account key. The wallet must be its payer or one of its
 /// debtors.
 pub fn sign_expense(seed: &[u8; 32], expense: &Expense) -> Result<ExpenseSignature, TabError> {
-    let mut kp = pocket_keypair(seed);
+    let mut kp = account_keypair(seed);
     if !expense.required_signers()?.contains(&kp.address()) {
         return Err(TabError::NotAParty);
     }
@@ -116,7 +116,7 @@ impl SignedExpense {
             return Err(TabError::WrongSigner(signer));
         }
         if s.sig.len() > HYBRID_SIGNATURE_WITH_KEY_BYTES
-            || !verify_pocket_sig(&s.pubkey, &signer, &self.expense.digest(), &s.sig)
+            || !verify_address_sig(&s.pubkey, &signer, &self.expense.digest(), &s.sig)
         {
             return Err(TabError::BadSignature(signer));
         }
@@ -138,7 +138,7 @@ impl SignedExpense {
         }
     }
 
-    /// Signs with the wallet's pocket key and adds the signature.
+    /// Signs with the wallet's account key and adds the signature.
     pub fn sign(&mut self, seed: &[u8; 32]) -> Result<bool, TabError> {
         let s = sign_expense(seed, &self.expense)?;
         self.add_signature(s)
@@ -269,7 +269,7 @@ pub struct Countersignature {
 }
 
 impl Countersignature {
-    /// Signs `expense` with the wallet's pocket key.
+    /// Signs `expense` with the wallet's account key.
     pub fn sign(seed: &[u8; 32], expense: &Expense) -> Result<Self, TabError> {
         Ok(Self {
             group_id: expense.group_id,

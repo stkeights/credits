@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use super::*;
 use xcr_contracts::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, sign_guardian_registration};
 use xcr_sdk::guardian_keys::DeviceGuardianKey;
-use xcr_types::PocketState;
+use xcr_types::AccountState;
 
 fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
@@ -54,12 +54,12 @@ fn ledger_with(tag: &str, seeds: &[[u8; 32]]) -> PersistentLedger {
     std::fs::create_dir_all(&dir).unwrap();
     let mut ledger = PersistentLedger::open(dir.join("ledger.wal")).unwrap();
     for seed in seeds {
-        let kp = xcr_contracts::keys::pocket_keypair(seed);
+        let kp = xcr_contracts::keys::account_keypair(seed);
         ledger
-            .append(WalRecord::UpsertPocket {
+            .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                state: AccountState::new(xcr(50), xcr(50)),
             })
             .unwrap();
     }
@@ -103,7 +103,7 @@ fn record(ledger: &PersistentLedger, owner: &Address) -> GuardianKeyWire {
 #[test]
 fn a_restored_wallet_registers_a_fresh_guardian_key_and_a_stolen_guardian_key_cannot() {
     let seed = [0x31; 32];
-    let owner = xcr_contracts::keys::pocket_keypair(&seed).address();
+    let owner = xcr_contracts::keys::account_keypair(&seed).address();
     let mut ledger = ledger_with("guardian", &[seed]);
     let now = now_unix();
 

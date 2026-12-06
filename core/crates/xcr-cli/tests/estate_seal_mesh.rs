@@ -176,9 +176,9 @@ fn epoch(node: SocketAddr) -> Option<u64> {
     }
 }
 
-fn pocket_bits(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account_bits(wallet: &Path, node: SocketAddr) -> Option<u64> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
@@ -249,7 +249,7 @@ fn start_mesh(test_name: &str, tag: &str) -> (PathBuf, PeerGuard, PeerGuard) {
     (dir, peer_a, peer_b)
 }
 
-/// Saves a plan paying `spouse` (stealth, with a note) 60% and `charity` (a Pocket) 40%.
+/// Saves a plan paying `spouse` (stealth, with a note) 60% and `charity` (an Account) 40%.
 fn set_plan(
     owner_wallet: &Path,
     spouse_stealth_uri: &str,
@@ -310,10 +310,10 @@ fn guardian_cards_carry_an_estate_from_split_to_pool_sweep() {
         cli_init_wallet(&WalletFile::new(&charity_wallet), new_master_seed(), node).unwrap();
     let (_, spouse_stealth_uri) = cli_stealth_address(&WalletFile::new(&spouse_wallet)).unwrap();
     wait_until("pockets gossiped to peer_b", 20, || {
-        pocket_bits(&owner_wallet, peer_b.addr).is_some()
-            && pocket_bits(&charity_wallet, peer_b.addr).is_some()
+        account_bits(&owner_wallet, peer_b.addr).is_some()
+            && account_bits(&charity_wallet, peer_b.addr).is_some()
     });
-    let charity_initial = pocket_bits(&charity_wallet, node).unwrap();
+    let charity_initial = account_bits(&charity_wallet, node).unwrap();
 
     // The owner holds shielded notes: two of them, so the sweep has more than one to find.
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
@@ -392,7 +392,7 @@ fn guardian_cards_carry_an_estate_from_split_to_pool_sweep() {
     assert!(!inspect.contains(&owner_text));
 
     // The owner is gone: no wallet file, no seed. Only the cards remain.
-    let owner_public = pocket_bits(&owner_wallet, node).unwrap();
+    let owner_public = account_bits(&owner_wallet, node).unwrap();
     fs::remove_file(&owner_wallet).unwrap();
 
     // One card opens nothing.
@@ -477,11 +477,11 @@ fn guardian_cards_carry_an_estate_from_split_to_pool_sweep() {
     assert_eq!(charity_share[0].share_bps, 4_000);
     assert_eq!(charity_share[0].claimed_amount.bits(), public[1] + pool[1]);
     wait_until("charity paid on peer_b", 20, || {
-        pocket_bits(&charity_wallet, peer_b.addr)
+        account_bits(&charity_wallet, peer_b.addr)
             .is_some_and(|b| b >= charity_initial + public[1] + pool[1])
     });
     assert_eq!(
-        pocket_bits(&charity_wallet, peer_b.addr).unwrap(),
+        account_bits(&charity_wallet, peer_b.addr).unwrap(),
         charity_initial + public[1] + pool[1]
     );
     let spouse_seed = load_wallet_seed(&spouse_wallet).unwrap();
@@ -526,10 +526,10 @@ fn guardian_cards_cannot_sweep_or_claim_before_the_plan_finalizes() {
         cli_init_wallet(&WalletFile::new(&charity_wallet), new_master_seed(), node).unwrap();
     let (_, spouse_stealth_uri) = cli_stealth_address(&WalletFile::new(&spouse_wallet)).unwrap();
     wait_until("pockets gossiped to peer_b", 20, || {
-        pocket_bits(&owner_wallet, peer_b.addr).is_some()
-            && pocket_bits(&charity_wallet, peer_b.addr).is_some()
+        account_bits(&owner_wallet, peer_b.addr).is_some()
+            && account_bits(&charity_wallet, peer_b.addr).is_some()
     });
-    let charity_initial = pocket_bits(&charity_wallet, node).unwrap();
+    let charity_initial = account_bits(&charity_wallet, node).unwrap();
     let owner_seed = load_wallet_seed(&owner_wallet).unwrap();
 
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
@@ -595,7 +595,7 @@ fn guardian_cards_cannot_sweep_or_claim_before_the_plan_finalizes() {
             "{why}: the owner's notes are untouched"
         );
         assert_eq!(
-            pocket_bits(&charity_wallet, node).unwrap(),
+            account_bits(&charity_wallet, node).unwrap(),
             charity_initial,
             "{why}: no recipient was paid"
         );

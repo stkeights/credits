@@ -32,9 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Self-Custody `Pocket & Vault` Wallet SDK (`xcr-sdk`).
+//! Self-Custody `Account & Vault` Wallet SDK (`xcr-sdk`).
 //!
-//! Unifies `Spending Pocket` instant payments, X25519 Stealth Addresses, opt-in encrypted
+//! Unifies `Spending Account` instant payments, X25519 Stealth Addresses, opt-in encrypted
 //! ISO-20022 invoices, and wrench-attack-resistant `Savings Vault` controls. The zero-knowledge
 //! Proof of Innocence for shielded-pool payments is `xcr_stark::pool_innocence`, which the
 //! wallet library (`xcr-wallet`, `pq_wallet`) attaches and verifies.
@@ -42,6 +42,7 @@
 //! **Licence:** `Apache-2.0`. Brand and ticker marks remain governed by `TRADEMARK.md`.
 //! See `LICENSE`, `LICENSING.md`, and `TRADEMARK.md` at the repository root.
 
+pub mod account_registration;
 pub mod address_check;
 pub mod admin_cookie;
 pub mod bolt11_swap;
@@ -64,7 +65,7 @@ pub mod drops;
 pub mod duress;
 pub mod endorsements;
 pub mod estate_seal;
-pub mod family_pockets;
+pub mod family_accounts;
 pub mod free_transfers;
 pub mod group_pledges;
 pub mod group_tabs;
@@ -94,7 +95,6 @@ pub mod paychan;
 pub mod payment_plans;
 pub mod payment_receipts;
 pub mod payment_uri;
-pub mod pocket_registration;
 pub mod polls;
 pub mod presigned_keys;
 pub mod price_feeds;
@@ -118,6 +118,10 @@ pub mod wots_leaf_store;
 mod release_probe;
 pub use release_probe::release_probe;
 
+pub use account_registration::{
+    account_registration_digest, sign_account_registration, sign_account_registration_with_key,
+    verify_account_registration,
+};
 pub use address_check::{
     CHECK_WORDS, KnownRecipient, RecipientCheck, canonical_address, check_recipient, check_words,
     check_words_match,
@@ -149,12 +153,12 @@ pub use cash_links::{
 };
 pub use century_backup::{
     CENTURY_BACKUP_DATA_GROUPS, CENTURY_BACKUP_PARITY_GROUPS, CENTURY_BACKUP_TOTAL_GROUPS,
-    CENTURY_BACKUP_URI_PREFIX, CenturyBackupError, encode_century_backup_uri, encode_century_bytes,
-    format_century_backup_plate, recover_century_backup,
+    CENTURY_BACKUP_URI_PREFIX, CenturyBackupError, encode_century_backup_uri,
+    encode_century_rs_codeword, format_century_backup_plate, recover_century_backup,
 };
 pub use checks::{
-    CHECK_STATUS_CANCELLED, CHECK_STATUS_CASHED, CHECK_STATUS_OPEN, DigitalCheck,
-    check_cancel_digest, check_cancelled_marker, check_cash_digest, check_status,
+    CHECK_STATUS_CANCELLED, CHECK_STATUS_CASHED, CHECK_STATUS_OPEN, DigitalCheque,
+    check_cancel_digest, check_cash_digest, cheque_cancelled_marker, cheque_status,
     sign_check_cancel, sign_check_cash,
 };
 pub use co_pilot::{
@@ -235,9 +239,9 @@ pub use hex::{
     hex_encode_percent_upper, hex_nibble,
 };
 pub use history::{
-    ActivityEntry, EncryptedActivityLog, KIND_FEE_OR_OTHER, KIND_MOVED_IN, KIND_MOVED_OUT,
-    KIND_RECEIVED, KIND_SENT, KIND_TO_PRIVATE, MAX_HISTORY_ENTRIES, PocketBook, current_utc_year,
-    format_utc_minute, kind_for_private_payment, tax_csv, utc_date_string,
+    AccountBook, ActivityEntry, EncryptedActivityLog, KIND_FEE_OR_OTHER, KIND_MOVED_IN,
+    KIND_MOVED_OUT, KIND_RECEIVED, KIND_SENT, KIND_TO_PRIVATE, MAX_HISTORY_ENTRIES,
+    current_utc_year, format_utc_minute, kind_for_private_payment, tax_csv, utc_date_string,
 };
 pub use htlc_offers::{
     AtomicSwapOffer, EVM_SWAP_CONTRACT_AUDITED, EVM_SWAPS_CLOSED_ON_MAINNET,
@@ -275,7 +279,7 @@ pub use liquidity_pools::{
     reference_mid_price, sign_best_price_swap, sign_pool_liquidity, verify_pool_sig,
 };
 pub use metered_checks::{
-    MeterReading, MeteredCash, MeteredCheck, MeteredCheckError, check_metered_cancel,
+    MeterReading, MeteredCash, MeteredCheque, MeteredChequeError, check_metered_cancel,
     check_metered_cash, meter_keypair, meter_reading_digest, metered_cancel_digest,
     metered_cash_digest, sign_metered_cancel, sign_metered_cash,
 };
@@ -311,8 +315,8 @@ pub use order_book::{
     sign_order_cancel, sign_token_fee_transfer, token_fee_transfer_digest,
 };
 pub use ownership::{
-    OWNERSHIP_PROOF_PREFIX, OwnershipError, VerifiedOwnership, prove_ownership,
-    prove_pocket_ownership, read_ownership_proof, verify_ownership,
+    OWNERSHIP_PROOF_PREFIX, OwnershipError, VerifiedOwnership, prove_account_ownership,
+    prove_ownership, read_ownership_proof, verify_ownership,
 };
 pub use paychan::{
     ChannelCloseError, ChannelCloseProof, PAYCHAN_RECLAIM_GRACE_SECS, PICO_PER_BIT, PayChanVoucher,
@@ -326,10 +330,6 @@ pub use payment_plans::{
 };
 pub use payment_uri::{
     BearerVoucher, PaymentRequestUri, parse_decimal_xcr, url_decode, url_encode,
-};
-pub use pocket_registration::{
-    pocket_registration_digest, sign_pocket_registration, sign_pocket_registration_with_key,
-    verify_pocket_registration,
 };
 pub use polls::{
     check_poll_parameter, poll_create_digest, poll_delegate_digest, poll_vote_digest,
@@ -386,10 +386,10 @@ pub use vault_ledger::{
     apply_vault_ledger, format_vault_ledger, open_vault_ledger, seal_vault_ledger,
 };
 pub use wallet_keys::{
-    ACCOUNT_SCHEME, NETWORK_SEED_TAG, POCKET_KEY_TAG, PQ_GUARDIAN_TAG, STEALTH_KEY_TAG,
-    UnlockedSeed, legacy_pocket_keypair, network_seed, pocket_keypair, pocket_secret,
+    ACCOUNT_KEY_TAG, ACCOUNT_SCHEME, NETWORK_SEED_TAG, PQ_GUARDIAN_TAG, STEALTH_KEY_TAG,
+    UnlockedSeed, account_keypair, account_secret, legacy_account_keypair, network_seed,
     random_salt16, sign_fast_transfer, sign_self_contained, stealth_keypair, stealth_view_key,
-    verify_pocket_sig,
+    verify_address_sig,
 };
 pub use wallet_notebook::{
     AlertSettings, Contact, Envelope, LimitStatus, PaidTo, Spend, WalletNotebook, month_of,
@@ -417,7 +417,7 @@ use xcr_crypto::{
     StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_types::{
-    AccountError, Address, Amount, ChainDomain, CredchipStatus, Hash32, PocketState, Transaction,
+    AccountError, AccountState, Address, Amount, ChainDomain, CredchipStatus, Hash32, Transaction,
     TransactionKind, VaultState,
 };
 use xcr_zk::{BlindedCommitment, EncryptedIso20022Receipt, Iso20022Memo};
@@ -425,7 +425,7 @@ use xcr_zk::{BlindedCommitment, EncryptedIso20022Receipt, Iso20022Memo};
 /// Bundle returned when building a private or regulated-commerce 1-RTT payment.
 ///
 /// A public fast-path payment carries no Proof of Innocence: its funds come from a public
-/// Pocket, not from shielded notes, so there is no note whose clean origin a proof could be bound
+/// Account, not from shielded notes, so there is no note whose clean origin a proof could be bound
 /// to. Proofs of Innocence are for shielded-pool payments (`xcr_stark::pool_innocence`).
 #[derive(Clone, Debug)]
 pub struct PreparedPayment {
@@ -435,22 +435,22 @@ pub struct PreparedPayment {
     pub encrypted_receipt: Option<EncryptedIso20022Receipt>,
 }
 
-/// Sovereign `Pocket & Vault` client wallet.
+/// Sovereign `Account & Vault` client wallet.
 pub struct CreditWallet {
-    pocket_signer: Keypair,
+    account_signer: Keypair,
     pq_seed: ZeroizingSeed,
     pq_guardian_signer: OnceLock<Keypair>,
     stealth: StealthKeypair,
-    pub pocket: PocketState,
+    pub account: AccountState,
     pub vault: VaultState,
     tx_counter: u64,
 }
 
 impl CreditWallet {
-    /// Initializes a sovereign `Pocket & Vault` wallet from a 256-bit master seed.
+    /// Initializes a sovereign `Account & Vault` wallet from a 256-bit master seed.
     pub fn from_master_seed(
         mut master_seed: [u8; 32],
-        initial_pocket: Amount,
+        initial_account: Amount,
         daily_tap_limit: Amount,
         initial_vault: Amount,
         vault_timelock_ms: u64,
@@ -458,7 +458,7 @@ impl CreditWallet {
         let pq_seed =
             ZeroizingSeed::new(domain_hash(crate::wallet_keys::PQ_GUARDIAN_TAG, &[&master_seed]).0);
 
-        let pocket_signer = crate::wallet_keys::pocket_keypair(&master_seed);
+        let account_signer = crate::wallet_keys::account_keypair(&master_seed);
         let pq_kp = Keypair::from_seed(SignatureScheme::WotsPlusMerkle, *pq_seed.as_bytes());
         let stealth = crate::wallet_keys::stealth_keypair(&master_seed);
         xcr_secrets::wipe_bytes(&mut master_seed);
@@ -467,22 +467,22 @@ impl CreditWallet {
         let pq_guardian_signer = OnceLock::new();
         let _ = pq_guardian_signer.set(pq_kp);
         Self {
-            pocket_signer,
+            account_signer,
             pq_seed,
             pq_guardian_signer,
             stealth,
-            pocket: PocketState::new(initial_pocket, daily_tap_limit),
+            account: AccountState::new(initial_account, daily_tap_limit),
             vault: VaultState::new(initial_vault, vault_timelock_ms, 2, pq_root),
             tx_counter: 0,
         }
     }
 
-    /// Initializes a sovereign `Pocket & Vault` wallet using a known `pq_guardian_root`,
+    /// Initializes a sovereign `Account & Vault` wallet using a known `pq_guardian_root`,
     /// deferring WOTS+ `WotsPlusMerkle` Merkle tree generation until `pq_guardian_public_key()`
     /// or `authorize_vault_recovery()` is called.
     pub fn from_master_seed_with_pq_root(
         mut master_seed: [u8; 32],
-        initial_pocket: Amount,
+        initial_account: Amount,
         daily_tap_limit: Amount,
         initial_vault: Amount,
         vault_timelock_ms: u64,
@@ -491,16 +491,16 @@ impl CreditWallet {
         let pq_seed =
             ZeroizingSeed::new(domain_hash(crate::wallet_keys::PQ_GUARDIAN_TAG, &[&master_seed]).0);
 
-        let pocket_signer = crate::wallet_keys::pocket_keypair(&master_seed);
+        let account_signer = crate::wallet_keys::account_keypair(&master_seed);
         let stealth = crate::wallet_keys::stealth_keypair(&master_seed);
         xcr_secrets::wipe_bytes(&mut master_seed);
 
         Self {
-            pocket_signer,
+            account_signer,
             pq_seed,
             pq_guardian_signer: OnceLock::new(),
             stealth,
-            pocket: PocketState::new(initial_pocket, daily_tap_limit),
+            account: AccountState::new(initial_account, daily_tap_limit),
             vault: VaultState::new(initial_vault, vault_timelock_ms, 2, pq_guardian_root),
             tx_counter: 0,
         }
@@ -514,13 +514,13 @@ impl CreditWallet {
     }
 
     #[inline]
-    pub fn pocket_public_key(&self) -> PublicKey {
-        self.pocket_signer.public_key()
+    pub fn account_public_key(&self) -> PublicKey {
+        self.account_signer.public_key()
     }
 
     #[inline]
-    pub fn pocket_address(&self) -> Address {
-        self.pocket_signer.address()
+    pub fn account_address(&self) -> Address {
+        self.account_signer.address()
     }
 
     #[inline]
@@ -555,7 +555,7 @@ impl CreditWallet {
     /// Computes the live 4-Dot Credchip status diamond for wallet UI / NFC hardware cards.
     pub fn credchip_status(&self, zk_synced: bool, node_earning: bool) -> CredchipStatus {
         CredchipStatus {
-            pocket_active: !self.pocket.balance.is_zero(),
+            account_active: !self.account.balance.is_zero(),
             vault_shielded: self.vault.timelock_ms > 0
                 && self.vault.pq_guardian_root != Hash32::ZERO,
             zk_proof_synced: zk_synced,
@@ -578,16 +578,16 @@ impl CreditWallet {
 
         let eph_seed = domain_hash(
             "XCR.WALLET.EPH.V1",
-            &[self.pocket_address().as_bytes(), &seq.to_le_bytes()],
+            &[self.account_address().as_bytes(), &seq.to_le_bytes()],
         )
         .0;
         // Recipients come from `StealthMetaAddress::from_uri`/`from_bytes`, which check the
         // ML-KEM key.
-        let (stealth_output, _kdf, memo_key) =
+        let (stealth_output, _stealth_tweak, memo_key) =
             derive_stealth_output_with_memo_key(recipient, &eph_seed)
                 .expect("recipient meta-address has a validated ML-KEM key");
 
-        // Every per-output secret comes from the memo key, never from `kdf`, which the recipient
+        // Every per-output secret comes from the memo key, never from `stealth_tweak`, which the recipient
         // publishes when claiming (XCR-07).
         let blinding = domain_hash("XCR.WALLET.BLIND.V2", &[&memo_key, &seq.to_le_bytes()]).0;
         let commitment = BlindedCommitment::commit(amount, &blinding);
@@ -600,16 +600,16 @@ impl CreditWallet {
         });
 
         let kind = TransactionKind::FastTransfer {
-            from: self.pocket_address(),
+            from: self.account_address(),
             to_stealth: stealth_output.one_time_address,
             stealth_view_tag: stealth_output.view_tag,
             amount,
             fee,
-            nonce: self.pocket.nonce,
+            nonce: self.account.nonce,
             commitment: commitment.0,
             innocence_nullifier: None,
         };
-        let (id, sig) = wallet_keys::sign_fast_transfer(chain, &mut self.pocket_signer, &kind);
+        let (id, sig) = wallet_keys::sign_fast_transfer(chain, &mut self.account_signer, &kind);
 
         PreparedPayment {
             transaction: Transaction {
@@ -708,6 +708,78 @@ pub const SDK_UI_MESSAGE_SOURCES: &[(&str, &str)] = &[
 /// The network the SDK's unit tests sign for.
 #[cfg(test)]
 pub(crate) const TEST_CHAIN: ChainDomain = ChainDomain::new("xcr-sdk-test", Hash32([0x5d; 32]));
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `family_accounts` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod family_pockets {
+    pub use super::family_accounts::*;
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `account_registration` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod pocket_registration {
+    pub use super::account_registration::*;
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+impl CreditWallet {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_public_key` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn pocket_public_key(&self) -> PublicKey {
+        Self::account_public_key(self)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_address` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn pocket_address(&self) -> Address {
+        Self::account_address(self)
+    }
+}
+#[allow(deprecated)]
+pub use account_registration::pocket_registration_digest;
+#[allow(deprecated)]
+pub use account_registration::sign_pocket_registration;
+#[allow(deprecated)]
+pub use account_registration::sign_pocket_registration_with_key;
+#[allow(deprecated)]
+pub use account_registration::verify_pocket_registration;
+#[allow(deprecated)]
+pub use century_backup::encode_century_bytes;
+#[allow(deprecated)]
+pub use checks::DigitalCheck;
+#[allow(deprecated)]
+pub use checks::check_cancelled_marker;
+#[allow(deprecated)]
+pub use checks::check_status;
+#[allow(deprecated)]
+pub use history::PocketBook;
+#[allow(deprecated)]
+pub use metered_checks::MeteredCheck;
+#[allow(deprecated)]
+pub use metered_checks::MeteredCheckError;
+#[allow(deprecated)]
+pub use ownership::prove_pocket_ownership;
+#[allow(deprecated)]
+pub use wallet_keys::POCKET_KEY_TAG;
+#[allow(deprecated)]
+pub use wallet_keys::legacy_pocket_keypair;
+#[allow(deprecated)]
+pub use wallet_keys::pocket_keypair;
+#[allow(deprecated)]
+pub use wallet_keys::pocket_secret;
+#[allow(deprecated)]
+pub use wallet_keys::verify_pocket_sig;
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {

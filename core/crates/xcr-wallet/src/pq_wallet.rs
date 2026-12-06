@@ -35,7 +35,7 @@
 //! **Quantum-safe shielded pool wallet** (`docs/QUANTUM_READINESS.md` item 14, stage 5): shield,
 //! send privately, unshield, and audit with viewing keys.
 //!
-//! The wallet's pool keys derive from its seed (separately from its Pocket keys). Scanning
+//! The wallet's pool keys derive from its seed (separately from its Account keys). Scanning
 //! downloads every published note, rebuilds the note tree locally (so no node learns which
 //! notes are the wallet's), decrypts the wallet's notes with its incoming viewing key, and asks
 //! the node which of their nullifiers are spent.
@@ -100,7 +100,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// Domain tag for the wallet's shielded-pool keys.
 pub const POOL_KEYS_TAG: &str = "XCR.WALLET.POOL_KEYS.V1";
 
-/// The wallet's pool keys (domain-separated from its Pocket and stealth keys).
+/// The wallet's pool keys (domain-separated from its Account and stealth keys).
 pub fn pool_spending_key(seed: &[u8; 32]) -> SpendingKey {
     SpendingKey::from_seed(&domain_hash(POOL_KEYS_TAG, &[seed]).0)
 }
@@ -250,9 +250,7 @@ impl ScanCache {
         file.extend_from_slice(&nonce);
         file.extend_from_slice(&body);
         file.extend_from_slice(&tag);
-        let tmp = path.with_extension("poolcache.tmp");
-        xcr_durable_fs::write_synced(&tmp, &file)?;
-        xcr_durable_fs::rename_durably(&tmp, path)
+        xcr_sdk::owner_only::write_owner_only_file(path, &file)
     }
 }
 
@@ -615,7 +613,7 @@ fn new_note(
         .ok_or_else(|| bad("note value too large or memo too long"))
 }
 
-/// Builds a deposit of `amount` from this wallet's Pocket into its own pool address. The note
+/// Builds a deposit of `amount` from this wallet's Account into its own pool address. The note
 /// is worth `amount - fee`.
 pub fn build_shield_tx(
     wallet_path: &WalletFile,
@@ -625,7 +623,7 @@ pub fn build_shield_tx(
 ) -> io::Result<PoolTx> {
     let seed = load_wallet_seed(wallet_path)?;
     let key = pool_spending_key(&seed);
-    let mut pocket = xcr_sdk::pocket_keypair(&seed);
+    let mut account = xcr_sdk::account_keypair(&seed);
     let value = amount
         .bits()
         .checked_sub(fee.bits())
@@ -633,9 +631,9 @@ pub fn build_shield_tx(
         .ok_or_else(|| bad("amount must exceed the fee"))?;
     let out = new_note(&key.address(), value, b"")?;
     let deposit = Deposit {
-        from: pocket.address(),
+        from: account.address(),
         amount: amount.bits(),
-        public_key: pocket.public_key(),
+        public_key: account.public_key(),
         signature: Vec::new(),
     };
     let mut tx = build_pool_tx(
@@ -649,12 +647,12 @@ pub fn build_shield_tx(
         entropy("XCR.WALLET.POOL.PROVE.V1"),
     )
     .map_err(|e| bad(e.to_string()))?;
-    let sig = xcr_sdk::sign_self_contained(&mut pocket, tx.tx_id(&crate::cli_chain()).as_bytes());
+    let sig = xcr_sdk::sign_self_contained(&mut account, tx.tx_id(&crate::cli_chain()).as_bytes());
     tx.deposit.as_mut().unwrap().signature = sig;
     Ok(tx)
 }
 
-/// Shields `amount` (fee included) from the wallet's Pocket into its pool notes.
+/// Shields `amount` (fee included) from the wallet's Account into its pool notes.
 pub fn cli_pool_shield(
     wallet_path: &WalletFile,
     amount: Amount,
@@ -697,7 +695,7 @@ fn select_notes_where(
     )))
 }
 
-/// Builds a spend: `pay` (to a shielded address) and/or `withdraw` (to a Pocket), with change
+/// Builds a spend: `pay` (to a shielded address) and/or `withdraw` (to an Account), with change
 /// back to this wallet.
 pub fn build_spend_tx(
     wallet_path: &WalletFile,
@@ -1033,7 +1031,7 @@ pub fn cli_pool_send(
     submit(node_addr, &tx)
 }
 
-/// Unshields `amount` from the pool to a public Pocket, auto-consolidating notes if needed.
+/// Unshields `amount` from the pool to a public Account, auto-consolidating notes if needed.
 pub fn cli_pool_unshield(
     wallet_path: &WalletFile,
     to: Address,
@@ -1056,9 +1054,9 @@ pub fn cli_pool_export_legacy_sweep_key(wallet_path: &WalletFile) -> io::Result<
 }
 
 pub fn export_legacy_sweep_key_with_seed(seed: &[u8; 32]) -> (Address, String) {
-    let pocket_addr = xcr_sdk::pocket_keypair(seed).address();
+    let account_addr = xcr_sdk::account_keypair(seed).address();
     let lsk = pool_spending_key(seed).legacy_sweep_key();
-    (pocket_addr, lsk.to_uri())
+    (account_addr, lsk.to_uri())
 }
 
 /// Scans all unspent shielded notes belonging to `legacy_key_uri` (`xcrlegacy1_...`) and sweeps
@@ -1223,9 +1221,7 @@ pub fn cli_pool_carry_forward(
         || fetch_pool_commitments(node_addr),
     )?;
     if added > 0 {
-        let tmp = set_path.with_extension("tmp");
-        fs::write(&tmp, set.to_bytes())?;
-        fs::rename(&tmp, set_path)?;
+        xcr_sdk::owner_only::write_owner_only_file(set_path, &set.to_bytes())?;
     }
     Ok((added, set.root()))
 }

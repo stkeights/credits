@@ -38,7 +38,7 @@ use std::path::PathBuf;
 
 use xcr_cli::WalletFile;
 use xcr_cli::{cli_prove_address, cli_tax_export, save_wallet_seed};
-use xcr_sdk::{EncryptedActivityLog, verify_ownership, wallet_keys::pocket_keypair};
+use xcr_sdk::{EncryptedActivityLog, verify_ownership, wallet_keys::account_keypair};
 use xcr_types::Amount;
 
 fn temp_wallet(name: &str) -> PathBuf {
@@ -58,7 +58,7 @@ fn a_wallet_proves_its_own_address() {
     // The address on the network this run is for (mainnet unless set).
     assert_eq!(
         address,
-        pocket_keypair(&xcr_cli::cli_keys_seed(&seed)).address()
+        account_keypair(&xcr_cli::cli_keys_seed(&seed)).address()
     );
     assert_eq!(
         verify_ownership(&xcr_cli::cli_chain(), &proof, "ExampleX nonce 41"),

@@ -88,7 +88,7 @@ pub fn read_relay_code(code: &str) -> Result<RelayRequest, String> {
             lane_seq,
             amount,
             fee,
-            sig65,
+            signature_bytes,
         } => {
             let expected = parallel_lane_pay_digest(
                 &crate::cli_chain(),
@@ -99,7 +99,8 @@ pub fn read_relay_code(code: &str) -> Result<RelayRequest, String> {
                 *amount,
                 *fee,
             );
-            if expected != *tx_id || !verify_lane_sig(sender_pubkey, sender, tx_id, sig65) {
+            if expected != *tx_id || !verify_lane_sig(sender_pubkey, sender, tx_id, signature_bytes)
+            {
                 return Err("That payment's signature doesn't check out.".into());
             }
             Ok(RelayRequest {
@@ -561,7 +562,7 @@ pub(super) fn sign_for_relay(
         lane_id = lane_id % MAX_LANE_ID + 1;
     }
     let fee = Amount::from_bits(s.rules.min_base_fee_bits);
-    let (sender, sender_pubkey, tx_id, sig65) = sign_parallel_lane_pay(
+    let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::cli_chain(),
         &s.seed,
         &recipient,
@@ -580,7 +581,7 @@ pub(super) fn sign_for_relay(
         lane_seq: 0,
         amount,
         fee,
-        sig65,
+        signature_bytes,
     };
     let code = relay_code(&req);
     s.book.outbox.push(OutboxRecord {
@@ -704,7 +705,7 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
         return Err("Too late: it has already settled.".into());
     }
     // Use up its lane slot with the smallest payment to yourself.
-    let (sender, sender_pubkey, cancel_id, sig65) = sign_parallel_lane_pay(
+    let (sender, sender_pubkey, cancel_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::cli_chain(),
         &seed,
         &me,
@@ -725,7 +726,7 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
             lane_seq: 0,
             amount: Amount::from_bits(1),
             fee,
-            sig65,
+            signature_bytes,
         },
         RPC_TIMEOUT,
     );
@@ -761,7 +762,7 @@ pub fn received_relay_code(ctx: &OfflineCtx<'_>, payment_id: &Hash32) -> Result<
     let seed = ctx
         .seed
         .ok_or_else(|| String::from("Unlock your wallet first."))?;
-    let kp = xcr_sdk::pocket_keypair(&seed);
+    let kp = xcr_sdk::account_keypair(&seed);
     let path = offline_book_path(ctx.dir, &kp.address(), ctx.network);
     let BookLoad::Loaded(book) = OfflineBook::load(&path, &seed) else {
         return Err("No offline payments received yet.".into());

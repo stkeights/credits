@@ -8,14 +8,14 @@ repository.workspace = true
 description = "Cross-platform Pocket & Vault self-custody wallet SDK with stealth scanning and ZK Proofs of Innocence."
 
 [dependencies]
-xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
-xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
-xcr-codec = { path = "../../../xcr-immutable/crates/messages/xcr-codec" }
-xcr-contracts = { path = "../../../xcr-immutable/crates/contracts/xcr-contracts" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-release = { path = "../xcr-release" }
 xcr-secrets = { path = "../xcr-secrets" }
-xcr-zk = { path = "../../../xcr-immutable/crates/proofs/xcr-zk" }
-xcr-consensus = { path = "../../../xcr-immutable/crates/consensus/xcr-consensus" }
+xcr-zk = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [lints]

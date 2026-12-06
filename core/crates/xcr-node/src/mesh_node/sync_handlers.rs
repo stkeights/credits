@@ -35,7 +35,7 @@
 //! Serving and receiving ledger sync chunks.
 
 use super::*;
-use xcr_net_operator::seal::seal_body_digest;
+use xcr_net_operator::seal::seal_body_digest_after_apply;
 use xcr_net_operator::seal_chain::{
     ChainRejected, ChainTip, backs_rival_genesis, check_certified_snapshot,
 };
@@ -168,7 +168,7 @@ impl NodeState {
         // served holds them.
         let ledger = &self.ledger;
         self.commit_tracker
-            .note_sealed_state(|sender| ledger.pockets.get(sender).map(|p| p.state.nonce));
+            .note_sealed_state(|sender| ledger.accounts.get(sender).map(|p| p.state.nonce));
         if let Some(pinned) = self.seal_snapshots.back() {
             self.seal_snapshot_writer.save(pinned, &self.seal_snapshots);
         }
@@ -204,10 +204,21 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             let now_page = Instant::now();
-            match self
-                .wan_sync
-                .accept(snapshot_id, page, total_pages, items, now_page)
-            {
+            let byte_cap = if self.wan_sync.chain_verified {
+                MAX_UNCERTIFIED_SYNC_BYTES
+            } else {
+                MAX_PRE_CERT_SYNC_BYTES
+            };
+            let progress = self.wan_sync.accept_bounded(
+                snapshot_id,
+                page,
+                total_pages,
+                items,
+                now_page,
+                MAX_SYNC_PAGES,
+                byte_cap,
+            );
+            match progress {
                 SyncProgress::Ignored => return Ok(Flow::Continue),
                 SyncProgress::OverLimit => {
                     eprintln!(
@@ -217,26 +228,55 @@ impl NodeState {
                     self.wan_sync = InFlightWanSync::default();
                     return Ok(Flow::Continue);
                 }
-                SyncProgress::Progress => {
-                    for request in self.wan_sync.requests_due(now_page) {
-                        let _ =
-                            send_encrypted(&mut self.endpoint, &mut self.sessions, src, &request);
+                SyncProgress::Progress | SyncProgress::Complete => {}
+            }
+            // `NODE-06`: Verify the target `SealHeader` / `SealLink` quorum certificate chain as
+            // soon as state items begin arriving, BEFORE buffering or staging multi-megabyte chunks!
+            if !self.wan_sync.chain_verified
+                && (self.wan_sync.saw_state_item || matches!(progress, SyncProgress::Complete))
+            {
+                match self.verify_sync_seal_chain_pre_stage(&self.wan_sync) {
+                    Ok(()) => {
+                        self.wan_sync.chain_verified = true;
                     }
-                    return Ok(Flow::Continue);
+                    Err(SyncRefused::NotNewer) => {
+                        self.failed_sync_peers.insert(src, Instant::now());
+                        self.wan_sync = InFlightWanSync::default();
+                        return Ok(Flow::Continue);
+                    }
+                    Err(SyncRefused::Invalid(reason)) => {
+                        eprintln!(
+                            "[sync] refusing uncertified sync stream from {src} before staging: {reason}"
+                        );
+                        self.failed_sync_peers.insert(src, Instant::now());
+                        self.wan_sync = InFlightWanSync::default();
+                        return Ok(Flow::Continue);
+                    }
                 }
-                SyncProgress::Complete => {}
+            }
+            if matches!(progress, SyncProgress::Progress) {
+                for request in self.wan_sync.requests_due(now_page) {
+                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &request);
+                }
+                return Ok(Flow::Continue);
             }
             // Every page is in: check the snapshot and adopt it only if certified seals prove it.
             let finished = std::mem::take(&mut self.wan_sync);
             let r = self.adopt_certified_snapshot(finished);
             match r {
-                Ok(()) | Err(SyncRefused::NotNewer) => {}
+                Ok(()) => {
+                    // `NODE-06`: Clear `awaiting_initial_sync` ONLY after certified snapshot check
+                    // AND `import_synced_state` / `adopt_staged_wal` succeed!
+                    self.awaiting_initial_sync = false;
+                }
+                Err(SyncRefused::NotNewer) => {
+                    self.failed_sync_peers.insert(src, Instant::now());
+                }
                 Err(SyncRefused::Invalid(reason)) => {
                     eprintln!("[sync] not adopting the state {src} sent: {reason}");
                     self.failed_sync_peers.insert(src, Instant::now());
                 }
             }
-            self.awaiting_initial_sync = false;
         }
         Ok(Flow::Continue)
     }
@@ -250,6 +290,62 @@ impl NodeState {
         self.failed_sync_peers.insert(peer, since);
     }
 
+    /// Verifies the peer's `SealLink` quorum certificate chain BEFORE staging multi-megabyte
+    /// ledger chunks to RAM or disk (`NODE-06`).
+    pub(super) fn verify_sync_seal_chain_pre_stage(
+        &self,
+        sync: &InFlightWanSync,
+    ) -> Result<(), SyncRefused> {
+        let from = self.seal_chain.tip(&self.chain, self.epoch0_seed);
+        let mut trusted = self.seal_chain.trusted_tips(&self.chain, self.epoch0_seed);
+        if let Some(own) = self.provisional_committee(&sync.validator_bundles)
+            && sync.links.first().is_some_and(|first| {
+                first.header.epoch == EpochId(0)
+                    && Some(first.seal_id(&self.chain))
+                        != self
+                            .seal_chain
+                            .get(EpochId(0))
+                            .map(|l| l.seal_id(&self.chain))
+            })
+            && backs_rival_genesis(&self.chain, &own, &sync.links)
+        {
+            trusted = vec![ChainTip::genesis(self.epoch0_seed)];
+        }
+        if sync.links.is_empty() {
+            return Err(SyncRefused::Invalid("missing certified seal chain"));
+        }
+        let tips = xcr_net_operator::seal_chain::check_seal_chain(
+            &self.chain,
+            &self.rules,
+            self.cfg.min_quorum_peers,
+            &trusted,
+            &sync.links,
+            &sync.validator_bundles,
+        )
+        .map_err(|rejected| SyncRefused::Invalid(rejected.0))?;
+        let Some(chain_end) = tips.last() else {
+            return Err(SyncRefused::NotNewer);
+        };
+        if chain_end.next_epoch <= from.next_epoch {
+            return Err(SyncRefused::NotNewer);
+        }
+        if sync.saw_state_item && sync.active_epoch > EpochId(0) {
+            let newer = sync.active_epoch > self.active_epoch
+                || (self.committee.is_none() && sync.active_epoch >= self.active_epoch);
+            if !newer || sync.active_epoch <= from.next_epoch {
+                return Err(SyncRefused::NotNewer);
+            }
+            // A snapshot of `active_epoch` requires at least the certificate of `active_epoch`
+            // (`chain_end.next_epoch > sync.active_epoch`) to attest its post-seal root.
+            if chain_end.next_epoch <= sync.active_epoch {
+                return Err(SyncRefused::Invalid(
+                    "seal chain does not reach the certificate attesting the snapshot",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks a complete snapshot and adopts it if, and only if, certified seals prove it
     /// (`xcr_net_operator::seal_chain::check_certified_snapshot`): the chain of seals it comes with
     /// must lead, certificate by certificate, from the last seal this node trusts (its own
@@ -257,13 +353,19 @@ impl NodeState {
     /// root that seal's certificate attests; and the seal the snapshot was taken after must
     /// have the contents its header names. The peer's word decides nothing: not the epoch, nor
     /// its seed, nor its committee, nor how much work lies behind it.
-    fn adopt_certified_snapshot(&mut self, finished: InFlightWanSync) -> Result<(), SyncRefused> {
+    pub(super) fn adopt_certified_snapshot(
+        &mut self,
+        finished: InFlightWanSync,
+    ) -> Result<(), SyncRefused> {
         if let Some(tag) = finished.unrecognized_critical_tag {
             eprintln!(
                 "[upgrade] UPGRADE REQUIRED: a peer sent catch-up state (sync item tag {tag}) that this release can't read, so none of it was imported. Update this node (docs/UPGRADES.md)."
             );
             return Err(SyncRefused::Invalid("state this release can't read"));
         }
+        // `NODE-06`: Verify quorum certificates on `finished.links` FIRST, before parsing contract
+        // state, touching `credit.sync_stage.wal` on disk, or rebuilding Merkle roots!
+        self.verify_sync_seal_chain_pre_stage(&finished)?;
         // Nothing newer than what this node holds: no need to look further.
         let from = self.seal_chain.tip(&self.chain, self.epoch0_seed);
         let mut trusted = self.seal_chain.trusted_tips(&self.chain, self.epoch0_seed);
@@ -296,7 +398,7 @@ impl NodeState {
                 "contract state this release can't read",
             ));
         };
-        // Every synced Pocket's key must be the one that may act for its address (and meet
+        // Every synced Account's key must be the one that may act for its address (and meet
         // quantum-safe rules): the key that hashes to it, or, for an account that changed its
         // key, the active key of the key record synced with it. Its reserved slot must hold
         // that record's commitment (zero without one), so the root the certificate attests
@@ -312,7 +414,7 @@ impl NodeState {
                     _ => None,
                 })
                 .collect();
-        if finished.pockets.iter().any(|(addr, sp)| {
+        if finished.accounts.iter().any(|(addr, sp)| {
             let record = synced_key_records.get(addr);
             !xcr_contracts::key_rotation::authorised_spend_key(addr, record, &sp.public_key)
                 || sp.state.aux_commitment
@@ -341,7 +443,7 @@ impl NodeState {
                 finished.settled_epoch,
                 finished.circulating_supply,
                 finished.total_burned,
-                finished.pockets,
+                finished.accounts,
                 finished.stealth_utxos,
                 finished.spent_nullifiers,
                 finished.finalized_txs,
@@ -365,8 +467,11 @@ impl NodeState {
             staged.flush_wal()?;
             Ok(staged)
         })();
-        let staged_root = match stage_result {
-            Ok(staged) => attested_snapshot_root(&staged.state_merkle_root(), &finished.digest),
+        let (staged_root, staged_fee_year_bits) = match stage_result {
+            Ok(staged) => (
+                attested_snapshot_root(&staged.state_merkle_root(), &finished.digest),
+                staged.trailing_fee_ems_bits,
+            ),
             Err(e) => {
                 eprintln!("[sync] invalid synced state ({e})");
                 let _ = fs::remove_file(&stage_wal);
@@ -389,8 +494,14 @@ impl NodeState {
                 .find(|link| link.header.epoch.0 + 1 == at.next_epoch.0)
                 .ok_or(ChainRejected("the snapshot's seal is not in its chain"))?;
             if body_epoch.0 + 1 != at.next_epoch.0
-                || seal_body_digest(&ops, &reserves, settled_fees, &body_shares)
-                    != link.header.body_digest
+                || seal_body_digest_after_apply(
+                    self.rules.rules_at(body_epoch),
+                    staged_fee_year_bits,
+                    &ops,
+                    &reserves,
+                    settled_fees,
+                    &body_shares,
+                ) != link.header.body_digest
             {
                 return Err(ChainRejected(
                     "the seal the snapshot follows is not the one its header names",
@@ -519,7 +630,7 @@ impl NodeState {
 }
 
 /// Why a complete snapshot was not adopted.
-enum SyncRefused {
+pub(super) enum SyncRefused {
     /// It is not newer than the state this node holds.
     NotNewer,
     /// It is not proven by certified seals, or does not import.

@@ -37,32 +37,32 @@
 //!
 //! A payment is final once members holding a quorum of the committee's weight have voted for
 //! it. A seal's contract operations are final once the same committee has decided the seal.
-//! The two are decided separately, so a Pocket's owner could try to spend one balance both
-//! ways at once: a payment to a shop and, say, an HTLC lock, each of which the Pocket can
+//! The two are decided separately, so an Account's owner could try to spend one balance both
+//! ways at once: a payment to a shop and, say, an HTLC lock, each of which the Account can
 //! afford alone. Two rules, kept by every honest validator, make that impossible:
 //!
 //! 1. **A payment vote binds the seal vote.** While a validator has voted for a payment that
-//!    it has not yet seen applied, it votes for no seal that reserves the payer's Pocket at or
+//!    it has not yet seen applied, it votes for no seal that reserves the payer's Account at or
 //!    before that payment's number ([`xcr_net_link::SealReserves`]). The payment may be certified
-//!    without this validator ever hearing so; a seal that ran operations on the Pocket first
+//!    without this validator ever hearing so; a seal that ran operations on the Account first
 //!    could leave the certified payment with nothing to take.
 //! 2. **A seal vote binds payment votes.** Once a validator has voted for a seal, it votes for
-//!    no payment from any Pocket that seal reserves until the epoch is sealed. After that it
-//!    judges payments against the Pocket as the seal left it.
+//!    no payment from any Account that seal reserves until the epoch is sealed. After that it
+//!    judges payments against the Account as the seal left it.
 //!
 //! A certified payment and a decided seal each need more than two thirds of the committee's
 //! weight, so they share an honest validator, and that validator did one before the other.
 //! Whichever came first, one of the two rules stopped it doing the second. So of a payment and
-//! a seal that reserve the same Pocket at the same payment number, at most one is ever final,
-//! and every node applies them in the same order: the Pocket's first `n` payments, then the
+//! a seal that reserve the same Account at the same payment number, at most one is ever final,
+//! and every node applies them in the same order: the Account's first `n` payments, then the
 //! seal that reserves it at `n`, then its later payments.
 //!
 //! Both rules have to survive a restart, or a validator that restarted between its two votes
 //! would break them without knowing. So what they depend on is written to disk, and has
 //! reached the disk, before the vote that creates it is sent: the payments voted for and not
-//! yet applied, and the Pockets reserved by seals voted for in the active epoch.
+//! yet applied, and the Accounts reserved by seals voted for in the active epoch.
 //!
-//! **A payment that is never finished** would hold its Pocket's operations back for as long as
+//! **A payment that is never finished** would hold its Account's operations back for as long as
 //! validators remember their votes for it. A validator that refuses a seal for such a payment
 //! therefore takes the payment up itself: it asks the committee for the votes the payer's
 //! wallet never collected. The payer signed the payment, so finishing it is what the payer
@@ -116,7 +116,7 @@ pub(crate) struct PaymentGuards {
     locked: BTreeMap<(Address, u64), LockedPayment>,
     /// The epoch `frozen` belongs to.
     frozen_epoch: EpochId,
-    /// The Pockets reserved by seals this validator voted for in `frozen_epoch`.
+    /// The Accounts reserved by seals this validator voted for in `frozen_epoch`.
     frozen: BTreeSet<Address>,
     /// Journal entries not yet on disk.
     unsaved: Vec<u8>,
@@ -129,26 +129,26 @@ pub(crate) struct PaymentGuards {
 }
 
 const ENTRY_FROZEN_EPOCH: u8 = 1;
-const ENTRY_FROZEN_POCKET: u8 = 2;
+const ENTRY_FROZEN_ACCOUNT: u8 = 2;
 const ENTRY_LOCKED_PAYMENT: u8 = 3;
 /// Remembered payments are checked against the ledger once this many have gathered.
 const TIDY_LOCKED_AT: usize = 4_096;
 
 impl PaymentGuards {
-    /// The Pockets whose payments this validator must not vote for in `epoch`.
+    /// The Accounts whose payments this validator must not vote for in `epoch`.
     pub(crate) fn frozen_in(&self, epoch: EpochId) -> Option<&BTreeSet<Address>> {
         (self.frozen_epoch == epoch && !self.frozen.is_empty()).then_some(&self.frozen)
     }
 
-    fn freeze(&mut self, epoch: EpochId, pockets: impl IntoIterator<Item = Address>) {
+    fn freeze(&mut self, epoch: EpochId, accounts: impl IntoIterator<Item = Address>) {
         if self.frozen_epoch != epoch {
             self.frozen_epoch = epoch;
             self.frozen.clear();
             Self::frozen_epoch_entry(epoch, &mut self.unsaved);
         }
-        for pocket in pockets {
-            if self.frozen.insert(pocket) {
-                Self::frozen_pocket_entry(&pocket, &mut self.unsaved);
+        for account in accounts {
+            if self.frozen.insert(account) {
+                Self::frozen_account_entry(&account, &mut self.unsaved);
             }
         }
     }
@@ -168,9 +168,9 @@ impl PaymentGuards {
         out.extend_from_slice(&epoch.0.to_le_bytes());
     }
 
-    fn frozen_pocket_entry(pocket: &Address, out: &mut Vec<u8>) {
-        out.push(ENTRY_FROZEN_POCKET);
-        out.extend_from_slice(pocket.as_bytes());
+    fn frozen_account_entry(account: &Address, out: &mut Vec<u8>) {
+        out.push(ENTRY_FROZEN_ACCOUNT);
+        out.extend_from_slice(account.as_bytes());
     }
 
     fn locked_payment_entry(payment: &LockedPayment, out: &mut Vec<u8>) {
@@ -184,8 +184,8 @@ impl PaymentGuards {
     fn encode(&self) -> Vec<u8> {
         let mut out = PAYMENT_GUARDS_MAGIC.to_vec();
         Self::frozen_epoch_entry(self.frozen_epoch, &mut out);
-        for pocket in &self.frozen {
-            Self::frozen_pocket_entry(pocket, &mut out);
+        for account in &self.frozen {
+            Self::frozen_account_entry(account, &mut out);
         }
         for payment in self.locked.values() {
             Self::locked_payment_entry(payment, &mut out);
@@ -210,7 +210,7 @@ impl PaymentGuards {
                         EpochId(u64::from_le_bytes(take(rest, 8)?.try_into().ok()?));
                     guards.frozen.clear();
                 }
-                ENTRY_FROZEN_POCKET => {
+                ENTRY_FROZEN_ACCOUNT => {
                     guards
                         .frozen
                         .insert(Address::from_bytes(take(rest, 32)?.try_into().ok()?));
@@ -303,21 +303,21 @@ impl PaymentGuards {
 /// Whether a node can run a seal's operations with what it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReserveCheck {
-    /// Pockets that have made fewer payments here than the seal says, with the number this
+    /// Accounts that have made fewer payments here than the seal says, with the number this
     /// node has: payments are still on their way.
-    pub(crate) pockets_behind: Vec<(Address, u64)>,
+    pub(crate) accounts_behind: Vec<(Address, u64)>,
     /// Stealth outputs holding less here than the seal reserves.
     pub(crate) stealth_behind: Vec<Address>,
-    /// A Pocket that has made more payments here than the seal says. The seal's operations
+    /// An Account that has made more payments here than the seal says. The seal's operations
     /// cannot run on this ledger.
-    pub(crate) pocket_ahead: Option<Address>,
+    pub(crate) account_ahead: Option<Address>,
 }
 
 impl ReserveCheck {
     pub(crate) fn ready(&self) -> bool {
-        self.pockets_behind.is_empty()
+        self.accounts_behind.is_empty()
             && self.stealth_behind.is_empty()
-            && self.pocket_ahead.is_none()
+            && self.account_ahead.is_none()
     }
 }
 
@@ -327,15 +327,15 @@ pub(crate) fn check_reserves(
     ledger: &PersistentLedger,
 ) -> ReserveCheck {
     let mut check = ReserveCheck::default();
-    for &(pocket, payments_made) in &reserves.pockets {
+    for &(account, payments_made) in &reserves.account_nonce_pins {
         let here = ledger
-            .pockets
-            .get(&pocket)
+            .accounts
+            .get(&account)
             .map_or(0, |held| held.state.nonce);
         if here < payments_made {
-            check.pockets_behind.push((pocket, here));
+            check.accounts_behind.push((account, here));
         } else if here > payments_made {
-            check.pocket_ahead.get_or_insert(pocket);
+            check.account_ahead.get_or_insert(account);
         }
     }
     for &(output, amount) in &reserves.stealth {
@@ -379,11 +379,11 @@ impl NodeState {
     }
 
     /// Drops from memory the payment votes that no longer bind: the payment has been applied,
-    /// or can no longer be (the Pocket has moved past its number, or its key has changed).
+    /// or can no longer be (the Account has moved past its number, or its key has changed).
     ///
-    /// A key change runs in a seal that reserves the Pocket, so no seal that changed the key
+    /// A key change runs in a seal that reserves the Account, so no seal that changed the key
     /// was decided while members holding a quorum had voted for one of its later payments
-    /// (rule 1). Every member checks a payment against the Pocket's key as the ledger holds it
+    /// (rule 1). Every member checks a payment against the Account's key as the ledger holds it
     /// now, so a payment signed by the old key and not yet final can never gather a quorum
     /// after the change: it is dropped (`docs/KEY_ROTATION_PLAN.md` §4, problem 3).
     fn forget_applied_payment_votes(&mut self) {
@@ -391,7 +391,7 @@ impl NodeState {
             .payment_guards
             .locked
             .iter()
-            .filter(|((pocket, _), _)| self.ledger.key_records.contains_key(pocket))
+            .filter(|((account, _), _)| self.ledger.key_records.contains_key(account))
             .filter(|(_, payment)| {
                 SenderKey::of(&payment.tx, &self.ledger).is_none_or(|key| {
                     check_fast_transfer_signature(&self.chain, &payment.tx, &key).is_err()
@@ -406,24 +406,24 @@ impl NodeState {
             }
         }
         let ledger = &self.ledger;
-        let spent = |pocket: &Address, number: u64| {
+        let spent = |account: &Address, number: u64| {
             ledger
-                .pockets
-                .get(pocket)
+                .accounts
+                .get(account)
                 .is_some_and(|held| held.state.nonce > number)
         };
         self.payment_guards
             .locked
-            .retain(|(pocket, number), _| !spent(pocket, *number));
+            .retain(|(account, number), _| !spent(account, *number));
         self.non_equivocation_locks
-            .retain(|(pocket, number), _| !spent(pocket, *number));
+            .retain(|(account, number), _| !spent(account, *number));
         let locked = &self.payment_guards.locked;
         self.payment_guards
             .adopted_at
             .retain(|slot, _| locked.contains_key(slot));
     }
 
-    /// Forgets the votes that no longer bind (payments applied or overtaken, and Pockets frozen
+    /// Forgets the votes that no longer bind (payments applied or overtaken, and Accounts frozen
     /// in an epoch that has been sealed) and writes the journal out without them. Called after
     /// each seal.
     pub(super) fn prune_payment_guards(&mut self) {
@@ -447,50 +447,50 @@ impl NodeState {
         self.prune_payment_guards();
     }
 
-    /// A payment of `pocket` numbered `from_number` or later that this validator has voted
+    /// A payment of `account` numbered `from_number` or later that this validator has voted
     /// for, or holds a lock for, and has not seen applied.
     pub(super) fn unapplied_payment_vote(
         &self,
-        pocket: Address,
+        account: Address,
         from_number: u64,
     ) -> Option<(u64, Hash32)> {
         self.non_equivocation_locks
-            .range((pocket, from_number)..=(pocket, u64::MAX))
+            .range((account, from_number)..=(account, u64::MAX))
             .find(|(_, tx_id)| !self.ledger.finalized_txs.contains(tx_id))
             .map(|(&(_, number), &tx_id)| (number, tx_id))
     }
 
-    /// The first Pocket among `reserves` that this validator must not let a seal reserve yet:
+    /// The first Account among `reserves` that this validator must not let a seal reserve yet:
     /// it has voted for a payment from it that may still be certified (rule 1).
     pub(super) fn reserve_blocked_by_payment(
         &self,
         reserves: &xcr_net_link::SealReserves,
     ) -> Option<(Address, u64)> {
         reserves
-            .pockets
+            .account_nonce_pins
             .iter()
-            .find_map(|&(pocket, payments_made)| {
-                self.unapplied_payment_vote(pocket, payments_made)
-                    .map(|(number, _)| (pocket, number))
+            .find_map(|&(account, payments_made)| {
+                self.unapplied_payment_vote(account, payments_made)
+                    .map(|(number, _)| (account, number))
             })
     }
 
-    /// Records that this validator is voting for a seal that reserves `pockets`, so that it
+    /// Records that this validator is voting for a seal that reserves `accounts`, so that it
     /// votes for none of their payments until the epoch is sealed (rule 2), and puts that on
     /// disk. The seal vote is sent only if this succeeds.
-    pub(super) fn freeze_reserved_pockets(
+    pub(super) fn freeze_reserved_accounts(
         &mut self,
-        pockets: impl IntoIterator<Item = Address>,
+        accounts: impl IntoIterator<Item = Address>,
     ) -> io::Result<()> {
-        self.payment_guards.freeze(self.active_epoch, pockets);
+        self.payment_guards.freeze(self.active_epoch, accounts);
         self.save_payment_guards()
     }
 
     /// Takes up a payment this validator voted for and whose sender never finished: asks the
     /// committee for its votes, as the node the sender first asked would have. If the payment
-    /// is certified it is applied like any other and stops holding the Pocket back.
-    pub(super) fn adopt_unfinished_payment(&mut self, pocket: Address, number: u64) {
-        let slot = (pocket, number);
+    /// is certified it is applied like any other and stops holding the Account back.
+    pub(super) fn adopt_unfinished_payment(&mut self, account: Address, number: u64) {
+        let slot = (account, number);
         let now = Instant::now();
         if self
             .payment_guards
@@ -587,7 +587,7 @@ impl NodeState {
     }
 
     /// Asks peers for what this node lacks before it can run a seal's operations: the payments
-    /// of Pockets that are behind the seal's count, and the payments into stealth outputs that
+    /// of Accounts that are behind the seal's count, and the payments into stealth outputs that
     /// hold less than the seal reserves. `from` is the peer most likely to have them.
     pub(super) fn request_reserved_inputs(
         &mut self,
@@ -603,7 +603,7 @@ impl NodeState {
         }
         self.last_reserve_request = Some(now);
         let mut requests: Vec<P2pMessage> = check
-            .pockets_behind
+            .accounts_behind
             .iter()
             .take(32)
             .map(|&(sender, from_nonce)| P2pMessage::RequestSenderCommits { sender, from_nonce })
@@ -680,7 +680,7 @@ mod tests {
             restored.locked[&(Address::from_bytes([2; 32]), 5)].tx.id,
             payment(2, 5).tx.id
         );
-        // The Pockets a seal vote froze stay frozen in that epoch, and in no other.
+        // The Accounts a seal vote froze stay frozen in that epoch, and in no other.
         assert!(
             restored
                 .frozen_in(EpochId(9))
@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn freezing_in_a_new_epoch_releases_the_last_epochs_pockets() {
+    fn freezing_in_a_new_epoch_releases_the_last_epochs_accounts() {
         let mut guards = PaymentGuards::default();
         let (a, b) = (Address::from_bytes([1; 32]), Address::from_bytes([2; 32]));
         guards.freeze(EpochId(4), [a]);

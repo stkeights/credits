@@ -59,7 +59,7 @@ use xcr_sdk::{
 };
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
-use crate::cli_resolve_pocket_address;
+use crate::cli_resolve_account_address;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 

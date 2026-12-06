@@ -178,7 +178,7 @@ impl std::error::Error for EstateSealError {}
 /// the restricted legacy sweep key for its shielded pool notes, and the owner's letter.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EstateKit {
-    /// The owner's account (Pocket address): the `--owner` of the claim, finalize and sweep steps.
+    /// The owner's account (Account address): the `--owner` of the claim, finalize and sweep steps.
     pub owner: Address,
     /// The legacy sweep key as raw bytes (the hex part of an `xcrlegacy1_` code).
     pub legacy_key: Vec<u8>,
@@ -483,6 +483,7 @@ impl EstateCard {
             index: self.index,
             set_id,
             y: self.share,
+            mac_share: None,
         }
     }
 
@@ -564,16 +565,14 @@ pub fn combine_estate_cards(cards: &[EstateCard]) -> Result<EstateKit, EstateSea
             supplied: cards.len(),
         });
     }
-    let shares: Vec<ShamirShare> = cards[..required]
-        .iter()
-        .map(EstateCard::shamir_share)
-        .collect();
+    let shares: Vec<ShamirShare> = cards.iter().map(EstateCard::shamir_share).collect();
     let key = combine_secret_shamir(&shares).map_err(|e| match e {
         ShamirError::DuplicateShareIndex(i) => EstateSealError::DuplicateCard(i),
         ShamirError::InsufficientShares { required, supplied } => {
             EstateSealError::InsufficientCards { required, supplied }
         }
         ShamirError::MismatchedShareSet => EstateSealError::MixedEstates,
+        ShamirError::ChecksumFailed => EstateSealError::IntegrityFailed,
         _ => EstateSealError::MalformedCard,
     })?;
     let mut plain = first.sealed.clone();

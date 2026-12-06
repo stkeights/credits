@@ -60,11 +60,48 @@ impl NodeState {
             .saturating_sub(self.epoch_start_tx_count) as u32;
         let mining_active =
             !self.standby_locked && !self.awaiting_initial_sync && self.wan_sync.peer.is_none();
+        if self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix {
+            self.consensus_clock.current_mtp_unix = self.seal.last_seal_time_unix;
+            self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
+            self.last_epoch_difficulty_q8 = None;
+        }
         let active_rules = self.rules.rules_at(self.active_epoch);
-        // The same minimum a seal is checked at. A local timer must not admit shares the
-        // seal will refuse: the seal carries no clock the other nodes can recompute, so the
-        // bar stays the one derived from the previous seal.
-        let active_min_q8 = derive_epoch_difficulty_q8(active_rules, &self.last_seal_shares);
+        let raw_epoch_q8 = derive_epoch_difficulty_q8(active_rules, &self.last_seal_shares);
+        let bounded_epoch_q8 = xcr_net_operator::derive_epoch_difficulty_bounded_q8(
+            active_rules,
+            self.last_epoch_difficulty_q8,
+            &self.last_seal_shares,
+        )
+        .min(raw_epoch_q8);
+        // When the Share-DAG has not yet admitted a share for this epoch, consensus-verifiable
+        // Dead-Man silence decay (`SR-02`, `SR-16`) steps difficulty down by 1 bit per silent
+        // interval from `bounded_epoch_q8` (using `next_proposed_seal_time` and empty BFT rounds)
+        // so a >99% miner blackout recovers without halting; once the epoch's first share enters
+        // `share_dag`, its floor stays fixed for the rest of the epoch so every share in the seal
+        // uses one uniform weight scale.
+        let active_min_q8 = if self.share_dag.shares().is_empty() {
+            let prop_time = self.next_proposed_seal_time();
+            let round = self.seal.round.as_ref().map_or(0, |st| st.engine.round());
+            let silence = consensus_silence_intervals(
+                self.seal.last_seal_time_unix,
+                prop_time,
+                self.cfg.epoch_interval.as_secs().max(1),
+                round,
+            );
+            xcr_net_operator::epoch::derive_decayed_difficulty_bounded_q8(
+                active_rules,
+                self.last_epoch_difficulty_q8,
+                &self.last_seal_shares,
+                silence,
+            )
+            .min(derive_decayed_difficulty_q8(
+                active_rules,
+                &self.last_seal_shares,
+                silence,
+            ))
+        } else {
+            self.share_dag.min_difficulty_q8.min(bounded_epoch_q8)
+        };
         if self.share_dag.min_difficulty_q8 != active_min_q8 {
             self.share_dag.set_min_difficulty_q8(active_min_q8);
         }

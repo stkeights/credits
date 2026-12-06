@@ -168,11 +168,67 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Locates `xcr-immutable/crates` either from a sibling checkout (when `.cargo/local-patch.toml`
+/// is active) or from Cargo's `$CARGO_HOME/git/checkouts/xcr-immutable-*` cache matching `Cargo.lock`.
+pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
+    let sibling = core_root.join("../xcr-immutable/crates");
+    if sibling.is_dir() {
+        return sibling;
+    }
+    let lock_sha = fs::read_to_string(core_root.join("Cargo.lock"))
+        .ok()
+        .and_then(|lock| {
+            lock.lines().find_map(|l| {
+                let s =
+                    l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-immutable.git")?;
+                let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;
+                Some(sha.to_owned())
+            })
+        });
+    if let Some(sha) = &lock_sha {
+        let cargo_home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join(".cargo"))
+            });
+        if let Some(home) = cargo_home
+            && let Ok(repos) = fs::read_dir(home.join("git").join("checkouts"))
+        {
+            for repo in repos.flatten() {
+                if !repo
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("xcr-immutable-")
+                {
+                    continue;
+                }
+                if let Ok(revs) = fs::read_dir(repo.path()) {
+                    for rev in revs.flatten() {
+                        let crates_dir = rev.path().join("crates");
+                        let rev_name = rev.file_name();
+                        let rev_str = rev_name.to_string_lossy();
+                        if crates_dir.is_dir()
+                            && !rev_str.is_empty()
+                            && sha.starts_with(rev_str.as_ref())
+                        {
+                            return crates_dir;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sibling
+}
+
 /// The non-test lines of every scanned source: `(file under crates/, line number, line)`. An
 /// inline `#[cfg(test)] mod … {` block runs to the end of its file and is left out.
 fn node_source_lines() -> Vec<(String, usize, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let rules = crates.join("../../xcr-immutable/crates");
+    let core_root = crates.parent().unwrap();
+    let rules = locate_immutable_crates(core_root);
     let roots = [
         (
             "xcr-request-handlers/src",

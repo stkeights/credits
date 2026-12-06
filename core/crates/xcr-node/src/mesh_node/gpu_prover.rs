@@ -77,13 +77,9 @@ pub trait GpuZkBatchProver: Send + Sync {
     }
 }
 
-/// Environment variables the OpenCL loader and drivers read to find and pick devices. The
-/// worker gets these and nothing else from the node's environment.
+/// Device-selection environment variables the worker may inherit (`NODE-19`: dynamic-linker
+/// and ICD-loader path overrides such as `LD_LIBRARY_PATH` and `OCL_ICD_*` are stripped).
 const GPU_WORKER_ENV: &[&str] = &[
-    "LD_LIBRARY_PATH",
-    "OCL_ICD_VENDORS",
-    "OCL_ICD_FILENAMES",
-    "OPENCL_VENDOR_PATH",
     "CUDA_VISIBLE_DEVICES",
     "ROCR_VISIBLE_DEVICES",
     "GPU_DEVICE_ORDINAL",

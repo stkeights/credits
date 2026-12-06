@@ -93,17 +93,17 @@ pub fn cli_send_multi_payout(
     }
 
     let master = load_wallet_seed(wallet_path)?;
-    let mut kp = xcr_sdk::pocket_keypair(&master);
+    let mut kp = xcr_sdk::account_keypair(&master);
     let from = kp.address();
 
-    let NodeRpcResponse::PocketInfo {
+    let NodeRpcResponse::AccountInfo {
         found: true,
         balance,
         nonce: base_nonce,
         ..
     } = rpc_call(
         node_addr,
-        &NodeRpcRequest::GetPocket { address: from },
+        &NodeRpcRequest::GetAccount { address: from },
         DEFAULT_RPC_TIMEOUT,
     )?
     else {
@@ -171,10 +171,10 @@ pub fn cli_send_multi_payout(
                 )
                 .0;
                 // Recipients were parsed (and their ML-KEM keys checked) above.
-                let (stealth_out, _kdf, memo_key) =
+                let (stealth_out, _stealth_tweak, memo_key) =
                     derive_stealth_output_with_memo_key(&meta, &eph_seed)
                         .expect("validated recipient meta-address");
-                // From the per-output memo key, never from the published `kdf` (XCR-07).
+                // From the per-output memo key, never from the published `stealth_tweak` (XCR-07).
                 let gamma = Scalar::hash_from_parts(
                     "XCR.CLI.BP_GAMMA.V2",
                     &[&memo_key, &seq_nonce.to_le_bytes()],

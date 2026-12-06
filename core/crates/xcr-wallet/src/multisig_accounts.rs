@@ -46,7 +46,7 @@ use crate::cold_signing::{account_key_hex, parse_watch_pubkey_hex, read_cold_req
 use crate::helpers::{csv_items, invalid_input};
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 
-/// Builds a k-of-n multisig account from members' 66-hex hybrid pocket keys (from
+/// Builds a k-of-n multisig account from members' 66-hex hybrid account keys (from
 /// `export-pubkey`). Returns the `xcrmsig1_` policy, the account's 66-hex watch-only key and
 /// its address.
 pub fn cli_multisig_create(

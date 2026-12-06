@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pockets end to end on a real daemon process.
+//! Family Accounts end to end on a real daemon process.
 //! The test drives the same `xcr_cli::family` code Credits Desktop and Credits Mobile call.
 
 use std::env;
@@ -127,7 +127,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -162,7 +162,7 @@ fn ctx(seed: [u8; 32], node: SocketAddr, dir: &Path, now_unix: u64) -> PaymentsC
 }
 
 #[test]
-fn family_pocket_set_up_spend_change_ask_and_end() {
+fn family_account_set_up_spend_change_ask_and_end() {
     if child_daemon() {
         return;
     }
@@ -212,7 +212,7 @@ fn family_pocket_set_up_spend_change_ask_and_end() {
     assert_eq!(opened.name, "Maya");
     assert_eq!(opened.fingerprint, join.fingerprint);
 
-    // Set up: 5 XCR for a week. The child adds the pocket.
+    // Set up: 5 XCR for a week. The child adds the account.
     xcr_cli::family::run(
         FamilyAction::SetUp {
             code: join.code,
@@ -224,11 +224,11 @@ fn family_pocket_set_up_spend_change_ask_and_end() {
         &mut pv,
     )
     .unwrap();
-    let (name, code) = pv.new_pocket.clone().unwrap();
+    let (name, code) = pv.new_account.clone().unwrap();
     assert_eq!(name, "Maya");
     assert_eq!(pv.children.len(), 1);
-    xcr_cli::family::run(FamilyAction::ImportPocket { code }, &c, &mut cv).unwrap();
-    let mine = cv.my_pocket.clone().unwrap();
+    xcr_cli::family::run(FamilyAction::ImportAccount { code }, &c, &mut cv).unwrap();
+    let mine = cv.my_account.clone().unwrap();
     assert_eq!((mine.cap, mine.other), (xcr(5), parent));
 
     // The child pays the shop with its own key; the money comes from the parent's wallet.
@@ -287,7 +287,7 @@ fn family_pocket_set_up_spend_change_ask_and_end() {
         &mut cv,
     )
     .unwrap();
-    assert_eq!(cv.my_pocket.as_ref().unwrap().cap, xcr(10));
+    assert_eq!(cv.my_account.as_ref().unwrap().cap, xcr(10));
 
     // Something bigger: the child asks, the parent approves and pays it from their wallet.
     xcr_cli::family::run(
@@ -313,7 +313,7 @@ fn family_pocket_set_up_spend_change_ask_and_end() {
     );
     assert!(!opened.already_paid);
     let shop_before = balance(&shop_w, node);
-    // A request can't outlive its pocket: found again after the pocket's end date, it is
+    // A request can't outlive its account: found again after the account's end date, it is
     // refused, and nothing is paid or marked as paid.
     let much_later = ctx(parent_seed, node, &parent_dir, t + 400 * 86_400);
     let stale = xcr_cli::family::run(
@@ -351,8 +351,8 @@ fn family_pocket_set_up_spend_change_ask_and_end() {
     );
     assert!(after.is_err(), "{after:?}");
 
-    // A request from a pocket the parent has ended can't be approved any more, whether it was
-    // signed before the pocket ended or after: ending a pocket ends everything it can ask for.
+    // A request from an account the parent has ended can't be approved any more, whether it was
+    // signed before the account ended or after: ending an account ends everything it can ask for.
     xcr_cli::family::run(
         FamilyAction::MakeAsk {
             to: hex(&shop),

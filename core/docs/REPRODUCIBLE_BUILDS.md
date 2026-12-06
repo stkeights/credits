@@ -2,7 +2,7 @@
 
 # Reproducible builds
 
-**Applies to:** `xcr-core` from December 2026 (and Credits Desktop, `xcr-desktop`) · **Last updated:** 4 December 2026
+**Applies to:** `xcr-core` (with `xcr-immutable` pinned via `contrib/repro/xcr-immutable.rev`) from December 2026 (and Credits Desktop, `xcr-desktop`, once published) · **Last updated:** 6 December 2026
 
 A release is reproducible when anyone who builds its tag gets the same bytes as the release. Then
 nobody has to trust the machine that built it: several people build it on their own machines,
@@ -171,8 +171,8 @@ in `SHA256SUMS`. Best of all, build it yourself (§3).
    ([KEY_CEREMONY.md](KEY_CEREMONY.md) §7). The k-of-n signature on the archive manifest
    therefore lands only on reproduced bytes.
 
-Credits Desktop works the same way in `xcr-desktop`: its own `contrib/repro/` builds the app for
-Windows and Linux with the `xcr-cli` it carries, its CI builds twice, and
+Credits Desktop uses the same reproducible setup in `xcr-desktop` (prepared for when windowed desktop releases begin after the text-app launch): its own `contrib/repro/` builds the app for
+Windows and Linux with the `xcr-cli` it carries, and
 `scripts/publish-desktop-release.ps1` checks the desktop builders before it signs the update
 manifest. Desktop builders sign the same way, on the `build-attestations` branch of
 `xcr-org/xcr-desktop`.

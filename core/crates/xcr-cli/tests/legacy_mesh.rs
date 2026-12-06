@@ -179,9 +179,9 @@ fn state_root_and_epoch(node: SocketAddr) -> Option<(Hash32, u64)> {
     }
 }
 
-fn pocket_bits(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account_bits(wallet: &Path, node: SocketAddr) -> Option<u64> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
@@ -257,14 +257,14 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
     let (_, spouse_stealth_uri) = cli_stealth_address(&WalletFile::new(&spouse_wallet)).unwrap();
     let (_, friend_stealth_uri) = cli_stealth_address(&WalletFile::new(&friend_wallet)).unwrap();
 
-    // Wait for initial pockets to gossip to Peer B.
+    // Wait for initial accounts to gossip to Peer B.
     wait_until("pockets gossiped to peer_b", 15, || {
-        pocket_bits(&owner_wallet, peer_b.addr).is_some()
-            && pocket_bits(&charity_wallet, peer_b.addr).is_some()
+        account_bits(&owner_wallet, peer_b.addr).is_some()
+            && account_bits(&charity_wallet, peer_b.addr).is_some()
     });
-    let spouse_initial = pocket_bits(&spouse_wallet, peer_b.addr).unwrap();
-    let friend_initial = pocket_bits(&friend_wallet, peer_b.addr).unwrap();
-    let charity_initial = pocket_bits(&charity_wallet, peer_b.addr).unwrap();
+    let spouse_initial = account_bits(&spouse_wallet, peer_b.addr).unwrap();
+    let friend_initial = account_bits(&friend_wallet, peer_b.addr).unwrap();
+    let charity_initial = account_bits(&charity_wallet, peer_b.addr).unwrap();
 
     // =========================================================================
     // PART 1: On-Chain Safety Vault + WOTS+ Guardian Emergency Cancel (0 Fee!)
@@ -455,7 +455,7 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
                 .is_ok_and(|st| st.finalized_epoch.is_some())
     });
 
-    // WAVE 1: Public Pocket + Safety Vault balances split 50% / 30% / 20%!
+    // WAVE 1: Public Account + Safety Vault balances split 50% / 30% / 20%!
     let spouse_wave1 = scan_and_optionally_claim_finalized_legacies_with_seed(
         &spouse_seed,
         Some(&spouse_wallet),
@@ -497,9 +497,9 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
     assert!(charity_wave1[0].claimed, "{charity_wave1:?}");
     assert_eq!(charity_wave1[0].share_bps, 2_000);
     wait_until("charity's Wave 1 share claimed on peer_b", 15, || {
-        pocket_bits(&charity_wallet, peer_b.addr).is_some_and(|b| b > charity_initial)
+        account_bits(&charity_wallet, peer_b.addr).is_some_and(|b| b > charity_initial)
     });
-    let charity_after_wave1 = pocket_bits(&charity_wallet, peer_b.addr).unwrap();
+    let charity_after_wave1 = account_bits(&charity_wallet, peer_b.addr).unwrap();
 
     // WAVE 2: Executor sweeps private STARK `pq_pool` notes without `ask` strictly into the
     // finalized 50% / 30% / 20% router!
@@ -522,7 +522,7 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
                 true,
                 peer_b.addr,
             );
-            pocket_bits(&charity_wallet, peer_b.addr).unwrap_or(0) > charity_after_wave1
+            account_bits(&charity_wallet, peer_b.addr).unwrap_or(0) > charity_after_wave1
         },
     );
 
@@ -550,9 +550,9 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
     assert!(friend_wave2[0].claimed && friend_wave2[0].claimed_amount.bits() > 0);
 
     // Verify exact conservation of all recipient payouts (`50% / 30% / 20%`):
-    let spouse_gain = pocket_bits(&spouse_wallet, peer_b.addr).unwrap() - spouse_initial;
-    let friend_gain = pocket_bits(&friend_wallet, peer_b.addr).unwrap() - friend_initial;
-    let charity_gain = pocket_bits(&charity_wallet, peer_b.addr).unwrap() - charity_initial;
+    let spouse_gain = account_bits(&spouse_wallet, peer_b.addr).unwrap() - spouse_initial;
+    let friend_gain = account_bits(&friend_wallet, peer_b.addr).unwrap() - friend_initial;
+    let charity_gain = account_bits(&charity_wallet, peer_b.addr).unwrap() - charity_initial;
     assert!(spouse_gain > friend_gain && friend_gain > charity_gain);
 
     // =========================================================================
@@ -573,7 +573,8 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
             && eb == ec
             && ra == rb
             && rb == rc
-            && pocket_bits(&spouse_wallet, peer_c.addr) == pocket_bits(&spouse_wallet, peer_b.addr)
+            && account_bits(&spouse_wallet, peer_c.addr)
+                == account_bits(&spouse_wallet, peer_b.addr)
     });
 
     peer_c.shutdown();

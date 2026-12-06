@@ -2,7 +2,7 @@
 
 # Credits (`XCR`) formal mathematical specification
 
-**Version:** 1.0 (`core-0.5.5`, December 2026) · **Chain ID:** `xcr-mainnet-2027` · **Genesis time:** `2027-01-01T00:00:00Z` (`MAINNET_GENESIS_UNIX = 1,798,761,600`)
+**Version:** 1.0 (`core-0.5.8`, December 2026) · **Chain ID:** `xcr-mainnet-2027` · **Genesis time:** `2027-01-01T00:00:00Z` (`MAINNET_GENESIS_UNIX = 1,798,761,600`)
 
 This specification defines the equations, byte layouts, finite fields, domain-separated hashes and pinned test vectors that a second implementation of a Credits (`XCR`) client needs in order to agree with this one. It does not depend on Rust or on any toolchain ([LONG_TERM_SUSTAINABILITY.md](LONG_TERM_SUSTAINABILITY.md), item 15). It is not yet complete: it covers the primitives in §1 to §7 and the contract rules in §8, and where it is silent the source code is the reference.
 
@@ -27,12 +27,14 @@ $$M(E_k) = I_{\text{tail}} + \left\lfloor \frac{I_0 - I_{\text{tail}}}{2^h} \rig
    - $f_{\text{worker}} = \lfloor 7{,}000 f / 10{,}000 \rfloor$
    - $f_{\text{endurance}} = \lfloor 1{,}500 f / 10{,}000 \rfloor$
    - $f_{\text{burn}} = f - f_{\text{worker}} - f_{\text{endurance}}$. (`FeeSplit::compute_with_supply_line` sends part of it to $f_{\text{endurance}}$ instead when supply is near the supply line; below.)
-   - **Supply line** ([SUPPLY_MANAGEMENT.md](SUPPLY_MANAGEMENT.md)). A network's rules set the flag `supply_line`. With $B_{\text{tot}}$ the total ever burned and $S_{\text{circ}}$ circulating supply (pool and unsettled fees included) as a seal finds them before its own operations, supply is $S = S_{\text{circ}}$ and everything issued is $I = S_{\text{circ}} + B_{\text{tot}}$. The ledger keeps the fee year $A \in \mathbb{N}_0$ ($A = 0$ at genesis), and the line is $L = A$. Mainnet sets the flag from Epoch 0; the practice network from its rule version 2.
+   - **Supply line** ([SUPPLY_MANAGEMENT.md](SUPPLY_MANAGEMENT.md), [SELF_REGULATION.md](SELF_REGULATION.md)). A network's rules set the flag `supply_line`. With $B_{\text{tot}}$ the total ever burned, $S_{\text{circ}}$ circulating supply (pool and unsettled fees included) and $A_{\text{unrep}}$ unreplenished archived bits as a seal finds them before its own operations, live supply is $S_{\text{live}} = S_{\text{circ}} - A_{\text{unrep}}$ and everything issued is $I = S_{\text{circ}} + B_{\text{tot}}$. The ledger keeps the fee year $A \in \mathbb{N}_0$ ($A = 0$ at genesis), and the line is $L = A$. Mainnet sets the flag from Epoch 0; the practice network from its rule version 2 (`PRACTICE_RULES_V2_EPOCH`).
    - **When, with the line.** A record that charges $f$ burns nothing, and all of $f$ waits for the seal (`FeeSplit::charged_for_seal`). A seal of epoch $E_k$ settling fees $U = \sum f$ with issuance $M = M(E_k)$ splits $U$ by `FeeSplit::compute` into $U_{\text{worker}}$, $U_{\text{endurance}}$ and $U_{\text{burn}}$, then with $O = \min(U_{\text{burn}}, M)$:
-     $$U'_{\text{burn}} = O + \left\lfloor \frac{(U_{\text{burn}} - O)\,\max(0, S - L)}{S} \right\rfloor \ (\text{or } O \text{ if } S = 0), \qquad U'_{\text{endurance}} = U_{\text{endurance}} + U_{\text{burn}} - U'_{\text{burn}}$$
-     (`FeeSplit::compute_with_supply_line`, in `u128`). The seal gives $\Delta H = \Delta S_{\text{circ}} = M - U'_{\text{burn}}$ and a fee step $\Delta H = \Delta S_{\text{circ}} = 0$. The next fee year is $A' = A - \lfloor A / 525{,}600 \rfloor + U$ (`next_fee_year_bits`); the seal's body digest commits to it (`XCR.MESH.SEAL_BODY.V2`). If $S > L$ then $S + M - U'_{\text{burn}} \ge L$; if $S \le L$ then $U'_{\text{burn}} \le M$.
+     - when $L > 0$, $S_{\text{live}} < L$ and $A_{\text{unrep}} > 0$, let $R = \min\big(O,\; A_{\text{unrep}},\; \lfloor O(L - S_{\text{live}})/L \rfloor\big)$: $U'_{\text{burn}} = O - R$ (consuming $R$ from $A_{\text{unrep}}$);
+     - otherwise when $S_{\text{live}} \le L$: $U'_{\text{burn}} = O$;
+     - when $S_{\text{live}} > L$: $U'_{\text{burn}} = O + \left\lfloor \frac{(U_{\text{burn}} - O)\,(S_{\text{live}} - L)}{S_{\text{live}}} \right\rfloor$;
+     and $U'_{\text{endurance}} = U_{\text{endurance}} + U_{\text{burn}} - U'_{\text{burn}}$ (`FeeSplit::compute_with_supply_line`, in `u128`). The seal gives $\Delta H = \Delta S_{\text{circ}} = M - U'_{\text{burn}}$ and a fee step $\Delta H = \Delta S_{\text{circ}} = 0$. The next fee year is $A' = A - \lfloor A / 525{,}600 \rfloor + U$ (`next_trailing_fee_ems_bits`); the seal's body digest commits to it (`XCR.MESH.SEAL_BODY.V2`).
    - **When, without the line.** $f_{\text{burn}}$ leaves circulating supply in the record that charges $f$. The unburned part $u = f_{\text{worker}} + f_{\text{endurance}}$ waits for the seal. A seal settling unburned fees $U = \sum u$ pays workers $U_{\text{worker}} = \lfloor 7{,}000\, U / 8{,}500 \rfloor$ and the pool $U - U_{\text{worker}}$, and burns nothing (`FeeSplit::settle_unburned`). With no work the pool receives all of $U$, and the release $D(P)$ it made for the workers goes back into it, so an epoch with no work leaves $H$ unchanged. Hence for every fee $f_{\text{burn}} + U_{\text{worker}} + U_{\text{pool}}$ sums to the fees charged, and with $H$ = live ledger money + unsettled fees + pool, a fee step gives $\Delta H = \Delta S_{\text{circ}} = -f_{\text{burn}}$ and a seal gives $\Delta H = \Delta S_{\text{circ}} = M(E_k)$.
-   - Endurance pool release per epoch: $D(P) = \max(\lfloor P / 525{,}600 \rfloor, 1)$ when $P > 0$, else $0$.
+   - **Endurance pool release per epoch** (`release_for_epoch_with_inflow`): with incoming deposit $d_{\text{in}}$ and normal drip $d_0 = \lfloor P / 525{,}600 \rfloor$, let $T = 3 \cdot 525{,}600$ if $2 d_{\text{in}} < d_0$ else $525{,}600$; then $D(P, d_{\text{in}}) = \min(\max(\lfloor P / T \rfloor, 1), P)$ when $P > 0$, else $0$.
 
 ---
 
@@ -74,7 +76,7 @@ From a 32-byte master seed $S$ (carrying the V2 version mark $\text{domain\_hash
    - Module-LWE parameters $(k, \ell) = (6, 5)$ over $\mathbb{Z}_q[X]/(X^{256}+1)$, $q = 8{,}380{,}417$, context string $\texttt{"XCR.HYBRID.ACCOUNT.V1"}$, over the same $m'$.
 3. **Bundle commitment and account address.**
    - $\text{bundle} = \text{PK}_{\text{schnorr}}\,(32\text{ B}) \,\|\, \text{PK}_{\text{mldsa65}}\,(1{,}952\text{ B})$ (`1,984` bytes).
-   - $C_{\text{bundle}} = \text{domain\_hash}(\texttt{"XCR.HYBRID.KEY\_BUNDLE.V1"}, [\text{PK}_{\text{schnorr}}, \text{PK}_{\text{mldsa65}}]).$
+   - $C_{\text{bundle}} = \text{domain\_hash}(\texttt{"XCR.HYBRID.KEY\_BUNDLE.V1"}, [[\texttt{0x04}], \text{PK}_{\text{schnorr}}, \text{PK}_{\text{mldsa65}}]).$
    - $\text{Address} = \text{domain\_hash}(\texttt{"XCR.ACCOUNT.ADDR.V1"}, [[\text{scheme}], C_{\text{bundle}}])$, where $[\text{scheme}]$ is the one-byte scheme number (`0x04`).
    - A spend is valid **if and only if both** the Schnorr signature and the `ML-DSA-65` signature verify over $m'$.
 
@@ -122,7 +124,7 @@ $$w(D, Q_{\min}) = \max\left( \left\lfloor \frac{25{,}600 \cdot 2^{z_{\text{rel}
 
 1. **Write-ahead log (`XCRWAL01`).**
    - File header: 8 ASCII bytes `XCRWAL01`.
-   - Record frame: $\text{LE}_{64}(\text{seq}) \,\|\, \text{LE}_{32}(|\text{payload}|) \,\|\, [\text{tag}] \,\|\, \text{payload} \,\|\, \text{MAC}_{16}$, where $\text{MAC}_{16}$ is the first 16 bytes of $\text{domain\_hash}(\texttt{"XCR.STORAGE.WAL\_MAC.V1"}, [\text{LE}_{64}(\text{seq}), [\text{tag}], \text{payload}])$.
+   - Record frame: $\text{LE}_{64}(\text{seq}) \,\|\, \text{LE}_{32}(|\text{payload}|) \,\|\, [\text{tag}] \,\|\, \text{payload} \,\|\, \text{CK}_{16}$, where $\text{CK}_{16}$ (`record_checksum_16`) is the first 16 bytes of $\text{domain\_hash}(\texttt{"XCR.STORAGE.WAL\_MAC.V1"}, [\text{LE}_{64}(\text{seq}), [\text{tag}], \text{payload}])$. It is an unkeyed integrity checksum that detects torn and damaged frames; it is not a message authentication code, because anyone who can write the file can recompute it. (The domain string keeps its historical `WAL_MAC` spelling because it is hashed.)
 2. **Compressed binary radix Merkle set (`RadixMerkleSet`).**
    For finite leaf digest set $S \subset \{0,1\}^{256}$:
    - $\text{Root}(\emptyset) = 0^{256}$.
@@ -130,11 +132,11 @@ $$w(D, Q_{\min}) = \max\left( \left\lfloor \frac{25{,}600 \cdot 2^{z_{\text{rel}
    - For $|S| \ge 2$, let $b \in [0, 255]$ be the smallest MSB-first bit index on which keys in $S$ differ ($S_0 = \{k \in S : k_b = 0\}$, $S_1 = \{k \in S : k_b = 1\}$):
 
 $$\text{Root}(S) = \text{domain\_hash}\big(\texttt{"XCR.SMT.BRANCH.V1"},\; [[b],\; \text{Root}(S_0),\; \text{Root}(S_1)]\big)$$
-3. **Pocket leaf.** A Pocket at address $a$ with state $(\beta, n, L, \sigma, d, x)$ (balance, nonce, daily limit, amount spent on day $d$, current day, spare commitment) puts this digest in $S$:
+3. **Account leaf.** An Account at address $a$ with state $(\beta, n, L, \sigma, d, x)$ (balance, nonce, daily limit, amount spent on day $d$, current day, spare commitment) puts this digest in $S$:
 
 $$\text{domain\_hash}\big(\texttt{"XCR.STATE.POCKET\_LEAF.V4"},\; [a,\; \text{LE}_{64}(\beta),\; \text{LE}_{64}(n),\; \text{LE}_{64}(L),\; \text{LE}_{64}(\sigma),\; \text{LE}_{64}(d),\; x]\big)$$
 
-   Every field a ledger rule reads is in the leaf, so two nodes that disagree on what a Pocket may still spend today ($\max(L - \sigma, 0)$ on day $d$) have different roots. The public key is not in the leaf: $a$ is the key's hash, so the address pins the key until accounts can rotate keys ($x$ is reserved for that). The light-client tree (`xcr_zk::StateLeaf`, `XCR.LIGHT.ACCOUNT_LEAF.V2`) commits to $(a, \beta, n, L, \sigma, d)$ the same way.
+   Every field a ledger rule reads is in the leaf, so two nodes that disagree on what an Account may still spend today ($\max(L - \sigma, 0)$ on day $d$) have different roots. The public key is not in the leaf: $a$ is the key's hash, so the address pins the key until accounts can rotate keys ($x$ is reserved for that). The light-client tree (`xcr_zk::StateLeaf`, `XCR.LIGHT.ACCOUNT_LEAF.V2`) commits to $(a, \beta, n, L, \sigma, d)$ the same way.
 
 ---
 
@@ -157,11 +159,11 @@ The test [`crates/xcr-cli/tests/canonical_century_vectors.rs`](../crates/xcr-cli
 | `domain_hash` | `("XCR.SPEC.VECTOR.V1", ["alpha", "beta"])` | `813ad590f63edef9d9278bad3c34fe620665313d67c353e8b0e7abe8547f13d7` |
 | `HybridKeyBundle` root | `HybridSchnorr25519MlDsa65` from `S` | `a1d9b3e27bcd9381f13aae9b1cd658f50e3af6b8d78f9966b1abd5155d54ee39` |
 | `Hybrid` `Address` | `PublicKey::to_address()` from `S` | `8a4da1decd343bc18707b53146452f4b591a4b9467dde9e18f3da9141a92e07b` |
-| `ForsStateless` root | `FORS-SHA256-32x8` from `S` | `6ac507d162fdd6d6081036478a7d780efa6ac50b10231c8129d9cad7f7d21351` |
+| `ForsFewTime` root | `FORS-SHA256-32x8` from `S` | `6ac507d162fdd6d6081036478a7d780efa6ac50b10231c8129d9cad7f7d21351` |
 | `execute_ponc_vm` | `seed=[0xaa;32]`, `worker=[0x01;32]`, `nonce=7`, `sig=0`, `devnet_profile` | `b418a829ed7d86fd7d564f482fb88a02f296ed858d0718dec7e9766c9df3de7f` |
 | `Q8.8` score & weight | `digest_difficulty_q8(ponc_out)`, `weight_at_q8(ponc_out, 0)` | `q8 = 151`, `weight = 71` |
 | `RadixMerkleSet` root | `{ [0x00; 32], [0x80; 32] }` | `d06e898a332569ff4416214bde8f1185243363e97a07b855c00923fbd32d5d0e` |
-| `RS(44, 36)` tag + parity | `encode_century_bytes(S)[32..44]` (`4B tag + 8B parity`) | `afe0f6a9aea4e39597159a18` |
+| `RS(44, 36)` tag + parity | `encode_century_rs_codeword(S)[32..44]` (`4B tag + 8B parity`) | `afe0f6a9aea4e39597159a18` |
 
 ---
 
@@ -169,7 +171,7 @@ The test [`crates/xcr-cli/tests/canonical_century_vectors.rs`](../crates/xcr-cli
 
 The rules in this section are written and tested in `xcr-contracts` (and, for wallet helpers, `xcr-sdk`), and their digests are pinned in `crates/xcr-sdk/tests/vectors/signing_digests.txt`. The node enforces all of them; key rotation (§8.5) is built into every node and dormant until a signalled upgrade switches it on. Each is a pure function of plain inputs: a handler passes it what the ledger holds and the time or epoch of the seal that runs the operation (`CONSENSUS_PONC.md` §4.2.1), never a node's own clock.
 
-### 8.1 Lane payments with an earliest time, and subscriptions (`xcr_contracts::lanes_and_bundles`)
+### 8.1 Lane payments with an earliest time, and subscriptions (`xcr_contracts::lanes`)
 
 The first form of lane payment (`XCR.LANE.PAY.V3`) is valid as soon as its lane reaches its sequence number. The second form adds a time before which no node accepts it:
 
@@ -184,11 +186,11 @@ $$\text{id}_{\text{V2}} = \text{chain\_domain\_hash}(\texttt{"XCR.LANE.PAY.V4"},
 
 **In the node.** `ParallelLanePayV2` (request tag 194) carries a V2 payment and `LaneAdvance` (request tag 195) moves a lane forward. Both are contract operations and are handled in `crates/xcr-request-handlers/src/lanes/`. A lane's next sequence number is stored by `WalRecord::UpsertLaneOrBundle` (`crates/xcr-state/src/ledger_apply/lanes.rs`).
 
-**Why a payment alone cannot cancel a schedule.** The lane payment operation (`xcr_request_handlers::lanes_and_bundles::lane_pay`) stores `expected_seq + 1` after a payment and moves the lane in no other way:
+**Why a payment alone cannot cancel a schedule.** The lane payment operation (`xcr_request_handlers::lanes::lane_pay`) stores `expected_seq + 1` after a payment and moves the lane in no other way:
 
 - The payer can void the *next* scheduled payment by making any other payment at its sequence number (for example 1 bit to themselves, plus the fee). That number is then used, and the signed payment is refused from then on.
 - The lane then expects the following number, which is the number of the following scheduled payment. That payment stays valid. To cancel a schedule with $k$ payments left this way, the payer must make $k$ payments, one for each remaining number, each with its own fee.
-- Emptying the Pocket only delays the payments: they are refused while the balance is short and accepted again once it is not.
+- Emptying the Account only delays the payments: they are refused while the balance is short and accepted again once it is not.
 
 **Moving a lane forward.** One operation cancels the rest of a schedule:
 
@@ -198,7 +200,7 @@ $$\text{id}_{\text{advance}} = \text{chain\_domain\_hash}(\texttt{"XCR.LANE.ADVA
 
 ### 8.2 Trade-only keys with an owner-set price band (`xcr_contracts::restricted_keys`)
 
-A trade-only key places orders on the order book for its owner. Bound the first way (`XCR.RESTRICTED_KEY.BIND.V3`) it may place any order: any token, any price, any size, any fee. Whoever holds such a key can empty the owner's Pocket without ever making a transfer, by selling the owner's tokens to themselves for 1 bit each, by buying a token they issued themselves at any price, or by attaching the whole balance as the fee. The second form binds the key together with limits the owner chooses:
+A trade-only key places orders on the order book for its owner. Bound the first way (`XCR.RESTRICTED_KEY.BIND.V3`) it may place any order: any token, any price, any size, any fee. Whoever holds such a key can empty the owner's Account without ever making a transfer, by selling the owner's tokens to themselves for 1 bit each, by buying a token they issued themselves at any price, or by attaching the whole balance as the fee. The second form binds the key together with limits the owner chooses:
 
 $$\text{id}_{\text{bind2}} = \text{chain\_domain\_hash}(\texttt{"XCR.RESTRICTED\_KEY.BIND.V4"}, \text{chain}, [\text{owner}, \text{scheme}, \text{key root}, \texttt{0x02}, \text{band}_{81}, \text{salt}_{16}])$$
 
@@ -214,12 +216,12 @@ Write $S$ for `min_sell_price_bits` and $B$ for `max_buy_price_bits`, both in bi
 
 - A unit sold at $S$ costs the owner $p - S$ when $p > S$. A unit bought at $B$ costs the owner $B - p$ when $p < B$. Since $B \le S$, at any one price at most one side loses.
 - Buying and then selling the same units can never take XCR out: the owner pays at most $B$ a unit and receives at least $S \ge B$.
-- **Why $B \le S$ is a rule and not advice.** With $B > S$ a thief buys $u$ units for the owner at $B$ from themselves and sells them back at $S$: the owner's tokens are unchanged and $u(B - S)$ bits have moved to the thief. Repeating it drains the Pocket: at most $\lfloor U/2 \rfloor (B - S)$ a day under a daily cap of $U$ units, and without limit under no cap.
+- **Why $B \le S$ is a rule and not advice.** With $B > S$ a thief buys $u$ units for the owner at $B$ from themselves and sells them back at $S$: the owner's tokens are unchanged and $u(B - S)$ bits have moved to the thief. Repeating it drains the Account: at most $\lfloor U/2 \rfloor (B - S)$ a day under a daily cap of $U$ units, and without limit under no cap.
 - So in one day the owner can lose at most
 
 $$U \cdot \max(p - S,\; B - p,\; 0) + F$$
 
-where $U$ is `max_units_per_day` and $F$ is `max_fee_bits_per_day`, and never more than the Pocket holds. Days are cut at 00:00 UTC, so up to $2U$ units can be placed within a few minutes around midnight.
+where $U$ is `max_units_per_day` and $F$ is `max_fee_bits_per_day`, and never more than the Account holds. Days are cut at 00:00 UTC, so up to $2U$ units can be placed within a few minutes around midnight.
 - **What the band does not do.** It does not know $p$. If the market leaves the band ($p$ well above $S$, or well below $B$), every unit the caps allow can be traded at the stale edge, by a thief or by anyone who fills the key's own honest orders. The caps are then the only limit; the owner must move the band or revoke the key. A thief can also tie up the owner's money in orders that never fill (up to $U$ units a day on the sell side, $U \cdot B$ bits a day on the buy side) until the owner cancels them, and spend $F$ a day in fees.
 
 **In the node.** `BindTradeKey` (request tag 196) binds a trade-only key with its band (`crates/xcr-request-handlers/src/restricted_keys.rs`). The node refuses a first-form bind for the trade-only role, and a trade-only key with no band on record can place no order. Otherwise the limits could be sidestepped with the owner's signature on an older, unlimited bind for the same key that was never sent.
@@ -276,15 +278,15 @@ where the change is a flag byte (1 = set, 0 = remove), the co-pilot key's scheme
 
 $$\text{id}_{\text{cc}} = \text{chain\_domain\_hash}(\texttt{"XCR.CANCELLABLE\_SEND.COPILOT\_CANCEL.V2"}, \text{chain}, [\text{send\_id}, \text{sender}, \text{co-pilot address}])$$
 
-and `check_copilot_cancel` accepts iff the presented key equals the send's `copilot_at_creation`; the signature is that key's over $\text{id}_{\text{cc}}$; the send is still pending; and the seal is dated before `cancel_until_unix` (the same deadline as for the sender). It returns the one Pocket the amount may be paid to, the sender's, and the id to record the cancel under. Like the sender's cancel it carries no fee.
+and `check_copilot_cancel` accepts iff the presented key equals the send's `copilot_at_creation`; the signature is that key's over $\text{id}_{\text{cc}}$; the send is still pending; and the seal is dated before `cancel_until_unix` (the same deadline as for the sender). It returns the one Account the amount may be paid to, the sender's, and the id to record the cancel under. Like the sender's cancel it carries no fee.
 
-**The co-pilot key is good for nothing else.** Its signature covers a digest under a domain no other operation hashes (`crates/xcr-contracts/tests/new_domains.rs` fails if a second use appears anywhere in the workspace), and that digest names the send, its sender and the co-pilot. It is not the sender's cancel id (`XCR.CANCELLABLE_SEND.CANCEL.V2`) for any send. Every other operation on the owner's Pocket requires a key that is the owner's own. The same key may of course be the co-pilot's ordinary account key for their own Pocket.
+**The co-pilot key is good for nothing else.** Its signature covers a digest under a domain no other operation hashes (`crates/xcr-contracts/tests/new_domains.rs` fails if a second use appears anywhere in the workspace), and that digest names the send, its sender and the co-pilot. It is not the sender's cancel id (`XCR.CANCELLABLE_SEND.CANCEL.V2`) for any send. Every other operation on the owner's Account requires a key that is the owner's own. The same key may of course be the co-pilot's ordinary account key for their own Account.
 
 **What a co-pilot can do against the owner's wishes** is cancel sends the owner meant. The owner can always pay without a cancel window, which no co-pilot can touch, and remove the co-pilot. A recipient is not worse off than today: a cancellable send was never theirs until its window ended.
 
 ### 8.5 Changing an account's key (`xcr_contracts::key_rotation`)
 
-**Status: built, dormant until a signalled upgrade; not available on any network until then.** Every node carries the rule below, the ledger record it writes and the requests that run it, and every handler asks the ledger who may act for an account. All of it is switched off by `ProtocolRules::key_rotation` (`KeyRotationRules::OFF` in every network's rule table), and a node refuses both requests with `xcr_request_handlers::key_rotation::NOT_ACTIVE` until a signalled upgrade ([UPGRADES.md](UPGRADES.md) §3) adds a rule-table entry that switches it on. Until then no account has a key record, so the ledger, its state root and every message are byte for byte what they were before the feature was built: `aux_commitment` is zero on every Pocket. [KEY_ROTATION_PLAN.md](KEY_ROTATION_PLAN.md) gives the switch, the inventory and the questions still open.
+**Status: built, dormant until a signalled upgrade; not available on any network until then.** Every node carries the rule below, the ledger record it writes and the requests that run it, and every handler asks the ledger who may act for an account. All of it is switched off by `ProtocolRules::key_rotation` (`KeyRotationRules::OFF` in every network's rule table), and a node refuses both requests with `xcr_request_handlers::key_rotation::NOT_ACTIVE` until a signalled upgrade ([UPGRADES.md](UPGRADES.md) §3) adds a rule-table entry that switches it on. Until then no account has a key record, so the ledger, its state root and every message are byte for byte what they were before the feature was built: `aux_commitment` is zero on every Account. [KEY_ROTATION_PLAN.md](KEY_ROTATION_PLAN.md) gives the switch, the inventory and the questions still open.
 
 An address is the hash of the key the account was opened with (`XCR.ACCOUNT.ADDR.V1`). A rotation keeps the address and changes the key, so "this key hashes to this address" stops being the test of who may act. Under the rule the ledger keeps, for an account that has rotated or registered an escape root,
 
@@ -312,17 +314,17 @@ The rotation takes effect in the seal that runs it; `effective_epoch` only bound
 
 **Escape root.** `escape_root_register_digest` is $\text{chain\_domain\_hash}(\texttt{"XCR.ACCOUNT.ESCAPE\_ROOT\_REGISTER.V2"}, \text{chain}, [\text{account}, \text{scheme}, \text{root}_{\text{active}}, \text{escape root}, \text{LE}_{64}(\text{fee})])$, signed by the active key. A registration that also opts the account into escape-signed changes only signs the same fields under $\texttt{"XCR.ACCOUNT.ESCAPE\_ROOT\_REGISTER\_ESCAPE\_ONLY.V1"}$ (`escape_root_register_digest_for`), so the opt-in cannot be added to or stripped from a signature. `check_escape_root_registration` accepts it once per account: the root is never replaced. An account that registers a root before it has ever rotated gets a record with generation 0.
 
-**The record in the ledger.** The ledger keeps `key_records: Address → KeyRecord`, written by one write-ahead-log record, `SetKeyRecord { tx_id, address, record, fee_burned, pocket_updates }` (tag 57). Applying it stores the record, sets the Pocket's key to `active_pubkey`, drops a published key bundle that is not the new key's (the new key publishes its own on its first payment), and rewrites `owner_pubkey` on the account's handles. The record goes everywhere the Pocket goes: catch-up sync carries it, and archiving keeps it, so a revived Pocket answers to the record's key and never to its first key again.
+**The record in the ledger.** The ledger keeps `key_records: Address → KeyRecord`, written by one write-ahead-log record, `SetKeyRecord { tx_id, address, record, fee_burned, account_updates }` (tag 57). Applying it stores the record, sets the Account's key to `active_pubkey`, drops a published key bundle that is not the new key's (the new key publishes its own on its first payment), and rewrites `owner_pubkey` on the account's handles. The record goes everywhere the Account goes: catch-up sync carries it, and archiving keeps it, so a revived Account answers to the record's key and never to its first key again.
 
-**The commitment.** A Pocket's reserved slot commits to its key record:
+**The commitment.** An Account's reserved slot commits to its key record:
 
 $$\text{aux\_commitment} = \begin{cases} 0^{32} & \text{no record} \\ \text{domain\_hash}(\texttt{"XCR.ACCOUNT.KEY\_RECORD.V1"}, [\text{account}, \text{LE}_{32}(\text{generation}), \text{scheme}, \text{root}_{\text{active}}, \text{escape}, \text{flag}]) & \text{a record} \end{cases}$$
 
-where escape is the byte $0$ and 32 zero bytes for no root, or the byte $1$ and the root, and flag is one byte, $1$ for escape-signed only (`key_record_commitment`). The Pocket leaf (`XCR.STATE.POCKET_LEAF.V4`) already commits to the slot, so two nodes that disagree on who may spend for an account disagree on the state root. Catch-up sync checks each Pocket against the synced records with `authorised_spend_key` and this commitment.
+where escape is the byte $0$ and 32 zero bytes for no root, or the byte $1$ and the root, and flag is one byte, $1$ for escape-signed only (`key_record_commitment`). The Account leaf (`XCR.STATE.POCKET_LEAF.V4`) already commits to the slot, so two nodes that disagree on who may spend for an account disagree on the state root. Catch-up sync checks each Account against the synced records with `authorised_spend_key` and this commitment.
 
-**The requests.** `RotateAccountKey` (RPC tag 213) carries a certificate; `RegisterEscapeKey` (214) a registration; `GetKeyRecord` (215) asks for a record, answered by `KeyRecordInfo` (126). The two changes run in the seal of their epoch (the epoch of item 5). Each charges the base fee from the Pocket and writes one `SetKeyRecord`; a key change also counts as a sign of life for the account's inheritance plan. Both are refused for an account whose key is a multisig policy (`HybridMultisig`) and for an account with no live Pocket (an archived one is revived first). A key change is a record that spends from the Pocket (`spenders_of`), so the seal reserves the Pocket ([CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.2.2): no payment signed by the old key is voted on across it, votes already locked on old-key payments are dropped, and the payment path takes the sender's key from the record (`SenderKey::of`).
+**The requests.** `RotateAccountKey` (RPC tag 213) carries a certificate; `RegisterEscapeKey` (214) a registration; `GetKeyRecord` (215) asks for a record, answered by `KeyRecordInfo` (126). The two changes run in the seal of their epoch (the epoch of item 5). Each charges the base fee from the Account and writes one `SetKeyRecord`; a key change also counts as a sign of life for the account's inheritance plan. Both are refused for an account whose key is a multisig policy (`HybridMultisig`) and for an account with no live Account (an archived one is revived first). A key change is a record that spends from the Account (`debited_accounts_of`), so the seal reserves the Account ([CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.2.2): no payment signed by the old key is voted on across it, votes already locked on old-key payments are dropped, and the payment path takes the sender's key from the record (`SenderKey::of`).
 
-**Who may act.** Every handler decides who may act for an account with `may_act(ledger, account, key)` (`authorised_spend_key` with the ledger's record) or the ledger-aware `_in` form of each signature helper. The stateless forms stay for wallets and say "valid if the account has not rotated its key". The only places that still match a key by its hash are opening an account (an address is born from its first key), delegated keys (limited, restricted and trade keys, co-pilots) and node identities; a test lists them with their reasons and fails on any other (`key_rotation_inventory_tests.rs` in `xcr-headless-node`).
+**Who may act.** Every handler decides who may act for an account with `may_act(ledger, account, key)` (`authorised_spend_key` with the ledger's record) or the ledger-aware `_in` form of each signature helper. The stateless forms stay for wallets and say "valid if the account has not rotated its key". The only places that still match a key by its hash are opening an account (an address is born from its first key), delegated keys (limited, restricted and trade keys, co-pilots) and node identities; a test lists them with their reasons and fails on any other (`key_rotation_inventory_tests.rs` in `xcr-node`).
 
 **What is not supported.** Rotations take effect in the seal that runs them; there is no scheduled rotation. The escape root is set once. Multisig accounts cannot rotate.
 
@@ -358,9 +360,9 @@ A reading above the ceiling does not raise the ceiling. **Cancelling**: the draw
 
 **Never a plain cheque, nor the reverse.** The two ids are hashed under different domains over a different number of parts, so the drawer's signature on one kind never verifies for the other, whatever the fields. The cash and cancel digests have their own domains too, so a payee's or drawer's signature for one kind is worthless for the other. Each of the four domains above, and `XCR.CHECK.METER_KEY.V1` (which derives the meter key from the device's secret), is hashed in exactly one place (`crates/xcr-contracts/tests/new_domains.rs`).
 
-**In the node.** `CashOrCancelMeteredCheck` (request tag 205) decodes the cheque, runs the rule at the seal's time, and then does what the plain cheque's handler does: the drawer pays the amount and the network's minimum fee on top, a cancel costs the drawer the minimum fee (as a plain cheque's cancel does), and one `SettleCheck` record (WAL tag unchanged) applies the balances and puts $\text{id}_{\text{m}}$ among the spent ids, so a cheque is cashed or cancelled once. On the wire the reading travels as its total and signature; the node reads them as a reading for the cheque being cashed, so one signed for another cheque fails step 6. Two things differ from the plain cheque's handler. A payee with no Pocket is refused (the plain handler opens one in the same record), so a cash is always one record whose first entry debits the drawer, the Pocket its seal reserved (`CONSENSUS_PONC.md` §4.2.2). And where `hybrid_accounts_only` holds, the meter key must be a quantum-safe key.
+**In the node.** `CashOrCancelMeteredCheck` (request tag 205) decodes the cheque, runs the rule at the seal's time, and then does what the plain cheque's handler does: the drawer pays the amount and the network's minimum fee on top, a cancel costs the drawer the minimum fee (as a plain cheque's cancel does), and one `SettleCheck` record (WAL tag unchanged) applies the balances and puts $\text{id}_{\text{m}}$ among the spent ids, so a cheque is cashed or cancelled once. On the wire the reading travels as its total and signature; the node reads them as a reading for the cheque being cashed, so one signed for another cheque fails step 6. Two things differ from the plain cheque's handler. A payee with no Account is refused (the plain handler opens one in the same record), so a cash is always one record whose first entry debits the drawer, the Account its seal reserved (`CONSENSUS_PONC.md` §4.2.2). And where `hybrid_accounts_only` holds, the meter key must be a quantum-safe key.
 
-**What it does not do.** Nothing is locked. If the drawer's Pocket does not hold the amount and the fee when the cash runs, the cash is refused and the cheque stays uncashed; if the drawer cancelled first, it is dead. The payee decides how much service to give against that risk. The payer's device must be present to sign readings: if it stops, the payee can cash the last total it holds and no more. The rule does not know which reading is the latest: a payee may cash against an older, lower reading, which only costs the payee. A cheque is cashed once, so a payee who cashes early cannot come back with a later reading. A drawer who gives the meter key's secret to the payee, or names the payee's own key as the meter (the wallet refuses to write that), has written a plain cheque.
+**What it does not do.** Nothing is locked. If the drawer's Account does not hold the amount and the fee when the cash runs, the cash is refused and the cheque stays uncashed; if the drawer cancelled first, it is dead. The payee decides how much service to give against that risk. The payer's device must be present to sign readings: if it stops, the payee can cash the last total it holds and no more. The rule does not know which reading is the latest: a payee may cash against an older, lower reading, which only costs the payee. A cheque is cashed once, so a payee who cashes early cannot come back with a later reading. A drawer who gives the meter key's secret to the payee, or names the payee's own key as the meter (the wallet refuses to write that), has written a plain cheque.
 
 ### 8.7 Milestone pledges with a backer veto (`xcr_contracts::milestone_pledges`)
 
@@ -375,7 +377,7 @@ A plain group pledge (`XCR.GROUP_PLEDGE.CREATE.V3`) pays its whole pot to the be
 
 The pledge's id is the digest its creator signs, which binds the whole schedule:
 
-$$\text{id} = \text{chain\_domain\_hash}(\texttt{"XCR.GROUP\_PLEDGE.MILESTONE\_CREATE.V2"}, \text{chain}, [\text{creator}, \text{beneficiary}, \text{LE}_{32}(|\text{title}|), \text{title}, \text{LE}_{64}(\text{goal}), \text{LE}_{64}(\text{deadline}), \text{schedule}, \text{salt}_{16}])$$
+$$\text{id} = \text{chain\_domain\_hash}(\texttt{"XCR.GROUP\_PLEDGE.MILESTONE\_CREATE.V3"}, \text{chain}, [\text{creator}, \text{beneficiary}, \text{LE}_{32}(|\text{title}|), \text{title}, \text{LE}_{64}(\text{goal}), \text{LE}_{64}(\text{deadline}), \text{schedule}, \text{LE}_{64}(\text{fee}), \text{salt}_{16}])$$
 
 where $\text{schedule}$ is one byte $n$ followed by $\text{LE}_{16}(s_i) \,\|\, \text{LE}_{64}(u_i)$ for each tranche.
 
@@ -399,7 +401,7 @@ $$r_j = \left\lfloor \frac{U \cdot p_{b_j}}{P} \right\rfloor, \qquad k = U - \su
 
 that is, the $k$ leftover bits go one each to the $k$ lowest addresses. $\sum_j \text{refund}(b_j) = U$ exactly, and no backer gets more than they pledged.
 
-**In the node.** `CreateMilestonePledge` (request tag 206) is free and requires the beneficiary to hold a Pocket and the deadline to be after the seal's time and at most 365 days after it (`validate_deadline`). `VetoGroupPledge` (tag 207) costs the backer at least the minimum fee. Create, join and veto are contract operations; each is one `UpsertMilestonePledge` record (WAL tag 53) carrying the whole pledge, and the only Pocket it lowers is the one that pays (`CONSENSUS_PONC.md` §4.2.2). A veto that passes stores the refunds as **owed** and pays nobody in that record.
+**In the node.** `CreateMilestonePledge` (request tag 206) costs at least the minimum fee (`fee >= min_fee`, §8.10) and requires the beneficiary to hold an Account and the deadline to be after the seal's time and at most 365 days after it (`validate_deadline`). `VetoGroupPledge` (tag 207) costs the backer at least the minimum fee. Create, join and veto are contract operations; each is one `UpsertMilestonePledge` record (WAL tag 53) carrying the whole pledge, and the only Account it lowers is the one that pays (`CONSENSUS_PONC.md` §4.2.2). A veto that passes stores the refunds as **owed** and pays nobody in that record.
 
 Money leaves a milestone pledge only in seal-time settlement, which every node runs after a seal's operations at the seal's time $t$ and which only credits:
 
@@ -407,27 +409,27 @@ Money leaves a milestone pledge only in seal-time settlement, which every node r
 - a funded pledge's due, unreleased tranches are paid to the beneficiary in one credit; after tranche $n$ the pledge is completed;
 - every owed refund is paid to its backer.
 
-A credit to an address that holds no Pocket at that seal (it may have been archived), or that would overflow one, is not made: the tranche stays unreleased, or that refund stays owed, and the next seal tries again. One backer without a Pocket does not delay the others.
+A credit to an address that holds no Account at that seal (it may have been archived), or that would overflow one, is not made: the tranche stays unreleased, or that refund stays owed, and the next seal tries again. One backer without an Account does not delay the others.
 
 **Supply check.** The pledge holds, and the ledger counts as locked: while open, everything pledged; while funded, $P - \sum_{i \le R} a_i$; after a refund or a veto, the sum of the refunds still owed. Its leaf (`XCR.STATE.MILESTONE_PLEDGE.V1` over the stored layout) is in the state root for as long as it is open, funded or owes a refund. A pledge that has ended and owes nothing has no leaf and is cleared away 30 days after the seal at which it ended; its id and every accepted join, veto and withdrawal stay among the spent ids.
 
 **What it does not do.** A veto cannot take back a tranche already released. Weight is money pledged, so whoever pledges more than half of the pot decides alone, and nothing stops the beneficiary or the creator from being that backer. The network does not know whether a milestone was met: a tranche is released at its time unless the backers have stopped it.
 
-### 8.8 Pockets: who opens one, and what it may spend
+### 8.8 Accounts: who opens one, and what it may spend
 
-**Opening.** A Pocket at address $a$ with key $K$ ($\text{addr}(K) = a$) is opened by `RegisterPocket` (request tag 2) only with $K$'s signature over
+**Opening.** An Account at address $a$ with key $K$ ($\text{addr}(K) = a$) is opened by `RegisterAccount` (request tag 2) only with $K$'s signature over
 
 $$\text{id}_{\text{open}} = \text{chain\_domain\_hash}(\texttt{"XCR.POCKET.REGISTER.V1"}, \text{chain}, [a, \text{LE}_{64}(\text{daily\_limit}), \text{LE}_{64}(\text{grant})])$$
 
-(`xcr_contracts::pocket_registration`). The grant is clamped by the network (zero on Mainnet). Registering a Pocket that exists changes nothing. A Pocket opened while its owner claims money into it (a stealth output, a held payment, a drop, a cheque; each signed by the new owner) gets $\text{daily\_limit} = $ `DEFAULT_POCKET_DAILY_LIMIT` $= 250 \cdot 10^6$ bits, as does a miner's reward Pocket opened by a seal. A cheque cashed to a payee with no Pocket is one `SettleCheck` record (WAL tag 8) that debits the drawer and carries the payee's new Pocket holding the amount.
+(`xcr_contracts::account_registration`). The grant is clamped by the network (zero on Mainnet). Registering an Account that exists changes nothing. An Account opened while its owner claims money into it (a stealth output, a held payment, a drop, a cheque; each signed by the new owner) gets $\text{daily\_limit} = $ `DEFAULT_ACCOUNT_DAILY_LIMIT` $= 250 \cdot 10^6$ bits, as does a miner's reward Account opened by a seal. A cheque cashed to a payee with no Account is one `SettleCheck` record (WAL tag 8) that debits the drawer and carries the payee's new Account holding the amount.
 
-**Free transfers.** A `FreeDailyTransfer` of $x$ from a Pocket of balance $b$ is accepted only if $b - x \ge 10^6$ bits (`FREE_TRANSFER_MIN_BALANCE_BITS`), at most three a day.
+**Free transfers.** A `FreeDailyTransfer` of $x$ from an Account of balance $b$ is accepted only if $b - x \ge 10^6$ bits (`FREE_TRANSFER_MIN_BALANCE_BITS`), at most three a day.
 
-**Daily limits for contract spends** (`xcr_storage::pocket_spending`). A node writes `OpenSeal` $(E, t)$ (WAL tag 54) before the operations of the seal of epoch $E$ dated $t$; the seal's day is $d = \lfloor t / 86{,}400 \rfloor$. For every contract record and every Pocket $p$ whose balance it lowers from $b$ to $b' < b$, except a Pocket lowered by an `UpsertVaultState` of its own owner's vault, let $x = b - b'$. With $(s, d_p, L)$ the Pocket's daily spend, current day and daily limit: if $d > d_p$ then $s \leftarrow 0$, $d_p \leftarrow d$; the record is refused if $s + x > L$; otherwise $s \leftarrow s + x$. The same rule, applied when the record is read back from the log, gives the same $(s, d_p)$.
+**Daily limits for contract spends** (`xcr_state::account_spending`). A node writes `OpenSeal` $(E, t)$ (WAL tag 54) before the operations of the seal of epoch $E$ dated $t$; the seal's day is $d = \lfloor t / 86{,}400 \rfloor$. For every contract record and every Account $p$ whose balance it lowers from $b$ to $b' < b$, except an Account lowered by an `UpsertVaultState` of its own owner's vault, let $x = b - b'$. With $(s, d_p, L)$ the Account's daily spend, current day and daily limit: if $d > d_p$ then $s \leftarrow 0$, $d_p \leftarrow d$; the record is refused if $s + x > L$; otherwise $s \leftarrow s + x$. The same rule, applied when the record is read back from the log, gives the same $(s, d_p)$.
 
 **Liveness.** A contract spend from $p$ records owner activity at $E$; a payment (`RecordFastFinality`, which carries its certified epoch $e$) at $e$. Activity at $a$ sets $\text{last\_active} \leftarrow \max(\text{last\_active}, a)$ and cancels a claim started at $s$ iff $\text{last\_active} + \text{inactivity\_epochs} > s$.
 
-### 8.9 Drops: a claim is signed, not a revealed secret (`xcr_contracts::held_payments_and_drops`)
+### 8.9 Drops: a claim is signed, not a revealed secret (`xcr_contracts::drops`)
 
 A drop link `xcrdrop1_` carries $(\text{id}, \sigma)$ with a 32-byte secret $\sigma$. The secret derives the claim keypair $K_\sigma = \text{Keypair::from\_seed}(\text{hybrid}, \text{domain\_hash}(\texttt{"XCR.DROP.CLAIM\_KEY.V1"}, [\sigma]))$, and `CreateDrop` (request tag 61) commits to $r = \text{addr}(K_\sigma)$ (`claim_key_root`) inside
 
@@ -437,10 +439,10 @@ signed by the creator; $\text{expiry}$ must be later than the seal's time. `Clai
 
 ### 8.10 Creating a group pledge (`xcr_contracts::group_pledges`)
 
-Creating a plain pledge (`CreateGroupPledge`, request tag 31) or a milestone pledge (`CreateMilestonePledge`, tag 206) costs the creator a signed `fee` of at least the network minimum: the create digests (`XCR.GROUP_PLEDGE.CREATE.V3`, `XCR.GROUP_PLEDGE.MILESTONE_CREATE.V3`) carry $\text{LE}_{64}(\text{fee})$ before the salt, and the one record that stores the pledge takes the fee from the creator's Pocket. A plain pledge created at seal time $t$ needs $t < \text{deadline} \le t + 31{,}536{,}000$ (`MAX_GROUP_PLEDGE_SPAN_SECS`, 365 days), as a milestone pledge already did. The total pledged, $\sum a_i$, is computed with checked addition (`group_pledge_total`); a join that would overflow it is refused, and so is a payout or refund that would overflow a Pocket.
+Creating a plain pledge (`CreateGroupPledge`, request tag 31) or a milestone pledge (`CreateMilestonePledge`, tag 206) costs the creator a signed `fee` of at least the network minimum: the create digests (`XCR.GROUP_PLEDGE.CREATE.V3`, `XCR.GROUP_PLEDGE.MILESTONE_CREATE.V3`) carry $\text{LE}_{64}(\text{fee})$ before the salt, and the one record that stores the pledge takes the fee from the creator's Account. A plain pledge created at seal time $t$ needs $t < \text{deadline} \le t + 31{,}536{,}000$ (`MAX_GROUP_PLEDGE_SPAN_SECS`, 365 days), as a milestone pledge already did. The total pledged, $\sum a_i$, is computed with checked addition (`group_pledge_total`); a join that would overflow it is refused, and so is a payout or refund that would overflow an Account.
 
 `ListMilestonePledges` (request tag 75) answers `MilestonePledgeList` (response tag 125): every milestone pledge the node holds in which the address is the creator (relation bit 1), the beneficiary (bit 2) or a backer (bit 4), as `(id, title, status, relation)`, open pledges first, then funded, then ended ones, at most 64 with `truncated` set if more were left out. It reads the state and changes nothing; `xcr-cli milestone-pledge-list` prints it.
 
 ### 8.11 A cheque's fate on chain (`xcr_contracts::checks`)
 
-Cashing or cancelling a plain or metered cheque puts its id among the spent ids. A cancel, which costs the drawer the network's minimum fee, also records $\text{domain\_hash}(\texttt{"XCR.CHECK.CANCELLED.V1"}, [\text{id}])$ (`check_cancelled_marker`) in the same operation, so the state tells the two apart: `GetCheckStatus` (request tag 73) answers `CheckStatus` (response tag 123) with 0 when the id is not spent, 2 when the marker is, and 1 otherwise (`check_status`).
+Cashing or cancelling a plain or metered cheque puts its id among the spent ids. A cancel, which costs the drawer the network's minimum fee, also records $\text{domain\_hash}(\texttt{"XCR.CHECK.CANCELLED.V1"}, [\text{id}])$ (`cheque_cancelled_marker`) in the same operation, so the state tells the two apart: `GetCheckStatus` (request tag 73) answers `CheckStatus` (response tag 123) with 0 when the id is not spent, 2 when the marker is, and 1 otherwise (`cheque_status`).

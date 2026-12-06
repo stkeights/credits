@@ -52,17 +52,17 @@ use xcr_zk::BulletproofRange64;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 
-/// Queries the live `Pocket` balance and `nonce` for `wallet_path` from `node_addr`.
+/// Queries the live `Account` balance and `nonce` for `wallet_path` from `node_addr`.
 pub fn cli_get_balance(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
 ) -> io::Result<(Address, NodeRpcResponse)> {
     let master = load_wallet_seed(wallet_path)?;
-    let kp = xcr_sdk::pocket_keypair(&master);
+    let kp = xcr_sdk::account_keypair(&master);
     let address = kp.address();
     let resp = rpc_call(
         node_addr,
-        &NodeRpcRequest::GetPocket { address },
+        &NodeRpcRequest::GetAccount { address },
         DEFAULT_RPC_TIMEOUT,
     )?;
     Ok((address, resp))
@@ -85,7 +85,7 @@ pub fn cli_send_bulletproof_payment(
 /// `@handle` lookup against `node_addr`.
 ///
 /// Unrecognised text is an error (`InvalidInput`); it is never hashed into an address. Public
-/// `address:…` / raw-hex pockets are paid with `pay-free` ([`cli_free_transfer_with_seed`]).
+/// `address:…` / raw-hex accounts are paid with `pay-free` ([`cli_free_transfer_with_seed`]).
 pub fn resolve_recipient_destination(
     wallet_path: Option<&Path>,
     recipient_str: &str,
@@ -98,18 +98,26 @@ pub fn resolve_recipient_destination(
 }
 
 /// Asks a node for an on-chain `@handle`'s stealth address, or for the published address a
-/// short code (`xcrsid1_`) names. The caller checks a short code's result against its hash.
+/// short code (`xcrsid1_`) names. Both short codes and `@handle` replies are validated before
+/// returning `HandleLookup::Found`.
 pub fn lookup_onchain_handle(name: &str, node_addr: SocketAddr) -> io::Result<HandleLookup> {
     if let Some(id) = xcr_crypto::parse_stealth_short_code(name) {
         return lookup_stealth_short_code(id, node_addr);
     }
-    match rpc_call(
+    let canon = xcr_sdk::normalize_xcr_handle(name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid @handle `{}`", name.trim()),
+        )
+    })?;
+    let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::ResolveHandle {
             name: name.to_owned(),
         },
         DEFAULT_RPC_TIMEOUT,
-    )? {
+    )?;
+    match crate::names::validate_handle_resolution_response(&canon, resp)? {
         NodeRpcResponse::HandleResolution {
             found: true,
             stealth_uri,
@@ -121,7 +129,8 @@ pub fn lookup_onchain_handle(name: &str, node_addr: SocketAddr) -> io::Result<Ha
 }
 
 /// Fetches a published stealth address by id. On a miss the node asks its peers, so this waits
-/// briefly and asks once more before reporting it missing.
+/// briefly and asks once more before reporting it missing. Rejects any node reply whose
+/// `StealthMetaAddress::id()` does not match the requested short-code hash `id`.
 pub(crate) fn lookup_stealth_short_code(
     id: Hash32,
     node_addr: SocketAddr,
@@ -134,8 +143,20 @@ pub(crate) fn lookup_stealth_short_code(
             node_addr,
             &NodeRpcRequest::LookupStealthAddress { id },
             DEFAULT_RPC_TIMEOUT,
-        )? && let Some(meta) = StealthMetaAddress::from_bytes(&meta_bytes)
+        )? && !meta_bytes.is_empty()
         {
+            let meta = StealthMetaAddress::from_bytes(&meta_bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RPC returned malformed stealth meta-address bytes for short code",
+                )
+            })?;
+            if meta.id() != id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SECURITY ALERT: RPC returned stealth address failing short-code hash check",
+                ));
+            }
             return Ok(HandleLookup::Found {
                 stealth_uri: meta.to_uri(),
             });
@@ -206,14 +227,14 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
 ) -> io::Result<NodeRpcResponse> {
     // Protocol traffic is not a payment anyone was made to send: no silent SOS about it.
     let _quiet = (!guard).then(crate::silent_sos::quiet);
-    let mut kp = xcr_sdk::pocket_keypair(master);
+    let mut kp = xcr_sdk::account_keypair(master);
     let from = kp.address();
 
-    let NodeRpcResponse::PocketInfo {
+    let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
     } = rpc_call(
         node_addr,
-        &NodeRpcRequest::GetPocket { address: from },
+        &NodeRpcRequest::GetAccount { address: from },
         DEFAULT_RPC_TIMEOUT,
     )?
     else {
@@ -251,7 +272,7 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
         &[master, &nonce.to_le_bytes(), recipient_tag],
     )
     .0;
-    let (stealth_out, _kdf, memo_key) =
+    let (stealth_out, _stealth_tweak, memo_key) =
         derive_stealth_output_with_memo_key(&target_meta, &eph_seed).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -259,7 +280,7 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
             )
         })?;
 
-    // Blinding and proof seed come from the per-output memo key, never from `kdf`, which the
+    // Blinding and proof seed come from the per-output memo key, never from `stealth_tweak`, which the
     // recipient publishes when claiming (XCR-07).
     let gamma = Scalar::hash_from_parts("XCR.CLI.BP_GAMMA.V2", &[&memo_key, &nonce.to_le_bytes()]);
     let bp_seed = domain_hash("XCR.CLI.BP_SEED.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
@@ -327,8 +348,8 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
 }
 
 /// Resolves a full `Address`: `address:…` text, raw 64-hex, or (legacy short hex) via
-/// `InspectQuery` RPC when the string is an unambiguous hex prefix of a registered pocket.
-pub fn cli_resolve_pocket_address(addr_str: &str, node_addr: SocketAddr) -> io::Result<Address> {
+/// `InspectQuery` RPC when the string is an unambiguous hex prefix of a registered account.
+pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io::Result<Address> {
     let trimmed = addr_str.trim();
     if xcr_crypto::is_node_address_text(trimmed) {
         return Err(io::Error::new(
@@ -347,21 +368,17 @@ pub fn cli_resolve_pocket_address(addr_str: &str, node_addr: SocketAddr) -> io::
                 format!("invalid @handle `{trimmed}`"),
             )
         })?;
-        return match rpc_call(
+        let resp = rpc_call(
             node_addr,
             &NodeRpcRequest::ResolveHandle {
                 name: trimmed.to_owned(),
             },
             DEFAULT_RPC_TIMEOUT,
-        )? {
+        )?;
+        return match crate::names::validate_handle_resolution_response(&canon, resp)? {
             NodeRpcResponse::HandleResolution {
-                found: true,
-                normalized_name,
-                owner,
-                ..
-            } if normalized_name.eq_ignore_ascii_case(&canon) && owner != Address([0u8; 32]) => {
-                Ok(owner)
-            }
+                found: true, owner, ..
+            } => Ok(owner),
             NodeRpcResponse::HandleResolution { .. } => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("handle `{trimmed}` is not registered"),
@@ -402,3 +419,15 @@ pub fn cli_resolve_pocket_address(addr_str: &str, node_addr: SocketAddr) -> io::
         format!("could not resolve registered Pocket address `{trimmed}`"),
     ))
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `cli_resolve_account_address` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn cli_resolve_pocket_address(addr_str: &str, node_addr: SocketAddr) -> io::Result<Address> {
+    cli_resolve_account_address(addr_str, node_addr)
+}
+// xcr-rename: keep-end

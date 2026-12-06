@@ -53,11 +53,8 @@ pub mod wallet_peers;
 mod release_probe;
 
 pub use release_probe::release_probe;
-// The hostile-input kit lives with the message formats in xcr-net-protocol; its tests and these share it.
 #[cfg(test)]
-#[path = "../../../../xcr-immutable/crates/messages/xcr-net-protocol/src/wire_test_kit.rs"]
-#[allow(dead_code)] // xcr-net-link uses part of the kit; xcr-net-protocol uses the rest.
-mod wire_test_kit;
+use xcr_net_protocol::wire_test_kit;
 
 pub use xcr_net_protocol::{
     ChannelTag, RelayReceipt, WIRE_MAGIC, WIRE_VERSION, WireFrame, p2p, rpc_family_guardian,
@@ -100,14 +97,14 @@ pub use rpc::{
     POOL_SPEND_UNKNOWN, POOL_SPEND_VOTING,
 };
 pub use rpc_family_guardian::{
-    FamilyPocketWire, GuardianKeyWire, GuardianRegistrationWire, LimitedKeyAdjustWire,
-    LimitedKeySpendWire, MAX_FAMILY_POCKET_SPENDS,
+    FamilyAccountWire, GuardianKeyWire, GuardianRegistrationWire, LimitedKeyAdjustWire,
+    LimitedKeySpendWire, MAX_FAMILY_ACCOUNT_SPENDS,
 };
 pub use rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
 pub use rpc_legacy::{
-    FinalizedLegacyEntryWire, HeartbeatPingWire, LegacyCancelClaimWire, LegacyOwnerStatusWire,
-    LegacySetPolicyWire, LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE,
-    MAX_FINALIZED_LEGACY_PAGE_BYTES,
+    FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
+    LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, MAX_FINALIZED_LEGACY_PAGE_BYTES,
+    ProofOfLifeWire,
 };
 pub use rpc_node_update::{
     MAX_RELEASE_CHUNK_WIRE_BYTES, MAX_RELEASE_MANIFEST_WIRE_BYTES, MAX_RELEASE_MERKLE_PROOF_LEN,
@@ -123,9 +120,19 @@ pub use serverless_bootstrap::{
     MainlineDhtNode, MainlineDhtNode6, PUBLIC_MAINLINE_DHT_ROUTERS, SECONDS_PER_UTC_DAY,
     active_rendezvous_info_hashes, decode_krpc_peers_and_nodes, discover_via_public_mainline_dht,
     encode_announce_peer, encode_find_node, encode_get_peers, encode_get_peers_response,
-    encode_get_peers_response_v6, query_mainline_dht_endpoints, rendezvous_info_hash,
+    encode_get_peers_response_v6, is_lan_or_loopback_ip, query_mainline_dht_endpoints,
+    rendezvous_info_hash,
 };
 pub use transport::{
     QUIC_UDP_MAGIC, QuicPacket, UdpQuicEndpoint, canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{PeerBook, PeerSource, find_nearby_nodes};
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(deprecated)]
+pub use rpc_family_guardian::FamilyPocketWire;
+#[allow(deprecated)]
+pub use rpc_family_guardian::MAX_FAMILY_POCKET_SPENDS;
+#[allow(deprecated)]
+pub use rpc_legacy::HeartbeatPingWire;
+// xcr-rename: keep-end

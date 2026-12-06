@@ -75,7 +75,7 @@ use xcr_sdk::{PaymentRequestUri, Recipient, hex_decode, parse_recipient};
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
 use xcr_zk::BulletproofRange64;
 
-use crate::{cli_free_transfer_with_seed, cli_resolve_pocket_address, lookup_onchain_handle};
+use crate::{cli_free_transfer_with_seed, cli_resolve_account_address, lookup_onchain_handle};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);

@@ -8,14 +8,14 @@ repository.workspace = true
 description = "The node's ledger: accounts, contracts, pools, vaults, and the other requests a seal applies."
 
 [dependencies]
-xcr-types = { path = "../../../xcr-immutable/crates/money/xcr-types" }
-xcr-consensus = { path = "../../../xcr-immutable/crates/consensus/xcr-consensus" }
-xcr-crypto = { path = "../../../xcr-immutable/crates/crypto/xcr-crypto" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-net-link = { path = "../xcr-net-link" }
 xcr-storage = { path = "../xcr-storage" }
-xcr-contracts = { path = "../../../xcr-immutable/crates/contracts/xcr-contracts" }
-xcr-request-handlers = { path = "../../../xcr-immutable/crates/contracts/xcr-request-handlers" }
-xcr-stark = { path = "../../../xcr-immutable/crates/proofs/xcr-stark" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-request-handlers = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }

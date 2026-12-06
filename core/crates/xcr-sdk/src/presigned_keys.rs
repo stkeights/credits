@@ -35,7 +35,7 @@
 //!
 //! 1. **`PresignedTransfer` (`xcrpresigned1_`):** signed offline (for example by QR on an
 //!    air-gapped machine) on its own payment lane `(sender, lane_id, lane_seq)`, so it stays valid
-//!    for days or weeks while the Pocket keeps spending on other lanes.
+//!    for days or weeks while the Account keeps spending on other lanes.
 //!    **`PresignedTransferV2` (`xcrpresigned2_`)** also carries a time before which no node
 //!    accepts it, and [`presign_subscription_schedule`] signs a run of them as a subscription.
 //! 2. **Pay buttons (`checkout::PayButton`):** JSON served at `GET /api/pay-button` that a website can
@@ -51,7 +51,7 @@ use crate::lanes::{
 };
 
 /// Compact `84-byte` presigned offline unsigned transfer (`xcrpresigned1_<168-hex>`) immune to sequential
-/// `PocketState::nonce` drift!
+/// `AccountState::nonce` drift!
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresignedTransfer {
     pub sender: Address,
@@ -113,13 +113,13 @@ impl PresignedTransfer {
         chain: &ChainDomain,
         master_seed: &[u8; 32],
     ) -> Result<(PublicKey, Vec<u8>), &'static str> {
-        let mut kp = crate::wallet_keys::pocket_keypair(master_seed);
+        let mut kp = crate::wallet_keys::account_keypair(master_seed);
         if kp.address() != self.sender {
             return Err("offline wallet seed does not match PresignedTransfer sender");
         }
-        let sig65 =
+        let signature_bytes =
             crate::wallet_keys::sign_self_contained(&mut kp, self.signing_digest(chain).as_bytes());
-        Ok((kp.public_key(), sig65))
+        Ok((kp.public_key(), signature_bytes))
     }
 
     /// The signed transfer as one piece of text to carry back to an online device:
@@ -365,7 +365,7 @@ impl SubscriptionSchedule {
         self.payments.last()?.transfer.lane_seq.checked_add(1)
     }
 
-    /// Everything the schedule can ever take from the Pocket, fees included.
+    /// Everything the schedule can ever take from the Account, fees included.
     pub fn total_with_fees(&self) -> Option<Amount> {
         self.payments.iter().try_fold(Amount::ZERO, |sum, p| {
             sum.checked_add(p.transfer.amount)?
@@ -411,7 +411,7 @@ pub fn presign_subscription_schedule(
     if terms.lane_id == 0 || terms.lane_id > MAX_LANE_ID {
         return Err("lane_id must be 1..=10000");
     }
-    let sender = crate::wallet_keys::pocket_keypair(master_seed).address();
+    let sender = crate::wallet_keys::account_keypair(master_seed).address();
     if sender == terms.recipient {
         return Err("you can't subscribe to yourself");
     }
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn presigned_transfer_and_restricted_key_verify() {
-        let sender = crate::wallet_keys::pocket_keypair(&[0x19; 32]).address();
+        let sender = crate::wallet_keys::account_keypair(&[0x19; 32]).address();
         let req = PresignedTransfer {
             sender,
             recipient: Address::from_bytes([0x88; 32]),
@@ -542,7 +542,7 @@ mod tests {
     fn signed_presigned_code_round_trips_and_refuses_tampering() {
         let seed = [0x19; 32];
         let req = PresignedTransfer {
-            sender: crate::wallet_keys::pocket_keypair(&seed).address(),
+            sender: crate::wallet_keys::account_keypair(&seed).address(),
             recipient: Address::from_bytes([0x88; 32]),
             lane_id: 4_242,
             lane_seq: 0,
@@ -576,7 +576,7 @@ mod tests {
 
     fn terms(seed: &[u8; 32], count: u32) -> (Address, SubscriptionTerms) {
         (
-            crate::wallet_keys::pocket_keypair(seed).address(),
+            crate::wallet_keys::account_keypair(seed).address(),
             SubscriptionTerms {
                 recipient: Address::from_bytes([0x88; 32]),
                 lane_id: 4_000,
@@ -594,7 +594,7 @@ mod tests {
     fn presigned_v2_code_round_trips_and_is_not_a_v1_code() {
         let seed = [0x19; 32];
         let t = PresignedTransferV2 {
-            sender: crate::wallet_keys::pocket_keypair(&seed).address(),
+            sender: crate::wallet_keys::account_keypair(&seed).address(),
             recipient: Address::from_bytes([0x88; 32]),
             lane_id: 4_242,
             lane_seq: 3,

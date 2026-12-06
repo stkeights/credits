@@ -58,7 +58,7 @@ fn known(address: &str, name: Option<&str>, since_unix: u64) -> KnownParty {
     }
 }
 
-fn pocket(byte: u8) -> String {
+fn account(byte: u8) -> String {
     xcr_crypto::format_payable_address(&Address::from_bytes([byte; 32]))
 }
 
@@ -66,7 +66,7 @@ fn pocket(byte: u8) -> String {
 fn off_means_every_payment_is_instant() {
     let d = decide(
         &ShieldPolicy::default(),
-        &[pocket(1)],
+        &[account(1)],
         xcr(1_000_000),
         &[],
         NOW,
@@ -77,7 +77,7 @@ fn off_means_every_payment_is_instant() {
 #[test]
 fn thresholds_split_new_recipients_at_the_chosen_amount() {
     let p = on(100, 4 * HOUR);
-    let to = [pocket(1)];
+    let to = [account(1)];
     assert_eq!(
         decide(&p, &to, Amount::from_bits(xcr(100).bits() - 1), &[], NOW),
         ShieldDecision::Instant(InstantReason::BelowThreshold)
@@ -99,20 +99,20 @@ fn thresholds_split_new_recipients_at_the_chosen_amount() {
 #[test]
 fn first_time_recipients_are_shielded_and_known_ones_are_not() {
     let p = on(100, 4 * HOUR);
-    let bob = pocket(2);
+    let bob = account(2);
     let paid_long_ago = [known(&bob, None, NOW - 30 * 24 * HOUR)];
     assert_eq!(
         decide(&p, &[bob.as_str()], xcr(5_000), &paid_long_ago, NOW),
         ShieldDecision::Instant(InstantReason::KnownRecipient)
     );
-    assert!(decide(&p, &[pocket(3)], xcr(5_000), &paid_long_ago, NOW).is_shielded());
+    assert!(decide(&p, &[account(3)], xcr(5_000), &paid_long_ago, NOW).is_shielded());
     // The wallet may know a recipient by what was typed or by the address it resolved to:
     // either is enough.
     let by_handle = [known("@bob", Some("Bob"), NOW - 30 * 24 * HOUR)];
     assert_eq!(
         decide(
             &p,
-            &["@Bob".to_owned(), pocket(9)],
+            &["@Bob".to_owned(), account(9)],
             xcr(5_000),
             &by_handle,
             NOW
@@ -124,7 +124,7 @@ fn first_time_recipients_are_shielded_and_known_ones_are_not() {
 #[test]
 fn knowing_someone_takes_a_whole_window() {
     let p = on(100, 4 * HOUR);
-    let eve = pocket(4);
+    let eve = account(4);
     // Paid one coin ten minutes ago, or added as a contact while on the call: still new.
     for k in [
         known(&eve, None, NOW - 600),
@@ -248,13 +248,13 @@ fn turning_it_off_waits_one_window() {
     // Still on, and still shielding, right up to the last second.
     assert!(b.policy_at(NOW + 11).enabled);
     assert!(
-        b.decide(&[pocket(1)], xcr(500), NOW + 10 + 4 * HOUR - 1)
+        b.decide(&[account(1)], xcr(500), NOW + 10 + 4 * HOUR - 1)
             .is_shielded()
     );
     // Then off.
     assert!(!b.policy_at(NOW + 10 + 4 * HOUR).enabled);
     assert!(
-        !b.decide(&[pocket(1)], xcr(500), NOW + 10 + 4 * HOUR)
+        !b.decide(&[account(1)], xcr(500), NOW + 10 + 4 * HOUR)
             .is_shielded()
     );
     b.settle(NOW + 10 + 4 * HOUR);
@@ -391,7 +391,7 @@ fn a_cancelled_send_makes_nobody_a_known_recipient() {
     let mut b = CoPilotBook::default();
     b.request_policy(on(100, HOUR), NOW);
     let to = Address::from_bytes([7; 32]);
-    let to_text = pocket(7);
+    let to_text = account(7);
     let send = ShieldedSend {
         send_id: Hash32::from_bytes([1; 32]),
         recipient: to,
@@ -506,7 +506,7 @@ fn only_the_right_token_makes_an_undo_request() {
     b.record_shielded(ShieldedSend {
         send_id,
         recipient: Address::from_bytes([7; 32]),
-        to_text: pocket(7),
+        to_text: account(7),
         amount: xcr(500),
         created_unix: NOW,
         cancel_until_unix: NOW + HOUR,
@@ -549,7 +549,7 @@ fn the_book_seals_opens_and_refuses_another_wallet() {
     b.trust("Mum", "@mum", NOW).unwrap();
     assert!(b.trust("Mum again", "@MUM", NOW).is_err());
     assert!(b.trust("", "@x", NOW).is_err());
-    b.remember_paid(&["@shop", &pocket(8)], NOW - 5);
+    b.remember_paid(&["@shop", &account(8)], NOW - 5);
     b.record_shielded(ShieldedSend {
         send_id: Hash32::from_bytes([1; 32]),
         recipient: Address::from_bytes([7; 32]),
@@ -609,7 +609,7 @@ fn an_undo_code_is_the_owners_cancel_and_nothing_else() {
     let send_id = Hash32::from_bytes([6; 32]);
     let code = UndoCode::sign(&crate::TEST_CHAIN, &seed, &send_id);
     assert!(code.verify(&crate::TEST_CHAIN));
-    assert_eq!(code.sender, crate::pocket_keypair(&seed).address());
+    assert_eq!(code.sender, crate::account_keypair(&seed).address());
     let text = code.to_code();
     assert!(text.starts_with("xcrundo1_"));
     assert_eq!(UndoCode::parse(&text), Some(code.clone()));

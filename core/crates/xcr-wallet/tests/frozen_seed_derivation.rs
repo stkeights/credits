@@ -51,8 +51,8 @@ use xcr_consensus::NetworkProfile;
 use xcr_crypto::{format_payable_address, sha256};
 use xcr_sdk::key_rotation::{ESCAPE_KEY_TAG, escape_keypair};
 use xcr_sdk::{
-    CreditWallet, NETWORK_SEED_TAG, POCKET_KEY_TAG, PQ_GUARDIAN_TAG, STEALTH_KEY_TAG,
-    decode_mnemonic_24, encode_mnemonic_24, legacy_pocket_keypair, network_seed, pocket_keypair,
+    ACCOUNT_KEY_TAG, CreditWallet, NETWORK_SEED_TAG, PQ_GUARDIAN_TAG, STEALTH_KEY_TAG,
+    account_keypair, decode_mnemonic_24, encode_mnemonic_24, legacy_account_keypair, network_seed,
     stealth_keypair, stealth_view_key, view_key_to_uri, word_at,
 };
 use xcr_types::{Amount, hex_encode};
@@ -78,21 +78,21 @@ fn sha(text: &str) -> String {
 /// meta-address, the view key, the shielded pool's viewing keys) are pinned by their SHA-256.
 fn derive_all(master: &[u8; 32], network: NetworkProfile) -> Vec<(&'static str, String)> {
     let keys = network_seed(master, network);
-    let pocket = pocket_keypair(&keys);
+    let account = account_keypair(&keys);
     let stealth = stealth_keypair(&keys).meta_address();
     let view = stealth_view_key(&keys);
     let wallet = CreditWallet::from_master_seed(keys, Amount::ZERO, Amount::ZERO, Amount::ZERO, 0);
     let pool = pool_spending_key(&keys);
     vec![
         ("network seed", hex_encode(&keys)),
-        ("pocket address", format_payable_address(&pocket.address())),
+        ("pocket address", format_payable_address(&account.address())),
         (
             "pocket key commitment",
-            hex_encode(pocket.public_key().merkle_root.as_bytes()),
+            hex_encode(account.public_key().merkle_root.as_bytes()),
         ),
         (
             "legacy pocket address",
-            format_payable_address(&legacy_pocket_keypair(&keys).address()),
+            format_payable_address(&legacy_account_keypair(&keys).address()),
         ),
         ("stealth scan key", hex_encode(&stealth.scan_pub)),
         ("stealth spend key", hex_encode(&stealth.spend_pub)),
@@ -123,7 +123,7 @@ fn derive_all(master: &[u8; 32], network: NetworkProfile) -> Vec<(&'static str, 
 
 /// Mainnet. Cross-checked by an independent Python script (hashlib, pure-Python Edwards25519,
 /// `cryptography`'s X25519, dilithium-py's ML-DSA-65, kyber-py's ML-KEM-768): the network seed,
-/// both pocket addresses, the hybrid key commitment and the stealth keys and URI. The view key,
+/// both account addresses, the hybrid key commitment and the stealth keys and URI. The view key,
 /// the guardian and escape roots and the shielded-pool keys are Credits' own constructions and
 /// are pinned from this code only.
 const MAINNET: [(&str, &str); 13] = [
@@ -296,7 +296,7 @@ fn practice_network_keys_and_addresses_are_frozen() {
 fn derivation_domain_strings_are_frozen() {
     let pinned = [
         (NETWORK_SEED_TAG, "XCR.WALLET.NETWORK_SEED.V1"),
-        (POCKET_KEY_TAG, "XCR.WALLET.POCKET_KEY.V1"),
+        (ACCOUNT_KEY_TAG, "XCR.WALLET.POCKET_KEY.V1"),
         (STEALTH_KEY_TAG, "XCR.WALLET.STEALTH_KEY.V1"),
         (PQ_GUARDIAN_TAG, "XCR.WALLET.PQ_GUARDIAN.V1"),
         (ESCAPE_KEY_TAG, "XCR.WALLET.ESCAPE_KEY.V1"),

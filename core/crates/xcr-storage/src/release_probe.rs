@@ -7,14 +7,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
-use crate::ledger::{CheckOnlyStop, group_pending_path};
-use crate::wal_codec::{WalFrame, record_mac_16};
+use crate::ledger::{PreflightStop, group_pending_path};
+use crate::wal_codec::{WalFrame, record_checksum_16};
 use crate::{
     DailyLimitExceeded, FreeTransferOffSealDay, PersistentLedger, SCRUB_SECTOR_BYTES, WAL_MAGIC,
-    WalRecord, cut_wal_at_damage, free_transfer_off_seal_day, is_check_only_stop, over_daily_limit,
-    undeclared_spender, unknown_pocket, verify_and_heal_wal_file, write_wal_parity_sidecar,
+    WalRecord, cut_wal_at_damage, free_transfer_off_seal_day, is_preflight_stop, over_daily_limit,
+    undeclared_debit, unknown_account, verify_and_heal_wal_file, write_wal_parity_sidecar,
 };
 
 /// The log store's pre-sign report. `Err` names the decision that came out the wrong way.
@@ -94,7 +94,7 @@ fn error_decisions() -> Result<(), String> {
             seal_day: 1,
         },
     );
-    let stop = io::Error::other(CheckOnlyStop);
+    let stop = io::Error::other(PreflightStop);
     check(
         "did not recognise its own daily-limit error",
         over_daily_limit(&refused) == Some(address),
@@ -116,14 +116,14 @@ fn error_decisions() -> Result<(), String> {
     )?;
     check(
         "did not recognise a check-only stop",
-        is_check_only_stop(&stop),
+        is_preflight_stop(&stop),
     )?;
     check(
         "treated a daily limit as a check-only stop",
-        !is_check_only_stop(&refused) && !is_check_only_stop(&other),
+        !is_preflight_stop(&refused) && !is_preflight_stop(&other),
     )?;
 
-    // The spender and unknown-pocket errors keep their fields private. Appending builds them.
+    // The spender and unknown-account errors keep their fields private. Appending builds them.
     let dir = Scratch::new("errors")?;
     let path = dir.path().join("classify.wal");
     let mut ledger =
@@ -136,28 +136,28 @@ fn error_decisions() -> Result<(), String> {
         .expect_err("a balance for a missing pocket");
     check(
         "did not name the pocket a record tried to set",
-        unknown_pocket(&unknown) == Some(missing) && over_daily_limit(&unknown).is_none(),
+        unknown_account(&unknown) == Some(missing) && over_daily_limit(&unknown).is_none(),
     )?;
     check(
         "counted a record it refused",
         ledger.record_count() == before,
     )?;
     ledger
-        .append(open_pocket(owner, 100, 10))
+        .append(open_account(owner, 100, 10))
         .map_err(|error| format!("xcr-storage: {error}"))?;
 
-    ledger.allow_spenders(BTreeSet::new());
+    ledger.restrict_debited_accounts(BTreeSet::new());
     let remainder_ok = ledger.append(remainder(0x61));
     check(
         "refused a record that spends from nobody",
-        remainder_ok.is_ok() && undeclared_spender(&other).is_none(),
+        remainder_ok.is_ok() && undeclared_debit(&other).is_none(),
     )?;
     let blocked = ledger
         .append(debit(owner, Hash32::from_bytes([2; 32]), 99))
         .expect_err("a debit outside the allowed set");
     check(
         "did not name a pocket it was not allowed to spend",
-        undeclared_spender(&blocked) == Some(owner) && unknown_pocket(&blocked).is_none(),
+        undeclared_debit(&blocked) == Some(owner) && unknown_account(&blocked).is_none(),
     )?;
     let watched = ledger.end_spend_guard();
     check(
@@ -167,7 +167,7 @@ fn error_decisions() -> Result<(), String> {
 
     let mut allowed = BTreeSet::new();
     allowed.insert(owner);
-    ledger.allow_spenders(allowed);
+    ledger.restrict_debited_accounts(allowed);
     ledger
         .append(debit(owner, Hash32::from_bytes([3; 32]), 98))
         .map_err(|error| format!("xcr-storage: {error}"))?;
@@ -177,12 +177,12 @@ fn error_decisions() -> Result<(), String> {
     )?;
 
     let held = ledger.record_count();
-    let (stopped_append, stopped) = ledger.check_only(|ledger| ledger.append(remainder(0x62)));
+    let (stopped_append, stopped) = ledger.preflight(|ledger| ledger.append(remainder(0x62)));
     let stopped_append = stopped_append.expect_err("check-only must refuse");
     check(
         "a check-only append was not the check-only stop",
         stopped
-            && is_check_only_stop(&stopped_append)
+            && is_preflight_stop(&stopped_append)
             && over_daily_limit(&stopped_append).is_none(),
     )?;
     check(
@@ -242,23 +242,23 @@ fn error_decisions() -> Result<(), String> {
     Ok(())
 }
 
-fn open_pocket(address: Address, balance: u64, limit: u64) -> WalRecord {
-    WalRecord::UpsertPocket {
+fn open_account(address: Address, balance: u64, limit: u64) -> WalRecord {
+    WalRecord::UpsertAccount {
         address,
         public_key: PublicKey {
-            scheme: SignatureScheme::PocketSchnorr25519,
+            scheme: SignatureScheme::AccountSchnorr25519,
             merkle_root: Hash32::ZERO,
         },
-        state: PocketState::new(Amount::from_bits(balance), Amount::from_bits(limit)),
+        state: AccountState::new(Amount::from_bits(balance), Amount::from_bits(limit)),
     }
 }
 
 fn debit(address: Address, check_id: Hash32, new_balance: u64) -> WalRecord {
     WalRecord::SettleCheck {
         check_id,
-        pocket_updates: vec![(address, Amount::from_bits(new_balance))],
+        account_updates: vec![(address, Amount::from_bits(new_balance))],
         fee_burned: Amount::ZERO,
-        auto_onboard_pocket: None,
+        auto_onboard_account: None,
     }
 }
 
@@ -274,7 +274,7 @@ fn free_transfer(sender: Address, day: u64) -> WalRecord {
         tx_id: Hash32::ZERO,
         oracle_report: None,
         free_slot: Some((sender, day, 0)),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     }
 }
@@ -397,7 +397,7 @@ fn log_decisions(dir: &Path) -> Result<(), String> {
     bad_payload.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     bad_payload.push(1);
     bad_payload.extend_from_slice(&payload);
-    bad_payload.extend_from_slice(&record_mac_16(1, 1, &payload));
+    bad_payload.extend_from_slice(&record_checksum_16(1, 1, &payload));
     let intact_len = bad_payload.len() as u64;
     fs::write(&intact, &bad_payload).map_err(|error| format!("xcr-storage: {error}"))?;
     let error = PersistentLedger::open(&intact).err().ok_or_else(|| {

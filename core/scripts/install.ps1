@@ -1,4 +1,4 @@
-## ============================================================================================== ##
+﻿## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -59,6 +59,7 @@
 # credits-archives.manifest, and $env:XCR_VERIFIER_URL, the verifier's URL. Neither can make an
 # unsigned archive pass: the verifier is checked against its pinned SHA-256 either way.
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo       = "xcr-org/xcr-core"
 $Tag        = if ($env:XCR_VERSION) { $env:XCR_VERSION } else { "" }
@@ -82,8 +83,10 @@ if ($Tag -and -not (Test-Plain $Tag)) { throw "XCR_VERSION '$Tag' is not a tag" 
 function Get-Url([string]$Url, [string]$OutFile) {
     if ($Url.StartsWith("file://")) {
         Copy-Item -Force ([Uri]$Url).LocalPath $OutFile
-    } else {
+    } elseif ($Url.StartsWith("https://")) {
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile
+    } else {
+        throw "Refusing non-HTTPS download URL: $Url"
     }
 }
 function Get-Sha256([string]$Path) { return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant() }
@@ -192,9 +195,13 @@ try {
     }
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not (($UserPath -split ';') -contains $InstallDir)) {
-        [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
-        $env:Path = "$env:Path;$InstallDir"
+    $Parts = @($UserPath -split ';' | Where-Object { $_ -ne '' })
+    if ($Parts -notcontains $InstallDir) {
+        [Environment]::SetEnvironmentVariable("Path", (($Parts + $InstallDir) -join ';'), "User")
+        $EnvParts = @($env:Path -split ';' | Where-Object { $_ -ne '' })
+        if ($EnvParts -notcontains $InstallDir) {
+            $env:Path = (($EnvParts + $InstallDir) -join ';')
+        }
     }
 
     Write-Host ""

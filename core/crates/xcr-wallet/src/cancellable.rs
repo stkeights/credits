@@ -597,7 +597,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xcr_cancellable_book_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let seed = [0x42; 32];
-        let me = xcr_sdk::pocket_keypair(&seed).address();
+        let me = xcr_sdk::account_keypair(&seed).address();
         let path = cancellable_book_path(&dir, &me, "practice");
         let to = Address::from_bytes([7; 32]);
         let to_text = xcr_crypto::format_payable_address(&to);

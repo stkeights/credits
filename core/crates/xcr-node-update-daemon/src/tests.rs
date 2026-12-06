@@ -582,3 +582,84 @@ fn a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release() {
     assert!(refusing.latest_manifest_text().is_none());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn https_fallback_rejects_loopback_private_link_local_and_passes_globoff() {
+    assert!(super::https_fallback::CURL_SAFE_HTTPS_FLAGS.contains(&"--globoff"));
+
+    for good in [
+        "https://github.com/xcr-org/xcr-core/releases/download/v0.5.7/xcr-headless-node-linux-x86_64",
+        "https://releases.credits.example:8443/v0.5.7/node.bin",
+        "https://93.184.216.34/node.bin",
+        "https://[2606:4700:4700::1111]/node.bin",
+    ] {
+        assert!(
+            super::https_fallback::https_url_is_acceptable(good),
+            "expected public URL to be accepted: {good}"
+        );
+    }
+
+    for bad in [
+        "http://github.com/xcr-org/xcr-core/releases/download/v1/node",
+        "https://localhost/node",
+        "https://sub.localhost:8443/node",
+        "https://printer.local/node",
+        "https://intranet/node",
+        "https://127.0.0.1/node",
+        "https://127.0.1.2:443/node",
+        "https://0177.0.0.1/node",
+        "https://2130706433/node",
+        "https://0.0.0.0/node",
+        "https://10.0.0.1/node",
+        "https://172.16.0.1/node",
+        "https://172.31.255.254/node",
+        "https://192.168.1.10/node",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/node",
+        "https://[::ffff:127.0.0.1]/node",
+        "https://[fe80::1]/node",
+        "https://[fd00::1]/node",
+        "https://evil@github.com/node",
+    ] {
+        assert!(
+            !super::https_fallback::https_url_is_acceptable(bad),
+            "expected SSRF/non-public URL to be rejected: {bad}"
+        );
+    }
+}
+
+#[test]
+fn boot_watchdog_ignores_forged_prev_exe_in_guard_file_and_writes_atomically() {
+    let dir = env::temp_dir().join(format!("xcr_boot_guard_forged_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let forged_payload = dir.join("attacker_controlled.bin");
+    fs::write(&forged_payload, b"MALICIOUS_PAYLOAD").unwrap();
+    let guard = dir.join(BOOT_GUARD_FILE);
+    fs::write(
+        &guard,
+        format!(
+            "target_build=777\nprev_exe={}\nattempts=2\n",
+            forged_payload.display()
+        ),
+    )
+    .unwrap();
+
+    // Even with attempts=2 and `forged_payload` existing on disk, the watchdog ignores
+    // `prev_exe=` in `update_boot_guard.txt` and looks ONLY at canonical `<current_exe>.prev`.
+    let cur_exe = super::binary_swap::canonical_node_exe(&env::current_exe().unwrap());
+    let canonical_prev = super::binary_swap::prev_exe_for(&cur_exe);
+    if !canonical_prev.exists() {
+        assert!(!check_startup_boot_watchdog(&dir).unwrap());
+        let rewritten = fs::read_to_string(&guard).unwrap();
+        assert!(!rewritten.contains("prev_exe="), "{rewritten}");
+        assert!(rewritten.contains("attempts=3"), "{rewritten}");
+    }
+
+    let atom_target = dir.join("atomic_node_bin");
+    super::binary_swap::write_executable_atomically(&atom_target, b"VERIFIED_NODE_BYTES").unwrap();
+    assert_eq!(fs::read(&atom_target).unwrap(), b"VERIFIED_NODE_BYTES");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -94,9 +94,9 @@ pub(crate) fn cmd_deposit_filter_show(opts: &CliOpts) {
     let owner = if opts.recipient.trim().is_empty() {
         let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
             .unwrap_or_else(|e| fail(&format!("deposit-filter-show failed: {e}")));
-        xcr_sdk::pocket_keypair(&seed).address()
+        xcr_sdk::account_keypair(&seed).address()
     } else {
-        xcr_cli::cli_resolve_pocket_address(&opts.recipient, opts.node_addr)
+        xcr_cli::cli_resolve_account_address(&opts.recipient, opts.node_addr)
             .unwrap_or_else(|e| fail(&format!("deposit-filter-show failed: {e}")))
     };
     match xcr_cli::deposit_filter::get_deposit_filter(owner, opts.node_addr) {
@@ -140,7 +140,7 @@ pub(crate) fn explain_deposit_filter_refusal(
     if accepted {
         return;
     }
-    let filter = xcr_cli::cli_resolve_pocket_address(recipient, node_addr)
+    let filter = xcr_cli::cli_resolve_account_address(recipient, node_addr)
         .ok()
         .and_then(|a| xcr_cli::deposit_filter::get_deposit_filter(a, node_addr).ok());
     if let Some(why) = xcr_cli::deposit_filter::explain_refusal(message, recipient, filter.as_ref())

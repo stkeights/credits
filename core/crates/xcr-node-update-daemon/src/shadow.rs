@@ -79,7 +79,7 @@ pub fn shadow_checkpoint_line(epoch: u64, state: &LedgerState) -> String {
         state.circulating_supply.bits(),
         state.total_burned.bits(),
         state.pq_pool_balance.bits(),
-        state.pockets_total_bits,
+        state.accounts_total_bits,
         state.stealth_utxos_total_bits,
         state.archived_total_bits,
     )

@@ -100,6 +100,8 @@ pub enum ArchiveCheckError {
     WrongChannel,
     /// The manifest is for another release than the one asked for.
     WrongTag,
+    /// The manifest is older than the minimum release floor asked for.
+    TagTooOld,
     /// The manifest lists no archive for this target.
     NoSuchTarget,
     /// The downloaded file is not the archive the manifest names.
@@ -114,11 +116,75 @@ impl core::fmt::Display for ArchiveCheckError {
             }
             Self::WrongChannel => "the archive manifest is for another channel",
             Self::WrongTag => "the archive manifest is for another release",
+            Self::TagTooOld => "the archive manifest is older than the minimum allowed release",
             Self::NoSuchTarget => "the archive manifest lists no archive for this target",
             Self::DigestMismatch => {
                 "the downloaded archive does not match the SHA-256 in the signed manifest"
             }
         })
+    }
+}
+
+/// Parses a version tag (`v0.5.6`, `v0.5.10-testnet`, `v1`, `0.5.6`) into numeric segments
+/// and optional pre-release/channel suffix.
+fn parse_version_tag(tag: &str) -> Option<(Vec<u64>, Option<&str>)> {
+    if !is_plain_name(tag) {
+        return None;
+    }
+    let body = tag.strip_prefix('v').unwrap_or(tag);
+    let (nums_str, suffix) = match body.split_once('-') {
+        Some((n, s)) => {
+            if s.is_empty() {
+                return None;
+            }
+            (n, Some(s))
+        }
+        None => (body, None),
+    };
+    if nums_str.is_empty() {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for part in nums_str.split('.') {
+        if part.is_empty() || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        nums.push(part.parse::<u64>().ok()?);
+        if nums.len() > 8 {
+            return None;
+        }
+    }
+    Some((nums, suffix))
+}
+
+/// Whether `tag` is a well-formed numeric version tag (`vX.Y.Z[-suffix]`).
+pub fn is_valid_version_tag(tag: &str) -> bool {
+    parse_version_tag(tag).is_some()
+}
+
+/// Semver-aware version comparison (`tag >= min_tag`), comparing numeric segments numerically
+/// (`v0.5.10 >= v0.5.6`) and ordering pre-release/channel suffixes below bare stable tags of
+/// identical numeric version (`v1.0.0-testnet < v1.0.0`, while `v1.0.0-testnet >= v1.0.0-testnet`).
+pub fn release_tag_at_least(tag: &str, min_tag: &str) -> bool {
+    let (Some((a_nums, a_suf)), Some((b_nums, b_suf))) =
+        (parse_version_tag(tag), parse_version_tag(min_tag))
+    else {
+        return false;
+    };
+    let len = a_nums.len().max(b_nums.len());
+    for i in 0..len {
+        let av = a_nums.get(i).copied().unwrap_or(0);
+        let bv = b_nums.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            core::cmp::Ordering::Greater => return true,
+            core::cmp::Ordering::Less => return false,
+            core::cmp::Ordering::Equal => {}
+        }
+    }
+    match (a_suf, b_suf) {
+        (None, None) | (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(asuf), Some(bsuf)) => asuf >= bsuf,
     }
 }
 
@@ -318,6 +384,12 @@ impl ReleaseArchiveManifest {
         if expect.tag.is_some_and(|t| t != self.tag) {
             return Err(ArchiveCheckError::WrongTag);
         }
+        if expect
+            .min_tag
+            .is_some_and(|min| !release_tag_at_least(&self.tag, min))
+        {
+            return Err(ArchiveCheckError::TagTooOld);
+        }
         self.archive(expect.target)
             .ok_or(ArchiveCheckError::NoSuchTarget)
     }
@@ -412,6 +484,8 @@ pub struct ArchiveExpectation<'a> {
     pub channel: Option<&'a str>,
     /// The release tag the installer asked for, if it asked for one.
     pub tag: Option<&'a str>,
+    /// Optional minimum release tag floor (`tag >= min_tag`) to prevent rollback to old releases.
+    pub min_tag: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -448,6 +522,7 @@ mod tests {
             target,
             channel: Some("testnet"),
             tag: None,
+            min_tag: None,
         }
     }
 
@@ -543,7 +618,8 @@ mod tests {
                     &ArchiveExpectation {
                         target: "windows-x86_64",
                         channel: None,
-                        tag: None
+                        tag: None,
+                        min_tag: None,
                     }
                 ),
                 Err(ArchiveCheckError::BadSignature)
@@ -613,7 +689,8 @@ mod tests {
             refused(ArchiveExpectation {
                 target: "linux-x86_64",
                 channel: Some("mainnet"),
-                tag: None
+                tag: None,
+                min_tag: None,
             }),
             Err(ArchiveCheckError::WrongChannel)
         );
@@ -621,18 +698,42 @@ mod tests {
             refused(ArchiveExpectation {
                 target: "linux-x86_64",
                 channel: None,
-                tag: Some("v0.5.5-testnet")
+                tag: Some("v0.5.5-testnet"),
+                min_tag: None,
             }),
             Err(ArchiveCheckError::WrongTag)
+        );
+        assert_eq!(
+            refused(ArchiveExpectation {
+                target: "linux-x86_64",
+                channel: Some("testnet"),
+                tag: None,
+                min_tag: Some("v0.5.7-testnet"),
+            }),
+            Err(ArchiveCheckError::TagTooOld)
+        );
+        assert_eq!(
+            refused(ArchiveExpectation {
+                target: "linux-x86_64",
+                channel: Some("testnet"),
+                tag: None,
+                min_tag: Some("v0.5.10-testnet"),
+            }),
+            Err(ArchiveCheckError::TagTooOld)
         );
         assert!(
             refused(ArchiveExpectation {
                 target: "linux-x86_64",
                 channel: Some("testnet"),
-                tag: Some("v0.5.6-testnet")
+                tag: Some("v0.5.6-testnet"),
+                min_tag: Some("v0.5.6-testnet"),
             })
             .is_ok()
         );
+        assert!(release_tag_at_least("v0.5.10-testnet", "v0.5.6-testnet"));
+        assert!(!release_tag_at_least("v0.5.6-testnet", "v0.5.10-testnet"));
+        assert!(!release_tag_at_least("v1.0.0-testnet", "v1.0.0"));
+        assert!(release_tag_at_least("v1.0.0", "v1.0.0-testnet"));
     }
 
     #[test]

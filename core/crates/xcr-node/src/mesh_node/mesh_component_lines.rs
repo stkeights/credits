@@ -1,5 +1,5 @@
-/// White-box checks of the mesh modules, run from `mesh_node` so they can call each module's
-/// own decisions. A module whose body is only the socket loop is named and not started.
+// White-box checks of the mesh modules, run from `mesh_node` so they can call each module's
+// own decisions. A module whose body is only the socket loop is named and not started.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -257,7 +257,7 @@ fn payment_guards_line(dir: &Path) -> Result<String, String> {
     let ready = check_reserves(&SealReserves::default(), &ledger);
     let behind = check_reserves(
         &SealReserves {
-            pockets: vec![(Address::from_bytes([8; 32]), 1)],
+            account_nonce_pins: vec![(Address::from_bytes([8; 32]), 1)],
             ..SealReserves::default()
         },
         &ledger,
@@ -324,17 +324,17 @@ fn pool_spends_line() -> String {
 }
 
 fn rate_limits_line() -> String {
-    clear_pocket_registration_counts();
+    clear_account_registration_counts();
     let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
     let now = Instant::now();
     let mut allowed = 0;
-    for _ in 0..POCKET_REGISTRATIONS_PER_MINUTE + 2 {
-        if pocket_registration_allowed(ip, now) {
+    for _ in 0..ACCOUNT_REGISTRATIONS_PER_MINUTE + 2 {
+        if account_registration_allowed(ip, now) {
             allowed += 1;
         }
     }
     format!(
-        "mesh.rate_limits allowed={allowed} cap={POCKET_REGISTRATIONS_PER_MINUTE}"
+        "mesh.rate_limits allowed={allowed} cap={ACCOUNT_REGISTRATIONS_PER_MINUTE}"
     )
 }
 

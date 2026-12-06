@@ -63,7 +63,7 @@ pub use release_probe::release_probe;
 
 pub use archive_manifest::{
     ARCHIVE_MANIFEST_FORMAT, ArchiveCheckError, ArchiveExpectation, MAX_RELEASE_ARCHIVES,
-    ReleaseArchive, ReleaseArchiveManifest,
+    ReleaseArchive, ReleaseArchiveManifest, is_valid_version_tag, release_tag_at_least,
 };
 pub use build_hash::{UnsignedFormError, build_sha256, unsigned_form};
 pub use desktop_update::{
@@ -71,11 +71,12 @@ pub use desktop_update::{
     derive_hybrid_release_keypair, derive_release_signing_keypair,
 };
 pub use node_update::{
-    BinaryChunkTree, CanaryWave, ComputeAttestedRelease, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS,
-    MAX_NODE_RELEASE_BINARY_BYTES, MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES,
-    NODE_RELEASE_MANIFEST_FORMAT, NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget,
-    REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS, ReproducibleBuildAttestation, chunk_leaf_hash,
-    verify_binary_chunk, verify_release_authority_at_epoch,
+    BinaryChunkTree, CUSTODIAN_INACTIVITY_SUNSET_EPOCHS, CanaryWave, ComputeAttestedRelease,
+    EMERGENCY_PATCH_GRACE_EPOCHS, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_NODE_RELEASE_BINARY_BYTES,
+    MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES, NODE_RELEASE_MANIFEST_FORMAT,
+    NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget, REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS,
+    ReproducibleBuildAttestation, chunk_leaf_hash, verify_binary_chunk,
+    verify_release_authority_at_epoch,
 };
 pub use release_authority::{
     MAX_RELEASE_POLICY_THRESHOLD, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,

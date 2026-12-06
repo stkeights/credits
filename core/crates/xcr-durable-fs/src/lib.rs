@@ -45,14 +45,62 @@
 //! `FILE_FLAG_BACKUP_SEMANTICS`), so there the folder step is skipped. NTFS journals the rename
 //! itself as metadata, which is the closest the platform offers without `unsafe` FFI.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn random_tmp_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = NEXT_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(pid);
+    h1.write_u64(seq);
+    h1.write_u64(nanos);
+    let hi = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(hi ^ seq.rotate_left(17));
+    h2.write_u64(nanos.rotate_right(11));
+    let lo = h2.finish();
+
+    #[cfg(unix)]
+    let hi = if let Ok(mut urandom) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let mut os_bytes = [0u8; 8];
+        if urandom.read_exact(&mut os_bytes).is_ok() {
+            hi ^ u64::from_le_bytes(os_bytes)
+        } else {
+            hi
+        }
+    } else {
+        hi
+    };
+
+    format!("{hi:016x}{lo:016x}")
+}
 
 /// Writes `bytes` to `path` (created, or truncated if it exists) and `fsync`s it before
 /// returning, so a rename that follows never publishes a file whose contents are not yet on
-/// disk.
+/// disk. Refuses to follow an existing symbolic link at `path`.
 pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write through symbolic link",
+        ));
+    }
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
@@ -76,31 +124,88 @@ pub fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
     sync_parent_dir(to)
 }
 
-/// Replaces `path` with `bytes` crash-safely: writes `<path>.tmp`, `fsync`s it, renames it over
-/// `path` and `fsync`s the folder. After a crash, `path` holds either the old contents or the
-/// new ones, never a mix. If writing the temporary file fails, it is removed.
+/// Unpredictable sibling temporary path `<path>.tmp.<32-hex>` so local attackers cannot
+/// pre-create symlinks or reparse points at a guessed temporary filename (`NODE-18`).
+pub fn unique_sibling_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp.");
+    name.push(random_tmp_suffix());
+    PathBuf::from(name)
+}
+
+/// Exclusively creates (`create_new(true)`) a uniquely named sibling temporary file next to
+/// `path`, preserving existing permissions when `path` already exists and defaulting to `0600`
+/// on Unix so newly created files have no default-umask exposure window.
+pub fn open_unique_sibling_tmp(path: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let legacy_tmp = sibling_tmp_path(path);
+    if let Ok(meta) = fs::symlink_metadata(&legacy_tmp)
+        && (meta.is_dir() || meta.file_type().is_symlink())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary sibling path is blocked by a directory or symlink",
+        ));
+    }
+    if let Ok(dest_meta) = fs::symlink_metadata(path)
+        && dest_meta.is_dir()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "cannot replace a directory with a file",
+        ));
+    }
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    for _ in 0..16 {
+        let tmp = unique_sibling_tmp_path(path);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = existing_perms.as_ref().map_or(0o600, |p| p.mode() & 0o777);
+            opts.mode(mode);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                if let Some(perms) = existing_perms
+                    && let Err(e) = f.set_permissions(perms)
+                {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok((f, tmp));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary sibling file after 16 attempts",
+    ))
+}
+
+/// Replaces `path` with `bytes` crash-safely: writes an exclusive `<path>.tmp.<random>` file,
+/// `fsync`s it, renames it over `path` and `fsync`s the folder. After a crash, `path` holds
+/// either the old contents or the new ones, never a mix. If writing or renaming fails, the
+/// temporary file is removed.
 ///
 /// If `path` already exists, the new file gets its permissions before any byte is written, so
 /// a file its owner restricted (say to `0600`) is not widened by being replaced.
 pub fn replace_file_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = sibling_tmp_path(path);
-    let written = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        if let Ok(old) = fs::metadata(path) {
-            f.set_permissions(old.permissions())?;
-        }
-        f.write_all(bytes)?;
-        f.sync_all()
-    })();
+    let (mut f, tmp) = open_unique_sibling_tmp(path)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    rename_durably(&tmp, path)
+    if let Err(e) = rename_durably(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `<path>.tmp`: the whole file name with `.tmp` added, so two files that differ only in their
@@ -254,6 +359,30 @@ mod tests {
             sync_parent_dir(&gone.join("f")).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replace_uses_unpredictable_create_new_tmp_and_cleans_up_node_18() {
+        let dir = scratch("node18");
+        let path = dir.join("secret.bin");
+        let t1 = unique_sibling_tmp_path(&path);
+        let t2 = unique_sibling_tmp_path(&path);
+        assert_ne!(t1, t2);
+        assert!(
+            t1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("secret.bin.tmp.")
+        );
+
+        // Pre-existing regular file at predictable `<path>.tmp` is never truncated or followed;
+        // `replace_file_durably` writes to its own exclusive `create_new` sibling and leaves decoy untouched.
+        let decoy = sibling_tmp_path(&path);
+        fs::write(&decoy, b"untouched-decoy").unwrap();
+        replace_file_durably(&path, b"fresh-secret").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"fresh-secret");
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched-decoy");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

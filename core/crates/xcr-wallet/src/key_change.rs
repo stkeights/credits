@@ -90,7 +90,7 @@ pub fn cli_change_account_key(
 ) -> io::Result<NodeRpcResponse> {
     let current_seed = load_wallet_seed(current)?;
     let new_seed = cli_keys_seed(&load_master_seed(new)?);
-    let account = account.unwrap_or_else(|| xcr_sdk::pocket_keypair(&current_seed).address());
+    let account = account.unwrap_or_else(|| xcr_sdk::account_keypair(&current_seed).address());
     let record = cli_key_record(&account, node)?;
     let epoch = node_epoch(node)?;
     let cert = plan_key_change(
@@ -118,7 +118,7 @@ pub fn cli_register_escape_key(
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet)?;
-    let account = xcr_sdk::pocket_keypair(&seed).address();
+    let account = xcr_sdk::account_keypair(&seed).address();
     let record = cli_key_record(&account, node)?;
     let reg = plan_escape_registration(
         &cli_chain(),

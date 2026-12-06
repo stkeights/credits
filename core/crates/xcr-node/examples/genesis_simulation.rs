@@ -46,8 +46,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use xcr_consensus::{
-    BftDagEngine, DagVertex, EndogenousThermodynamicIndex, FastPathEngine, FinalityCertificate,
-    ProposalState, QuorumCommittee, ShardConfig, ShardedFastPathCluster, UpgradeGovernanceEngine,
+    BftDagEngine, DagVertex, FastPathEngine, FinalityCertificate, ProposalState, QuorumCommittee,
+    ShardConfig, ShardedFastPathCluster, UpgradeGovernanceEngine, WorkPerCreditEma,
     assign_validators_to_shards, tx_signing_digest,
 };
 use xcr_crypto::{Keypair, Scalar, Signature, SignatureScheme, domain_hash};
@@ -56,7 +56,7 @@ use xcr_ponc::{ComputeShare, EpochSettlement, EpochShareDag, PoncVmConfig};
 use xcr_sdk::{CreditWallet, MobileLightClient};
 use xcr_storage::{PersistentLedger, WalRecord};
 use xcr_types::{
-    Address, Amount, CredchipStatus, EpochId, Hash32, MonetaryPhase, PocketState, Transaction,
+    AccountState, Address, Amount, CredchipStatus, EpochId, Hash32, MonetaryPhase, Transaction,
     TransactionKind,
 };
 use xcr_zk::{
@@ -263,7 +263,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         QuorumCommittee::elect_from_settlement(EpochId(1), &epoch0_settlement, &directory);
     let quorum_threshold = committee.quorum_threshold();
 
-    // 4. Initialize Alice's Earned Wallet (`Pocket & Vault`) + Merchant's Wallet.
+    // 4. Initialize Alice's Earned Wallet (`Account & Vault`) + Merchant's Wallet.
     let alice_earned = epoch0_settlement.payouts[0].1;
     let mut alice = CreditWallet::from_master_seed(
         [0xa1; 32],
@@ -336,7 +336,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     assert!(udp_weight >= quorum_threshold);
 
     let mut fast_engine = FastPathEngine::new(committee.clone(), chain);
-    fast_engine.register_pocket(alice.pocket_public_key(), alice.pocket.clone());
+    fast_engine.register_account(alice.account_public_key(), alice.account.clone());
     let mut quorum_signers = vec![
         (v_laptop_1.address(), v_laptop_1),
         (v_laptop_2.address(), v_laptop_2),
@@ -354,33 +354,75 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     );
 
     // 8. 3-Round Uncertified BFT DAG + Savings Vault Wrench-Attack Defense.
-    let mut bft_dag = BftDagEngine::new(committee.clone());
-    let r0_anchor = DagVertex::new(0, quorum_signers[0].0, vec![], vec![payment.transaction.id]);
+    let dag_epoch = committee.epoch;
+    let mut bft_dag = BftDagEngine::new(committee.clone(), chain);
+    let r0_anchor = DagVertex::sign(
+        chain,
+        dag_epoch,
+        0,
+        &mut quorum_signers[0].1,
+        vec![],
+        vec![payment.transaction.id],
+    )
+    .expect("signed r0_anchor");
     bft_dag.insert_vertex(r0_anchor.clone());
-    let r1_a = DagVertex::new(1, quorum_signers[0].0, vec![r0_anchor.id], vec![]);
-    let r1_b = DagVertex::new(1, quorum_signers[1].0, vec![r0_anchor.id], vec![]);
-    let r1_c = DagVertex::new(1, quorum_signers[2].0, vec![r0_anchor.id], vec![]);
+    let r1_a = DagVertex::sign(
+        chain,
+        dag_epoch,
+        1,
+        &mut quorum_signers[0].1,
+        vec![r0_anchor.id],
+        vec![],
+    )
+    .expect("signed r1_a");
+    let r1_b = DagVertex::sign(
+        chain,
+        dag_epoch,
+        1,
+        &mut quorum_signers[1].1,
+        vec![r0_anchor.id],
+        vec![],
+    )
+    .expect("signed r1_b");
+    let r1_c = DagVertex::sign(
+        chain,
+        dag_epoch,
+        1,
+        &mut quorum_signers[2].1,
+        vec![r0_anchor.id],
+        vec![],
+    )
+    .expect("signed r1_c");
     bft_dag.insert_vertex(r1_a.clone());
     bft_dag.insert_vertex(r1_b.clone());
     bft_dag.insert_vertex(r1_c.clone());
-    let r2_a = DagVertex::new(
+    let r2_a = DagVertex::sign(
+        chain,
+        dag_epoch,
         2,
-        quorum_signers[0].0,
+        &mut quorum_signers[0].1,
         vec![r1_a.id, r1_b.id, r1_c.id],
         vec![],
-    );
-    let r2_b = DagVertex::new(
+    )
+    .expect("signed r2_a");
+    let r2_b = DagVertex::sign(
+        chain,
+        dag_epoch,
         2,
-        quorum_signers[1].0,
+        &mut quorum_signers[1].1,
         vec![r1_a.id, r1_b.id, r1_c.id],
         vec![],
-    );
-    let r2_c = DagVertex::new(
+    )
+    .expect("signed r2_b");
+    let r2_c = DagVertex::sign(
+        chain,
+        dag_epoch,
         2,
-        quorum_signers[2].0,
+        &mut quorum_signers[2].1,
         vec![r1_a.id, r1_b.id, r1_c.id],
         vec![],
-    );
+    )
+    .expect("signed r2_c");
     bft_dag.insert_vertex(r2_a);
     bft_dag.insert_vertex(r2_b);
     bft_dag.insert_vertex(r2_c);
@@ -398,7 +440,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         .expect("emergency cancel restores vault");
 
     // 9. The sealed work rate. One wild epoch cannot move it by more than 1%.
-    let mut work_rate = EndogenousThermodynamicIndex::new(1_000_000);
+    let mut work_rate = WorkPerCreditEma::new(1_000_000);
     let work_rate_micros = work_rate.observe_epoch(10_000, Amount::from_credits(1).unwrap());
 
     let credchip_status = alice.credchip_status(merchant_zk_verified, true);
@@ -433,10 +475,10 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     let mut wave_txs = Vec::with_capacity(8);
     let mut state_leaves = Vec::with_capacity(8);
     for idx in 0u8..8 {
-        let mut w_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0xc0 + idx; 32]);
-        let (_, w_addr) = sharded_cluster.register_pocket(
+        let mut w_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0xc0 + idx; 32]);
+        let (_, w_addr) = sharded_cluster.register_account(
             w_kp.public_key(),
-            PocketState::new(
+            AccountState::new(
                 Amount::from_credits(20).unwrap(),
                 Amount::from_credits(25).unwrap(),
             ),
@@ -462,7 +504,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
             address: w_addr,
             balance: Amount::from_bits(17_999_500),
             nonce: 1,
-            daily_limit: xcr_types::DEFAULT_POCKET_DAILY_LIMIT,
+            daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
             daily_spent: Amount::ZERO,
             current_day: 0,
         });
@@ -508,29 +550,30 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     let _ = std::fs::remove_dir_all(&tmp_wal_dir);
     let mut archive_ledger =
         PersistentLedger::open(tmp_wal_dir.join("sim_archive.wal")).expect("open sim WAL");
-    let dormant_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x99; 32]);
+    let dormant_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x99; 32]);
     let dormant_addr = dormant_kp.address();
     archive_ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: dormant_addr,
             public_key: dormant_kp.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(75).unwrap(),
                 Amount::from_credits(25).unwrap(),
             ),
         })
         .expect("insert dormant pocket");
     let archive_tree = archive_ledger
-        .archive_pockets(&[dormant_addr], EpochId(1_500_000), false)
+        .archive_accounts(&[dormant_addr], EpochId(1_500_000), false)
         .expect("archive record written")
         .expect("compact dormant pocket into 32B root")
         .tree;
     let (archived_leaf, archive_proof) = archive_tree.prove(&dormant_addr).unwrap();
     let archive_revival_proof_bytes = archive_proof.byte_len();
     let dormant_account_revived = archive_ledger
-        .revive_archived_pocket(archive_tree.root(), &archived_leaf, &archive_proof, None)
+        .revive_archived_account(archive_tree.root(), &archived_leaf, &archive_proof, None)
         .is_ok()
-        && archive_ledger.pockets[&dormant_addr].state.balance == Amount::from_credits(75).unwrap();
+        && archive_ledger.accounts[&dormant_addr].state.balance
+            == Amount::from_credits(75).unwrap();
     let _ = std::fs::remove_dir_all(&tmp_wal_dir);
 
     let mut gov = UpgradeGovernanceEngine::new();

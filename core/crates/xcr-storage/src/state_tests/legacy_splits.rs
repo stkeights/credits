@@ -40,7 +40,7 @@ use xcr_types::{Address, Hash32, LEGACY_KEM_CT_BYTES, LegacyAllocation, LegacySp
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{Amount, EpochId, LEGACY_NOTE_SEALED_BYTES, PocketState};
+use xcr_types::{AccountState, Amount, EpochId, LEGACY_NOTE_SEALED_BYTES};
 
 fn temp_wal(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("xcr_legacy_splits_{tag}_{}", std::process::id()));
@@ -137,9 +137,9 @@ fn wal_record_upsert_legacy_state_roundtrips_and_rejects_malformed_payloads() {
 #[test]
 fn legacy_states_persist_replay_compact_reset_and_filter_finalized_only() {
     let wal_path = temp_wal("lifecycle");
-    let kp_living = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x01; 32]);
-    let kp_grace = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x02; 32]);
-    let kp_final = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x03; 32]);
+    let kp_living = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x01; 32]);
+    let kp_grace = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x02; 32]);
+    let kp_final = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x03; 32]);
 
     let addr_living = kp_living.address();
     let addr_grace = kp_grace.address();
@@ -156,10 +156,10 @@ fn legacy_states_persist_replay_compact_reset_and_filter_finalized_only() {
         })
         .unwrap();
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: addr_living,
             public_key: kp_living.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(100).unwrap(),
                 Amount::from_credits(50).unwrap(),
             ),

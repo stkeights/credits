@@ -80,12 +80,15 @@ impl PersistentRpcChannel {
         request: &NodeRpcRequest,
         timeout: Duration,
     ) -> io::Result<NodeRpcResponse> {
+        let mut active_req = unwrap_cookie_request(request).clone();
         self.payload_buf.clear();
         request.encode_into(&mut self.payload_buf);
+        let orig_op_id = contract_op_id(&active_req.encode());
         let started = Instant::now();
         let mut deadline = started + timeout;
         let mut pending: Option<NodeRpcResponse> = None;
         let mut need_send = true;
+        let mut cookie_retries = 0usize;
         loop {
             if need_send {
                 self.ep.send_1rtt_raw(
@@ -113,9 +116,16 @@ impl PersistentRpcChannel {
                         continue;
                     };
                     if let NodeRpcResponse::RetryWithCookie { cookie } = decoded {
+                        cookie_retries += 1;
+                        if cookie_retries > MAX_COOKIE_RETRIES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "RPC server rejected return-routability cookie repeatedly",
+                            ));
+                        }
                         let wrapped = NodeRpcRequest::WithCookie {
                             cookie,
-                            inner: Box::new(request.clone()),
+                            inner: Box::new(active_req.clone()),
                         };
                         self.payload_buf.clear();
                         wrapped.encode_into(&mut self.payload_buf);
@@ -127,7 +137,7 @@ impl PersistentRpcChannel {
                         retry_after_ms,
                     } = decoded
                     {
-                        if op_id != contract_op_id(&request.encode()) {
+                        if op_id != orig_op_id {
                             // A late answer to an earlier request on this socket.
                             need_send = false;
                             continue;
@@ -140,9 +150,10 @@ impl PersistentRpcChannel {
                         }
                         pending = Some(decoded);
                         std::thread::sleep(contract_retry_delay(retry_after_ms));
+                        active_req = NodeRpcRequest::GetContractReceipt { op_id };
+                        cookie_retries = 0;
                         self.payload_buf.clear();
-                        NodeRpcRequest::GetContractReceipt { op_id }
-                            .encode_into(&mut self.payload_buf);
+                        active_req.encode_into(&mut self.payload_buf);
                         need_send = true;
                         continue;
                     }
@@ -150,7 +161,7 @@ impl PersistentRpcChannel {
                     if let (
                         NodeRpcRequest::SubmitBulletproofFastPay { tx, .. },
                         NodeRpcResponse::FastPayReceipt { tx_id, .. },
-                    ) = (request, &decoded)
+                    ) = (unwrap_cookie_request(request), &decoded)
                         && tx.id != *tx_id
                     {
                         need_send = false;
@@ -180,32 +191,104 @@ pub(crate) fn contract_retry_delay(retry_after_ms: u32) -> Duration {
     Duration::from_millis(u64::from(retry_after_ms).clamp(20, 1_000))
 }
 
-/// Every unclaimed stealth output `node` knows, fetched a page at a time. Nodes used to list
-/// only the first 32, so a payment that sorted later could never be found by its recipient
-/// (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.4). A node from before paging returns one short
-/// page, which ends the loop.
+/// Maximum pages fetched by [`fetch_all_stealth_outputs`] (`1,024 * 32 = 32,768` global node cap, `NODE-16`).
+pub const MAX_STEALTH_OUTPUT_PAGES: usize = 1_024;
+const MAX_COOKIE_RETRIES: usize = 3;
+
+fn unwrap_cookie_request(mut req: &NodeRpcRequest) -> &NodeRpcRequest {
+    while let NodeRpcRequest::WithCookie { inner, .. } = req {
+        req = inner;
+    }
+    req
+}
+
+/// Maximum distinct candidate announcements accepted per funded `one_time_address` (`NODE-03`).
+pub const MAX_CANDIDATES_PER_STEALTH_ADDRESS: usize = 4;
+
+/// Every unclaimed stealth output `node` knows, fetched a page at a time with strict page count
+/// (`<= 1,024`) and strictly ascending cross-page `Address` cursor enforcement (`NODE-16`) while
+/// allowing up to [`MAX_CANDIDATES_PER_STEALTH_ADDRESS`] distinct candidate announcements per
+/// `Address` (`NODE-03`) so front-run garbage never hides the genuine sender's announcement.
 pub fn fetch_all_stealth_outputs(
     node: SocketAddr,
     timeout: Duration,
 ) -> io::Result<Vec<StealthOutputRecordV2>> {
+    let mut channel = PersistentRpcChannel::connect(node)?;
     let mut all = Vec::new();
     let mut req = NodeRpcRequest::GetStealthOutputsV2;
-    loop {
-        let NodeRpcResponse::StealthOutputsV2 { outputs } = rpc_call(node, &req, timeout)? else {
+    let mut prev_cursor: Option<xcr_types::Address> = None;
+    for _ in 0..MAX_STEALTH_OUTPUT_PAGES {
+        let NodeRpcResponse::StealthOutputsV2 { outputs } = channel.call(&req, timeout)? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected stealth output listing reply",
             ));
         };
-        let after = (outputs.len() >= STEALTH_OUTPUTS_PER_PAGE)
-            .then(|| outputs.last().map(|o| o.0))
-            .flatten();
-        all.extend(outputs);
-        match after {
-            Some(after) => req = NodeRpcRequest::GetStealthOutputsAfter { after },
+        if outputs.len() > STEALTH_OUTPUTS_PER_PAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stealth output page exceeded STEALTH_OUTPUTS_PER_PAGE",
+            ));
+        }
+        let page_len = outputs.len();
+        let mut page_max = prev_cursor;
+        let mut same_addr_run = 0usize;
+        let mut run_seen: Vec<([u8; 32], u8, Vec<u8>)> = Vec::new();
+        for item in outputs {
+            if prev_cursor.is_some_and(|cur| item.0.0 <= cur.0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stealth output page did not advance past previous cursor",
+                ));
+            }
+            if let Some(last) = page_max {
+                if item.0.0 < last.0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stealth output listing is not in non-decreasing Address order",
+                    ));
+                }
+                if item.0 == last {
+                    same_addr_run += 1;
+                    if same_addr_run > MAX_CANDIDATES_PER_STEALTH_ADDRESS
+                        || run_seen
+                            .iter()
+                            .any(|(eph, vt, ct)| *eph == item.2 && *vt == item.3 && *ct == item.5)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stealth output page exceeded per-address candidate bound or duplicated entry",
+                        ));
+                    }
+                    run_seen.push((item.2, item.3, item.5.clone()));
+                } else {
+                    same_addr_run = 1;
+                    run_seen.clear();
+                    run_seen.push((item.2, item.3, item.5.clone()));
+                }
+            } else {
+                same_addr_run = 1;
+                run_seen.push((item.2, item.3, item.5.clone()));
+            }
+            page_max = Some(item.0);
+            all.push(item);
+        }
+        if all.len() >= MAX_STEALTH_OUTPUT_PAGES * STEALTH_OUTPUTS_PER_PAGE {
+            return Ok(all);
+        }
+        // Honest nodes never split a single `Address`'s `<= 4` candidates across pages, so a page
+        // may have `STEALTH_OUTPUTS_PER_PAGE - 3 ..= STEALTH_OUTPUTS_PER_PAGE` items when full.
+        let min_full_page = STEALTH_OUTPUTS_PER_PAGE.saturating_sub(MAX_CANDIDATES_PER_STEALTH_ADDRESS - 1);
+        let may_have_more = page_len >= min_full_page && page_max != prev_cursor;
+        match page_max.filter(|_| may_have_more) {
+            Some(after) => {
+                prev_cursor = Some(after);
+                req = NodeRpcRequest::GetStealthOutputsAfter { after };
+            }
             None => return Ok(all),
         }
     }
+    Ok(all)
 }
 
 /// Sends a 1-RTT UDP RPC request to `node_addr` with automatic idempotent packet-loss retry.
@@ -226,11 +309,13 @@ pub fn rpc_call(
         timeout.min(Duration::from_millis(1_800))
     };
     let mut ep = UdpQuicEndpoint::bind(local_bind, 0xc11e_0001, attempt_timeout)?;
+    let mut active_req = unwrap_cookie_request(request).clone();
     let mut payload = request.encode();
-    let op_id = contract_op_id(&payload);
+    let op_id = contract_op_id(&active_req.encode());
     let started = Instant::now();
     let mut deadline = started + timeout;
     let mut pending: Option<NodeRpcResponse> = None;
+    let mut cookie_retries = 0usize;
     loop {
         ep.send_1rtt_raw(node_addr, ChannelTag::ClientRpcRequest, &payload)?;
         match ep.recv_packet() {
@@ -251,9 +336,16 @@ pub fn rpc_call(
                     io::Error::new(io::ErrorKind::InvalidData, "malformed RPC reply payload")
                 })?;
                 if let NodeRpcResponse::RetryWithCookie { cookie } = decoded {
+                    cookie_retries += 1;
+                    if cookie_retries > MAX_COOKIE_RETRIES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "RPC server rejected return-routability cookie repeatedly",
+                        ));
+                    }
                     payload = NodeRpcRequest::WithCookie {
                         cookie,
-                        inner: Box::new(request.clone()),
+                        inner: Box::new(active_req.clone()),
                     }
                     .encode();
                     continue;
@@ -274,7 +366,9 @@ pub fn rpc_call(
                     }
                     pending = Some(decoded);
                     std::thread::sleep(contract_retry_delay(retry_after_ms));
-                    payload = NodeRpcRequest::GetContractReceipt { op_id }.encode();
+                    active_req = NodeRpcRequest::GetContractReceipt { op_id };
+                    cookie_retries = 0;
+                    payload = active_req.encode();
                     continue;
                 }
                 return Ok(decoded);
@@ -288,5 +382,77 @@ pub fn rpc_call(
             }
             Err(e) => return pending.ok_or(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use xcr_crypto::STEALTH_KEM_CT_BYTES;
+    use xcr_types::Address;
+
+    #[test]
+    fn stealth_pagination_rejects_stagnant_cursor_and_retries_cookie_node_16() {
+        let mut server =
+            UdpQuicEndpoint::bind_loopback(0x9901, Duration::from_millis(150)).unwrap();
+        let server_addr = server.local_addr();
+
+        let handle = thread::spawn(move || {
+            // 1. First call arrives without cookie -> challenge with `RetryWithCookie`:
+            let (src1, pkt1) = server.recv_packet().unwrap();
+            let req1 = NodeRpcRequest::decode(&pkt1.frame.payload).unwrap();
+            assert!(matches!(req1, NodeRpcRequest::GetStealthOutputsV2));
+            let expected_cookie = [0x42u8; 8];
+            let challenge = NodeRpcResponse::RetryWithCookie {
+                cookie: expected_cookie,
+            };
+            server
+                .send_1rtt_raw(src1, ChannelTag::ClientRpcResponse, &challenge.encode())
+                .unwrap();
+
+            // 2. Client retries wrapped in `WithCookie` -> return a page whose items violate
+            // strict ascending order (`[2; 32]` repeated twice) to simulate a malicious loop trap:
+            let (src2, pkt2) = server.recv_packet().unwrap();
+            let req2 = NodeRpcRequest::decode(&pkt2.frame.payload).unwrap();
+            match req2 {
+                NodeRpcRequest::WithCookie { cookie, inner } => {
+                    assert_eq!(cookie, expected_cookie);
+                    assert!(matches!(*inner, NodeRpcRequest::GetStealthOutputsV2));
+                }
+                other => panic!("expected WithCookie retry, got {other:?}"),
+            }
+            let poisoned_page = vec![
+                (
+                    Address::from_bytes([2u8; 32]),
+                    xcr_types::Amount::from_bits(1_000),
+                    [0x11u8; 32],
+                    7u8,
+                    Vec::new(),
+                    vec![0xaa; STEALTH_KEM_CT_BYTES],
+                ),
+                (
+                    Address::from_bytes([1u8; 32]),
+                    xcr_types::Amount::from_bits(2_000),
+                    [0x22u8; 32],
+                    8u8,
+                    Vec::new(),
+                    vec![0xbb; STEALTH_KEM_CT_BYTES],
+                ),
+            ];
+            let reply = NodeRpcResponse::StealthOutputsV2 {
+                outputs: poisoned_page,
+            };
+            server
+                .send_1rtt_raw(src2, ChannelTag::ClientRpcResponse, &reply.encode())
+                .unwrap();
+            // Process the client's `XQR1` cookie reply so `server` resends the fragmented page:
+            let _ = server.recv_packet();
+        });
+
+        let err = fetch_all_stealth_outputs(server_addr, Duration::from_millis(800))
+            .expect_err("duplicate/non-ascending stealth cursor must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        handle.join().unwrap();
     }
 }

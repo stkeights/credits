@@ -145,7 +145,7 @@ fn wallet(dir: &Path, name: &str, node: SocketAddr) -> Wallet {
 
 fn balance(w: &Wallet, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(&w.path), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }

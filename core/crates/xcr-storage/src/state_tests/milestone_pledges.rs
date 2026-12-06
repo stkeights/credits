@@ -42,7 +42,7 @@ use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{EpochId, PocketState};
+use xcr_types::{AccountState, EpochId};
 
 const DEADLINE: u64 = 1_900_000_000;
 
@@ -96,7 +96,7 @@ fn record(n: u8, pledge: StoredMilestonePledge) -> WalRecord {
     WalRecord::UpsertMilestonePledge {
         tx_id: Hash32::from_bytes([n; 32]),
         pledge,
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     }
 }
@@ -111,7 +111,7 @@ fn record_round_trips_under_tag_53() {
     let rec = WalRecord::UpsertMilestonePledge {
         tx_id: Hash32::from_bytes([1; 32]),
         pledge: p,
-        pocket_updates: vec![(addr(4), xcr(22))],
+        account_updates: vec![(addr(4), xcr(22))],
         fee_burned: Amount::from_bits(3),
     };
     let mut out = Vec::new();
@@ -199,19 +199,19 @@ fn pledge_survives_restart_compaction_and_sync_and_ends_clean() {
             payouts: Vec::new(),
         })
         .unwrap();
-    let kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [1; 32]);
+    let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [1; 32]);
     let backer = kp.address();
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: backer,
             public_key: kp.public_key(),
-            state: PocketState::new(xcr(100), xcr(500)),
+            state: AccountState::new(xcr(100), xcr(500)),
         })
         .unwrap();
     let empty_root = ledger.state_merkle_root();
     let accounted = ledger.total_live_accounted_bits();
 
-    // The backer pledges 40: the money leaves the Pocket and is held by the pledge.
+    // The backer pledges 40: the money leaves the Account and is held by the pledge.
     let mut p = pledge(MILESTONE_FUNDED);
     p.pledges = vec![(backer, xcr(40))];
     let tx_id = Hash32::from_bytes([0x53; 32]);
@@ -219,7 +219,7 @@ fn pledge_survives_restart_compaction_and_sync_and_ends_clean() {
         .append(WalRecord::UpsertMilestonePledge {
             tx_id,
             pledge: p.clone(),
-            pocket_updates: vec![(backer, xcr(60))],
+            account_updates: vec![(backer, xcr(60))],
             fee_burned: Amount::ZERO,
         })
         .unwrap();
@@ -232,8 +232,8 @@ fn pledge_survives_restart_compaction_and_sync_and_ends_clean() {
     // What catch-up sync sends rebuilds the same pledge.
     let snapshot = ledger.contract_snapshot_records(Some(tx_id));
     assert!(snapshot.iter().any(
-        |r| matches!(r, WalRecord::UpsertMilestonePledge { pledge, pocket_updates, .. }
-            if *pledge == p && pocket_updates.is_empty())
+        |r| matches!(r, WalRecord::UpsertMilestonePledge { pledge, account_updates, .. }
+            if *pledge == p && account_updates.is_empty())
     ));
     drop(ledger);
 
@@ -271,7 +271,7 @@ fn pledge_survives_restart_compaction_and_sync_and_ends_clean() {
         .append(WalRecord::UpsertMilestonePledge {
             tx_id: Hash32::from_bytes([3; 32]),
             pledge: paid,
-            pocket_updates: vec![(backer, xcr(100))],
+            account_updates: vec![(backer, xcr(100))],
             fee_burned: Amount::ZERO,
         })
         .unwrap();

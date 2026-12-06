@@ -45,11 +45,11 @@ use crate::payments::PaymentsCtx;
 use crate::pq_wallet::{
     cli_pool_legacy_sweep, export_legacy_sweep_key_with_seed, pool_spending_key,
 };
-use crate::{cli_resolve_pocket_address, cli_sidecar_path, resolve_recipient_destination};
+use crate::{cli_resolve_account_address, cli_sidecar_path, resolve_recipient_destination};
 use xcr_crypto::{StealthMetaAddress, os_random_16, os_random_32};
 use xcr_net_link::{
-    FinalizedLegacyEntryWire, HeartbeatPingWire, LegacyCancelClaimWire, LegacyOwnerStatusWire,
-    LegacySetPolicyWire, LegacyStatusQueryWire, NodeRpcRequest, NodeRpcResponse,
+    FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
+    LegacyStatusQueryWire, NodeRpcRequest, NodeRpcResponse, ProofOfLifeWire,
 };
 use xcr_sdk::{
     EncryptedActivityLog, MAX_LEGACY_NOTE_TEXT_BYTES, build_direct_legacy_allocation,
@@ -206,7 +206,7 @@ pub fn build_legacy_policy_from_specs(
     if specs.is_empty() || specs.len() > MAX_LEGACY_RECIPIENTS {
         return Err(bad_input("invalid Legacy Split recipient count"));
     }
-    let owner = xcr_sdk::pocket_keypair(seed).address();
+    let owner = xcr_sdk::account_keypair(seed).address();
     let pool_owner_commitment = pool_spending_key(seed).legacy_pool_commitment();
     let mut allocations = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -238,7 +238,7 @@ pub fn build_legacy_policy_from_specs(
                     "recipient `{trimmed}` is a public Pocket address, not a stealth address (`address/private:...` or `@handle`): use their stealth address to attach an encrypted personal message"
                 )));
             }
-            let addr = cli_resolve_pocket_address(trimmed, node)?;
+            let addr = cli_resolve_account_address(trimmed, node)?;
             let alloc = build_direct_legacy_allocation(addr, spec.share_bps)
                 .ok_or_else(|| bad_input("invalid direct allocation share_bps"))?;
             allocations.push(alloc);
@@ -262,7 +262,7 @@ pub fn set_legacy_policy_with_seed(
     fee: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let owner = kp.address();
     let clear = policy.is_none();
     let salt = os_random_16();
@@ -310,7 +310,7 @@ pub fn fetch_legacy_owner_status_with_seed(
     seed: &[u8; 32],
     node: SocketAddr,
 ) -> io::Result<LegacyOwnerStatusWire> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let owner = kp.address();
     let epoch = node_epoch(node)?;
     let digest = legacy_status_query_digest(&crate::cli_chain(), &owner, epoch);
@@ -385,10 +385,10 @@ fn fetch_finalized_legacies(node: SocketAddr) -> io::Result<Vec<FinalizedLegacyE
     Ok(all_entries)
 }
 
-/// Sends a zero-fee signed `HeartbeatPing` resetting `last_active_epoch` (and cancelling any
+/// Sends a zero-fee signed `ProofOfLife` resetting `last_active_epoch` (and cancelling any
 /// pending claim).
 pub fn heartbeat_ping_with_seed(seed: &[u8; 32], node: SocketAddr) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let owner = kp.address();
     let epoch = node_epoch(node)?;
     let salt = os_random_16();
@@ -396,7 +396,7 @@ pub fn heartbeat_ping_with_seed(seed: &[u8; 32], node: SocketAddr) -> io::Result
     let sig = sign_legacy_owner(&mut kp, &tx_id);
     rpc_call(
         node,
-        &NodeRpcRequest::HeartbeatPing(HeartbeatPingWire {
+        &NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
             tx_id,
             owner,
             owner_pubkey: kp.public_key(),
@@ -415,7 +415,7 @@ pub fn cancel_legacy_claim_with_seed(
     guardian_ctx: Option<&PaymentsCtx<'_>>,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::pocket_keypair(seed);
+    let mut kp = xcr_sdk::account_keypair(seed);
     let owner = kp.address();
     let epoch = node_epoch(node)?;
     let salt = os_random_16();
@@ -460,7 +460,7 @@ pub struct DiscoveredFinalizedLegacy {
 /// Pages through **finalized** estates (`GetFinalizedLegacies { start_index }`),
 /// trial-decrypts stealth allocations addressed to `seed`'s `StealthKeypair`, opens any 512-byte
 /// encrypted personal message, and (when `claim_now == true`) claims any unclaimed stealth XCR
-/// directly into `seed`'s Pocket! A share left to `seed`'s Pocket address waits in a held
+/// directly into `seed`'s Account! A share left to `seed`'s Account address waits in a held
 /// payment while the heirs' claim window is open (`heir_escrow_claim_id`), and is claimed too.
 /// Claiming is how an heir shows they are alive: shares nobody claims within the window go to
 /// the heirs who did (`docs/LONG_TERM_SUSTAINABILITY.md` #19).
@@ -470,8 +470,8 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
     claim_now: bool,
     node: SocketAddr,
 ) -> io::Result<Vec<DiscoveredFinalizedLegacy>> {
-    let pocket_kp = xcr_sdk::pocket_keypair(seed);
-    let pocket_addr = pocket_kp.address();
+    let account_kp = xcr_sdk::account_keypair(seed);
+    let account_addr = account_kp.address();
     let stealth_kp = xcr_sdk::stealth_keypair(seed);
 
     let all_entries = fetch_finalized_legacies(node)?;
@@ -479,7 +479,7 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
     let mut found = Vec::new();
     for entry in &all_entries {
         for (idx, alloc) in entry.allocations.iter().enumerate() {
-            if alloc.kem_ciphertext.is_empty() && alloc.destination == pocket_addr {
+            if alloc.kem_ciphertext.is_empty() && alloc.destination == account_addr {
                 let mut claimed_amount = Amount::ZERO;
                 let mut claimed = false;
                 // Each wave in turn, until one that does not exist: one already claimed
@@ -489,7 +489,7 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
                         break;
                     }
                     let claim_id = heir_escrow_claim_id(&entry.deceased_owner, idx, wave);
-                    let (actor, actor_pubkey, _, sig65) =
+                    let (actor, actor_pubkey, _, signature_bytes) =
                         sign_held_payment_claim(&crate::cli_chain(), seed, &claim_id);
                     let Ok(NodeRpcResponse::ContractReceipt {
                         accepted: true,
@@ -501,7 +501,7 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
                             claim_id,
                             actor,
                             actor_pubkey,
-                            sig65,
+                            signature_bytes,
                         },
                         RPC_TIMEOUT,
                     )
@@ -514,7 +514,7 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
                 found.push(DiscoveredFinalizedLegacy {
                     deceased_owner: entry.deceased_owner,
                     finalized_epoch: entry.finalized_epoch,
-                    one_time_address: pocket_addr,
+                    one_time_address: account_addr,
                     share_bps: alloc.share_bps,
                     personal_note: String::new(),
                     claimed_amount,
@@ -522,14 +522,17 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
                 });
                 continue;
             }
-            if let Some((one_time_address, share_bps, kdf, personal_note)) =
+            if let Some((one_time_address, share_bps, stealth_tweak, personal_note)) =
                 scan_finalized_legacy_allocation(&stealth_kp, alloc)
             {
                 let mut claimed_amount = Amount::ZERO;
                 let mut claimed = false;
                 if claim_now {
-                    let claim_sig =
-                        stealth_kp.sign_claim(&crate::cli_chain(), &one_time_address, &pocket_addr);
+                    let claim_sig = stealth_kp.sign_claim(
+                        &crate::cli_chain(),
+                        &one_time_address,
+                        &account_addr,
+                    );
                     if let Ok(NodeRpcResponse::StealthClaimReceipt {
                         accepted: true,
                         claimed_amount: amt,
@@ -538,10 +541,10 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
                         node,
                         &NodeRpcRequest::ClaimStealthUtxo {
                             one_time_address,
-                            claimant_pocket: pocket_addr,
-                            claimant_pubkey: pocket_kp.public_key(),
+                            claimant_account: account_addr,
+                            claimant_pubkey: account_kp.public_key(),
                             spend_pub: stealth_kp.meta_address().spend_pub,
-                            kdf,
+                            stealth_tweak,
                             claim_signature: claim_sig,
                         },
                         RPC_TIMEOUT,
@@ -585,7 +588,7 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
     Ok(found)
 }
 
-/// Exports `(owner_pocket_address, xcrlegacy1_...)` so an estate executor or family lawyer can
+/// Exports `(owner_account_address, xcrlegacy1_...)` so an estate executor or family lawyer can
 /// sweep private STARK shielded pool notes into the finalized `LegacySplitPolicy` router without
 /// ever holding spend authority (`ask`).
 pub fn export_executor_card(seed: &[u8; 32]) -> (Address, String) {

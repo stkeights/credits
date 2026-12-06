@@ -553,17 +553,17 @@ pub fn cli_read_activity_history(wallet_path: &WalletFile) -> io::Result<Vec<Act
     Ok(log.entries().to_vec())
 }
 
-/// Signs an `xcrown1_` proof that this wallet controls its pocket address, for an exchange that
+/// Signs an `xcrown1_` proof that this wallet controls its account address, for an exchange that
 /// must check a self-hosted wallet (`docs/FINANCIAL_REGULATION.md` 2.2).
 pub fn cli_prove_address(
     wallet_path: &WalletFile,
     challenge: &str,
 ) -> io::Result<(Address, String)> {
     let master = load_wallet_seed(wallet_path)?;
-    let proof = xcr_sdk::prove_pocket_ownership(&crate::cli_chain(), &master, challenge)
+    let proof = xcr_sdk::prove_account_ownership(&crate::cli_chain(), &master, challenge)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     Ok((
-        xcr_sdk::wallet_keys::pocket_keypair(&master).address(),
+        xcr_sdk::wallet_keys::account_keypair(&master).address(),
         proof,
     ))
 }
@@ -571,7 +571,7 @@ pub fn cli_prove_address(
 /// Whether a wallet file's seed is safe to keep (see `xcr_sdk::is_current_seed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeedCheck {
-    /// The wallet's pocket address.
+    /// The wallet's account address.
     pub address: Address,
     /// `true` if the seed carries this version's mark. `false` means an earlier build made it and
     /// it may be guessable: move the money to a new wallet.
@@ -586,7 +586,7 @@ pub fn cli_check_seed(wallet_path: &WalletFile) -> io::Result<SeedCheck> {
     let raw = read_wallet_file(wallet_path)?;
     let seed = load_master_seed(wallet_path)?;
     Ok(SeedCheck {
-        address: xcr_sdk::pocket_keypair(&cli_keys_seed(&seed)).address(),
+        address: xcr_sdk::account_keypair(&cli_keys_seed(&seed)).address(),
         current: xcr_sdk::is_current_seed(&seed),
         file_leaks_seed: xcr_sdk::keystore_leaks_seed(&raw, &seed),
     })
@@ -595,7 +595,7 @@ pub fn cli_check_seed(wallet_path: &WalletFile) -> io::Result<SeedCheck> {
 /// What [`cli_move_wallet`] did.
 #[derive(Clone, Debug)]
 pub struct MoveWalletReport {
-    /// The new wallet's pocket address.
+    /// The new wallet's account address.
     pub new_address: Address,
     /// The new wallet's printable 24-word card, when this call created it. `None` when an earlier,
     /// interrupted move had already created it: its words were shown then.
@@ -645,12 +645,12 @@ pub fn cli_move_wallet(
     }
     let spendable = match rpc_call(
         node_addr,
-        &NodeRpcRequest::GetPocket {
-            address: xcr_sdk::pocket_keypair(&old_seed).address(),
+        &NodeRpcRequest::GetAccount {
+            address: xcr_sdk::account_keypair(&old_seed).address(),
         },
         DEFAULT_RPC_TIMEOUT,
     )? {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         _ => Amount::ZERO,
     };
     let moved = cli_move_to_new_wallet_with_seeds(&old_seed, &new_seed, spendable, node_addr)
@@ -659,15 +659,15 @@ pub fn cli_move_wallet(
             SafeSendError::Rejected(m) => io::Error::other(m),
         })?;
     Ok(MoveWalletReport {
-        new_address: xcr_sdk::pocket_keypair(&new_seed).address(),
+        new_address: xcr_sdk::account_keypair(&new_seed).address(),
         new_words_card: created.then(|| xcr_sdk::format_backup_card_24(&new_master)),
         moved,
     })
 }
 
-/// Initializes a new local wallet seed file and registers its `Spending Pocket` key
+/// Initializes a new local wallet seed file and registers its `Spending Account` key
 /// on `node_addr` with an initial devnet worker grant (`20.000000 XCR`) and the protocol's
-/// default daily limit (`DEFAULT_POCKET_DAILY_LIMIT`).
+/// default daily limit (`DEFAULT_ACCOUNT_DAILY_LIMIT`).
 pub fn cli_init_wallet(
     wallet_path: &WalletFile,
     seed_entropy: [u8; 32],
@@ -675,14 +675,14 @@ pub fn cli_init_wallet(
 ) -> io::Result<(Address, NodeRpcResponse)> {
     save_wallet_seed(wallet_path, &seed_entropy)?;
     let grant_from_miner = Amount::from_credits(20).unwrap();
-    let daily_limit = xcr_types::DEFAULT_POCKET_DAILY_LIMIT;
-    let (address, public_key, signature) = xcr_sdk::sign_pocket_registration(
+    let daily_limit = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
+    let (address, public_key, signature) = xcr_sdk::sign_account_registration(
         &cli_chain(),
         &cli_keys_seed(&seed_entropy),
         daily_limit,
         grant_from_miner,
     );
-    let req = NodeRpcRequest::RegisterPocket {
+    let req = NodeRpcRequest::RegisterAccount {
         address,
         public_key,
         grant_from_miner,

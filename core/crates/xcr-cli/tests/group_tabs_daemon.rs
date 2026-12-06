@@ -121,17 +121,17 @@ fn now() -> u64 {
 fn balance(addr: Address, node: SocketAddr) -> Amount {
     match rpc_call(
         node,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
         Duration::from_secs(8),
     )
     .unwrap()
     {
-        NodeRpcResponse::PocketInfo {
+        NodeRpcResponse::AccountInfo {
             found: true,
             balance,
             ..
         } => balance,
-        NodeRpcResponse::PocketInfo { found: false, .. } => Amount::ZERO,
+        NodeRpcResponse::AccountInfo { found: false, .. } => Amount::ZERO,
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -157,7 +157,7 @@ impl Device {
     }
 
     fn address(&self) -> Address {
-        xcr_sdk::pocket_keypair(&self.seed()).address()
+        xcr_sdk::account_keypair(&self.seed()).address()
     }
 
     fn book(&self) -> PathBuf {
@@ -429,7 +429,7 @@ fn group_tab_settles_on_a_real_daemon() {
     assert!(settled.contains("nobody owes anything"), "{settled}");
 
     // --- A payment the node refuses leaves no record behind. ---
-    // Alice owes Dave, whose pocket doesn't exist on chain, so the Bundle can't pay him.
+    // Alice owes Dave, whose account doesn't exist on chain, so the Bundle can't pay him.
     let flat = dave.cli_out(
         &["group-tab-create", "--name", "Flat", "--as", "Dave"],
         "flat.txt",

@@ -64,18 +64,59 @@ fn members() -> Vec<String> {
 #[test]
 fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
     let lock = fs::read_to_string(root().join("Cargo.lock")).unwrap();
-    let external: Vec<&str> = lock.lines().filter(|l| l.starts_with("source =")).collect();
+    let external: Vec<&str> = lock
+        .lines()
+        .filter(|l| l.starts_with("source ="))
+        .filter(|l| !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-immutable.git"))
+        .collect();
     assert!(
         external.is_empty(),
         "third-party crates in Cargo.lock: {external:?}"
     );
-    let packages = lock.matches("[[package]]").count();
+    let local_names: Vec<&str> = lock
+        .split("[[package]]")
+        .skip(1)
+        .filter(|pkg| !pkg.lines().any(|l| l.starts_with("source =")))
+        .filter_map(|pkg| {
+            pkg.lines()
+                .find_map(|l| l.strip_prefix("name = \"")?.strip_suffix('"'))
+        })
+        .collect();
     let members = members();
-    assert_eq!(
-        packages,
-        members.len(),
-        "Cargo.lock packages are exactly the workspace"
-    );
+    let local_patch_active = root().join(".cargo/local-patch.toml").is_file();
+    const IMMUTABLE_CRATES: &[&str] = &[
+        "xcr-types",
+        "xcr-codec",
+        "xcr-net-protocol",
+        "xcr-os-rng",
+        "xcr-crypto",
+        "xcr-zk",
+        "xcr-stark",
+        "xcr-ponc",
+        "xcr-consensus",
+        "xcr-net-operator",
+        "xcr-state",
+        "xcr-contracts",
+        "xcr-request-handlers",
+    ];
+    if local_patch_active {
+        for &pkg in &local_names {
+            assert!(
+                members.iter().any(|m| m == pkg) || IMMUTABLE_CRATES.contains(&pkg),
+                "unexpected local package in Cargo.lock under local-patch: {pkg}"
+            );
+        }
+        assert!(
+            members.iter().all(|m| local_names.contains(&m.as_str())),
+            "missing workspace member in Cargo.lock"
+        );
+    } else {
+        assert_eq!(
+            local_names.len(),
+            members.len(),
+            "Cargo.lock local packages are exactly the workspace"
+        );
+    }
     for dir in fs::read_dir(root().join("crates")).unwrap().flatten() {
         let name = dir.file_name().to_string_lossy().into_owned();
         if dir.path().join("Cargo.toml").exists() {
@@ -132,7 +173,7 @@ fn only_the_two_operating_system_crates_may_use_unsafe_code() {
         }
     }
     allowed.sort();
-    assert_eq!(allowed, ["xcr-gpu-sys", "xcr-os-rng"]);
+    assert_eq!(allowed, ["xcr-gpu-sys"]);
     assert_eq!(denied, ["xcr-secrets"]);
     // In `xcr-secrets` exactly one item allows it: the Windows module of `owner_only`. The
     // volatile wipe every crate uses is `xcr-os-rng`'s.

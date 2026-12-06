@@ -40,7 +40,7 @@ use std::fs;
 
 use xcr_cli::WalletFile;
 use xcr_cli::{
-    cli_export_backup_words, cli_export_pocket_identity, cli_release_keygen, save_wallet_seed,
+    cli_export_account_identity, cli_export_backup_words, cli_release_keygen, save_wallet_seed,
     set_cli_network,
 };
 use xcr_consensus::NetworkProfile;
@@ -61,8 +61,8 @@ fn one_wallet_file_signs_with_each_networks_own_keys() {
         NetworkProfile::LocalDevnet,
     ] {
         set_cli_network(network);
-        let (address, _) = cli_export_pocket_identity(&WalletFile::new(&wallet)).unwrap();
-        let expected = xcr_sdk::pocket_keypair(&xcr_sdk::network_seed(&master, network)).address();
+        let (address, _) = cli_export_account_identity(&WalletFile::new(&wallet)).unwrap();
+        let expected = xcr_sdk::account_keypair(&xcr_sdk::network_seed(&master, network)).address();
         assert_eq!(address, expected, "{network:?}");
         let (words, _) = cli_export_backup_words(&WalletFile::new(&wallet)).unwrap();
         let release = cli_release_keygen(&WalletFile::new(&wallet)).unwrap();
@@ -73,7 +73,7 @@ fn one_wallet_file_signs_with_each_networks_own_keys() {
     assert_ne!(seen[0].0, seen[2].0);
     assert_ne!(seen[1].0, seen[2].0);
     // ...none of them the master seed's own (what wallets used before keys were per network)...
-    let old = xcr_sdk::pocket_keypair(&master).address();
+    let old = xcr_sdk::account_keypair(&master).address();
     assert!(seen.iter().all(|(a, _, _)| *a != old));
     // ...while the recovery words and the release key are the same everywhere.
     assert!(

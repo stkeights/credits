@@ -107,14 +107,16 @@ impl InboundHandshakes {
 
     /// `true` while `src` has a handshake here that is still waiting for its flight 3.
     pub fn contains(&self, src: &SocketAddr, now: Instant) -> bool {
+        let src = crate::transport::canonical_peer_addr(*src);
         self.pending
-            .get(src)
+            .get(&src)
             .is_some_and(|p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL)
     }
 
     /// Drops the handshake `src` started, if any.
     pub fn forget(&mut self, src: &SocketAddr) {
-        self.pending.remove(src);
+        let src = crate::transport::canonical_peer_addr(*src);
+        self.pending.remove(&src);
     }
 
     /// Drops every handshake older than [`INBOUND_HANDSHAKE_TTL`].
@@ -140,6 +142,7 @@ impl InboundHandshakes {
         if init.network_id != self.network_id {
             return None;
         }
+        let src = crate::transport::canonical_peer_addr(src);
         self.expire(now);
         let init_id = domain_hash(
             "XCR.NET.INBOUND_HANDSHAKE_ID.V1",
@@ -184,6 +187,7 @@ impl InboundHandshakes {
         auth: &HandshakeAuth,
         now: Instant,
     ) -> Option<(SessionCipher, HandshakeAuth, AuthenticatedPeer)> {
+        let src = crate::transport::canonical_peer_addr(src);
         if !self.contains(&src, now) {
             self.pending.remove(&src);
             return None;
@@ -201,11 +205,15 @@ impl InboundHandshakes {
         }
     }
 
-    /// Makes room for one more entry from `src`: the oldest from its IP address if that
-    /// address is at its limit, otherwise the oldest of all if the table is full.
+    /// Makes room for one more entry from `src`: the oldest from its IPv4 `/32` or IPv6 `/64`
+    /// prefix if that prefix is at its limit (`NODE-15`), otherwise the oldest of all if full.
     fn make_room(&mut self, src: SocketAddr) {
-        let ip = src.ip();
-        let from_ip = self.pending.keys().filter(|a| a.ip() == ip).count();
+        let bucket_key = handshake_source_bucket(src);
+        let from_bucket = self
+            .pending
+            .keys()
+            .filter(|a| handshake_source_bucket(**a) == bucket_key)
+            .count();
         let oldest = |keep: &dyn Fn(&SocketAddr) -> bool| {
             self.pending
                 .iter()
@@ -213,8 +221,8 @@ impl InboundHandshakes {
                 .min_by_key(|(_, p)| p.started)
                 .map(|(a, _)| *a)
         };
-        let evict = if from_ip >= MAX_INBOUND_HANDSHAKES_PER_IP {
-            oldest(&|a| a.ip() == ip)
+        let evict = if from_bucket >= MAX_INBOUND_HANDSHAKES_PER_IP {
+            oldest(&|a| handshake_source_bucket(*a) == bucket_key)
         } else if self.pending.len() >= MAX_INBOUND_HANDSHAKES {
             oldest(&|_| true)
         } else {
@@ -222,6 +230,25 @@ impl InboundHandshakes {
         };
         if let Some(addr) = evict {
             self.pending.remove(&addr);
+        }
+    }
+}
+
+fn handshake_source_bucket(addr: SocketAddr) -> [u8; 9] {
+    let addr = crate::transport::canonical_peer_addr(addr);
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            [4, o[0], o[1], o[2], o[3], 0, 0, 0, 0]
+        }
+        std::net::IpAddr::V6(v6) => {
+            let o = v6.octets();
+            if v6.is_loopback() {
+                [6, 0, 0, 0, 0, 0, 0, 0, 1]
+            } else {
+                // Group IPv6 clients by `/64` subnet so one `/64` allocation cannot evict global handshakes.
+                [6, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]
+            }
         }
     }
 }

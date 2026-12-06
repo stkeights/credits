@@ -42,10 +42,10 @@ use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{EpochId, PocketState};
+use xcr_types::{AccountState, EpochId};
 
 fn key(seed: u8) -> PublicKey {
-    Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [seed; 32]).public_key()
+    Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [seed; 32]).public_key()
 }
 
 fn temp_wal(name: &str) -> std::path::PathBuf {
@@ -91,7 +91,7 @@ fn record_round_trips_under_tag_51() {
             current: Some(key(3)),
             pending: Some((None, 1_900_000_000)),
         },
-        pocket_updates: vec![(Address::from_bytes([2; 32]), Amount::from_bits(7))],
+        account_updates: vec![(Address::from_bytes([2; 32]), Amount::from_bits(7))],
         fee_burned: Amount::from_bits(3),
     };
     let mut out = Vec::new();
@@ -164,13 +164,13 @@ fn record_survives_restart_compaction_and_sync_and_clears() {
             payouts: Vec::new(),
         })
         .unwrap();
-    let kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [1; 32]);
+    let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [1; 32]);
     let owner = kp.address();
     ledger
-        .append(WalRecord::UpsertPocket {
+        .append(WalRecord::UpsertAccount {
             address: owner,
             public_key: kp.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(100).unwrap(),
                 Amount::from_credits(500).unwrap(),
             ),
@@ -189,11 +189,11 @@ fn record_survives_restart_compaction_and_sync_and_clears() {
         .append(WalRecord::UpsertCopilot {
             tx_id,
             copilot,
-            pocket_updates: vec![(owner, balance)],
+            account_updates: vec![(owner, balance)],
             fee_burned: fee,
         })
         .unwrap();
-    assert_eq!(ledger.pockets[&owner].state.balance, balance);
+    assert_eq!(ledger.accounts[&owner].state.balance, balance);
     assert!(ledger.spent_nullifiers.contains(&tx_id));
     assert_eq!(ledger.copilot_record(&owner), Some(copilot.record()));
     let root = ledger.state_merkle_root();
@@ -202,8 +202,8 @@ fn record_survives_restart_compaction_and_sync_and_clears() {
     // What catch-up sync sends rebuilds the same record.
     let snapshot = ledger.contract_snapshot_records(Some(tx_id));
     assert!(snapshot.iter().any(
-        |r| matches!(r, WalRecord::UpsertCopilot { copilot: c, pocket_updates, .. }
-            if *c == copilot && pocket_updates.is_empty())
+        |r| matches!(r, WalRecord::UpsertCopilot { copilot: c, account_updates, .. }
+            if *c == copilot && account_updates.is_empty())
     ));
     drop(ledger);
 
@@ -227,7 +227,7 @@ fn record_survives_restart_compaction_and_sync_and_clears() {
                 current: None,
                 pending: None,
             },
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })
         .unwrap();

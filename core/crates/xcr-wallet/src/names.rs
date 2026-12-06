@@ -39,12 +39,16 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
+use xcr_crypto::StealthMetaAddress;
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
-use xcr_sdk::{format_xcr_handle, sign_handle_register, sign_handle_release, sign_handle_transfer};
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_sdk::{
+    format_xcr_handle, normalize_xcr_handle, sign_handle_register, sign_handle_release,
+    sign_handle_transfer,
+};
+use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_pocket_address;
+use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::load_wallet_seed;
 
 pub fn cli_register_handle(
@@ -62,7 +66,7 @@ pub fn cli_register_handle_with_seed(
     node_addr: SocketAddr,
 ) -> io::Result<(String, NodeRpcResponse)> {
     let stealth_uri = xcr_sdk::stealth_keypair(seed).meta_address().to_uri();
-    let (norm, owner, pk, fee, tx_id, sig65) =
+    let (norm, owner, pk, fee, tx_id, signature_bytes) =
         sign_handle_register(&crate::cli_chain(), seed, raw_handle, &stealth_uri)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let resp = rpc_call(
@@ -77,7 +81,7 @@ pub fn cli_register_handle_with_seed(
             stealth_uri,
             fee,
             salt: [0u8; 16],
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
@@ -92,15 +96,22 @@ pub fn cli_transfer_handle(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
+    let trimmed_uri = new_stealth_uri.trim();
+    if StealthMetaAddress::from_uri(trimmed_uri).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "new stealth URI is not a valid address/private:... stealth meta-address",
+        ));
+    }
     let seed = load_wallet_seed(wallet_path)?;
-    let new_owner = cli_resolve_pocket_address(new_owner_str, node_addr)?;
+    let new_owner = cli_resolve_account_address(new_owner_str, node_addr)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (norm, actor, pk, tx_id, sig65) = sign_handle_transfer(
+    let (norm, actor, pk, tx_id, signature_bytes) = sign_handle_transfer(
         &crate::cli_chain(),
         &seed,
         raw_handle,
         &new_owner,
-        new_stealth_uri,
+        trimmed_uri,
         fee,
         salt,
     )
@@ -114,10 +125,10 @@ pub fn cli_transfer_handle(
             actor,
             actor_pubkey: pk,
             target_owner: new_owner,
-            stealth_uri: new_stealth_uri.to_owned(),
+            stealth_uri: trimmed_uri.to_owned(),
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -132,7 +143,7 @@ pub fn cli_release_handle(
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (normalized_name, owner, owner_pubkey, tx_id, sig65) =
+    let (normalized_name, owner, owner_pubkey, tx_id, signature_bytes) =
         sign_handle_release(&crate::cli_chain(), &seed, raw_handle, fee, salt)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     rpc_call(
@@ -144,7 +155,7 @@ pub fn cli_release_handle(
             owner_pubkey,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )
@@ -154,11 +165,103 @@ pub fn cli_resolve_onchain_handle(
     raw_handle: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    rpc_call(
+    let canon = normalize_xcr_handle(raw_handle).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid @handle `{}`", raw_handle.trim()),
+        )
+    })?;
+    let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::ResolveHandle {
             name: raw_handle.to_owned(),
         },
         DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    validate_handle_resolution_response(&canon, resp)
+}
+
+pub(crate) fn validate_handle_resolution_response(
+    expected_canon: &str,
+    resp: NodeRpcResponse,
+) -> io::Result<NodeRpcResponse> {
+    if let NodeRpcResponse::HandleResolution {
+        found: true,
+        ref normalized_name,
+        ref owner,
+        ref stealth_uri,
+        ..
+    } = resp
+    {
+        if !normalized_name.eq_ignore_ascii_case(expected_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "RPC returned mismatched handle `{normalized_name}` for `{expected_canon}`"
+                ),
+            ));
+        }
+        if *owner == Address([0u8; 32]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("RPC returned all-zero owner for handle `@{expected_canon}.xcr`"),
+            ));
+        }
+        if StealthMetaAddress::from_uri(stealth_uri).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("RPC returned invalid stealth URI for handle `@{expected_canon}.xcr`"),
+            ));
+        }
+    }
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_resolution_rejects_mismatched_name_zero_owner_and_bad_stealth_uri() {
+        let valid_uri = xcr_sdk::stealth_keypair(&[0x55; 32])
+            .meta_address()
+            .to_uri();
+        let owner = Address([0x11; 32]);
+
+        let ok = NodeRpcResponse::HandleResolution {
+            found: true,
+            normalized_name: "alice".to_owned(),
+            owner,
+            stealth_uri: valid_uri.clone(),
+            owner_since_epoch: 1,
+        };
+        assert!(validate_handle_resolution_response("alice", ok).is_ok());
+
+        let wrong_name = NodeRpcResponse::HandleResolution {
+            found: true,
+            normalized_name: "mallory".to_owned(),
+            owner,
+            stealth_uri: valid_uri.clone(),
+            owner_since_epoch: 1,
+        };
+        assert!(validate_handle_resolution_response("alice", wrong_name).is_err());
+
+        let zero_owner = NodeRpcResponse::HandleResolution {
+            found: true,
+            normalized_name: "alice".to_owned(),
+            owner: Address([0u8; 32]),
+            stealth_uri: valid_uri,
+            owner_since_epoch: 1,
+        };
+        assert!(validate_handle_resolution_response("alice", zero_owner).is_err());
+
+        let bad_uri = NodeRpcResponse::HandleResolution {
+            found: true,
+            normalized_name: "alice".to_owned(),
+            owner,
+            stealth_uri: "address/private:not_valid_hex".to_owned(),
+            owner_since_epoch: 1,
+        };
+        assert!(validate_handle_resolution_response("alice", bad_uri).is_err());
+    }
 }

@@ -146,20 +146,20 @@ mod tests {
         // Changing these would move every wallet's address: pin them.
         let seed = [42u8; 32];
         assert_eq!(
-            legacy_pocket_keypair(&seed).address(),
+            legacy_account_keypair(&seed).address(),
             Keypair::from_seed(
-                SignatureScheme::PocketSchnorr25519,
+                SignatureScheme::AccountSchnorr25519,
                 domain_hash("XCR.WALLET.POCKET_KEY.V1", &[&seed]).0
             )
             .address()
         );
-        assert_eq!(pocket_keypair(&seed).public_key().scheme, ACCOUNT_SCHEME);
+        assert_eq!(account_keypair(&seed).public_key().scheme, ACCOUNT_SCHEME);
         assert_ne!(
-            pocket_keypair(&seed).address(),
-            legacy_pocket_keypair(&seed).address()
+            account_keypair(&seed).address(),
+            legacy_account_keypair(&seed).address()
         );
         assert_eq!(
-            pocket_keypair(&seed).address(),
+            account_keypair(&seed).address(),
             Keypair::from_seed(
                 SignatureScheme::HybridSchnorr25519MlDsa65,
                 domain_hash("XCR.WALLET.POCKET_KEY.V1", &[&seed]).0
@@ -184,18 +184,18 @@ mod tests {
         ];
         let addrs: Vec<_> = nets
             .iter()
-            .map(|n| pocket_keypair(&network_seed(&master, *n)).address())
+            .map(|n| account_keypair(&network_seed(&master, *n)).address())
             .collect();
         // Different on every network, and none is the address the master seed itself gives
         // (which is what wallets used before keys were per network).
         assert_ne!(addrs[0], addrs[1]);
         assert_ne!(addrs[0], addrs[2]);
         assert_ne!(addrs[1], addrs[2]);
-        assert!(!addrs.contains(&pocket_keypair(&master).address()));
+        assert!(!addrs.contains(&account_keypair(&master).address()));
         // A signature made with the practice-network key doesn't verify under the mainnet key.
-        let mut test_kp = pocket_keypair(&network_seed(&master, NetworkProfile::TestnetBeta));
+        let mut test_kp = account_keypair(&network_seed(&master, NetworkProfile::TestnetBeta));
         let sig = test_kp.sign(b"pay 5 XCR, nonce 0");
-        let main_pk = pocket_keypair(&network_seed(&master, NetworkProfile::Mainnet)).public_key();
+        let main_pk = account_keypair(&network_seed(&master, NetworkProfile::Mainnet)).public_key();
         assert!(!main_pk.verify(b"pay 5 XCR, nonce 0", &sig));
         // Pinned: changing this would move every wallet's address.
         assert_eq!(
@@ -219,7 +219,7 @@ mod tests {
             Amount::ZERO,
             86_400_000,
         );
-        assert_eq!(w.pocket_address(), pocket_keypair(&seed).address());
+        assert_eq!(w.account_address(), account_keypair(&seed).address());
         assert_eq!(
             w.stealth_meta_address().to_uri(),
             stealth_keypair(&seed).meta_address().to_uri()

@@ -37,7 +37,7 @@
 use super::*;
 
 pub(crate) use xcr_net_operator::seal::VerifiedSeal;
-use xcr_net_operator::seal::{SealOutcome, SupplyBeforeSeal, seal_outcome};
+use xcr_net_operator::seal::{SealOutcome, SupplyBeforeSeal, seal_outcome_with_context};
 
 /// The money supply `ledger` holds, as the next seal finds it before its operations run
 /// ([`SupplyBeforeSeal`]).
@@ -45,7 +45,16 @@ pub(crate) fn supply_before_seal(ledger: &PersistentLedger) -> SupplyBeforeSeal 
     SupplyBeforeSeal {
         circulating: ledger.circulating_supply,
         burned: ledger.total_burned,
+        archived_bits: ledger.archived_total_bits,
+        trailing_fee_ems_bits: ledger.trailing_fee_ems_bits,
+        unreplenished_archived_bits: ledger.unreplenished_archived_bits,
     }
+}
+
+/// Miners with prior settled PoNC rewards in `ledger.miner_balances`, used for 3-cohort
+/// Sybil warm-up gating (`SR-03`).
+pub(crate) fn proven_miners_of(ledger: &PersistentLedger) -> BTreeSet<Address> {
+    ledger.miner_balances.keys().copied().collect()
 }
 
 /// Checks every share of a seal for `sealing_epoch` (`xcr_net_operator::seal::verify_seal_shares`).
@@ -57,12 +66,32 @@ pub(crate) fn verify_seal_shares(
     last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
 ) -> io::Result<VerifiedSeal> {
-    xcr_net_operator::seal::verify_seal_shares(
+    verify_seal_shares_with_decay(
         rules,
         sealing_epoch,
         epoch_seed,
         last_seal_shares,
         sealed_shares,
+        0,
+    )
+}
+
+/// [`verify_seal_shares`] with consensus-verifiable Dead-Man silence decay (`SR-02`).
+pub(crate) fn verify_seal_shares_with_decay(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+) -> io::Result<VerifiedSeal> {
+    xcr_net_operator::seal::verify_seal_shares_with_decay(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
     )
     .map_err(|rejected| io::Error::new(io::ErrorKind::InvalidData, rejected.0))
 }
@@ -179,12 +208,16 @@ pub(crate) fn apply_verified_seal(
 ) -> io::Result<()> {
     // What the seal leads to, exactly as the validators computed it before voting: its id
     // commits to the next committee, the next seed and the Endurance Pool.
+    let proven_miners = proven_miners_of(ledger);
     let SealOutcome {
         settlement,
         next_committee,
         next_epoch_seed,
         endurance_after,
-    } = seal_outcome(
+        trailing_fee_ems_after_bits,
+        unreplenished_archived_after_bits,
+        uses_supply_line_body_v2,
+    } = seal_outcome_with_context(
         rules,
         sealing_epoch,
         active_epoch_seed,
@@ -192,6 +225,8 @@ pub(crate) fn apply_verified_seal(
         supply,
         verified,
         *endurance_pool,
+        committee.as_ref(),
+        Some(&proven_miners),
     );
     // The money rules (`docs/UPGRADES.md` §12): a settlement that would mint more than its
     // epoch's emission, mint twice for one epoch or, on Mainnet, take supply above the
@@ -239,8 +274,14 @@ pub(crate) fn apply_verified_seal(
         });
     }
 
-    // Auto-credit each miner's reward pocket. Two miners may name one reward key; both
-    // payouts land in that pocket. Each credit builds on the last, and a credit that does
+    if uses_supply_line_body_v2 {
+        batch_records.push(WalRecord::SetTrailingFeeEms {
+            trailing_fee_ems_bits: trailing_fee_ems_after_bits,
+            unreplenished_archived_bits: unreplenished_archived_after_bits,
+        });
+    }
+    // Auto-credit each miner's reward account. Two miners may name one reward key; both
+    // payouts land in that account. Each credit builds on the last, and a credit that does
     // not fit rejects the seal, so one upsert cannot replace another and drop its coins.
     batch_records.extend(reward_upserts(ledger, &settlement.payouts, reward_pks)?);
     // The signalling tally is part of the same batch as the seal it counts, and only once a
@@ -257,7 +298,11 @@ pub(crate) fn apply_verified_seal(
     }
 
     let next_epoch = EpochId(sealing_epoch.0 + 1);
-    let reserved: BTreeSet<Address> = reserves.pockets.iter().map(|(pocket, _)| *pocket).collect();
+    let reserved: BTreeSet<Address> = reserves
+        .account_nonce_pins
+        .iter()
+        .map(|(account, _)| *account)
+        .collect();
     crate::legacy::advance_legacy_policies_at_epoch(
         &rules.network().chain_domain(),
         rules.rules_at(sealing_epoch),
@@ -273,6 +318,45 @@ pub(crate) fn apply_verified_seal(
         next_epoch.0,
         seal_time_unix,
     )?;
+    // Daily automatic cold-Account archival (`SR-09`, `SR-07`, `SR-14`) & superseded fast-tx ID
+    // pruning (`SR-15`): compacts 25-year inactive Accounts and 30-day empty Accounts out of hot
+    // RAM into a 32-byte `ArchiveRoot`, records any archived balance for bounded `O` relief, and
+    // bounds non-nullifier `finalized_txs` to `MAX_RECENT_FAST_TX_IDS`.
+    let r_sealing = rules.rules_at(sealing_epoch);
+    let archive_dormancy = r_sealing.state_hygiene.account_archive_dormancy_epochs;
+    let empty_archival = r_sealing.state_hygiene.empty_account_archival_epochs;
+    if next_epoch.0.is_multiple_of(1_440) {
+        if archive_dormancy > 0 || empty_archival > 0 {
+            let candidates = ledger.dormant_archivable_accounts_with_empty_window(
+                next_epoch.0,
+                seal_time_unix,
+                archive_dormancy,
+                empty_archival,
+                512,
+                &reserved,
+            );
+            if !candidates.is_empty() {
+                let newly_archived_bits: u64 = candidates
+                    .iter()
+                    .filter_map(|a| ledger.accounts.get(a))
+                    .fold(0u64, |acc, sp| acc.saturating_add(sp.state.balance.bits()));
+                if let Ok(Some((archive_rec, _))) =
+                    ledger.archive_plan(&candidates, next_epoch, true)
+                {
+                    ledger.append_nosync(archive_rec)?;
+                    if r_sealing.supply_line && newly_archived_bits > 0 {
+                        ledger.append_nosync(WalRecord::SetTrailingFeeEms {
+                            trailing_fee_ems_bits: ledger.trailing_fee_ems_bits,
+                            unreplenished_archived_bits: ledger
+                                .unreplenished_archived_bits
+                                .saturating_add(newly_archived_bits),
+                        })?;
+                    }
+                }
+            }
+        }
+        ledger.prune_superseded_fast_tx_ids(xcr_state::archival::MAX_RECENT_FAST_TX_IDS);
+    }
     ledger.flush_wal()?;
 
     *committee = Some(next_committee);
@@ -287,17 +371,17 @@ pub(crate) fn apply_verified_seal(
     Ok(())
 }
 
-/// One pocket upsert per reward address, with every payout to that address added.
+/// One account upsert per reward address, with every payout to that address added.
 ///
 /// Two authors may name the same reward key. The upserts are built before the batch is
 /// applied, so each one has to carry the balance after every earlier payout to that
-/// pocket. A credit that would overflow the balance rejects the seal.
+/// account. A credit that would overflow the balance rejects the seal.
 pub(super) fn reward_upserts(
     ledger: &PersistentLedger,
     payouts: &[(Address, Amount, u64)],
     reward_pks: &BTreeMap<Address, PublicKey>,
 ) -> io::Result<Vec<WalRecord>> {
-    let mut credited: BTreeMap<Address, (PublicKey, xcr_types::PocketState)> = BTreeMap::new();
+    let mut credited: BTreeMap<Address, (PublicKey, xcr_types::AccountState)> = BTreeMap::new();
     for &(validator_addr, reward_amt, _) in payouts {
         if reward_amt.is_zero() {
             continue;
@@ -314,8 +398,13 @@ pub(super) fn reward_upserts(
             .get(&rew_addr)
             .map_or(rew_pk, |record| record.active_pubkey);
         let entry = credited.entry(rew_addr).or_insert_with(|| {
-            let state = ledger.pockets.get(&rew_addr).map_or_else(
-                || xcr_types::PocketState::new(Amount::ZERO, xcr_types::DEFAULT_POCKET_DAILY_LIMIT),
+            let state = ledger.accounts.get(&rew_addr).map_or_else(
+                || {
+                    xcr_types::AccountState::new(
+                        Amount::ZERO,
+                        xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                    )
+                },
                 |sp| sp.state.clone(),
             );
             (active_key, state)
@@ -329,7 +418,7 @@ pub(super) fn reward_upserts(
     }
     Ok(credited
         .into_iter()
-        .map(|(address, (public_key, state))| WalRecord::UpsertPocket {
+        .map(|(address, (public_key, state))| WalRecord::UpsertAccount {
             address,
             public_key,
             state,
@@ -390,13 +479,13 @@ mod tests {
     use super::*;
 
     fn keypair(seed: &[u8; 32]) -> xcr_crypto::Keypair {
-        xcr_contracts::keys::pocket_keypair(seed)
+        xcr_contracts::keys::account_keypair(seed)
     }
 
     /// Two miners paid to one reward address both keep their coins. A second upsert used
     /// to be built from the balance before either credit, so applying it dropped the first.
     #[test]
-    fn two_rewards_to_one_pocket_both_credit() {
+    fn two_rewards_to_one_account_both_credit() {
         let dir = std::env::temp_dir().join(format!("xcr_reward_upsert_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -413,7 +502,7 @@ mod tests {
         let records = reward_upserts(&ledger, &payouts, &reward_pks).unwrap();
         assert_eq!(records.len(), 1, "one pocket was written twice");
         match &records[0] {
-            WalRecord::UpsertPocket { address, state, .. } => {
+            WalRecord::UpsertAccount { address, state, .. } => {
                 assert_eq!(*address, reward_pk.to_address());
                 assert_eq!(state.balance, Amount::from_bits(55));
             }

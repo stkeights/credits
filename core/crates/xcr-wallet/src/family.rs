@@ -32,10 +32,10 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Wallet-side logic for Family Pockets, shared by Credits Desktop and Credits Mobile
-//! (`xcr_sdk::family_pockets` explains the design).
+//! Wallet-side logic for Family Accounts, shared by Credits Desktop and Credits Mobile
+//! (`xcr_sdk::family_accounts` explains the design).
 //!
-//! One wallet can be a parent (it set up pockets for children) and a child (it has a pocket
+//! One wallet can be a parent (it set up accounts for children) and a child (it has an account
 //! from a parent) at once. The apps keep a [`FamilyView`] in their UI snapshot and call [`run`]
 //! with a [`FamilyAction`] on their command thread. Anything that signs has already been
 //! through the app's review screen.
@@ -46,16 +46,15 @@
 //! - `child\t<name>\t<child address hex>\t<public grant hex>` (parent side)
 //! - `paid\t<request id hex>` (parent side)
 //! - `mykey\t<name>\t<entropy hex>` (child side)
-//! - `mypocket\t<public grant hex>` (child side)
+//! - `myaccount\t<public grant hex>` (child side)
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
-use xcr_net_link::{FamilyPocketWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse};
-use xcr_sdk::family_pockets::{
+use xcr_net_link::{FamilyAccountWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse};
+use xcr_sdk::family_accounts::{
     ChildKey, FamilyAsk, FamilyJoinCode, MAX_FAMILY_NAME_BYTES, clip_name, issue_family_grant,
     key_fingerprint, sign_family_spend, sign_limited_key_adjust,
 };
@@ -68,20 +67,20 @@ use crate::payments::{KeyStatus, LIMITED_KEY_MAX_SECS, PaymentsCtx};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Shortest a Family Pocket may last: a day.
+/// Shortest a Family Account may last: a day.
 pub const FAMILY_MIN_SECS: u64 = 86_400;
 
 /// One action from the apps' Family screens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FamilyAction {
-    /// Reload the family file and ask the network how every pocket stands.
+    /// Reload the family file and ask the network how every account stands.
     Refresh,
     // --- child side ---
     /// Make (or show again) this device's join code for a parent.
     MakeJoinCode { name: String },
-    /// Import the Family Pocket a parent set up for this device's key (`xcrlimitkey1_…`).
-    ImportPocket { code: String },
-    /// Pay from the Family Pocket (fees come out of the cap).
+    /// Import the Family Account a parent set up for this device's key (`xcrlimitkey1_…`).
+    ImportAccount { code: String },
+    /// Pay from the Family Account (fees come out of the cap).
     Pay { to: String, amount: Amount },
     /// Make a signed request for a parent to pay something larger.
     MakeAsk {
@@ -94,7 +93,7 @@ pub enum FamilyAction {
     // --- parent side ---
     /// Read a child's join code to show who it is before setting up.
     OpenJoinCode { code: String },
-    /// Set up a Family Pocket for the child in `code`: up to `cap` in total until
+    /// Set up a Family Account for the child in `code`: up to `cap` in total until
     /// `valid_for_secs` from now.
     SetUp {
         code: String,
@@ -102,15 +101,15 @@ pub enum FamilyAction {
         cap: Amount,
         valid_for_secs: u64,
     },
-    /// Forget the pocket text once it has been given to the child.
-    DismissNewPocket,
+    /// Forget the account text once it has been given to the child.
+    DismissNewAccount,
     /// Change a child's cap and end date; the child keeps the same key.
     Change {
         session_id: Hash32,
         cap: Amount,
         expiry_unix: u64,
     },
-    /// End a child's pocket at once.
+    /// End a child's account at once.
     End { session_id: Hash32 },
     /// Read a child's request to pay something larger.
     OpenAsk { code: String },
@@ -127,7 +126,7 @@ impl FamilyAction {
             Self::SetUp { .. } => Some("Setting up…"),
             Self::Change { .. } => Some("Changing the pocket…"),
             Self::End { .. } => Some("Ending the pocket…"),
-            Self::ImportPocket { .. } => Some("Checking the pocket…"),
+            Self::ImportAccount { .. } => Some("Checking the pocket…"),
             Self::MakeAsk { .. } => Some("Signing the request…"),
             _ => None,
         }
@@ -136,12 +135,12 @@ impl FamilyAction {
     pub fn is_background(&self) -> bool {
         matches!(
             self,
-            Self::Refresh | Self::DismissAsk | Self::DismissNewPocket | Self::CloseOpened
+            Self::Refresh | Self::DismissAsk | Self::DismissNewAccount | Self::CloseOpened
         )
     }
 }
 
-/// One payment from a Family Pocket.
+/// One payment from a Family Account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FamilySpend {
     pub to: Address,
@@ -150,9 +149,9 @@ pub struct FamilySpend {
     pub unix: u64,
 }
 
-/// A Family Pocket, from either side.
+/// A Family Account, from either side.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PocketView {
+pub struct AccountView {
     pub session_id: Hash32,
     /// The child's name (parent side) or "From <parent>" (child side).
     pub name: String,
@@ -167,11 +166,11 @@ pub struct PocketView {
     pub revoked: bool,
     /// Latest payments, newest first.
     pub recent: Vec<FamilySpend>,
-    /// The public pocket text, to give to the child again if needed.
+    /// The public account text, to give to the child again if needed.
     pub code: String,
 }
 
-impl PocketView {
+impl AccountView {
     pub fn status(&self, now_unix: u64) -> KeyStatus {
         if self.revoked {
             KeyStatus::Revoked
@@ -223,14 +222,14 @@ pub struct OpenedAsk {
 /// What the Family screens show. Plain data, cloned into each UI snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FamilyView {
-    /// Pockets this wallet set up for children.
-    pub children: Vec<PocketView>,
-    /// A pocket just set up, to give to the child: `(name, code)`.
-    pub new_pocket: Option<(String, String)>,
+    /// Accounts this wallet set up for children.
+    pub children: Vec<AccountView>,
+    /// An account just set up, to give to the child: `(name, code)`.
+    pub new_account: Option<(String, String)>,
     /// This device's join code, once made.
     pub join_code: Option<JoinCodeView>,
-    /// The pocket a parent set up for this device.
-    pub my_pocket: Option<PocketView>,
+    /// The account a parent set up for this device.
+    pub my_account: Option<AccountView>,
     /// A request this device signed, to share with a parent.
     pub ask_code: String,
     pub opened_join: Option<OpenedJoin>,
@@ -247,7 +246,7 @@ struct FamilyBook {
     children: Vec<(String, Address, LimitedKeyGrant)>,
     paid: Vec<Hash32>,
     my_key: Option<(String, ChildKey)>,
-    my_pocket: Option<LimitedKeyGrant>,
+    my_account: Option<LimitedKeyGrant>,
 }
 
 fn read_book(path: &Path) -> FamilyBook {
@@ -282,7 +281,7 @@ fn read_book(path: &Path) -> FamilyBook {
             }
             ["mypocket", g] => {
                 if let Some(g) = grant(g) {
-                    book.my_pocket = Some(g);
+                    book.my_account = Some(g);
                 }
             }
             _ => {}
@@ -293,15 +292,17 @@ fn read_book(path: &Path) -> FamilyBook {
 
 fn append_line(path: &Path, line: &str) -> Result<(), String> {
     let write = || -> std::io::Result<()> {
-        if let Some(p) = path.parent() {
-            fs::create_dir_all(p)?;
+        let mut buf = match fs::read_to_string(path) {
+            Ok(existing) => existing,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        if !buf.is_empty() && !buf.ends_with('\n') {
+            buf.push('\n');
         }
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        writeln!(f, "{line}")?;
-        f.sync_all()
+        buf.push_str(line);
+        buf.push('\n');
+        xcr_sdk::owner_only::write_owner_only_file(path, buf.as_bytes())
     };
     write().map_err(|e| format!("Couldn't save to this device: {e}"))
 }
@@ -338,12 +339,12 @@ pub fn run(
     view: &mut FamilyView,
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let path = family_file(ctx.dir, &me, ctx.network);
     let res = match action {
         FamilyAction::Refresh => Ok(String::new()),
         FamilyAction::MakeJoinCode { name } => make_join_code(&path, &name),
-        FamilyAction::ImportPocket { code } => import_pocket(&path, &seed, &code),
+        FamilyAction::ImportAccount { code } => import_account(&path, &seed, &code),
         FamilyAction::Pay { to, amount } => pay(ctx, &path, &seed, &to, amount),
         FamilyAction::MakeAsk { to, amount, note } => make_ask(&path, &seed, &to, amount, &note)
             .map(|code| {
@@ -373,11 +374,11 @@ pub fn run(
             valid_for_secs,
         } => set_up(ctx, &path, &seed, &code, &name, cap, valid_for_secs).map(|(n, c)| {
             view.opened_join = None;
-            view.new_pocket = Some((n.clone(), c));
+            view.new_account = Some((n.clone(), c));
             format!("{n}'s Family Pocket is ready. Give them the pocket text to add in their app.")
         }),
-        FamilyAction::DismissNewPocket => {
-            view.new_pocket = None;
+        FamilyAction::DismissNewAccount => {
+            view.new_account = None;
             Ok(String::new())
         }
         FamilyAction::Change {
@@ -403,27 +404,27 @@ pub fn run(
     res
 }
 
-fn query_pocket(ctx: &PaymentsCtx<'_>, session_id: &Hash32) -> Option<FamilyPocketWire> {
+fn query_account(ctx: &PaymentsCtx<'_>, session_id: &Hash32) -> Option<FamilyAccountWire> {
     match rpc_call(
         ctx.node,
-        &NodeRpcRequest::GetFamilyPocket {
+        &NodeRpcRequest::GetFamilyAccount {
             session_id: *session_id,
         },
         RPC_TIMEOUT,
     ) {
-        Ok(NodeRpcResponse::FamilyPocketRecord(f)) => Some(f),
+        Ok(NodeRpcResponse::FamilyAccountRecord(f)) => Some(f),
         _ => None,
     }
 }
 
-fn pocket_view(
+fn account_view(
     ctx: &PaymentsCtx<'_>,
     name: String,
     other: Address,
     grant: &LimitedKeyGrant,
     ask_network: bool,
-) -> PocketView {
-    let mut v = PocketView {
+) -> AccountView {
+    let mut v = AccountView {
         session_id: grant.session_id,
         name,
         other,
@@ -435,7 +436,7 @@ fn pocket_view(
         recent: Vec::new(),
         code: grant.public_grant().to_uri(),
     };
-    if ask_network && let Some(f) = query_pocket(ctx, &grant.session_id) {
+    if ask_network && let Some(f) = query_account(ctx, &grant.session_id) {
         if let Some((cap, expiry, version)) = f.limits {
             v.cap = cap;
             v.expiry_unix = expiry;
@@ -469,7 +470,7 @@ fn refresh(
         .children
         .iter()
         .filter(|(_, _, g)| g.owner == *me)
-        .map(|(name, addr, g)| pocket_view(ctx, name.clone(), *addr, g, true))
+        .map(|(name, addr, g)| account_view(ctx, name.clone(), *addr, g, true))
         .collect();
     view.children
         .sort_by_key(|c| std::cmp::Reverse(c.expiry_unix));
@@ -486,10 +487,10 @@ fn refresh(
             fingerprint: key_fingerprint(&pk),
         }
     });
-    view.my_pocket = book.my_pocket.as_ref().and_then(|g| {
+    view.my_account = book.my_account.as_ref().and_then(|g| {
         let (_, key) = book.my_key.as_ref()?;
         (key.public_key(seed) == g.session_pubkey).then(|| {
-            pocket_view(
+            account_view(
                 ctx,
                 format!("From {}", g.owner.short_hex()),
                 g.owner,
@@ -506,7 +507,7 @@ fn make_join_code(path: &Path, name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("Enter your name, so your parent knows it's you.".into());
     }
-    if book.my_pocket.is_some() {
+    if book.my_account.is_some() {
         return Err("This wallet already has a Family Pocket.".into());
     }
     // Renaming keeps the same key, so a code already shown stays valid.
@@ -526,7 +527,7 @@ fn make_join_code(path: &Path, name: &str) -> Result<String, String> {
     ))
 }
 
-fn import_pocket(path: &Path, seed: &[u8; 32], code: &str) -> Result<String, String> {
+fn import_account(path: &Path, seed: &[u8; 32], code: &str) -> Result<String, String> {
     let grant = LimitedKeyGrant::from_uri(&crate::cli_chain(), code).ok_or_else(|| {
         String::from("That isn't a Family Pocket from a parent (xcrlimitkey1_…).")
     })?;
@@ -548,9 +549,9 @@ fn import_pocket(path: &Path, seed: &[u8; 32], code: &str) -> Result<String, Str
     ))
 }
 
-fn my_pocket(path: &Path, seed: &[u8; 32]) -> Result<(ChildKey, LimitedKeyGrant), String> {
+fn my_account(path: &Path, seed: &[u8; 32]) -> Result<(ChildKey, LimitedKeyGrant), String> {
     let book = read_book(path);
-    match (book.my_key, book.my_pocket) {
+    match (book.my_key, book.my_account) {
         (Some((_, key)), Some(g)) if key.public_key(seed) == g.session_pubkey => Ok((key, g)),
         _ => Err("This wallet has no Family Pocket yet.".into()),
     }
@@ -563,11 +564,11 @@ fn pay(
     to: &str,
     amount: Amount,
 ) -> Result<String, String> {
-    let (key, grant) = my_pocket(path, seed)?;
+    let (key, grant) = my_account(path, seed)?;
     if amount.is_zero() {
         return Err("Enter an amount.".into());
     }
-    let now = pocket_view(ctx, String::new(), grant.owner, &grant, true);
+    let now = account_view(ctx, String::new(), grant.owner, &grant, true);
     match now.status(ctx.now_unix) {
         KeyStatus::Revoked => return Err("Your parent ended this Family Pocket.".into()),
         KeyStatus::Expired => return Err("This Family Pocket has ended.".into()),
@@ -580,7 +581,7 @@ fn pay(
             fee().format_display()
         ));
     }
-    let recipient = crate::cli_resolve_pocket_address(to, ctx.node).map_err(|_| {
+    let recipient = crate::cli_resolve_account_address(to, ctx.node).map_err(|_| {
         String::from("Pay an @handle or an address: address that's on the network.")
     })?;
     let salt = xcr_sdk::random_salt16("XCR.FAMILY.SPEND_SALT.V1");
@@ -606,7 +607,7 @@ fn pay(
             fee: fee(),
             spend_salt: salt,
             actor_pubkey: grant.session_pubkey,
-            actor_sig65: sig,
+            actor_signature_bytes: sig,
             sponsor: None,
         },
         RPC_TIMEOUT,
@@ -621,7 +622,7 @@ fn make_ask(
     amount: Amount,
     note: &str,
 ) -> Result<String, String> {
-    let (key, grant) = my_pocket(path, seed)?;
+    let (key, grant) = my_account(path, seed)?;
     let parsed = xcr_sdk::parse_recipient(to).map_err(|e| e.to_string())?;
     let salt = xcr_sdk::random_salt16("XCR.FAMILY.ASK_SALT.V1");
     FamilyAsk::sign(
@@ -654,7 +655,7 @@ fn set_up(
     if !(FAMILY_MIN_SECS..=LIMITED_KEY_MAX_SECS).contains(&valid_for_secs) {
         return Err("A Family Pocket lasts between a day and a year.".into());
     }
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     if join.child_address == me {
         return Err("That's this wallet's own join code.".into());
     }
@@ -662,7 +663,7 @@ fn set_up(
         n if n.is_empty() => join.name.clone(),
         n => n,
     };
-    // A Family Pocket lets the child's key spend up to the cap, to anyone.
+    // A Family Account lets the child's key spend up to the cap, to anyone.
     crate::co_pilot::gate(seed, &crate::co_pilot::ShieldTo::nobody(), cap)
         .map_err(|e| e.to_string())?;
     let entropy = xcr_crypto::os_random_32();
@@ -711,7 +712,7 @@ fn change(
     if expiry_unix > ctx.now_unix.saturating_add(LIMITED_KEY_MAX_SECS) {
         return Err("A Family Pocket can't run more than a year ahead.".into());
     }
-    let version = query_pocket(ctx, session_id)
+    let version = query_account(ctx, session_id)
         .ok_or_else(|| String::from("Couldn't reach the network. Try again."))?
         .limits
         .map_or(0, |(_, _, v)| v)
@@ -748,7 +749,7 @@ fn end(
     session_id: &Hash32,
 ) -> Result<String, String> {
     let (name, grant) = child_grant(path, session_id)?;
-    let (_, actor_pubkey, actor_sig65) =
+    let (_, actor_pubkey, actor_signature_bytes) =
         sign_limited_key_revoke(&crate::cli_chain(), seed, session_id);
     receipt(rpc_call(
         ctx.node,
@@ -762,7 +763,7 @@ fn end(
             fee: Amount::ZERO,
             spend_salt: [0; 16],
             actor_pubkey,
-            actor_sig65,
+            actor_signature_bytes,
             sponsor: None,
         },
         RPC_TIMEOUT,
@@ -811,15 +812,15 @@ fn approve_ask(
     if paid {
         return Err("You've already paid this request.".into());
     }
-    // A request lives only as long as the pocket it came from: once the parent has ended the
-    // pocket, or its end date has passed, nothing it signed can be approved. The network is
+    // A request lives only as long as the account it came from: once the parent has ended the
+    // account, or its end date has passed, nothing it signed can be approved. The network is
     // asked, because the end date and the ending are recorded there.
-    let pocket = query_pocket(ctx, &ask.session_id).ok_or_else(|| {
+    let account = query_account(ctx, &ask.session_id).ok_or_else(|| {
         String::from("Couldn't reach the network to check this Family Pocket. Try again.")
     })?;
     let (_, grant) = child_grant(path, &ask.session_id)?;
-    let expiry_unix = pocket.limits.map_or(grant.expiry_unix, |(_, e, _)| e);
-    if pocket.revoked {
+    let expiry_unix = account.limits.map_or(grant.expiry_unix, |(_, e, _)| e);
+    if account.revoked {
         return Err(format!(
             "You ended {name}'s Family Pocket, so its requests can't be approved any more."
         ));
@@ -868,9 +869,18 @@ fn forget_paid(path: &Path, id: &Hash32) {
             .filter(|l| *l != line)
             .map(|l| format!("{l}\n"))
             .collect();
-        let _ = fs::write(path, kept);
+        let _ = xcr_sdk::owner_only::write_owner_only_file(path, kept.as_bytes());
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `AccountView` (docs/NAMING_MIGRATION.md)"
+)]
+pub type PocketView = AccountView;
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -882,7 +892,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let parent = [0x11; 32];
         let child = [0x12; 32];
-        let me = xcr_sdk::pocket_keypair(&parent).address();
+        let me = xcr_sdk::account_keypair(&parent).address();
         let path = family_file(&dir, &me, "practice");
         let key = ChildKey::create();
         let grant = issue_family_grant(
@@ -918,7 +928,7 @@ mod tests {
 
     #[test]
     fn status_follows_cap_end_and_revocation() {
-        let mut v = PocketView {
+        let mut v = AccountView {
             session_id: Hash32::ZERO,
             name: String::new(),
             other: Address::default(),

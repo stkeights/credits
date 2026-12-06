@@ -66,7 +66,7 @@ fn pool_guard_refuses(pays_out: i64) -> bool {
         roots: Vec::new(),
         frontier: Vec::new(),
         new_pool_balance: Amount::from_bits(1_000_000u64.saturating_add_signed(pays_out)),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     };
     state.check_pq_pool_record(&record).is_err()

@@ -129,7 +129,7 @@ pub(super) fn verify_certified_commit(
     rules: &RuleSchedule,
 ) -> bool {
     let fs = crate::charge_split(
-        rules.rules_at(commit.certificate.epoch).supply_floor_bps,
+        effective_legacy_floor_bps(rules.rules_at(commit.certificate.epoch)),
         commit.tx.fee(),
     );
     commit.tx.id == tx_signing_digest(chain, &commit.tx.kind)
@@ -194,7 +194,7 @@ pub(super) fn record_vote(
     // Split as the rules of the certificate's epoch charge it, which is what every node checks
     // ([`verify_certified_commit`]).
     let fee_split = crate::charge_split(
-        rules.rules_at(comm.epoch).supply_floor_bps,
+        effective_legacy_floor_bps(rules.rules_at(comm.epoch)),
         completed.tx.fee(),
     );
     let commit = CertifiedCommit {

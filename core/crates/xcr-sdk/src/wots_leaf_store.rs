@@ -52,14 +52,113 @@
 //! File format, one file per key (`wots-<merkle_root_hex>.leaf`):
 //! `XCR_WOTS_NEXT_LEAF_V1 <next_unused_leaf>\n`
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::{OneTimeLeafStore, WOTS_MAX_SIGNATURES};
 use xcr_types::Hash32;
 
 const LEAF_FILE_MAGIC: &str = "XCR_WOTS_NEXT_LEAF_V1";
+const LOCK_MAX_ATTEMPTS: u32 = 400;
+const LOCK_BACKOFF_MS: u64 = 5;
+const STALE_LOCK_AGE_MS: u128 = 30_000;
+const EMPTY_LOCK_STALE_MS: u128 = 2_000;
+
+/// Serializes all `FileLeafStore` mutations within this process so threads sharing a guardian key
+/// never race on `wots-<hex>.lock` or treat their own process's active lock as stale.
+static PROCESS_LEAF_LOCK: Mutex<()> = Mutex::new(());
+
+fn now_unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+fn pid_is_dead(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn lock_appears_stale(lock_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(lock_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let modified = fs::metadata(lock_path).and_then(|m| m.modified()).ok()?;
+        let age_ms = SystemTime::now()
+            .duration_since(modified)
+            .map_or(0, |d| d.as_millis());
+        return (age_ms > EMPTY_LOCK_STALE_MS).then_some(raw);
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(pid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return Some(raw);
+    };
+    let Some(created_ms) = parts.next().and_then(|t| t.parse::<u128>().ok()) else {
+        return Some(raw);
+    };
+    let expired = now_unix_millis().saturating_sub(created_ms) > STALE_LOCK_AGE_MS;
+    (pid_is_dead(pid) || expired).then_some(raw)
+}
+
+struct KeyLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for KeyLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_key_lock(lock_path: &Path) -> io::Result<KeyLockGuard> {
+    let mut prior_stale: Option<String> = None;
+    for _ in 0..LOCK_MAX_ATTEMPTS {
+        match xcr_secrets::owner_only::create_new_owner_only_file(lock_path) {
+            Ok(mut f) => {
+                let stamp = format!("{} {}\n", std::process::id(), now_unix_millis());
+                let _ = f.write_all(stamp.as_bytes());
+                let _ = f.flush();
+                return Ok(KeyLockGuard {
+                    path: lock_path.to_path_buf(),
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if let Some(snapshot) = lock_appears_stale(lock_path) {
+                    if prior_stale.as_deref() == Some(snapshot.as_str()) {
+                        let _ = fs::remove_file(lock_path);
+                        prior_stale = None;
+                        continue;
+                    }
+                    prior_stale = Some(snapshot);
+                } else {
+                    prior_stale = None;
+                }
+                thread::sleep(Duration::from_millis(LOCK_BACKOFF_MS));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out waiting for WOTS+ leaf lock {}",
+            lock_path.display()
+        ),
+    ))
+}
 
 /// Durable per-key WOTS+ leaf counters stored as small files in one directory.
 #[derive(Clone, Debug)]
@@ -71,12 +170,41 @@ impl FileLeafStore {
     /// Opens (creating if needed) a counter directory, e.g. `<wallet_dir>/guardian-leaves`.
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
-        fs::create_dir_all(&dir)?;
+        xcr_secrets::owner_only::create_owner_only_dir(&dir)?;
         Ok(Self { dir })
     }
 
     fn counter_path(&self, key_root: &Hash32) -> PathBuf {
         self.dir.join(format!("wots-{}.leaf", key_root.to_hex()))
+    }
+
+    fn lock_path(&self, key_root: &Hash32) -> PathBuf {
+        self.dir.join(format!("wots-{}.lock", key_root.to_hex()))
+    }
+
+    fn temp_counter_path(&self, key_root: &Hash32) -> PathBuf {
+        self.dir.join(format!(
+            "wots-{}.{}.leaf.tmp",
+            key_root.to_hex(),
+            std::process::id()
+        ))
+    }
+
+    fn write_counter_locked(&self, key_root: &Hash32, next_leaf: u32) -> io::Result<()> {
+        let path = self.counter_path(key_root);
+        let tmp = self.temp_counter_path(key_root);
+        let _ = fs::remove_file(&tmp);
+        let mut file = xcr_secrets::owner_only::create_new_owner_only_file(&tmp)?;
+        let res = (|| {
+            writeln!(file, "{LEAF_FILE_MAGIC} {next_leaf}")?;
+            file.sync_all()?;
+            drop(file);
+            xcr_durable_fs::rename_durably(&tmp, &path)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     /// Records a **brand-new, never-used** key so it can start signing at leaf 0.
@@ -87,15 +215,17 @@ impl FileLeafStore {
     /// Fails with [`io::ErrorKind::AlreadyExists`] if the key already has a counter, so an
     /// existing counter can never be reset.
     pub fn register_new_key(&self, key_root: &Hash32) -> io::Result<()> {
+        let _proc_guard = PROCESS_LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xcr_secrets::owner_only::create_owner_only_dir(&self.dir)?;
+        let _file_lock = acquire_key_lock(&self.lock_path(key_root))?;
         let path = self.counter_path(key_root);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        writeln!(file, "{LEAF_FILE_MAGIC} 0")?;
-        file.sync_all()?;
-        xcr_durable_fs::sync_dir(&self.dir)?;
-        Ok(())
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("WOTS+ leaf counter {} already exists", path.display()),
+            ));
+        }
+        self.write_counter_locked(key_root, 0)
     }
 
     /// Returns the next unused leaf for `key_root` without reserving it.
@@ -109,18 +239,14 @@ impl FileLeafStore {
     }
 
     fn reserve(&self, key_root: &Hash32) -> io::Result<u32> {
+        let _proc_guard = PROCESS_LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_lock = acquire_key_lock(&self.lock_path(key_root))?;
         let path = self.counter_path(key_root);
         let current = read_counter(&path)?;
         if current >= WOTS_MAX_SIGNATURES {
             return Ok(WOTS_MAX_SIGNATURES);
         }
-        let tmp = path.with_extension("leaf.tmp");
-        {
-            let mut file = File::create(&tmp)?;
-            writeln!(file, "{LEAF_FILE_MAGIC} {}", current + 1)?;
-            file.sync_all()?;
-        }
-        xcr_durable_fs::rename_durably(&tmp, &path)?;
+        self.write_counter_locked(key_root, current + 1)?;
         Ok(current)
     }
 }
@@ -286,5 +412,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn concurrent_16_threads_x_8_reservations_yield_128_unique_leaves_and_recover_stale_locks() {
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Barrier};
+
+        let dir = scratch_dir("wots-concurrent-16x8");
+        let root = Hash32([0x5a; 32]);
+        let store = FileLeafStore::open(&dir).unwrap();
+        store.register_new_key(&root).unwrap();
+        assert!(xcr_secrets::is_owner_only(&store.counter_path(&root)));
+
+        // Plant a stale lock file from a long-dead timestamp and verify recovery succeeds.
+        fs::write(store.lock_path(&root), "999999999 1\n").unwrap();
+
+        let barrier = Arc::new(Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let dir_clone = dir.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut local_store = FileLeafStore::open(&dir_clone).unwrap();
+                bar.wait();
+                let mut reserved = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    reserved.push(local_store.reserve_next_leaf(&root).unwrap());
+                }
+                reserved
+            }));
+        }
+
+        let mut all_leaves = BTreeSet::new();
+        for h in handles {
+            for leaf in h.join().unwrap() {
+                assert!(
+                    all_leaves.insert(leaf),
+                    "CRITICAL WOTS+ LEAF REUSE DETECTED: leaf {leaf} handed out twice!"
+                );
+            }
+        }
+        let expected: BTreeSet<u32> = (0..128).collect();
+        assert_eq!(all_leaves, expected);
+        assert_eq!(store.next_unused_leaf(&root).unwrap(), 128);
+        assert!(!store.lock_path(&root).exists());
+        assert!(xcr_secrets::is_owner_only(&store.counter_path(&root)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

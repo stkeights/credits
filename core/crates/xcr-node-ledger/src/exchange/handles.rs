@@ -55,10 +55,11 @@ pub fn release_abandoned_handles_at_epoch(
     if !rules.handle_expiry.is_on() || !next_epoch.is_multiple_of(HANDLE_SWEEP_EVERY_EPOCHS) {
         return Ok(Vec::new());
     }
-    let due = ledger.abandoned_handles(
+    let due = ledger.abandoned_handles_with_dust(
         next_epoch,
         seal_time_unix,
         rules.handle_expiry.total_epochs(),
+        rules.state_hygiene.dust_handle_max_dormancy_epochs,
     );
     for name in &due {
         let tx_id = xcr_crypto::domain_hash(
@@ -68,7 +69,7 @@ pub fn release_abandoned_handles_at_epoch(
         ledger.append_nosync(WalRecord::ReleaseHandle {
             tx_id,
             name: name.clone(),
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         })?;
     }

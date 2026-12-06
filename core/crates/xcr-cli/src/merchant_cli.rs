@@ -415,7 +415,7 @@ fn pay(o: &Opts) -> Result<(), String> {
             let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
             let mut t = parse_travel_rule_file(&text)?;
             if t.originator.account.is_empty() {
-                t.originator.account = xcr_sdk::pocket_keypair(&seed).address().short_hex();
+                t.originator.account = xcr_sdk::account_keypair(&seed).address().short_hex();
             }
             Some(t)
         }

@@ -69,6 +69,7 @@ use std::process::ExitCode;
 use xcr_codec::hex::hex_encode;
 use xcr_release::{
     ArchiveExpectation, DesktopUpdateManifest, ReleaseArchiveManifest, ReleaseAuthority,
+    is_valid_version_tag,
 };
 
 /// Bigger than any manifest a release will have (32 archives and a 6-of-n signature).
@@ -77,13 +78,14 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 /// Bigger than any desktop build (`MAX_UPDATE_DOWNLOAD_BYTES` in the desktop updater).
 const MAX_DESKTOP_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
-const USAGE: &str = "usage: xcr-release-verify <manifest> --target <target> [--channel <channel>] [--tag <tag>] [--archive <file>] [--mainnet] [--pubkey <64-hex> --authority <66-hex>]\n       xcr-release-verify --desktop-update <manifest> --os <os> --arch <arch> [--tag desktop-X.Y.N] [--file <file>] [--mainnet] [--pubkey <64-hex> --authority <66-hex>]\n       xcr-release-verify --build-sums <file>...\n       xcr-release-verify --print-authority";
+const USAGE: &str = "usage: xcr-release-verify <manifest> --target <target> [--channel <channel>] [--tag <tag>] [--min-tag <tag>] [--archive <file>] [--mainnet] [--pubkey <64-hex> --authority <66-hex>]\n       xcr-release-verify --desktop-update <manifest> --os <os> --arch <arch> [--tag desktop-X.Y.N] [--file <file>] [--mainnet] [--pubkey <64-hex> --authority <66-hex>]\n       xcr-release-verify --build-sums <file>...\n       xcr-release-verify --print-authority";
 
 /// Options that take a value.
-const VALUE_OPTIONS: [&str; 9] = [
+const VALUE_OPTIONS: [&str; 10] = [
     "--target",
     "--channel",
     "--tag",
+    "--min-tag",
     "--archive",
     "--pubkey",
     "--authority",
@@ -134,7 +136,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
     }
     parsed.manifest = manifest.ok_or("no manifest file given")?;
     let (needed, not_here): (&[&str], &[&str]) = if parsed.desktop {
-        (&["--os", "--arch"], &["--target", "--channel", "--archive"])
+        (
+            &["--os", "--arch"],
+            &["--target", "--channel", "--archive", "--min-tag"],
+        )
     } else {
         (&["--target"], &["--os", "--arch", "--file"])
     };
@@ -148,6 +153,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             "an archive manifest"
         };
         return Err(format!("{wrong} is not used with {kind}"));
+    }
+    if let Some(min_tag) = parsed.get("--min-tag")
+        && !is_valid_version_tag(min_tag)
+    {
+        return Err(format!(
+            "--min-tag `{min_tag}` must be a version tag like v0.5.7"
+        ));
     }
     Ok(Some(parsed))
 }
@@ -196,6 +208,7 @@ fn run_archives(args: &Args, authority: &ReleaseAuthority) -> Result<String, (u8
         target: args.get("--target").unwrap_or_default(),
         channel: args.get("--channel"),
         tag: args.get("--tag"),
+        min_tag: args.get("--min-tag"),
     };
     let refused = |e: xcr_release::ArchiveCheckError| (1, format!("refused: {e}"));
     let archive = match args.get("--archive") {
@@ -203,7 +216,8 @@ fn run_archives(args: &Args, authority: &ReleaseAuthority) -> Result<String, (u8
             .check_listing(authority, &expect)
             .map_err(refused)?,
         Some(path) => {
-            let bytes = std::fs::read(path).map_err(|e| (1, format!("can't read {path}: {e}")))?;
+            let bytes = read_capped(path, MAX_DESKTOP_FILE_BYTES, "a release archive")
+                .map_err(|e| (1, e))?;
             manifest
                 .check_archive(authority, &expect, &bytes)
                 .map_err(refused)?
