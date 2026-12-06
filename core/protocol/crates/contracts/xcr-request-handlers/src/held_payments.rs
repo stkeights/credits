@@ -32,11 +32,11 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Held payments**: money sent to someone who may not have a Pocket yet.
+//! **Held payments**: money sent to someone who may not have an Account yet.
 //!
 //! [`NodeRpcRequest::CreateHeldPayment`] takes the amount and the fee from the sender and holds
 //! the amount for the recipient until an expiry. [`NodeRpcRequest::ClaimOrReclaimHeldPayment`]
-//! pays it to the recipient (opening their Pocket with the protocol's default daily limit if
+//! pays it to the recipient (opening their Account with the protocol's default daily limit if
 //! need be), or, after the expiry, back to the sender. At each seal, [`refund_expired`] returns
 //! every expired unclaimed payment to its sender.
 
@@ -47,7 +47,7 @@ use xcr_contracts::held_payments::{
 };
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, StoredHeldPayment, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain};
 
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
 
@@ -58,7 +58,7 @@ use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
 ///
 /// The refund is recorded under the id the sender's own take-back would have had
 /// ([`held_payment_claim_digest`] of the payment and its sender), so a take-back sent later is
-/// answered as already done instead of paying twice. A payment whose sender has no Pocket to be
+/// answered as already done instead of paying twice. A payment whose sender has no Account to be
 /// refunded into, or whose refund would overflow it, stays held. Payments that never expire
 /// (`expiry_unix == u64::MAX`, an inheritance share waiting for its heir) are never due.
 /// Refunds are in claim id order, and each reads the sender's balance as the refunds before it
@@ -79,7 +79,7 @@ pub fn refund_expired(chain: &ChainDomain, state: &LedgerState, time_unix: u64) 
         let Some(balance) = written
             .get(&held.sender)
             .copied()
-            .or_else(|| state.pockets.get(&held.sender).map(|p| p.state.balance))
+            .or_else(|| state.accounts.get(&held.sender).map(|p| p.state.balance))
         else {
             continue;
         };
@@ -89,14 +89,14 @@ pub fn refund_expired(chain: &ChainDomain, state: &LedgerState, time_unix: u64) 
         let sender = held.sender;
         held.closed = true;
         written.insert(sender, credited);
-        records.push(WalRecord::UpsertHeldGiftOrBurn {
+        records.push(WalRecord::UpsertHeldFundsOrBurn {
             tx_id: refund_id,
             held_payment: Some(held),
             drop_entry: None,
-            auto_onboard_pocket: None,
+            auto_onboard_account: None,
             asset_supply_update: None,
             asset_updates: Vec::new(),
-            pocket_updates: vec![(sender, credited)],
+            account_updates: vec![(sender, credited)],
             total_burned_delta: Amount::ZERO,
         });
     }
@@ -121,7 +121,7 @@ pub fn create(
         expiry_unix,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -133,7 +133,7 @@ pub fn create(
         let expected =
             held_payment_create_digest(chain, sender, recipient, *amount, *expiry_unix, *fee, salt);
         if expected != *claim_id
-            || !verify_gift_or_burn_sig_in(state, sender_pubkey, sender, claim_id, sig65)
+            || !verify_gift_or_burn_sig_in(state, sender_pubkey, sender, claim_id, signature_bytes)
             || amount.is_zero()
             || *fee < min_fee
         {
@@ -142,14 +142,14 @@ pub fn create(
         let Some(tot) = amount.checked_add(*fee) else {
             return reject(state, *claim_id, "overflow");
         };
-        let Some(s_cur) = state.pockets.get(sender).map(|p| p.state.balance) else {
+        let Some(s_cur) = state.accounts.get(sender).map(|p| p.state.balance) else {
             return reject(state, *claim_id, "sender Pocket not found");
         };
         let Some(s_new) = s_cur.checked_sub(tot) else {
             return reject(state, *claim_id, "insufficient sender balance");
         };
-        let fs = charge_split(ctx.supply_floor_bps, *fee);
-        records.push(WalRecord::UpsertHeldGiftOrBurn {
+        let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
+        records.push(WalRecord::UpsertHeldFundsOrBurn {
             tx_id: *claim_id,
             held_payment: Some(StoredHeldPayment {
                 claim_id: *claim_id,
@@ -160,10 +160,10 @@ pub fn create(
                 closed: false,
             }),
             drop_entry: None,
-            auto_onboard_pocket: None,
+            auto_onboard_account: None,
             asset_supply_update: None,
             asset_updates: Vec::new(),
-            pocket_updates: vec![(*sender, s_new)],
+            account_updates: vec![(*sender, s_new)],
             total_burned_delta: fs.burned,
         });
         Change::receipt(
@@ -193,7 +193,7 @@ pub fn claim_or_reclaim(
         claim_id,
         actor,
         actor_pubkey,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -203,7 +203,14 @@ pub fn claim_or_reclaim(
         if state.spent_nullifiers.contains(&sweep_tx) {
             return unchanged(state, sweep_tx, Amount::ZERO, "held payment claimed");
         }
-        if !verify_gift_or_burn_sig_in(state, actor_pubkey, actor, &sweep_tx, sig65) {
+        if ctx.hybrid_accounts_only && !actor_pubkey.scheme.is_quantum_safe_account() {
+            return reject(
+                state,
+                sweep_tx,
+                "hybrid post-quantum account key required on this network",
+            );
+        }
+        if !verify_gift_or_burn_sig_in(state, actor_pubkey, actor, &sweep_tx, signature_bytes) {
             return reject(state, sweep_tx, "invalid sweep signature");
         }
         let Some(mut cl) = state.held_payments.get(claim_id).cloned() else {
@@ -213,14 +220,14 @@ pub fn claim_or_reclaim(
             return reject(state, *claim_id, "HeldPayment already closed");
         }
         let amt = cl.amount;
-        let (onboard, pocket_updates, label) = if *actor == cl.recipient {
-            if let Some(sp) = state.pockets.get(actor) {
+        let (onboard, account_updates, label) = if *actor == cl.recipient {
+            if let Some(sp) = state.accounts.get(actor) {
                 let Some(nb) = sp.state.balance.checked_add(amt) else {
                     return reject(state, *claim_id, "overflow");
                 };
                 (None, vec![(*actor, nb)], "swept into existing Pocket")
             } else {
-                let st = PocketState::new(amt, xcr_types::DEFAULT_POCKET_DAILY_LIMIT);
+                let st = AccountState::new(amt, xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT);
                 (
                     Some((*actor, *actor_pubkey, st)),
                     Vec::new(),
@@ -228,8 +235,8 @@ pub fn claim_or_reclaim(
                 )
             }
         } else if *actor == cl.sender && now_unix >= cl.expiry_unix {
-            // The payment stays held until its sender has a Pocket to take it back into.
-            let Some(s_cur) = state.pockets.get(actor).map(|p| p.state.balance) else {
+            // The payment stays held until its sender has an Account to take it back into.
+            let Some(s_cur) = state.accounts.get(actor).map(|p| p.state.balance) else {
                 return reject(
                     state,
                     *claim_id,
@@ -249,14 +256,14 @@ pub fn claim_or_reclaim(
             );
         };
         cl.closed = true;
-        records.push(WalRecord::UpsertHeldGiftOrBurn {
+        records.push(WalRecord::UpsertHeldFundsOrBurn {
             tx_id: sweep_tx,
             held_payment: Some(cl),
             drop_entry: None,
-            auto_onboard_pocket: onboard,
+            auto_onboard_account: onboard,
             asset_supply_update: None,
             asset_updates: Vec::new(),
-            pocket_updates,
+            account_updates,
             total_burned_delta: Amount::ZERO,
         });
         Change::receipt(

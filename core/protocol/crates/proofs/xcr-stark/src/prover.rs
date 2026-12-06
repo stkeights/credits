@@ -45,12 +45,12 @@ use crate::proof::{Opening, StarkProof, query_leaves, row_bytes};
 use crate::{Air, Layout, StarkError, StarkParams};
 
 /// Prover randomness (random trace rows and masks), expanded from a secret seed.
-struct Rng {
+struct ZkMaskPrf {
     seed: [u8; 32],
     counter: u64,
 }
 
-impl Rng {
+impl ZkMaskPrf {
     fn fp(&mut self) -> Fp {
         loop {
             let h = domain_hash(
@@ -69,7 +69,7 @@ impl Rng {
     }
 }
 
-impl Drop for Rng {
+impl Drop for ZkMaskPrf {
     fn drop(&mut self) {
         self.seed.fill(0);
         self.counter = 0;
@@ -129,7 +129,7 @@ pub(crate) fn prove_with<A: Air, B: Air>(
             "trace shape does not match the AIR",
         ));
     }
-    let mut rng = Rng { seed, counter: 0 };
+    let mut rng = ZkMaskPrf { seed, counter: 0 };
     let (n, lde, blowup) = (lay.n, lay.lde, params.blowup);
     let half = lde / 2;
 
@@ -440,7 +440,7 @@ pub(crate) fn prove_with<A: Air, B: Air>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Boundary, VerifyError, verify};
+    use crate::{BoundaryConstraint, VerifyError, verify};
 
     struct Fib {
         output: Fp,
@@ -471,19 +471,19 @@ mod tests {
                 out[1] = next[1] - cur[0] - cur[1];
             }
         }
-        fn boundaries(&self) -> Vec<Boundary> {
+        fn boundaries(&self) -> Vec<BoundaryConstraint> {
             vec![
-                Boundary {
+                BoundaryConstraint {
                     column: 0,
                     row: 0,
                     value: Fp::ONE,
                 },
-                Boundary {
+                BoundaryConstraint {
                     column: 1,
                     row: 0,
                     value: Fp::ONE,
                 },
-                Boundary {
+                BoundaryConstraint {
                     column: 1,
                     row: 63,
                     value: self.output,

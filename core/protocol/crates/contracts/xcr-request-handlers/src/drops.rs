@@ -35,17 +35,17 @@
 //! **Drops** (`xcrdrop1_`): a sum split into equal claims for whoever holds a claim key.
 //!
 //! [`NodeRpcRequest::CreateDrop`] takes every claim's amount and the fee from the creator.
-//! [`NodeRpcRequest::ClaimDrop`] pays one claim to a Pocket (opening it with the protocol's
-//! default daily limit if need be), once per Pocket, before the expiry.
+//! [`NodeRpcRequest::ClaimDrop`] pays one claim to an Account (opening it with the protocol's
+//! default daily limit if need be), once per Account, before the expiry.
 //! [`NodeRpcRequest::ReclaimDrop`] gives the creator what is left after the expiry.
 
-use xcr_contracts::drops::{drop_create_digest, drop_reclaim_digest, verify_drop_claim};
+use xcr_contracts::drops::{drop_create_digest, drop_reclaim_digest, verify_drop_claim_in};
 use xcr_contracts::held_payments::verify_gift_or_burn_sig_in;
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::domain_hash;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, StoredDrop, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain, Hash32};
 
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
 
@@ -67,7 +67,7 @@ pub fn create(
         claim_key_root,
         expiry_unix,
         fee,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -86,7 +86,7 @@ pub fn create(
             *fee,
         );
         if expected != *drop_id
-            || !verify_gift_or_burn_sig_in(state, creator_pubkey, creator, drop_id, sig65)
+            || !verify_gift_or_burn_sig_in(state, creator_pubkey, creator, drop_id, signature_bytes)
             || each_amount.is_zero()
             || !(1..=100).contains(max_claims)
             || *fee < min_fee
@@ -101,14 +101,14 @@ pub fn create(
         let Some(tot) = pool_amt.checked_add(*fee) else {
             return reject(state, *drop_id, "overflow");
         };
-        let Some(c_cur) = state.pockets.get(creator).map(|p| p.state.balance) else {
+        let Some(c_cur) = state.accounts.get(creator).map(|p| p.state.balance) else {
             return reject(state, *drop_id, "creator Pocket not found");
         };
         let Some(c_new) = c_cur.checked_sub(tot) else {
             return reject(state, *drop_id, "insufficient creator balance");
         };
-        let fs = charge_split(ctx.supply_floor_bps, *fee);
-        records.push(WalRecord::UpsertHeldGiftOrBurn {
+        let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
+        records.push(WalRecord::UpsertHeldFundsOrBurn {
             tx_id: *drop_id,
             held_payment: None,
             drop_entry: Some(StoredDrop {
@@ -120,10 +120,10 @@ pub fn create(
                 expiry_unix: *expiry_unix,
                 claimants: Vec::new(),
             }),
-            auto_onboard_pocket: None,
+            auto_onboard_account: None,
             asset_supply_update: None,
             asset_updates: Vec::new(),
-            pocket_updates: vec![(*creator, c_new)],
+            account_updates: vec![(*creator, c_new)],
             total_burned_delta: fs.burned,
         });
         Change::receipt(
@@ -158,6 +158,13 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
     if state.spent_nullifiers.contains(&claim_tx) {
         return unchanged(state, claim_tx, Amount::ZERO, "drop claimed");
     }
+    if ctx.hybrid_accounts_only && !claimant_pubkey.scheme.is_quantum_safe_account() {
+        return reject(
+            state,
+            claim_tx,
+            "hybrid post-quantum account key required on this network",
+        );
+    }
     if !may_act(state, claimant, claimant_pubkey) {
         return reject(state, claim_tx, "claimant pubkey mismatch");
     }
@@ -170,7 +177,8 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
     if now_unix >= rp.expiry_unix {
         return reject(state, *drop_id, "drop expired");
     }
-    if !verify_drop_claim(
+    if !verify_drop_claim_in(
+        state,
         chain,
         &rp.claim_key_root,
         drop_id,
@@ -189,7 +197,7 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
     rp.remaining_claims -= 1;
     rp.claimants.push(*claimant);
     let rem = rp.remaining_claims;
-    let (onboard, pocket_updates, msg) = if let Some(sp) = state.pockets.get(claimant) {
+    let (onboard, account_updates, msg) = if let Some(sp) = state.accounts.get(claimant) {
         let Some(new_bal) = sp.state.balance.checked_add(each) else {
             return reject(state, *drop_id, "overflow");
         };
@@ -202,7 +210,7 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             ),
         )
     } else {
-        let st = PocketState::new(each, xcr_types::DEFAULT_POCKET_DAILY_LIMIT);
+        let st = AccountState::new(each, xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT);
         (
             Some((*claimant, *claimant_pubkey, st)),
             Vec::new(),
@@ -212,7 +220,7 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             ),
         )
     };
-    write_drop_record(claim_tx, rp, onboard, pocket_updates, each, msg)
+    write_drop_record(claim_tx, rp, onboard, account_updates, each, msg)
 }
 
 /// Runs a [`NodeRpcRequest::ReclaimDrop`] at the seal's time.
@@ -227,7 +235,7 @@ pub fn reclaim(
         drop_id,
         creator,
         creator_pubkey,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -245,7 +253,7 @@ pub fn reclaim(
             creator_pubkey,
             creator,
             &drop_reclaim_digest(chain, drop_id, creator),
-            sig65,
+            signature_bytes,
         )
     {
         return reject(state, *drop_id, "only the drop's creator can reclaim it");
@@ -264,7 +272,7 @@ pub fn reclaim(
         return reject(state, *drop_id, "overflow");
     };
     let refund = Amount::from_bits(refund_bits);
-    let Some(cur) = state.pockets.get(creator).map(|p| p.state.balance) else {
+    let Some(cur) = state.accounts.get(creator).map(|p| p.state.balance) else {
         return reject(
             state,
             *drop_id,
@@ -282,7 +290,7 @@ pub fn reclaim(
     write_drop_record(reclaim_tx, rp, None, vec![(*creator, new_bal)], refund, msg)
 }
 
-/// Id recorded for one Pocket's claim (or the creator's reclaim) of a drop, so a retried
+/// Id recorded for one Account's claim (or the creator's reclaim) of a drop, so a retried
 /// request is answered as already done.
 fn drop_claim_tx_id(drop_id: &Hash32, actor: &Address) -> Hash32 {
     domain_hash(
@@ -294,20 +302,20 @@ fn drop_claim_tx_id(drop_id: &Hash32, actor: &Address) -> Hash32 {
 fn write_drop_record(
     tx_id: Hash32,
     rp: StoredDrop,
-    onboard: Option<(Address, xcr_crypto::PublicKey, PocketState)>,
-    pocket_updates: Vec<(Address, Amount)>,
+    onboard: Option<(Address, xcr_crypto::PublicKey, AccountState)>,
+    account_updates: Vec<(Address, Amount)>,
     payout: Amount,
     msg: String,
 ) -> Outcome {
     let drop_id = rp.drop_id;
-    let record = WalRecord::UpsertHeldGiftOrBurn {
+    let record = WalRecord::UpsertHeldFundsOrBurn {
         tx_id,
         held_payment: None,
         drop_entry: Some(rp),
-        auto_onboard_pocket: onboard,
+        auto_onboard_account: onboard,
         asset_supply_update: None,
         asset_updates: Vec::new(),
-        pocket_updates,
+        account_updates,
         total_burned_delta: Amount::ZERO,
     };
     Change::receipt(vec![record], None, drop_id, payout, msg)

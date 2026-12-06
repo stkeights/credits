@@ -7,8 +7,8 @@ use xcr_types::{Address, ChainDomain, EpochId, Hash32};
 
 use crate::account_keys::{EphemeralLeafStore, OneTimeLeafStore, OneTimeSignError};
 use crate::hash_sig::{
-    FORS_TREES, ForsStatelessKeypair, ForsStatelessPublicKey, ForsStatelessSignature,
-    KeyRotationCert, RotationAuth,
+    FORS_TREES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert,
+    RotationAuth,
 };
 use crate::hybrid::HYBRID_ML_DSA_SIG_BYTES;
 use crate::ml_dsa::MlDsaError;
@@ -219,20 +219,32 @@ fn hash_line() -> Result<String, String> {
     if min.validate().is_err()
         || (Argon2Params { p: 0, ..min }).validate() != Err(Argon2Error::Lanes)
         || (Argon2Params {
-            p: 0x0100_0000,
+            p: crate::MAX_ARGON2_LANES + 1,
             ..min
         })
         .validate()
             != Err(Argon2Error::Lanes)
         || (Argon2Params {
-            p: 0x00ff_ffff,
-            m_kib: 8 * 0x00ff_ffff,
+            p: crate::MAX_ARGON2_LANES,
+            m_kib: 8 * crate::MAX_ARGON2_LANES,
             ..min
         })
         .validate()
         .is_err()
         || (Argon2Params { t: 0, ..min }).validate() != Err(Argon2Error::Passes)
+        || (Argon2Params {
+            t: crate::MAX_ARGON2_PASSES + 1,
+            ..min
+        })
+        .validate()
+            != Err(Argon2Error::Passes)
         || (Argon2Params { m_kib: 7, ..min }).validate() != Err(Argon2Error::Memory)
+        || (Argon2Params {
+            m_kib: crate::MAX_ARGON2_MEMORY_KIB + 1,
+            ..min
+        })
+        .validate()
+            != Err(Argon2Error::Memory)
     {
         return Err("crypto.argon2 the parameter gates disagreed with the limits".into());
     }
@@ -540,10 +552,10 @@ fn aead_line() -> Result<String, String> {
 
 fn account_line() -> Result<String, String> {
     if SignatureScheme::from_u8(0).is_some()
-        || SignatureScheme::from_u8(1) != Some(SignatureScheme::PocketSchnorr25519)
+        || SignatureScheme::from_u8(1) != Some(SignatureScheme::AccountSchnorr25519)
         || SignatureScheme::from_u8(5) != Some(SignatureScheme::HybridMultisig)
         || SignatureScheme::from_u8(6).is_some()
-        || SignatureScheme::PocketSchnorr25519.is_quantum_safe_account()
+        || SignatureScheme::AccountSchnorr25519.is_quantum_safe_account()
         || !SignatureScheme::HybridSchnorr25519MlDsa65.is_quantum_safe_account()
         || !SignatureScheme::HybridMultisig.is_quantum_safe_account()
     {
@@ -551,7 +563,7 @@ fn account_line() -> Result<String, String> {
     }
     let msg = b"release";
     for scheme in [
-        SignatureScheme::PocketSchnorr25519,
+        SignatureScheme::AccountSchnorr25519,
         SignatureScheme::Ed25519,
     ] {
         let mut kp = Keypair::from_seed(scheme, [0x21; 32]);
@@ -647,7 +659,7 @@ fn account_line() -> Result<String, String> {
         return Err("crypto.account a failing leaf store was accepted".into());
     }
 
-    let escape = ForsStatelessKeypair::from_seed([0x42; 32]);
+    let escape = ForsFewTimeKeypair::from_seed([0x42; 32]);
     let fors_sig = escape.sign(msg);
     if !escape.public_key().verify(msg, &fors_sig)
         || escape.public_key().verify(b"other", &fors_sig)
@@ -655,8 +667,8 @@ fn account_line() -> Result<String, String> {
         return Err("crypto.hash_sig a fors signature verified the wrong way".into());
     }
     if fors_sig.to_bytes().len() != crate::FORS_SIGNATURE_BYTES
-        || ForsStatelessSignature::from_bytes(&fors_sig.to_bytes()).as_ref() != Some(&fors_sig)
-        || ForsStatelessSignature::from_bytes(&[]).is_some()
+        || ForsFewTimeSignature::from_bytes(&fors_sig.to_bytes()).as_ref() != Some(&fors_sig)
+        || ForsFewTimeSignature::from_bytes(&[]).is_some()
     {
         return Err("crypto.hash_sig fors signature bytes disagreed".into());
     }
@@ -669,11 +681,11 @@ fn account_line() -> Result<String, String> {
     Ok("crypto.account fast=accept wots=accept fors=accept store=refuse".into())
 }
 
-fn rotation_line(escape: &ForsStatelessKeypair) -> Result<(), String> {
+fn rotation_line(escape: &ForsFewTimeKeypair) -> Result<(), String> {
     let chain = ChainDomain::new("xcr-release-probe", Hash32([0x11; 32]));
     let wrong_chain = ChainDomain::new("xcr-release-probe", Hash32([0x12; 32]));
-    let mut old = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x51; 32]);
-    let mut new_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x52; 32]);
+    let mut old = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x51; 32]);
+    let mut new_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x52; 32]);
     let account = old.address();
     let digest = KeyRotationCert::signing_digest(
         &chain,
@@ -689,11 +701,40 @@ fn rotation_line(escape: &ForsStatelessKeypair) -> Result<(), String> {
         previous_pubkey: old.public_key(),
         new_pubkey: new_kp.public_key(),
         effective_epoch: EpochId(1),
-        auth: RotationAuth::OutgoingSpendKey(old.sign(digest.as_bytes())),
-        new_key_pop_sig: new_kp.sign(digest.as_bytes()),
+        auth: RotationAuth::OutgoingSpendKey(
+            old.sign_publishing_key_bundle(digest.as_bytes())
+                .ok_or_else(|| "crypto.hash_sig hybrid outgoing key had no bundle".to_owned())?,
+        ),
+        new_key_pop_sig: new_kp
+            .sign_publishing_key_bundle(digest.as_bytes())
+            .ok_or_else(|| "crypto.hash_sig hybrid incoming key had no bundle".to_owned())?,
     };
     if !cert.verify(&chain, 1, &old.public_key(), None) {
         return Err("crypto.hash_sig a key rotation was refused".into());
+    }
+    let mut classical = Keypair::from_seed(SignatureScheme::Ed25519, [0x53; 32]);
+    let downgrade_digest = KeyRotationCert::signing_digest(
+        &chain,
+        &account,
+        1,
+        &old.public_key(),
+        &classical.public_key(),
+        EpochId(1),
+    );
+    let downgrade = KeyRotationCert {
+        account,
+        generation: 1,
+        previous_pubkey: old.public_key(),
+        new_pubkey: classical.public_key(),
+        effective_epoch: EpochId(1),
+        auth: RotationAuth::OutgoingSpendKey(
+            old.sign_publishing_key_bundle(downgrade_digest.as_bytes())
+                .ok_or_else(|| "crypto.hash_sig hybrid outgoing key had no bundle".to_owned())?,
+        ),
+        new_key_pop_sig: classical.sign(downgrade_digest.as_bytes()),
+    };
+    if downgrade.verify(&chain, 1, &old.public_key(), None) {
+        return Err("crypto.hash_sig a downgrade to a classical scheme was accepted".into());
     }
     if cert.verify(&chain, 0, &old.public_key(), None)
         || cert.verify(&chain, 2, &old.public_key(), None)
@@ -734,7 +775,9 @@ fn rotation_line(escape: &ForsStatelessKeypair) -> Result<(), String> {
             escape_pubkey: escape.public_key(),
             escape_sig,
         },
-        new_key_pop_sig: old.sign(escape_digest.as_bytes()),
+        new_key_pop_sig: old
+            .sign_publishing_key_bundle(escape_digest.as_bytes())
+            .ok_or_else(|| "crypto.hash_sig hybrid escape target had no bundle".to_owned())?,
     };
     let root = escape.public_key().root;
     if !escape_cert.verify(&chain, 2, &new_kp.public_key(), Some(&root)) {
@@ -745,7 +788,7 @@ fn rotation_line(escape: &ForsStatelessKeypair) -> Result<(), String> {
     {
         return Err("crypto.hash_sig an escape rotation was accepted without its root".into());
     }
-    let _: ForsStatelessPublicKey = escape.public_key();
+    let _: ForsFewTimePublicKey = escape.public_key();
     Ok(())
 }
 
@@ -866,7 +909,7 @@ fn hybrid_line() -> Result<String, String> {
         return Err("crypto.hybrid signature bytes did not round-trip".into());
     }
 
-    let mut fast = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x21; 32]);
+    let mut fast = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x21; 32]);
     let fsig = fast.sign(msg);
     match crate::verify_account_spend(&fast.public_key(), msg, &fsig, None) {
         Ok(None) => {}
@@ -895,7 +938,7 @@ fn multisig_line(member: &mut Keypair) -> Result<(), String> {
         || MultisigPolicy::new(
             1,
             vec![PublicKey {
-                scheme: SignatureScheme::PocketSchnorr25519,
+                scheme: SignatureScheme::AccountSchnorr25519,
                 merkle_root: Hash32([1u8; 32]),
             }],
         )
@@ -940,7 +983,7 @@ fn multisig_line(member: &mut Keypair) -> Result<(), String> {
     let policy = MultisigPolicy::new(1, vec![real])
         .ok_or_else(|| "crypto.multisig a one-member policy was refused".to_owned())?;
     let msg = b"release";
-    let mut stranger = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x61; 32]);
+    let mut stranger = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x61; 32]);
     if policy.sign_share(&mut stranger, msg).is_some() {
         return Err("crypto.multisig a non-member produced a share".into());
     }
@@ -1039,18 +1082,18 @@ fn stealth_line() -> Result<String, String> {
     }
 
     let eph = [0x5au8; 32];
-    let (output, kdf, memo_key) = crate::derive_stealth_output_with_memo_key(&meta, &eph)
+    let (output, stealth_tweak, memo_key) = crate::derive_stealth_output_with_memo_key(&meta, &eph)
         .ok_or_else(|| "crypto.stealth a stealth output was not derived".to_owned())?;
-    let (output2, kdf2) = crate::derive_stealth_output(&meta, &eph)
+    let (output2, stealth_tweak2) = crate::derive_stealth_output(&meta, &eph)
         .ok_or_else(|| "crypto.stealth derive without a memo key was refused".to_owned())?;
     if output2 != output
-        || kdf2 != kdf
-        || crate::one_time_address_for(&meta.spend_pub, &kdf) != output.one_time_address
+        || stealth_tweak2 != stealth_tweak
+        || crate::one_time_address_for(&meta.spend_pub, &stealth_tweak) != output.one_time_address
     {
         return Err("crypto.stealth the two derive paths disagreed".into());
     }
-    if kp.scan_and_open(&output) != Some(kdf)
-        || view.scan_and_open_with_memo_key(&output) != Some((kdf, memo_key))
+    if kp.scan_and_open(&output) != Some(stealth_tweak)
+        || view.scan_and_open_with_memo_key(&output) != Some((stealth_tweak, memo_key))
     {
         return Err("crypto.stealth the recipient could not open its output".into());
     }
@@ -1071,32 +1114,34 @@ fn stealth_line() -> Result<String, String> {
         return Err("crypto.stealth a short encapsulation key still derived an output".into());
     }
     let many = kp.scan_and_open_many(std::slice::from_ref(&output));
-    if many != vec![Some(kdf)] {
+    if many != vec![Some(stealth_tweak)] {
         return Err("crypto.stealth a one-output scan disagreed".into());
     }
     let mut batch = vec![tagged; 15];
     batch.push(output.clone());
     let scanned = kp.scan_and_open_many(&batch);
-    if scanned.len() != 16 || scanned[15] != Some(kdf) || scanned[..15].iter().any(|s| s.is_some())
+    if scanned.len() != 16
+        || scanned[15] != Some(stealth_tweak)
+        || scanned[..15].iter().any(|s| s.is_some())
     {
         return Err("crypto.stealth a 16-output scan opened the wrong items".into());
     }
 
     let chain = ChainDomain::new("xcr-release-probe", Hash32([0x11; 32]));
-    let pocket = Address::from_bytes([0x44; 32]);
-    let claim = kp.sign_claim(&chain, &output.one_time_address, &pocket);
+    let claimant_account = Address::from_bytes([0x44; 32]);
+    let claim = kp.sign_claim(&chain, &output.one_time_address, &claimant_account);
     if !crate::verify_stealth_claim(
         &chain,
         &output.one_time_address,
-        &pocket,
+        &claimant_account,
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &claim,
     ) {
         return Err("crypto.stealth a claim was refused".into());
     }
-    let mut bad_kdf = kdf;
-    bad_kdf[0] ^= 1;
+    let mut bad_stealth_tweak = stealth_tweak;
+    bad_stealth_tweak[0] ^= 1;
     let mut flipped_claim = claim.clone();
     if let Some(byte) = flipped_claim.get_mut(20) {
         *byte ^= 1;
@@ -1104,30 +1149,30 @@ fn stealth_line() -> Result<String, String> {
     if crate::verify_stealth_claim(
         &chain,
         &output.one_time_address,
-        &pocket,
+        &claimant_account,
         &meta.spend_pub,
-        &bad_kdf,
+        &bad_stealth_tweak,
         &claim,
     ) || crate::verify_stealth_claim(
         &chain,
         &output.one_time_address,
         &Address::from_bytes([0x45; 32]),
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &claim,
     ) || crate::verify_stealth_claim(
         &chain,
         &output.one_time_address,
-        &pocket,
+        &claimant_account,
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &flipped_claim,
     ) || crate::verify_stealth_claim(
         &chain,
         &output.one_time_address,
-        &pocket,
+        &claimant_account,
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &[],
     ) || claim.len() > HYBRID_SIGNATURE_WITH_KEY_BYTES
     {
@@ -1153,7 +1198,7 @@ fn stealth_line() -> Result<String, String> {
     let mut flipped_memo = sealed.clone();
     *flipped_memo.last_mut().unwrap() ^= 1;
     if crate::open_stealth_memo(&memo_key, &flipped_memo).is_some()
-        || crate::open_stealth_memo(&kdf, &sealed).is_some()
+        || crate::open_stealth_memo(&stealth_tweak, &sealed).is_some()
     {
         return Err("crypto.stealth a flipped memo or the claim key opened the memo".into());
     }
@@ -1175,7 +1220,7 @@ fn stealth_line() -> Result<String, String> {
     }
     if crate::decrypt_stealth_memo(&memo_key, &sealed).as_deref() != Some("rent")
         || crate::decrypt_stealth_memo(&memo_key, &legacy).as_deref() != Some("old")
-        || crate::decrypt_stealth_memo(&kdf, &sealed).is_some()
+        || crate::decrypt_stealth_memo(&stealth_tweak, &sealed).is_some()
     {
         return Err("crypto.stealth the transitional memo opener disagreed".into());
     }

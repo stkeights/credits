@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The held-payment update of UpsertHeldGiftOrBurn.
+//! The held-payment update of UpsertHeldFundsOrBurn.
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredHeldPayment;

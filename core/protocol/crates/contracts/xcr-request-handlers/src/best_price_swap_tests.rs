@@ -36,12 +36,12 @@
 //! pool at its `x * y = k` price, and a minimum above what either offers is refused.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::liquidity_pools::{pool_swap_out, sign_best_price_swap, sign_pool_liquidity};
 use xcr_contracts::tokens::TokenIssue;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::{Ctx, Outcome, charge_split};
 
@@ -52,15 +52,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(balance, balance),
+                state: AccountState::new(balance, balance),
             },
             true,
         );
@@ -68,10 +68,10 @@ fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -96,7 +96,7 @@ fn accepted(outcome: &Outcome) -> bool {
 
 /// A token of `ISSUER`'s with a pool of 4 XCR and 400 units.
 fn pooled(chain: &ChainDomain, ctx: &Ctx) -> (LedgerState, Hash32) {
-    let mut state = with_pockets(&[ISSUER], xcr(10));
+    let mut state = with_accounts(&[ISSUER], xcr(10));
     let fee = ctx.min_fee;
     let m = TokenIssue::sign_new(chain, &ISSUER, "TOK", 1_000, 0, fee, [3; 16]).unwrap();
     let issue = NodeRpcRequest::IssueToken {
@@ -108,10 +108,10 @@ fn pooled(chain: &ChainDomain, ctx: &Ctx) -> (LedgerState, Hash32) {
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,
-        sig65: m.sig65,
+        signature_bytes: m.signature_bytes,
     };
     assert!(accepted(&run(chain, &issue, &mut state, ctx)));
-    let (provider, provider_pubkey, tx_id, sig65) = sign_pool_liquidity(
+    let (provider, provider_pubkey, tx_id, signature_bytes) = sign_pool_liquidity(
         chain,
         &ISSUER,
         false,
@@ -132,7 +132,7 @@ fn pooled(chain: &ChainDomain, ctx: &Ctx) -> (LedgerState, Hash32) {
         asset_units_or_lp_shares: 400,
         fee,
         salt: [4; 16],
-        sig65,
+        signature_bytes,
     };
     assert!(accepted(&run(chain, &add, &mut state, ctx)));
     (state, m.asset_id)
@@ -147,7 +147,7 @@ fn swap(
     fee: Amount,
     salt: u8,
 ) -> NodeRpcRequest {
-    let (trader, trader_pubkey, tx_id, sig65) = sign_best_price_swap(
+    let (trader, trader_pubkey, tx_id, signature_bytes) = sign_best_price_swap(
         chain, &ISSUER, asset_id, buy, amount_in, min_out, fee, [salt; 16],
     )
     .unwrap();
@@ -161,7 +161,7 @@ fn swap(
         min_out_units_or_bits: min_out,
         fee,
         salt: [salt; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -171,7 +171,7 @@ fn with_no_orders_a_swap_goes_to_the_pool_at_its_price() {
     let ctx = ctx(5_000);
     let fee = ctx.min_fee;
     let (mut state, asset_id) = pooled(&chain, &ctx);
-    let trader = pocket_keypair(&ISSUER).address();
+    let trader = account_keypair(&ISSUER).address();
     let dx = xcr(1).bits();
     let out = pool_swap_out(xcr(4).bits(), 400, dx).unwrap();
 
@@ -199,7 +199,7 @@ fn with_no_orders_a_swap_goes_to_the_pool_at_its_price() {
 
     let pool = state.liquidity_pools[&asset_id].clone();
     let back = pool_swap_out(pool.reserve_asset, pool.reserve_xcr.bits(), out).unwrap();
-    let coins_before = state.pockets[&trader].state.balance;
+    let coins_before = state.accounts[&trader].state.balance;
     assert!(accepted(&run(
         &chain,
         &swap(&chain, &asset_id, false, out, back, fee, 3),
@@ -207,7 +207,7 @@ fn with_no_orders_a_swap_goes_to_the_pool_at_its_price() {
         &ctx
     )));
     assert_eq!(
-        state.pockets[&trader].state.balance,
+        state.accounts[&trader].state.balance,
         coins_before
             .checked_add(Amount::from_bits(back))
             .unwrap()

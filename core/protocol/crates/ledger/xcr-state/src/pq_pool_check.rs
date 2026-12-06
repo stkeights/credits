@@ -34,15 +34,15 @@
 
 //! **The shielded pool never creates money**, checked by the ledger itself (E18).
 //!
-//! A shielded-pool record (`WalRecord::UpsertPqPool`) moves value between the pool and Pockets
+//! A shielded-pool record (`WalRecord::UpsertPqPool`) moves value between the pool and Accounts
 //! and burns part of a fee. The node's pool handler already refuses any transaction that would
 //! take the pool below zero or whose public amounts do not add up; this is the ledger's own,
 //! independent check of the same rule, applied when a record is appended *and* when the WAL is
 //! read back at start-up:
 //!
-//! `pool_after + sum(pockets_after) + fee_burned <= pool_before + sum(pockets_before)`
+//! `pool_after + sum(accounts_after) + fee_burned <= pool_before + sum(accounts_before)`
 //!
-//! over the Pockets the record updates. A deposit moves value from a Pocket into the pool, a
+//! over the Accounts the record updates. A deposit moves value from an Account into the pool, a
 //! withdrawal the other way, and the fee leaves both (part burned now, the rest paid out by the
 //! seal), so the total can only fall. A legacy sweep leaves the pool here and is credited to the
 //! heirs by the records that follow.
@@ -50,7 +50,7 @@
 //! A record anchored to an already-spent transaction id is a *restatement* of the pool written
 //! by WAL compaction or sent by catch-up sync (`contract_snapshot_records`): it sets the pool's
 //! state on a ledger that is being rebuilt, and may therefore set any balance, but it must not
-//! move a Pocket's balance or burn anything.
+//! move an Account's balance or burn anything.
 
 use std::collections::BTreeMap;
 use xcr_types::{Address, Amount};
@@ -84,7 +84,7 @@ impl std::error::Error for PqPoolNotConserved {}
 /// Why a shielded-pool record was refused ([`LedgerState::check_pq_pool_record`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PqPoolRecordRefused {
-    /// A record restated for a spent transaction moves Pocket balances or burns a fee.
+    /// A record restated for a spent transaction moves Account balances or burns a fee.
     RestatedWithChanges,
     /// The record would create money.
     NotConserved(PqPoolNotConserved),
@@ -110,7 +110,7 @@ impl LedgerState {
         let WalRecord::UpsertPqPool {
             tx_id,
             new_pool_balance,
-            pocket_updates,
+            account_updates,
             fee_burned,
             ..
         } = record
@@ -118,26 +118,26 @@ impl LedgerState {
             return Ok(());
         };
         if self.spent_nullifiers.contains(tx_id) {
-            if pocket_updates.is_empty() && fee_burned.is_zero() {
+            if account_updates.is_empty() && fee_burned.is_zero() {
                 return Ok(());
             }
             return Err(PqPoolRecordRefused::RestatedWithChanges);
         }
-        // Updates to Pockets the ledger does not hold are not applied; the last update to a
-        // Pocket is the one that stands.
+        // Updates to Accounts the ledger does not hold are not applied; the last update to a
+        // Account is the one that stands.
         let mut after: BTreeMap<Address, Amount> = BTreeMap::new();
-        for (address, balance) in pocket_updates {
-            if self.pockets.contains_key(address) {
+        for (address, balance) in account_updates {
+            if self.accounts.contains_key(address) {
                 after.insert(*address, *balance);
             }
         }
-        let pockets_before: u128 = after
+        let accounts_before: u128 = after
             .keys()
-            .map(|a| u128::from(self.pockets[a].state.balance.bits()))
+            .map(|a| u128::from(self.accounts[a].state.balance.bits()))
             .sum();
-        let pockets_after: u128 = after.values().map(|b| u128::from(b.bits())).sum();
-        let before_bits = u128::from(self.pq_pool_balance.bits()) + pockets_before;
-        let after_bits = u128::from(new_pool_balance.bits()) + pockets_after;
+        let accounts_after: u128 = after.values().map(|b| u128::from(b.bits())).sum();
+        let before_bits = u128::from(self.pq_pool_balance.bits()) + accounts_before;
+        let after_bits = u128::from(new_pool_balance.bits()) + accounts_after;
         if after_bits + u128::from(fee_burned.bits()) > before_bits {
             return Err(PqPoolRecordRefused::NotConserved(PqPoolNotConserved {
                 before_bits,

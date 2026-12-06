@@ -75,7 +75,7 @@ fn scheme_id_and_address_follow_the_policy() {
     );
     assert!(SignatureScheme::HybridMultisig.is_quantum_safe_account());
     assert!(HYBRID.is_quantum_safe_account());
-    assert!(!SignatureScheme::PocketSchnorr25519.is_quantum_safe_account());
+    assert!(!SignatureScheme::AccountSchnorr25519.is_quantum_safe_account());
 
     let kps = members(&[1, 2, 3]);
     let p = policy_of(2, &kps);
@@ -101,7 +101,7 @@ fn policies_must_be_well_formed() {
     // The same member twice.
     assert!(MultisigPolicy::new(2, vec![pks[0], pks[0], pks[1]]).is_none());
     // Classical-only members would make the account forgeable by a quantum attacker.
-    let schnorr = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [9; 32]).public_key();
+    let schnorr = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [9; 32]).public_key();
     assert!(MultisigPolicy::new(1, vec![pks[0], schnorr]).is_none());
     // At most MAX_MULTISIG_MEMBERS members.
     let many: Vec<PublicKey> = (0..=MAX_MULTISIG_MEMBERS as u8)

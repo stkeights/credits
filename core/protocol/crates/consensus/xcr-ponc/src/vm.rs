@@ -136,8 +136,22 @@ pub(crate) fn execute_ponc_vm_core(
         *slot = s0 ^ s2;
     }
 
+    // Full-scratchpad data-dependent pseudo-random mixing pass (`CONS-10`): every slot mixes with
+    // a pseudo-random distant slot across the 2 MiB buffer so `O(1)` register-checkpoint TMTO
+    // recomputation on GPUs/ASICs blows up exponentially in depth while staying < 1 ms on L3 CPUs.
+    let mut mix = s1 ^ s3 ^ nonce;
+    for i in 0..pad.len() {
+        let ref_idx = (mix.rotate_right(19) as usize) & mask;
+        let ref_word = pad[ref_idx];
+        let cur = pad[i];
+        mix = mix
+            .wrapping_mul(0xd134_2543_de82_ef95)
+            .wrapping_add(cur ^ ref_word.rotate_left(29));
+        pad[i] = cur.wrapping_add(mix) ^ ref_word;
+    }
+
     // Data-dependent CPU execution rounds (models RandomX-class cache + ALU dependency chains).
-    let mut acc_a = s0 ^ nonce;
+    let mut acc_a = s0 ^ mix ^ nonce;
     let mut acc_b = s1.wrapping_add(nonce);
     for r in 0..rounds {
         let idx_a = (acc_a as usize) & mask;

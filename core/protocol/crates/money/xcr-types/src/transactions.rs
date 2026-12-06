@@ -88,7 +88,7 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// Returns `true` if this transaction touches only single-owner `Pocket` state
+    /// Returns `true` if this transaction touches only single-owner `Account` state
     /// and therefore qualifies for 1-RTT Fast-Path finality (~150-250 ms, zero MEV).
     pub const fn is_single_owner_fast_path(&self) -> bool {
         matches!(self.kind, TransactionKind::FastTransfer { .. })

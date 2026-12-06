@@ -44,7 +44,7 @@ use xcr_types::{Address, Amount, ChainDomain, Hash32};
 /// a lane one step at a time, so no lane that stops here can ever count up to `u64::MAX`.
 pub const MAX_LANE_ADVANCE_SEQ: u64 = 1 << 62;
 
-/// What the Pocket's owner signs to move a lane forward to `new_seq` without paying anyone. It
+/// What the Account's owner signs to move a lane forward to `new_seq` without paying anyone. It
 /// is also the operation's id.
 ///
 /// Every payment already signed on that lane with a sequence number below `new_seq` can then
@@ -83,11 +83,11 @@ pub fn sign_lane_advance(
     if new_seq == 0 || new_seq > MAX_LANE_ADVANCE_SEQ {
         return Err("a lane can only be moved forward, and no further than 2^62");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let tx_id = lane_advance_digest(chain, &sender, lane_id, new_seq, fee);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((sender, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((sender, kp.public_key(), tx_id, signature_bytes))
 }
 
 /// Why moving a lane forward is refused.

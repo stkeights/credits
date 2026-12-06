@@ -38,28 +38,28 @@
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme, domain_hash};
 use xcr_types::{Address, Hash32};
 
-/// Domain tag for the public pocket (spending and signing) key.
-pub const POCKET_KEY_TAG: &str = "XCR.WALLET.POCKET_KEY.V1";
-/// The pocket key's 32-byte secret seed.
-pub fn pocket_secret(master_seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash(POCKET_KEY_TAG, &[master_seed]).0
+/// Domain tag for the public account (spending and signing) key.
+pub const ACCOUNT_KEY_TAG: &str = "XCR.WALLET.POCKET_KEY.V1";
+/// The account key's 32-byte secret seed.
+pub fn account_secret(master_seed: &[u8; 32]) -> [u8; 32] {
+    domain_hash(ACCOUNT_KEY_TAG, &[master_seed]).0
 }
 
 /// Signature scheme of every wallet account: hybrid Schnorr25519 + ML-DSA-65, both required
 /// (`docs/QUANTUM_READINESS.md` D1, D2). Mainnet refuses to register accounts of any other scheme.
 pub const ACCOUNT_SCHEME: SignatureScheme = SignatureScheme::HybridSchnorr25519MlDsa65;
 
-/// The wallet's pocket keypair: its public address and the key that signs its transactions.
-pub fn pocket_keypair(master_seed: &[u8; 32]) -> Keypair {
-    Keypair::from_seed(ACCOUNT_SCHEME, pocket_secret(master_seed))
+/// The wallet's account keypair: its public address and the key that signs its transactions.
+pub fn account_keypair(master_seed: &[u8; 32]) -> Keypair {
+    Keypair::from_seed(ACCOUNT_SCHEME, account_secret(master_seed))
 }
 
-/// The Schnorr-only pocket keypair that wallets used before hybrid accounts. Same seed, different
+/// The Schnorr-only account keypair that wallets used before hybrid accounts. Same seed, different
 /// address: kept only so funds still held at old testnet addresses can be swept to the new one.
-pub fn legacy_pocket_keypair(master_seed: &[u8; 32]) -> Keypair {
+pub fn legacy_account_keypair(master_seed: &[u8; 32]) -> Keypair {
     Keypair::from_seed(
-        SignatureScheme::PocketSchnorr25519,
-        pocket_secret(master_seed),
+        SignatureScheme::AccountSchnorr25519,
+        account_secret(master_seed),
     )
 }
 
@@ -73,34 +73,99 @@ pub fn sign_self_contained(kp: &mut Keypair, message: &[u8]) -> Vec<u8> {
         .to_bytes()
 }
 
-/// Checks a [`sign_self_contained`] signature `sig65` over `digest`: `pubkey` must hash to
+/// Checks a [`sign_self_contained`] signature `signature_bytes` over `digest`: `pubkey` must hash to
 /// `owner` and verify the signature.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
-/// ledger with [`verify_pocket_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
-pub fn verify_pocket_sig(
+/// ledger with [`verify_address_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
+pub fn verify_address_sig(
     pubkey: &PublicKey,
     owner: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    verify_pocket_sig_in(
+    verify_address_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         owner,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
-/// [`verify_pocket_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
+/// [`verify_address_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `owner` now ([`crate::key_rotation::authorised_spend_key`]).
+pub fn verify_address_sig_in(
+    keys: &dyn crate::key_rotation::AccountKeys,
+    pubkey: &PublicKey,
+    owner: &Address,
+    digest: &Hash32,
+    signature_bytes: &[u8],
+) -> bool {
+    crate::key_rotation::verify_account_sig_in(keys, owner, pubkey, digest, signature_bytes)
+}
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ACCOUNT_KEY_TAG` (docs/NAMING_MIGRATION.md)"
+)]
+pub const POCKET_KEY_TAG: &str = ACCOUNT_KEY_TAG;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `account_secret` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn pocket_secret(master_seed: &[u8; 32]) -> [u8; 32] {
+    account_secret(master_seed)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `account_keypair` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn pocket_keypair(master_seed: &[u8; 32]) -> Keypair {
+    account_keypair(master_seed)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `legacy_account_keypair` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn legacy_pocket_keypair(master_seed: &[u8; 32]) -> Keypair {
+    legacy_account_keypair(master_seed)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `verify_address_sig` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn verify_pocket_sig(
+    pubkey: &PublicKey,
+    owner: &Address,
+    digest: &Hash32,
+    signature_bytes: &[u8],
+) -> bool {
+    verify_address_sig(pubkey, owner, digest, signature_bytes)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `verify_address_sig_in` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
 pub fn verify_pocket_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,
     owner: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, owner, pubkey, digest, sig65)
+    verify_address_sig_in(keys, pubkey, owner, digest, signature_bytes)
 }
+// xcr-rename: keep-end

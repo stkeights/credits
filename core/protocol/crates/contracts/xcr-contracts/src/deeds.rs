@@ -78,7 +78,7 @@ pub fn sign_deed_issue(
     if !(1..=24).contains(&collection.trim().len()) || !(1..=48).contains(&title.trim().len()) {
         return Err("collection must be 1..=24 bytes and title 1..=48 bytes");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let issuer = kp.address();
     let aid = deed_issue_digest(
         chain,
@@ -90,8 +90,8 @@ pub fn sign_deed_issue(
         fee,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, aid.as_bytes());
-    Ok((issuer, kp.public_key(), aid, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, aid.as_bytes());
+    Ok((issuer, kp.public_key(), aid, signature_bytes))
 }
 
 pub fn deed_transfer_digest(
@@ -123,29 +123,34 @@ pub fn sign_deed_transfer(
     fee: Amount,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let xid = deed_transfer_digest(chain, deed_id, &sender, recipient, fee, &salt);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, xid.as_bytes());
-    (sender, kp.public_key(), xid, sig65)
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, xid.as_bytes());
+    (sender, kp.public_key(), xid, signature_bytes)
 }
 /// The fixed content hash of a deed made from a text description (a seat, a serial number,
 /// the terms of a warranty). Anyone holding the same text can check it against the deed.
 pub fn deed_content_hash(content: &str) -> Hash32 {
     domain_hash("XCR.DEED.CONTENT.V1", &[content.as_bytes()])
 }
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `actor` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_deed_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
-pub fn verify_deed_sig(pubkey: &PublicKey, actor: &Address, digest: &Hash32, sig65: &[u8]) -> bool {
+pub fn verify_deed_sig(
+    pubkey: &PublicKey,
+    actor: &Address,
+    digest: &Hash32,
+    signature_bytes: &[u8],
+) -> bool {
     verify_deed_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         actor,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -156,9 +161,9 @@ pub fn verify_deed_sig_in(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, signature_bytes)
 }
 #[cfg(test)]
 mod tests {

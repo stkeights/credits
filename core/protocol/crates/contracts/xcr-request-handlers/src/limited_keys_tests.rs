@@ -36,11 +36,11 @@
 //! then the owner's note, and its fee counts against the key's cap unless someone covers it.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::limited_keys::{LimitedKeyGrant, sign_covered_fee};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, EpochId, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain, EpochId};
 
 use crate::{Ctx, Outcome, Reply};
 
@@ -53,15 +53,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                state: AccountState::new(xcr(50), xcr(50)),
             },
             true,
         );
@@ -69,10 +69,10 @@ fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -85,7 +85,7 @@ fn spend(
     fee: Amount,
     covered_by: Option<&[u8; 32]>,
 ) -> NodeRpcRequest {
-    let (spend_id, actor_sig65) = grant
+    let (spend_id, actor_signature_bytes) = grant
         .sign_session_spend(chain, recipient, amount, [8; 16])
         .unwrap();
     NodeRpcRequest::ExecuteLimitedKey {
@@ -98,7 +98,7 @@ fn spend(
         fee,
         spend_salt: [8; 16],
         actor_pubkey: grant.session_pubkey,
-        actor_sig65,
+        actor_signature_bytes,
         sponsor: covered_by.map(|seed| sign_covered_fee(chain, seed, &spend_id, fee)),
     }
 }
@@ -109,14 +109,14 @@ fn spend(
 #[test]
 fn a_spend_counts_its_fee_against_the_cap_unless_covered() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let owner = pocket_keypair(&OWNER).address();
-    let shop = pocket_keypair(&SHOP).address();
-    let parent = pocket_keypair(&PARENT).address();
+    let owner = account_keypair(&OWNER).address();
+    let shop = account_keypair(&SHOP).address();
+    let parent = account_keypair(&PARENT).address();
     for floor in [0, 5_000] {
         for covered in [false, true] {
             let ctx = ctx(floor);
             let fee = ctx.min_fee;
-            let state = with_pockets(&[OWNER, SHOP, PARENT]);
+            let state = with_accounts(&[OWNER, SHOP, PARENT]);
             let grant = LimitedKeyGrant::issue(&chain, &OWNER, xcr(10), None, NOW + 3_600, [4; 32])
                 .unwrap();
             let req = spend(
@@ -135,7 +135,7 @@ fn a_spend_counts_its_fee_against_the_cap_unless_covered() {
             let [
                 WalRecord::UpsertSessionState {
                     state: key,
-                    pocket_updates,
+                    account_updates,
                     fee_burned,
                     ..
                 },
@@ -153,7 +153,7 @@ fn a_spend_counts_its_fee_against_the_cap_unless_covered() {
                 assert_eq!(key.cumulative_spent, xcr(3));
                 assert_eq!(note.fee, Amount::ZERO);
                 assert_eq!(
-                    pocket_updates,
+                    account_updates,
                     &vec![
                         (owner, xcr(47)),
                         (shop, xcr(53)),
@@ -168,7 +168,7 @@ fn a_spend_counts_its_fee_against_the_cap_unless_covered() {
             } else {
                 assert_eq!(key.cumulative_spent, xcr(3).checked_add(fee).unwrap());
                 assert_eq!(note.fee, fee);
-                assert!(pocket_updates.contains(&(owner, xcr(47).checked_sub(fee).unwrap())));
+                assert!(account_updates.contains(&(owner, xcr(47).checked_sub(fee).unwrap())));
                 assert!(!message.contains("[fee covered]"));
             }
         }
@@ -180,10 +180,10 @@ fn a_spend_counts_its_fee_against_the_cap_unless_covered() {
 fn an_uncovered_fee_above_the_multiple_is_refused() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let state = with_pockets(&[OWNER, SHOP]);
+    let state = with_accounts(&[OWNER, SHOP]);
     let grant =
         LimitedKeyGrant::issue(&chain, &OWNER, xcr(10), None, NOW + 3_600, [4; 32]).unwrap();
-    let shop = pocket_keypair(&SHOP).address();
+    let shop = account_keypair(&SHOP).address();
     let too_much = Amount::from_bits(
         ctx.min_fee.bits() * crate::limited_keys::LIMITED_KEY_MAX_FEE_MULTIPLE + 1,
     );

@@ -184,7 +184,7 @@ pub fn check_settlement_mint(
     }
     check_issued_within_schedule(
         network,
-        before.issued_bits + u128::from(minted.bits()),
+        before.issued_bits.saturating_add(u128::from(minted.bits())),
         epoch,
     )
 }

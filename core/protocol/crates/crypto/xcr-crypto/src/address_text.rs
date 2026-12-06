@@ -51,7 +51,7 @@ use xcr_types::{Address, decode_hex_array, decode_hex_vec, hex_encode_into};
 use crate::ct::ct_eq_slice;
 use crate::domain_hash;
 
-/// Word for a public payable Pocket address.
+/// Word for a public payable Account address.
 pub const WORD_ADDRESS: &str = "address";
 /// Word for a private stealth meta-address.
 pub const WORD_PRIVATE: &str = "address/private";

@@ -8,11 +8,12 @@
 use std::collections::BTreeMap;
 
 use xcr_consensus::{KeyRotationRules, NetworkProfile, RuleSchedule};
+use xcr_contracts::account_registration::sign_account_registration;
 use xcr_contracts::bundles::{BundleOp, sign_bundle};
 use xcr_contracts::burn_receipts::sign_burn_receipt_with_fee;
 use xcr_contracts::cancel_copilot::{CopilotChange, sign_copilot_register};
 use xcr_contracts::cancellable_sends::sign_cancellable_send;
-use xcr_contracts::checks::{DigitalCheck, sign_check_cash};
+use xcr_contracts::checks::{DigitalCheque, sign_check_cash};
 use xcr_contracts::credscript::{CredOp, CredScript, encode_witness_stack, sign_script_vault_lock};
 use xcr_contracts::deeds::sign_deed_issue;
 use xcr_contracts::deposit_filter::sign_deposit_filter;
@@ -23,14 +24,14 @@ use xcr_contracts::guardian_keys::sign_guardian_registration;
 use xcr_contracts::held_payments::sign_held_payment_create;
 use xcr_contracts::htlc_offers::{generate_htlc_secret, sign_htlc_lock};
 use xcr_contracts::key_rotation::{escape_keypair, sign_escape_root_register, sign_key_rotation};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::lanes::sign_parallel_lane_pay;
 use xcr_contracts::legacy::{
     build_direct_legacy_allocation, heartbeat_ping_digest, legacy_set_policy_digest,
 };
 use xcr_contracts::limited_keys::LimitedKeyGrant;
 use xcr_contracts::liquidity_pools::{sign_best_price_swap, sign_pool_liquidity};
-use xcr_contracts::metered_checks::{MeteredCheck, sign_metered_cancel};
+use xcr_contracts::metered_checks::{MeteredCheque, sign_metered_cancel};
 use xcr_contracts::milestone_pledges::{
     Tranche, UNLOCKS_WHEN_FUNDED, sign_milestone_pledge_create,
 };
@@ -38,7 +39,6 @@ use xcr_contracts::offline_allowance::sign_allowance_open;
 use xcr_contracts::onchain_names::sign_handle_register;
 use xcr_contracts::order_book::{LimitOrder, sign_converting_payment, sign_token_fee_transfer};
 use xcr_contracts::paychan::sign_paychan_open;
-use xcr_contracts::pocket_registration::sign_pocket_registration;
 use xcr_contracts::polls::sign_poll_create;
 use xcr_contracts::price_feeds::{sign_local_currency_payment, sign_price_report};
 use xcr_contracts::restricted_keys::{TradeKeyBand, sign_trade_key_bind};
@@ -52,10 +52,10 @@ use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_net_protocol::rpc_family_guardian::GuardianRegistrationWire;
 use xcr_net_protocol::rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
-use xcr_net_protocol::rpc_legacy::{HeartbeatPingWire, LegacySetPolicyWire};
+use xcr_net_protocol::rpc_legacy::{LegacySetPolicyWire, ProofOfLifeWire};
 use xcr_net_protocol::rpc_vault::{VaultCancelWire, VaultDepositWire, VaultQueueWire};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy};
 
 use crate::staged_ledger::StagedLedger;
 use crate::{
@@ -96,23 +96,23 @@ fn chip() -> Amount {
 }
 
 fn owner_sig(digest: &Hash32) -> Vec<u8> {
-    let mut kp = pocket_keypair(&ALICE);
+    let mut kp = account_keypair(&ALICE);
     sign_vault_owner(&mut kp, digest)
 }
 
-fn pocket(address: Address, public_key: PublicKey) -> WalRecord {
-    WalRecord::UpsertPocket {
+fn upsert_account_record(address: Address, public_key: PublicKey) -> WalRecord {
+    WalRecord::UpsertAccount {
         address,
         public_key,
-        state: PocketState::new(Amount::from_bits(FUND), Amount::from_bits(FUND)),
+        state: AccountState::new(Amount::from_bits(FUND), Amount::from_bits(FUND)),
     }
 }
 
 impl World {
     fn new() -> Self {
-        let alice_kp = pocket_keypair(&ALICE);
-        let bob_kp = pocket_keypair(&BOB);
-        let carol_kp = pocket_keypair(&CAROL);
+        let alice_kp = account_keypair(&ALICE);
+        let bob_kp = account_keypair(&BOB);
+        let carol_kp = account_keypair(&CAROL);
         let alice = alice_kp.address();
         let alice_pk = alice_kp.public_key();
         let bob = bob_kp.address();
@@ -120,8 +120,8 @@ impl World {
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let ctx = Ctx::new(schedule.rules_at(EpochId(0)), NOW);
         let mut state = LedgerState::new();
-        state.apply_in_memory(pocket(alice, alice_pk), true);
-        state.apply_in_memory(pocket(bob, bob_pk), true);
+        state.apply_in_memory(upsert_account_record(alice, alice_pk), true);
+        state.apply_in_memory(upsert_account_record(bob, bob_pk), true);
         Self {
             chain: NetworkProfile::LocalDevnet.chain_domain(),
             fee: ctx.min_fee,
@@ -138,8 +138,8 @@ impl World {
 
     fn funded(&self) -> LedgerState {
         let mut state = LedgerState::new();
-        state.apply_in_memory(pocket(self.alice, self.alice_pk), true);
-        state.apply_in_memory(pocket(self.bob, self.bob_pk), true);
+        state.apply_in_memory(upsert_account_record(self.alice, self.alice_pk), true);
+        state.apply_in_memory(upsert_account_record(self.bob, self.bob_pk), true);
         state
     }
 }
@@ -149,7 +149,7 @@ fn accepted(outcome: &Outcome) -> bool {
         outcome,
         Outcome::Write(_)
             | Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted: true, .. })
-            | Outcome::Answer(NodeRpcResponse::PocketInfo { found: true, .. })
+            | Outcome::Answer(NodeRpcResponse::AccountInfo { found: true, .. })
             | Outcome::Answer(NodeRpcResponse::StealthClaimReceipt { accepted: true, .. })
     )
 }
@@ -161,7 +161,7 @@ fn refused(outcome: &Outcome) -> bool {
             accepted: false, ..
         }) => true,
         Outcome::Answer(NodeRpcResponse::Error(_)) => true,
-        Outcome::Answer(NodeRpcResponse::PocketInfo { found: false, .. }) => true,
+        Outcome::Answer(NodeRpcResponse::AccountInfo { found: false, .. }) => true,
         Outcome::Answer(NodeRpcResponse::StealthClaimReceipt {
             accepted: false, ..
         }) => true,
@@ -173,7 +173,7 @@ fn brief(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Write(change) => match &change.reply {
             Reply::Receipt { message, .. } => format!("write {message}"),
-            Reply::PocketInfo { balance, .. } => format!("write pocket {}", balance.bits()),
+            Reply::AccountInfo { balance, .. } => format!("write pocket {}", balance.bits()),
             Reply::StealthClaim { claimed_amount, .. } => {
                 format!("write claim {}", claimed_amount.bits())
             }
@@ -184,7 +184,7 @@ fn brief(outcome: &Outcome) -> String {
             format!("receipt {accepted} {message}")
         }
         Outcome::Answer(NodeRpcResponse::Error(message)) => format!("error {message}"),
-        Outcome::Answer(NodeRpcResponse::PocketInfo { found, .. }) => format!("pocket {found}"),
+        Outcome::Answer(NodeRpcResponse::AccountInfo { found, .. }) => format!("pocket {found}"),
         Outcome::Answer(NodeRpcResponse::StealthClaimReceipt { accepted, .. }) => {
             format!("claim {accepted}")
         }
@@ -310,7 +310,7 @@ fn root(w: &World) -> Result<String, String> {
     let m = "root";
     let none = execute(
         &w.chain,
-        &NodeRpcRequest::GetPocket { address: w.alice },
+        &NodeRpcRequest::GetAccount { address: w.alice },
         &w.state,
         &w.ctx,
     );
@@ -329,7 +329,7 @@ fn root(w: &World) -> Result<String, String> {
             hashlock: Hash32::ZERO,
             expiry_unix: 0,
             salt: SALT,
-            sig65: Vec::new(),
+            signature_bytes: Vec::new(),
         },
         &w.state,
         &w.ctx,
@@ -372,8 +372,8 @@ fn account(w: &World) -> Result<String, String> {
     let limit = Amount::from_bits(40_000_000);
     let grant = one();
     let bare = LedgerState::new();
-    let (address, public_key, _) = sign_pocket_registration(&chain, &ALICE, limit, grant);
-    let refused = NodeRpcRequest::RegisterPocket {
+    let (address, public_key, _) = sign_account_registration(&chain, &ALICE, limit, grant);
+    let refused = NodeRpcRequest::RegisterAccount {
         address,
         public_key,
         grant_from_miner: grant,
@@ -386,8 +386,8 @@ fn account(w: &World) -> Result<String, String> {
         &account_ops::register(&chain, &refused, &bare, &ctx, NetworkProfile::TestnetBeta),
         false,
     )?;
-    let (address, public_key, signature) = sign_pocket_registration(&chain, &ALICE, limit, grant);
-    let accepted_req = NodeRpcRequest::RegisterPocket {
+    let (address, public_key, signature) = sign_account_registration(&chain, &ALICE, limit, grant);
+    let accepted_req = NodeRpcRequest::RegisterAccount {
         address,
         public_key,
         grant_from_miner: grant,
@@ -409,19 +409,19 @@ fn account(w: &World) -> Result<String, String> {
 
     let stealth = StealthKeypair::from_seed(&[0x5E; 32]);
     let spend_pub = stealth.meta_address().spend_pub;
-    let kdf = [0x07; 32];
-    let one_time = one_time_address_for(&spend_pub, &kdf);
+    let stealth_tweak = [0x07; 32];
+    let one_time = one_time_address_for(&spend_pub, &stealth_tweak);
     let mut stealth_state = LedgerState::new();
     stealth_state.add_stealth_utxo_mem(one_time, Amount::from_bits(2_000_000), true);
-    let claimant = pocket_keypair(&BOB);
-    let claimant_pocket = claimant.address();
+    let claimant = account_keypair(&BOB);
+    let claimant_account = claimant.address();
     let claim = NodeRpcRequest::ClaimStealthUtxo {
         one_time_address: one_time,
-        claimant_pocket,
+        claimant_account,
         claimant_pubkey: claimant.public_key(),
         spend_pub,
-        kdf,
-        claim_signature: stealth.sign_claim(&chain, &one_time, &claimant_pocket),
+        stealth_tweak,
+        claim_signature: stealth.sign_claim(&chain, &one_time, &claimant_account),
     };
     check(
         m,
@@ -511,7 +511,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
         decimals: 0,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -530,7 +530,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
         decimals: issued.decimals,
         fee: issued.fee,
         salt: issued.salt,
-        sig65: issued.sig65,
+        signature_bytes: issued.signature_bytes,
     };
     let out = tokens::issue(&w.chain, &req, &w.state, &w.ctx);
     check(m, "issue_accept", &out, true)?;
@@ -546,7 +546,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
         units: 0,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -554,7 +554,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
         &tokens::send(&w.chain, &send_zero, &w.state, &w.ctx),
         false,
     )?;
-    let (sender, sender_pubkey, xfer_id, sig65) =
+    let (sender, sender_pubkey, xfer_id, signature_bytes) =
         sign_token_send(&w.chain, &ALICE, &w.asset, &w.bob, 10, w.fee, SALT);
     let send = NodeRpcRequest::SendToken {
         xfer_id,
@@ -565,7 +565,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
         units: 10,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = tokens::send(&w.chain, &send, &w.state, &w.ctx);
     check(m, "send_accept", &out, true)?;
@@ -588,7 +588,7 @@ fn order_ops(w: &mut World) -> Result<String, String> {
         immediate_or_cancel: false,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -611,7 +611,7 @@ fn order_ops(w: &mut World) -> Result<String, String> {
         immediate_or_cancel: order.immediate_or_cancel,
         fee: order.fee,
         salt: order.salt,
-        sig65: order.sig65,
+        signature_bytes: order.signature_bytes,
     };
     let out = orders::place(&w.chain, &req, &w.state, &w.ctx);
     check(m, "place_accept", &out, true)?;
@@ -620,7 +620,7 @@ fn order_ops(w: &mut World) -> Result<String, String> {
         order_id: Hash32::ZERO,
         maker: w.alice,
         maker_pubkey: w.alice_pk,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -645,7 +645,7 @@ fn pool_ops(w: &mut World) -> Result<String, String> {
         asset_units_or_lp_shares: 0,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -653,7 +653,7 @@ fn pool_ops(w: &mut World) -> Result<String, String> {
         &liquidity_pools::pool_liquidity(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (provider, provider_pubkey, tx_id, sig65) =
+    let (provider, provider_pubkey, tx_id, signature_bytes) =
         sign_pool_liquidity(&w.chain, &ALICE, false, &w.asset, one(), 100, w.fee, SALT)
             .map_err(|e| miss(m, "add_sign", e))?;
     let req = NodeRpcRequest::PoolLiquidity {
@@ -666,7 +666,7 @@ fn pool_ops(w: &mut World) -> Result<String, String> {
         asset_units_or_lp_shares: 100,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = liquidity_pools::pool_liquidity(&w.chain, &req, &w.state, &w.ctx);
     check(m, "add_accept", &out, true)?;
@@ -686,7 +686,7 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
         min_out_units_or_bits: 0,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -694,7 +694,7 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
         &best_price_swap::swap(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (trader, trader_pubkey, tx_id, sig65) =
+    let (trader, trader_pubkey, tx_id, signature_bytes) =
         sign_best_price_swap(&w.chain, &ALICE, &w.asset, true, 100_000, 1, w.fee, SALT)
             .map_err(|e| miss(m, "swap_sign", e))?;
     let req = NodeRpcRequest::BestPriceSwap {
@@ -707,7 +707,7 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
         min_out_units_or_bits: 1,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = best_price_swap::swap(&w.chain, &req, &w.state, &w.ctx);
     check(m, "swap_accept", &out, true)?;
@@ -728,7 +728,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
         min_out_amount_or_units: 0,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -736,7 +736,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
         &token_payments::converting_payment(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (payer, payer_pubkey, tx_id, sig65) =
+    let (payer, payer_pubkey, tx_id, signature_bytes) =
         sign_converting_payment(&w.chain, &ALICE, &w.bob, &w.asset, 2, None, 1, w.fee, SALT)
             .map_err(|e| miss(m, "convert_sign", e))?;
     let req = NodeRpcRequest::ConvertingPayment {
@@ -750,7 +750,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
         min_out_amount_or_units: 1,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = token_payments::converting_payment(&w.chain, &req, &w.state, &w.ctx);
     check(m, "convert_accept", &out, true)?;
@@ -765,7 +765,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
         units: 0,
         fee_token_units: 0,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -773,7 +773,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
         &token_payments::token_fee_transfer(&w.chain, &fee_zero, &w.state, &w.ctx),
         false,
     )?;
-    let (sender, sender_pubkey, xfer_id, sig65) =
+    let (sender, sender_pubkey, xfer_id, signature_bytes) =
         sign_token_fee_transfer(&w.chain, &ALICE, &w.asset, &w.bob, 1, 1, SALT)
             .map_err(|e| miss(m, "fee_sign", e))?;
     let fee_req = NodeRpcRequest::TokenFeeTransfer {
@@ -785,7 +785,7 @@ fn pay_ops(w: &mut World) -> Result<String, String> {
         units: 1,
         fee_token_units: 1,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = token_payments::token_fee_transfer(&w.chain, &fee_req, &w.state, &w.ctx);
     check(m, "fee_accept", &out, true)?;
@@ -804,15 +804,15 @@ fn price_ops(w: &mut World) -> Result<String, String> {
         feed_id: "no".to_owned(),
         price_micros: 0,
         timestamp_unix: NOW,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
         "report_refuse",
-        &prices::submit_report(&w.chain, &zero, &w.state),
+        &prices::submit_report(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (reporter, reporter_pubkey, tx_id, sig65) =
+    let (reporter, reporter_pubkey, tx_id, signature_bytes) =
         sign_price_report(&w.chain, &ALICE, "USD/XCR", 2_500_000, NOW)
             .map_err(|e| miss(m, "report_sign", e))?;
     let report = NodeRpcRequest::SubmitPriceReport {
@@ -822,9 +822,9 @@ fn price_ops(w: &mut World) -> Result<String, String> {
         feed_id: "USD/XCR".to_owned(),
         price_micros: 2_500_000,
         timestamp_unix: NOW,
-        sig65,
+        signature_bytes,
     };
-    let out = prices::submit_report(&w.chain, &report, &w.state);
+    let out = prices::submit_report(&w.chain, &report, &w.state, &w.ctx);
     check(m, "report_accept", &out, true)?;
     keep(&mut w.state, out);
 
@@ -838,7 +838,7 @@ fn price_ops(w: &mut World) -> Result<String, String> {
         max_xcr_spend: Amount::ZERO,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -846,7 +846,7 @@ fn price_ops(w: &mut World) -> Result<String, String> {
         &prices::local_currency_payment(&w.chain, &pay_zero, &w.state, &w.ctx),
         false,
     )?;
-    let (payer, payer_pubkey, tx_id, sig65) =
+    let (payer, payer_pubkey, tx_id, signature_bytes) =
         sign_local_currency_payment(&w.chain, &ALICE, &w.bob, "USD/XCR", 100, one(), w.fee, SALT)
             .map_err(|e| miss(m, "pay_sign", e))?;
     let pay = NodeRpcRequest::LocalCurrencyPayment {
@@ -859,7 +859,7 @@ fn price_ops(w: &mut World) -> Result<String, String> {
         max_xcr_spend: one(),
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = prices::local_currency_payment(&w.chain, &pay, &w.state, &w.ctx);
     check(m, "pay_accept", &out, true)?;
@@ -880,7 +880,7 @@ fn burn_ops(w: &mut World) -> Result<String, String> {
         memo: String::new(),
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -888,7 +888,7 @@ fn burn_ops(w: &mut World) -> Result<String, String> {
         &burns::burn_with_receipt(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (burner, burner_pubkey, burn_id, sig65) =
+    let (burner, burner_pubkey, burn_id, signature_bytes) =
         sign_burn_receipt_with_fee(&w.chain, &ALICE, None, chip().bits(), "ash", w.fee, SALT)
             .map_err(|e| miss(m, "burn_sign", e))?;
     let req = NodeRpcRequest::BurnWithReceipt {
@@ -900,7 +900,7 @@ fn burn_ops(w: &mut World) -> Result<String, String> {
         memo: "ash".to_owned(),
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = burns::burn_with_receipt(&w.chain, &req, &w.state, &w.ctx);
     check(m, "burn_accept", &out, true)?;
@@ -1030,7 +1030,7 @@ fn check_ops(w: &mut World) -> Result<String, String> {
         check_id: Hash32::ZERO,
         actor_pubkey: w.bob_pk,
         actual_amount: Amount::ZERO,
-        actor_sig65: Vec::new(),
+        actor_signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1038,9 +1038,9 @@ fn check_ops(w: &mut World) -> Result<String, String> {
         &checks::cash_or_cancel(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let cheque = DigitalCheck::issue(&w.chain, &ALICE, w.bob, chip(), NOW + 86_400, SALT)
+    let cheque = DigitalCheque::issue(&w.chain, &ALICE, w.bob, chip(), NOW + 86_400, SALT)
         .map_err(|e| miss(m, "issue", e))?;
-    let (actor_pubkey, actor_sig65) =
+    let (actor_pubkey, actor_signature_bytes) =
         sign_check_cash(&w.chain, &BOB, &cheque, chip()).map_err(|e| miss(m, "cash_sign", e))?;
     let req = NodeRpcRequest::CashOrCancelCheck {
         is_cancel: false,
@@ -1048,7 +1048,7 @@ fn check_ops(w: &mut World) -> Result<String, String> {
         check_id: cheque.check_id,
         actor_pubkey,
         actual_amount: chip(),
-        actor_sig65,
+        actor_signature_bytes,
     };
     let out = checks::cash_or_cancel(&w.chain, &req, &w.state, &w.ctx);
     check(m, "cash_accept", &out, true)?;
@@ -1072,7 +1072,7 @@ fn deed_ops(w: &mut World) -> Result<String, String> {
         content_hash: Hash32::ZERO,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1080,7 +1080,7 @@ fn deed_ops(w: &mut World) -> Result<String, String> {
         &deeds::issue_or_transfer_deed(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (actor, actor_pubkey, deed_id, sig65) = sign_deed_issue(
+    let (actor, actor_pubkey, deed_id, signature_bytes) = sign_deed_issue(
         &w.chain,
         &ALICE,
         &w.bob,
@@ -1103,7 +1103,7 @@ fn deed_ops(w: &mut World) -> Result<String, String> {
         content_hash: Hash32([0x0d; 32]),
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = deeds::issue_or_transfer_deed(&w.chain, &req, &w.state, &w.ctx);
     check(m, "issue_accept", &out, true)?;
@@ -1123,7 +1123,7 @@ fn filter_ops(w: &mut World) -> Result<String, String> {
         strict_allowlist_only: false,
         allowlist: Vec::new(),
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1131,7 +1131,7 @@ fn filter_ops(w: &mut World) -> Result<String, String> {
         &deposit_filter::set(&w.chain, &zero, &w.state),
         false,
     )?;
-    let (owner, owner_pubkey, tx_id, sig65) =
+    let (owner, owner_pubkey, tx_id, signature_bytes) =
         sign_deposit_filter(&w.chain, &ALICE, chip(), false, &[], SALT)
             .map_err(|e| miss(m, "set_sign", e))?;
     let req = NodeRpcRequest::SetDepositFilter {
@@ -1142,7 +1142,7 @@ fn filter_ops(w: &mut World) -> Result<String, String> {
         strict_allowlist_only: false,
         allowlist: Vec::new(),
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = deposit_filter::set(&w.chain, &req, &w.state);
     check(m, "set_accept", &out, true)?;
@@ -1161,7 +1161,7 @@ fn drop_ops(w: &mut World) -> Result<String, String> {
         claim_key_root: Hash32::ZERO,
         expiry_unix: NOW + 86_400,
         fee: Amount::ZERO,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1169,7 +1169,7 @@ fn drop_ops(w: &mut World) -> Result<String, String> {
         &drops::create(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (creator, creator_pubkey, drop_id, root, _uri, sig65) =
+    let (creator, creator_pubkey, drop_id, root, _uri, signature_bytes) =
         sign_drop_create(&w.chain, &ALICE, chip(), 1, [0xD0; 32], NOW + 86_400, w.fee)
             .map_err(|e| miss(m, "create_sign", e))?;
     let req = NodeRpcRequest::CreateDrop {
@@ -1181,7 +1181,7 @@ fn drop_ops(w: &mut World) -> Result<String, String> {
         claim_key_root: root,
         expiry_unix: NOW + 86_400,
         fee: w.fee,
-        sig65,
+        signature_bytes,
     };
     let out = drops::create(&w.chain, &req, &w.state, &w.ctx);
     check(m, "create_accept", &out, true)?;
@@ -1200,7 +1200,7 @@ fn free_ops(w: &mut World) -> Result<String, String> {
         utc_day: day,
         slot_index: 0,
         amount: Amount::ZERO,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1208,7 +1208,7 @@ fn free_ops(w: &mut World) -> Result<String, String> {
         &free_transfers::transfer(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (sender, sender_pubkey, tx_id, sig65) =
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
         sign_free_transfer(&w.chain, &ALICE, &w.bob, day, 0, chip())
             .map_err(|e| miss(m, "transfer_sign", e))?;
     let req = NodeRpcRequest::FreeDailyTransfer {
@@ -1219,7 +1219,7 @@ fn free_ops(w: &mut World) -> Result<String, String> {
         utc_day: day,
         slot_index: 0,
         amount: chip(),
-        sig65,
+        signature_bytes,
     };
     let out = free_transfers::transfer(&w.chain, &req, &w.state, &w.ctx);
     check(m, "transfer_accept", &out, true)?;
@@ -1240,7 +1240,7 @@ fn pledge_ops(w: &mut World) -> Result<String, String> {
         deadline_unix: deadline,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1248,7 +1248,7 @@ fn pledge_ops(w: &mut World) -> Result<String, String> {
         &group_pledges::create(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (creator, creator_pubkey, group_pledge_id, sig65) = sign_group_pledge_create(
+    let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_group_pledge_create(
         &w.chain,
         &ALICE,
         &w.bob,
@@ -1269,7 +1269,7 @@ fn pledge_ops(w: &mut World) -> Result<String, String> {
         deadline_unix: deadline,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = group_pledges::create(&w.chain, &req, &w.state, &w.ctx);
     check(m, "create_accept", &out, true)?;
@@ -1324,7 +1324,7 @@ fn handle_ops(w: &mut World) -> Result<String, String> {
         stealth_uri: String::new(),
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1332,7 +1332,7 @@ fn handle_ops(w: &mut World) -> Result<String, String> {
         &handles::register_or_transfer(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (name, owner, owner_pubkey, fee, tx_id, sig65) =
+    let (name, owner, owner_pubkey, fee, tx_id, signature_bytes) =
         sign_handle_register(&w.chain, &ALICE, "@Alice.xcr", "")
             .map_err(|e| miss(m, "register_sign", e))?;
     let req = NodeRpcRequest::RegisterOrTransferHandle {
@@ -1345,7 +1345,7 @@ fn handle_ops(w: &mut World) -> Result<String, String> {
         stealth_uri: String::new(),
         fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = handles::register_or_transfer(&w.chain, &req, &w.state, &w.ctx);
     check(m, "register_accept", &out, true)?;
@@ -1366,7 +1366,7 @@ fn held_ops(w: &mut World) -> Result<String, String> {
         expiry_unix: NOW + 86_400,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1374,7 +1374,7 @@ fn held_ops(w: &mut World) -> Result<String, String> {
         &held_payments::create(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (sender, sender_pubkey, claim_id, sig65) =
+    let (sender, sender_pubkey, claim_id, signature_bytes) =
         sign_held_payment_create(&w.chain, &ALICE, &w.bob, chip(), NOW + 86_400, w.fee, SALT)
             .map_err(|e| miss(m, "create_sign", e))?;
     let req = NodeRpcRequest::CreateHeldPayment {
@@ -1386,7 +1386,7 @@ fn held_ops(w: &mut World) -> Result<String, String> {
         expiry_unix: NOW + 86_400,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = held_payments::create(&w.chain, &req, &w.state, &w.ctx);
     check(m, "create_accept", &out, true)?;
@@ -1407,7 +1407,7 @@ fn htlc_ops(w: &mut World) -> Result<String, String> {
         hashlock,
         expiry_unix: NOW + 3_600,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1415,7 +1415,7 @@ fn htlc_ops(w: &mut World) -> Result<String, String> {
         &htlc::lock(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (sender, sender_pubkey, escrow_id, sig65) = sign_htlc_lock(
+    let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
         &w.chain,
         &ALICE,
         &w.bob,
@@ -1435,7 +1435,7 @@ fn htlc_ops(w: &mut World) -> Result<String, String> {
         hashlock,
         expiry_unix: NOW + 3_600,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = htlc::lock(&w.chain, &req, &w.state, &w.ctx);
     check(m, "lock_accept", &out, true)?;
@@ -1482,7 +1482,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
         lane_seq: 0,
         amount: Amount::ZERO,
         fee: Amount::ZERO,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1490,7 +1490,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
         &lanes::lane_pay(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (sender, sender_pubkey, tx_id, sig65) =
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
         sign_parallel_lane_pay(&w.chain, &ALICE, &w.bob, 1, 0, chip(), w.fee)
             .map_err(|e| miss(m, "lane_sign", e))?;
     let req = NodeRpcRequest::ParallelLanePay {
@@ -1502,7 +1502,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
         lane_seq: 0,
         amount: chip(),
         fee: w.fee,
-        sig65,
+        signature_bytes,
     };
     let out = lanes::lane_pay(&w.chain, &req, &w.state, &w.ctx);
     check(m, "lane_accept", &out, true)?;
@@ -1515,7 +1515,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
         lane_id: 0,
         new_seq: 0,
         fee: Amount::ZERO,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1532,7 +1532,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
         max_xcr_debit: Amount::ZERO,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1545,7 +1545,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
         amount: chip(),
     }];
     let max_debit = Amount::from_bits(chip().bits() + w.fee.bits());
-    let (sender, sender_pubkey, ops_bytes, batch_id, sig65) =
+    let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
         sign_bundle(&w.chain, &ALICE, &ops, max_debit, w.fee, SALT)
             .map_err(|e| miss(m, "bundle_sign", e))?;
     let bundle = NodeRpcRequest::ExecuteBundle {
@@ -1556,7 +1556,7 @@ fn lane_ops(w: &mut World) -> Result<String, String> {
         max_xcr_debit: max_debit,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = bundles::bundle(&w.chain, &bundle, &w.state, &w.ctx);
     check(m, "bundle_accept", &out, true)?;
@@ -1610,7 +1610,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     check(m, "policy_accept", &out, true)?;
     keep(&mut w.state, out);
 
-    let ping_zero = HeartbeatPingWire {
+    let ping_zero = ProofOfLifeWire {
         tx_id: Hash32::ZERO,
         owner: w.alice,
         owner_pubkey: w.alice_pk,
@@ -1625,7 +1625,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
         false,
     )?;
     let digest = heartbeat_ping_digest(&w.chain, &w.alice, epoch, &SALT);
-    let ping = HeartbeatPingWire {
+    let ping = ProofOfLifeWire {
         tx_id: digest,
         owner: w.alice,
         owner_pubkey: w.alice_pk,
@@ -1659,7 +1659,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
         fee: Amount::ZERO,
         spend_salt: SALT,
         actor_pubkey: w.alice_pk,
-        actor_sig65: Vec::new(),
+        actor_signature_bytes: Vec::new(),
         sponsor: None,
     };
     check(
@@ -1677,7 +1677,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
         [0x11; 32],
     )
     .map_err(|e| miss(m, "issue", e))?;
-    let (spend_id, actor_sig65) = grant
+    let (spend_id, actor_signature_bytes) = grant
         .sign_session_spend(&w.chain, w.bob, chip(), SALT)
         .map_err(|e| miss(m, "spend_sign", e))?;
     let req = NodeRpcRequest::ExecuteLimitedKey {
@@ -1690,7 +1690,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
         fee: w.fee,
         spend_salt: SALT,
         actor_pubkey: grant.session_pubkey,
-        actor_sig65,
+        actor_signature_bytes,
         sponsor: None,
     };
     let out = limited_keys::execute(&w.chain, &req, &w.state, &w.ctx);
@@ -1717,8 +1717,8 @@ fn meter_ops(w: &mut World) -> Result<String, String> {
         &metered_checks::cash_or_cancel(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let meter = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x4d; 32]).public_key();
-    let cheque = MeteredCheck::issue(&w.chain, &ALICE, w.bob, one(), NOW + 86_400, meter, SALT)
+    let meter = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x4d; 32]).public_key();
+    let cheque = MeteredCheque::issue(&w.chain, &ALICE, w.bob, one(), NOW + 86_400, meter, SALT)
         .map_err(|e| miss(m, "issue", format!("{e:?}")))?;
     let (actor_pubkey, actor_sig) = sign_metered_cancel(&w.chain, &ALICE, &cheque.check_id);
     let req = NodeRpcRequest::CashOrCancelMeteredCheck {
@@ -1753,7 +1753,7 @@ fn milestone_ops(w: &mut World) -> Result<String, String> {
         tranches: Vec::new(),
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1775,7 +1775,7 @@ fn milestone_ops(w: &mut World) -> Result<String, String> {
         .iter()
         .map(|t| (t.share_bps, t.unlock_unix))
         .collect();
-    let (creator, creator_pubkey, group_pledge_id, sig65) = sign_milestone_pledge_create(
+    let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_milestone_pledge_create(
         &w.chain,
         &ALICE,
         &w.bob,
@@ -1798,7 +1798,7 @@ fn milestone_ops(w: &mut World) -> Result<String, String> {
         tranches: pairs,
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = milestone_pledges::create(&w.chain, &req, &w.state, &w.ctx);
     check(m, "create_accept", &out, true)?;
@@ -1817,7 +1817,7 @@ fn offline_ops(w: &mut World) -> Result<String, String> {
         pay_until_unix: until,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1835,7 +1835,8 @@ fn offline_ops(w: &mut World) -> Result<String, String> {
             "ops.{m} open_accept live_apply=not_built called=offline_allowance::open"
         ));
     }
-    let (terms, sig65) = sign_allowance_open(&w.chain, &ALICE, amount, until, w.fee, SALT);
+    let (terms, signature_bytes) =
+        sign_allowance_open(&w.chain, &ALICE, amount, until, w.fee, SALT);
     let req = NodeRpcRequest::OpenOfflineAllowance {
         allowance_id: terms.id(&w.chain),
         owner: terms.owner,
@@ -1844,7 +1845,7 @@ fn offline_ops(w: &mut World) -> Result<String, String> {
         pay_until_unix: terms.pay_until_unix,
         fee: terms.fee,
         salt: terms.salt,
-        sig65,
+        signature_bytes,
     };
     let out = offline_allowance::open(&w.chain, &req, &w.state, &w.ctx);
     check(m, "open_accept", &out, true)?;
@@ -1863,7 +1864,7 @@ fn paychan_ops(w: &mut World) -> Result<String, String> {
         fee: Amount::ZERO,
         expiry_unix: NOW + 86_400,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1871,7 +1872,7 @@ fn paychan_ops(w: &mut World) -> Result<String, String> {
         &paychan::open(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (payer, payer_pubkey, channel_id, sig65) =
+    let (payer, payer_pubkey, channel_id, signature_bytes) =
         sign_paychan_open(&w.chain, &ALICE, &w.bob, chip(), w.fee, NOW + 86_400, SALT);
     let req = NodeRpcRequest::OpenPayChannel {
         channel_id,
@@ -1882,7 +1883,7 @@ fn paychan_ops(w: &mut World) -> Result<String, String> {
         fee: w.fee,
         expiry_unix: NOW + 86_400,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = paychan::open(&w.chain, &req, &w.state, &w.ctx);
     check(m, "open_accept", &out, true)?;
@@ -1907,7 +1908,7 @@ fn poll_ops(w: &mut World) -> Result<String, String> {
         deadline_unix: deadline,
         choice: 0,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1915,7 +1916,7 @@ fn poll_ops(w: &mut World) -> Result<String, String> {
         &polls::action(&w.chain, &zero, &w.state, &ctx),
         false,
     )?;
-    let (actor, actor_pubkey, tx_id, sig65) = sign_poll_create(
+    let (actor, actor_pubkey, tx_id, signature_bytes) = sign_poll_create(
         &w.chain,
         &ALICE,
         "fee",
@@ -1937,7 +1938,7 @@ fn poll_ops(w: &mut World) -> Result<String, String> {
         deadline_unix: deadline,
         choice: 0,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = polls::action(&w.chain, &req, &w.state, &ctx);
     check(m, "create_accept", &out, true)?;
@@ -1955,7 +1956,7 @@ fn trade_ops(w: &mut World) -> Result<String, String> {
         band_bytes: Vec::new(),
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -1972,7 +1973,7 @@ fn trade_ops(w: &mut World) -> Result<String, String> {
         max_fee_bits_per_order: 1_000_000,
         max_fee_bits_per_day: 5_000_000,
     };
-    let (owner, owner_pubkey, tx_id, sig65) =
+    let (owner, owner_pubkey, tx_id, signature_bytes) =
         sign_trade_key_bind(&w.chain, &ALICE, &w.bob_pk, &band, w.fee, SALT)
             .map_err(|e| miss(m, "bind_sign", format!("{e:?}")))?;
     let req = NodeRpcRequest::BindTradeKey {
@@ -1983,7 +1984,7 @@ fn trade_ops(w: &mut World) -> Result<String, String> {
         band_bytes: band.encode().to_vec(),
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = restricted_keys::bind_trade_key(&w.chain, &req, &w.state, &w.ctx);
     check(m, "bind_accept", &out, true)?;
@@ -2015,7 +2016,7 @@ fn script_ops(w: &mut World) -> Result<String, String> {
         amount: Amount::ZERO,
         fee: Amount::ZERO,
         salt: SALT,
-        sig65: Vec::new(),
+        signature_bytes: Vec::new(),
     };
     check(
         m,
@@ -2023,7 +2024,7 @@ fn script_ops(w: &mut World) -> Result<String, String> {
         &script_vaults::lock(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
-    let (depositor, depositor_pubkey, vault_id, sig65) =
+    let (depositor, depositor_pubkey, vault_id, signature_bytes) =
         sign_script_vault_lock(&w.chain, &ALICE, &script_hash, chip(), w.fee, SALT);
     let req = NodeRpcRequest::LockScriptVault {
         vault_id,
@@ -2033,7 +2034,7 @@ fn script_ops(w: &mut World) -> Result<String, String> {
         amount: chip(),
         fee: w.fee,
         salt: SALT,
-        sig65,
+        signature_bytes,
     };
     let out = script_vaults::lock(&w.chain, &req, &w.state, &w.ctx);
     check(m, "lock_accept", &out, true)?;

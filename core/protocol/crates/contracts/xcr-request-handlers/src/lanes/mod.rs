@@ -57,7 +57,7 @@ struct LanePay<'a> {
     fee: Amount,
     /// The earliest seal time of a payment signed the second way; `None` for the first way.
     not_before_unix: Option<u64>,
-    sig65: &'a [u8],
+    signature_bytes: &'a [u8],
 }
 
 /// `ParallelLanePay` and `ParallelLanePayV2`: a payment on one of the sender's numbered lanes,
@@ -79,7 +79,7 @@ pub fn lane_pay(
             lane_seq,
             amount,
             fee,
-            sig65,
+            signature_bytes,
         } => LanePay {
             tx_id,
             sender,
@@ -90,7 +90,7 @@ pub fn lane_pay(
             amount: *amount,
             fee: *fee,
             not_before_unix: None,
-            sig65,
+            signature_bytes,
         },
         NodeRpcRequest::ParallelLanePayV2 {
             tx_id,
@@ -102,7 +102,7 @@ pub fn lane_pay(
             amount,
             fee,
             not_before_unix,
-            sig65,
+            signature_bytes,
         } => LanePay {
             tx_id,
             sender,
@@ -113,7 +113,7 @@ pub fn lane_pay(
             amount: *amount,
             fee: *fee,
             not_before_unix: Some(*not_before_unix),
-            sig65,
+            signature_bytes,
         },
         _ => unreachable!("dispatched by request type"),
     };
@@ -136,7 +136,7 @@ fn settle_lane_pay(
         amount,
         fee,
         not_before_unix,
-        sig65,
+        signature_bytes,
     } = *pay;
     if state.spent_nullifiers.contains(tx_id) {
         return already_done(
@@ -164,7 +164,7 @@ fn settle_lane_pay(
         && expected_id == *tx_id
         && !amount.is_zero()
         && fee >= ctx.min_fee
-        && verify_lane_sig_in(state, sender_pubkey, sender, tx_id, sig65);
+        && verify_lane_sig_in(state, sender_pubkey, sender, tx_id, signature_bytes);
     // A payment that is too early is told so, whatever the lane's number is now. Nothing is
     // written, so its id is not spent and the same payment can be sent again later. The time
     // is the seal's, never this node's clock.
@@ -201,15 +201,15 @@ fn settle_lane_pay(
     if let Err(e) = stage.credit_xcr(recipient, amount) {
         return reject(state, *tx_id, e);
     }
-    let fs = charge_split(ctx.supply_floor_bps, fee);
-    let (order_updates, asset_updates, pocket_updates) = stage.into_deltas();
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    let (order_updates, asset_updates, account_updates) = stage.into_deltas();
     Change::receipt(
         vec![WalRecord::UpsertLaneOrBundle {
             tx_id: *tx_id,
             lane_update: Some((*sender, lane_id, next_seq)),
             order_updates,
             asset_updates,
-            pocket_updates,
+            account_updates,
             fee_burned: fs.burned,
         }],
         Some(fs),

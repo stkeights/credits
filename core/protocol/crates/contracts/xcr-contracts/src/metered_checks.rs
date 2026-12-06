@@ -56,7 +56,7 @@
 //! kind of cheque is worth nothing for the other.
 //!
 //! **What a metered cheque does not do.** Nothing is locked: the money stays in the drawer's
-//! Pocket until the cheque is cashed, so the cheque can bounce like any cheque if the Pocket is
+//! Account until the cheque is cashed, so the cheque can bounce like any cheque if the Account is
 //! empty by then or the drawer cancelled it first. The payee decides how much service to give
 //! against that risk. The payer's device must be present to sign readings; if it stops signing,
 //! the payee can cash the last total it holds and no more. A cheque is cashed once: the payee
@@ -81,7 +81,7 @@ const METER_KEY_DOMAIN: &str = "XCR.CHECK.METER_KEY.V1";
 
 /// Why a metered cheque, a reading, a cash or a cancel is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MeteredCheckError {
+pub enum MeteredChequeError {
     /// The ceiling is zero.
     ZeroCeiling,
     /// The drawer's key does not hash to the drawer's address.
@@ -116,7 +116,7 @@ pub enum MeteredCheckError {
     BadCancelSignature,
 }
 
-impl core::fmt::Display for MeteredCheckError {
+impl core::fmt::Display for MeteredChequeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ZeroCeiling => write!(f, "a metered cheque needs a ceiling above zero"),
@@ -184,7 +184,7 @@ impl core::fmt::Display for MeteredCheckError {
     }
 }
 
-impl core::error::Error for MeteredCheckError {}
+impl core::error::Error for MeteredChequeError {}
 
 /// The meter keypair for a 32-byte secret the payer's device made for one cheque. The secret
 /// reaches this function as an argument: this crate has no random generator.
@@ -198,7 +198,7 @@ pub fn meter_keypair(meter_secret: &[u8; 32]) -> Keypair {
 /// A signed metered cheque (`xcrmeter1_<hex>`): a 194-byte body followed by the drawer's
 /// signature, which carries its own key bundle so the cheque verifies with no chain state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MeteredCheck {
+pub struct MeteredCheque {
     pub check_id: Hash32,
     pub drawer: Address,
     pub drawer_pubkey: PublicKey,
@@ -213,7 +213,7 @@ pub struct MeteredCheck {
     pub drawer_sig: Vec<u8>,
 }
 
-impl MeteredCheck {
+impl MeteredCheque {
     pub const PREFIX: &'static str = "xcrmeter1_";
     /// Length of the fixed body before the drawer's signature.
     pub const BODY_LEN: usize = 32 + 32 + 33 + 32 + 8 + 8 + 33 + 16; // 194 bytes
@@ -258,14 +258,14 @@ impl MeteredCheck {
         expiry_unix: u64,
         meter_pubkey: PublicKey,
         salt: [u8; 16],
-    ) -> Result<Self, MeteredCheckError> {
+    ) -> Result<Self, MeteredChequeError> {
         if max_amount.is_zero() {
-            return Err(MeteredCheckError::ZeroCeiling);
+            return Err(MeteredChequeError::ZeroCeiling);
         }
         if meter_pubkey.to_address() == payee {
-            return Err(MeteredCheckError::MeterKeyIsPayee);
+            return Err(MeteredChequeError::MeterKeyIsPayee);
         }
-        let mut kp = crate::keys::pocket_keypair(drawer_master_seed);
+        let mut kp = crate::keys::account_keypair(drawer_master_seed);
         let drawer = kp.address();
         let drawer_pubkey = kp.public_key();
         let check_id = Self::compute_id(
@@ -300,7 +300,7 @@ impl MeteredCheck {
     ///
     /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
     /// problem 1). A node checks through the ledger with the `_in` form.
-    pub fn verify(&self, chain: &ChainDomain) -> Result<(), MeteredCheckError> {
+    pub fn verify(&self, chain: &ChainDomain) -> Result<(), MeteredChequeError> {
         self.verify_in(&crate::key_rotation::NotRotated, chain)
     }
 
@@ -309,12 +309,12 @@ impl MeteredCheck {
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
         chain: &ChainDomain,
-    ) -> Result<(), MeteredCheckError> {
+    ) -> Result<(), MeteredChequeError> {
         if self.max_amount.is_zero() {
-            return Err(MeteredCheckError::ZeroCeiling);
+            return Err(MeteredChequeError::ZeroCeiling);
         }
         if !crate::key_rotation::may_act(keys, &self.drawer, &self.drawer_pubkey) {
-            return Err(MeteredCheckError::DrawerKeyMismatch);
+            return Err(MeteredChequeError::DrawerKeyMismatch);
         }
         let expected_id = Self::compute_id(
             chain,
@@ -327,12 +327,12 @@ impl MeteredCheck {
             &self.salt,
         );
         if expected_id != self.check_id {
-            return Err(MeteredCheckError::IdMismatch);
+            return Err(MeteredChequeError::IdMismatch);
         }
         let signed = Signature::from_bytes(&self.drawer_sig)
             .is_some_and(|sig| self.drawer_pubkey.verify(self.check_id.as_bytes(), &sig));
         if !signed {
-            return Err(MeteredCheckError::BadDrawerSignature);
+            return Err(MeteredChequeError::BadDrawerSignature);
         }
         Ok(())
     }
@@ -477,26 +477,26 @@ impl MeterReading {
     pub fn sign(
         chain: &ChainDomain,
         meter_secret: &[u8; 32],
-        check: &MeteredCheck,
+        check: &MeteredCheque,
         cumulative_amount: Amount,
         last_signed: Option<Amount>,
-    ) -> Result<Self, MeteredCheckError> {
+    ) -> Result<Self, MeteredChequeError> {
         if cumulative_amount.is_zero() {
-            return Err(MeteredCheckError::ZeroAmount);
+            return Err(MeteredChequeError::ZeroAmount);
         }
         if let Some(last) = last_signed
             && cumulative_amount < last
         {
-            return Err(MeteredCheckError::ReadingWentDown { last });
+            return Err(MeteredChequeError::ReadingWentDown { last });
         }
         if cumulative_amount > check.max_amount {
-            return Err(MeteredCheckError::AboveCeiling {
+            return Err(MeteredChequeError::AboveCeiling {
                 ceiling: check.max_amount,
             });
         }
         let mut kp = meter_keypair(meter_secret);
         if kp.public_key() != check.meter_pubkey {
-            return Err(MeteredCheckError::BadReadingSignature);
+            return Err(MeteredChequeError::BadReadingSignature);
         }
         let digest = meter_reading_digest(chain, &check.check_id, cumulative_amount);
         Ok(Self {
@@ -510,16 +510,16 @@ impl MeterReading {
     pub fn verify_for(
         &self,
         chain: &ChainDomain,
-        check: &MeteredCheck,
-    ) -> Result<(), MeteredCheckError> {
+        check: &MeteredCheque,
+    ) -> Result<(), MeteredChequeError> {
         if self.check_id != check.check_id {
-            return Err(MeteredCheckError::ReadingForAnotherCheque);
+            return Err(MeteredChequeError::ReadingForAnotherCheque);
         }
         let digest = meter_reading_digest(chain, &self.check_id, self.cumulative_amount);
         let signed = Signature::from_bytes(&self.meter_sig)
             .is_some_and(|sig| check.meter_pubkey.verify(digest.as_bytes(), &sig));
         if !signed {
-            return Err(MeteredCheckError::BadReadingSignature);
+            return Err(MeteredChequeError::BadReadingSignature);
         }
         Ok(())
     }
@@ -558,7 +558,7 @@ impl MeterReading {
 /// A payee's request to cash a metered cheque, as a node receives it.
 #[derive(Clone, Copy, Debug)]
 pub struct MeteredCash<'a> {
-    pub check: &'a MeteredCheck,
+    pub check: &'a MeteredCheque,
     /// The reading the cash relies on: normally the latest the payee holds.
     pub reading: &'a MeterReading,
     /// The amount the payee takes.
@@ -572,7 +572,7 @@ pub struct MeteredCash<'a> {
 /// amount the payee may be paid.
 ///
 /// It does not look at the ledger. The caller still has to check that the cheque was not
-/// cashed or cancelled before, and that the drawer's Pocket holds the amount and the fee.
+/// cashed or cancelled before, and that the drawer's Account holds the amount and the fee.
 ///
 ///
 /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
@@ -581,7 +581,7 @@ pub fn check_metered_cash(
     chain: &ChainDomain,
     cash: &MeteredCash<'_>,
     seal_time_unix: u64,
-) -> Result<Amount, MeteredCheckError> {
+) -> Result<Amount, MeteredChequeError> {
     check_metered_cash_in(
         &crate::key_rotation::NotRotated,
         chain,
@@ -596,7 +596,7 @@ pub fn check_metered_cash_in(
     chain: &ChainDomain,
     cash: &MeteredCash<'_>,
     seal_time_unix: u64,
-) -> Result<Amount, MeteredCheckError> {
+) -> Result<Amount, MeteredChequeError> {
     let MeteredCash {
         check,
         reading,
@@ -606,27 +606,27 @@ pub fn check_metered_cash_in(
     } = *cash;
     check.verify_in(keys, chain)?;
     if seal_time_unix > check.expiry_unix {
-        return Err(MeteredCheckError::Expired {
+        return Err(MeteredChequeError::Expired {
             expiry_unix: check.expiry_unix,
         });
     }
     if !crate::key_rotation::may_act(keys, &check.payee, payee_pubkey) {
-        return Err(MeteredCheckError::NotThePayee);
+        return Err(MeteredChequeError::NotThePayee);
     }
     // The cheap limits come before the two remaining signature checks.
     if reading.check_id != check.check_id {
-        return Err(MeteredCheckError::ReadingForAnotherCheque);
+        return Err(MeteredChequeError::ReadingForAnotherCheque);
     }
     if amount.is_zero() {
-        return Err(MeteredCheckError::ZeroAmount);
+        return Err(MeteredChequeError::ZeroAmount);
     }
     if amount > reading.cumulative_amount {
-        return Err(MeteredCheckError::AboveReading {
+        return Err(MeteredChequeError::AboveReading {
             reading: reading.cumulative_amount,
         });
     }
     if amount > check.max_amount {
-        return Err(MeteredCheckError::AboveCeiling {
+        return Err(MeteredChequeError::AboveCeiling {
             ceiling: check.max_amount,
         });
     }
@@ -635,7 +635,7 @@ pub fn check_metered_cash_in(
     let signed = Signature::from_bytes(payee_sig)
         .is_some_and(|sig| payee_pubkey.verify(digest.as_bytes(), &sig));
     if !signed {
-        return Err(MeteredCheckError::BadPayeeSignature);
+        return Err(MeteredChequeError::BadPayeeSignature);
     }
     Ok(amount)
 }
@@ -647,10 +647,10 @@ pub fn check_metered_cash_in(
 /// problem 1). A node checks through the ledger with the `_in` form.
 pub fn check_metered_cancel(
     chain: &ChainDomain,
-    check: &MeteredCheck,
+    check: &MeteredCheque,
     drawer_pubkey: &PublicKey,
     drawer_sig: &[u8],
-) -> Result<(), MeteredCheckError> {
+) -> Result<(), MeteredChequeError> {
     check_metered_cancel_in(
         &crate::key_rotation::NotRotated,
         chain,
@@ -664,19 +664,19 @@ pub fn check_metered_cancel(
 pub fn check_metered_cancel_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     chain: &ChainDomain,
-    check: &MeteredCheck,
+    check: &MeteredCheque,
     drawer_pubkey: &PublicKey,
     drawer_sig: &[u8],
-) -> Result<(), MeteredCheckError> {
+) -> Result<(), MeteredChequeError> {
     check.verify_in(keys, chain)?;
     if !crate::key_rotation::may_act(keys, &check.drawer, drawer_pubkey) {
-        return Err(MeteredCheckError::NotTheDrawer);
+        return Err(MeteredChequeError::NotTheDrawer);
     }
     let digest = metered_cancel_digest(chain, &check.check_id);
     let signed = Signature::from_bytes(drawer_sig)
         .is_some_and(|sig| drawer_pubkey.verify(digest.as_bytes(), &sig));
     if !signed {
-        return Err(MeteredCheckError::BadCancelSignature);
+        return Err(MeteredChequeError::BadCancelSignature);
     }
     Ok(())
 }
@@ -686,25 +686,25 @@ pub fn check_metered_cancel_in(
 pub fn sign_metered_cash(
     chain: &ChainDomain,
     payee_master_seed: &[u8; 32],
-    check: &MeteredCheck,
+    check: &MeteredCheque,
     reading: &MeterReading,
     amount: Amount,
-) -> Result<(PublicKey, Vec<u8>), MeteredCheckError> {
-    let mut kp = crate::keys::pocket_keypair(payee_master_seed);
+) -> Result<(PublicKey, Vec<u8>), MeteredChequeError> {
+    let mut kp = crate::keys::account_keypair(payee_master_seed);
     if kp.address() != check.payee {
-        return Err(MeteredCheckError::NotThePayee);
+        return Err(MeteredChequeError::NotThePayee);
     }
     reading.verify_for(chain, check)?;
     if amount.is_zero() {
-        return Err(MeteredCheckError::ZeroAmount);
+        return Err(MeteredChequeError::ZeroAmount);
     }
     if amount > reading.cumulative_amount {
-        return Err(MeteredCheckError::AboveReading {
+        return Err(MeteredChequeError::AboveReading {
             reading: reading.cumulative_amount,
         });
     }
     if amount > check.max_amount {
-        return Err(MeteredCheckError::AboveCeiling {
+        return Err(MeteredChequeError::AboveCeiling {
             ceiling: check.max_amount,
         });
     }
@@ -719,16 +719,31 @@ pub fn sign_metered_cancel(
     drawer_master_seed: &[u8; 32],
     check_id: &Hash32,
 ) -> (PublicKey, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(drawer_master_seed);
+    let mut kp = crate::keys::account_keypair(drawer_master_seed);
     let digest = metered_cancel_digest(chain, check_id);
     let sig = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
     (kp.public_key(), sig)
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `MeteredChequeError` (docs/NAMING_MIGRATION.md)"
+)]
+pub type MeteredCheckError = MeteredChequeError;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `MeteredCheque` (docs/NAMING_MIGRATION.md)"
+)]
+pub type MeteredCheck = MeteredCheque;
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::{DigitalCheck, check_cancel_digest, check_cash_digest, sign_check_cash};
+    use crate::checks::{DigitalCheque, check_cancel_digest, check_cash_digest, sign_check_cash};
 
     const ALICE: [u8; 32] = [0x12; 32];
     const BOB: [u8; 32] = [0x34; 32];
@@ -742,12 +757,12 @@ mod tests {
     }
 
     fn bob_address() -> Address {
-        crate::keys::pocket_keypair(&BOB).address()
+        crate::keys::account_keypair(&BOB).address()
     }
 
     /// Alice's cheque to Bob, up to 300 XCR, metered by `METER`.
-    fn cheque_with_salt(salt: u8) -> MeteredCheck {
-        MeteredCheck::issue(
+    fn cheque_with_salt(salt: u8) -> MeteredCheque {
+        MeteredCheque::issue(
             &crate::TEST_CHAIN,
             &ALICE,
             bob_address(),
@@ -759,24 +774,24 @@ mod tests {
         .unwrap()
     }
 
-    fn cheque() -> MeteredCheck {
+    fn cheque() -> MeteredCheque {
         cheque_with_salt(9)
     }
 
-    fn reading(check: &MeteredCheck, credits: u64) -> MeterReading {
+    fn reading(check: &MeteredCheque, credits: u64) -> MeterReading {
         MeterReading::sign(&crate::TEST_CHAIN, &METER, check, xcr(credits), None).unwrap()
     }
 
     /// Bob's cash of `amount` against `reading`, signed without the wallet-side checks so that
     /// refusals are the rule's own.
     fn decide(
-        check: &MeteredCheck,
+        check: &MeteredCheque,
         reading: &MeterReading,
         amount: Amount,
         signer: &[u8; 32],
         seal_time: u64,
-    ) -> Result<Amount, MeteredCheckError> {
-        let mut kp = crate::keys::pocket_keypair(signer);
+    ) -> Result<Amount, MeteredChequeError> {
+        let mut kp = crate::keys::account_keypair(signer);
         let digest = metered_cash_digest(
             &crate::TEST_CHAIN,
             &check.check_id,
@@ -824,10 +839,10 @@ mod tests {
         let uri = chk.to_uri();
         assert!(uri.starts_with("xcrmeter1_"));
         assert_eq!(
-            MeteredCheck::from_uri(&crate::TEST_CHAIN, &uri),
+            MeteredCheque::from_uri(&crate::TEST_CHAIN, &uri),
             Some(chk.clone())
         );
-        assert_eq!(chk.to_bytes().len(), MeteredCheck::MAX_RAW_LEN);
+        assert_eq!(chk.to_bytes().len(), MeteredCheque::MAX_RAW_LEN);
         let r = reading(&chk, 12);
         let uri = r.to_uri();
         assert!(uri.starts_with("xcrreading1_"));
@@ -836,7 +851,7 @@ mod tests {
         assert_eq!(back.verify_for(&crate::TEST_CHAIN, &chk), Ok(()));
         assert_eq!(MeterReading::from_uri("xcrreading1_00"), None);
         assert_eq!(
-            MeteredCheck::from_uri(&crate::TEST_CHAIN, "xcrmeter1_00"),
+            MeteredCheque::from_uri(&crate::TEST_CHAIN, "xcrmeter1_00"),
             None
         );
     }
@@ -848,11 +863,11 @@ mod tests {
         let over = Amount::from_bits(xcr(40).bits() + 1);
         assert_eq!(
             decide(&chk, &r, over, &BOB, 0),
-            Err(MeteredCheckError::AboveReading { reading: xcr(40) })
+            Err(MeteredChequeError::AboveReading { reading: xcr(40) })
         );
         assert_eq!(
             sign_metered_cash(&crate::TEST_CHAIN, &BOB, &chk, &r, over),
-            Err(MeteredCheckError::AboveReading { reading: xcr(40) })
+            Err(MeteredChequeError::AboveReading { reading: xcr(40) })
         );
     }
 
@@ -870,13 +885,13 @@ mod tests {
         assert_eq!(r.verify_for(&crate::TEST_CHAIN, &chk), Ok(()));
         assert_eq!(
             decide(&chk, &r, xcr(301), &BOB, 0),
-            Err(MeteredCheckError::AboveCeiling { ceiling: xcr(300) })
+            Err(MeteredChequeError::AboveCeiling { ceiling: xcr(300) })
         );
         assert_eq!(decide(&chk, &r, xcr(300), &BOB, 0), Ok(xcr(300)));
         // The meter's own signing helper will not sign past the ceiling at all.
         assert_eq!(
             MeterReading::sign(&crate::TEST_CHAIN, &METER, &chk, xcr(301), None),
-            Err(MeteredCheckError::AboveCeiling { ceiling: xcr(300) })
+            Err(MeteredChequeError::AboveCeiling { ceiling: xcr(300) })
         );
     }
 
@@ -886,7 +901,7 @@ mod tests {
         let r = reading(&chk, 40);
         assert_eq!(
             decide(&chk, &r, Amount::ZERO, &BOB, 0),
-            Err(MeteredCheckError::ZeroAmount)
+            Err(MeteredChequeError::ZeroAmount)
         );
     }
 
@@ -902,24 +917,24 @@ mod tests {
         };
         assert_eq!(
             decide(&chk, &forged, xcr(40), &BOB, 0),
-            Err(MeteredCheckError::BadReadingSignature)
+            Err(MeteredChequeError::BadReadingSignature)
         );
         // The payee signing a reading with their own account key does not work either.
-        let mut bob = crate::keys::pocket_keypair(&BOB);
+        let mut bob = crate::keys::account_keypair(&BOB);
         let by_payee = MeterReading {
             meter_sig: crate::keys::sign_self_contained(&mut bob, digest.as_bytes()),
             ..forged.clone()
         };
         assert_eq!(
             decide(&chk, &by_payee, xcr(40), &BOB, 0),
-            Err(MeteredCheckError::BadReadingSignature)
+            Err(MeteredChequeError::BadReadingSignature)
         );
         // Nor does a genuine reading with its total raised afterwards.
         let mut raised = reading(&chk, 40);
         raised.cumulative_amount = xcr(41);
         assert_eq!(
             decide(&chk, &raised, xcr(41), &BOB, 0),
-            Err(MeteredCheckError::BadReadingSignature)
+            Err(MeteredChequeError::BadReadingSignature)
         );
         // Nor an empty signature.
         let unsigned = MeterReading {
@@ -928,12 +943,12 @@ mod tests {
         };
         assert_eq!(
             decide(&chk, &unsigned, xcr(40), &BOB, 0),
-            Err(MeteredCheckError::BadReadingSignature)
+            Err(MeteredChequeError::BadReadingSignature)
         );
         // The meter's signing helper refuses a secret that is not this cheque's meter.
         assert_eq!(
             MeterReading::sign(&crate::TEST_CHAIN, &OTHER_METER, &chk, xcr(40), None),
-            Err(MeteredCheckError::BadReadingSignature)
+            Err(MeteredChequeError::BadReadingSignature)
         );
     }
 
@@ -945,7 +960,7 @@ mod tests {
         let r = reading(&other, 200);
         assert_eq!(
             decide(&chk, &r, xcr(200), &BOB, 0),
-            Err(MeteredCheckError::ReadingForAnotherCheque)
+            Err(MeteredChequeError::ReadingForAnotherCheque)
         );
         // Relabelling it for this cheque breaks the meter's signature.
         let relabelled = MeterReading {
@@ -954,7 +969,7 @@ mod tests {
         };
         assert_eq!(
             decide(&chk, &relabelled, xcr(200), &BOB, 0),
-            Err(MeteredCheckError::BadReadingSignature)
+            Err(MeteredChequeError::BadReadingSignature)
         );
     }
 
@@ -965,7 +980,7 @@ mod tests {
         assert_eq!(decide(&chk, &r, xcr(40), &BOB, EXPIRY), Ok(xcr(40)));
         assert_eq!(
             decide(&chk, &r, xcr(40), &BOB, EXPIRY + 1),
-            Err(MeteredCheckError::Expired {
+            Err(MeteredChequeError::Expired {
                 expiry_unix: EXPIRY
             })
         );
@@ -977,16 +992,16 @@ mod tests {
         let r = reading(&chk, 40);
         assert_eq!(
             decide(&chk, &r, xcr(40), &MALLORY, 0),
-            Err(MeteredCheckError::NotThePayee)
+            Err(MeteredChequeError::NotThePayee)
         );
         // The drawer cannot cash their own cheque to Bob either.
         assert_eq!(
             decide(&chk, &r, xcr(40), &ALICE, 0),
-            Err(MeteredCheckError::NotThePayee)
+            Err(MeteredChequeError::NotThePayee)
         );
         assert_eq!(
             sign_metered_cash(&crate::TEST_CHAIN, &MALLORY, &chk, &r, xcr(40)),
-            Err(MeteredCheckError::NotThePayee)
+            Err(MeteredChequeError::NotThePayee)
         );
     }
 
@@ -1010,15 +1025,15 @@ mod tests {
         // Another amount, or another reading, needs another signature.
         assert_eq!(
             check_metered_cash(&crate::TEST_CHAIN, &cash(&r40, xcr(31), &sig), 0),
-            Err(MeteredCheckError::BadPayeeSignature)
+            Err(MeteredChequeError::BadPayeeSignature)
         );
         assert_eq!(
             check_metered_cash(&crate::TEST_CHAIN, &cash(&r90, xcr(30), &sig), 0),
-            Err(MeteredCheckError::BadPayeeSignature)
+            Err(MeteredChequeError::BadPayeeSignature)
         );
         assert_eq!(
             check_metered_cash(&crate::TEST_CHAIN, &cash(&r40, xcr(30), &[]), 0),
-            Err(MeteredCheckError::BadPayeeSignature)
+            Err(MeteredChequeError::BadPayeeSignature)
         );
     }
 
@@ -1031,21 +1046,21 @@ mod tests {
         raised.max_amount = xcr(3_000);
         assert_eq!(
             raised.verify(&crate::TEST_CHAIN),
-            Err(MeteredCheckError::IdMismatch)
+            Err(MeteredChequeError::IdMismatch)
         );
         assert_eq!(
             decide(&raised, &r, xcr(40), &BOB, 0),
-            Err(MeteredCheckError::IdMismatch)
+            Err(MeteredChequeError::IdMismatch)
         );
         // Swapping the meter key for the payee's own changes the id too.
         let mut swapped = chk.clone();
-        swapped.meter_pubkey = crate::keys::pocket_keypair(&BOB).public_key();
+        swapped.meter_pubkey = crate::keys::account_keypair(&BOB).public_key();
         assert_eq!(
             swapped.verify(&crate::TEST_CHAIN),
-            Err(MeteredCheckError::IdMismatch)
+            Err(MeteredChequeError::IdMismatch)
         );
         // Recomputing the id does not help without the drawer's signature over it.
-        swapped.check_id = MeteredCheck::compute_id(
+        swapped.check_id = MeteredCheque::compute_id(
             &crate::TEST_CHAIN,
             &swapped.drawer,
             &swapped.drawer_pubkey,
@@ -1057,10 +1072,10 @@ mod tests {
         );
         assert_eq!(
             swapped.verify(&crate::TEST_CHAIN),
-            Err(MeteredCheckError::BadDrawerSignature)
+            Err(MeteredChequeError::BadDrawerSignature)
         );
-        // A cheque that names Alice's Pocket under Mallory's key.
-        let mut stolen = MeteredCheck::issue(
+        // A cheque that names Alice's Account under Mallory's key.
+        let mut stolen = MeteredCheque::issue(
             &crate::TEST_CHAIN,
             &MALLORY,
             bob_address(),
@@ -1073,16 +1088,16 @@ mod tests {
         stolen.drawer = chk.drawer;
         assert_eq!(
             stolen.verify(&crate::TEST_CHAIN),
-            Err(MeteredCheckError::DrawerKeyMismatch)
+            Err(MeteredChequeError::DrawerKeyMismatch)
         );
         assert_eq!(
-            MeteredCheck::from_bytes(&crate::TEST_CHAIN, &stolen.to_bytes()),
+            MeteredCheque::from_bytes(&crate::TEST_CHAIN, &stolen.to_bytes()),
             None
         );
         // A zero ceiling, and a meter key that is the payee's own, are refused when writing.
         let meter = meter_keypair(&METER).public_key();
         assert_eq!(
-            MeteredCheck::issue(
+            MeteredCheque::issue(
                 &crate::TEST_CHAIN,
                 &ALICE,
                 bob_address(),
@@ -1091,11 +1106,11 @@ mod tests {
                 meter,
                 [9; 16]
             ),
-            Err(MeteredCheckError::ZeroCeiling)
+            Err(MeteredChequeError::ZeroCeiling)
         );
-        let bob_key = crate::keys::pocket_keypair(&BOB).public_key();
+        let bob_key = crate::keys::account_keypair(&BOB).public_key();
         assert_eq!(
-            MeteredCheck::issue(
+            MeteredCheque::issue(
                 &crate::TEST_CHAIN,
                 &ALICE,
                 bob_address(),
@@ -1104,14 +1119,14 @@ mod tests {
                 bob_key,
                 [9; 16]
             ),
-            Err(MeteredCheckError::MeterKeyIsPayee)
+            Err(MeteredChequeError::MeterKeyIsPayee)
         );
     }
 
     #[test]
     fn a_metered_cheque_is_never_a_plain_cheque_nor_the_reverse() {
         let metered = cheque();
-        let plain = DigitalCheck::issue(
+        let plain = DigitalCheque::issue(
             &crate::TEST_CHAIN,
             &ALICE,
             bob_address(),
@@ -1122,21 +1137,21 @@ mod tests {
         .unwrap();
         assert!(plain.verify(&crate::TEST_CHAIN));
         assert_eq!(
-            DigitalCheck::from_bytes(&crate::TEST_CHAIN, &metered.to_bytes()),
+            DigitalCheque::from_bytes(&crate::TEST_CHAIN, &metered.to_bytes()),
             None
         );
         assert_eq!(
-            MeteredCheck::from_bytes(&crate::TEST_CHAIN, &plain.to_bytes()),
+            MeteredCheque::from_bytes(&crate::TEST_CHAIN, &plain.to_bytes()),
             None
         );
-        assert_eq!(MeteredCheck::decode_unverified(&plain.to_bytes()), None);
+        assert_eq!(MeteredCheque::decode_unverified(&plain.to_bytes()), None);
         // The drawer's signature on a plain cheque, moved onto a metered cheque with the same
         // terms, does not verify: the two ids come from different domains.
         let mut grafted = metered.clone();
-        grafted.drawer_sig = plain.drawer_sig65.clone();
+        grafted.drawer_sig = plain.drawer_signature_bytes.clone();
         assert_eq!(
             grafted.verify(&crate::TEST_CHAIN),
-            Err(MeteredCheckError::BadDrawerSignature)
+            Err(MeteredChequeError::BadDrawerSignature)
         );
         assert_ne!(metered.check_id, plain.check_id);
         // The payee's and the drawer's digests differ from the plain cheque's for the same id.
@@ -1154,7 +1169,7 @@ mod tests {
             check_cash_digest(&crate::TEST_CHAIN, &id, xcr(5))
         );
         // A plain cash signature for the metered cheque's id is not a metered cash.
-        let lookalike = DigitalCheck {
+        let lookalike = DigitalCheque {
             check_id: id,
             ..plain
         };
@@ -1170,7 +1185,7 @@ mod tests {
         };
         assert_eq!(
             check_metered_cash(&crate::TEST_CHAIN, &cash, 0),
-            Err(MeteredCheckError::BadPayeeSignature)
+            Err(MeteredChequeError::BadPayeeSignature)
         );
     }
 
@@ -1186,11 +1201,11 @@ mod tests {
         );
         assert_eq!(
             MeterReading::sign(&crate::TEST_CHAIN, &METER, &chk, xcr(9), Some(xcr(10))),
-            Err(MeteredCheckError::ReadingWentDown { last: xcr(10) })
+            Err(MeteredChequeError::ReadingWentDown { last: xcr(10) })
         );
         assert_eq!(
             MeterReading::sign(&crate::TEST_CHAIN, &METER, &chk, Amount::ZERO, None),
-            Err(MeteredCheckError::ZeroAmount)
+            Err(MeteredChequeError::ZeroAmount)
         );
     }
 
@@ -1205,43 +1220,43 @@ mod tests {
         let (bob_pk, bob_sig) = sign_metered_cancel(&crate::TEST_CHAIN, &BOB, &chk.check_id);
         assert_eq!(
             check_metered_cancel(&crate::TEST_CHAIN, &chk, &bob_pk, &bob_sig),
-            Err(MeteredCheckError::NotTheDrawer)
+            Err(MeteredChequeError::NotTheDrawer)
         );
         // Alice's cancel of another cheque does not cancel this one.
         let other = cheque_with_salt(10);
         let (_, other_sig) = sign_metered_cancel(&crate::TEST_CHAIN, &ALICE, &other.check_id);
         assert_eq!(
             check_metered_cancel(&crate::TEST_CHAIN, &chk, &pk, &other_sig),
-            Err(MeteredCheckError::BadCancelSignature)
+            Err(MeteredChequeError::BadCancelSignature)
         );
         // A cancel of a cheque that was tampered with is refused for the cheque.
         let mut raised = chk.clone();
         raised.max_amount = xcr(3_000);
         assert_eq!(
             check_metered_cancel(&crate::TEST_CHAIN, &raised, &pk, &sig),
-            Err(MeteredCheckError::IdMismatch)
+            Err(MeteredChequeError::IdMismatch)
         );
     }
 
     #[test]
     fn every_refusal_reads_as_a_sentence() {
         let all = [
-            MeteredCheckError::ZeroCeiling,
-            MeteredCheckError::DrawerKeyMismatch,
-            MeteredCheckError::IdMismatch,
-            MeteredCheckError::BadDrawerSignature,
-            MeteredCheckError::MeterKeyIsPayee,
-            MeteredCheckError::Expired { expiry_unix: 7 },
-            MeteredCheckError::NotThePayee,
-            MeteredCheckError::BadPayeeSignature,
-            MeteredCheckError::ReadingForAnotherCheque,
-            MeteredCheckError::BadReadingSignature,
-            MeteredCheckError::ZeroAmount,
-            MeteredCheckError::AboveReading { reading: xcr(1) },
-            MeteredCheckError::AboveCeiling { ceiling: xcr(1) },
-            MeteredCheckError::ReadingWentDown { last: xcr(1) },
-            MeteredCheckError::NotTheDrawer,
-            MeteredCheckError::BadCancelSignature,
+            MeteredChequeError::ZeroCeiling,
+            MeteredChequeError::DrawerKeyMismatch,
+            MeteredChequeError::IdMismatch,
+            MeteredChequeError::BadDrawerSignature,
+            MeteredChequeError::MeterKeyIsPayee,
+            MeteredChequeError::Expired { expiry_unix: 7 },
+            MeteredChequeError::NotThePayee,
+            MeteredChequeError::BadPayeeSignature,
+            MeteredChequeError::ReadingForAnotherCheque,
+            MeteredChequeError::BadReadingSignature,
+            MeteredChequeError::ZeroAmount,
+            MeteredChequeError::AboveReading { reading: xcr(1) },
+            MeteredChequeError::AboveCeiling { ceiling: xcr(1) },
+            MeteredChequeError::ReadingWentDown { last: xcr(1) },
+            MeteredChequeError::NotTheDrawer,
+            MeteredChequeError::BadCancelSignature,
         ];
         let mut seen = std::collections::BTreeSet::new();
         for e in all {

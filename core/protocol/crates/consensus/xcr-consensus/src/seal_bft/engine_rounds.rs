@@ -238,7 +238,9 @@ impl SealEngine {
             if self.step == SealStep::Propose
                 && let Some((seal_id, valid_round, valid)) = proposal
                 && valid_round.is_none_or(|vr| {
-                    self.weight_for(vr, SealVoteKind::Prevote, &Some(seal_id)) >= threshold
+                    self.valid == Some((vr, seal_id))
+                        || self.locked == Some((vr, seal_id))
+                        || self.weight_for(vr, SealVoteKind::Prevote, &Some(seal_id)) >= threshold
                 })
             {
                 let lock_allows = match (self.locked, valid_round) {

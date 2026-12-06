@@ -34,7 +34,7 @@
 
 //! **Reference prices** and **local-currency payments**.
 //!
-//! A funded Pocket reports a price for a feed ([`NodeRpcRequest::SubmitPriceReport`]), at most
+//! A funded Account reports a price for a feed ([`NodeRpcRequest::SubmitPriceReport`]), at most
 //! once a minute; the feed's reference price is the trimmed median of its reporters' latest
 //! reports. [`NodeRpcRequest::LocalCurrencyPayment`] pays an amount in a local currency at that
 //! reference price, up to the payer's limit. [`NodeRpcRequest::GetPoolsAndPrices`] lists the
@@ -93,8 +93,16 @@ pub fn pools_and_prices(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     }
 }
 
+/// Maximum future clock skew (`5 minutes` = `300s`) accepted on a price report (`STATE-08`).
+pub const MAX_PRICE_REPORT_FUTURE_SKEW_SECS: u64 = 300;
+
 /// Runs a [`NodeRpcRequest::SubmitPriceReport`].
-pub fn submit_report(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
+pub fn submit_report(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
     let mut records: Vec<WalRecord> = Vec::new();
     let NodeRpcRequest::SubmitPriceReport {
         tx_id,
@@ -103,7 +111,7 @@ pub fn submit_report(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerSt
         feed_id,
         price_micros,
         timestamp_unix,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -117,22 +125,47 @@ pub fn submit_report(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerSt
         if !is_valid_feed_id(feed_id)
             || *price_micros == 0
             || expected != *tx_id
-            || !verify_price_sig_in(state, reporter_pubkey, reporter, tx_id, sig65)
+            || !verify_price_sig_in(state, reporter_pubkey, reporter, tx_id, signature_bytes)
         {
             return reject(state, *tx_id, "invalid price report signature");
         }
-        let rep_bal = state
-            .pockets
-            .get(reporter)
-            .map(|p| p.state.balance.bits())
-            .unwrap_or(0);
-        if rep_bal < FREE_TRANSFER_MIN_BALANCE_BITS {
+        if ctx.now_unix > 0
+            && *timestamp_unix
+                > ctx
+                    .now_unix
+                    .saturating_add(MAX_PRICE_REPORT_FUTURE_SKEW_SECS)
+        {
+            return reject(
+                state,
+                *tx_id,
+                "price report timestamp exceeds maximum future skew (300s)",
+            );
+        }
+        let Some(rep_account) = state.accounts.get(reporter) else {
+            return reject(
+                state,
+                *tx_id,
+                "a price reporter's Pocket must hold >= 1.000000 XCR",
+            );
+        };
+        let rep_bal = rep_account.state.balance;
+        if rep_bal.bits() < FREE_TRANSFER_MIN_BALANCE_BITS {
             return reject(
                 state,
                 *tx_id,
                 "a price reporter's Pocket must hold >= 1.000000 XCR",
             );
         }
+        let fee = ctx
+            .min_fee
+            .max(Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS));
+        let Some(new_rep_bal) = rep_bal.checked_sub(fee) else {
+            return reject(
+                state,
+                *tx_id,
+                "insufficient Pocket balance for price report fee",
+            );
+        };
         if !state.price_feeds.contains_key(feed_id) && state.price_feeds.len() >= 64 {
             return reject(state, *tx_id, "maximum active price feeds reached");
         }
@@ -156,12 +189,13 @@ pub fn submit_report(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerSt
                 "stale or rate-limited price report (min 60s between updates)",
             );
         }
+        let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
         records.push(WalRecord::UpsertPriceOrFreeTransfer {
             tx_id: *tx_id,
             oracle_report: Some((feed_id.clone(), *reporter, *price_micros, *timestamp_unix)),
             free_slot: None,
-            pocket_updates: Vec::new(),
-            fee_burned: Amount::ZERO,
+            account_updates: vec![(*reporter, new_rep_bal)],
+            fee_burned: fs.burned,
         });
         // The feed as the record leaves it: this reporter's latest report replaces its last.
         let mut reports = state.price_feeds.get(feed_id).cloned().unwrap_or_default();
@@ -170,7 +204,7 @@ pub fn submit_report(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerSt
         let med = compute_trimmed_median_micros(&prices).unwrap_or(*price_micros);
         Change::receipt(
             records,
-            None,
+            Some(fs),
             *tx_id,
             Amount::ZERO,
             format!(
@@ -202,7 +236,7 @@ pub fn local_currency_payment(
         max_xcr_spend,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -222,7 +256,7 @@ pub fn local_currency_payment(
             salt,
         );
         if expected != *tx_id
-            || !verify_price_sig_in(state, payer_pubkey, payer, tx_id, sig65)
+            || !verify_price_sig_in(state, payer_pubkey, payer, tx_id, signature_bytes)
             || *fee < min_fee
         {
             return reject(state, *tx_id, "invalid LocalCurrencyPayment signature");
@@ -250,16 +284,16 @@ pub fn local_currency_payment(
         let Some(tot) = xcr_due.checked_add(*fee) else {
             return reject(state, *tx_id, "overflow");
         };
-        let Some(p_cur) = state.pockets.get(payer).map(|p| p.state.balance) else {
+        let Some(p_cur) = state.accounts.get(payer).map(|p| p.state.balance) else {
             return reject(state, *tx_id, "payer Pocket not found");
         };
         let Some(p_new) = p_cur.checked_sub(tot) else {
             return reject(state, *tx_id, "insufficient payer balance");
         };
-        let pocket_updates = if payer == recipient {
+        let account_updates = if payer == recipient {
             vec![(*payer, p_cur.checked_sub(*fee).unwrap_or(p_new))]
         } else {
-            let Some(r_cur) = state.pockets.get(recipient).map(|p| p.state.balance) else {
+            let Some(r_cur) = state.accounts.get(recipient).map(|p| p.state.balance) else {
                 return reject(state, *tx_id, "recipient Pocket not found");
             };
             let Some(r_new) = r_cur.checked_add(xcr_due) else {
@@ -267,12 +301,12 @@ pub fn local_currency_payment(
             };
             vec![(*payer, p_new), (*recipient, r_new)]
         };
-        let fs = charge_split(ctx.supply_floor_bps, *fee);
+        let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
         records.push(WalRecord::UpsertPriceOrFreeTransfer {
             tx_id: *tx_id,
             oracle_report: None,
             free_slot: None,
-            pocket_updates,
+            account_updates,
             fee_burned: fs.burned,
         });
         Change::receipt(

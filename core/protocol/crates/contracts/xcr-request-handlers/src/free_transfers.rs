@@ -33,8 +33,8 @@
 // ============================================================================================== //
 
 //! **Free daily transfers**: [`NodeRpcRequest::FreeDailyTransfer`] moves coins between
-//! Pockets with no fee, up to [`FREE_TRANSFERS_PER_DAY`] a day for each sender, taken in slot
-//! order, and never below the balance a Pocket must keep. The day it was signed for must be
+//! Accounts with no fee, up to [`FREE_TRANSFERS_PER_DAY`] a day for each sender, taken in slot
+//! order, and never below the balance an Account must keep. The day it was signed for must be
 //! within one day of the seal's.
 
 use xcr_contracts::free_transfers::{
@@ -64,7 +64,7 @@ pub fn transfer(
         utc_day,
         slot_index,
         amount,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -76,7 +76,7 @@ pub fn transfer(
         let expected =
             free_transfer_digest(chain, sender, recipient, *utc_day, *slot_index, *amount);
         if expected != *tx_id
-            || !verify_free_transfer_sig_in(state, sender_pubkey, sender, tx_id, sig65)
+            || !verify_free_transfer_sig_in(state, sender_pubkey, sender, tx_id, signature_bytes)
             || *slot_index >= FREE_TRANSFERS_PER_DAY
             || amount.is_zero()
         {
@@ -101,13 +101,13 @@ pub fn transfer(
         if let Err(reason) = state.check_deposit_filter_allowed(sender, recipient, *amount) {
             return reject(state, *tx_id, reason);
         }
-        let Some(s_cur) = state.pockets.get(sender).map(|p| p.state.balance) else {
+        let Some(s_cur) = state.accounts.get(sender).map(|p| p.state.balance) else {
             return reject(state, *tx_id, "sender Pocket not found");
         };
         let Some(s_new) = s_cur.checked_sub(*amount) else {
             return reject(state, *tx_id, "insufficient sender balance");
         };
-        // The minimum is what the Pocket keeps, not what it had: a Pocket cannot spend its way
+        // The minimum is what the Account keeps, not what it had: an Account cannot spend its way
         // below it with fee-free transfers.
         if s_new.bits() < FREE_TRANSFER_MIN_BALANCE_BITS {
             return reject(
@@ -117,10 +117,10 @@ pub fn transfer(
                      pay the normal fee to send more",
             );
         }
-        let pocket_updates = if sender == recipient {
+        let account_updates = if sender == recipient {
             vec![(*sender, s_cur)]
         } else {
-            let Some(r_cur) = state.pockets.get(recipient).map(|p| p.state.balance) else {
+            let Some(r_cur) = state.accounts.get(recipient).map(|p| p.state.balance) else {
                 return reject(state, *tx_id, "recipient Pocket not found");
             };
             let Some(r_new) = r_cur.checked_add(*amount) else {
@@ -132,7 +132,7 @@ pub fn transfer(
             tx_id: *tx_id,
             oracle_report: None,
             free_slot: Some((*sender, *utc_day, used + 1)),
-            pocket_updates,
+            account_updates,
             fee_burned: Amount::ZERO,
         });
         Change::receipt(

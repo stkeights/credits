@@ -35,8 +35,8 @@
 //! Every P2P message: its tag and the layout of its fields, one line each.
 //!
 //! This table is the wire format between nodes. Tags are never reused. Retired, and decoded
-//! as unknown: 6 (`GossipPocketUpsert`) and 18 (`GossipStealthClaim`), which created or
-//! credited a Pocket on arrival; 12 (`EpochSeal`) and 28 (`CertifiedEpochSeal`), seals that
+//! as unknown: 6 (`GossipAccountUpsert`) and 18 (`GossipStealthClaim`), which created or
+//! credited an Account on arrival; 12 (`EpochSeal`) and 28 (`CertifiedEpochSeal`), seals that
 //! carried no committee decision; 20 (`GossipContractRpc`), 29 (`ContractVoteRequest`) and 30
 //! (`CertifiedContractCommit`), which made a node run a contract operation when the message
 //! reached it. An operation now runs only where a certified seal lists it (`ContractOp`).

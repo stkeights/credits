@@ -106,7 +106,7 @@ impl<T, C: Codec<T> + Fixed> Codec<Vec<T>> for Many<C> {
 }
 
 /// Balances a record sets: `(address, new balance)`.
-pub const POCKETS: Many<(Addr, Amt)> = Many((Addr, Amt));
+pub const ACCOUNTS: Many<(Addr, Amt)> = Many((Addr, Amt));
 /// Token balances a record sets: `(owner, asset, units)`.
 pub const ASSETS: Many<(Addr, Hash, U64)> = Many((Addr, Hash, U64));
 
@@ -124,14 +124,20 @@ macro_rules! counted_list {
         pub struct $name<C>(pub usize, pub C);
         impl<T, C: Codec<T>> Codec<Vec<T>> for $name<C> {
             fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
-                $count.put(&<$int>::try_from(value.len()).unwrap_or(<$int>::MAX), out);
-                for item in value {
+                let n = value.len().min(<$int>::MAX as usize);
+                $count.put(&<$int>::try_from(n).unwrap_or(<$int>::MAX), out);
+                for item in &value[..n] {
                     self.1.put(item, out);
                 }
             }
             fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<T>> {
                 let count = $count.take(bytes, pos)? as usize;
-                if count > self.0 {
+                let max = if self.0 == ANY {
+                    <$int>::MAX as usize - 1
+                } else {
+                    self.0
+                };
+                if count > max {
                     return None;
                 }
                 // Every item takes at least a byte, so more cannot be coming than bytes left.
@@ -142,10 +148,16 @@ macro_rules! counted_list {
                 Some(items)
             }
             fn len(&self, value: &Vec<T>) -> usize {
-                size_of::<$int>() + value.iter().map(|v| self.1.len(v)).sum::<usize>()
+                let n = value.len().min(<$int>::MAX as usize);
+                size_of::<$int>() + value[..n].iter().map(|v| self.1.len(v)).sum::<usize>()
             }
             fn sample(&self, s: &mut Sampler) -> Vec<T> {
-                let count = sample_count(s, self.0.min(<$int>::MAX as usize));
+                let max = if self.0 == ANY {
+                    <$int>::MAX as usize - 1
+                } else {
+                    self.0.min(<$int>::MAX as usize)
+                };
+                let count = sample_count(s, max);
                 (0..count).map(|_| self.1.sample(s)).collect()
             }
         }
@@ -171,12 +183,21 @@ counted_list!(
     u32
 );
 
+fn clamp_utf8_prefix(value: &str, max_bytes: usize) -> usize {
+    let mut n = value.len().min(max_bytes);
+    while !value.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
 /// UTF-8 text with a one-byte length, which must fall in the given range.
 pub struct Text8(pub RangeInclusive<usize>);
 impl Codec<String> for Text8 {
     fn put(&self, value: &String, out: &mut Vec<u8>) {
-        out.push(u8::try_from(value.len()).unwrap_or(u8::MAX));
-        out.extend_from_slice(value.as_bytes());
+        let n = clamp_utf8_prefix(value, usize::from(u8::MAX));
+        out.push(n as u8);
+        out.extend_from_slice(&value.as_bytes()[..n]);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<String> {
         let len = U8.take(bytes, pos)? as usize;
@@ -186,7 +207,7 @@ impl Codec<String> for Text8 {
         take_text(bytes, pos, len)
     }
     fn len(&self, value: &String) -> usize {
-        1 + value.len()
+        1 + clamp_utf8_prefix(value, usize::from(u8::MAX))
     }
     fn sample(&self, s: &mut Sampler) -> String {
         let len = s.length(*self.0.start(), *self.0.end());
@@ -198,8 +219,9 @@ impl Codec<String> for Text8 {
 pub struct Text16(pub usize);
 impl Codec<String> for Text16 {
     fn put(&self, value: &String, out: &mut Vec<u8>) {
-        U16.put(&u16::try_from(value.len()).unwrap_or(u16::MAX), out);
-        out.extend_from_slice(value.as_bytes());
+        let n = clamp_utf8_prefix(value, usize::from(u16::MAX));
+        U16.put(&(n as u16), out);
+        out.extend_from_slice(&value.as_bytes()[..n]);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<String> {
         let len = U16.take(bytes, pos)? as usize;
@@ -209,7 +231,7 @@ impl Codec<String> for Text16 {
         take_text(bytes, pos, len)
     }
     fn len(&self, value: &String) -> usize {
-        2 + value.len()
+        2 + clamp_utf8_prefix(value, usize::from(u16::MAX))
     }
     fn sample(&self, s: &mut Sampler) -> String {
         let len = s.length(0, self.0.min(usize::from(u16::MAX)));
@@ -233,8 +255,9 @@ fn take_text(bytes: &[u8], pos: &mut usize, len: usize) -> Option<String> {
 pub struct Blob16(pub usize);
 impl Codec<Vec<u8>> for Blob16 {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        U16.put(&u16::try_from(value.len()).unwrap_or(u16::MAX), out);
-        out.extend_from_slice(value);
+        let n = value.len().min(usize::from(u16::MAX));
+        U16.put(&(n as u16), out);
+        out.extend_from_slice(&value[..n]);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         let len = U16.take(bytes, pos)? as usize;
@@ -244,7 +267,7 @@ impl Codec<Vec<u8>> for Blob16 {
         take_slice(bytes, pos, len).map(<[u8]>::to_vec)
     }
     fn len(&self, value: &Vec<u8>) -> usize {
-        2 + value.len()
+        2 + value.len().min(usize::from(u16::MAX))
     }
     fn sample(&self, s: &mut Sampler) -> Vec<u8> {
         let len = s.length(0, self.0.min(usize::from(u16::MAX)));
@@ -266,5 +289,37 @@ impl Codec<u8> for AtMost {
     }
     fn sample(&self, s: &mut Sampler) -> u8 {
         (s.next() % (u64::from(self.0) + 1)) as u8
+    }
+}
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ACCOUNTS` (docs/NAMING_MIGRATION.md)"
+)]
+pub const POCKETS: Many<(Addr, Amt)> = ACCOUNTS;
+// xcr-rename: keep-end
+
+#[cfg(test)]
+mod state_09_tests {
+    use super::*;
+
+    #[test]
+    fn counted16_put_clamps_items_without_corrupting_trailing_frame_state_09() {
+        let items: Vec<u8> = vec![0xAB; 65_540];
+        let codec = (Counted16(ANY, U8), U64);
+        let value = (items, 0x1122_3344_5566_7788u64);
+        let mut out = Vec::new();
+        codec.put(&value, &mut out);
+        assert_eq!(out.len(), codec.len(&value));
+        assert_eq!(out.len(), 2 + (u16::MAX as usize) + 8);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), u16::MAX);
+        assert_eq!(
+            u64::from_le_bytes(out[out.len() - 8..].try_into().unwrap()),
+            0x1122_3344_5566_7788u64
+        );
+        // Oversized clamped frame (`count == u16::MAX`) is still rejected on decode.
+        assert_eq!(codec.take(&out, &mut 0), None);
     }
 }

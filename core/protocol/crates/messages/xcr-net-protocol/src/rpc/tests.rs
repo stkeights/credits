@@ -192,10 +192,10 @@ mod limited_key_grant_size_tests {
             fee: Amount::from_bits(500),
             spend_salt: [4; 16],
             actor_pubkey: PublicKey {
-                scheme: SignatureScheme::PocketSchnorr25519,
+                scheme: SignatureScheme::AccountSchnorr25519,
                 merkle_root: Hash32([5; 32]),
             },
-            actor_sig65: vec![6; 65],
+            actor_signature_bytes: vec![6; 65],
             sponsor: None,
         }
     }
@@ -217,7 +217,7 @@ mod cancellable_send_wire_tests {
     #[test]
     fn cancellable_send_requests_and_reply_round_trip_on_their_own_tags() {
         let kp = xcr_crypto::Keypair::from_seed(
-            xcr_crypto::SignatureScheme::PocketSchnorr25519,
+            xcr_crypto::SignatureScheme::AccountSchnorr25519,
             [3; 32],
         );
         let pk = kp.public_key();

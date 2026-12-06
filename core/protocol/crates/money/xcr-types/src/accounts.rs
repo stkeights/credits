@@ -32,21 +32,21 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The Pocket and the Vault: what an account holds and the only ways it may change.
+//! The Account and the Vault: what an account holds and the only ways it may change.
 
 use super::*;
 
 /// Maximum concurrent unmatured withdrawals queued inside a single `VaultState`.
 pub const MAX_PENDING_VAULT_WITHDRAWALS: usize = 64;
 
-/// Errors produced by `Pocket` and `Vault` sovereign account transitions.
+/// Errors produced by `Account` and `Vault` sovereign account transitions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountError {
     InsufficientBalance {
         available: Amount,
         requested: Amount,
     },
-    DailyPocketLimitExceeded {
+    DailyAccountLimitExceeded {
         remaining_today: Amount,
         requested: Amount,
     },
@@ -74,7 +74,7 @@ impl fmt::Display for AccountError {
                     "insufficient balance: available {available}, requested {requested}"
                 )
             }
-            Self::DailyPocketLimitExceeded {
+            Self::DailyAccountLimitExceeded {
                 remaining_today,
                 requested,
             } => {
@@ -106,16 +106,21 @@ impl fmt::Display for AccountError {
 
 impl std::error::Error for AccountError {}
 
-/// The daily limit of a Pocket the protocol opens while crediting it: a claimed stealth output,
-/// held payment or drop, a cashed cheque, or a miner's reward Pocket. It is the same for every
-/// such Pocket, so whoever sends the credit has no say in it. An owner who wants another limit
-/// opens the Pocket first with a registration signed by its own key (`RegisterPocket`).
-pub const DEFAULT_POCKET_DAILY_LIMIT: Amount = Amount::from_bits(250 * BITS_PER_CREDIT);
+/// Maximum fee permitted on `AccountState::rescue_to_own_vault` (`1_000 * MIN_BASE_FEE_BITS =
+/// 10,000 bits = 0.01 XCR`), preventing a compromised hot `Account` key from draining balance
+/// past `daily_limit` to a colluding epoch miner via an inflated rescue fee (`CONS-09`).
+pub const MAX_RESCUE_FEE_BITS: u64 = 1_000 * MIN_BASE_FEE_BITS;
 
-/// Instant-tap `Spending Pocket`, signed with an edwards25519 Schnorr key
-/// (`SignatureScheme::PocketSchnorr25519`) and bounded by a daily limit.
+/// The daily limit of an Account the protocol opens while crediting it: a claimed stealth output,
+/// held payment or drop, a cashed cheque, or a miner's reward Account. It is the same for every
+/// such Account, so whoever sends the credit has no say in it. An owner who wants another limit
+/// opens the Account first with a registration signed by its own key (`RegisterAccount`).
+pub const DEFAULT_ACCOUNT_DAILY_LIMIT: Amount = Amount::from_bits(250 * BITS_PER_CREDIT);
+
+/// Instant-tap `Spending Account`, signed with an edwards25519 Schnorr key
+/// (`SignatureScheme::AccountSchnorr25519`) and bounded by a daily limit.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PocketState {
+pub struct AccountState {
     pub balance: Amount,
     pub nonce: u64,
     pub daily_spent: Amount,
@@ -123,14 +128,14 @@ pub struct PocketState {
     pub current_day: u64,
     /// A spare 32-byte commitment, [`Hash32::ZERO`] while unset. No operation sets it yet. It
     /// is kept for an upgrade that lets an account commit to a second key (a quantum-safe
-    /// escape key, or the record of a key rotation) without changing how a Pocket is stored
-    /// or hashed into the state root: the Pocket leaf always commits to the slot, so setting it
-    /// changes only that Pocket's leaf, and one proof of a Pocket also proves whether its slot
+    /// escape key, or the record of a key rotation) without changing how an Account is stored
+    /// or hashed into the state root: the Account leaf always commits to the slot, so setting it
+    /// changes only that Account's leaf, and one proof of an Account also proves whether its slot
     /// is set.
     pub aux_commitment: Hash32,
 }
 
-impl PocketState {
+impl AccountState {
     pub const fn new(balance: Amount, daily_limit: Amount) -> Self {
         Self {
             balance,
@@ -155,16 +160,17 @@ impl PocketState {
                 actual: nonce,
             });
         }
-        if day_index > self.current_day {
-            self.current_day = day_index;
-            self.daily_spent = Amount::ZERO;
-        }
+        let (eff_day, eff_daily_spent) = if day_index > self.current_day {
+            (day_index, Amount::ZERO)
+        } else {
+            (self.current_day, self.daily_spent)
+        };
         let remaining_today = self
             .daily_limit
-            .checked_sub(self.daily_spent)
+            .checked_sub(eff_daily_spent)
             .unwrap_or(Amount::ZERO);
         if total_debit > remaining_today {
-            return Err(AccountError::DailyPocketLimitExceeded {
+            return Err(AccountError::DailyAccountLimitExceeded {
                 remaining_today,
                 requested: total_debit,
             });
@@ -176,22 +182,26 @@ impl PocketState {
                     available: self.balance,
                     requested: total_debit,
                 })?;
-        let next_daily = self
-            .daily_spent
+        let next_daily = eff_daily_spent
             .checked_add(total_debit)
             .ok_or(AccountError::AmountOverflow)?;
+        let next_nonce = self
+            .nonce
+            .checked_add(1)
+            .ok_or(AccountError::AmountOverflow)?;
 
+        self.current_day = eff_day;
         self.balance = next_balance;
         self.daily_spent = next_daily;
-        self.nonce += 1;
+        self.nonce = next_nonce;
         Ok(())
     }
 
-    /// Executes a contract or shielded-pool debit from a `Pocket` without incrementing the
+    /// Executes a contract or shielded-pool debit from a `Account` without incrementing the
     /// fast-path sequence `nonce` (contracts carry their own signed domain IDs), while strictly
     /// enforcing `daily_limit` and advancing `current_day`. The ledger applies this rule to every
-    /// contract record that lowers a Pocket's balance, on the day of the seal it runs in
-    /// (`xcr_storage::pocket_spending`).
+    /// contract record that lowers an Account's balance, on the day of the seal it runs in
+    /// (`xcr_storage::account_spending`).
     pub fn debit_contract(
         &mut self,
         total_debit: Amount,
@@ -206,7 +216,7 @@ impl PocketState {
             .checked_sub(self.daily_spent)
             .unwrap_or(Amount::ZERO);
         if total_debit > remaining_today {
-            return Err(AccountError::DailyPocketLimitExceeded {
+            return Err(AccountError::DailyAccountLimitExceeded {
                 remaining_today,
                 requested: total_debit,
             });
@@ -235,9 +245,9 @@ impl PocketState {
         Ok(())
     }
 
-    /// Sweeps `amount` (paying `fee`) from this `Pocket` into the **same owner's** time-locked
+    /// Sweeps `amount` (paying `fee`) from this `Account` into the **same owner's** time-locked
     /// `Savings Vault` (`docs/LONG_TERM_SUSTAINABILITY.md` #25), bypassing `daily_limit` so a
-    /// dormant pocket whose historical `daily_limit` fell below a future century's `base_fee` can
+    /// dormant account whose historical `daily_limit` fell below a future century's `base_fee` can
     /// always rescue its own funds into Vault custody.
     pub fn rescue_to_own_vault(
         &mut self,
@@ -254,6 +264,12 @@ impl PocketState {
         if amount.is_zero() {
             return Err(AccountError::ZeroWithdrawalAmount);
         }
+        if fee.bits() > MAX_RESCUE_FEE_BITS {
+            return Err(AccountError::DailyAccountLimitExceeded {
+                remaining_today: Amount::from_bits(MAX_RESCUE_FEE_BITS),
+                requested: fee,
+            });
+        }
         let total_debit = amount
             .checked_add(fee)
             .ok_or(AccountError::AmountOverflow)?;
@@ -264,8 +280,12 @@ impl PocketState {
                     available: self.balance,
                     requested: total_debit,
                 })?;
+        let next_nonce = self
+            .nonce
+            .checked_add(1)
+            .ok_or(AccountError::AmountOverflow)?;
         self.balance = next_balance;
-        self.nonce += 1;
+        self.nonce = next_nonce;
         Ok(())
     }
 }
@@ -380,3 +400,18 @@ impl VaultState {
         matured
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `DEFAULT_ACCOUNT_DAILY_LIMIT` (docs/NAMING_MIGRATION.md)"
+)]
+pub const DEFAULT_POCKET_DAILY_LIMIT: Amount = DEFAULT_ACCOUNT_DAILY_LIMIT;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `AccountState` (docs/NAMING_MIGRATION.md)"
+)]
+pub type PocketState = AccountState;
+// xcr-rename: keep-end

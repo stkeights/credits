@@ -35,24 +35,24 @@
 //! SettleCheck.
 
 use xcr_crypto::PublicKey;
-use xcr_types::{Address, Amount, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
-use crate::records::StoredPocket;
+use crate::records::StoredAccount;
 
 impl LedgerState {
     pub(super) fn apply_settle_check(
         &mut self,
         check_id: Hash32,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
-        auto_onboard_pocket: Option<(Address, PublicKey, PocketState)>,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
         update_acc: bool,
     ) {
-        if let Some((addr, public_key, state)) = auto_onboard_pocket {
-            self.upsert_pocket_mem(addr, StoredPocket { public_key, state }, update_acc);
+        if let Some((addr, public_key, state)) = auto_onboard_account {
+            self.upsert_account_mem(addr, StoredAccount { public_key, state }, update_acc);
         }
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(check_id, update_acc);
         self.finalized_txs.insert(check_id);
     }

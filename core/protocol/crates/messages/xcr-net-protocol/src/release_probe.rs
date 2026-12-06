@@ -224,17 +224,17 @@ fn rpc_decisions() -> Result<(), String> {
         )?;
     }
 
-    let pocket = NodeRpcRequest::GetPocket {
+    let account = NodeRpcRequest::GetAccount {
         address: Address::from_bytes([0x22; 32]),
     };
-    let pocket_bytes = pocket.encode();
+    let account_bytes = account.encode();
     check(
         "GetPocket did not round-trip",
-        NodeRpcRequest::decode(&pocket_bytes) == Some(pocket),
+        NodeRpcRequest::decode(&account_bytes) == Some(account),
     )?;
     check(
         "accepted a pocket request with its last byte dropped",
-        NodeRpcRequest::decode(&pocket_bytes[..pocket_bytes.len() - 1]).is_none(),
+        NodeRpcRequest::decode(&account_bytes[..account_bytes.len() - 1]).is_none(),
     )?;
 
     let query = NodeRpcRequest::InspectQuery {
@@ -305,18 +305,19 @@ fn rpc_decisions() -> Result<(), String> {
         "accepted an empty offer",
         NodeRpcRequest::decode(&empty_offer.encode()).is_none(),
     )?;
+    let max_offer_len = xcr_contracts::htlc_offers::AtomicSwapOffer::MAX_RAW_LEN;
     let at_offer = NodeRpcRequest::PostSwapOffer {
-        offer_bytes: vec![1; 360],
+        offer_bytes: vec![1; max_offer_len],
     };
     check(
-        "refused an offer of 360 bytes",
+        "refused an offer at AtomicSwapOffer::MAX_RAW_LEN",
         NodeRpcRequest::decode(&at_offer.encode()) == Some(at_offer),
     )?;
     let past_offer = NodeRpcRequest::PostSwapOffer {
-        offer_bytes: vec![1; 361],
+        offer_bytes: vec![1; max_offer_len + 1],
     };
     check(
-        "accepted an offer of 361 bytes",
+        "accepted an offer past AtomicSwapOffer::MAX_RAW_LEN",
         NodeRpcRequest::decode(&past_offer.encode()).is_none(),
     )?;
 

@@ -86,7 +86,7 @@ pub struct LegacySetPolicyWire {
 
 /// Zero-fee signed check-in resetting `last_active_epoch` for `owner`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeartbeatPingWire {
+pub struct ProofOfLifeWire {
     pub tx_id: Hash32,
     pub owner: Address,
     pub owner_pubkey: PublicKey,
@@ -215,7 +215,7 @@ struct_codec! {
 }
 
 struct_codec! {
-    pub(crate) Heartbeat for HeartbeatPingWire {
+    pub(crate) Heartbeat for ProofOfLifeWire {
         tx_id: Hash, owner: Addr, owner_pubkey: Pubkey, epoch: Epoch, salt: Raw, sig: Sig,
     }
 }
@@ -258,3 +258,12 @@ impl FinalizedLegacyEntryWire {
         FinalizedEntry.len(self)
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ProofOfLifeWire` (docs/NAMING_MIGRATION.md)"
+)]
+pub type HeartbeatPingWire = ProofOfLifeWire;
+// xcr-rename: keep-end

@@ -47,17 +47,20 @@ use super::wire::{
     MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, PQ_POOL_NOTES_PER_PAGE,
 };
 use xcr_codec::wire_table;
+use xcr_contracts::htlc_offers::AtomicSwapOffer;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
     Addr, Amt, Bytes, Bytes16, Epoch, Flag, Flag01, Hash, Kem, List8, List16, List32, Opt, Pubkey,
     Raw, Str, U8, U16, U32, U64,
 };
 
-use crate::rpc_family_guardian::{FamilyPocket, GuardianKey};
+use crate::rpc_family_guardian::{FamilyAccount, GuardianKey};
 use crate::rpc_key_rotation::KeyRec;
 use crate::rpc_legacy::{FinalizedEntry, MAX_FINALIZED_LEGACY_PAGE, OwnerStatus};
 use crate::rpc_node_update::UpdateStatus;
 use crate::rpc_vault::Vault;
+
+const SWAP_OFFER_BYTES: usize = AtomicSwapOffer::MAX_RAW_LEN;
 
 wire_table! {
     NodeRpcResponse, delegates(encode_response, decode_response, response_size_hint);
@@ -65,7 +68,7 @@ wire_table! {
         epoch: Epoch, circulating_supply: Amt, total_burned: Amt, finalized_tx_count: U64,
         state_root: Hash, validator_address: Addr,
     },
-    2 => PocketInfo { found: Flag, balance: Amt, nonce: U64, daily_limit: Amt },
+    2 => AccountInfo { found: Flag, balance: Amt, nonce: U64, daily_limit: Amt },
     3 => FastPayReceipt {
         accepted: Flag, tx_id: Hash, finality_latency_ms: U16, fee_worker: Amt, fee_burned: Amt,
         new_state_root: Hash, message: Str(65_535),
@@ -82,7 +85,7 @@ wire_table! {
     8 => AckStealthAnnounce,
     9 => StealthOutputs { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Kem)) },
     10 => StealthClaimReceipt {
-        accepted: Flag, claimed_amount: Amt, fee_burned: Amt, new_pocket_balance: Amt,
+        accepted: Flag, claimed_amount: Amt, fee_burned: Amt, new_account_balance: Amt,
         new_state_root: Hash, message: Str(65_535),
     },
     12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(80), Kem)) },
@@ -98,10 +101,10 @@ wire_table! {
     16 => PayChannelList {
         channels: List32(0..=64, (Hash, Addr, Pubkey, Addr, Amt, U64, Flag, Amt)),
     },
-    17 => SwapOfferList { offers: List32(0..=64, Bytes(360)) },
+    17 => SwapOfferList { offers: List32(0..=20, Bytes(SWAP_OFFER_BYTES)) },
     18 => AssetPortfolio { assets: List32(0..=64, (Hash, Str(65_535), U64, U8, U64)) },
     19 => SupplyAndContractsSummary {
-        pockets_total: Amt, stealth_utxos_total: Amt, locked_contracts_total: Amt,
+        accounts_total: Amt, stealth_utxos_total: Amt, locked_contracts_total: Amt,
         circulating_supply: Amt, total_burned: Amt, delta_conserved: Flag, open_script_vaults: U32,
         group_pledges: List32(0..=64, (Hash, Str(65_535), Amt, Amt, U64, U8)),
     },
@@ -151,9 +154,9 @@ wire_table! {
     11 | 100 => [NetworkTelemetry, Peers] via super::response_special,
     // Offline allowances (records in `offline_wire.rs`).
     80 => OfflineAllowanceStates { states: List8(0..=MAX_OFFLINE_ALLOWANCE_QUERY, Allowance) },
-    // Guardian keys and Family Pockets (records in `rpc_family_guardian.rs`).
+    // Guardian keys and Family Accounts (records in `rpc_family_guardian.rs`).
     75 => GuardianKeyRecord(record: GuardianKey),
-    76 => FamilyPocketRecord(record: FamilyPocket),
+    76 => FamilyAccountRecord(record: FamilyAccount),
     // Retry cookies, pending contract operations, vaults and legacy splits (records in
     // `rpc_vault_and_legacy.rs`).
     105 => RetryWithCookie { cookie: Raw },

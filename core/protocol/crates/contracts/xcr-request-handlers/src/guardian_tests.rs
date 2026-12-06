@@ -32,17 +32,17 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The guardian and Family Pocket operations as pure functions, judged at the seal's time
+//! The guardian and Family Account operations as pure functions, judged at the seal's time
 //! they are given: a guardian key registration and a limited key change each write one record
 //! and charge no fee.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, sign_guardian_registration};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_net_protocol::rpc_family_guardian::GuardianRegistrationWire;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::{Ctx, Outcome};
 
@@ -55,12 +55,12 @@ fn xcr(n: u64) -> Amount {
 
 fn with_owner() -> LedgerState {
     let mut state = LedgerState::new();
-    let kp = pocket_keypair(&OWNER);
+    let kp = account_keypair(&OWNER);
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(xcr(50), xcr(50)),
+            state: AccountState::new(xcr(50), xcr(50)),
         },
         true,
     );

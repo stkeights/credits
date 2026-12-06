@@ -50,7 +50,7 @@ pub(super) fn htlc(m: &mut Maker) -> WalRecord {
             status: m.u8(),
             revealed_preimage: m.opt(Maker::arr),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -67,7 +67,7 @@ pub(super) fn paychan(m: &mut Maker) -> WalRecord {
             closed: m.flag(),
             settled_amount: m.amt(),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -75,9 +75,9 @@ pub(super) fn paychan(m: &mut Maker) -> WalRecord {
 pub(super) fn settle_check(m: &mut Maker) -> WalRecord {
     WalRecord::SettleCheck {
         check_id: m.hash(),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
-        auto_onboard_pocket: m.opt(Maker::onboard),
+        auto_onboard_account: m.opt(Maker::onboard),
     }
 }
 
@@ -90,7 +90,7 @@ pub(super) fn script_vault(m: &mut Maker) -> WalRecord {
             amount: m.amt(),
             spent: m.flag(),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -103,7 +103,7 @@ pub(super) fn session_state(m: &mut Maker) -> WalRecord {
             cumulative_spent: m.amt(),
             revoked: m.flag(),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -119,7 +119,7 @@ pub(super) fn token(m: &mut Maker) -> WalRecord {
             decimals: m.u8(),
         }),
         balance_updates: m.assets(m.many()),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -135,9 +135,9 @@ pub(super) fn group_pledge(m: &mut Maker) -> WalRecord {
             goal_amount: m.amt(),
             deadline_unix: m.u64(),
             status: m.u8(),
-            pledges: m.pockets(m.few()),
+            pledges: m.accounts(m.few()),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -147,7 +147,7 @@ pub(super) fn order_book(m: &mut Maker) -> WalRecord {
         tx_id: m.hash(),
         order_updates: m.orders(m.many().max(1)),
         asset_updates: m.assets(m.many()),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -162,7 +162,7 @@ pub(super) fn handle(m: &mut Maker) -> WalRecord {
             stealth_uri: m.text(0, xcr_crypto::STEALTH_URI_MAX_LEN),
             owner_since_epoch: m.u64(),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -171,7 +171,7 @@ pub(super) fn release_handle(m: &mut Maker) -> WalRecord {
     WalRecord::ReleaseHandle {
         tx_id: m.hash(),
         name: m.text(3, 24),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -182,7 +182,7 @@ pub(super) fn lane_or_bundle(m: &mut Maker) -> WalRecord {
         lane_update: m.opt(|m| (m.addr(), m.u64() as u32, m.u64())),
         order_updates: m.orders(m.many()),
         asset_updates: m.assets(m.many()),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -207,7 +207,7 @@ pub(super) fn deed_or_endorsement(m: &mut Maker) -> WalRecord {
             expiry_unix: m.u64(),
             revoked: m.flag(),
         }),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -223,7 +223,7 @@ pub(super) fn gov_or_shield(m: &mut Maker) -> WalRecord {
             strict_allowlist_only: m.flag(),
             allowlist: m.addrs(m.many()),
         }),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -240,7 +240,7 @@ pub(super) fn liquidity_pool(m: &mut Maker) -> WalRecord {
         lp_updates: m.assets(m.many()),
         order_updates: m.orders(m.many()),
         asset_updates: m.assets(m.many()),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -250,13 +250,13 @@ pub(super) fn price_or_free_transfer(m: &mut Maker) -> WalRecord {
         tx_id: m.hash(),
         oracle_report: m.opt(|m| (m.text(3, 20), m.addr(), m.u64(), m.u64())),
         free_slot: m.opt(|m| (m.addr(), m.u64(), m.u8())),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
 
 pub(super) fn held_gift_or_burn(m: &mut Maker) -> WalRecord {
-    WalRecord::UpsertHeldGiftOrBurn {
+    WalRecord::UpsertHeldFundsOrBurn {
         tx_id: m.hash(),
         held_payment: m.opt(|m| StoredHeldPayment {
             claim_id: m.hash(),
@@ -275,10 +275,10 @@ pub(super) fn held_gift_or_burn(m: &mut Maker) -> WalRecord {
             expiry_unix: m.u64(),
             claimants: m.addrs(m.few()),
         }),
-        auto_onboard_pocket: m.opt(Maker::onboard),
+        auto_onboard_account: m.opt(Maker::onboard),
         asset_supply_update: m.opt(|m| (m.hash(), m.u64())),
         asset_updates: m.assets(m.many()),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         total_burned_delta: m.amt(),
     }
 }
@@ -290,7 +290,7 @@ pub(super) fn restricted_key(m: &mut Maker) -> WalRecord {
         poll: m.opt(Maker::poll),
         order_updates: m.orders(m.many()),
         asset_updates: m.assets(m.many()),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -319,7 +319,7 @@ pub(super) fn trade_key(m: &mut Maker) -> WalRecord {
         },
         order_updates: m.orders(m.many()),
         asset_updates: m.assets(m.many()),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -336,7 +336,7 @@ pub(super) fn pq_pool(m: &mut Maker) -> WalRecord {
         roots: m.hashes(m.many()),
         frontier: m.s.bytes(frontier_len),
         new_pool_balance: m.amt(),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -370,12 +370,12 @@ pub(super) fn milestone_pledge(m: &mut Maker) -> WalRecord {
                 })
                 .collect(),
             released_tranches: tranche_count as u8,
-            pledges: m.pockets(backers),
+            pledges: m.accounts(backers),
             vetoes: m.addrs(backers),
-            owed: m.pockets(backers),
+            owed: m.accounts(backers),
             closed_unix: m.u64(),
         },
-        pocket_updates: m.pockets(backers),
+        account_updates: m.accounts(backers),
         fee_burned: m.amt(),
     }
 }

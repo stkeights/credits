@@ -53,11 +53,11 @@ use xcr_types::{Address, Hash32};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SignatureScheme {
-    /// `Spending Pocket` key: Schnorr over edwards25519 (Curve25519) with SHA-256 challenges.
+    /// `Spending Account` key: Schnorr over edwards25519 (Curve25519) with SHA-256 challenges.
     ///
     /// Formerly named `PasskeyP256`. It never used NIST P-256, so it cannot be held in a
     /// FaceID / TouchID secure enclave (those only support P-256). Not quantum-safe.
-    PocketSchnorr25519 = 1,
+    AccountSchnorr25519 = 1,
     /// Node & validator identity: Schnorr over edwards25519 with SHA-256 challenges.
     ///
     /// This is *not* RFC 8032 EdDSA and is not interoperable with standard Ed25519 libraries.
@@ -89,7 +89,7 @@ pub enum SignatureScheme {
 impl SignatureScheme {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
-            1 => Some(Self::PocketSchnorr25519),
+            1 => Some(Self::AccountSchnorr25519),
             2 => Some(Self::Ed25519),
             3 => Some(Self::WotsPlusMerkle),
             4 => Some(Self::HybridSchnorr25519MlDsa65),
@@ -102,6 +102,13 @@ impl SignatureScheme {
     /// hybrid keys.
     pub const fn is_quantum_safe_account(self) -> bool {
         matches!(self, Self::HybridSchnorr25519MlDsa65 | Self::HybridMultisig)
+    }
+
+    /// `true` iff this scheme is post-quantum safe for stateless account ownership
+    /// (`HybridSchnorr25519MlDsa65` or `HybridMultisig`), rejecting classical-only schemes.
+    #[inline]
+    pub const fn is_pq_safe(self) -> bool {
+        self.is_quantum_safe_account()
     }
 }
 
@@ -204,6 +211,11 @@ pub struct PublicKey {
 }
 
 impl PublicKey {
+    #[inline]
+    pub const fn scheme(&self) -> SignatureScheme {
+        self.scheme
+    }
+
     pub fn to_address(&self) -> Address {
         let tag = [self.scheme as u8];
         let digest = domain_hash("XCR.ACCOUNT.ADDR.V1", &[&tag, self.merkle_root.as_bytes()]);
@@ -309,7 +321,7 @@ impl PublicKey {
 }
 
 /// Multi-tier signature supporting compact **65-byte Curve25519 Schnorr** for sub-1.2KB MTU fast
-/// payments/votes (`PocketSchnorr25519`, `Ed25519`) and **2,469-byte hash-based WOTS+/Merkle**
+/// payments/votes (`AccountSchnorr25519`, `Ed25519`) and **2,469-byte hash-based WOTS+/Merkle**
 /// ([`WOTS_SIGNATURE_BYTES`]) for `Savings Vault` guardians (`WotsPlusMerkle`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signature {
@@ -537,7 +549,7 @@ impl Keypair {
                     },
                 }
             }
-            SignatureScheme::PocketSchnorr25519 | SignatureScheme::Ed25519 => {
+            SignatureScheme::AccountSchnorr25519 | SignatureScheme::Ed25519 => {
                 let secret =
                     Scalar::hash_from_parts("XCR.FAST_SIG.SK.V2", &[&[scheme as u8], &master_seed]);
                 let pk_bytes = EdwardsPoint::mul_basepoint_ct(&secret).to_bytes();

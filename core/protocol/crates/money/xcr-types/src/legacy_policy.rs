@@ -104,13 +104,13 @@ impl fmt::Display for LegacyPolicyError {
 /// strictly ignore unfinalized policies until distribution completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyAllocation {
-    /// One-time stealth destination address (recommended) or direct Pocket / multisig `Address`.
+    /// One-time stealth destination address (recommended) or direct Account / multisig `Address`.
     pub destination: Address,
     /// Exact share in basis points (`1..=10,000`, summing to `10,000` across the policy).
     pub share_bps: u16,
-    /// X25519 ephemeral public key (`[0; 32]` when targeting a direct non-stealth Pocket).
+    /// X25519 ephemeral public key (`[0; 32]` when targeting a direct non-stealth Account).
     pub ephemeral_pub: [u8; 32],
-    /// 1-byte stealth view tag (`0` when targeting a direct non-stealth Pocket).
+    /// 1-byte stealth view tag (`0` when targeting a direct non-stealth Account).
     pub view_tag: u8,
     /// Optional 1,088-byte ML-KEM-768 ciphertext wrapping both stealth shared secret and note key.
     pub kem_ciphertext: Vec<u8>,
@@ -118,7 +118,7 @@ pub struct LegacyAllocation {
     pub sealed_note: [u8; LEGACY_NOTE_SEALED_BYTES],
 }
 
-/// On-chain Heartbeat Legacy Split configuration attached to an owner's `Pocket` / `Vault`.
+/// On-chain Heartbeat Legacy Split configuration attached to an owner's `Account` / `Vault`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacySplitPolicy {
     pub owner: Address,

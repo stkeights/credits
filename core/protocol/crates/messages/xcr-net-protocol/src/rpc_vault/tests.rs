@@ -120,7 +120,7 @@ fn vault_legacy_cookie_and_genesis_header_rpcs_roundtrip_exact() {
             salt: [12; 16],
             sig: vec![13; 65],
         }),
-        NodeRpcRequest::HeartbeatPing(HeartbeatPingWire {
+        NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
             tx_id: Hash32([14; 32]),
             owner,
             owner_pubkey: pk,

@@ -4,14 +4,14 @@
 //! It does not hash the record table. Those bytes are already pinned.
 
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState, VaultState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::wal_codec::{decode_var_count, is_known_wal_tag, is_retired_wal_tag};
 use crate::{
     DailyLimitExceeded, FreeTransferOffSealDay, LedgerState, MAX_NULLIFIERS_PER_RECORD, SealClock,
     TAG_KEEP_STEALTH_REMAINDER, TAG_RECORD_SPENT_NULLIFIERS, TAG_RELEASE_HANDLE,
-    TAG_RETIRED_SHIELDED_POOL, TAG_UPSERT_POCKET, WalRecord, pocket_leaf_hash, smt_leaf_hash,
+    TAG_RETIRED_SHIELDED_POOL, TAG_UPSERT_ACCOUNT, WalRecord, account_leaf_hash, smt_leaf_hash,
     utxo_leaf_hash,
 };
 
@@ -60,7 +60,7 @@ fn tag_decisions() -> Result<(), String> {
     )?;
     check(
         "a pocket tag is not known",
-        is_known_wal_tag(TAG_UPSERT_POCKET) && !is_retired_wal_tag(TAG_UPSERT_POCKET),
+        is_known_wal_tag(TAG_UPSERT_ACCOUNT) && !is_retired_wal_tag(TAG_UPSERT_ACCOUNT),
     )?;
     check(
         "a retired pool tag is still known, or is not retired",
@@ -113,31 +113,31 @@ fn record_decisions() -> Result<(), String> {
     check(
         "decoded a known tag with no body",
         WalRecord::from_tagged_bytes(&[TAG_KEEP_STEALTH_REMAINDER]).is_none()
-            && WalRecord::decode(TAG_UPSERT_POCKET, &[1, 2, 3]).is_none(),
+            && WalRecord::decode(TAG_UPSERT_ACCOUNT, &[1, 2, 3]).is_none(),
     )?;
 
     let name_ok = WalRecord::ReleaseHandle {
         tx_id: Hash32::ZERO,
         name: "abc".to_owned(),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     };
     let short_name = WalRecord::ReleaseHandle {
         tx_id: Hash32::ZERO,
         name: "ab".to_owned(),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     };
     let at_name = WalRecord::ReleaseHandle {
         tx_id: Hash32::ZERO,
         name: "a".repeat(24),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     };
     let past_name = WalRecord::ReleaseHandle {
         tx_id: Hash32::ZERO,
         name: "a".repeat(25),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     };
     let name_bytes = name_ok.to_tagged_bytes();
@@ -164,11 +164,11 @@ fn record_decisions() -> Result<(), String> {
             && name_bytes[33] == 3
             && name_bytes[45] == 0,
     )?;
-    let mut pockets = name_bytes.clone();
-    pockets[45] = 1;
+    let mut accounts = name_bytes.clone();
+    accounts[45] = 1;
     check(
         "accepted a handle release whose pocket count claims a pocket that is not there",
-        WalRecord::from_tagged_bytes(&pockets).is_none(),
+        WalRecord::from_tagged_bytes(&accounts).is_none(),
     )?;
     let mut long_count = name_bytes.clone();
     long_count[45] = 0xff;
@@ -311,14 +311,14 @@ fn sample_round_trip() -> Result<(), String> {
 
 fn leaf_decisions() -> Result<(), String> {
     let address = Address::from_bytes([0x11; 32]);
-    let pocket = PocketState::new(Amount::from_bits(1), Amount::from_bits(2));
-    let once = pocket_leaf_hash(&address, &pocket);
-    let twice = pocket_leaf_hash(&address, &pocket);
+    let account = AccountState::new(Amount::from_bits(1), Amount::from_bits(2));
+    let once = account_leaf_hash(&address, &account);
+    let twice = account_leaf_hash(&address, &account);
     check("a pocket leaf changed between two calls", once == twice)?;
-    let shifted = PocketState::new(Amount::from_bits(2), Amount::from_bits(2));
+    let shifted = AccountState::new(Amount::from_bits(2), Amount::from_bits(2));
     check(
         "a pocket leaf ignored the balance",
-        pocket_leaf_hash(&address, &shifted) != once,
+        account_leaf_hash(&address, &shifted) != once,
     )?;
 
     let record = remainder(1);
@@ -362,13 +362,13 @@ fn leaf_decisions() -> Result<(), String> {
     Ok(())
 }
 
-fn pocket(address: Address, balance: u64, limit: u64, spent: u64) -> WalRecord {
-    let mut state = PocketState::new(Amount::from_bits(balance), Amount::from_bits(limit));
+fn account(address: Address, balance: u64, limit: u64, spent: u64) -> WalRecord {
+    let mut state = AccountState::new(Amount::from_bits(balance), Amount::from_bits(limit));
     state.daily_spent = Amount::from_bits(spent);
-    WalRecord::UpsertPocket {
+    WalRecord::UpsertAccount {
         address,
         public_key: PublicKey {
-            scheme: SignatureScheme::PocketSchnorr25519,
+            scheme: SignatureScheme::AccountSchnorr25519,
             merkle_root: Hash32::ZERO,
         },
         state,
@@ -378,9 +378,9 @@ fn pocket(address: Address, balance: u64, limit: u64, spent: u64) -> WalRecord {
 fn debit(address: Address, new_balance: u64) -> WalRecord {
     WalRecord::SettleCheck {
         check_id: Hash32::from_bytes([new_balance as u8; 32]),
-        pocket_updates: vec![(address, Amount::from_bits(new_balance))],
+        account_updates: vec![(address, Amount::from_bits(new_balance))],
         fee_burned: Amount::ZERO,
-        auto_onboard_pocket: None,
+        auto_onboard_account: None,
     }
 }
 
@@ -388,8 +388,8 @@ fn spend_decisions() -> Result<(), String> {
     let owner = Address::from_bytes([0x22; 32]);
     let other = Address::from_bytes([0x33; 32]);
     let mut ledger = LedgerState::new();
-    ledger.apply_in_memory(pocket(owner, 100, 10, 0), false);
-    ledger.apply_in_memory(pocket(other, 100, 10, 0), false);
+    ledger.apply_in_memory(account(owner, 100, 10, 0), false);
+    ledger.apply_in_memory(account(other, 100, 10, 0), false);
 
     check(
         "refused a debit of the whole remaining limit",
@@ -412,7 +412,7 @@ fn spend_decisions() -> Result<(), String> {
     )?;
 
     let mut spent = LedgerState::new();
-    spent.apply_in_memory(pocket(owner, 100, 10, 10), false);
+    spent.apply_in_memory(account(owner, 100, 10, 10), false);
     check(
         "let a pocket that has used its limit spend another bit",
         spent.refuse_over_daily_limit(&debit(owner, 99)).is_err(),
@@ -432,7 +432,7 @@ fn spend_decisions() -> Result<(), String> {
         tx_id: None,
         owner,
         vault: VaultState::new(Amount::ZERO, 0, 0, Hash32::ZERO),
-        pocket_updates: vec![(address, Amount::ZERO)],
+        account_updates: vec![(address, Amount::ZERO)],
         fee_burned: Amount::ZERO,
     };
     check(
@@ -452,7 +452,7 @@ fn spend_decisions() -> Result<(), String> {
         tx_id: Hash32::ZERO,
         oracle_report: None,
         free_slot: Some((owner, day, 0)),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     };
     ledger.seal_clock = None;

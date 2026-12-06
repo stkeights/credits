@@ -252,10 +252,11 @@ impl SealCertificate {
         if *state_root == Hash32::from_bytes([0u8; 32]) {
             return false;
         }
+        let mut seen = BTreeSet::new();
         let weight: u128 = self
             .precommits
             .iter()
-            .filter(|p| p.state_root == *state_root)
+            .filter(|p| p.state_root == *state_root && seen.insert(p.validator))
             .filter_map(|p| committee.get_member(&p.validator))
             .map(|m| u128::from(m.weight))
             .sum();

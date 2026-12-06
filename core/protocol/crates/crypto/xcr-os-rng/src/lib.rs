@@ -51,6 +51,9 @@
 //! compiler fence, plus [`bind_dual_stack_udp`] so `xcr-net-link` can clear `IPV6_V6ONLY`
 //! without pulling third-party socket crates into the workspace.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use core::sync::atomic::{Ordering, compiler_fence};
 use std::io;
 
@@ -62,6 +65,7 @@ pub use release_probe::release_probe;
 
 /// Overwrites every byte of `buf` with zero using volatile writes, then a `SeqCst` compiler
 /// fence, so the wipe cannot be optimised away or moved after the memory is freed or reused.
+#[allow(unsafe_code)]
 pub fn wipe_bytes(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         // SAFETY: `byte` comes from a `&mut [u8]`, so it is non-null, aligned, initialised and
@@ -74,6 +78,7 @@ pub fn wipe_bytes(buf: &mut [u8]) {
 /// [`wipe_bytes`] for a slice of any plain value type (words of a hash state, polynomial
 /// coefficients, memory blocks): each element is overwritten with `T::default()` (zero for the
 /// integer types) by a volatile write, then a `SeqCst` compiler fence.
+#[allow(unsafe_code)]
 pub fn wipe_slice<T: Copy + Default>(buf: &mut [T]) {
     for item in buf.iter_mut() {
         // SAFETY: `item` comes from a `&mut [T]`, so it is non-null, aligned, initialised and
@@ -108,6 +113,7 @@ pub fn random_32() -> io::Result<[u8; 32]> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod imp {
     use std::io;
 
@@ -205,6 +211,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod wipe_tests {
     use super::*;
 

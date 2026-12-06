@@ -34,7 +34,7 @@
 
 //! **A co-pilot for cancellable sends.**
 //!
-//! The owner of a Pocket may register one other key as their *co-pilot*: someone they trust
+//! The owner of an Account may register one other key as their *co-pilot*: someone they trust
 //! (a relative, a second device) who may cancel the owner's cancellable sends while their
 //! cancel window is open. That is all a co-pilot can do. A cancelled send goes back to the
 //! sender, never anywhere else, so a co-pilot can stop a payment but can never direct money.
@@ -53,7 +53,7 @@
 //! 3. **A co-pilot's signature is good for nothing else.** It signs
 //!    `XCR.CANCELLABLE_SEND.COPILOT_CANCEL.V2` over the send, its sender and the co-pilot's own
 //!    address. No other operation accepts a signature over that domain, and every other
-//!    operation on the owner's Pocket needs the owner's own key.
+//!    operation on the owner's Account needs the owner's own key.
 //!
 //! What a co-pilot *can* do against the owner's wishes is cancel sends the owner meant. The
 //! owner then pays without a cancel window, which no co-pilot can touch, and removes them.
@@ -176,7 +176,7 @@ pub fn sign_copilot_register(
     fee: Amount,
     salt: [u8; 16],
 ) -> Result<SignedCopilotRegistration, CopilotRegisterError> {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let owner = kp.address();
     check_copilot_key(&owner, &change)?;
     let tx_id = copilot_register_digest(chain, &owner, &change, effective_from_unix, fee, &salt);
@@ -217,7 +217,7 @@ impl SignedCopilotRegistration {
                 self.fee,
                 &self.salt,
             )
-            && crate::keys::verify_pocket_sig_in(
+            && crate::keys::verify_address_sig_in(
                 keys,
                 &self.owner_pubkey,
                 &self.owner,
@@ -349,7 +349,7 @@ pub fn sign_copilot_cancel(
     send_id: &Hash32,
     sender: &Address,
 ) -> (PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(copilot_seed);
+    let mut kp = crate::keys::account_keypair(copilot_seed);
     let cancel_id = copilot_cancel_digest(chain, send_id, sender, &kp.address());
     let sig = crate::keys::sign_self_contained(&mut kp, cancel_id.as_bytes());
     (kp.public_key(), cancel_id, sig)
@@ -378,7 +378,7 @@ pub struct CopilotCancelSend<'a> {
 /// An accepted co-pilot cancel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopilotCancel {
-    /// The only Pocket the send's amount may be paid back to: the sender's.
+    /// The only Account the send's amount may be paid back to: the sender's.
     pub refund_to: Address,
     /// The id to record the cancel under.
     pub cancel_id: Hash32,
@@ -496,11 +496,11 @@ mod tests {
     const T: u64 = 1_900_000_000;
 
     fn owner() -> Address {
-        crate::keys::pocket_keypair(&OWNER_SEED).address()
+        crate::keys::account_keypair(&OWNER_SEED).address()
     }
 
     fn key(seed: &[u8; 32]) -> PublicKey {
-        crate::keys::pocket_keypair(seed).public_key()
+        crate::keys::account_keypair(seed).public_key()
     }
 
     fn register(
@@ -646,7 +646,7 @@ mod tests {
         );
         // A Schnorr-only key with the same root.
         let weak = PublicKey {
-            scheme: SignatureScheme::PocketSchnorr25519,
+            scheme: SignatureScheme::AccountSchnorr25519,
             merkle_root: a.merkle_root,
         };
         assert_eq!(
@@ -764,8 +764,8 @@ mod tests {
             t.tx_id = copilot_register_digest(&crate::TEST_CHAIN, &o, &change, T, fee, &[1; 16]);
             assert!(!t.verify(&crate::TEST_CHAIN));
         }
-        // The co-pilot cannot register itself on the owner's Pocket.
-        let mut kp = crate::keys::pocket_keypair(&A_SEED);
+        // The co-pilot cannot register itself on the owner's Account.
+        let mut kp = crate::keys::account_keypair(&A_SEED);
         let mut forged = s.clone();
         forged.sig = crate::keys::sign_self_contained(&mut kp, base.as_bytes());
         assert!(!forged.verify(&crate::TEST_CHAIN));
@@ -975,7 +975,7 @@ mod tests {
 
         // A key with the same root under another scheme is not the co-pilot.
         let twin = PublicKey {
-            scheme: SignatureScheme::PocketSchnorr25519,
+            scheme: SignatureScheme::AccountSchnorr25519,
             merkle_root: a.merkle_root,
         };
         assert_eq!(
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(parse_copilot_key_code(&code.replace("xcrcopilot1_", "xcrcopilot2_")).is_none());
         // A Schnorr-only key is refused.
         let weak = PublicKey {
-            scheme: SignatureScheme::PocketSchnorr25519,
+            scheme: SignatureScheme::AccountSchnorr25519,
             merkle_root: a.merkle_root,
         };
         assert!(parse_copilot_key_code(&copilot_key_code(&weak)).is_none());

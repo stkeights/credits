@@ -38,10 +38,10 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::cancel_copilot::{CopilotChange, sign_copilot_register};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::{Change, Ctx, Outcome};
 
@@ -50,12 +50,12 @@ const OWNER: [u8; 32] = [0xA1; 32];
 
 fn with_owner() -> LedgerState {
     let mut state = LedgerState::new();
-    let kp = pocket_keypair(&OWNER);
+    let kp = account_keypair(&OWNER);
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(50).unwrap(),
                 Amount::from_credits(50).unwrap(),
             ),
@@ -65,16 +65,16 @@ fn with_owner() -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
 fn set_copilot(chain: &ChainDomain, seed: [u8; 32], fee: Amount, salt: u8) -> NodeRpcRequest {
-    let change = CopilotChange::Set(pocket_keypair(&seed).public_key());
+    let change = CopilotChange::Set(account_keypair(&seed).public_key());
     let s = sign_copilot_register(chain, &OWNER, change, 0, fee, [salt; 16]).unwrap();
     NodeRpcRequest::RegisterCopilot {
         tx_id: s.tx_id,
@@ -128,7 +128,7 @@ fn a_registration_takes_its_fee_and_a_replacement_waits() {
         assert_eq!(change.fees, vec![split]);
         let [
             WalRecord::UpsertCopilot {
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 ..
             },
@@ -138,7 +138,7 @@ fn a_registration_takes_its_fee_and_a_replacement_waits() {
         };
         assert_eq!(*fee_burned, split.burned);
         assert_eq!(
-            pocket_updates[0].1,
+            account_updates[0].1,
             Amount::from_credits(50).unwrap().checked_sub(fee).unwrap()
         );
         let message = receipt_message(change);

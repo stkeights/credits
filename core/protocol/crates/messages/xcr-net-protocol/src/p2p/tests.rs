@@ -125,7 +125,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             shares: shares.clone(),
             ops: vec![Hash32([3u8; 32]), Hash32([4u8; 32])],
             reserves: SealReserves {
-                pockets: vec![
+                account_nonce_pins: vec![
                     (Address::from_bytes([1u8; 32]), 7),
                     (Address::from_bytes([2u8; 32]), 0),
                 ],
@@ -192,7 +192,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             .map(|i| xcr_crypto::domain_hash("test.op", &[&i.to_le_bytes()]))
             .collect(),
         reserves: SealReserves {
-            pockets: (0..MAX_SEAL_RESERVED_POCKETS as u32)
+            account_nonce_pins: (0..MAX_SEAL_RESERVED_ACCOUNTS as u32)
                 .map(|i| (Address::from_bytes(order_key(i)), u64::from(i)))
                 .collect(),
             stealth: (0..MAX_SEAL_RESERVED_STEALTH as u32)
@@ -211,7 +211,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
     assert!(biggest.encode().len() <= crate::MAX_FRAGMENTED_PACKET_BYTES);
     assert_eq!(P2pMessage::decode(&biggest.encode()), Some(biggest));
     // Reserves name an address once and in address order, so they have one encoding.
-    for pockets in [
+    for accounts in [
         vec![
             (Address::from_bytes([2u8; 32]), 0),
             (Address::from_bytes([1u8; 32]), 0),
@@ -223,7 +223,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
     ] {
         let mut bytes = Vec::new();
         SealReserves {
-            pockets,
+            account_nonce_pins: accounts,
             stealth: Vec::new(),
             pool: None,
         }
@@ -328,8 +328,8 @@ fn hello_round_trips_and_ignores_fields_a_later_release_appends() {
 fn reward_bound_shares_round_trip_under_their_own_work_tags() {
     let seed = Hash32::from_bytes([0x3c; 32]);
     let cfg = xcr_ponc::PoncVmConfig::devnet_profile();
-    let miner = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x31; 32]);
-    let wallet = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x32; 32]);
+    let miner = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x31; 32]);
+    let wallet = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x32; 32]);
     let cpu = |reward| {
         ComputeShare::mine_cpu_share(
             EpochId(2),
@@ -408,11 +408,11 @@ fn sync_pages_respect_the_budget_and_reassemble_exactly() {
     for i in 0u32..3_000 {
         let mut seed = [0u8; 32];
         seed[..4].copy_from_slice(&i.to_le_bytes());
-        let kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, seed);
-        items.push(SyncItem::Pocket {
+        let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, seed);
+        items.push(SyncItem::Account {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(25).unwrap(),
                 Amount::from_credits(50).unwrap(),
             ),
@@ -461,18 +461,18 @@ fn sync_pages_respect_the_budget_and_reassemble_exactly() {
 /// A page holding items from a newer release: known items still decode, an unknown optional
 /// item is kept as `Unrecognized` (the node skips it), an unknown critical one is flagged so
 /// the node can stop and ask for an upgrade, and a corrupt known item still fails the page.
-/// A Pocket's spare commitment travels in catch-up sync: one byte while unset, 33 when
+/// An Account's spare commitment travels in catch-up sync: one byte while unset, 33 when
 /// set, and a set slot of all zeros (a second way to say "unset") is refused.
 #[test]
-fn a_pocket_sync_item_carries_its_spare_commitment() {
-    let kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x51; 32]);
-    let mut state = PocketState::new(
+fn an_account_sync_item_carries_its_spare_commitment() {
+    let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x51; 32]);
+    let mut state = AccountState::new(
         Amount::from_credits(25).unwrap(),
         Amount::from_credits(50).unwrap(),
     );
-    let frame = |state: &PocketState| {
+    let frame = |state: &AccountState| {
         let mut out = Vec::new();
-        SyncItem::Pocket {
+        SyncItem::Account {
             address: kp.address(),
             public_key: kp.public_key(),
             state: state.clone(),
@@ -486,7 +486,7 @@ fn a_pocket_sync_item_carries_its_spare_commitment() {
     assert_eq!(set.len(), unset.len() + 32);
     for (bytes, want) in [(&unset, Hash32::ZERO), (&set, state.aux_commitment)] {
         let mut pos = 0;
-        let Some(SyncItem::Pocket { state: got, .. }) = SyncItem::decode_framed(bytes, &mut pos)
+        let Some(SyncItem::Account { state: got, .. }) = SyncItem::decode_framed(bytes, &mut pos)
         else {
             panic!("a Pocket item must decode");
         };
@@ -732,7 +732,7 @@ fn forged_length_headers_on_tiny_packets_never_overallocate_or_panic() {
 #[test]
 fn a_pool_spend_list_is_named_by_the_reserves_without_changing_older_seals() {
     let plain = SealReserves {
-        pockets: vec![(Address::from_bytes([1u8; 32]), 7)],
+        account_nonce_pins: vec![(Address::from_bytes([1u8; 32]), 7)],
         stealth: Vec::new(),
         pool: None,
     };
@@ -783,4 +783,41 @@ fn a_pool_spend_list_is_named_by_the_reserves_without_changing_older_seals() {
         .encode_into(&mut bad);
         assert_eq!(SealReserves::decode_from(&bad, &mut 0), None);
     }
+}
+
+#[test]
+fn gossip_share_rejects_non_canonical_w_tag_2_state_12() {
+    let phone = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x52; 32]);
+    let share = ComputeShare {
+        id: Hash32::from_bytes([9; 32]),
+        epoch: EpochId(7),
+        author: phone.address(),
+        parents: Vec::new(),
+        work: WorkProof::RecursiveZkState {
+            verified_tx_count: 10,
+            zk_nonce: 0,
+            state_root: Hash32::from_bytes([4; 32]),
+            proof_digest: Hash32::from_bytes([5; 32]),
+        },
+        verified_weight: 31_000,
+        signal_bits: 0,
+        reward: None,
+    };
+    let msg = P2pMessage::GossipShare {
+        share,
+        author_pubkey: phone.public_key(),
+        reward_pubkey: phone.public_key(),
+    };
+    let canonical = msg.encode();
+    assert_eq!(P2pMessage::decode(&canonical), Some(msg));
+
+    // Craft legacy non-canonical w_tag = 2 (omitting the 8-byte zk_nonce):
+    // Header: 1 (msg tag) + 32 (id) + 8 (epoch) + 32 (author) + 4 (p_count=0) + 8 (weight) + 4 (signal) = offset 89.
+    assert_eq!(canonical[89], 4);
+    let mut non_canonical = Vec::new();
+    non_canonical.extend_from_slice(&canonical[..89]);
+    non_canonical.push(2); // w_tag = 2
+    non_canonical.extend_from_slice(&canonical[90..94]); // verified_tx_count
+    non_canonical.extend_from_slice(&canonical[102..]); // skip 8-byte zk_nonce, keep roots + pubkeys
+    assert_eq!(P2pMessage::decode(&non_canonical), None);
 }

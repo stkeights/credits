@@ -83,10 +83,10 @@ fn keys_are_deterministic_and_the_address_commits_to_the_bundle() {
     assert_eq!(a1.address(), pk.to_address());
 
     // Same seed, different scheme: unrelated keys and addresses.
-    let pocket = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [7; 32]);
-    assert_ne!(pocket.address(), a1.address());
+    let account = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [7; 32]);
+    assert_ne!(account.address(), a1.address());
     assert_ne!(
-        pocket.public_key().merkle_root.as_bytes(),
+        account.public_key().merkle_root.as_bytes(),
         bundle.schnorr_public_key()
     );
 
@@ -96,9 +96,9 @@ fn keys_are_deterministic_and_the_address_commits_to_the_bundle() {
     assert_eq!(HybridKeyBundle::from_bytes(&encoded).as_ref(), Some(bundle));
 
     // Non-hybrid keys expose no bundle and refuse to publish one.
-    let mut pocket = pocket;
-    assert!(pocket.hybrid_key_bundle().is_none());
-    assert!(pocket.sign_publishing_key_bundle(b"x").is_none());
+    let mut account = account;
+    assert!(account.hybrid_key_bundle().is_none());
+    assert!(account.sign_publishing_key_bundle(b"x").is_none());
 }
 
 #[test]
@@ -211,9 +211,9 @@ fn signatures_are_bound_to_the_right_bundle_and_key() {
     assert!(!alice_pk.verify(msg, &lying));
     assert!(!alice_pk.verify_with_key_bundle(msg, &lying, &alice_bundle));
 
-    // A Pocket key with the same commitment bytes but another scheme never accepts it.
+    // An Account key with the same commitment bytes but another scheme never accepts it.
     let mut fake = alice_pk;
-    fake.scheme = SignatureScheme::PocketSchnorr25519;
+    fake.scheme = SignatureScheme::AccountSchnorr25519;
     let published = alice.sign_publishing_key_bundle(msg).unwrap();
     assert!(!fake.verify(msg, &published));
     assert!(!fake.verify_with_key_bundle(msg, &published, &alice_bundle));
@@ -354,14 +354,14 @@ fn verify_account_spend_applies_the_d4_rule() {
     );
 
     // Non-hybrid accounts are unaffected.
-    let mut pocket = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [22; 32]);
-    let pocket_sig = pocket.sign(msg);
+    let mut account = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [22; 32]);
+    let account_sig = account.sign(msg);
     assert_eq!(
-        verify_account_spend(&pocket.public_key(), msg, &pocket_sig, None),
+        verify_account_spend(&account.public_key(), msg, &account_sig, None),
         Ok(None)
     );
     assert_eq!(
-        verify_account_spend(&pocket.public_key(), msg, &bare, None),
+        verify_account_spend(&account.public_key(), msg, &bare, None),
         Err(SpendSignatureError::Invalid)
     );
 }

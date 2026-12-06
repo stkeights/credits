@@ -32,16 +32,16 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Milestone pledge settlement as a pure function: two pledges that pay one Pocket at the same
+//! Milestone pledge settlement as a pure function: two pledges that pay one Account at the same
 //! seal credit it twice, each record building on the one before, and a pledge whose
-//! beneficiary has no Pocket waits.
+//! beneficiary has no Account waits.
 
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::milestone_pledges::Tranche;
 use xcr_state::{
     LedgerState, MILESTONE_COMPLETED, MILESTONE_FUNDED, StoredMilestonePledge, WalRecord,
 };
-use xcr_types::{Address, Amount, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32};
 
 const NOW: u64 = 1_800_000_000;
 
@@ -70,19 +70,19 @@ fn funded(id: u8, beneficiary: Address, backer: Address, pot: Amount) -> WalReco
             owed: Vec::new(),
             closed_unix: 0,
         },
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     }
 }
 
-fn state_with(pockets: &[Address], pledges: Vec<WalRecord>) -> LedgerState {
+fn state_with(accounts: &[Address], pledges: Vec<WalRecord>) -> LedgerState {
     let mut state = LedgerState::new();
-    for (i, addr) in pockets.iter().enumerate() {
+    for (i, addr) in accounts.iter().enumerate() {
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: *addr,
-                public_key: pocket_keypair(&[i as u8 + 1; 32]).public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                public_key: account_keypair(&[i as u8 + 1; 32]).public_key(),
+                state: AccountState::new(xcr(50), xcr(50)),
             },
             true,
         );
@@ -95,9 +95,9 @@ fn state_with(pockets: &[Address], pledges: Vec<WalRecord>) -> LedgerState {
 
 /// Two funded pledges with one beneficiary: the second record's credit includes the first's.
 #[test]
-fn two_pledges_paying_one_pocket_credit_it_twice() {
-    let ben = pocket_keypair(&[1; 32]).address();
-    let backer = pocket_keypair(&[2; 32]).address();
+fn two_pledges_paying_one_account_credit_it_twice() {
+    let ben = account_keypair(&[1; 32]).address();
+    let backer = account_keypair(&[2; 32]).address();
     let mut state = state_with(
         &[ben, backer],
         vec![
@@ -111,12 +111,12 @@ fn two_pledges_paying_one_pocket_credit_it_twice() {
         .map(|r| match r {
             WalRecord::UpsertMilestonePledge {
                 pledge,
-                pocket_updates,
+                account_updates,
                 ..
             } => {
                 assert_eq!(pledge.status, MILESTONE_COMPLETED);
                 assert_eq!(pledge.closed_unix, NOW);
-                pocket_updates.clone()
+                account_updates.clone()
             }
             other => panic!("{other:?}"),
         })
@@ -125,16 +125,16 @@ fn two_pledges_paying_one_pocket_credit_it_twice() {
     for record in records {
         state.apply_in_memory(record, true);
     }
-    assert_eq!(state.pockets[&ben].state.balance, xcr(57));
+    assert_eq!(state.accounts[&ben].state.balance, xcr(57));
     // Nothing is left to pay.
     assert!(crate::milestone_pledges::settle(&state, NOW + 1).is_empty());
 }
 
-/// A beneficiary with no Pocket is not paid; the pledge writes nothing and waits.
+/// A beneficiary with no Account is not paid; the pledge writes nothing and waits.
 #[test]
-fn a_beneficiary_without_a_pocket_waits() {
-    let ben = pocket_keypair(&[1; 32]).address();
-    let backer = pocket_keypair(&[2; 32]).address();
+fn a_beneficiary_without_an_account_waits() {
+    let ben = account_keypair(&[1; 32]).address();
+    let backer = account_keypair(&[2; 32]).address();
     let state = state_with(&[backer], vec![funded(7, ben, backer, xcr(3))]);
     assert!(crate::milestone_pledges::settle(&state, NOW).is_empty());
 }

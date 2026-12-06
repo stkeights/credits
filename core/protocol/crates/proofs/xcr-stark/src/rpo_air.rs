@@ -45,7 +45,7 @@
 //! permutations the digest is carried into the left half of the rate, the right half is free
 //! (the secret sibling) and the capacity is reset to zero. The final digest is public.
 
-use crate::air::{Air, Boundary};
+use crate::air::{Air, BoundaryConstraint};
 use crate::field::{FieldElement, Fp};
 use crate::rpo::{self, ALPHA, CAPACITY_START, Digest, NUM_ROUNDS, STATE_WIDTH, apply_mds};
 
@@ -141,16 +141,16 @@ impl Air for RpoChainAir {
             out[j] = flag * round[j] + (E::ONE - flag) * between;
         }
     }
-    fn boundaries(&self) -> Vec<Boundary> {
-        let mut b: Vec<Boundary> = (CAPACITY_START..STATE_WIDTH)
-            .map(|column| Boundary {
+    fn boundaries(&self) -> Vec<BoundaryConstraint> {
+        let mut b: Vec<BoundaryConstraint> = (CAPACITY_START..STATE_WIDTH)
+            .map(|column| BoundaryConstraint {
                 column,
                 row: 0,
                 value: Fp::ZERO,
             })
             .collect();
         let last = self.trace_rows() - 1;
-        b.extend((0..4).map(|column| Boundary {
+        b.extend((0..4).map(|column| BoundaryConstraint {
             column,
             row: last,
             value: self.digest[column],

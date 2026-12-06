@@ -35,7 +35,7 @@
 //! UpsertOfflineAllowance.
 
 use xcr_crypto::PublicKey;
-use xcr_types::{Address, Amount, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::offline_allowances::StoredOfflineAllowance;
@@ -45,16 +45,16 @@ impl LedgerState {
         &mut self,
         tx_id: Hash32,
         allowance: StoredOfflineAllowance,
-        auto_onboard_pocket: Option<(Address, PublicKey, PocketState)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
         self.apply_offline_allowance(
             tx_id,
             allowance,
-            auto_onboard_pocket,
-            pocket_updates,
+            auto_onboard_account,
+            account_updates,
             fee_burned,
             update_acc,
         );

@@ -38,7 +38,7 @@ use crate::field::{FieldElement, Fp};
 
 /// A column must equal `value` at `row`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Boundary {
+pub struct BoundaryConstraint {
     pub column: usize,
     pub row: usize,
     pub value: Fp,
@@ -70,8 +70,17 @@ pub trait Air: Sync {
     fn evaluate<E: FieldElement>(&self, current: &[E], next: &[E], periodic: &[E], out: &mut [E]);
 
     /// Values the trace must take at given rows (each `row < trace_rows`).
-    fn boundaries(&self) -> Vec<Boundary>;
+    fn boundaries(&self) -> Vec<BoundaryConstraint>;
 
     /// Encoding of the public statement, bound into the Fiat-Shamir transcript.
     fn public_inputs(&self) -> Vec<u8>;
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `BoundaryConstraint` (docs/NAMING_MIGRATION.md)"
+)]
+pub type Boundary = BoundaryConstraint;
+// xcr-rename: keep-end

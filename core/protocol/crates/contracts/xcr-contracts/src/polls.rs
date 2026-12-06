@@ -109,11 +109,11 @@ pub fn sign_poll_create(
         return Err("poll title must be 1..=48 bytes");
     }
     check_poll_parameter(k, param_value)?;
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let proposer = kp.address();
     let prop_id = poll_create_digest(chain, &proposer, t, k, param_value, deadline_unix, &salt);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, prop_id.as_bytes());
-    Ok((proposer, kp.public_key(), prop_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, prop_id.as_bytes());
+    Ok((proposer, kp.public_key(), prop_id, signature_bytes))
 }
 
 pub fn poll_delegate_digest(
@@ -135,11 +135,11 @@ pub fn sign_poll_delegate(
     delegate: &Address,
     seq_salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let delegator = kp.address();
     let tx_id = poll_delegate_digest(chain, &delegator, delegate, &seq_salt);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    (delegator, kp.public_key(), tx_id, sig65)
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    (delegator, kp.public_key(), tx_id, signature_bytes)
 }
 
 /// `choice`: `1 = Yes`, `0 = No`, `2 = Abstain`.
@@ -165,24 +165,29 @@ pub fn sign_poll_vote(
     if choice > 2 {
         return Err("vote choice must be 0 (No), 1 (Yes), or 2 (Abstain)");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let voter = kp.address();
     let vote_id = poll_vote_digest(chain, poll_id, &voter, choice);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, vote_id.as_bytes());
-    Ok((voter, kp.public_key(), vote_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, vote_id.as_bytes());
+    Ok((voter, kp.public_key(), vote_id, signature_bytes))
 }
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `actor` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_gov_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
-pub fn verify_gov_sig(pubkey: &PublicKey, actor: &Address, digest: &Hash32, sig65: &[u8]) -> bool {
+pub fn verify_gov_sig(
+    pubkey: &PublicKey,
+    actor: &Address,
+    digest: &Hash32,
+    signature_bytes: &[u8],
+) -> bool {
     verify_gov_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         actor,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -193,9 +198,9 @@ pub fn verify_gov_sig_in(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, signature_bytes)
 }
 #[cfg(test)]
 mod tests {

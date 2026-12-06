@@ -54,9 +54,9 @@ use xcr_contracts::vault::verify_owner_sig_in;
 use xcr_crypto::domain_hash;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_net_protocol::rpc_legacy::{
-    FinalizedLegacyEntryWire, HeartbeatPingWire, LegacyCancelClaimWire, LegacyOwnerStatusWire,
-    LegacySetPolicyWire, LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE,
-    MAX_FINALIZED_LEGACY_PAGE_BYTES,
+    FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
+    LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, MAX_FINALIZED_LEGACY_PAGE_BYTES,
+    ProofOfLifeWire,
 };
 use xcr_state::{LedgerState, StoredLegacyState, WalRecord};
 use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32};
@@ -85,7 +85,7 @@ pub fn execute_at_epoch(
             Outcome::Answer(vault::state_info(owner, state, ctx.now_unix))
         }
         NodeRpcRequest::SetLegacySplitPolicy(s) => set_policy(chain, s, state, ctx, epoch),
-        NodeRpcRequest::HeartbeatPing(p) => heartbeat(chain, p, state, epoch),
+        NodeRpcRequest::ProofOfLife(p) => heartbeat(chain, p, state, epoch),
         NodeRpcRequest::CancelLegacyClaim(c) => cancel_claim(chain, c, state, ctx, epoch),
         NodeRpcRequest::GetFinalizedLegacies { start_index } => {
             Outcome::Answer(finalized_legacies(*start_index, state))
@@ -225,7 +225,7 @@ pub fn set_policy(
         Some(pol)
     };
 
-    let Some(pocket_bal) = state.pockets.get(&s.owner).map(|p| p.state.balance) else {
+    let Some(account_bal) = state.accounts.get(&s.owner).map(|p| p.state.balance) else {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -234,7 +234,7 @@ pub fn set_policy(
             "owner Pocket not found".to_owned(),
         ));
     };
-    let Some(new_pocket_bal) = pocket_bal.checked_sub(s.fee) else {
+    let Some(new_account_bal) = account_bal.checked_sub(s.fee) else {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -244,12 +244,12 @@ pub fn set_policy(
         ));
     };
 
-    let fs = charge_split(ctx.supply_floor_bps, s.fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, s.fee);
     records.push(WalRecord::UpsertPriceOrFreeTransfer {
         tx_id: s.tx_id,
         oracle_report: None,
         free_slot: None,
-        pocket_updates: vec![(s.owner, new_pocket_bal)],
+        account_updates: vec![(s.owner, new_account_bal)],
         fee_burned: fs.burned,
     });
     let count = next_policy.as_ref().map_or(0, |p| p.allocations.len());
@@ -269,11 +269,11 @@ pub fn set_policy(
     Change::receipt(records, Some(fs), s.tx_id, Amount::ZERO, msg)
 }
 
-/// Runs a `NodeRpcRequest::HeartbeatPing` in the seal of `epoch`: the owner checks in, which
+/// Runs a `NodeRpcRequest::ProofOfLife` in the seal of `epoch`: the owner checks in, which
 /// ends any claim's grace countdown.
 pub fn heartbeat(
     chain: &ChainDomain,
-    p: &HeartbeatPingWire,
+    p: &ProofOfLifeWire,
     state: &LedgerState,
     epoch: EpochId,
 ) -> Outcome {
@@ -465,11 +465,31 @@ pub fn cancel_claim(
             "Legacy Split has already finalized".to_owned(),
         ));
     }
+    let wots_nullifier = match crate::vault::check_wots_guardian_nullifier(
+        state,
+        &c.owner,
+        c.is_guardian_wots,
+        &c.sig,
+        ctx.now_unix,
+    ) {
+        Ok(n) => n,
+        Err(reason) => {
+            return Outcome::Answer(receipt(
+                state,
+                false,
+                c.tx_id,
+                Amount::ZERO,
+                reason.to_owned(),
+            ));
+        }
+    };
     st.last_active_epoch = epoch.0.max(st.last_active_epoch);
     st.claim_started_epoch = None;
-    records.push(WalRecord::RecordSpentNullifiers {
-        nullifiers: vec![c.tx_id],
-    });
+    let mut nullifiers = vec![c.tx_id];
+    if let Some(n) = wots_nullifier {
+        nullifiers.push(n);
+    }
+    records.push(WalRecord::RecordSpentNullifiers { nullifiers });
     records.push(WalRecord::UpsertLegacyState {
         owner: c.owner,
         state: st,

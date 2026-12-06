@@ -60,7 +60,7 @@ pub struct LimitOrder {
     pub immediate_or_cancel: bool,
     pub fee: Amount,
     pub salt: [u8; 16],
-    pub sig65: Vec<u8>,
+    pub signature_bytes: Vec<u8>,
 }
 
 impl LimitOrder {
@@ -116,7 +116,7 @@ impl LimitOrder {
         if Self::checked_quote_bits(asset_units, price_bits_per_unit).is_none() {
             return Err("order quote overflows u64 XCR bits");
         }
-        let mut kp = crate::keys::pocket_keypair(master_seed);
+        let mut kp = crate::keys::account_keypair(master_seed);
         let maker = kp.address();
         let maker_pubkey = kp.public_key();
         let order_id = Self::compute_id(
@@ -130,7 +130,7 @@ impl LimitOrder {
             fee,
             &salt,
         );
-        let sig65 = crate::keys::sign_self_contained(&mut kp, order_id.as_bytes());
+        let signature_bytes = crate::keys::sign_self_contained(&mut kp, order_id.as_bytes());
         Ok(Self {
             order_id,
             maker,
@@ -142,7 +142,7 @@ impl LimitOrder {
             immediate_or_cancel,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         })
     }
 
@@ -179,7 +179,7 @@ impl LimitOrder {
         if expected != self.order_id {
             return false;
         }
-        let Some(sig) = Signature::from_bytes(&self.sig65) else {
+        let Some(sig) = Signature::from_bytes(&self.signature_bytes) else {
             return false;
         };
         self.maker_pubkey.verify(self.order_id.as_bytes(), &sig)
@@ -199,11 +199,11 @@ pub fn sign_order_cancel(
     master_seed: &[u8; 32],
     order_id: &Hash32,
 ) -> (Address, PublicKey, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let maker = kp.address();
     let digest = order_cancel_digest(chain, &maker, order_id);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
-    (maker, kp.public_key(), sig65)
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
+    (maker, kp.public_key(), signature_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,7 +254,7 @@ pub fn sign_converting_payment(
     if max_in_units == 0 || min_out_amount_or_units == 0 {
         return Err("max_in_units and min_out_amount_or_units must be > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let payer = kp.address();
     let tx_id = converting_payment_digest(
         chain,
@@ -267,8 +267,8 @@ pub fn sign_converting_payment(
         fee,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((payer, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((payer, kp.public_key(), tx_id, signature_bytes))
 }
 
 /// Digest for a token transfer whose network fee is paid in the token (no XCR needed).
@@ -308,7 +308,7 @@ pub fn sign_token_fee_transfer(
     if units == 0 || fee_token_units == 0 || units.checked_add(fee_token_units).is_none() {
         return Err("units and fee_token_units must be > 0 without overflow");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let xfer_id = token_fee_transfer_digest(
         chain,
@@ -319,8 +319,8 @@ pub fn sign_token_fee_transfer(
         fee_token_units,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, xfer_id.as_bytes());
-    Ok((sender, kp.public_key(), xfer_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, xfer_id.as_bytes());
+    Ok((sender, kp.public_key(), xfer_id, signature_bytes))
 }
 
 #[cfg(test)]

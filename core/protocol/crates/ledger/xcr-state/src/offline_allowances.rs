@@ -43,11 +43,11 @@
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, Pubkey, SampleMode, Sampler, U32, U64};
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_types::{Address, Amount, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::wal_fields::{AtMost, Counted16};
-use crate::{LedgerState, StoredPocket, WalRecord};
+use crate::{LedgerState, StoredAccount, WalRecord};
 
 pub const TAG_UPSERT_OFFLINE_ALLOWANCE: u8 = 36;
 
@@ -240,13 +240,13 @@ impl LedgerState {
         &mut self,
         tx_id: Hash32,
         allowance: StoredOfflineAllowance,
-        auto_onboard_pocket: Option<(Address, PublicKey, PocketState)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
-        if let Some((addr, public_key, state)) = auto_onboard_pocket {
-            self.upsert_pocket_mem(addr, StoredPocket { public_key, state }, update_acc);
+        if let Some((addr, public_key, state)) = auto_onboard_account {
+            self.upsert_account_mem(addr, StoredAccount { public_key, state }, update_acc);
         }
         let id = allowance.allowance_id;
         let new_locked = allowance.locked().bits() as u128;
@@ -259,7 +259,7 @@ impl LedgerState {
             let old_leaf = old.as_ref().and_then(StoredOfflineAllowance::leaf_hash);
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
         }
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
         self.finalized_txs.insert(tx_id);
     }
@@ -293,8 +293,8 @@ impl LedgerState {
             out.push(WalRecord::UpsertOfflineAllowance {
                 tx_id: anchor_tx,
                 allowance: a.clone(),
-                auto_onboard_pocket: None,
-                pocket_updates: Vec::new(),
+                auto_onboard_account: None,
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             });
         }

@@ -40,31 +40,80 @@
 use std::collections::BTreeMap;
 
 use xcr_contracts::order_book::LimitOrder;
-use xcr_state::{LedgerState, StoredOrder};
+use xcr_state::{ArchiveRecord, ArchivedAccountStub, LedgerState, StoredOrder, WalRecord};
 use xcr_types::{Address, Amount, Hash32};
 
 /// Transactional staging buffer ensuring bundle, order-book and fee-in-token operations
 /// either succeed 100% with exact delta conservation or revert with zero partial state.
 pub(crate) struct StagedLedger<'a> {
     pub(crate) base: &'a LedgerState,
-    pub(crate) pockets: BTreeMap<Address, Amount>,
+    pub(crate) accounts: BTreeMap<Address, Amount>,
+    pub(crate) archived_stubs: BTreeMap<Address, ArchivedAccountStub>,
     pub(crate) assets: BTreeMap<(Address, Hash32), u64>,
     pub(crate) orders: BTreeMap<Hash32, StoredOrder>,
     pub(crate) next_seq: u64,
 }
 
-/// The order, token-balance and Pocket updates a staged operation writes.
+/// The order, token-balance and Account updates a staged operation writes.
 pub(crate) type StagedDeltas = (
     Vec<StoredOrder>,
     Vec<(Address, Hash32, u64)>,
     Vec<(Address, Amount)>,
 );
 
+/// Credits `amt` to `addr`'s live Account in `accounts`, or to its cold-archived stub in
+/// `archived_stubs` when no live Account exists (`STATE-17`).
+pub(crate) fn credit_account_or_archived(
+    state: &LedgerState,
+    accounts: &mut BTreeMap<Address, Amount>,
+    archived_stubs: &mut BTreeMap<Address, ArchivedAccountStub>,
+    addr: &Address,
+    amt: Amount,
+) -> Result<(), &'static str> {
+    if amt.is_zero() {
+        return Ok(());
+    }
+    if let Some(cur) = accounts
+        .get(addr)
+        .copied()
+        .or_else(|| state.accounts.get(addr).map(|p| p.state.balance))
+    {
+        let next = cur.checked_add(amt).ok_or("XCR balance overflow")?;
+        accounts.insert(*addr, next);
+        return Ok(());
+    }
+    if let Some(mut stub) = archived_stubs
+        .get(addr)
+        .copied()
+        .or_else(|| state.archived_stubs.get(addr).copied())
+    {
+        stub.archived_bits = stub
+            .archived_bits
+            .checked_add(amt.bits())
+            .ok_or("XCR balance overflow")?;
+        archived_stubs.insert(*addr, stub);
+        return Ok(());
+    }
+    Err("recipient Pocket not found")
+}
+
+pub(crate) fn archive_stub_record(
+    archived_stubs: BTreeMap<Address, ArchivedAccountStub>,
+) -> Option<WalRecord> {
+    (!archived_stubs.is_empty()).then(|| {
+        WalRecord::Archive(ArchiveRecord::Snapshot {
+            roots: Vec::new(),
+            stubs: archived_stubs.into_iter().collect(),
+        })
+    })
+}
+
 impl<'a> StagedLedger<'a> {
     pub(crate) fn new(base: &'a LedgerState) -> Self {
         Self {
             base,
-            pockets: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            archived_stubs: BTreeMap::new(),
             assets: BTreeMap::new(),
             orders: BTreeMap::new(),
             next_seq: base.max_order_seq + 1,
@@ -85,33 +134,33 @@ impl<'a> StagedLedger<'a> {
         self.orders.get_mut(oid)
     }
 
-    pub(crate) fn pocket_exists(&self, addr: &Address) -> bool {
-        self.base.pockets.contains_key(addr)
+    pub(crate) fn account_exists(&self, addr: &Address) -> bool {
+        self.base.accounts.contains_key(addr)
     }
 
-    pub(crate) fn pocket_bal(&self, addr: &Address) -> Option<Amount> {
-        if let Some(&b) = self.pockets.get(addr) {
+    pub(crate) fn account_bal(&self, addr: &Address) -> Option<Amount> {
+        if let Some(&b) = self.accounts.get(addr) {
             Some(b)
         } else {
-            self.base.pockets.get(addr).map(|p| p.state.balance)
+            self.base.accounts.get(addr).map(|p| p.state.balance)
         }
     }
 
     pub(crate) fn debit_xcr(&mut self, addr: &Address, amt: Amount) -> Result<(), &'static str> {
-        let cur = self.pocket_bal(addr).ok_or("Pocket not found")?;
+        let cur = self.account_bal(addr).ok_or("Pocket not found")?;
         let new_bal = cur.checked_sub(amt).ok_or("insufficient XCR balance")?;
-        self.pockets.insert(*addr, new_bal);
+        self.accounts.insert(*addr, new_bal);
         Ok(())
     }
 
     pub(crate) fn credit_xcr(&mut self, addr: &Address, amt: Amount) -> Result<(), &'static str> {
-        if amt.is_zero() {
-            return Ok(());
-        }
-        let cur = self.pocket_bal(addr).ok_or("recipient Pocket not found")?;
-        let new_bal = cur.checked_add(amt).ok_or("XCR balance overflow")?;
-        self.pockets.insert(*addr, new_bal);
-        Ok(())
+        credit_account_or_archived(
+            self.base,
+            &mut self.accounts,
+            &mut self.archived_stubs,
+            addr,
+            amt,
+        )
     }
 
     pub(crate) fn asset_bal(&self, owner: &Address, aid: &Hash32) -> u64 {
@@ -199,6 +248,9 @@ impl<'a> StagedLedger<'a> {
             ord.escrowed_xcr = new_esc;
             if ord.remaining_units == 0 {
                 ord.closed = true;
+                let bond_refund = ord.escrowed_xcr;
+                ord.escrowed_xcr = Amount::ZERO;
+                self.credit_xcr(&bid_maker, bond_refund)?;
             }
             self.credit_asset(&bid_maker, asset_id, fill);
             rem_units -= fill;
@@ -261,10 +313,16 @@ impl<'a> StagedLedger<'a> {
                 LimitOrder::checked_quote_bits(fill, price).ok_or("order quote overflow")?;
             let ask_maker = ord.maker;
             ord.remaining_units -= fill;
+            let mut ask_payout = Amount::from_bits(cost_bits);
             if ord.remaining_units == 0 {
                 ord.closed = true;
+                let bond_refund = ord.escrowed_xcr;
+                ord.escrowed_xcr = Amount::ZERO;
+                ask_payout = ask_payout
+                    .checked_add(bond_refund)
+                    .ok_or("XCR proceeds overflow")?;
             }
-            self.credit_xcr(&ask_maker, Amount::from_bits(cost_bits))?;
+            self.credit_xcr(&ask_maker, ask_payout)?;
             rem_units -= fill;
             rem_budget_bits -= cost_bits;
             total_bought += fill;
@@ -273,14 +331,57 @@ impl<'a> StagedLedger<'a> {
         Ok((total_bought, total_spent_bits))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn into_deltas(self) -> StagedDeltas {
+        self.into_deltas_with_archive().0
+    }
+
+    pub(crate) fn into_deltas_with_archive(self) -> (StagedDeltas, Option<WalRecord>) {
         let order_updates = self.orders.into_values().collect();
         let asset_updates = self
             .assets
             .into_iter()
             .map(|((o, a), u)| (o, a, u))
             .collect();
-        let pocket_updates = self.pockets.into_iter().collect();
-        (order_updates, asset_updates, pocket_updates)
+        let account_updates = self.accounts.into_iter().collect();
+        let archive_rec = archive_stub_record(self.archived_stubs);
+        ((order_updates, asset_updates, account_updates), archive_rec)
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `credit_account_or_archived` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub(crate) fn credit_pocket_or_archived(
+    state: &LedgerState,
+    accounts: &mut BTreeMap<Address, Amount>,
+    archived_stubs: &mut BTreeMap<Address, ArchivedAccountStub>,
+    addr: &Address,
+    amt: Amount,
+) -> Result<(), &'static str> {
+    credit_account_or_archived(state, accounts, archived_stubs, addr, amt)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+impl<'a> StagedLedger<'a> {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_exists` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub(crate) fn pocket_exists(&self, addr: &Address) -> bool {
+        Self::account_exists(self, addr)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_bal` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub(crate) fn pocket_bal(&self, addr: &Address) -> Option<Amount> {
+        Self::account_bal(self, addr)
+    }
+}
+// xcr-rename: keep-end

@@ -40,8 +40,8 @@ use xcr_types::{Address, Amount, EpochId, FeeSplit, Hash32};
 
 use crate::difficulty::digest_difficulty_q8;
 use crate::share::{
-    ComputeShare, DIFFICULTY_Q8_ONE_BIT, MAX_CPU_SHARES_PER_WORKER, MIN_ZK_ZERO_BITS, ShareError,
-    WorkProof, compute_share_id, share_worker,
+    ComputeShare, DIFFICULTY_Q8_ONE_BIT, MAX_CPU_SHARES_PER_WORKER, MAX_SHARE_PARENTS,
+    MIN_ZK_ZERO_BITS, ShareError, WorkProof, compute_share_id, share_worker,
 };
 use crate::vm::{PoncVmConfig, execute_ponc_vm};
 use crate::weights::{
@@ -202,8 +202,18 @@ impl EpochShareDag {
     }
 
     fn validate_parents(&self, parents: &[Hash32]) -> Result<(), ShareError> {
+        if parents.len() > MAX_SHARE_PARENTS {
+            return Err(ShareError::TooManyParents {
+                count: parents.len(),
+                max_allowed: MAX_SHARE_PARENTS,
+            });
+        }
+        let mut seen = BTreeSet::new();
         for parent in parents {
-            if !self.id_index.contains_key(parent) && !self.retired_ids.contains(parent) {
+            if !seen.insert(*parent) {
+                return Err(ShareError::DuplicateParent(*parent));
+            }
+            if !self.id_index.contains_key(parent) {
                 return Err(ShareError::UnknownParent(*parent));
             }
         }
@@ -388,7 +398,39 @@ impl EpochShareDag {
         }
     }
 
+    /// Returns `true` iff `self.shares[idx]` is a childless leaf (referenced by zero shares in
+    /// `self.shares` and not listed in `new_share.parents`) and may therefore be safely evicted
+    /// without cascade-orphaning any descendant share (`CONS-01`).
+    fn share_is_evictable_by(&self, idx: usize, new_share: &ComputeShare) -> bool {
+        let old_id = &self.shares[idx].id;
+        if new_share.parents.contains(old_id) {
+            return false;
+        }
+        if self.id_index.get(old_id).is_some_and(|&(_, refs)| refs > 0) {
+            return false;
+        }
+        !self.shares.iter().any(|s| s.parents.contains(old_id))
+    }
+
+    /// Counts `(cpu_shares, zk_shares)` currently credited toward `beneficiary` (`reward` Account if
+    /// bound, else `author`) so Sybil `author` keys paying the same `reward` Account cannot multiply
+    /// share slots (`CONS-10`).
+    fn beneficiary_share_counts(&self, beneficiary: &Address) -> (usize, usize) {
+        let (mut cpu, mut zk) = (0usize, 0usize);
+        for s in &self.shares {
+            if s.reward.unwrap_or(s.author) == *beneficiary {
+                match s.work {
+                    WorkProof::CpuVm { .. } => cpu += 1,
+                    WorkProof::RecursiveZkState { .. } => zk += 1,
+                    WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => {}
+                }
+            }
+        }
+        (cpu, zk)
+    }
+
     fn replace_share_at(&mut self, replace_idx: usize, new_share: ComputeShare) {
+        debug_assert!(self.share_is_evictable_by(replace_idx, &new_share));
         let author = new_share.author;
         let new_id = new_share.id;
         let nonce_key = Self::work_nonce_key(&new_share);
@@ -467,8 +509,8 @@ impl EpochShareDag {
     }
 
     /// Validates `share` and retains up to `MAX_CPU_SHARES_PER_WORKER` highest-weight `CpuVm`
-    /// shares per `author`, upgrading the weakest active
-    /// slot even if child shares reference it (retaining the old ID in `retired_ids`).
+    /// shares per `author` (and per effective `reward` beneficiary), upgrading the weakest
+    /// childless leaf slot while never evicting any share referenced as a parent (`CONS-01`).
     /// Returns `Ok(true)` if the Share-DAG was newly inserted or upgraded with higher compute weight.
     pub fn upsert_best_cpu_share(&mut self, share: ComputeShare) -> Result<bool, ShareError> {
         if share.epoch != self.epoch {
@@ -490,25 +532,41 @@ impl EpochShareDag {
             return Ok(false);
         }
 
+        let beneficiary = share.reward.unwrap_or(share.author);
         let replace_idx = if let Some(worker) = self.worker_index.get(&share.author) {
             let slots = &worker.cpu_indices;
             if slots.len() < MAX_CPU_SHARES_PER_WORKER {
+                if self.beneficiary_share_counts(&beneficiary).0 >= MAX_CPU_SHARES_PER_WORKER {
+                    return Ok(false);
+                }
                 self.submit_share(share)?;
                 return Ok(true);
             }
             let Some(rep_idx) = slots
                 .iter()
                 .copied()
+                .filter(|&idx| self.share_is_evictable_by(idx, &share))
                 .min_by_key(|&idx| self.shares[idx].verified_weight)
             else {
                 return Ok(false);
             };
             rep_idx
         } else {
+            if self.beneficiary_share_counts(&beneficiary).0 >= MAX_CPU_SHARES_PER_WORKER {
+                return Ok(false);
+            }
             self.submit_share(share)?;
             return Ok(true);
         };
 
+        let old_beneficiary = self.shares[replace_idx]
+            .reward
+            .unwrap_or(self.shares[replace_idx].author);
+        if beneficiary != old_beneficiary
+            && self.beneficiary_share_counts(&beneficiary).0 >= MAX_CPU_SHARES_PER_WORKER
+        {
+            return Ok(false);
+        }
         if share.verified_weight <= self.shares[replace_idx].verified_weight {
             return Ok(false);
         }
@@ -520,8 +578,8 @@ impl EpochShareDag {
         Ok(true)
     }
 
-    /// Retains at most 1 highest-weight `RecursiveZkState` share per `author` in the current epoch,
-    /// upgrading in-place whenever GPU proving produces a deeper state-folding proof or covers more txs.
+    /// Retains at most 1 highest-weight `RecursiveZkState` share per `author` (and per effective
+    /// `reward` beneficiary) in the current epoch, upgrading in-place only when childless (`CONS-01`).
     pub fn upsert_best_zk_share(&mut self, share: ComputeShare) -> Result<bool, ShareError> {
         if share.epoch != self.epoch {
             return Err(ShareError::WrongEpoch {
@@ -544,14 +602,25 @@ impl EpochShareDag {
         {
             return Ok(false);
         }
+        let beneficiary = share.reward.unwrap_or(share.author);
         let existing_idx = self
             .worker_index
             .get(&share.author)
             .and_then(|w| w.zk_indices.first().copied());
         let Some(idx) = existing_idx else {
+            if self.beneficiary_share_counts(&beneficiary).1 >= 1 {
+                return Ok(false);
+            }
             self.submit_share(share)?;
             return Ok(true);
         };
+        if !self.share_is_evictable_by(idx, &share) {
+            return Ok(false);
+        }
+        let old_beneficiary = self.shares[idx].reward.unwrap_or(self.shares[idx].author);
+        if beneficiary != old_beneficiary && self.beneficiary_share_counts(&beneficiary).1 >= 1 {
+            return Ok(false);
+        }
         if share.verified_weight <= self.shares[idx].verified_weight {
             return Ok(false);
         }
@@ -610,12 +679,12 @@ impl EpochShareDag {
         self.settle_split(FeeSplit::settle_unburned(unburned_fees), endurance_drip)
     }
 
-    /// Settles an epoch on a network whose seals take the burn (`supply_floor_bps`): the fees
+    /// Settles an epoch on a network whose seals take the burn (`legacy_supply_floor_bps`): the fees
     /// were charged whole ([`FeeSplit::charged_for_seal`]), and the seal splits them
-    /// `70 / 15 / 15` with [`FeeSplit::compute_with_supply_guard`], so while
+    /// `70 / 15 / 15` with [`FeeSplit::compute_with_legacy_supply_floor`], so while
     /// `circulating_supply` is below `supply_floor` the `15%` burn goes to the
     /// `SecurityEndurancePool` instead. Workers' `70%` is the same either way.
-    pub fn settle_epoch_with_supply_guard(
+    pub fn settle_epoch_with_legacy_supply_floor(
         &self,
         fees: Amount,
         circulating_supply: Amount,
@@ -623,9 +692,19 @@ impl EpochShareDag {
         endurance_drip: Amount,
     ) -> EpochSettlement {
         self.settle_split(
-            FeeSplit::compute_with_supply_guard(fees, circulating_supply, supply_floor),
+            FeeSplit::compute_with_legacy_supply_floor(fees, circulating_supply, supply_floor),
             endurance_drip,
         )
+    }
+
+    /// Settles an epoch with a pre-computed [`FeeSplit`] (such as
+    /// [`FeeSplit::compute_with_supply_line`]) and `endurance_drip`.
+    pub fn settle_epoch_with_split(
+        &self,
+        split: FeeSplit,
+        endurance_drip: Amount,
+    ) -> EpochSettlement {
+        self.settle_split(split, endurance_drip)
     }
 
     fn settle_split(&self, split: FeeSplit, endurance_drip: Amount) -> EpochSettlement {
@@ -661,17 +740,42 @@ impl EpochShareDag {
                 None
             };
 
+        let zk_top_bonus_addrs: BTreeSet<Address> = match zk_cap_opt {
+            Some(cap) if cap > 0 => {
+                let sum_scaled: u128 = self
+                    .worker_index
+                    .values()
+                    .map(|entry| ((entry.zk_weight as u128) * cap) / raw_zk_total)
+                    .sum();
+                let rem = cap.saturating_sub(sum_scaled) as usize;
+                if rem == 0 {
+                    BTreeSet::new()
+                } else {
+                    let mut candidates: Vec<(u64, Address)> = self
+                        .worker_index
+                        .iter()
+                        .filter(|(_, entry)| entry.zk_weight > 0)
+                        .map(|(&addr, entry)| (entry.zk_weight, addr))
+                        .collect();
+                    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    candidates.into_iter().take(rem).map(|(_, a)| a).collect()
+                }
+            }
+            _ => BTreeSet::new(),
+        };
+
         let effective_weights: Vec<(Address, u64)> = self
             .worker_index
             .iter()
             .filter_map(|(&addr, entry)| {
                 let eff_zk = match zk_cap_opt {
+                    Some(0) => 0,
                     Some(cap) => {
-                        let scaled = ((entry.zk_weight as u128) * cap) / raw_zk_total;
-                        if entry.zk_weight > 0 && cap > 0 {
-                            (scaled as u64).max(1)
+                        let scaled = (((entry.zk_weight as u128) * cap) / raw_zk_total) as u64;
+                        if zk_top_bonus_addrs.contains(&addr) {
+                            scaled.saturating_add(1)
                         } else {
-                            scaled as u64
+                            scaled
                         }
                     }
                     None => entry.zk_weight,
@@ -728,3 +832,29 @@ impl EpochShareDag {
         }
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+impl EpochShareDag {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `settle_epoch_with_legacy_supply_floor` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn settle_epoch_with_supply_guard(
+        &self,
+        fees: Amount,
+        circulating_supply: Amount,
+        supply_floor: Amount,
+        endurance_drip: Amount,
+    ) -> EpochSettlement {
+        Self::settle_epoch_with_legacy_supply_floor(
+            self,
+            fees,
+            circulating_supply,
+            supply_floor,
+            endurance_drip,
+        )
+    }
+}
+// xcr-rename: keep-end

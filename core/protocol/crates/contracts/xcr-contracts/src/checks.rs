@@ -36,7 +36,7 @@
 //!
 //! Solves hotel check-ins, EV charging, gas pumps, and B2B invoice pre-authorizations without
 //! locking or moving coins upfront:
-//! - Funds remain **100% inside the drawer's `Spending Pocket`** until cashed.
+//! - Funds remain **100% inside the drawer's `Spending Account`** until cashed.
 //! - Authorizes a specific `payee` to claim **any `actual_amount <= max_amount`** once before `expiry_unix`.
 //! - Drawer can revoke an uncashed check in `1-RTT` (`~200 ms`) via [`sign_check_cancel`].
 
@@ -49,7 +49,7 @@ use xcr_codec::hex::{hex_decode, hex_encode};
 /// drawer's signature (65 bytes for Schnorr keys, 5,359 for hybrid keys, which embed their key
 /// bundle so the check verifies offline).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DigitalCheck {
+pub struct DigitalCheque {
     pub check_id: Hash32,
     pub drawer: Address,
     pub drawer_pubkey: PublicKey,
@@ -57,10 +57,10 @@ pub struct DigitalCheck {
     pub max_amount: Amount,
     pub expiry_unix: u64,
     pub salt: [u8; 16],
-    pub drawer_sig65: Vec<u8>,
+    pub drawer_signature_bytes: Vec<u8>,
 }
 
-impl DigitalCheck {
+impl DigitalCheque {
     pub const PREFIX: &'static str = "xcrcheck1_";
     /// Length of the fixed body before the drawer signature.
     pub const BODY_LEN: usize = 32 + 32 + 1 + 32 + 32 + 8 + 8 + 16; // 161 bytes
@@ -91,7 +91,7 @@ impl DigitalCheck {
         )
     }
 
-    /// Issues and signs an "up-to-`max_amount`" `DigitalCheck` without moving funds yet.
+    /// Issues and signs an "up-to-`max_amount`" `DigitalCheque` without moving funds yet.
     pub fn issue(
         chain: &ChainDomain,
         drawer_master_seed: &[u8; 32],
@@ -103,7 +103,7 @@ impl DigitalCheck {
         if max_amount.is_zero() {
             return Err("check max_amount must be > 0");
         }
-        let mut kp = crate::keys::pocket_keypair(drawer_master_seed);
+        let mut kp = crate::keys::account_keypair(drawer_master_seed);
         let drawer = kp.address();
         let drawer_pubkey = kp.public_key();
         let check_id = Self::compute_id(
@@ -115,7 +115,7 @@ impl DigitalCheck {
             expiry_unix,
             &salt,
         );
-        let drawer_sig65 = crate::keys::sign_self_contained(&mut kp, check_id.as_bytes());
+        let drawer_signature_bytes = crate::keys::sign_self_contained(&mut kp, check_id.as_bytes());
         Ok(Self {
             check_id,
             drawer,
@@ -124,7 +124,7 @@ impl DigitalCheck {
             max_amount,
             expiry_unix,
             salt,
-            drawer_sig65,
+            drawer_signature_bytes,
         })
     }
 
@@ -160,7 +160,7 @@ impl DigitalCheck {
         if expected_id != self.check_id {
             return false;
         }
-        let Some(sig) = Signature::from_bytes(&self.drawer_sig65) else {
+        let Some(sig) = Signature::from_bytes(&self.drawer_signature_bytes) else {
             return false;
         };
         self.drawer_pubkey.verify(self.check_id.as_bytes(), &sig)
@@ -176,7 +176,7 @@ impl DigitalCheck {
         raw[129..137].copy_from_slice(&self.max_amount.bits().to_le_bytes());
         raw[137..145].copy_from_slice(&self.expiry_unix.to_le_bytes());
         raw[145..161].copy_from_slice(&self.salt);
-        raw.extend_from_slice(&self.drawer_sig65);
+        raw.extend_from_slice(&self.drawer_signature_bytes);
         raw
     }
 
@@ -204,7 +204,7 @@ impl DigitalCheck {
         let expiry_unix = u64::from_le_bytes(raw[137..145].try_into().ok()?);
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&raw[145..161]);
-        let drawer_sig65 = raw[Self::BODY_LEN..].to_vec();
+        let drawer_signature_bytes = raw[Self::BODY_LEN..].to_vec();
         let chk = Self {
             check_id,
             drawer,
@@ -216,7 +216,7 @@ impl DigitalCheck {
             max_amount,
             expiry_unix,
             salt,
-            drawer_sig65,
+            drawer_signature_bytes,
         };
         chk.verify_in(keys, chain).then_some(chk)
     }
@@ -252,20 +252,20 @@ pub fn check_cancel_digest(chain: &ChainDomain, check_id: &Hash32) -> Hash32 {
 pub fn sign_check_cash(
     chain: &ChainDomain,
     payee_master_seed: &[u8; 32],
-    check: &DigitalCheck,
+    check: &DigitalCheque,
     actual_amount: Amount,
 ) -> Result<(PublicKey, Vec<u8>), &'static str> {
     if actual_amount.is_zero() || actual_amount > check.max_amount {
         return Err("actual_amount must be > 0 and <= check.max_amount");
     }
-    let mut kp = crate::keys::pocket_keypair(payee_master_seed);
+    let mut kp = crate::keys::account_keypair(payee_master_seed);
     if kp.address() != check.payee {
         return Err("wallet Pocket address does not match check payee");
     }
     let digest = check_cash_digest(chain, &check.check_id, actual_amount);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
-    let sig65 = sig_vec;
-    Ok((kp.public_key(), sig65))
+    let signature_bytes = sig_vec;
+    Ok((kp.public_key(), signature_bytes))
 }
 
 /// Signs a 1-RTT `CancelCheck` revocation as `drawer`.
@@ -274,11 +274,11 @@ pub fn sign_check_cancel(
     drawer_master_seed: &[u8; 32],
     check_id: &Hash32,
 ) -> (Address, PublicKey, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(drawer_master_seed);
+    let mut kp = crate::keys::account_keypair(drawer_master_seed);
     let digest = check_cancel_digest(chain, check_id);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
-    let sig65 = sig_vec;
-    (kp.address(), kp.public_key(), sig65)
+    let signature_bytes = sig_vec;
+    (kp.address(), kp.public_key(), signature_bytes)
 }
 
 /// A cheque (plain or metered) neither cashed nor cancelled on chain.
@@ -291,20 +291,47 @@ pub const CHECK_STATUS_CANCELLED: u8 = 2;
 /// The second spent id a cancel records beside the cheque's own id, so the chain tells a
 /// cancelled cheque from a cashed one (both put the cheque's id among the spent ids). It is
 /// not a signing digest and is the same on every network.
-pub fn check_cancelled_marker(check_id: &Hash32) -> Hash32 {
+pub fn cheque_cancelled_marker(check_id: &Hash32) -> Hash32 {
     xcr_crypto::domain_hash("XCR.CHECK.CANCELLED.V1", &[check_id.as_bytes()])
 }
 
 /// What happened to the cheque `check_id`, given which ids are spent on chain.
-pub fn check_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u8 {
+pub fn cheque_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u8 {
     if !is_spent(check_id) {
         CHECK_STATUS_OPEN
-    } else if is_spent(&check_cancelled_marker(check_id)) {
+    } else if is_spent(&cheque_cancelled_marker(check_id)) {
         CHECK_STATUS_CANCELLED
     } else {
         CHECK_STATUS_CASHED
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `DigitalCheque` (docs/NAMING_MIGRATION.md)"
+)]
+pub type DigitalCheck = DigitalCheque;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `cheque_cancelled_marker` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn check_cancelled_marker(check_id: &Hash32) -> Hash32 {
+    cheque_cancelled_marker(check_id)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `cheque_status` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn check_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u8 {
+    cheque_status(is_spent, check_id)
+}
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -314,18 +341,18 @@ mod tests {
     fn digital_check_up_to_max_issue_cash_and_cancel_verify() {
         let alice = [0x12; 32];
         let bob = [0x34; 32];
-        let bob_pocket = crate::keys::pocket_keypair(&bob).address();
+        let bob_account = crate::keys::account_keypair(&bob).address();
 
-        let chk = DigitalCheck::issue(
+        let chk = DigitalCheque::issue(
             &crate::TEST_CHAIN,
             &alice,
-            bob_pocket,
+            bob_account,
             Amount::from_credits(50).unwrap(),
             1_900_000_000,
             [9u8; 16],
         )
         .unwrap();
-        let parsed = DigitalCheck::from_uri(&crate::TEST_CHAIN, &chk.to_uri()).unwrap();
+        let parsed = DigitalCheque::from_uri(&crate::TEST_CHAIN, &chk.to_uri()).unwrap();
         assert_eq!(parsed, chk);
 
         // Bob can cash 42.50 XCR (<= 50.00 XCR max), but NOT 51.00 XCR!
@@ -361,15 +388,15 @@ mod tests {
     #[test]
     fn a_cancel_marker_tells_cancelled_from_cashed() {
         let id = Hash32::from_bytes([3; 32]);
-        let marker = check_cancelled_marker(&id);
+        let marker = cheque_cancelled_marker(&id);
         assert_ne!(marker, id);
-        assert_eq!(check_status(|_| false, &id), CHECK_STATUS_OPEN);
-        assert_eq!(check_status(|h| *h == id, &id), CHECK_STATUS_CASHED);
+        assert_eq!(cheque_status(|_| false, &id), CHECK_STATUS_OPEN);
+        assert_eq!(cheque_status(|h| *h == id, &id), CHECK_STATUS_CASHED);
         assert_eq!(
-            check_status(|h| *h == id || *h == marker, &id),
+            cheque_status(|h| *h == id || *h == marker, &id),
             CHECK_STATUS_CANCELLED
         );
         // A marker alone (never written without the id) does not make a cheque spent.
-        assert_eq!(check_status(|h| *h == marker, &id), CHECK_STATUS_OPEN);
+        assert_eq!(cheque_status(|h| *h == marker, &id), CHECK_STATUS_OPEN);
     }
 }

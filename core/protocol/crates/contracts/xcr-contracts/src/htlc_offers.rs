@@ -87,7 +87,7 @@ pub fn htlc_lock_signing_digest(
     )
 }
 
-/// Signs an `HtlcLock` request with the sender's `Spending Pocket` keypair.
+/// Signs an `HtlcLock` request with the sender's `Spending Account` keypair.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_htlc_lock(
     chain: &ChainDomain,
@@ -99,7 +99,7 @@ pub fn sign_htlc_lock(
     expiry_unix: u64,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let pk = kp.public_key();
     let escrow_id = htlc_lock_signing_digest(
@@ -113,8 +113,8 @@ pub fn sign_htlc_lock(
         &salt,
     );
     let sig_vec = crate::keys::sign_self_contained(&mut kp, escrow_id.as_bytes());
-    let sig65 = sig_vec;
-    (sender, pk, escrow_id, sig65)
+    let signature_bytes = sig_vec;
+    (sender, pk, escrow_id, signature_bytes)
 }
 
 /// Whether `CreditAtomicSwap.sol` (the EVM swap contract in the `xcr-gateway` repository) has
@@ -172,11 +172,26 @@ pub struct AtomicSwapOffer {
     pub hashlock: Hash32,
     pub timelock_secs: u64,
     pub expiry_unix: u64,
-    pub signature_65: Vec<u8>,
+    pub signature_bytes: Vec<u8>,
 }
 
 impl AtomicSwapOffer {
     pub const PREFIX: &'static str = "xcroffer1_";
+    /// Largest canonical wire encoding of a signed [`AtomicSwapOffer`], including a 5,359-byte
+    /// hybrid Schnorr + ML-DSA-65 signature with embedded key bundle (`HYBRID_SIGNATURE_WITH_KEY_BYTES`).
+    pub const MAX_RAW_LEN: usize = 32
+        + 32
+        + 1
+        + 32
+        + 8
+        + 1
+        + 24
+        + 1
+        + 32
+        + 32
+        + 8
+        + 8
+        + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 
     /// Creates and signs a new P2P Atomic Swap intent using `master_seed`.
     #[allow(clippy::too_many_arguments)]
@@ -200,7 +215,7 @@ impl AtomicSwapOffer {
         {
             return Err("invalid swap offer asset or amount");
         }
-        let mut kp = crate::keys::pocket_keypair(master_seed);
+        let mut kp = crate::keys::account_keypair(master_seed);
         let maker_address = kp.address();
         let maker_pubkey = kp.public_key();
         let offer_id = Self::compute_id(
@@ -215,7 +230,7 @@ impl AtomicSwapOffer {
             expiry_unix,
         );
         let sig_vec = crate::keys::sign_self_contained(&mut kp, offer_id.as_bytes());
-        let signature_65 = sig_vec;
+        let signature_bytes = sig_vec;
         Ok(Self {
             offer_id,
             maker_address,
@@ -226,7 +241,7 @@ impl AtomicSwapOffer {
             hashlock,
             timelock_secs,
             expiry_unix,
-            signature_65,
+            signature_bytes,
         })
     }
 
@@ -297,7 +312,7 @@ impl AtomicSwapOffer {
         if expected_id != self.offer_id {
             return false;
         }
-        let Some(sig) = Signature::from_bytes(&self.signature_65) else {
+        let Some(sig) = Signature::from_bytes(&self.signature_bytes) else {
             return false;
         };
         self.maker_pubkey.verify(self.offer_id.as_bytes(), &sig)
@@ -317,7 +332,7 @@ impl AtomicSwapOffer {
         out.extend_from_slice(self.hashlock.as_bytes());
         out.extend_from_slice(&self.timelock_secs.to_le_bytes());
         out.extend_from_slice(&self.expiry_unix.to_le_bytes());
-        out.extend_from_slice(&self.signature_65);
+        out.extend_from_slice(&self.signature_bytes);
         out
     }
 
@@ -367,7 +382,7 @@ impl AtomicSwapOffer {
         let expiry_unix = u64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?);
         pos += 8;
         // Signature: 65 bytes (Schnorr) or 5,359 (hybrid, with embedded key bundle).
-        let signature_65 = raw[pos..].to_vec();
+        let signature_bytes = raw[pos..].to_vec();
         let offer = Self {
             offer_id,
             maker_address,
@@ -381,7 +396,7 @@ impl AtomicSwapOffer {
             hashlock,
             timelock_secs,
             expiry_unix,
-            signature_65,
+            signature_bytes,
         };
         offer.verify_in(keys, chain).then_some(offer)
     }

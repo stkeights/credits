@@ -76,7 +76,7 @@ impl LedgerState {
     /// Delta-conservation check across every transaction (`O(1)`).
     #[inline]
     pub const fn total_live_accounted_bits(&self) -> u128 {
-        self.pockets_total_bits
+        self.accounts_total_bits
             + self.stealth_utxos_total_bits
             + self.locked_contracts_total_bits
             + self.archived_total_bits
@@ -86,14 +86,14 @@ impl LedgerState {
     #[inline]
     pub fn supply_check_report(&self) -> SupplyCheckReport {
         SupplyCheckReport {
-            pockets_total: Amount::from_bits(self.pockets_total_bits.min(u64::MAX as u128) as u64),
+            accounts_total: Amount::from_bits(self.accounts_total_bits.min(u64::MAX as u128) as u64),
             stealth_utxos_total: Amount::from_bits(
                 self.stealth_utxos_total_bits.min(u64::MAX as u128) as u64,
             ),
             locked_contracts_total: Amount::from_bits(
                 self.locked_contracts_total_bits.min(u64::MAX as u128) as u64,
             ),
-            archived_pockets_total: Amount::from_bits(
+            archived_accounts_total: Amount::from_bits(
                 self.archived_total_bits.min(u64::MAX as u128) as u64,
             ),
             circulating_supply: self.circulating_supply,
@@ -107,7 +107,7 @@ impl LedgerState {
     pub fn key_bundle_fits(&self, address: &Address, bundle: &HybridKeyBundle) -> bool {
         !self.key_bundles.contains_key(address)
             && self
-                .pockets
+                .accounts
                 .get(address)
                 .is_some_and(|p| key_bundle_matches(&p.public_key, bundle))
     }

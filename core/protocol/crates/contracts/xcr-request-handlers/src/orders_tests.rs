@@ -33,14 +33,14 @@
 // ============================================================================================== //
 
 //! The order book and token payments as pure functions: one record per operation carrying every
-//! order, token and Pocket update, and how the fee splits under each supply rule.
+//! order, token and Account update, and how the fee splits under each supply rule.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::order_book::{LimitOrder, sign_token_fee_transfer};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, StoredToken, WalRecord};
-use xcr_types::{Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, EpochId, Hash32};
 
 use crate::{Change, Ctx, Outcome, Reply};
 
@@ -49,10 +49,10 @@ const SELLER: [u8; 32] = [1; 32];
 const BUYER: [u8; 32] = [2; 32];
 const ASSET: Hash32 = Hash32::from_bytes([0xAA; 32]);
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -66,12 +66,12 @@ fn price() -> u64 {
 fn market() -> LedgerState {
     let mut state = LedgerState::new();
     for seed in [SELLER, BUYER] {
-        let kp = pocket_keypair(&seed);
+        let kp = account_keypair(&seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -79,7 +79,7 @@ fn market() -> LedgerState {
             true,
         );
     }
-    let seller = pocket_keypair(&SELLER).address();
+    let seller = account_keypair(&SELLER).address();
     state.apply_in_memory(
         WalRecord::UpsertToken {
             tx_id: Hash32::from_bytes([0xAB; 32]),
@@ -91,7 +91,7 @@ fn market() -> LedgerState {
                 decimals: 0,
             }),
             balance_updates: vec![(seller, ASSET, 1_000)],
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         },
         true,
@@ -124,7 +124,7 @@ fn order(seed: &[u8; 32], is_sell: bool, units: u64, fee: Amount, salt: u8) -> N
         immediate_or_cancel: o.immediate_or_cancel,
         fee: o.fee,
         salt: o.salt,
-        sig65: o.sig65,
+        signature_bytes: o.signature_bytes,
     }
 }
 
@@ -158,8 +158,8 @@ fn apply(state: &mut LedgerState, change: Change) {
 #[test]
 fn orders_match_in_one_record_and_split_their_fee() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let seller = pocket_keypair(&SELLER).address();
-    let buyer = pocket_keypair(&BUYER).address();
+    let seller = account_keypair(&SELLER).address();
+    let buyer = account_keypair(&BUYER).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
         let fee = ctx.min_fee;
@@ -189,11 +189,11 @@ fn orders_match_in_one_record_and_split_their_fee() {
         let cost = Amount::from_bits(40 * price());
         assert_eq!(state.asset_balances[&(buyer, ASSET)], 40);
         assert_eq!(
-            state.pockets[&buyer].state.balance,
+            state.accounts[&buyer].state.balance,
             fifty.checked_sub(fee).unwrap().checked_sub(cost).unwrap()
         );
         assert_eq!(
-            state.pockets[&seller].state.balance,
+            state.accounts[&seller].state.balance,
             fifty.checked_sub(fee).unwrap().checked_add(cost).unwrap()
         );
         let NodeRpcRequest::PlaceOrder { order_id, .. } = ask else {
@@ -218,7 +218,7 @@ fn orders_match_in_one_record_and_split_their_fee() {
 #[test]
 fn token_fee_transfer_charges_the_minimum_fee() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let buyer = pocket_keypair(&BUYER).address();
+    let buyer = account_keypair(&BUYER).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
         let mut state = market();
@@ -226,7 +226,7 @@ fn token_fee_transfer_charges_the_minimum_fee() {
         let change = write(crate::execute(&chain, &bid, &state, &ctx));
         apply(&mut state, change);
 
-        let (sender, sender_pubkey, xfer_id, sig65) =
+        let (sender, sender_pubkey, xfer_id, signature_bytes) =
             sign_token_fee_transfer(&chain, &SELLER, &ASSET, &buyer, 5, 1, [4; 16]).unwrap();
         let req = NodeRpcRequest::TokenFeeTransfer {
             xfer_id,
@@ -237,7 +237,7 @@ fn token_fee_transfer_charges_the_minimum_fee() {
             units: 5,
             fee_token_units: 1,
             salt: [4; 16],
-            sig65,
+            signature_bytes,
         };
         let change = write(crate::execute(&chain, &req, &state, &ctx));
         assert_eq!(change.fees, vec![crate::charge_split(floor, ctx.min_fee)]);

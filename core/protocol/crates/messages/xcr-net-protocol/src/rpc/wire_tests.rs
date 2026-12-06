@@ -42,7 +42,7 @@
 //! file ran both side by side on the same samples and on about 470,000 corrupted inputs and
 //! required identical results; `tests/vectors/rpc_wire.txt` was written by the old encoders.
 //!
-//! The offline allowance, guardian key, Family Pocket, vault, legacy split, cookie, genesis
+//! The offline allowance, guardian key, Family Account, vault, legacy split, cookie, genesis
 //! header and node-update messages (request tags 120-123, 130-134, 175 and 180-192; response
 //! tags 75, 76, 80, 105, 106 and 110-113) stayed hand-written for longer. They became table
 //! lines the same way: with both codecs side by side, the same bytes and an exact size for
@@ -128,7 +128,7 @@ fn special_requests() -> Vec<NodeRpcRequest> {
         fast_pay(Some(Hash32::from_bytes([9; 32])), 65_535, 65_535),
         wrap(NodeRpcRequest::GetStatus),
         wrap(NodeRpcRequest::ShutdownDaemon),
-        wrap(NodeRpcRequest::GetPocket {
+        wrap(NodeRpcRequest::GetAccount {
             address: Address::from_bytes([2; 32]),
         }),
     ]

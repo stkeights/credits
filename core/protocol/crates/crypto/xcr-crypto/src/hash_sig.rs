@@ -32,12 +32,12 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Post-Lattice Pure-Hash Stateless Signature Escape Hatch (`ForsStateless`) & Decoupled Key Rotation**
+//! **Post-Lattice Pure-Hash Stateless Signature Escape Hatch (`ForsFewTime`) & Decoupled Key Rotation**
 //! (`docs/LONG_TERM_SUSTAINABILITY.md` #4).
 //!
 //! Provides two century-scale cryptographic survival primitives built strictly from `SHA-256` and
 //! `SHAKE256` (zero elliptic curves, zero lattices, zero mutable leaf counters):
-//! 1. **[`ForsStatelessKeypair`] (`FORS-SHA256-32x8`):** `K = 32` independent height-8 (`256`-leaf)
+//! 1. **[`ForsFewTimeKeypair`] (`FORS-SHA256-32x8`):** `K = 32` independent height-8 (`256`-leaf)
 //!    Merkle preimage trees (`8,192` leaves hashed under a per-key `pub_seed`). Signing hashes
 //!    `(pk_root || pub_seed || message)` via `SHAKE256` into 32 leaf indices (`0..256`), revealing
 //!    one 32-byte preimage + 8 Merkle siblings per tree (`9,248` bytes total). Security rests
@@ -45,7 +45,7 @@
 //!    hypothetical algebraic break of both Curve25519 and Module-LWE (`ML-DSA-65`).
 //! 2. **[`KeyRotationCert`]:** Cryptographically rotates an account's active spending [`PublicKey`]
 //!    in-place (`generation = 1, 2, ...`) without changing its permanent `address:` [`Address`],
-//!    verified by dual signatures from both the outgoing key (or pre-committed `ForsStateless`
+//!    verified by dual signatures from both the outgoing key (or pre-committed `ForsFewTime`
 //!    escape root) and the incoming key (preventing accidental rotation to an unowned address).
 
 use xcr_types::{Address, ChainDomain, EpochId, Hash32};
@@ -54,15 +54,19 @@ use crate::{
     PublicKey, Shake256, Signature, chain_domain_hash, ct_eq_slice, domain_hash, zeroize_bytes,
 };
 
-/// Number of independent binary preimage trees in `ForsStateless` (`32`).
+/// Number of independent binary preimage trees in `ForsFewTime` (`32`).
 pub const FORS_TREES: usize = 32;
 /// Height of each binary preimage tree (`8` -> `256` leaves per tree).
 pub const FORS_TREE_HEIGHT: usize = 8;
 /// Leaves per tree (`2^8 = 256`).
 pub const FORS_LEAVES_PER_TREE: usize = 1 << FORS_TREE_HEIGHT;
-/// Encoded byte length of a [`ForsStatelessSignature`]:
+/// Encoded byte length of a [`ForsFewTimeSignature`]:
 /// `32B pub_seed + 32 * (32B leaf_secret + 8 * 32B auth_path) = 9,248 bytes`.
 pub const FORS_SIGNATURE_BYTES: usize = 32 + FORS_TREES * (32 + FORS_TREE_HEIGHT * 32);
+/// Strict maximum number of distinct escape signatures safe to produce under one
+/// [`ForsFewTimeKeypair`] (`FORS-SHA256-32x8` is a few-time emergency escape primitive;
+/// at `r <= 8`, classical forgery probability stays `< 2^-160` and quantum `< 2^-80`).
+pub const MAX_FORS_ESCAPE_SIGNATURES: u32 = 8;
 
 const FORS_PUB_SEED_DOMAIN: &str = "XCR.FORS.PUB_SEED.V1";
 const FORS_SK_LEAF_DOMAIN: &str = "XCR.FORS.SK_LEAF.V1";
@@ -113,20 +117,20 @@ fn fors_message_indices(pk_root: &Hash32, pub_seed: &[u8; 32], message: &[u8]) -
     indices
 }
 
-/// Compact 32-byte commitment to a pure-hash `ForsStateless` public key (`pk_root`).
+/// Compact 32-byte commitment to a pure-hash `ForsFewTime` public key (`pk_root`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ForsStatelessPublicKey {
+pub struct ForsFewTimePublicKey {
     pub root: Hash32,
 }
 
 /// Pure-hash `FORS-SHA256-32x8` signature (`9,248` bytes).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForsStatelessSignature {
+pub struct ForsFewTimeSignature {
     pub pub_seed: [u8; 32],
     pub trees: Vec<([u8; 32], [Hash32; FORS_TREE_HEIGHT])>,
 }
 
-impl ForsStatelessSignature {
+impl ForsFewTimeSignature {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(FORS_SIGNATURE_BYTES);
         out.extend_from_slice(&self.pub_seed);
@@ -162,23 +166,26 @@ impl ForsStatelessSignature {
     }
 }
 
-/// Pure-hash post-lattice escape-hatch keypair (`FORS-SHA256-32x8`).
+/// Pure-hash post-lattice few-time emergency escape-hatch keypair (`FORS-SHA256-32x8`).
+///
+/// Must sign at most [`MAX_FORS_ESCAPE_SIGNATURES`] distinct messages across its lifetime
+/// (ideally strictly one emergency key-rotation certificate per registered escape root).
 #[derive(Clone)]
-pub struct ForsStatelessKeypair {
+pub struct ForsFewTimeKeypair {
     sk_seed: [u8; 32],
     pub_seed: [u8; 32],
     /// Cached 9 levels (`256 -> 128 -> ... -> 1`) for each of the 32 trees so signing is `< 50 µs`.
     tree_levels: Vec<Vec<Vec<Hash32>>>,
-    public: ForsStatelessPublicKey,
+    public: ForsFewTimePublicKey,
 }
 
-impl Drop for ForsStatelessKeypair {
+impl Drop for ForsFewTimeKeypair {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.sk_seed);
     }
 }
 
-impl ForsStatelessKeypair {
+impl ForsFewTimeKeypair {
     pub fn from_seed(master_seed: [u8; 32]) -> Self {
         let pub_seed = domain_hash(FORS_PUB_SEED_DOMAIN, &[&master_seed]).0;
         let mut tree_levels = Vec::with_capacity(FORS_TREES);
@@ -214,16 +221,16 @@ impl ForsStatelessKeypair {
             sk_seed: master_seed,
             pub_seed,
             tree_levels,
-            public: ForsStatelessPublicKey { root },
+            public: ForsFewTimePublicKey { root },
         }
     }
 
     #[inline]
-    pub const fn public_key(&self) -> ForsStatelessPublicKey {
+    pub const fn public_key(&self) -> ForsFewTimePublicKey {
         self.public
     }
 
-    pub fn sign(&self, message: &[u8]) -> ForsStatelessSignature {
+    pub fn sign(&self, message: &[u8]) -> ForsFewTimeSignature {
         let indices = fors_message_indices(&self.public.root, &self.pub_seed, message);
         let mut trees = Vec::with_capacity(FORS_TREES);
         for (t, &leaf_idx) in indices.iter().enumerate() {
@@ -236,15 +243,15 @@ impl ForsStatelessKeypair {
             }
             trees.push((sk_leaf, path));
         }
-        ForsStatelessSignature {
+        ForsFewTimeSignature {
             pub_seed: self.pub_seed,
             trees,
         }
     }
 }
 
-impl ForsStatelessPublicKey {
-    pub fn verify(&self, message: &[u8], sig: &ForsStatelessSignature) -> bool {
+impl ForsFewTimePublicKey {
+    pub fn verify(&self, message: &[u8], sig: &ForsFewTimeSignature) -> bool {
         if sig.trees.len() != FORS_TREES {
             return false;
         }
@@ -271,20 +278,20 @@ impl ForsStatelessPublicKey {
 }
 
 /// Authorisation mode of a [`KeyRotationCert`]: signed either by the account's outgoing spending
-/// key (routine rotation) or by a pre-committed post-lattice [`ForsStatelessPublicKey`] escape root.
+/// key (routine rotation) or by a pre-committed post-lattice [`ForsFewTimePublicKey`] escape root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RotationAuth {
     OutgoingSpendKey(Signature),
     PostLatticeEscape {
-        escape_pubkey: ForsStatelessPublicKey,
-        escape_sig: ForsStatelessSignature,
+        escape_pubkey: ForsFewTimePublicKey,
+        escape_sig: ForsFewTimeSignature,
     },
 }
 
 /// Decoupled in-place account key-rotation certificate (`docs/LONG_TERM_SUSTAINABILITY.md` #4):
 /// rotates `account` (`address:...`) to `new_pubkey` at `generation` without changing `account`'s
 /// address, requiring proof of possession from `new_pubkey` plus authorisation from either the
-/// outgoing spend key or a pre-registered `ForsStateless` post-lattice escape root.
+/// outgoing spend key or a pre-registered `ForsFewTime` post-lattice escape root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRotationCert {
     pub account: Address,
@@ -322,8 +329,8 @@ impl KeyRotationCert {
     }
 
     /// Verifies monotonic `generation == expected_generation`, `previous_pubkey == current_pubkey`,
-    /// distinct `new_pubkey`, proof-of-possession by `new_pubkey`, and authorisation by either
-    /// `current_pubkey` or `registered_escape_root`.
+    /// distinct post-quantum-safe `new_pubkey`, proof-of-possession by `new_pubkey`, and
+    /// authorisation by either `current_pubkey` or `registered_escape_root`.
     pub fn verify(
         &self,
         chain: &ChainDomain,
@@ -335,6 +342,7 @@ impl KeyRotationCert {
             || self.generation != expected_generation
             || &self.previous_pubkey != current_pubkey
             || self.new_pubkey == self.previous_pubkey
+            || !self.new_pubkey.scheme().is_pq_safe()
         {
             return false;
         }
@@ -366,6 +374,27 @@ impl KeyRotationCert {
     }
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ForsFewTimePublicKey` (docs/NAMING_MIGRATION.md)"
+)]
+pub type ForsStatelessPublicKey = ForsFewTimePublicKey;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ForsFewTimeSignature` (docs/NAMING_MIGRATION.md)"
+)]
+pub type ForsStatelessSignature = ForsFewTimeSignature;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ForsFewTimeKeypair` (docs/NAMING_MIGRATION.md)"
+)]
+pub type ForsStatelessKeypair = ForsFewTimeKeypair;
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,12 +402,12 @@ mod tests {
 
     #[test]
     fn fors_pure_hash_stateless_signature_and_post_lattice_key_rotation_verify() {
-        let escape_kp = ForsStatelessKeypair::from_seed([0x42; 32]);
+        let escape_kp = ForsFewTimeKeypair::from_seed([0x42; 32]);
         let pk = escape_kp.public_key();
         let sig = escape_kp.sign(b"century-escape-payload");
         let encoded = sig.to_bytes();
         assert_eq!(encoded.len(), FORS_SIGNATURE_BYTES);
-        let decoded = ForsStatelessSignature::from_bytes(&encoded).unwrap();
+        let decoded = ForsFewTimeSignature::from_bytes(&encoded).unwrap();
         assert!(pk.verify(b"century-escape-payload", &decoded));
         assert!(!pk.verify(b"tampered-payload", &decoded));
 
@@ -412,7 +441,7 @@ mod tests {
         };
         assert!(cert_routine.verify(&crate::TEST_CHAIN, 1, &old_kp.public_key(), None));
 
-        // Post-lattice escape rotation (`generation = 2`) using `ForsStateless` root alone:
+        // Post-lattice escape rotation (`generation = 2`) using `ForsFewTime` root alone:
         let mut third_kp =
             Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x33; 32]);
         let digest2 = KeyRotationCert::signing_digest(
@@ -445,5 +474,63 @@ mod tests {
             &new_kp.public_key(),
             Some(&Hash32::from_bytes([9; 32]))
         ));
+    }
+
+    #[test]
+    fn key_rotation_cert_rejects_downgrade_to_classical_schemes() {
+        assert_eq!(MAX_FORS_ESCAPE_SIGNATURES, 8);
+        let escape_kp = ForsFewTimeKeypair::from_seed([0x77; 32]);
+        let escape_pk = escape_kp.public_key();
+        let mut old_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x81; 32]);
+        let account = old_kp.address();
+
+        for classical_scheme in [
+            SignatureScheme::Ed25519,
+            SignatureScheme::AccountSchnorr25519,
+        ] {
+            let mut classical_kp = Keypair::from_seed(classical_scheme, [0x82; 32]);
+            let digest = KeyRotationCert::signing_digest(
+                &crate::TEST_CHAIN,
+                &account,
+                1,
+                &old_kp.public_key(),
+                &classical_kp.public_key(),
+                EpochId(10),
+            );
+            let routine_downgrade = KeyRotationCert {
+                account,
+                generation: 1,
+                previous_pubkey: old_kp.public_key(),
+                new_pubkey: classical_kp.public_key(),
+                effective_epoch: EpochId(10),
+                auth: RotationAuth::OutgoingSpendKey(
+                    old_kp
+                        .sign_publishing_key_bundle(digest.as_bytes())
+                        .unwrap(),
+                ),
+                new_key_pop_sig: classical_kp.sign(digest.as_bytes()),
+            };
+            assert!(
+                !routine_downgrade.verify(&crate::TEST_CHAIN, 1, &old_kp.public_key(), None),
+                "routine rotation to {classical_scheme:?} must be rejected"
+            );
+
+            let escape_downgrade = KeyRotationCert {
+                auth: RotationAuth::PostLatticeEscape {
+                    escape_pubkey: escape_pk,
+                    escape_sig: escape_kp.sign(digest.as_bytes()),
+                },
+                ..routine_downgrade
+            };
+            assert!(
+                !escape_downgrade.verify(
+                    &crate::TEST_CHAIN,
+                    1,
+                    &old_kp.public_key(),
+                    Some(&escape_pk.root),
+                ),
+                "escape rotation to {classical_scheme:?} must be rejected"
+            );
+        }
     }
 }

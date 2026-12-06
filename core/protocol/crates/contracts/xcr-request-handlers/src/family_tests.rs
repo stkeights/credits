@@ -36,12 +36,12 @@
 //! and no fee.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::limited_keys::{LimitedKeyGrant, sign_limited_key_adjust};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_net_protocol::rpc_family_guardian::LimitedKeyAdjustWire;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::family::MAX_LIMITED_KEY_LIFETIME_SECS;
 use crate::{Ctx, Outcome};
@@ -55,12 +55,12 @@ fn xcr(n: u64) -> Amount {
 
 fn with_owner() -> LedgerState {
     let mut state = LedgerState::new();
-    let kp = pocket_keypair(&OWNER);
+    let kp = account_keypair(&OWNER);
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(xcr(50), xcr(50)),
+            state: AccountState::new(xcr(50), xcr(50)),
         },
         true,
     );

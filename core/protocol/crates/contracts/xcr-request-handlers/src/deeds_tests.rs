@@ -37,32 +37,32 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::deeds::sign_deed_issue;
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, EpochId, Hash32};
 
 use crate::{Change, Ctx, Outcome};
 
 const NOW: u64 = 1_800_000_000;
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -84,12 +84,12 @@ fn write(outcome: Option<Outcome>) -> Change {
 #[test]
 fn deed_mint_writes_one_record_and_splits_its_fee() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let recipient = pocket_keypair(&[2; 32]).address();
+    let recipient = account_keypair(&[2; 32]).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let state = with_pockets(&[[1; 32], [2; 32]]);
+        let state = with_accounts(&[[1; 32], [2; 32]]);
         let content_hash = Hash32::from_bytes([7; 32]);
-        let (actor, actor_pubkey, deed_id, sig65) = sign_deed_issue(
+        let (actor, actor_pubkey, deed_id, signature_bytes) = sign_deed_issue(
             &chain,
             &[1; 32],
             &recipient,
@@ -112,7 +112,7 @@ fn deed_mint_writes_one_record_and_splits_its_fee() {
             content_hash,
             fee: ctx.min_fee,
             salt: [1; 16],
-            sig65,
+            signature_bytes,
         };
         let change = write(crate::execute(&chain, &req, &state, &ctx));
         let split = crate::charge_split(floor, ctx.min_fee);
@@ -120,7 +120,7 @@ fn deed_mint_writes_one_record_and_splits_its_fee() {
         let [
             WalRecord::UpsertDeedOrEndorsement {
                 deed: Some(deed),
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 ..
             },
@@ -131,7 +131,7 @@ fn deed_mint_writes_one_record_and_splits_its_fee() {
         assert_eq!(deed.owner, recipient);
         assert_eq!(*fee_burned, split.burned);
         assert_eq!(
-            pocket_updates[0],
+            account_updates[0],
             (
                 actor,
                 Amount::from_credits(50)

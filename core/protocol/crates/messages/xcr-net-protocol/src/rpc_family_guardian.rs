@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The records carried by the Family Pockets and guardian key messages (`NodeRpcRequest` tags
+//! The records carried by the Family Accounts and guardian key messages (`NodeRpcRequest` tags
 //! 120-123, `NodeRpcResponse` tags 75-76) and the layout of each. The messages themselves are
 //! lines of `rpc/request_table.rs` and `rpc/response_table.rs`.
 
@@ -43,8 +43,8 @@ use xcr_types::{Address, Amount, Hash32};
 
 use crate::rpc::MAX_LIMITED_KEY_GRANT_BYTES;
 
-/// Most recent spends a [`FamilyPocketWire`] reply carries.
-pub const MAX_FAMILY_POCKET_SPENDS: usize = 32;
+/// Most recent spends a [`FamilyAccountWire`] reply carries.
+pub const MAX_FAMILY_ACCOUNT_SPENDS: usize = 32;
 
 /// Registers a fresh vault guardian key for `owner`, signed by the account's hybrid key
 /// (`xcr_sdk::guardian_keys`).
@@ -92,7 +92,7 @@ pub type LimitedKeySpendWire = (Hash32, Address, Amount, Amount, u64);
 /// its cap and end date `(max_spend, expiry_unix, version)`, and its latest payments, newest
 /// first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FamilyPocketWire {
+pub struct FamilyAccountWire {
     pub session_id: Hash32,
     pub spent: Amount,
     pub revoked: bool,
@@ -125,12 +125,27 @@ struct_codec! {
 }
 
 struct_codec! {
-    /// One limited key's state and its latest payments, at most [`MAX_FAMILY_POCKET_SPENDS`].
-    pub(crate) FamilyPocket for FamilyPocketWire {
+    /// One limited key's state and its latest payments, at most [`MAX_FAMILY_ACCOUNT_SPENDS`].
+    pub(crate) FamilyAccount for FamilyAccountWire {
         session_id: Hash, spent: Amt, revoked: Flag01, limits: Opt((Amt, U64, U32)),
-        recent: List8(0..=MAX_FAMILY_POCKET_SPENDS, (Hash, Addr, Amt, Amt, U64)),
+        recent: List8(0..=MAX_FAMILY_ACCOUNT_SPENDS, (Hash, Addr, Amt, Amt, U64)),
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `MAX_FAMILY_ACCOUNT_SPENDS` (docs/NAMING_MIGRATION.md)"
+)]
+pub const MAX_FAMILY_POCKET_SPENDS: usize = MAX_FAMILY_ACCOUNT_SPENDS;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `FamilyAccountWire` (docs/NAMING_MIGRATION.md)"
+)]
+pub type FamilyPocketWire = FamilyAccountWire;
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -169,7 +184,7 @@ mod tests {
                 owner_pubkey: pk(9),
                 sig: vec![10; 100],
             }),
-            NodeRpcRequest::GetFamilyPocket {
+            NodeRpcRequest::GetFamilyAccount {
                 session_id: Hash32([11; 32]),
             },
         ];
@@ -193,7 +208,7 @@ mod tests {
                 active_from_unix: 1_900_000_000,
                 previous_root: Hash32([3; 32]),
             }),
-            NodeRpcResponse::FamilyPocketRecord(FamilyPocketWire {
+            NodeRpcResponse::FamilyAccountRecord(FamilyAccountWire {
                 session_id: Hash32([4; 32]),
                 spent: Amount::from_bits(1_000_500),
                 revoked: false,
@@ -206,7 +221,7 @@ mod tests {
                     1_899_999_000,
                 )],
             }),
-            NodeRpcResponse::FamilyPocketRecord(FamilyPocketWire::default()),
+            NodeRpcResponse::FamilyAccountRecord(FamilyAccountWire::default()),
         ];
         for resp in resps {
             let bytes = resp.encode();
@@ -226,10 +241,10 @@ mod tests {
         let mut many = vec![76u8];
         many.extend_from_slice(&[0; 32 + 8 + 1]);
         many.push(0);
-        many.push((MAX_FAMILY_POCKET_SPENDS + 1) as u8);
+        many.push((MAX_FAMILY_ACCOUNT_SPENDS + 1) as u8);
         many.extend(std::iter::repeat_n(
             0u8,
-            88 * (MAX_FAMILY_POCKET_SPENDS + 1),
+            88 * (MAX_FAMILY_ACCOUNT_SPENDS + 1),
         ));
         assert!(NodeRpcResponse::decode(&many).is_none());
     }

@@ -83,12 +83,12 @@ pub fn sign_burn_receipt_with_fee(
     if amount_bits_or_units == 0 || memo.len() > 48 {
         return Err("burn amount must be > 0 and memo <= 48 bytes");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let burner = kp.address();
     let burn_id = burn_receipt_digest(&burner, asset_id, amount_bits_or_units, memo, &salt);
     let sign_msg = burn_receipt_signing_digest(chain, &burn_id, fee);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, sign_msg.as_bytes());
-    Ok((burner, kp.public_key(), burn_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, sign_msg.as_bytes());
+    Ok((burner, kp.public_key(), burn_id, signature_bytes))
 }
 
 pub fn sign_burn_receipt(

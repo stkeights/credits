@@ -38,7 +38,7 @@
 //!
 //! 1. **Create** ([`create`]): checks the sender's signature over the send id, that the
 //!    deadline is inside the network's limits ([`xcr_consensus::CancelWindowRules`]) at the
-//!    seal's time, and that the recipient has a Pocket; then takes the amount and the ordinary
+//!    seal's time, and that the recipient has an Account; then takes the amount and the ordinary
 //!    fee from the sender. The money is now held by the ledger: no longer the sender's, not yet
 //!    the recipient's.
 //! 2. **Cancel** only before the deadline, and only with the sender's own signature
@@ -140,7 +140,7 @@ pub fn create(
     if cancel_until_unix.saturating_add(w.settle_grace_secs) < now_unix.saturating_add(w.min_secs) {
         return reject(state, id, "cancel window shorter than this network allows");
     }
-    if !state.pockets.contains_key(recipient) {
+    if !state.accounts.contains_key(recipient) {
         return reject(
             state,
             id,
@@ -153,7 +153,7 @@ pub fn create(
     let Some(total) = amount.checked_add(*fee) else {
         return reject(state, id, "amount overflow");
     };
-    let Some(balance) = state.pockets.get(sender).map(|p| p.state.balance) else {
+    let Some(balance) = state.accounts.get(sender).map(|p| p.state.balance) else {
         return reject(state, id, "sender Pocket not found");
     };
     let Some(new_balance) = balance.checked_sub(total) else {
@@ -165,7 +165,7 @@ pub fn create(
     // away.
     let copilot_at_creation = effective_copilot(state.copilot_record(sender).as_ref(), now_unix);
 
-    let split = charge_split(ctx.supply_floor_bps, *fee);
+    let split = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
         vec![WalRecord::UpsertCancellableSend {
             tx_id: id,
@@ -178,7 +178,7 @@ pub fn create(
                 status: CANCELLABLE_PENDING,
                 copilot_at_creation,
             },
-            pocket_updates: vec![(*sender, new_balance)],
+            account_updates: vec![(*sender, new_balance)],
             fee_burned: split.burned,
         }],
         Some(split),
@@ -251,7 +251,7 @@ pub fn cancel(
 
 /// Ends a pending send as cancelled and pays its amount back to its sender. Every cancel goes
 /// through here, the sender's own and their co-pilot's, so there is one place that decides
-/// where a cancelled send's money goes: the Pocket of `send.sender`, read from the ledger's own
+/// where a cancelled send's money goes: the Account of `send.sender`, read from the ledger's own
 /// record, and nowhere else. A cancel takes no fee.
 ///
 /// The cancel is recorded under the send's cancel id (`cancellable_send_cancel_id`), whoever
@@ -272,7 +272,7 @@ pub(crate) fn refund_to_sender(
     let sender = send.sender;
     let amount = send.amount;
     let cancel_id = cancellable_send_cancel_id(chain, &send_id, &sender);
-    let Some(balance) = state.pockets.get(&sender).map(|p| p.state.balance) else {
+    let Some(balance) = state.accounts.get(&sender).map(|p| p.state.balance) else {
         return reject(state, send_id, "sender Pocket not found");
     };
     let Some(refunded) = balance.checked_add(amount) else {
@@ -284,7 +284,7 @@ pub(crate) fn refund_to_sender(
             status: CANCELLABLE_CANCELLED,
             ..send.clone()
         },
-        pocket_updates: vec![(sender, refunded)],
+        account_updates: vec![(sender, refunded)],
         fee_burned: Amount::ZERO,
     }];
     if let Some(id) = also_spent {
@@ -297,7 +297,7 @@ pub(crate) fn refund_to_sender(
 
 /// The records that settle every pending send whose deadline and grace have passed at
 /// `now_unix` (a seal's time): the recipient gets the amount and it is final. A send whose
-/// recipient has no Pocket (archived since) waits, still pending, until it has one; it can no
+/// recipient has no Account (archived since) waits, still pending, until it has one; it can no
 /// longer be cancelled either way.
 ///
 /// Each settlement is worked out on the balances the records before it leave, so a recipient
@@ -311,7 +311,7 @@ pub fn settle_due(state: &LedgerState, settle_grace_secs: u64, now_unix: u64) ->
         let Some(send) = state.cancellable_sends.get(&send_id) else {
             continue;
         };
-        let Some(balance) = state.pockets.get(&send.recipient).map(|p| {
+        let Some(balance) = state.accounts.get(&send.recipient).map(|p| {
             written
                 .get(&send.recipient)
                 .copied()
@@ -330,7 +330,7 @@ pub fn settle_due(state: &LedgerState, settle_grace_secs: u64, now_unix: u64) ->
                 status: CANCELLABLE_SETTLED,
                 ..send.clone()
             },
-            pocket_updates: vec![(recipient, credited)],
+            account_updates: vec![(recipient, credited)],
             fee_burned: Amount::ZERO,
         });
     }

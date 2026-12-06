@@ -43,18 +43,18 @@ use xcr_net_protocol::rpc::NodeRpcResponse;
 use xcr_stark::pool::{NoteTree, SpendingKey, create_note, digest_bytes};
 use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::pq_pool::{notes, nullifier_status, transact};
 use crate::{Ctx, Outcome, charge_split};
 
-fn deposit_tx(chain: &ChainDomain, pocket: &mut Keypair, amount: u64, fee: u64) -> PoolTx {
+fn deposit_tx(chain: &ChainDomain, account: &mut Keypair, amount: u64, fee: u64) -> PoolTx {
     let alice = SpendingKey::from_seed(&[0x92; 32]);
     let out = create_note(&alice.address(), amount - fee, b"", &[7; 32]).unwrap();
     let deposit = Deposit {
-        from: pocket.address(),
+        from: account.address(),
         amount,
-        public_key: pocket.public_key(),
+        public_key: account.public_key(),
         signature: Vec::new(),
     };
     let mut tx = build_pool_tx(
@@ -68,7 +68,7 @@ fn deposit_tx(chain: &ChainDomain, pocket: &mut Keypair, amount: u64, fee: u64) 
         [7; 32],
     )
     .unwrap();
-    let sig = pocket
+    let sig = account
         .sign_publishing_key_bundle(tx.tx_id(chain).as_bytes())
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
@@ -80,17 +80,17 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     let ctx = Ctx {
-        supply_floor_bps: 5_000,
+        legacy_supply_floor_bps: 5_000,
         ..Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000)
     };
     let fee = ctx.min_fee.bits();
-    let mut pocket = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
+    let mut account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
     let mut state = LedgerState::new();
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
-            address: pocket.address(),
-            public_key: pocket.public_key(),
-            state: PocketState::new(
+        WalRecord::UpsertAccount {
+            address: account.address(),
+            public_key: account.public_key(),
+            state: AccountState::new(
                 Amount::from_credits(100).unwrap(),
                 Amount::from_credits(100).unwrap(),
             ),
@@ -101,7 +101,7 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
 
     // Made for another run of the network: refused, nothing written.
     let other_run = ChainDomain::new(chain.chain_id, Hash32([0xee; 32]));
-    let foreign = deposit_tx(&other_run, &mut pocket, amount, fee);
+    let foreign = deposit_tx(&other_run, &mut account, amount, fee);
     let refused = transact(&chain, &foreign.to_bytes(), &state, &ctx).unwrap();
     assert!(matches!(
         refused.outcome,
@@ -111,7 +111,7 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
         })
     ));
 
-    let tx = deposit_tx(&chain, &mut pocket, amount, fee);
+    let tx = deposit_tx(&chain, &mut account, amount, fee);
     let done = transact(&chain, &tx.to_bytes(), &state, &ctx).unwrap();
     assert!(done.estate.is_none());
     let Outcome::Write(change) = done.outcome else {

@@ -36,7 +36,7 @@
 //! (`xcr_contracts::milestone_pledges`).
 //!
 //! Three operations change a milestone pledge, each one WAL record that lowers at most the
-//! one Pocket that pays for it:
+//! one Account that pays for it:
 //!
 //! 1. **Create** (`CreateMilestonePledge`): the creator signs the terms and
 //!    the tranche schedule. Free, like a plain pledge.
@@ -53,7 +53,7 @@
 //! every node runs at each seal after the seal's operations, at the seal's time. It credits
 //! and never debits: tranches that have fallen due go to the beneficiary, refunds that are
 //! owed go to the backers, and a pledge that reached its deadline below its goal is refunded.
-//! A credit whose Pocket does not exist (it may have been archived) is not made: the money
+//! A credit whose Account does not exist (it may have been archived) is not made: the money
 //! stays held by the pledge and is tried again at every later seal.
 
 use std::collections::BTreeMap;
@@ -105,7 +105,7 @@ pub fn create(
         tranches,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -141,7 +141,7 @@ pub fn create(
         *fee,
         salt,
     );
-    let sig_ok = Signature::from_bytes(sig65)
+    let sig_ok = Signature::from_bytes(signature_bytes)
         .is_some_and(|s| creator_pubkey.verify(expected.as_bytes(), &s));
     if !may_act(state, creator, creator_pubkey)
         || expected != id
@@ -149,7 +149,7 @@ pub fn create(
         || goal_amount.is_zero()
         || title.is_empty()
         || title.len() > 48
-        || !state.pockets.contains_key(beneficiary)
+        || !state.accounts.contains_key(beneficiary)
     {
         return reject(
             state,
@@ -167,13 +167,13 @@ pub fn create(
         return reject(state, id, "fee below the network minimum");
     }
     let Some(new_balance) = state
-        .pockets
+        .accounts
         .get(creator)
         .and_then(|p| p.state.balance.checked_sub(*fee))
     else {
         return reject(state, id, "creator Pocket missing or short of the fee");
     };
-    let split = charge_split(ctx.supply_floor_bps, *fee);
+    let split = charge_split(ctx.legacy_supply_floor_bps, *fee);
     // This one record takes the fee from the creator and stores the pledge.
     Change::receipt(
         vec![WalRecord::UpsertMilestonePledge {
@@ -193,7 +193,7 @@ pub fn create(
                 owed: Vec::new(),
                 closed_unix: 0,
             },
-            pocket_updates: vec![(*creator, new_balance)],
+            account_updates: vec![(*creator, new_balance)],
             fee_burned: split.burned,
         }],
         Some(split),
@@ -217,7 +217,7 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         amount,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -229,8 +229,8 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         return reject(state, *group_pledge_id, "group pledge not found");
     };
     let expected = group_pledge_join_digest(chain, group_pledge_id, backer, *amount, *fee, salt);
-    let sig_ok =
-        Signature::from_bytes(sig65).is_some_and(|s| backer_pubkey.verify(expected.as_bytes(), &s));
+    let sig_ok = Signature::from_bytes(signature_bytes)
+        .is_some_and(|s| backer_pubkey.verify(expected.as_bytes(), &s));
     if !may_act(state, backer, backer_pubkey)
         || expected != *pledge_id
         || !sig_ok
@@ -252,7 +252,7 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let Some(total_cost) = amount.checked_add(*fee) else {
         return reject(state, *pledge_id, "overflow");
     };
-    let Some(balance) = state.pockets.get(backer).map(|p| p.state.balance) else {
+    let Some(balance) = state.accounts.get(backer).map(|p| p.state.balance) else {
         return reject(state, *pledge_id, "backer Pocket not found");
     };
     let Some(new_balance) = balance.checked_sub(total_cost) else {
@@ -281,13 +281,13 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             ""
         }
     );
-    let split = charge_split(ctx.supply_floor_bps, *fee);
+    let split = charge_split(ctx.legacy_supply_floor_bps, *fee);
     // This one record takes the pledge and the fee from the backer and stores the pledge.
     Change::receipt(
         vec![WalRecord::UpsertMilestonePledge {
             tx_id: *pledge_id,
             pledge,
-            pocket_updates: vec![(*backer, new_balance)],
+            account_updates: vec![(*backer, new_balance)],
             fee_burned: split.burned,
         }],
         Some(split),
@@ -321,7 +321,7 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         withdraw,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -340,8 +340,8 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         return reject(state, id, reason);
     };
     let expected = veto_action_digest(chain, group_pledge_id, backer, *withdraw, *fee, salt);
-    let sig_ok =
-        Signature::from_bytes(sig65).is_some_and(|s| backer_pubkey.verify(expected.as_bytes(), &s));
+    let sig_ok = Signature::from_bytes(signature_bytes)
+        .is_some_and(|s| backer_pubkey.verify(expected.as_bytes(), &s));
     if !may_act(state, backer, backer_pubkey) || expected != id || !sig_ok {
         return reject(state, id, "invalid veto signature");
     }
@@ -380,7 +380,7 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         }
         (Err(at), false) => pledge.vetoes.insert(at, *backer),
     }
-    let Some(balance) = state.pockets.get(backer).map(|p| p.state.balance) else {
+    let Some(balance) = state.accounts.get(backer).map(|p| p.state.balance) else {
         return reject(state, id, "backer Pocket not found");
     };
     let Some(new_balance) = balance.checked_sub(*fee) else {
@@ -392,7 +392,7 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let passes = veto_passes(weight, u128::from(pot.bits()));
     let message = if passes {
         // Every tranche not yet released is cancelled, one that was due and waiting for the
-        // beneficiary's Pocket included. The refunds are decided here and paid by the
+        // beneficiary's Account included. The refunds are decided here and paid by the
         // settlement that follows this seal's operations.
         let refunds = match pro_rata_refund(unreleased, &pledge.pledges) {
             Ok(refunds) => refunds,
@@ -416,14 +416,14 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             pot.format_symbolic()
         )
     };
-    let split = charge_split(ctx.supply_floor_bps, *fee);
+    let split = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let refunded = if passes { unreleased } else { Amount::ZERO };
     // This one record takes the fee from the backer and stores the veto. It credits nobody.
     Change::receipt(
         vec![WalRecord::UpsertMilestonePledge {
             tx_id: id,
             pledge,
-            pocket_updates: vec![(*backer, new_balance)],
+            account_updates: vec![(*backer, new_balance)],
             fee_burned: split.burned,
         }],
         Some(split),
@@ -572,21 +572,21 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
 ///   from its unlock time. After the last, the pledge is completed.
 /// - Refunds owed after a missed goal or a veto go to their backers.
 ///
-/// Everything here is a credit. A credit to an address that has no Pocket, or that would
+/// Everything here is a credit. A credit to an address that has no Account, or that would
 /// overflow one, is not made: the tranche stays unreleased, or the refund stays owed, the
-/// money stays held by the pledge, and the next seal tries again. One backer without a Pocket
+/// money stays held by the pledge, and the next seal tries again. One backer without an Account
 /// therefore never holds up the others. Settlement records are written under the pledge's own
 /// id, which is already spent, so they add no nullifier.
 ///
 /// Each pledge's credits are worked out on the balances as the records before it leave them
-/// (a Pocket paid by two pledges at one seal is credited twice), exactly as if each record
+/// (an Account paid by two pledges at one seal is credited twice), exactly as if each record
 /// were written before the next pledge is looked at.
 pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
     // Balances the records already returned set, over the state's own.
     let mut written: BTreeMap<Address, Amount> = BTreeMap::new();
     let balance = |written: &BTreeMap<Address, Amount>, addr: &Address| {
         state
-            .pockets
+            .accounts
             .get(addr)
             .map(|p| written.get(addr).copied().unwrap_or(p.state.balance))
     };
@@ -654,7 +654,7 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
         records.push(WalRecord::UpsertMilestonePledge {
             tx_id: id,
             pledge,
-            pocket_updates: credits,
+            account_updates: credits,
             fee_burned: Amount::ZERO,
         });
     }

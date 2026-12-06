@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! **Burn receipts**: [`NodeRpcRequest::BurnWithReceipt`] destroys coins or token units from
-//! the burner's Pocket and records the burn's id, so the same burn is recorded once.
+//! the burner's Account and records the burn's id, so the same burn is recorded once.
 
 use xcr_contracts::burn_receipts::burn_receipt_digest;
 use xcr_contracts::held_payments::verify_gift_or_burn_sig_in;
@@ -61,7 +61,7 @@ pub fn burn_with_receipt(
         memo,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -77,8 +77,13 @@ pub fn burn_with_receipt(
         // other network, or on a later run of this one, whenever the fee is the minimum.
         let fee_bound_digest =
             xcr_contracts::burn_receipts::burn_receipt_signing_digest(chain, burn_id, *fee);
-        let burn_sig_ok =
-            verify_gift_or_burn_sig_in(state, burner_pubkey, burner, &fee_bound_digest, sig65);
+        let burn_sig_ok = verify_gift_or_burn_sig_in(
+            state,
+            burner_pubkey,
+            burner,
+            &fee_bound_digest,
+            signature_bytes,
+        );
         if expected != *burn_id
             || !burn_sig_ok
             || *amount_bits_or_units == 0
@@ -87,10 +92,10 @@ pub fn burn_with_receipt(
         {
             return reject(state, *burn_id, "invalid BurnReceipt signature");
         }
-        let Some(b_cur) = state.pockets.get(burner).map(|p| p.state.balance) else {
+        let Some(b_cur) = state.accounts.get(burner).map(|p| p.state.balance) else {
             return reject(state, *burn_id, "burner Pocket not found");
         };
-        let fs = charge_split(ctx.supply_floor_bps, *fee);
+        let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
 
         if let Some(aid) = asset_id {
             let Some(na) = state.tokens.get(aid) else {
@@ -109,14 +114,14 @@ pub fn burn_with_receipt(
             };
             let ticker = na.ticker.clone();
             let new_sup = na.total_supply - *amount_bits_or_units;
-            records.push(WalRecord::UpsertHeldGiftOrBurn {
+            records.push(WalRecord::UpsertHeldFundsOrBurn {
                 tx_id: *burn_id,
                 held_payment: None,
                 drop_entry: None,
-                auto_onboard_pocket: None,
+                auto_onboard_account: None,
                 asset_supply_update: Some((*aid, new_sup)),
                 asset_updates: vec![(*burner, *aid, cur_u - *amount_bits_or_units)],
-                pocket_updates: vec![(*burner, b_new)],
+                account_updates: vec![(*burner, b_new)],
                 total_burned_delta: fs.burned,
             });
             Change::receipt(
@@ -140,14 +145,14 @@ pub fn burn_with_receipt(
             let Some(burned_delta) = burn_amt.checked_add(fs.burned) else {
                 return reject(state, *burn_id, "burn delta overflow");
             };
-            records.push(WalRecord::UpsertHeldGiftOrBurn {
+            records.push(WalRecord::UpsertHeldFundsOrBurn {
                 tx_id: *burn_id,
                 held_payment: None,
                 drop_entry: None,
-                auto_onboard_pocket: None,
+                auto_onboard_account: None,
                 asset_supply_update: None,
                 asset_updates: Vec::new(),
-                pocket_updates: vec![(*burner, b_new)],
+                account_updates: vec![(*burner, b_new)],
                 total_burned_delta: burned_delta,
             });
             Change::receipt(

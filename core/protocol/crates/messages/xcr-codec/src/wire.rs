@@ -125,14 +125,18 @@ int_codec!(
     u128
 );
 
-/// A yes/no byte. Written as 1 or 0; any non-zero byte reads as yes.
+/// A yes/no byte. Written as 1 or 0; must be exactly 0 or 1 when read back.
 pub struct Flag;
 impl Codec<bool> for Flag {
     fn put(&self, value: &bool, out: &mut Vec<u8>) {
         out.push(u8::from(*value));
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<bool> {
-        U8.take(bytes, pos).map(|b| b != 0)
+        match U8.take(bytes, pos)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
     fn len(&self, _: &bool) -> usize {
         1
@@ -257,8 +261,9 @@ impl Codec<Vec<u8>> for ExactBytes {
 pub struct Bytes16(pub usize);
 impl Codec<Vec<u8>> for Bytes16 {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
-        out.extend_from_slice(value);
+        let n = value.len().min(u16::MAX as usize);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+        out.extend_from_slice(&value[..n]);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         let len = U16.take(bytes, pos)? as usize;
@@ -268,7 +273,7 @@ impl Codec<Vec<u8>> for Bytes16 {
         take_slice(bytes, pos, len).map(<[u8]>::to_vec)
     }
     fn len(&self, value: &Vec<u8>) -> usize {
-        2 + value.len()
+        2 + value.len().min(u16::MAX as usize)
     }
     fn sample(&self, s: &mut Sampler) -> Vec<u8> {
         let len = s.length(0, self.0.min(u16::MAX as usize));
@@ -294,5 +299,20 @@ impl Codec<String> for Str {
     fn sample(&self, s: &mut Sampler) -> String {
         let len = s.length(0, self.0);
         s.text(len)
+    }
+}
+
+#[cfg(test)]
+mod state_11_tests {
+    use super::*;
+
+    #[test]
+    fn flag_decode_rejects_non_canonical_bytes_state_11() {
+        assert_eq!(Flag.take(&[0], &mut 0), Some(false));
+        assert_eq!(Flag.take(&[1], &mut 0), Some(true));
+        for b in 2..=u8::MAX {
+            let mut pos = 0;
+            assert_eq!(Flag.take(&[b], &mut pos), None, "byte {b} must fail");
+        }
     }
 }

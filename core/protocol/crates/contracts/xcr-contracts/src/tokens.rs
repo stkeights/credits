@@ -54,7 +54,7 @@ pub struct TokenIssue {
     pub decimals: u8,
     pub fee: Amount,
     pub salt: [u8; 16],
-    pub sig65: Vec<u8>,
+    pub signature_bytes: Vec<u8>,
 }
 
 impl TokenIssue {
@@ -101,13 +101,13 @@ impl TokenIssue {
         if !Self::is_valid_ticker(&t) || total_supply == 0 || decimals > 9 {
             return Err("invalid asset ticker (1..=12 A-Z/0-9), zero supply, or decimals > 9");
         }
-        let mut kp = crate::keys::pocket_keypair(master_seed);
+        let mut kp = crate::keys::account_keypair(master_seed);
         let issuer = kp.address();
         let issuer_pubkey = kp.public_key();
         let asset_id =
             Self::compute_asset_id(chain, &issuer, &t, total_supply, decimals, fee, &salt);
         let sig_vec = crate::keys::sign_self_contained(&mut kp, asset_id.as_bytes());
-        let sig65 = sig_vec;
+        let signature_bytes = sig_vec;
         Ok(Self {
             asset_id,
             issuer,
@@ -117,7 +117,7 @@ impl TokenIssue {
             decimals,
             fee,
             salt,
-            sig65,
+            signature_bytes,
         })
     }
 
@@ -152,7 +152,7 @@ impl TokenIssue {
         if expected != self.asset_id {
             return false;
         }
-        Signature::from_bytes(&self.sig65)
+        Signature::from_bytes(&self.signature_bytes)
             .is_some_and(|sig| self.issuer_pubkey.verify(self.asset_id.as_bytes(), &sig))
     }
 }
@@ -191,13 +191,13 @@ pub fn sign_token_send(
     fee: Amount,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let pk = kp.public_key();
     let xfer_id = token_send_digest(chain, asset_id, &sender, recipient, units, fee, &salt);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, xfer_id.as_bytes());
-    let sig65 = sig_vec;
-    (sender, pk, xfer_id, sig65)
+    let signature_bytes = sig_vec;
+    (sender, pk, xfer_id, signature_bytes)
 }
 
 #[cfg(test)]
@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(mint.ticker, "CONF-VIP27");
         assert!(mint.verify(&crate::TEST_CHAIN));
 
-        let (_, pk, xfer_id, sig65) = sign_token_send(
+        let (_, pk, xfer_id, signature_bytes) = sign_token_send(
             &crate::TEST_CHAIN,
             &[0x33; 32],
             &mint.asset_id,
@@ -228,6 +228,9 @@ mod tests {
             Amount::from_bits(500),
             [6u8; 16],
         );
-        assert!(pk.verify(xfer_id.as_bytes(), &Signature::from_bytes(&sig65).unwrap()));
+        assert!(pk.verify(
+            xfer_id.as_bytes(),
+            &Signature::from_bytes(&signature_bytes).unwrap()
+        ));
     }
 }

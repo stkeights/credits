@@ -38,10 +38,10 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::burn_receipts::{burn_receipt_digest, sign_burn_receipt_with_fee};
-use xcr_contracts::keys::{pocket_keypair, sign_self_contained};
+use xcr_contracts::keys::{account_keypair, sign_self_contained};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::{Ctx, Outcome, charge_split};
 
@@ -56,22 +56,22 @@ fn a_coin_burn_burns_the_amount_and_the_fees_burned_share_once() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     let ctx = Ctx {
-        supply_floor_bps: 0,
+        legacy_supply_floor_bps: 0,
         ..Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000)
     };
-    let kp = pocket_keypair(&ALICE);
+    let kp = account_keypair(&ALICE);
     let mut state = LedgerState::new();
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(xcr(10), xcr(10)),
+            state: AccountState::new(xcr(10), xcr(10)),
         },
         true,
     );
     let fee = ctx.min_fee;
     let amount = xcr(2);
-    let (burner, burner_pubkey, burn_id, sig65) =
+    let (burner, burner_pubkey, burn_id, signature_bytes) =
         sign_burn_receipt_with_fee(&chain, &ALICE, None, amount.bits(), "gone", fee, [3; 16])
             .unwrap();
     let req = NodeRpcRequest::BurnWithReceipt {
@@ -83,7 +83,7 @@ fn a_coin_burn_burns_the_amount_and_the_fees_burned_share_once() {
         memo: "gone".to_owned(),
         fee,
         salt: [3; 16],
-        sig65,
+        signature_bytes,
     };
     let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
         panic!("a valid burn writes");
@@ -91,8 +91,8 @@ fn a_coin_burn_burns_the_amount_and_the_fees_burned_share_once() {
     let split = charge_split(0, fee);
     assert_eq!(change.fees, vec![split]);
     let [
-        WalRecord::UpsertHeldGiftOrBurn {
-            pocket_updates,
+        WalRecord::UpsertHeldFundsOrBurn {
+            account_updates,
             total_burned_delta,
             ..
         },
@@ -105,7 +105,7 @@ fn a_coin_burn_burns_the_amount_and_the_fees_burned_share_once() {
         .unwrap()
         .checked_sub(fee)
         .unwrap();
-    assert_eq!(pocket_updates, &vec![(burner, left)]);
+    assert_eq!(account_updates, &vec![(burner, left)]);
     assert_eq!(
         *total_burned_delta,
         amount.checked_add(split.burned).unwrap()
@@ -123,7 +123,7 @@ fn a_coin_burn_burns_the_amount_and_the_fees_burned_share_once() {
             ..
         }))
     ));
-    assert_eq!(state.pockets[&burner].state.balance, left);
+    assert_eq!(state.accounts[&burner].state.balance, left);
 }
 
 /// A signature over the burn id alone, or over the fee digest of another network, does not
@@ -133,16 +133,16 @@ fn a_burn_signature_from_another_network_or_over_the_id_alone_is_refused() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     let ctx = Ctx {
-        supply_floor_bps: 0,
+        legacy_supply_floor_bps: 0,
         ..Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000)
     };
-    let mut kp = pocket_keypair(&ALICE);
+    let mut kp = account_keypair(&ALICE);
     let mut state = LedgerState::new();
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(xcr(10), xcr(10)),
+            state: AccountState::new(xcr(10), xcr(10)),
         },
         true,
     );
@@ -160,7 +160,7 @@ fn a_burn_signature_from_another_network_or_over_the_id_alone_is_refused() {
         memo: "gone".to_owned(),
         fee,
         salt: [3; 16],
-        sig65: raw_sig,
+        signature_bytes: raw_sig,
     };
     let refused = crate::execute(&chain, &raw, &state, &ctx);
     assert!(
@@ -175,7 +175,7 @@ fn a_burn_signature_from_another_network_or_over_the_id_alone_is_refused() {
     );
 
     let other = NetworkProfile::Mainnet.chain_domain();
-    let (burner, burner_pubkey, burn_id, sig65) =
+    let (burner, burner_pubkey, burn_id, signature_bytes) =
         sign_burn_receipt_with_fee(&other, &ALICE, None, amount.bits(), "gone", fee, [3; 16])
             .unwrap();
     let foreign = NodeRpcRequest::BurnWithReceipt {
@@ -187,7 +187,7 @@ fn a_burn_signature_from_another_network_or_over_the_id_alone_is_refused() {
         memo: "gone".to_owned(),
         fee,
         salt: [3; 16],
-        sig65,
+        signature_bytes,
     };
     let refused = crate::execute(&chain, &foreign, &state, &ctx);
     assert!(
@@ -200,5 +200,5 @@ fn a_burn_signature_from_another_network_or_over_the_id_alone_is_refused() {
         ),
         "a burn signed for another network burned here"
     );
-    assert_eq!(state.pockets[&burner].state.balance, xcr(10));
+    assert_eq!(state.accounts[&burner].state.balance, xcr(10));
 }

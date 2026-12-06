@@ -800,7 +800,7 @@ impl MlKemParams {
         let k_bar = j(&prepared.z.0, c);
         let c_prime =
             self.pke_encrypt_prepared(&prepared.t_hat, &prepared.a_hat_t, &m_prime, &r_prime);
-        let equal = 0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8);
+        let equal = core::hint::black_box(0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8));
         let mut out = [0u8; 32];
         for i in 0..32 {
             out[i] = (k_prime[i] & equal) | (k_bar[i] & !equal);
@@ -862,7 +862,7 @@ impl MlKemParams {
         let (mut k_prime, mut r_prime) = g(&[&m_prime, h_ek]);
         let k_bar = j(z, c);
         let c_prime = self.pke_encrypt(ek, &m_prime, &r_prime);
-        let equal = 0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8); // 0xff if equal
+        let equal = core::hint::black_box(0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8)); // 0xff if equal
         let mut out = [0u8; 32];
         for i in 0..32 {
             out[i] = (k_prime[i] & equal) | (k_bar[i] & !equal);

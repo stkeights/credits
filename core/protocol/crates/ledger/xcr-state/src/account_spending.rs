@@ -32,21 +32,21 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **What a contract operation may spend from a Pocket**, enforced by the ledger itself.
+//! **What a contract operation may spend from an Account**, enforced by the ledger itself.
 //!
-//! Every contract record that lowers a Pocket's balance is a spend from that Pocket. The ledger
-//! charges each one against the Pocket's daily limit, on the day of the seal the operation runs
+//! Every contract record that lowers an Account's balance is a spend from that Account. The ledger
+//! charges each one against the Account's daily limit, on the day of the seal the operation runs
 //! in, and counts it as a sign of the owner's life at that seal's epoch (Heartbeat Legacy
 //! Splits). It does so for every handler alike: a handler builds its record with the balances
-//! it computes, and the ledger refuses the record if it would take more than the Pocket may
+//! it computes, and the ledger refuses the record if it would take more than the Account may
 //! still spend today. No handler can forget the limit, and none needs its own copy of it.
 //!
 //! The seal's day and epoch come from the [`WalRecord::OpenSeal`] record a node writes before
 //! a seal's operations, so a node replaying its log, or one applying the same seal at another
 //! moment of its own clock, charges exactly the same day and refreshes exactly the same epoch.
 //!
-//! One spend is not charged: moving money from a Pocket into its owner's own Safety Vault
-//! ([`WalRecord::UpsertVaultState`] lowering the vault owner's own Pocket). A Pocket whose daily
+//! One spend is not charged: moving money from an Account into its owner's own Safety Vault
+//! ([`WalRecord::UpsertVaultState`] lowering the vault owner's own Account). An Account whose daily
 //! limit has fallen below what it must move can always rescue its money into its own vault
 //! (`docs/LONG_TERM_SUSTAINABILITY.md` #25), and an estate being distributed is cleared the same
 //! way.
@@ -54,11 +54,11 @@
 //! Instant payments are not contract records: each carries its own new daily spend, day and
 //! certified epoch ([`WalRecord::RecordFastFinality`]).
 
-use xcr_types::{AccountError, Address, Amount, EpochId, PocketState};
+use xcr_types::{AccountError, AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
-use crate::records::StoredPocket;
-use crate::state_leaves::pocket_leaf_hash;
+use crate::records::StoredAccount;
+use crate::state_leaves::account_leaf_hash;
 use crate::wal_record::WalRecord;
 
 /// The seal whose operations are being applied: its epoch and its UTC day (its time divided by
@@ -78,7 +78,7 @@ impl SealClock {
     }
 }
 
-/// The error an append returns when a record would take more from a Pocket than its daily
+/// The error an append returns when a record would take more from an Account than its daily
 /// limit still allows today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DailyLimitExceeded {
@@ -122,22 +122,35 @@ impl std::fmt::Display for FreeTransferOffSealDay {
 
 impl std::error::Error for FreeTransferOffSealDay {}
 
-/// What `record` takes from each Pocket it spends from: every Pocket whose balance it lowers,
-/// with how much, except a Pocket moving money into its owner's own vault.
+/// Minimum cooling timelock (`24 hours` = `86,400,000 ms`) for a guardian-less Safety Vault
+/// deposit to be exempt from the Account's `daily_limit` (`STATE-05`).
+pub const MIN_DAILY_LIMIT_EXEMPT_VAULT_TIMELOCK_MS: u64 = 86_400_000;
+
+/// What `record` takes from each Account it spends from: every Account whose balance it lowers,
+/// with how much, except an Account moving money into its owner's own Safety Vault when that
+/// vault enforces either a `>= 24h` cooling timelock or an active guardian root (or when an
+/// estate distribution clears both Account and Vault to zero).
 pub fn contract_debits(
-    pockets: &std::collections::BTreeMap<Address, StoredPocket>,
+    accounts: &std::collections::BTreeMap<Address, StoredAccount>,
     record: &WalRecord,
 ) -> Vec<(Address, Amount)> {
     let own_vault = match record {
-        WalRecord::UpsertVaultState { owner, .. } => Some(*owner),
+        WalRecord::UpsertVaultState { owner, vault, .. }
+            if vault.timelock_ms >= MIN_DAILY_LIMIT_EXEMPT_VAULT_TIMELOCK_MS
+                || vault.pq_guardian_root != Hash32::ZERO
+                || vault.guardian_threshold > 0
+                || (vault.balance.is_zero() && vault.pending.is_empty()) =>
+        {
+            Some(*owner)
+        }
         _ => None,
     };
     record
-        .pocket_updates()
+        .account_updates()
         .iter()
         .filter(|(address, _)| own_vault != Some(*address))
         .filter_map(|(address, new_balance)| {
-            let held = pockets.get(address)?.state.balance;
+            let held = accounts.get(address)?.state.balance;
             held.checked_sub(*new_balance)
                 .filter(|taken| !taken.is_zero())
                 .map(|taken| (*address, taken))
@@ -151,36 +164,36 @@ impl LedgerState {
         self.seal_clock
     }
 
-    /// The day a spend from `state` is charged to: the seal's, or the Pocket's own current day
+    /// The day a spend from `state` is charged to: the seal's, or the Account's own current day
     /// when no seal is being applied.
-    fn spending_day(&self, state: &PocketState) -> u64 {
+    fn spending_day(&self, state: &AccountState) -> u64 {
         self.seal_clock.map_or(state.current_day, |clock| clock.day)
     }
 
-    /// How `address`'s Pocket would stand after spending `amount` now: the one rule for every
-    /// contract spend ([`PocketState::debit_contract`] on the seal's day). Handlers may call it
+    /// How `address`'s Account would stand after spending `amount` now: the one rule for every
+    /// contract spend ([`AccountState::debit_contract`] on the seal's day). Handlers may call it
     /// to word a refusal; the ledger applies it to every record whatever the handler did.
     pub fn contract_debit_preview(
         &self,
         address: &Address,
         amount: Amount,
-    ) -> Result<PocketState, AccountError> {
-        let Some(pocket) = self.pockets.get(address) else {
+    ) -> Result<AccountState, AccountError> {
+        let Some(account) = self.accounts.get(address) else {
             return Err(AccountError::InsufficientBalance {
                 available: Amount::ZERO,
                 requested: amount,
             });
         };
-        let mut next = pocket.state.clone();
-        next.debit_contract(amount, self.spending_day(&pocket.state))?;
+        let mut next = account.state.clone();
+        next.debit_contract(amount, self.spending_day(&account.state))?;
         Ok(next)
     }
 
-    /// Refuses `record` if it takes more from a Pocket than the Pocket's daily limit still
+    /// Refuses `record` if it takes more from an Account than the Account's daily limit still
     /// allows on the seal's day.
     pub fn refuse_over_daily_limit(&self, record: &WalRecord) -> Result<(), DailyLimitExceeded> {
-        for (address, taken) in contract_debits(&self.pockets, record) {
-            if let Err(AccountError::DailyPocketLimitExceeded {
+        for (address, taken) in contract_debits(&self.accounts, record) {
+            if let Err(AccountError::DailyAccountLimitExceeded {
                 remaining_today,
                 requested,
             }) = self.contract_debit_preview(&address, taken)
@@ -222,27 +235,27 @@ impl LedgerState {
         Ok(())
     }
 
-    /// Charges what `record` takes from each Pocket to that Pocket's daily spend, after the
+    /// Charges what `record` takes from each Account to that Account's daily spend, after the
     /// record itself has set the new balances, and counts it as a sign of life at the seal's
     /// epoch. `debits` is [`contract_debits`] of the record, taken before it was applied.
     pub fn charge_contract_debits(&mut self, debits: Vec<(Address, Amount)>, update_acc: bool) {
         for (address, taken) in debits {
-            let Some(pocket) = self.pockets.get(&address) else {
+            let Some(account) = self.accounts.get(&address) else {
                 continue;
             };
-            let day = self.spending_day(&pocket.state);
-            let old_leaf = pocket_leaf_hash(&address, &pocket.state);
-            let Some(pocket) = self.pockets.get_mut(&address) else {
+            let day = self.spending_day(&account.state);
+            let old_leaf = account_leaf_hash(&address, &account.state);
+            let Some(account) = self.accounts.get_mut(&address) else {
                 continue;
             };
-            let state = &mut pocket.state;
+            let state = &mut account.state;
             if day > state.current_day {
                 state.current_day = day;
                 state.daily_spent = Amount::ZERO;
             }
             // Checked when the record was appended; a record read back from the log was too.
             state.daily_spent = state.daily_spent.saturating_add(taken);
-            let new_leaf = pocket_leaf_hash(&address, state);
+            let new_leaf = account_leaf_hash(&address, state);
             if update_acc && new_leaf != old_leaf {
                 self.state_tree.replace(Some(&old_leaf), Some(new_leaf));
             }

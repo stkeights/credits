@@ -34,7 +34,7 @@
 
 //! **Metered cheques** (`xcr_sdk::metered_checks` has the rules).
 //!
-//! A metered cheque lets its payee take money from the drawer's Pocket once, before the
+//! A metered cheque lets its payee take money from the drawer's Account once, before the
 //! cheque expires, up to the latest running total the cheque's meter key signed and never
 //! above the cheque's ceiling. [`NodeRpcRequest::CashOrCancelMeteredCheck`] cashes one (the
 //! payee signs) or cancels one (the drawer signs).
@@ -49,21 +49,21 @@
 //!
 //! **Where it differs from the plain cheque's operation.**
 //!
-//! - *The payee must already have a Pocket.* A cash writes one record, which takes the money
-//!   from the drawer and pays the payee. A payee with no Pocket is refused, as for a payment
-//!   channel or a pledge, and no Pocket is opened on the side.
+//! - *The payee must already have an Account.* A cash writes one record, which takes the money
+//!   from the drawer and pays the payee. A payee with no Account is refused, as for a payment
+//!   channel or a pledge, and no Account is opened on the side.
 //! - *On a network whose accounts must be quantum-safe, so must the meter key be.* Otherwise
 //!   the meter would be the one signature on the way to the money that a classical key could
 //!   make.
 //!
-//! **What cannot be promised.** Nothing is locked for a cheque. If the drawer's Pocket
+//! **What cannot be promised.** Nothing is locked for a cheque. If the drawer's Account
 //! does not hold the amount and the fee when the cash runs, the cash is refused and the cheque
 //! stays uncashed (it may be tried again before it expires). If the drawer cancelled first,
 //! the cheque is dead.
 
-use xcr_contracts::checks::check_cancelled_marker;
+use xcr_contracts::checks::cheque_cancelled_marker;
 use xcr_contracts::metered_checks::{
-    MeterReading, MeteredCash, MeteredCheck, check_metered_cancel_in, check_metered_cash_in,
+    MeterReading, MeteredCash, MeteredCheque, check_metered_cancel_in, check_metered_cash_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
@@ -106,7 +106,7 @@ pub fn cash_or_cancel(
     }
     // The bytes are only laid out here. The rule below checks the id and the drawer's
     // signature, for a cash and for a cancel alike.
-    let Some(chk) = MeteredCheck::decode_unverified(check_bytes) else {
+    let Some(chk) = MeteredCheque::decode_unverified(check_bytes) else {
         return reject(state, id, "this is not a metered cheque");
     };
     if chk.check_id != id {
@@ -120,7 +120,7 @@ pub fn cash_or_cancel(
         // A cancel writes state like any other operation, so the drawer pays the network's
         // minimum fee, taken by the one record it writes.
         let Some(drawer_after) = state
-            .pockets
+            .accounts
             .get(&chk.drawer)
             .and_then(|p| p.state.balance.checked_sub(min_fee))
         else {
@@ -130,18 +130,18 @@ pub fn cash_or_cancel(
                 "the drawer's Pocket cannot pay the fee to cancel",
             );
         };
-        let split = charge_split(ctx.supply_floor_bps, min_fee);
+        let split = charge_split(ctx.legacy_supply_floor_bps, min_fee);
         return Change::receipt(
             vec![
                 WalRecord::SettleCheck {
                     check_id: id,
-                    pocket_updates: vec![(chk.drawer, drawer_after)],
+                    account_updates: vec![(chk.drawer, drawer_after)],
                     fee_burned: split.burned,
-                    auto_onboard_pocket: None,
+                    auto_onboard_account: None,
                 },
                 // The marker that tells a cancelled cheque from a cashed one on chain.
                 WalRecord::RecordSpentNullifiers {
-                    nullifiers: vec![check_cancelled_marker(&id)],
+                    nullifiers: vec![cheque_cancelled_marker(&id)],
                 },
             ],
             Some(split),
@@ -186,7 +186,7 @@ pub fn cash_or_cancel(
     let Some(total_debit) = amount.checked_add(min_fee) else {
         return reject(state, id, "the amount is too large");
     };
-    let Some(drawer_balance) = state.pockets.get(&chk.drawer).map(|p| p.state.balance) else {
+    let Some(drawer_balance) = state.accounts.get(&chk.drawer).map(|p| p.state.balance) else {
         return reject(state, id, "the Pocket this cheque draws on does not exist");
     };
     let mut updates = Vec::with_capacity(2);
@@ -204,9 +204,9 @@ pub fn cash_or_cancel(
                 "the cheque bounced: the drawer's Pocket does not hold the amount and the fee",
             );
         };
-        // Money leaving the drawer must have a Pocket to land in: a credit to a missing Pocket
+        // Money leaving the drawer must have an Account to land in: a credit to a missing Account
         // would vanish.
-        let Some(payee_balance) = state.pockets.get(&chk.payee).map(|p| p.state.balance) else {
+        let Some(payee_balance) = state.accounts.get(&chk.payee).map(|p| p.state.balance) else {
             return reject(
                 state,
                 id,
@@ -217,17 +217,17 @@ pub fn cash_or_cancel(
             return reject(state, id, "the payee's Pocket cannot hold that much");
         };
         // The drawer's debit comes first in the one record this cash writes: the seal that
-        // runs it must have reserved the drawer's Pocket.
+        // runs it must have reserved the drawer's Account.
         updates.push((chk.drawer, drawer_after));
         updates.push((chk.payee, payee_after));
     }
-    let split = charge_split(ctx.supply_floor_bps, min_fee);
+    let split = charge_split(ctx.legacy_supply_floor_bps, min_fee);
     Change::receipt(
         vec![WalRecord::SettleCheck {
             check_id: id,
-            pocket_updates: updates,
+            account_updates: updates,
             fee_burned: split.burned,
-            auto_onboard_pocket: None,
+            auto_onboard_account: None,
         }],
         Some(split),
         id,

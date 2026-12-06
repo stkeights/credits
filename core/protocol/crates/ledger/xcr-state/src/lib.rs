@@ -47,6 +47,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account_spending;
 pub mod archival;
 pub mod cancel_copilots;
 pub mod cancellable_sends;
@@ -60,7 +61,6 @@ pub mod ledger_state;
 pub mod legacy_splits;
 pub mod milestone_pledges;
 pub mod offline_allowances;
-pub mod pocket_spending;
 pub mod pq_pool_check;
 pub mod radix_merkle;
 pub mod records;
@@ -78,10 +78,11 @@ mod wal_table;
 #[cfg(any(test, feature = "samples"))]
 pub mod wal_samples;
 
+pub use account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use archival::{
-    ArchiveInclusionProof, ArchiveRecord, ArchivedBatch, ArchivedPocketLeaf, ArchivedPocketStub,
+    ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, ArchivedBatch,
     DEFAULT_DORMANT_THRESHOLD_EPOCHS, DormantArchiveTree, EpochNullifierArchive, MAX_ARCHIVE_BATCH,
-    RevivalError, TAG_ARCHIVE,
+    MAX_RECENT_FAST_TX_IDS, RevivalError, TAG_ARCHIVE,
 };
 pub use cancel_copilots::StoredCopilot;
 pub use cancellable_sends::{
@@ -102,7 +103,6 @@ pub use milestone_pledges::{
 pub use offline_allowances::{
     StoredOfflineAllowance, StoredOfflineClaim, merge_partitioned_allowances,
 };
-pub use pocket_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use radix_merkle::{
     RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,
 };
@@ -121,3 +121,18 @@ pub use release_probe::release_probe;
 
 #[cfg(feature = "release-suite")]
 pub use wal_vector_tests::check_release_suite;
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `account_spending` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod pocket_spending {
+    pub use super::account_spending::*;
+}
+#[allow(deprecated)]
+pub use archival::ArchivedPocketLeaf;
+#[allow(deprecated)]
+pub use archival::ArchivedPocketStub;
+// xcr-rename: keep-end

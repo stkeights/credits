@@ -16,11 +16,11 @@ pub const MICRO_SCALE: u64 = 1_000_000;
 /// epochs and then clamps the step to 1%. An epoch with no work, or that paid no credits,
 /// leaves the rate where it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EndogenousThermodynamicIndex {
+pub struct WorkPerCreditEma {
     pub work_per_credit_micros_ema: u64,
 }
 
-impl EndogenousThermodynamicIndex {
+impl WorkPerCreditEma {
     pub const fn new(initial_work_per_credit_micros: u64) -> Self {
         Self {
             work_per_credit_micros_ema: if initial_work_per_credit_micros == 0 {
@@ -58,13 +58,22 @@ impl EndogenousThermodynamicIndex {
     }
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `WorkPerCreditEma` (docs/NAMING_MIGRATION.md)"
+)]
+pub type EndogenousThermodynamicIndex = WorkPerCreditEma;
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_work_spike_moves_the_rate_by_at_most_one_percent() {
-        let mut rate = EndogenousThermodynamicIndex::new(1_000_000);
+        let mut rate = WorkPerCreditEma::new(1_000_000);
         let next = rate.observe_epoch(u128::MAX / 4, Amount::from_bits(1));
         assert!(next > 1_000_000 && next <= 1_010_000);
         let down = rate.observe_epoch(1, Amount::from_credits(1_000_000).unwrap());
@@ -74,7 +83,7 @@ mod tests {
 
     #[test]
     fn an_epoch_that_paid_nothing_leaves_the_rate_where_it_was() {
-        let mut rate = EndogenousThermodynamicIndex::new(1_000_000);
+        let mut rate = WorkPerCreditEma::new(1_000_000);
         assert_eq!(rate.observe_epoch(50_000, Amount::ZERO), 1_000_000);
         assert_eq!(
             rate.observe_epoch(0, Amount::from_credits(1).unwrap()),

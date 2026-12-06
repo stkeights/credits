@@ -38,27 +38,27 @@ use xcr_codec::{struct_codec, wire_table};
 use xcr_contracts::wire::{Addr, Codec, Flag01, Hash, List32, Sampler, U32, U64};
 
 use super::{
-    ArchiveRecord, ArchivedPocketLeaf, ArchivedPocketStub, MAX_ARCHIVE_BATCH, SNAPSHOT_CHUNK,
+    ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, MAX_ARCHIVE_BATCH, SNAPSHOT_CHUNK,
 };
 
-/// An archived pocket, in the bytes of [`ArchivedPocketLeaf::to_bytes`].
+/// An archived account, in the bytes of [`ArchivedAccountLeaf::to_bytes`].
 struct Leaf;
-impl Codec<ArchivedPocketLeaf> for Leaf {
-    fn put(&self, value: &ArchivedPocketLeaf, out: &mut Vec<u8>) {
+impl Codec<ArchivedAccountLeaf> for Leaf {
+    fn put(&self, value: &ArchivedAccountLeaf, out: &mut Vec<u8>) {
         out.extend_from_slice(&value.to_bytes());
     }
-    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ArchivedPocketLeaf> {
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ArchivedAccountLeaf> {
         let end = pos.checked_add(LEAF_BYTES)?;
-        let leaf = ArchivedPocketLeaf::from_bytes(bytes.get(*pos..end)?)?;
+        let leaf = ArchivedAccountLeaf::from_bytes(bytes.get(*pos..end)?)?;
         *pos = end;
         Some(leaf)
     }
-    fn len(&self, _: &ArchivedPocketLeaf) -> usize {
+    fn len(&self, _: &ArchivedAccountLeaf) -> usize {
         LEAF_BYTES
     }
-    fn sample(&self, s: &mut Sampler) -> ArchivedPocketLeaf {
+    fn sample(&self, s: &mut Sampler) -> ArchivedAccountLeaf {
         use xcr_contracts::wire::{Amt, Epoch, Pubkey};
-        ArchivedPocketLeaf {
+        ArchivedAccountLeaf {
             address: Addr.sample(s),
             public_key: Pubkey.sample(s),
             balance: Amt.sample(s),
@@ -73,10 +73,10 @@ impl Codec<ArchivedPocketLeaf> for Leaf {
     }
 }
 
-const LEAF_BYTES: usize = super::ARCHIVED_POCKET_LEAF_BYTES;
+const LEAF_BYTES: usize = super::ARCHIVED_ACCOUNT_LEAF_BYTES;
 
 struct_codec! {
-    Stub for ArchivedPocketStub { nonce_floor: U64, outstanding: U32, archived_bits: U64 }
+    Stub for ArchivedAccountStub { nonce_floor: U64, outstanding: U32, archived_bits: U64 }
 }
 
 wire_table! {

@@ -281,8 +281,8 @@ fn wire_fields() -> Result<(), String> {
 
     round_trip("flag no", &Flag, &false)?;
     round_trip("flag yes", &Flag, &true)?;
-    if take_at(&Flag, &[2]) != Some(true) || take_at(&Flag, &[255]) != Some(true) {
-        return fail("flag refused a non-zero byte other than 1");
+    if take_at(&Flag, &[2]).is_some() || take_at(&Flag, &[255]).is_some() {
+        return fail("flag accepted a byte other than 0 or 1");
     }
     if take_at(&Flag, &[]).is_some() {
         return fail("flag accepted an empty buffer");

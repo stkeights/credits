@@ -102,7 +102,7 @@ pub fn register(
     if *fee < ctx.min_fee {
         return reject(state, id, "fee below the network minimum");
     }
-    let Some(balance) = state.pockets.get(owner).map(|p| p.state.balance) else {
+    let Some(balance) = state.accounts.get(owner).map(|p| p.state.balance) else {
         return reject(state, id, "owner Pocket not found");
     };
     let Some(new_balance) = balance.checked_sub(*fee) else {
@@ -127,13 +127,13 @@ pub fn register(
             record.pending_effective_unix.saturating_sub(ctx.now_unix)
         ),
     };
-    let split = charge_split(ctx.supply_floor_bps, *fee);
+    let split = charge_split(ctx.legacy_supply_floor_bps, *fee);
     // This one record takes the fee from the owner and stores the new co-pilot record.
     Change::receipt(
         vec![WalRecord::UpsertCopilot {
             tx_id: id,
             copilot: StoredCopilot::from_record(*owner, &record),
-            pocket_updates: vec![(*owner, new_balance)],
+            account_updates: vec![(*owner, new_balance)],
             fee_burned: split.burned,
         }],
         Some(split),

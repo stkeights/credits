@@ -37,10 +37,10 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::free_transfers::sign_free_transfer;
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId};
 
 use crate::{Ctx, Outcome};
 
@@ -52,15 +52,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(balance, balance),
+                state: AccountState::new(balance, balance),
             },
             true,
         );
@@ -68,10 +68,10 @@ fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -95,9 +95,9 @@ fn accepted(outcome: &Outcome) -> bool {
 }
 
 fn transfer(chain: &ChainDomain, slot_index: u8, amount: Amount) -> NodeRpcRequest {
-    let recipient = pocket_keypair(&BOB).address();
+    let recipient = account_keypair(&BOB).address();
     let day = NOW / 86_400;
-    let (sender, sender_pubkey, tx_id, sig65) =
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
         sign_free_transfer(chain, &ALICE, &recipient, day, slot_index, amount).unwrap();
     NodeRpcRequest::FreeDailyTransfer {
         tx_id,
@@ -107,7 +107,7 @@ fn transfer(chain: &ChainDomain, slot_index: u8, amount: Amount) -> NodeRpcReque
         utc_day: day,
         slot_index,
         amount,
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -115,14 +115,14 @@ fn transfer(chain: &ChainDomain, slot_index: u8, amount: Amount) -> NodeRpcReque
 fn free_transfers_take_their_slots_in_order_and_keep_the_minimum_balance() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let mut state = with_pockets(&[ALICE, BOB], xcr(3));
+    let mut state = with_accounts(&[ALICE, BOB], xcr(3));
     let first = transfer(&chain, 0, xcr(1));
     let Outcome::Write(change) = run(&chain, &first, &mut state, &ctx) else {
         panic!("the first slot is free");
     };
     assert!(change.fees.is_empty());
-    let alice = pocket_keypair(&ALICE).address();
-    assert_eq!(state.pockets[&alice].state.balance, xcr(2));
+    let alice = account_keypair(&ALICE).address();
+    assert_eq!(state.accounts[&alice].state.balance, xcr(2));
 
     // The same transfer again is already settled; a slot out of order is refused.
     assert!(matches!(
@@ -135,7 +135,7 @@ fn free_transfers_take_their_slots_in_order_and_keep_the_minimum_balance() {
         &mut state,
         &ctx
     )));
-    // Slot 1 for 1.5 XCR would leave 0.5 XCR, below the 1 XCR a Pocket keeps.
+    // Slot 1 for 1.5 XCR would leave 0.5 XCR, below the 1 XCR an Account keeps.
     let too_much = Amount::from_bits(xcr(3).bits() / 2);
     assert!(!accepted(&run(
         &chain,
@@ -149,5 +149,5 @@ fn free_transfers_take_their_slots_in_order_and_keep_the_minimum_balance() {
         &mut state,
         &ctx
     )));
-    assert_eq!(state.pockets[&alice].state.balance, xcr(1));
+    assert_eq!(state.accounts[&alice].state.balance, xcr(1));
 }

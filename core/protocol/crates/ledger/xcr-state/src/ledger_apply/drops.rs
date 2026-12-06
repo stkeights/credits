@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The drop update of UpsertHeldGiftOrBurn.
+//! The drop update of UpsertHeldFundsOrBurn.
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredDrop;

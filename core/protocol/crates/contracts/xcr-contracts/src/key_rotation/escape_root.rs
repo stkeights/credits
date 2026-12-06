@@ -39,8 +39,7 @@
 
 use super::{KeyRecord, authorised_spend_key};
 use xcr_crypto::{
-    ForsStatelessKeypair, ForsStatelessPublicKey, PublicKey, Signature, chain_domain_hash,
-    domain_hash,
+    ForsFewTimeKeypair, ForsFewTimePublicKey, PublicKey, Signature, chain_domain_hash, domain_hash,
 };
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
@@ -50,8 +49,8 @@ pub const ESCAPE_KEY_TAG: &str = "XCR.WALLET.ESCAPE_KEY.V1";
 /// The wallet's hash-only escape keypair. It comes from the same seed as the account key, so
 /// it protects against the account's signature algorithms being broken, not against the seed
 /// being stolen. Building it hashes 8,192 leaves.
-pub fn escape_keypair(master_seed: &[u8; 32]) -> ForsStatelessKeypair {
-    ForsStatelessKeypair::from_seed(domain_hash(ESCAPE_KEY_TAG, &[master_seed]).0)
+pub fn escape_keypair(master_seed: &[u8; 32]) -> ForsFewTimeKeypair {
+    ForsFewTimeKeypair::from_seed(domain_hash(ESCAPE_KEY_TAG, &[master_seed]).0)
 }
 
 /// What the account's active key signs to register its escape root. Also the operation's id.
@@ -99,11 +98,11 @@ pub fn escape_root_register_digest_for(
 pub fn sign_escape_root_register(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
-    escape: &ForsStatelessPublicKey,
+    escape: &ForsFewTimePublicKey,
     fee: Amount,
     escape_signed_only: bool,
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let account = kp.address();
     let pubkey = kp.public_key();
     let tx_id = escape_root_register_digest_for(
@@ -118,6 +117,17 @@ pub fn sign_escape_root_register(
     (account, pubkey, tx_id, sig)
 }
 
+/// Maximum FORS escape signatures permitted per registered `escape_root` (`CRYPTO-03`).
+pub const MAX_ESCAPE_SIGNATURES: u8 = 8;
+
+/// Deterministic nullifier slot recording one FORS escape signature under `escape_root`.
+pub fn escape_sig_use_nullifier(escape_root: &Hash32, slot: u8) -> Hash32 {
+    domain_hash(
+        "XCR.NULLIFIER.FORS_ESCAPE_USE.V1",
+        &[escape_root.as_bytes(), &[slot]],
+    )
+}
+
 /// Why registering an escape root is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeRootError {
@@ -127,6 +137,8 @@ pub enum EscapeRootError {
     BadSignature,
     /// The account already has an escape root. It is set once.
     AlreadyRegistered,
+    /// The escape root is all-zero or already registered to another account.
+    InvalidEscapeRoot,
 }
 
 impl core::fmt::Display for EscapeRootError {
@@ -135,6 +147,7 @@ impl core::fmt::Display for EscapeRootError {
             Self::NotTheActiveKey => "that key may not act for this account",
             Self::BadSignature => "invalid escape key registration signature",
             Self::AlreadyRegistered => "this account already has an escape key; it is set once",
+            Self::InvalidEscapeRoot => "invalid or already-claimed escape key root",
         })
     }
 }
@@ -160,6 +173,9 @@ pub fn check_escape_root_registration(
     }
     if current_key_record.is_some_and(|r| r.escape_root.is_some()) {
         return Err(EscapeRootError::AlreadyRegistered);
+    }
+    if *escape_root == Hash32::ZERO {
+        return Err(EscapeRootError::InvalidEscapeRoot);
     }
     let digest = escape_root_register_digest_for(
         chain,

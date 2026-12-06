@@ -46,7 +46,7 @@ impl LedgerState {
         &mut self,
         tx_id: Hash32,
         state: StoredSessionState,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
@@ -56,7 +56,7 @@ impl LedgerState {
             let old_h = old.as_ref().map(session_state_leaf_hash);
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
         self.finalized_txs.insert(tx_id);
     }

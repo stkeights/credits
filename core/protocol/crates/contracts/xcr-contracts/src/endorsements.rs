@@ -83,7 +83,7 @@ pub fn sign_endorsement_issue(
     if !(1..=32).contains(&schema.trim().len()) {
         return Err("schema must be 1..=32 bytes");
     }
-    let mut kp = crate::keys::pocket_keypair(endorser_seed);
+    let mut kp = crate::keys::account_keypair(endorser_seed);
     let endorser = kp.address();
     let att_id = endorsement_issue_digest(
         chain,
@@ -95,8 +95,8 @@ pub fn sign_endorsement_issue(
         fee,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, att_id.as_bytes());
-    Ok((endorser, kp.public_key(), att_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, att_id.as_bytes());
+    Ok((endorser, kp.public_key(), att_id, signature_bytes))
 }
 
 pub fn endorsement_revoke_digest(
@@ -116,13 +116,13 @@ pub fn sign_endorsement_revoke(
     endorser_seed: &[u8; 32],
     endorsement_id: &Hash32,
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(endorser_seed);
+    let mut kp = crate::keys::account_keypair(endorser_seed);
     let endorser = kp.address();
     let rev_id = endorsement_revoke_digest(chain, &endorser, endorsement_id);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, rev_id.as_bytes());
-    (endorser, kp.public_key(), rev_id, sig65)
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, rev_id.as_bytes());
+    (endorser, kp.public_key(), rev_id, signature_bytes)
 }
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `actor` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -131,14 +131,14 @@ pub fn verify_endorsement_sig(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_endorsement_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         actor,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -149,9 +149,9 @@ pub fn verify_endorsement_sig_in(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, signature_bytes)
 }
 // ---------------------------------------------------------------------------------------------
 // Endorsement proofs: what an endorser hands the subject, and what the subject shows others.

@@ -166,7 +166,7 @@ impl Drop for StealthKeypair {
 }
 
 /// Combines both shared secrets with the transcript into the output's key-derivation value.
-pub(crate) fn stealth_kdf(
+pub(crate) fn derive_stealth_tweak(
     x25519_shared: &[u8; 32],
     kem_shared: &[u8; 32],
     ephemeral_pub: &[u8; 32],
@@ -186,7 +186,7 @@ pub(crate) fn stealth_kdf(
 }
 
 /// Derives an independent 32-byte memo encryption key from `(x25519_shared, kem_shared)` so
-/// publishing `kdf` on-chain when claiming a stealth output NEVER reveals encrypted memo contents!
+/// publishing `stealth_tweak` on-chain when claiming a stealth output NEVER reveals encrypted memo contents!
 pub(crate) fn stealth_memo_key(
     x25519_shared: &[u8; 32],
     kem_shared: &[u8; 32],
@@ -207,19 +207,19 @@ pub(crate) fn stealth_memo_key(
     .0
 }
 
-pub(crate) fn one_time_address(spend_pub: &[u8; 32], kdf: &[u8; 32]) -> Address {
-    Address(domain_hash("XCR.STEALTH.OT_ADDR.V2", &[spend_pub, kdf]).0)
+pub(crate) fn one_time_address(spend_pub: &[u8; 32], stealth_tweak: &[u8; 32]) -> Address {
+    Address(domain_hash("XCR.STEALTH.OT_ADDR.V2", &[spend_pub, stealth_tweak]).0)
 }
 
 pub(crate) fn claim_message(
     chain: &ChainDomain,
     one_time_address: &Address,
-    claimant_pocket: &Address,
+    claimant_account: &Address,
 ) -> Hash32 {
     chain_domain_hash(
         "XCR.STEALTH.CLAIM_MSG.V3",
         chain,
-        &[one_time_address.as_bytes(), claimant_pocket.as_bytes()],
+        &[one_time_address.as_bytes(), claimant_account.as_bytes()],
     )
 }
 
@@ -246,7 +246,7 @@ fn spend_pub_for_seed(seed: &[u8; 32]) -> [u8; 32] {
 
 /// Scans one announced output with the scanning keys: recomputes the shared secret from both the
 /// X25519 exchange and ML-KEM decapsulation, filters on the view tag and checks the one-time
-/// address. Returns `(kdf, memo_key)` on a match.
+/// address. Returns `(stealth_tweak, memo_key)` on a match.
 fn open_output(
     scan_secret: &[u8; 32],
     prepared_kem_dk: &PreparedMlKemDecapsKey,
@@ -260,14 +260,15 @@ fn open_output(
     let mut kem_shared = ML_KEM_768
         .decapsulate_prepared(prepared_kem_dk, &output.kem_ciphertext)
         .ok()?;
-    let kdf = stealth_kdf(
+    let stealth_tweak = derive_stealth_tweak(
         &shared,
         &kem_shared,
         &output.ephemeral_pub,
         &output.kem_ciphertext,
         spend_pub,
     );
-    if kdf.0[0] != output.view_tag || one_time_address(spend_pub, &kdf.0) != output.one_time_address
+    if stealth_tweak.0[0] != output.view_tag
+        || one_time_address(spend_pub, &stealth_tweak.0) != output.one_time_address
     {
         zeroize_bytes(&mut shared);
         zeroize_bytes(&mut kem_shared);
@@ -282,7 +283,7 @@ fn open_output(
     );
     zeroize_bytes(&mut shared);
     zeroize_bytes(&mut kem_shared);
-    Some((kdf.0, memo_key))
+    Some((stealth_tweak.0, memo_key))
 }
 
 /// Encoded [`StealthViewKey`] length: `scan_secret ‖ kem_d ‖ kem_z ‖ spend_pub` (128 bytes).
@@ -291,7 +292,7 @@ pub const STEALTH_VIEW_KEY_BYTES: usize = 128;
 /// **Watch-only stealth keys**: the scanning half of a [`StealthKeypair`], without the spend key.
 ///
 /// A device holding it finds the payments sent to the stealth address, reads their memos and
-/// learns each output's claim witness (`kdf`), but can't claim anything: a claim needs a hybrid
+/// learns each output's claim witness (`stealth_tweak`), but can't claim anything: a claim needs a hybrid
 /// signature by the spend key ([`StealthKeypair::sign_claim`]), which stays on the device that
 /// holds the seed. It does reveal which payments are yours, so it is private, not public.
 #[derive(Clone)]
@@ -445,8 +446,8 @@ impl StealthKeypair {
         })
     }
 
-    /// Scans an announced output and returns `(kdf, memo_key)` on a match, where `memo_key` is
-    /// cryptographically separated from `kdf` so on-chain claim proofs never expose encrypted memos.
+    /// Scans an announced output and returns `(stealth_tweak, memo_key)` on a match, where `memo_key` is
+    /// cryptographically separated from `stealth_tweak` so on-chain claim proofs never expose encrypted memos.
     pub fn scan_and_open_with_memo_key(
         &self,
         output: &StealthOutput,
@@ -461,9 +462,10 @@ impl StealthKeypair {
 
     /// Scans an announced output: recomputes the shared secret from both the X25519 exchange
     /// and ML-KEM decapsulation, filters on the view tag, checks the one-time address, and
-    /// returns the `kdf` witness on a match.
+    /// returns the `stealth_tweak` witness on a match.
     pub fn scan_and_open(&self, output: &StealthOutput) -> Option<[u8; 32]> {
-        self.scan_and_open_with_memo_key(output).map(|(kdf, _)| kdf)
+        self.scan_and_open_with_memo_key(output)
+            .map(|(stealth_tweak, _)| stealth_tweak)
     }
 
     /// Parallel batch version of [`Self::scan_and_open_with_memo_key`].
@@ -502,20 +504,26 @@ impl StealthKeypair {
 
     /// Scans an output and returns its one-time spending seed on a match.
     pub fn scan_output(&self, output: &StealthOutput) -> Option<[u8; 32]> {
-        let kdf = self.scan_and_open(output)?;
-        Some(domain_hash("XCR.STEALTH.OT_SPEND_SEED.V2", &[&self.spend_seed, &kdf]).0)
+        let stealth_tweak = self.scan_and_open(output)?;
+        Some(
+            domain_hash(
+                "XCR.STEALTH.OT_SPEND_SEED.V2",
+                &[&self.spend_seed, &stealth_tweak],
+            )
+            .0,
+        )
     }
 
-    /// Signs the claim sweeping `one_time_address` into `claimant_pocket` with the hybrid spend
+    /// Signs the claim sweeping `one_time_address` into `claimant_account` with the hybrid spend
     /// key. The signature embeds the spend key bundle (5,359 bytes), so it verifies from the
     /// 32-byte `spend_pub` alone.
     pub fn sign_claim(
         &self,
         chain: &ChainDomain,
         one_time_address: &Address,
-        claimant_pocket: &Address,
+        claimant_account: &Address,
     ) -> Vec<u8> {
-        let msg = claim_message(chain, one_time_address, claimant_pocket);
+        let msg = claim_message(chain, one_time_address, claimant_account);
         let mut kp = self.spend_kp.clone();
         kp.sign_publishing_key_bundle(msg.as_bytes())
             .expect("stealth spend keys are hybrid")
@@ -523,18 +531,18 @@ impl StealthKeypair {
     }
 }
 
-/// Verifies a stealth claim: `one_time_address` must be derived from `(spend_pub, kdf)`, and
+/// Verifies a stealth claim: `one_time_address` must be derived from `(spend_pub, stealth_tweak)`, and
 /// `claim_signature` must be a valid hybrid (Schnorr **and** ML-DSA-65) signature by the spend key
-/// committed to by `spend_pub`. Even the sender, who knows `kdf`, can't claim.
+/// committed to by `spend_pub`. Even the sender, who knows `stealth_tweak`, can't claim.
 pub fn verify_stealth_claim(
     chain: &ChainDomain,
     one_time_address: &Address,
-    claimant_pocket: &Address,
+    claimant_account: &Address,
     spend_pub: &[u8; 32],
-    kdf: &[u8; 32],
+    stealth_tweak: &[u8; 32],
     claim_signature: &[u8],
 ) -> bool {
-    if one_time_address_for(spend_pub, kdf) != *one_time_address
+    if one_time_address_for(spend_pub, stealth_tweak) != *one_time_address
         || claim_signature.len() > HYBRID_SIGNATURE_WITH_KEY_BYTES
     {
         return false;
@@ -543,18 +551,32 @@ pub fn verify_stealth_claim(
         scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
         merkle_root: Hash32(*spend_pub),
     };
-    let msg = claim_message(chain, one_time_address, claimant_pocket);
+    let msg = claim_message(chain, one_time_address, claimant_account);
     Signature::from_bytes(claim_signature).is_some_and(|sig| spend_key.verify(msg.as_bytes(), &sig))
 }
 
-/// The one-time address for `(spend_pub, kdf)`.
-pub fn one_time_address_for(spend_pub: &[u8; 32], kdf: &[u8; 32]) -> Address {
-    one_time_address(spend_pub, kdf)
+/// The one-time address for `(spend_pub, stealth_tweak)`.
+pub fn one_time_address_for(spend_pub: &[u8; 32], stealth_tweak: &[u8; 32]) -> Address {
+    one_time_address(spend_pub, stealth_tweak)
+}
+
+/// Computes a 1-byte recipient scan tag from `shared_secret_prefix` (for example an X25519 ECDH
+/// shared secret) so a scanning recipient can discard ~255/256 unrelated outputs before running
+/// ML-KEM-768 decapsulation (`SR-21`).
+#[inline]
+pub fn compute_view_tag(shared_secret_prefix: &[u8]) -> u8 {
+    domain_hash("XCR.STEALTH.SCAN_TAG.V1", &[shared_secret_prefix]).as_bytes()[0]
+}
+
+/// Returns `true` when `tag` matches [`compute_view_tag`] for `shared_secret_prefix` (`SR-21`).
+#[inline]
+pub fn matches_view_tag(tag: u8, shared_secret_prefix: &[u8]) -> bool {
+    compute_view_tag(shared_secret_prefix) == tag
 }
 
 /// Sender side: derives an unlinkable stealth destination from `recipient`'s public keys and
-/// returns `(output, kdf, memo_key)` where `memo_key` is cryptographically independent of the
-/// on-chain claim witness `kdf`.
+/// returns `(output, stealth_tweak, memo_key)` where `memo_key` is cryptographically independent of the
+/// on-chain claim witness `stealth_tweak`.
 pub fn derive_stealth_output_with_memo_key(
     recipient: &StealthMetaAddress,
     ephemeral_seed: &[u8; 32],
@@ -570,7 +592,7 @@ pub fn derive_stealth_output_with_memo_key(
     let encapsulated = ML_KEM_768.encapsulate_internal(&recipient.scan_kem_ek, &kem_m);
     zeroize_bytes(&mut kem_m);
     let (mut kem_shared, kem_ciphertext) = encapsulated.ok()?;
-    let kdf = stealth_kdf(
+    let stealth_tweak = derive_stealth_tweak(
         &shared,
         &kem_shared,
         &ephemeral_pub,
@@ -590,21 +612,22 @@ pub fn derive_stealth_output_with_memo_key(
         StealthOutput {
             ephemeral_pub,
             kem_ciphertext,
-            view_tag: kdf.0[0],
-            one_time_address: one_time_address(&recipient.spend_pub, &kdf.0),
+            view_tag: stealth_tweak.0[0],
+            one_time_address: one_time_address(&recipient.spend_pub, &stealth_tweak.0),
         },
-        kdf.0,
+        stealth_tweak.0,
         memo_key,
     ))
 }
 
 /// Sender side: derives an unlinkable stealth destination from `recipient`'s public keys and
-/// returns it with the `kdf` witness. `None` if the recipient's ML-KEM or X25519 key is invalid.
+/// returns it with the `stealth_tweak` witness. `None` if the recipient's ML-KEM or X25519 key is invalid.
 pub fn derive_stealth_output(
     recipient: &StealthMetaAddress,
     ephemeral_seed: &[u8; 32],
 ) -> Option<(StealthOutput, [u8; 32])> {
-    derive_stealth_output_with_memo_key(recipient, ephemeral_seed).map(|(out, kdf, _)| (out, kdf))
+    derive_stealth_output_with_memo_key(recipient, ephemeral_seed)
+        .map(|(out, stealth_tweak, _)| (out, stealth_tweak))
 }
 
 /// Maximum UTF-8 byte length of an end-to-end encrypted stealth payment memo (`64` bytes).
@@ -612,7 +635,7 @@ pub const MAX_STEALTH_MEMO_BYTES: usize = 64;
 
 /// Seals a short invoice/receipt memo (`<= 64` UTF-8 bytes after trimming, cut at a character
 /// boundary) for one stealth output: ChaCha20-Poly1305 under a key derived from that output's
-/// `memo_key` (from [`derive_stealth_output_with_memo_key`]), never from `kdf`, which the
+/// `memo_key` (from [`derive_stealth_output_with_memo_key`]), never from `stealth_tweak`, which the
 /// recipient publishes when claiming. The output is the ciphertext followed by a 16-byte tag,
 /// 17..=80 bytes, and empty if `memo` is. Every key seals one memo only, so the nonce is zero.
 pub fn seal_stealth_memo(memo_key: &[u8; 32], memo: &str) -> Vec<u8> {
@@ -659,7 +682,7 @@ fn stealth_memo_aead_key(memo_key: &[u8; 32]) -> [u8; 32] {
 }
 
 /// LEGACY, read-only: opens a memo written by the retired SHA-256 keystream cipher
-/// (`XCR.STEALTH.MEMO_ENC.V1`), under whichever key the old sender used (`memo_key`, or `kdf`
+/// (`XCR.STEALTH.MEMO_ENC.V1`), under whichever key the old sender used (`memo_key`, or `stealth_tweak`
 /// for the oldest senders). Only for showing memos on receipts made before the switch to
 /// [`seal_stealth_memo`]; nothing writes this format any more.
 pub fn open_legacy_stealth_memo_v1(key: &[u8; 32], sealed: &[u8]) -> Option<String> {
@@ -706,31 +729,76 @@ pub(crate) fn seal_legacy_stealth_memo_v1(key: &[u8; 32], memo: &str) -> Vec<u8>
     ct
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `derive_stealth_tweak` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub(crate) fn stealth_kdf(
+    x25519_shared: &[u8; 32],
+    kem_shared: &[u8; 32],
+    ephemeral_pub: &[u8; 32],
+    kem_ciphertext: &[u8],
+    spend_pub: &[u8; 32],
+) -> Hash32 {
+    derive_stealth_tweak(
+        x25519_shared,
+        kem_shared,
+        ephemeral_pub,
+        kem_ciphertext,
+        spend_pub,
+    )
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `compute_view_tag` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn compute_scan_tag(shared_secret_prefix: &[u8]) -> u8 {
+    compute_view_tag(shared_secret_prefix)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `matches_view_tag` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn matches_scan_tag(tag: u8, shared_secret_prefix: &[u8]) -> bool {
+    matches_view_tag(tag, shared_secret_prefix)
+}
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod memo_tests {
     use super::*;
 
     fn output(seed: u8) -> (StealthKeypair, StealthOutput, [u8; 32], [u8; 32]) {
         let kp = StealthKeypair::from_seed(&[seed; 32]);
-        let (out, kdf, memo_key) =
+        let (out, stealth_tweak, memo_key) =
             derive_stealth_output_with_memo_key(&kp.meta_address(), &[seed ^ 0x5a; 32]).unwrap();
-        (kp, out, kdf, memo_key)
+        (kp, out, stealth_tweak, memo_key)
     }
 
     #[test]
     fn a_memo_opens_only_under_its_outputs_memo_key() {
-        let (kp, out, kdf, memo_key) = output(3);
+        let (kp, out, stealth_tweak, memo_key) = output(3);
         let sealed = seal_stealth_memo(&memo_key, "  rent for March  ");
         assert_eq!(sealed.len(), "rent for March".len() + 16);
-        let (scan_kdf, scan_memo_key) = kp.scan_and_open_with_memo_key(&out).unwrap();
-        assert_eq!((scan_kdf, scan_memo_key), (kdf, memo_key));
+        let (scan_stealth_tweak, scan_memo_key) = kp.scan_and_open_with_memo_key(&out).unwrap();
+        assert_eq!(
+            (scan_stealth_tweak, scan_memo_key),
+            (stealth_tweak, memo_key)
+        );
         assert_eq!(
             open_stealth_memo(&scan_memo_key, &sealed).as_deref(),
             Some("rent for March")
         );
         // The claim witness that goes on chain opens nothing.
-        assert_eq!(open_stealth_memo(&kdf, &sealed), None);
-        assert_eq!(open_legacy_stealth_memo_v1(&kdf, &sealed), None);
+        assert_eq!(open_stealth_memo(&stealth_tweak, &sealed), None);
+        assert_eq!(open_legacy_stealth_memo_v1(&stealth_tweak, &sealed), None);
         // Another output's key opens nothing; a flipped bit is caught.
         let (_, _, _, other) = output(4);
         assert_eq!(open_stealth_memo(&other, &sealed), None);
@@ -770,6 +838,29 @@ mod memo_tests {
         assert_eq!(
             decrypt_stealth_memo(&key, &new).as_deref(),
             Some("old note")
+        );
+    }
+
+    #[test]
+    fn recipient_scan_tag_matches_deterministically_with_one_in_256_false_positive_rate() {
+        let secret = domain_hash("XCR.TEST.SCAN_TAG.SECRET", &[b"recipient-shared-secret"]).0;
+        let tag = compute_view_tag(&secret);
+        assert_eq!(tag, compute_view_tag(&secret));
+        assert!(matches_view_tag(tag, &secret));
+        assert!(!matches_view_tag(tag.wrapping_add(1), &secret));
+
+        let sample_count = 4_096u32;
+        let mut false_positives = 0usize;
+        for idx in 0..sample_count {
+            let distinct = domain_hash("XCR.TEST.SCAN_TAG.DISTINCT", &[&idx.to_le_bytes()]).0;
+            if matches_view_tag(tag, &distinct) {
+                false_positives += 1;
+            }
+        }
+        // Expected collisions over 4,096 distinct inputs is `4,096 / 256 = 16` (~0.39%).
+        assert!(
+            (4..=36).contains(&false_positives),
+            "expected ~16/4096 (~1/256) scan-tag collisions, observed {false_positives}"
         );
     }
 }

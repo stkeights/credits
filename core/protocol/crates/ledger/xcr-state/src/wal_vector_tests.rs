@@ -65,13 +65,14 @@ pub fn tagged_unchecked(record: &WalRecord) -> Vec<u8> {
 fn kind(record: &WalRecord) -> &'static str {
     match record {
         WalRecord::PublishKeyBundle { .. } => "PublishKeyBundle",
-        WalRecord::UpsertPocket { .. } => "UpsertPocket",
+        WalRecord::UpsertAccount { .. } => "UpsertPocket",
         WalRecord::RecordFastFinality { .. } => "RecordFastFinality",
         WalRecord::OpenSeal { .. } => "OpenSeal",
         WalRecord::RecordSealCompute { .. } => "RecordSealCompute",
         WalRecord::RestoreReleaseHandover { .. } => "RestoreReleaseHandover",
         WalRecord::SetPqPoolFastState { .. } => "SetPqPoolFastState",
         WalRecord::SetSignalTally { .. } => "SetSignalTally",
+        WalRecord::SetTrailingFeeEms { .. } => "SetFeeYear",
         WalRecord::RecordEpochSettlement { .. } => "RecordEpochSettlement",
         WalRecord::UpsertVault { .. } => "UpsertVault",
         WalRecord::ClaimStealthUtxo { .. } => "ClaimStealthUtxo",
@@ -91,7 +92,7 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::UpsertGovOrShield { .. } => "UpsertGovOrShield",
         WalRecord::UpsertLiquidityPool { .. } => "UpsertLiquidityPool",
         WalRecord::UpsertPriceOrFreeTransfer { .. } => "UpsertPriceOrFreeTransfer",
-        WalRecord::UpsertHeldGiftOrBurn { .. } => "UpsertHeldGiftOrBurn",
+        WalRecord::UpsertHeldFundsOrBurn { .. } => "UpsertHeldGiftOrBurn",
         WalRecord::UpsertRestrictedKey { .. } => "UpsertRestrictedKey",
         WalRecord::UpsertPqPool { .. } => "UpsertPqPool",
         WalRecord::RecordSpentNullifiers { .. } => "RecordSpentNullifiers",
@@ -113,7 +114,7 @@ fn kind(record: &WalRecord) -> &'static str {
     }
 }
 
-const KIND_COUNT: usize = 46;
+const KIND_COUNT: usize = 47;
 
 /// One line per sample: its name, size, tag, length and the SHA-256 of `tag ‖ payload`, and
 /// the bytes themselves when there are few.
@@ -223,15 +224,15 @@ pub(super) fn leaf_lines() -> String {
                 Some(crate::estate_escrow_leaf_hash(owner, escrow))
             }
             WalRecord::UpsertOfflineAllowance { allowance, .. } => allowance.leaf_hash(),
-            // A key record is committed through its Pocket's slot, not as a leaf of its own.
+            // A key record is committed through its Account's slot, not as a leaf of its own.
             WalRecord::SetKeyRecord {
                 address, record, ..
             } => Some(xcr_contracts::key_rotation::key_record_commitment(
                 address,
                 Some(record),
             )),
-            WalRecord::UpsertPocket { address, state, .. } => {
-                Some(crate::state_leaves::pocket_leaf_hash(address, state))
+            WalRecord::UpsertAccount { address, state, .. } => {
+                Some(crate::state_leaves::account_leaf_hash(address, state))
             }
             _ => continue,
         };
@@ -292,7 +293,7 @@ pub fn check_release_suite() -> Result<(usize, usize, usize), String> {
     Ok((records, refused, leaves))
 }
 
-/// The state-root leaves of Pockets, legacy states and offline allowances are hashes of the same bytes
+/// The state-root leaves of Accounts, legacy states and offline allowances are hashes of the same bytes
 /// their log records hold, so they are pinned too, in `tests/vectors/wal_leaf_hashes.txt`
 /// (also written before the record table replaced the hand-written encoder). A changed line
 /// means nodes would disagree about the state root.

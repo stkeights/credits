@@ -58,7 +58,7 @@ use crate::{LedgerState, WalRecord};
 /// A trade-only key as the ledger keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredTradeKey {
-    /// The Pocket the key trades for.
+    /// The Account the key trades for.
     pub owner: Address,
     /// The key itself. Its address is the delegate the key is stored under.
     pub proxy_pubkey: PublicKey,
@@ -167,7 +167,7 @@ impl LedgerState {
                 key: key.clone(),
                 order_updates: Vec::<StoredOrder>::new(),
                 asset_updates: Vec::new(),
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })
             .collect()

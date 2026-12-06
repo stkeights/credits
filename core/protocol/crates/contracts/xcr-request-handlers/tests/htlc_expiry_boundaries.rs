@@ -45,11 +45,11 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::htlc_offers::{generate_htlc_secret, sign_htlc_lock};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_request_handlers::{Ctx, Outcome};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, EpochId, Hash32};
 
 const LOCKED_AT: u64 = 1_800_000_000;
 const EXPIRY: u64 = LOCKED_AT + 3_600;
@@ -65,12 +65,12 @@ fn ctx_at(now_unix: u64, epoch: u64) -> Ctx {
 fn funded_state() -> LedgerState {
     let mut state = LedgerState::new();
     for seed in [SENDER_SEED, RECIPIENT_SEED] {
-        let kp = pocket_keypair(&seed);
+        let kp = account_keypair(&seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -83,11 +83,11 @@ fn funded_state() -> LedgerState {
 
 fn lock_request(expiry_unix: u64, fee: Amount) -> NodeRpcRequest {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let recipient = pocket_keypair(&RECIPIENT_SEED).address();
+    let recipient = account_keypair(&RECIPIENT_SEED).address();
     let (_, hashlock) = generate_htlc_secret(&SECRET_SEED);
     let amount = Amount::from_credits(5).unwrap();
     let salt = [7; 16];
-    let (sender, sender_pubkey, escrow_id, sig65) = sign_htlc_lock(
+    let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
         &chain,
         &SENDER_SEED,
         &recipient,
@@ -107,7 +107,7 @@ fn lock_request(expiry_unix: u64, fee: Amount) -> NodeRpcRequest {
         hashlock,
         expiry_unix,
         salt,
-        sig65,
+        signature_bytes,
     }
 }
 

@@ -39,7 +39,7 @@
 
 use xcr_contracts::onchain_names::{
     format_xcr_handle, handle_register_digest, handle_release_digest, handle_transfer_digest,
-    normalize_xcr_handle, registration_fee_for_handle, verify_handle_sig_in,
+    normalize_xcr_handle, registration_fee_for_handle_at_epoch, verify_handle_sig_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, StoredOnchainHandle, WalRecord};
@@ -48,7 +48,7 @@ use xcr_types::{Address, Amount, ChainDomain};
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
 
 /// `RegisterOrTransferHandle`: registers a free handle to the actor for its registration fee,
-/// or moves the actor's handle to another registered Pocket. One `UpsertHandle` record.
+/// or moves the actor's handle to another registered Account. One `UpsertHandle` record.
 pub fn register_or_transfer(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -65,7 +65,7 @@ pub fn register_or_transfer(
         stealth_uri,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -89,11 +89,17 @@ pub fn register_or_transfer(
         if state.handles.contains_key(&clean) {
             return reject(state, *tx_id, "handle @name.xcr is already registered");
         }
-        let req_fee = registration_fee_for_handle(&clean);
+        let eval_epoch = state.seal_clock.map_or(state.latest_epoch.0, |c| c.epoch.0);
+        let req_fee = registration_fee_for_handle_at_epoch(
+            &clean,
+            eval_epoch,
+            ctx.state_hygiene.launch_handle_dutch_epochs,
+            state.handles.len(),
+        );
         let expected = handle_register_digest(chain, &clean, actor, stealth_uri, *fee);
         if *fee < req_fee
             || expected != *tx_id
-            || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, sig65)
+            || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
         {
             return reject(
                 state,
@@ -111,22 +117,22 @@ pub fn register_or_transfer(
         if cur_h.owner != *actor
             || *fee < ctx.min_fee
             || expected != *tx_id
-            || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, sig65)
-            || !state.pockets.contains_key(target_owner)
+            || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
+            || !state.accounts.contains_key(target_owner)
         {
             return reject(state, *tx_id, "invalid handle transfer");
         }
-        (*target_owner, state.pockets[target_owner].public_key)
+        (*target_owner, state.accounts[target_owner].public_key)
     };
 
-    let Some(cur_bal) = state.pockets.get(actor).map(|p| p.state.balance) else {
+    let Some(cur_bal) = state.accounts.get(actor).map(|p| p.state.balance) else {
         return reject(state, *tx_id, "actor Pocket not found");
     };
     let Some(new_bal) = cur_bal.checked_sub(*fee) else {
         return reject(state, *tx_id, "insufficient XCR for handle fee");
     };
 
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let now_epoch = state.latest_epoch.0;
     // Once handles can change hands by release and expiry, the epoch marks when the current
     // owner took the handle: an owner who only moves it to a new stealth address keeps it.
@@ -149,7 +155,7 @@ pub fn register_or_transfer(
                 stealth_uri: stealth_uri.clone(),
                 owner_since_epoch,
             },
-            pocket_updates: vec![(*actor, new_bal)],
+            account_updates: vec![(*actor, new_bal)],
             fee_burned: fs.burned,
         }],
         Some(fs),
@@ -174,7 +180,7 @@ pub fn release(
         owner_pubkey,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -203,7 +209,7 @@ pub fn release(
     let expected = handle_release_digest(chain, normalized_name, owner, *fee, salt);
     if held.owner != *owner
         || expected != *tx_id
-        || !verify_handle_sig_in(state, owner_pubkey, owner, tx_id, sig65)
+        || !verify_handle_sig_in(state, owner_pubkey, owner, tx_id, signature_bytes)
     {
         return reject(
             state,
@@ -215,18 +221,18 @@ pub fn release(
         return reject(state, *tx_id, "fee below the base fee");
     }
     let Some(new_bal) = state
-        .pockets
+        .accounts
         .get(owner)
         .and_then(|p| p.state.balance.checked_sub(*fee))
     else {
         return reject(state, *tx_id, "insufficient XCR for handle fee");
     };
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
         vec![WalRecord::ReleaseHandle {
             tx_id: *tx_id,
             name: normalized_name.clone(),
-            pocket_updates: vec![(*owner, new_bal)],
+            account_updates: vec![(*owner, new_bal)],
             fee_burned: fs.burned,
         }],
         Some(fs),

@@ -45,12 +45,12 @@ impl LedgerState {
         tx_id: Hash32,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
         self.apply_dex_and_asset_updates(order_updates, asset_updates, update_acc);
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
         self.finalized_txs.insert(tx_id);
     }

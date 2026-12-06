@@ -128,8 +128,8 @@ fn register_guardian_key(
             "guardian key registration must be signed by the account key",
         );
     }
-    if !state.pockets.contains_key(&r.owner) {
-        return reject(state, r.tx_id, "account not found");
+    if !state.accounts.contains_key(&r.owner) || !state.wallet_holds_xcr(&r.owner) {
+        return reject(state, r.tx_id, "funded account not found");
     }
     let prev = state.guardian_key(&r.owner).map(to_record);
     if let Err(e) =

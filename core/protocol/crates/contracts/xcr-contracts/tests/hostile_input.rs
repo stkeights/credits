@@ -42,7 +42,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use xcr_contracts::bundles::{BundleOp, decode_bundle_ops, encode_bundle_ops};
 use xcr_contracts::cancel_copilot::{CopilotChange, parse_copilot_key_code};
-use xcr_contracts::checks::DigitalCheck;
+use xcr_contracts::checks::DigitalCheque;
 use xcr_contracts::credscript::{
     CredOp, CredScript, CredWitnessItem, decode_witness_stack, encode_witness_stack,
 };
@@ -50,7 +50,7 @@ use xcr_contracts::drops::decode_drop_uri;
 use xcr_contracts::endorsements::EndorsementProof;
 use xcr_contracts::htlc_offers::AtomicSwapOffer;
 use xcr_contracts::limited_keys::LimitedKeyGrant;
-use xcr_contracts::metered_checks::{MeterReading, MeteredCheck};
+use xcr_contracts::metered_checks::{MeterReading, MeteredCheque};
 use xcr_contracts::offline_allowance::{OfflineAllowanceTerms, OfflinePayment};
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_crypto::{PublicKey, SignatureScheme};
@@ -148,7 +148,7 @@ fn never_panics<T>(what: &str, rng: &mut XorShift, valid: &[u8], decode: impl Fn
 
 fn key(b: u8) -> PublicKey {
     PublicKey {
-        scheme: SignatureScheme::PocketSchnorr25519,
+        scheme: SignatureScheme::AccountSchnorr25519,
         merkle_root: Hash32::from_bytes([b; 32]),
     }
 }
@@ -165,7 +165,7 @@ fn id(b: u8) -> Hash32 {
 fn hostile_contract_records_never_panic() {
     let mut rng = XorShift(0x434f_4e54_0001);
 
-    let check = DigitalCheck {
+    let check = DigitalCheque {
         check_id: id(1),
         drawer: addr(2),
         drawer_pubkey: key(3),
@@ -173,10 +173,10 @@ fn hostile_contract_records_never_panic() {
         max_amount: Amount::from_bits(500),
         expiry_unix: 1_900_000_000,
         salt: [5; 16],
-        drawer_sig65: vec![6; 65],
+        drawer_signature_bytes: vec![6; 65],
     };
     never_panics("check", &mut rng, &check.to_bytes(), |b: &[u8]| {
-        DigitalCheck::from_bytes(&CHAIN, b)
+        DigitalCheque::from_bytes(&CHAIN, b)
     });
 
     for session_secret in [None, Some([9; 32])] {
@@ -189,7 +189,7 @@ fn hostile_contract_records_never_panic() {
             allowed_recipient: Some(addr(5)),
             expiry_unix: 7,
             salt: [8; 16],
-            owner_sig65: vec![1; 65],
+            owner_signature_bytes: vec![1; 65],
             session_secret,
         };
         never_panics("limited key", &mut rng, &grant.to_bytes(), |b: &[u8]| {
@@ -222,7 +222,7 @@ fn hostile_contract_records_never_panic() {
         CredScript::from_bytes,
     );
     let witness = encode_witness_stack(&[
-        CredWitnessItem::Signature65(vec![1; 65]),
+        CredWitnessItem::SignatureBytes(vec![1; 65]),
         CredWitnessItem::ThresholdSigs(vec![(0, vec![2; 65]), (2, vec![3; 65])]),
         CredWitnessItem::Preimage32([4; 32]),
     ]);
@@ -238,7 +238,7 @@ fn hostile_contract_records_never_panic() {
         hashlock: id(5),
         timelock_secs: 3_600,
         expiry_unix: 6,
-        signature_65: vec![7; 65],
+        signature_bytes: vec![7; 65],
     };
     never_panics("swap offer", &mut rng, &offer.to_bytes(), |b: &[u8]| {
         AtomicSwapOffer::from_bytes(&CHAIN, b)
@@ -267,7 +267,7 @@ fn hostile_contract_records_never_panic() {
     ]);
     never_panics("bundle", &mut rng, &ops, decode_bundle_ops);
 
-    let metered = MeteredCheck {
+    let metered = MeteredCheque {
         check_id: id(1),
         drawer: addr(2),
         drawer_pubkey: key(3),
@@ -283,10 +283,10 @@ fn hostile_contract_records_never_panic() {
         "metered check",
         &mut rng,
         &bytes,
-        MeteredCheck::decode_unverified,
+        MeteredCheque::decode_unverified,
     );
     never_panics("metered check", &mut rng, &bytes, |b: &[u8]| {
-        MeteredCheck::from_bytes(&CHAIN, b)
+        MeteredCheque::from_bytes(&CHAIN, b)
     });
     let reading = MeterReading {
         check_id: id(1),

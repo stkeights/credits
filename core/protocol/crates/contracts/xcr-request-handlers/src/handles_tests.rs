@@ -37,33 +37,33 @@
 //! table.
 
 use xcr_consensus::{HandleExpiryRules, NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::onchain_names::{sign_handle_register, sign_handle_release};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, FeeSplit, PocketState};
+use xcr_types::{AccountState, Amount, EpochId, FeeSplit};
 
 use crate::{Ctx, Outcome};
 
 const NOW: u64 = 1_800_000_000;
 
-fn ctx(supply_floor_bps: u16, handle_expiry: HandleExpiryRules) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16, handle_expiry: HandleExpiryRules) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         handle_expiry,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn with_pocket(seed: &[u8; 32]) -> LedgerState {
+fn with_account(seed: &[u8; 32]) -> LedgerState {
     let mut state = LedgerState::new();
-    let kp = pocket_keypair(seed);
+    let kp = account_keypair(seed);
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(50).unwrap(),
                 Amount::from_credits(50).unwrap(),
             ),
@@ -75,7 +75,7 @@ fn with_pocket(seed: &[u8; 32]) -> LedgerState {
 
 fn register_request() -> NodeRpcRequest {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let (normalized_name, actor, actor_pubkey, fee, tx_id, sig65) =
+    let (normalized_name, actor, actor_pubkey, fee, tx_id, signature_bytes) =
         sign_handle_register(&chain, &[1; 32], "@alice.xcr", "").unwrap();
     NodeRpcRequest::RegisterOrTransferHandle {
         is_transfer: false,
@@ -87,7 +87,7 @@ fn register_request() -> NodeRpcRequest {
         stealth_uri: String::new(),
         fee,
         salt: [0; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -102,7 +102,7 @@ fn handle_fees_follow_the_supply_rule_when_charged() {
         unreachable!()
     };
     for floor in [0, 5_000] {
-        let state = with_pocket(&[1; 32]);
+        let state = with_account(&[1; 32]);
         let Some(Outcome::Write(change)) = crate::execute(
             &chain,
             &req,
@@ -131,7 +131,7 @@ fn handle_fees_follow_the_supply_rule_when_charged() {
 #[test]
 fn release_follows_the_rule_table() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let mut state = with_pocket(&[1; 32]);
+    let mut state = with_account(&[1; 32]);
     let on = ctx(0, HandleExpiryRules::FIVE_YEARS);
     let Some(Outcome::Write(change)) = crate::execute(&chain, &register_request(), &state, &on)
     else {
@@ -140,7 +140,7 @@ fn release_follows_the_rule_table() {
     for record in change.records {
         state.apply_in_memory(record, true);
     }
-    let (normalized_name, owner, owner_pubkey, tx_id, sig65) =
+    let (normalized_name, owner, owner_pubkey, tx_id, signature_bytes) =
         sign_handle_release(&chain, &[1; 32], "@alice.xcr", on.min_fee, [3; 16]).unwrap();
     let release = NodeRpcRequest::ReleaseHandle {
         tx_id,
@@ -149,7 +149,7 @@ fn release_follows_the_rule_table() {
         owner_pubkey,
         fee: on.min_fee,
         salt: [3; 16],
-        sig65,
+        signature_bytes,
     };
     let off = ctx(0, HandleExpiryRules::OFF);
     let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {

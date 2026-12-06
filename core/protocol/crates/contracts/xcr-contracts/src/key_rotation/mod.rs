@@ -55,7 +55,7 @@
 //! epoch it names ([`RotationLimits`]).
 
 use xcr_crypto::{
-    ForsStatelessKeypair, KeyRotationCert, Keypair, PublicKey, RotationAuth, Signature,
+    ForsFewTimeKeypair, KeyRotationCert, Keypair, PublicKey, RotationAuth, Signature,
     SignatureScheme, domain_hash,
 };
 use xcr_types::{Address, ChainDomain, EpochId, Hash32};
@@ -80,9 +80,9 @@ pub struct KeyRecord {
 /// Domain tag of [`key_record_commitment`].
 pub const KEY_RECORD_COMMITMENT_TAG: &str = "XCR.ACCOUNT.KEY_RECORD.V1";
 
-/// What an account's Pocket commits to in its reserved slot (`PocketState::aux_commitment`):
+/// What an account's Account commits to in its reserved slot (`AccountState::aux_commitment`):
 /// the hash of its key record, so the state root commits to who may act for the account. An
-/// account with no record keeps the slot at zero, as every Pocket had before rotation existed.
+/// account with no record keeps the slot at zero, as every Account had before rotation existed.
 pub fn key_record_commitment(account: &Address, record: Option<&KeyRecord>) -> Hash32 {
     let Some(r) = record else {
         return Hash32::ZERO;
@@ -243,6 +243,8 @@ pub enum KeyRotationError {
     /// The certificate is signed by the outgoing key, and the network or the account accepts
     /// only key changes signed by the escape key.
     OutgoingKeyNotAccepted,
+    /// The FORS escape key has reached its maximum safe signature budget (`MAX_ESCAPE_SIGNATURES`).
+    EscapeSignaturesExhausted,
 }
 
 impl core::fmt::Display for KeyRotationError {
@@ -288,6 +290,9 @@ impl core::fmt::Display for KeyRotationError {
             Self::BadEscapeSignature => f.write_str("the escape key did not sign the key change"),
             Self::OutgoingKeyNotAccepted => f.write_str(
                 "only key changes signed by the escape key are accepted for this account",
+            ),
+            Self::EscapeSignaturesExhausted => f.write_str(
+                "escape key signature budget exhausted: at most 8 escape-signed key changes are allowed",
             ),
         }
     }
@@ -343,7 +348,9 @@ pub fn check_key_rotation(
     if cert.new_pubkey == cert.previous_pubkey {
         return Err(KeyRotationError::SameKey);
     }
-    if !limits.allowed_new_schemes.contains(&cert.new_pubkey.scheme) {
+    if !limits.allowed_new_schemes.contains(&cert.new_pubkey.scheme)
+        || !cert.new_pubkey.scheme.is_pq_safe()
+    {
         return Err(KeyRotationError::SchemeNotAllowed);
     }
     let effective = cert.effective_epoch.0;
@@ -407,9 +414,24 @@ pub fn check_key_rotation(
     })
 }
 
+/// Allocates the next unused FORS signature budget slot (`0..MAX_ESCAPE_SIGNATURES`) for
+/// `escape_root`, or refuses with [`KeyRotationError::EscapeSignaturesExhausted`] (`CRYPTO-03`).
+pub fn next_escape_sig_nullifier(
+    escape_root: &Hash32,
+    mut is_spent: impl FnMut(&Hash32) -> bool,
+) -> Result<Hash32, KeyRotationError> {
+    for slot in 0..MAX_ESCAPE_SIGNATURES {
+        let nullifier = escape_sig_use_nullifier(escape_root, slot);
+        if !is_spent(&nullifier) {
+            return Ok(nullifier);
+        }
+    }
+    Err(KeyRotationError::EscapeSignaturesExhausted)
+}
+
 /// Signs a routine rotation of `account` from the key of `outgoing_seed` to the key of
 /// `incoming_seed`, as generation `generation`, for epoch `effective_epoch`. Both seeds are
-/// wallet seeds ([`crate::keys::pocket_keypair`]).
+/// wallet seeds ([`crate::keys::account_keypair`]).
 pub fn sign_key_rotation(
     chain: &ChainDomain,
     account: &Address,
@@ -418,8 +440,8 @@ pub fn sign_key_rotation(
     incoming_seed: &[u8; 32],
     effective_epoch: EpochId,
 ) -> Result<KeyRotationCert, &'static str> {
-    let mut outgoing = crate::keys::pocket_keypair(outgoing_seed);
-    let mut incoming = crate::keys::pocket_keypair(incoming_seed);
+    let mut outgoing = crate::keys::account_keypair(outgoing_seed);
+    let mut incoming = crate::keys::account_keypair(incoming_seed);
     let previous_pubkey = outgoing.public_key();
     let new_pubkey = incoming.public_key();
     if previous_pubkey == new_pubkey {
@@ -451,11 +473,11 @@ pub fn sign_key_rotation_with_escape(
     account: &Address,
     generation: u32,
     previous_pubkey: &PublicKey,
-    escape: &ForsStatelessKeypair,
+    escape: &ForsFewTimeKeypair,
     incoming_seed: &[u8; 32],
     effective_epoch: EpochId,
 ) -> Result<KeyRotationCert, &'static str> {
-    let mut incoming = crate::keys::pocket_keypair(incoming_seed);
+    let mut incoming = crate::keys::account_keypair(incoming_seed);
     let new_pubkey = incoming.public_key();
     if *previous_pubkey == new_pubkey {
         return Err("the new key is the same as the current key");
@@ -489,14 +511,15 @@ fn sign_cert(kp: &mut Keypair, digest: &Hash32) -> Result<Signature, &'static st
 
 mod escape_root;
 pub use escape_root::{
-    ESCAPE_KEY_TAG, EscapeRootError, check_escape_root_registration, escape_keypair,
-    escape_root_register_digest, escape_root_register_digest_for, sign_escape_root_register,
+    ESCAPE_KEY_TAG, EscapeRootError, MAX_ESCAPE_SIGNATURES, check_escape_root_registration,
+    escape_keypair, escape_root_register_digest, escape_root_register_digest_for,
+    escape_sig_use_nullifier, sign_escape_root_register,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{ACCOUNT_SCHEME, pocket_keypair};
+    use crate::keys::{ACCOUNT_SCHEME, account_keypair};
     use xcr_types::Amount;
 
     const S0: [u8; 32] = [0x11; 32];
@@ -513,7 +536,7 @@ mod tests {
     };
 
     fn pk(seed: &[u8; 32]) -> PublicKey {
-        pocket_keypair(seed).public_key()
+        account_keypair(seed).public_key()
     }
 
     fn account() -> Address {
@@ -571,15 +594,15 @@ mod tests {
         assert!(!authorised_spend_key(&a, Some(&rec(0, &S0)), &pk(&S1)));
         // Same root under another scheme is another key.
         let twin = PublicKey {
-            scheme: SignatureScheme::PocketSchnorr25519,
+            scheme: SignatureScheme::AccountSchnorr25519,
             merkle_root: pk(&S1).merkle_root,
         };
         assert!(!authorised_spend_key(&a, Some(&r1), &twin));
 
         // The signature check built on it.
         let digest = Hash32::from_bytes([5; 32]);
-        let mut old = pocket_keypair(&S0);
-        let mut new = pocket_keypair(&S1);
+        let mut old = account_keypair(&S0);
+        let mut new = account_keypair(&S1);
         let old_sig = crate::keys::sign_self_contained(&mut old, digest.as_bytes());
         let new_sig = crate::keys::sign_self_contained(&mut new, digest.as_bytes());
         assert!(verify_account_sig(&a, None, &pk(&S0), &digest, &old_sig));
@@ -732,7 +755,7 @@ mod tests {
         let digest =
             KeyRotationCert::signing_digest(&crate::TEST_CHAIN, &a, 2, &pk(&S1), &pk(&THIEF), E);
         forged.auth = RotationAuth::OutgoingSpendKey(
-            pocket_keypair(&THIEF)
+            account_keypair(&THIEF)
                 .sign_publishing_key_bundle(digest.as_bytes())
                 .unwrap(),
         );
@@ -777,7 +800,7 @@ mod tests {
         assert_eq!(rotate(None, &same, 1_000), Err(KeyRotationError::SameKey));
         // An incoming key of a scheme the network does not accept for accounts.
         let mut weak = sign_key_rotation(&crate::TEST_CHAIN, &a, 1, &S0, &S1, E).unwrap();
-        weak.new_pubkey.scheme = SignatureScheme::PocketSchnorr25519;
+        weak.new_pubkey.scheme = SignatureScheme::AccountSchnorr25519;
         assert_eq!(
             rotate(None, &weak, 1_000),
             Err(KeyRotationError::SchemeNotAllowed)
@@ -986,7 +1009,7 @@ mod tests {
         .unwrap();
         // A second registration, by the same key, is refused: even its own root again.
         let thief_root = escape_keypair(&THIEF).public_key().root;
-        let mut kp = pocket_keypair(&S0);
+        let mut kp = account_keypair(&S0);
         let again = crate::keys::sign_self_contained(
             &mut kp,
             escape_root_register_digest(&crate::TEST_CHAIN, &a, &key, &thief_root, fee).as_bytes(),
@@ -1053,7 +1076,7 @@ mod tests {
             ),
             Err(EscapeRootError::NotTheActiveKey)
         );
-        let mut new_kp = pocket_keypair(&S1);
+        let mut new_kp = account_keypair(&S1);
         let new_sig = crate::keys::sign_self_contained(
             &mut new_kp,
             escape_root_register_digest(&crate::TEST_CHAIN, &a, &pk(&S1), &root, fee).as_bytes(),
@@ -1204,18 +1227,18 @@ mod tests {
         let a = account();
         let digest = Hash32::from_bytes([7; 32]);
         let sign = |seed: &[u8; 32]| {
-            crate::keys::sign_self_contained(&mut pocket_keypair(seed), digest.as_bytes())
+            crate::keys::sign_self_contained(&mut account_keypair(seed), digest.as_bytes())
         };
         let (old_sig, new_sig) = (sign(&S0), sign(&S1));
         let rotated = OneRecord(a, rec(1, &S1));
         // Before any rotation the twin and the stateless form agree.
-        assert!(crate::keys::verify_pocket_sig(
+        assert!(crate::keys::verify_address_sig(
             &pk(&S0),
             &a,
             &digest,
             &old_sig
         ));
-        assert!(crate::keys::verify_pocket_sig_in(
+        assert!(crate::keys::verify_address_sig_in(
             &NotRotated,
             &pk(&S0),
             &a,
@@ -1224,21 +1247,21 @@ mod tests {
         ));
         // After it, only the ledger-aware twin follows: the first key is refused and the new
         // key accepted for the same address.
-        assert!(!crate::keys::verify_pocket_sig_in(
+        assert!(!crate::keys::verify_address_sig_in(
             &rotated,
             &pk(&S0),
             &a,
             &digest,
             &old_sig
         ));
-        assert!(crate::keys::verify_pocket_sig_in(
+        assert!(crate::keys::verify_address_sig_in(
             &rotated,
             &pk(&S1),
             &a,
             &digest,
             &new_sig
         ));
-        assert!(!crate::keys::verify_pocket_sig(
+        assert!(!crate::keys::verify_address_sig(
             &pk(&S1),
             &a,
             &digest,

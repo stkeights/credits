@@ -55,9 +55,9 @@ pub const MAX_CREDSCRIPT_STACK: usize = 32;
 pub enum CredOp {
     PushTrue,
     PushFalse,
-    /// Consumes `Signature65` witness item and pushes `pk.verify(spend_digest, sig)`.
+    /// Consumes `SignatureBytes` witness item and pushes `pk.verify(spend_digest, sig)`.
     CheckSig(PublicKey),
-    /// Consumes `k` distinct `(key_idx, sig65)` witness items and pushes `true` iff `>= k` verify.
+    /// Consumes `k` distinct `(key_idx, signature_bytes)` witness items and pushes `true` iff `>= k` verify.
     CheckThreshold {
         k: u8,
         keys: Vec<PublicKey>,
@@ -78,7 +78,7 @@ pub enum CredOp {
 /// Witness items consumed sequentially by `CheckSig`, `CheckThreshold`, and `Sha256Eq`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredWitnessItem {
-    Signature65(Vec<u8>),
+    SignatureBytes(Vec<u8>),
     ThresholdSigs(Vec<(u8, Vec<u8>)>),
     Preimage32([u8; 32]),
 }
@@ -116,7 +116,7 @@ impl CredScript {
 
     /// Ready-made **Dead-Man's Switch / Inheritance Vault**:
     /// Owner can spend anytime (`branch 1`), OR Heir can spend once `now_unix >= unlock_unix` (`branch 2`).
-    /// Witness layout: `[Signature65(owner_or_empty), Signature65(heir_or_empty)]`.
+    /// Witness layout: `[SignatureBytes(owner_or_empty), SignatureBytes(heir_or_empty)]`.
     pub fn inheritance_vault(owner: PublicKey, heir: PublicKey, unlock_unix: u64) -> Self {
         Self {
             ops: vec![
@@ -144,8 +144,37 @@ impl CredScript {
         domain_hash("XCR.CREDSCRIPT.HASH.V1", &[&self.to_bytes()])
     }
 
-    ///Deterministically evaluates `self` in `O(ops.len())` time with zero dynamic loops.
+    /// Deterministically evaluates `self` in `O(ops.len())` time with zero dynamic loops.
     pub fn evaluate(&self, witness: &[CredWitnessItem], ctx: &CredEvalContext) -> bool {
+        self.evaluate_inner(witness, &ctx.spend_digest, ctx.now_unix, |expected| {
+            ctx.primary_recipient == *expected
+        })
+    }
+
+    /// Evaluates `self` against the full payout slice (`STATE-07`), requiring `!payouts.is_empty()`
+    /// and that every payout recipient equals `expected` when `CredOp::RequireRecipient` runs.
+    pub fn evaluate_payouts(
+        &self,
+        witness: &[CredWitnessItem],
+        spend_digest: &Hash32,
+        now_unix: u64,
+        payouts: &[(Address, Amount)],
+    ) -> bool {
+        if payouts.is_empty() {
+            return false;
+        }
+        self.evaluate_inner(witness, spend_digest, now_unix, |expected| {
+            payouts.iter().all(|(dest, _)| dest == expected)
+        })
+    }
+
+    fn evaluate_inner(
+        &self,
+        witness: &[CredWitnessItem],
+        spend_digest: &Hash32,
+        now_unix: u64,
+        recipient_matches: impl Fn(&Address) -> bool,
+    ) -> bool {
         if self.ops.is_empty() || self.ops.len() > MAX_CREDSCRIPT_OPS {
             return false;
         }
@@ -157,12 +186,13 @@ impl CredScript {
                 CredOp::PushTrue => Some(true),
                 CredOp::PushFalse => Some(false),
                 CredOp::CheckSig(pk) => {
-                    let Some(CredWitnessItem::Signature65(sig_bytes)) = witness.get(wit_idx) else {
+                    let Some(CredWitnessItem::SignatureBytes(sig_bytes)) = witness.get(wit_idx)
+                    else {
                         return false;
                     };
                     wit_idx += 1;
                     let ok = Signature::from_bytes(sig_bytes)
-                        .is_some_and(|sig| pk.verify(ctx.spend_digest.as_bytes(), &sig));
+                        .is_some_and(|sig| pk.verify(spend_digest.as_bytes(), &sig));
                     Some(ok)
                 }
                 CredOp::CheckThreshold { k, keys } => {
@@ -182,7 +212,7 @@ impl CredScript {
                         }
                         used_mask |= 1u16 << i;
                         if let Some(sig) = Signature::from_bytes(sig_bytes)
-                            && keys[i].verify(ctx.spend_digest.as_bytes(), &sig)
+                            && keys[i].verify(spend_digest.as_bytes(), &sig)
                         {
                             valid_count = valid_count.saturating_add(1);
                         }
@@ -196,9 +226,9 @@ impl CredScript {
                     wit_idx += 1;
                     Some(Hash32(sha256(pre)) == *expected)
                 }
-                CredOp::AfterUnix(ts) => Some(ctx.now_unix >= *ts),
-                CredOp::BeforeUnix(ts) => Some(ctx.now_unix <= *ts),
-                CredOp::RequireRecipient(addr) => Some(ctx.primary_recipient == *addr),
+                CredOp::AfterUnix(ts) => Some(now_unix >= *ts),
+                CredOp::BeforeUnix(ts) => Some(now_unix <= *ts),
+                CredOp::RequireRecipient(addr) => Some(recipient_matches(addr)),
                 CredOp::Not => {
                     let Some(a) = stack.pop() else {
                         return false;
@@ -379,7 +409,7 @@ pub fn encode_witness_stack(items: &[CredWitnessItem]) -> Vec<u8> {
     out.push(items.len() as u8);
     for item in items {
         match item {
-            CredWitnessItem::Signature65(s) => {
+            CredWitnessItem::SignatureBytes(s) => {
                 out.push(1);
                 push_witness_sig(&mut out, s);
             }
@@ -413,7 +443,7 @@ pub fn decode_witness_stack(raw: &[u8]) -> Option<Vec<CredWitnessItem>> {
         match tag {
             1 => {
                 let s = take_witness_sig(raw, &mut pos)?;
-                out.push(CredWitnessItem::Signature65(s));
+                out.push(CredWitnessItem::SignatureBytes(s));
             }
             2 => {
                 let n = *raw.get(pos)? as usize;
@@ -490,13 +520,13 @@ pub fn sign_script_vault_lock(
     fee: Amount,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let depositor = kp.address();
     let pk = kp.public_key();
     let vault_id = script_vault_lock_digest(chain, &depositor, script_hash, amount, fee, &salt);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, vault_id.as_bytes());
-    let sig65 = sig_vec;
-    (depositor, pk, vault_id, sig65)
+    let signature_bytes = sig_vec;
+    (depositor, pk, vault_id, signature_bytes)
 }
 
 #[cfg(test)]
@@ -506,8 +536,8 @@ mod tests {
 
     #[test]
     fn credscript_inheritance_and_2of3_escrow_evaluate_deterministically() {
-        let mut mom = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x11; 32]);
-        let mut heir = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x22; 32]);
+        let mut mom = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x11; 32]);
+        let mut heir = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x22; 32]);
         let script = CredScript::inheritance_vault(mom.public_key(), heir.public_key(), 2_000_000);
         let parsed = CredScript::from_uri(&script.to_uri()).unwrap();
         assert_eq!(parsed, script);
@@ -518,8 +548,8 @@ mod tests {
         let heir_sig = heir.sign(digest.as_bytes()).to_bytes();
 
         let wit = vec![
-            CredWitnessItem::Signature65(vec![0u8; 65]),
-            CredWitnessItem::Signature65(heir_sig),
+            CredWitnessItem::SignatureBytes(vec![0u8; 65]),
+            CredWitnessItem::SignatureBytes(heir_sig),
         ];
         // Heir CANNOT spend before unlock_unix (1_999_999 < 2_000_000):
         assert!(!parsed.evaluate(
@@ -543,8 +573,8 @@ mod tests {
         // Mom CAN spend immediately at t = 1_000!
         let mom_sig = mom.sign(digest.as_bytes()).to_bytes();
         let mom_wit = vec![
-            CredWitnessItem::Signature65(mom_sig),
-            CredWitnessItem::Signature65(vec![0u8; 65]),
+            CredWitnessItem::SignatureBytes(mom_sig),
+            CredWitnessItem::SignatureBytes(vec![0u8; 65]),
         ];
         assert!(parsed.evaluate(
             &mom_wit,

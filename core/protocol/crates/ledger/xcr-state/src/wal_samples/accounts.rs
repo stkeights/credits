@@ -43,7 +43,7 @@ use xcr_types::{
 };
 
 use super::Maker;
-use crate::archival::{ArchiveRecord, ArchivedPocketLeaf, ArchivedPocketStub, MAX_ARCHIVE_BATCH};
+use crate::archival::{ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, MAX_ARCHIVE_BATCH};
 use crate::cancel_copilots::StoredCopilot;
 use crate::cancellable_sends::StoredCancellableSend;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
@@ -62,11 +62,11 @@ pub(super) fn key_bundle(m: &mut Maker) -> WalRecord {
     }
 }
 
-pub(super) fn pocket(m: &mut Maker) -> WalRecord {
-    WalRecord::UpsertPocket {
+pub(super) fn account(m: &mut Maker) -> WalRecord {
+    WalRecord::UpsertAccount {
         address: m.addr(),
         public_key: m.pubkey(),
-        state: m.pocket_state(),
+        state: m.account_state(),
     }
 }
 
@@ -159,7 +159,7 @@ pub(super) fn epoch_settlement(m: &mut Maker) -> WalRecord {
         minted_emission: m.amt(),
         worker_fees: m.amt(),
         burned_fees: m.amt(),
-        payouts: m.pockets(m.many()),
+        payouts: m.accounts(m.many()),
     }
 }
 
@@ -177,8 +177,8 @@ pub(super) fn claim_stealth(m: &mut Maker) -> WalRecord {
     WalRecord::ClaimStealthUtxo {
         tx_id: m.hash(),
         one_time_address: m.addr(),
-        claimant_pocket: m.addr(),
-        new_pocket_balance: m.amt(),
+        claimant_account: m.addr(),
+        new_account_balance: m.amt(),
         fee_burned: m.amt(),
         claim_nullifier: m.hash(),
     }
@@ -223,8 +223,8 @@ pub(super) fn offline_allowance(m: &mut Maker) -> WalRecord {
             closed: m.flag(),
             claims: claims(m, m.pick(0, 3, MAX_STORED_OFFLINE_CLAIMS)),
         },
-        auto_onboard_pocket: m.opt(Maker::onboard),
-        pocket_updates: m.pockets(m.many()),
+        auto_onboard_account: m.opt(Maker::onboard),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -284,7 +284,7 @@ pub(super) fn cancellable_send(m: &mut Maker) -> WalRecord {
             status: m.u8() % 3,
             copilot_at_creation,
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -297,7 +297,7 @@ pub(super) fn copilot(m: &mut Maker) -> WalRecord {
             current: m.opt(Maker::pubkey),
             pending: m.opt(|m| (m.opt(Maker::pubkey), m.u64())),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -384,7 +384,7 @@ pub(super) fn vault_state(m: &mut Maker) -> WalRecord {
             next_withdrawal_id: m.u64(),
             pending: (0..m.few()).map(|_| pending(m)).collect(),
         },
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
         fee_burned: m.amt(),
     }
 }
@@ -400,7 +400,7 @@ pub(super) fn archive_batch(m: &mut Maker) -> WalRecord {
 pub(super) fn archive_revive(m: &mut Maker) -> WalRecord {
     WalRecord::Archive(ArchiveRecord::Revive {
         archive_root: m.hash(),
-        leaf: ArchivedPocketLeaf {
+        leaf: ArchivedAccountLeaf {
             address: m.addr(),
             public_key: m.pubkey(),
             balance: m.amt(),
@@ -419,7 +419,7 @@ pub(super) fn archive_snapshot(m: &mut Maker) -> WalRecord {
             .collect(),
         stubs: (0..m.pick(0, 3, 800))
             .map(|_| {
-                let stub = ArchivedPocketStub {
+                let stub = ArchivedAccountStub {
                     nonce_floor: m.u64(),
                     outstanding: m.u64() as u32,
                     archived_bits: m.u64(),
@@ -441,6 +441,15 @@ pub(super) fn key_record(m: &mut Maker) -> WalRecord {
             escape_signed_only: m.flag(),
         },
         fee_burned: m.amt(),
-        pocket_updates: m.pockets(m.many()),
+        account_updates: m.accounts(m.many()),
+    }
+}
+
+pub(super) fn trailing_fee_ems(m: &mut Maker) -> WalRecord {
+    let lo = m.u64() as u128;
+    let hi = m.u64() as u128;
+    WalRecord::SetTrailingFeeEms {
+        trailing_fee_ems_bits: (hi << 64) | lo,
+        unreplenished_archived_bits: m.u64(),
     }
 }

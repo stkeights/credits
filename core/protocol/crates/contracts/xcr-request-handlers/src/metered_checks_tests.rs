@@ -34,14 +34,16 @@
 
 //! The metered cheque operation as a pure function: a cash writes one record that debits the
 //! drawer amount plus fee and credits the payee, and, unlike a plain cheque, never opens a
-//! Pocket for a payee who has none.
+//! Account for a payee who has none.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
-use xcr_contracts::metered_checks::{MeterReading, MeteredCheck, meter_keypair, sign_metered_cash};
+use xcr_contracts::keys::account_keypair;
+use xcr_contracts::metered_checks::{
+    MeterReading, MeteredCheque, meter_keypair, sign_metered_cash,
+};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::{Ctx, Outcome};
 
@@ -54,15 +56,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                state: AccountState::new(xcr(50), xcr(50)),
             },
             true,
         );
@@ -70,10 +72,10 @@ fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         hybrid_accounts_only: false,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
@@ -81,10 +83,10 @@ fn ctx(supply_floor_bps: u16) -> Ctx {
 
 fn cash_request() -> NodeRpcRequest {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let chk = MeteredCheck::issue(
+    let chk = MeteredCheque::issue(
         &chain,
         &DRAWER,
-        pocket_keypair(&PAYEE).address(),
+        account_keypair(&PAYEE).address(),
         xcr(10),
         NOW + 3_600,
         meter_keypair(&METER).public_key(),
@@ -110,7 +112,7 @@ fn cash_request() -> NodeRpcRequest {
 #[test]
 fn a_cash_pays_the_payee_in_one_record() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_pockets(&[DRAWER, PAYEE]);
+    let state = with_accounts(&[DRAWER, PAYEE]);
     let req = cash_request();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
@@ -121,9 +123,9 @@ fn a_cash_pays_the_payee_in_one_record() {
         assert_eq!(change.fees, vec![split]);
         let [
             WalRecord::SettleCheck {
-                pocket_updates,
+                account_updates,
                 fee_burned,
-                auto_onboard_pocket: None,
+                auto_onboard_account: None,
                 ..
             },
         ] = change.records.as_slice()
@@ -132,23 +134,23 @@ fn a_cash_pays_the_payee_in_one_record() {
         };
         assert_eq!(*fee_burned, split.burned);
         assert_eq!(
-            pocket_updates,
+            account_updates,
             &vec![
                 (
-                    pocket_keypair(&DRAWER).address(),
+                    account_keypair(&DRAWER).address(),
                     xcr(47).checked_sub(ctx.min_fee).unwrap()
                 ),
-                (pocket_keypair(&PAYEE).address(), xcr(53)),
+                (account_keypair(&PAYEE).address(), xcr(53)),
             ]
         );
     }
 }
 
-/// A payee with no Pocket is refused rather than given one.
+/// A payee with no Account is refused rather than given one.
 #[test]
-fn a_payee_without_a_pocket_is_refused() {
+fn a_payee_without_an_account_is_refused() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_pockets(&[DRAWER]);
+    let state = with_accounts(&[DRAWER]);
     let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {
         accepted: false,
         message,

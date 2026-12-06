@@ -39,9 +39,12 @@ use xcr_contracts::tokens::{TokenIssue, token_send_digest};
 use xcr_crypto::Signature;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, StoredToken, WalRecord};
-use xcr_types::{Amount, ChainDomain};
+use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+
+/// Maximum tokens returned in one `AssetPortfolio` response (`SR-11`).
+pub const MAX_TOKEN_PORTFOLIO_PAGE: usize = 256;
 
 /// `IssueToken`: mints a fixed supply of a new token to its issuer, who pays the fee.
 pub fn issue(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
@@ -54,7 +57,7 @@ pub fn issue(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         decimals,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -71,18 +74,21 @@ pub fn issue(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         decimals: *decimals,
         fee: *fee,
         salt: *salt,
-        sig65: sig65.clone(),
+        signature_bytes: signature_bytes.clone(),
     };
-    if !mint.verify_in(state, chain) || *fee < ctx.min_fee {
+    let required_fee = ctx
+        .min_fee
+        .max(Amount::from_bits(ctx.state_hygiene.token_issue_bond_bits));
+    if !mint.verify_in(state, chain) || *fee < required_fee {
         return reject(state, *asset_id, "invalid TokenIssue signature or params");
     }
-    let Some(iss_bal) = state.pockets.get(issuer).map(|p| p.state.balance) else {
+    let Some(iss_bal) = state.accounts.get(issuer).map(|p| p.state.balance) else {
         return reject(state, *asset_id, "issuer Pocket not found");
     };
     let Some(new_iss_bal) = iss_bal.checked_sub(*fee) else {
         return reject(state, *asset_id, "insufficient fee balance");
     };
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
         vec![WalRecord::UpsertToken {
             tx_id: *asset_id,
@@ -94,7 +100,7 @@ pub fn issue(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
                 decimals: *decimals,
             }),
             balance_updates: vec![(*issuer, *asset_id, *total_supply)],
-            pocket_updates: vec![(*issuer, new_iss_bal)],
+            account_updates: vec![(*issuer, new_iss_bal)],
             fee_burned: fs.burned,
         }],
         Some(fs),
@@ -116,7 +122,7 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         units,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -132,15 +138,15 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         });
     }
     let expected = token_send_digest(chain, asset_id, sender, recipient, *units, *fee, salt);
-    let sig_ok =
-        Signature::from_bytes(sig65).is_some_and(|s| sender_pubkey.verify(expected.as_bytes(), &s));
+    let sig_ok = Signature::from_bytes(signature_bytes)
+        .is_some_and(|s| sender_pubkey.verify(expected.as_bytes(), &s));
     if !may_act(state, sender, sender_pubkey)
         || expected != *xfer_id
         || !sig_ok
         || *units == 0
         || *fee < ctx.min_fee
         || !state.tokens.contains_key(asset_id)
-        || !state.pockets.contains_key(recipient)
+        || !state.accounts.contains_key(recipient)
     {
         return reject(state, *xfer_id, "invalid token transfer");
     }
@@ -152,7 +158,7 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     if cur_units < *units {
         return reject(state, *xfer_id, "insufficient token units");
     }
-    let Some(snd_bal) = state.pockets.get(sender).map(|p| p.state.balance) else {
+    let Some(snd_bal) = state.accounts.get(sender).map(|p| p.state.balance) else {
         return reject(state, *xfer_id, "sender Pocket not found");
     };
     let Some(new_snd_bal) = snd_bal.checked_sub(*fee) else {
@@ -172,13 +178,13 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         ]
     };
     let ticker = &state.tokens[asset_id].ticker;
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
         vec![WalRecord::UpsertToken {
             tx_id: *xfer_id,
             asset: None,
             balance_updates: bal_updates,
-            pocket_updates: vec![(*sender, new_snd_bal)],
+            account_updates: vec![(*sender, new_snd_bal)],
             fee_burned: fs.burned,
         }],
         Some(fs),
@@ -188,20 +194,75 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     )
 }
 
-/// `GetTokenBalances`: the first 32 tokens by id, each with `owner`'s balance, or its total
-/// supply when no owner is given (or the owner holds none of it).
-pub fn balances(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
-    let NodeRpcRequest::GetTokenBalances { owner } = req else {
-        unreachable!("dispatched by request type")
+/// Cursor-paginated token portfolio helper (`SR-11`): when `owner` is `Some(o)` and `start_after`
+/// is `None`, tokens in which `o` holds a positive balance come first so an owner's holdings are
+/// never hidden behind earlier token IDs on chain.
+pub fn balances_page(
+    state: &LedgerState,
+    owner: Option<Address>,
+    start_after: Option<Hash32>,
+    limit: usize,
+) -> Vec<xcr_net_protocol::rpc::AssetWireRecord> {
+    let cap = limit.clamp(1, MAX_TOKEN_PORTFOLIO_PAGE);
+    if let (Some(o), None) = (owner, start_after) {
+        let mut out = Vec::with_capacity(cap.min(state.tokens.len()));
+        for a in state.tokens.values() {
+            if out.len() >= cap {
+                break;
+            }
+            if let Some(&bal) = state.asset_balances.get(&(o, a.asset_id))
+                && bal > 0
+            {
+                out.push((
+                    a.asset_id,
+                    a.ticker.clone(),
+                    a.total_supply,
+                    a.decimals,
+                    bal,
+                ));
+            }
+        }
+        for a in state.tokens.values() {
+            if out.len() >= cap {
+                break;
+            }
+            let held = state.asset_balances.get(&(o, a.asset_id)).copied();
+            if held.is_some_and(|b| b > 0) {
+                continue;
+            }
+            out.push((
+                a.asset_id,
+                a.ticker.clone(),
+                a.total_supply,
+                a.decimals,
+                held.unwrap_or(0),
+            ));
+        }
+        return out;
+    }
+
+    let iter: Box<dyn Iterator<Item = &StoredToken>> = match start_after {
+        Some(cursor) => Box::new(
+            state
+                .tokens
+                .range((
+                    std::ops::Bound::Excluded(cursor),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(_, t)| t),
+        ),
+        None => Box::new(state.tokens.values()),
     };
-    let assets = state
-        .tokens
-        .values()
-        .take(32)
+    iter.take(cap)
         .map(|a| {
-            let bal = owner
-                .and_then(|o| state.asset_balances.get(&(o, a.asset_id)).copied())
-                .unwrap_or(a.total_supply);
+            let bal = match owner {
+                Some(o) => state
+                    .asset_balances
+                    .get(&(o, a.asset_id))
+                    .copied()
+                    .unwrap_or(0),
+                None => a.total_supply,
+            };
             (
                 a.asset_id,
                 a.ticker.clone(),
@@ -210,6 +271,56 @@ pub fn balances(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
                 bal,
             )
         })
-        .collect();
+        .collect()
+}
+
+/// `GetTokenBalances`: up to [`MAX_TOKEN_PORTFOLIO_PAGE`] tokens, prioritizing `owner`'s held
+/// assets first when `owner` is specified (`SR-11`).
+pub fn balances(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
+    let NodeRpcRequest::GetTokenBalances { owner } = req else {
+        unreachable!("dispatched by request type")
+    };
+    let assets = balances_page(state, *owner, None, MAX_TOKEN_PORTFOLIO_PAGE);
     Outcome::Answer(NodeRpcResponse::AssetPortfolio { assets })
+}
+
+#[cfg(test)]
+mod state_15_tests {
+    use super::*;
+    use xcr_crypto::{PublicKey, SignatureScheme};
+
+    #[test]
+    fn non_holder_token_balance_returns_zero_instead_of_total_supply_state_15() {
+        let mut state = LedgerState::new();
+        let issuer = Address::from_bytes([0x11; 32]);
+        let stranger = Address::from_bytes([0x22; 32]);
+        let asset_id = Hash32([0xAA; 32]);
+        state.tokens.insert(
+            asset_id,
+            StoredToken {
+                asset_id,
+                issuer,
+                ticker: "TST".to_owned(),
+                total_supply: 1_000_000,
+                decimals: 6,
+            },
+        );
+        state.asset_balances.insert((issuer, asset_id), 1_000_000);
+        let _ = PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::ZERO,
+        };
+
+        // Specific non-holder owner gets 0, NOT total_supply:
+        let page = balances_page(&state, Some(stranger), None, 10);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].4, 0);
+        let paged = balances_page(&state, Some(stranger), Some(Hash32::ZERO), 10);
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0].4, 0);
+
+        // Global directory query (`owner: None`) still reports `total_supply`:
+        let all = balances_page(&state, None, None, 10);
+        assert_eq!(all[0].4, 1_000_000);
+    }
 }

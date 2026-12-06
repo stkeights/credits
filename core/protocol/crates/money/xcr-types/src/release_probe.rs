@@ -43,7 +43,7 @@ fn constants() -> Result<(), String> {
     {
         return fail("the fee shares no longer add to the whole fee");
     }
-    if ENDURANCE_EPOCH_DRIP_DIVISOR != 525_600 {
+    if ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS != 525_600 {
         return fail("the endurance drip divisor changed");
     }
     if !DEPOSIT_FILTER_BELOW_MINIMUM.starts_with(DEPOSIT_FILTER_REFUSAL)
@@ -51,7 +51,7 @@ fn constants() -> Result<(), String> {
     {
         return fail("a deposit-filter refusal lost its common opening");
     }
-    if DEFAULT_POCKET_DAILY_LIMIT.bits() != 250 * BITS_PER_CREDIT {
+    if DEFAULT_ACCOUNT_DAILY_LIMIT.bits() != 250 * BITS_PER_CREDIT {
         return fail("the default pocket limit changed");
     }
     if MAX_PENDING_VAULT_WITHDRAWALS != 64 {
@@ -263,7 +263,7 @@ fn fees() -> Result<(), String> {
         }
 
         let floor = Amount::from_bits(5);
-        let below = FeeSplit::compute_with_supply_guard(fee, Amount::from_bits(4), floor);
+        let below = FeeSplit::compute_with_legacy_supply_floor(fee, Amount::from_bits(4), floor);
         if !below.burned.is_zero()
             || below.worker_reward != split.worker_reward
             || below.endurance_deposit.bits() != endurance + (bits - worker - endurance)
@@ -271,9 +271,10 @@ fn fees() -> Result<(), String> {
         {
             return fail("a supply below the floor did not redirect the burn");
         }
-        let at = FeeSplit::compute_with_supply_guard(fee, floor, floor);
-        let above = FeeSplit::compute_with_supply_guard(fee, Amount::from_bits(6), floor);
-        let zero_floor = FeeSplit::compute_with_supply_guard(fee, Amount::ZERO, Amount::ZERO);
+        let at = FeeSplit::compute_with_legacy_supply_floor(fee, floor, floor);
+        let above = FeeSplit::compute_with_legacy_supply_floor(fee, Amount::from_bits(6), floor);
+        let zero_floor =
+            FeeSplit::compute_with_legacy_supply_floor(fee, Amount::ZERO, Amount::ZERO);
         if at != split || above != split || zero_floor != split {
             return fail("a supply at or above the floor did not keep the burn");
         }
@@ -286,30 +287,30 @@ fn endurance() -> Result<(), String> {
         return fail("a new endurance pool was not empty");
     }
     let mut pool = SecurityEndurancePool::new();
-    if !pool.drip_for_epoch().is_zero() || !pool.balance.is_zero() {
+    if !pool.release_for_epoch().is_zero() || !pool.balance.is_zero() {
         return fail("an empty endurance pool dripped");
     }
     pool.deposit(Amount::from_bits(1));
-    let drip = pool.drip_for_epoch();
+    let drip = pool.release_for_epoch();
     if drip != Amount::from_bits(1) || !pool.balance.is_zero() {
         return fail("a one-bit pool did not drip that bit");
     }
-    pool.deposit(Amount::from_bits(ENDURANCE_EPOCH_DRIP_DIVISOR));
-    let drip = pool.drip_for_epoch();
+    pool.deposit(Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS));
+    let drip = pool.release_for_epoch();
     if drip != Amount::from_bits(1)
-        || pool.balance != Amount::from_bits(ENDURANCE_EPOCH_DRIP_DIVISOR - 1)
+        || pool.balance != Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS - 1)
     {
         return fail("a pool of one divisor did not drip one bit");
     }
     pool.deposit(Amount::ZERO);
-    if pool.balance != Amount::from_bits(ENDURANCE_EPOCH_DRIP_DIVISOR - 1) {
+    if pool.balance != Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS - 1) {
         return fail("a zero deposit changed the pool");
     }
 
     let mut small = SecurityEndurancePool::new();
-    small.deposit(Amount::from_bits(ENDURANCE_EPOCH_DRIP_DIVISOR - 1));
+    small.deposit(Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS - 1));
     let before = small.balance.bits();
-    let drip = small.drip_for_epoch();
+    let drip = small.release_for_epoch();
     if drip.bits() < 1
         || small.balance.bits() >= before
         || small.balance.bits() + drip.bits() != before
@@ -324,7 +325,7 @@ fn endurance() -> Result<(), String> {
     if full.balance != Amount::from_bits(u64::MAX) {
         return fail("a full pool grew past the maximum");
     }
-    let drip = full.drip_for_epoch();
+    let drip = full.release_for_epoch();
     if drip.bits() < 1 || full.balance.bits() != u64::MAX - drip.bits() {
         return fail("a full pool's drip did not reduce the balance");
     }
@@ -445,7 +446,7 @@ fn fee_controller() -> Result<(), String> {
     Ok(())
 }
 
-fn pocket_same(before: &PocketState, after: &PocketState, what: &str) -> Result<(), String> {
+fn account_same(before: &AccountState, after: &AccountState, what: &str) -> Result<(), String> {
     if before != after {
         return fail(what);
     }
@@ -462,7 +463,7 @@ fn accounts() -> Result<(), String> {
             "insufficient",
         ),
         (
-            AccountError::DailyPocketLimitExceeded {
+            AccountError::DailyAccountLimitExceeded {
                 remaining_today: Amount::ZERO,
                 requested: Amount::from_bits(1),
             },
@@ -489,12 +490,12 @@ fn accounts() -> Result<(), String> {
         }
     }
 
-    let mut pocket = PocketState::new(Amount::from_bits(10), Amount::from_bits(4));
-    if pocket.aux_commitment != Hash32::ZERO || pocket.nonce != 0 {
+    let mut account = AccountState::new(Amount::from_bits(10), Amount::from_bits(4));
+    if account.aux_commitment != Hash32::ZERO || account.nonce != 0 {
         return fail("a new pocket was not at nonce zero with an empty spare commitment");
     }
-    let before = pocket.clone();
-    if pocket.spend_fast(Amount::from_bits(1), 1, 0)
+    let before = account.clone();
+    if account.spend_fast(Amount::from_bits(1), 1, 0)
         != Err(AccountError::InvalidNonce {
             expected: 0,
             actual: 1,
@@ -502,52 +503,56 @@ fn accounts() -> Result<(), String> {
     {
         return fail("a pocket accepted the wrong nonce");
     }
-    pocket_same(&before, &pocket, "a bad nonce changed the pocket")?;
+    account_same(&before, &account, "a bad nonce changed the pocket")?;
 
-    pocket
+    account
         .spend_fast(Amount::from_bits(4), 0, 0)
         .map_err(|_| "a pocket refused a debit of exactly the remaining daily limit".to_owned())?;
-    if pocket.balance != Amount::from_bits(6)
-        || pocket.daily_spent != Amount::from_bits(4)
-        || pocket.nonce != 1
-        || pocket.current_day != 0
+    if account.balance != Amount::from_bits(6)
+        || account.daily_spent != Amount::from_bits(4)
+        || account.nonce != 1
+        || account.current_day != 0
     {
         return fail("a pocket debit did not move the balance, the daily total, and the nonce");
     }
-    let before = pocket.clone();
+    let before = account.clone();
     if !matches!(
-        pocket.spend_fast(Amount::from_bits(1), 1, 0),
-        Err(AccountError::DailyPocketLimitExceeded { .. })
+        account.spend_fast(Amount::from_bits(1), 1, 0),
+        Err(AccountError::DailyAccountLimitExceeded { .. })
     ) {
         return fail("a pocket accepted a debit past the daily limit");
     }
-    pocket_same(&before, &pocket, "a daily-limit refusal changed the pocket")?;
+    account_same(
+        &before,
+        &account,
+        "a daily-limit refusal changed the pocket",
+    )?;
 
-    pocket
+    account
         .spend_fast(Amount::ZERO, 1, 0)
         .map_err(|_| "a pocket refused a zero debit on a full day".to_owned())?;
-    if pocket.daily_spent != Amount::from_bits(4) || pocket.nonce != 2 {
+    if account.daily_spent != Amount::from_bits(4) || account.nonce != 2 {
         return fail("a zero debit changed the daily total or skipped the nonce");
     }
-    pocket
+    account
         .spend_fast(Amount::from_bits(4), 2, 1)
         .map_err(|_| "a pocket refused a debit on a new day".to_owned())?;
-    if pocket.current_day != 1
-        || pocket.daily_spent != Amount::from_bits(4)
-        || pocket.balance != Amount::from_bits(2)
+    if account.current_day != 1
+        || account.daily_spent != Amount::from_bits(4)
+        || account.balance != Amount::from_bits(2)
     {
         return fail("a new day did not reset the daily total");
     }
-    let before = pocket.clone();
+    let before = account.clone();
     if !matches!(
-        pocket.spend_fast(Amount::from_bits(1), 3, 0),
-        Err(AccountError::DailyPocketLimitExceeded { .. })
+        account.spend_fast(Amount::from_bits(1), 3, 0),
+        Err(AccountError::DailyAccountLimitExceeded { .. })
     ) {
         return fail("an earlier day reset the daily total");
     }
-    pocket_same(&before, &pocket, "an earlier day changed the pocket")?;
+    account_same(&before, &account, "an earlier day changed the pocket")?;
 
-    let mut tight = PocketState::new(Amount::from_bits(1), Amount::from_bits(100));
+    let mut tight = AccountState::new(Amount::from_bits(1), Amount::from_bits(100));
     let before = tight.clone();
     if !matches!(
         tight.spend_fast(Amount::from_bits(2), 0, 0),
@@ -555,13 +560,13 @@ fn accounts() -> Result<(), String> {
     ) {
         return fail("a pocket accepted a debit larger than its balance");
     }
-    pocket_same(&before, &tight, "an insufficient debit changed the pocket")?;
+    account_same(&before, &tight, "an insufficient debit changed the pocket")?;
 
-    let mut odd = PocketState::new(Amount::from_bits(10), Amount::from_bits(4));
+    let mut odd = AccountState::new(Amount::from_bits(10), Amount::from_bits(4));
     odd.daily_spent = Amount::from_bits(5);
     if !matches!(
         odd.spend_fast(Amount::from_bits(1), 0, 0),
-        Err(AccountError::DailyPocketLimitExceeded {
+        Err(AccountError::DailyAccountLimitExceeded {
             remaining_today,
             ..
         }) if remaining_today.is_zero()
@@ -572,12 +577,12 @@ fn accounts() -> Result<(), String> {
         "a pocket refused a zero debit when spent was already above the limit".to_owned()
     })?;
 
-    let mut rich = PocketState::new(Amount::from_bits(u64::MAX), Amount::ZERO);
+    let mut rich = AccountState::new(Amount::from_bits(u64::MAX), Amount::ZERO);
     let before = rich.clone();
     if rich.credit(Amount::from_bits(1)) != Err(AccountError::AmountOverflow) {
         return fail("a pocket accepted a credit that overflows");
     }
-    pocket_same(&before, &rich, "a credit overflow changed the pocket")?;
+    account_same(&before, &rich, "a credit overflow changed the pocket")?;
     rich.balance = Amount::from_bits(1);
     rich.credit(Amount::ZERO)
         .map_err(|_| "a pocket refused a zero credit".to_owned())?;
@@ -587,7 +592,7 @@ fn accounts() -> Result<(), String> {
         return fail("a credit did not add");
     }
 
-    let mut rescue = PocketState::new(Amount::from_bits(5), Amount::ZERO);
+    let mut rescue = AccountState::new(Amount::from_bits(5), Amount::ZERO);
     let before = rescue.clone();
     if rescue.rescue_to_own_vault(Amount::from_bits(1), Amount::ZERO, 1)
         != Err(AccountError::InvalidNonce {
@@ -597,20 +602,20 @@ fn accounts() -> Result<(), String> {
     {
         return fail("a rescue accepted the wrong nonce");
     }
-    pocket_same(&before, &rescue, "a bad rescue nonce changed the pocket")?;
+    account_same(&before, &rescue, "a bad rescue nonce changed the pocket")?;
     if rescue.rescue_to_own_vault(Amount::ZERO, Amount::ZERO, 0)
         != Err(AccountError::ZeroWithdrawalAmount)
     {
         return fail("a rescue accepted a zero amount");
     }
-    pocket_same(&before, &rescue, "a zero rescue changed the pocket")?;
+    account_same(&before, &rescue, "a zero rescue changed the pocket")?;
     if rescue.rescue_to_own_vault(Amount::from_bits(u64::MAX), Amount::from_bits(1), 0)
         != Err(AccountError::AmountOverflow)
     {
         return fail("a rescue accepted an amount that overflows the fee");
     }
-    pocket_same(&before, &rescue, "an overflowing rescue changed the pocket")?;
-    let mut rescue = PocketState::new(Amount::from_bits(5), Amount::ZERO);
+    account_same(&before, &rescue, "an overflowing rescue changed the pocket")?;
+    let mut rescue = AccountState::new(Amount::from_bits(5), Amount::ZERO);
     let before = rescue.clone();
     if !matches!(
         rescue.rescue_to_own_vault(Amount::from_bits(4), Amount::from_bits(2), 0),
@@ -618,7 +623,7 @@ fn accounts() -> Result<(), String> {
     ) {
         return fail("a rescue of more than the balance was accepted");
     }
-    pocket_same(
+    account_same(
         &before,
         &rescue,
         "an insufficient rescue changed the pocket",
@@ -634,7 +639,7 @@ fn accounts() -> Result<(), String> {
         return fail("a rescue did not bypass the daily limit");
     }
 
-    let mut contract = PocketState::new(Amount::from_bits(10), Amount::from_bits(4));
+    let mut contract = AccountState::new(Amount::from_bits(10), Amount::from_bits(4));
     contract.nonce = 7;
     contract
         .debit_contract(Amount::from_bits(4), 0)
@@ -645,11 +650,11 @@ fn accounts() -> Result<(), String> {
     let before = contract.clone();
     if !matches!(
         contract.debit_contract(Amount::from_bits(1), 0),
-        Err(AccountError::DailyPocketLimitExceeded { .. })
+        Err(AccountError::DailyAccountLimitExceeded { .. })
     ) {
         return fail("a contract debit passed the daily limit");
     }
-    pocket_same(
+    account_same(
         &before,
         &contract,
         "a refused contract debit changed the pocket",
@@ -663,7 +668,7 @@ fn accounts() -> Result<(), String> {
     {
         return fail("a contract debit on a new day did not reset the daily total");
     }
-    let mut contract = PocketState::new(Amount::from_bits(1), Amount::from_bits(100));
+    let mut contract = AccountState::new(Amount::from_bits(1), Amount::from_bits(100));
     if !matches!(
         contract.debit_contract(Amount::from_bits(2), 0),
         Err(AccountError::InsufficientBalance { .. })
@@ -1140,7 +1145,7 @@ fn identity() -> Result<(), String> {
     }
     for status in [
         CredchipStatus {
-            pocket_active: true,
+            account_active: true,
             ..none
         },
         CredchipStatus {
@@ -1161,7 +1166,7 @@ fn identity() -> Result<(), String> {
         }
     }
     let all = CredchipStatus {
-        pocket_active: true,
+        account_active: true,
         vault_shielded: true,
         zk_proof_synced: true,
         node_earning: true,

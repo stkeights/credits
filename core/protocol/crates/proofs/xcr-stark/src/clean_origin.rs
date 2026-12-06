@@ -58,7 +58,7 @@
 //! another position, is not clean: publishers carry proofs forward to outputs by position
 //! (`docs/ZK_COMPLIANCE.md` §4 item 6) without a duplicate commitment inheriting the claim.
 
-use crate::air::{Air, Boundary};
+use crate::air::{Air, BoundaryConstraint};
 use crate::field::{FieldElement, Fp};
 use crate::pool::{
     AK_DOMAIN, CM_DOMAIN, MAX_NOTE_ERA, MAX_NOTE_VALUE, NF_DOMAIN, NKC_DOMAIN, Note, OWNER_DOMAIN,
@@ -716,44 +716,44 @@ impl Air for CleanOriginAir {
         debug_assert_eq!(c + 1, 33);
     }
 
-    fn boundaries(&self) -> Vec<Boundary> {
+    fn boundaries(&self) -> Vec<BoundaryConstraint> {
         let s = &self.statement;
         let mut b = Vec::new();
-        let digest_at = |b: &mut Vec<Boundary>, row: usize, d: &Digest| {
+        let digest_at = |b: &mut Vec<BoundaryConstraint>, row: usize, d: &Digest| {
             for (column, &value) in d.iter().enumerate() {
-                b.push(Boundary { column, row, value });
+                b.push(BoundaryConstraint { column, row, value });
             }
         };
 
         // Cycle 0 (`StepKind::Ak`) initial state constraints: `s[4..8] == 0`, `s[8..12] == [4, AK_DOMAIN, 0, 0]`, `POS == 0`.
         for column in 4..8 {
-            b.push(Boundary {
+            b.push(BoundaryConstraint {
                 column,
                 row: 0,
                 value: Fp::ZERO,
             });
         }
-        b.push(Boundary {
+        b.push(BoundaryConstraint {
             column: CAPACITY_START,
             row: 0,
             value: Fp::new(4),
         });
-        b.push(Boundary {
+        b.push(BoundaryConstraint {
             column: CAPACITY_START + 1,
             row: 0,
             value: Fp::new(AK_DOMAIN),
         });
-        b.push(Boundary {
+        b.push(BoundaryConstraint {
             column: CAPACITY_START + 2,
             row: 0,
             value: Fp::ZERO,
         });
-        b.push(Boundary {
+        b.push(BoundaryConstraint {
             column: CAPACITY_START + 3,
             row: 0,
             value: Fp::ZERO,
         });
-        b.push(Boundary {
+        b.push(BoundaryConstraint {
             column: POS,
             row: 0,
             value: Fp::ZERO,
@@ -769,7 +769,7 @@ impl Air for CleanOriginAir {
                 }
                 StepKind::BindHash => {
                     for (column, &value) in bind_limbs.iter().enumerate() {
-                        b.push(Boundary {
+                        b.push(BoundaryConstraint {
                             column,
                             row: start,
                             value,
@@ -790,7 +790,7 @@ impl Air for CleanOriginAir {
                 // A holder signal's weight: the value the note commitment absorbs.
                 StepKind::Cm => {
                     if let Variant::HolderSignal { value, .. } = self.variant {
-                        b.push(Boundary {
+                        b.push(BoundaryConstraint {
                             column: 4,
                             row: start,
                             value: Fp::new(value),

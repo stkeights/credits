@@ -92,7 +92,7 @@ pub struct StoredMilestonePledge {
     /// The backers whose veto stands, in increasing address order.
     pub vetoes: Vec<Address>,
     /// Refunds decided and not yet paid, in increasing address order: after a veto or a missed
-    /// goal, what each backer is due and has not received because their Pocket could not take
+    /// goal, what each backer is due and has not received because their Account could not take
     /// it. The money stays held until it can be paid.
     pub owed: Vec<(Address, Amount)>,
     /// The time of the seal at which the pledge ended (refunded, vetoed or completed), and 0
@@ -214,7 +214,7 @@ impl LedgerState {
                 .map(|p| WalRecord::UpsertMilestonePledge {
                     tx_id: anchor_tx,
                     pledge: p.clone(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 }),
         );

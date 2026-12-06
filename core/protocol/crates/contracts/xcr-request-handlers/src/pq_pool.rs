@@ -37,7 +37,7 @@
 //!
 //! `NodeRpcRequest::PqPoolTransact` runs one pool transaction ([`transact`]): it checks the
 //! fee, the note-tree root it spends against, that no nullifier is spent twice, the deposit's
-//! signature and the Pocket's daily limit, the recipient of a withdrawal, or for a legacy sweep
+//! signature and the Account's daily limit, the recipient of a withdrawal, or for a legacy sweep
 //! the finalized plan it pays, then that the pool can pay out what it moves (the turnstile),
 //! that the proven balance is exactly what the public amounts move (E18), and the STARK
 //! proof. `NodeRpcRequest::GetPqPoolNotes` and `NodeRpcRequest::CheckPqNullifiers` read
@@ -48,7 +48,7 @@
 //! ([`Transact::estate`]), because paying an estate also writes the heirs' stealth
 //! announcements.
 
-use xcr_contracts::keys::verify_pocket_sig_in;
+use xcr_contracts::keys::verify_address_sig_in;
 use xcr_net_protocol::rpc::{
     MAX_PQ_NULLIFIER_QUERY, NodeRpcResponse, PQ_POOL_NOTES_PER_PAGE, PQ_POOL_PAGE_BYTES,
 };
@@ -157,7 +157,7 @@ pub fn nullifier_status(nullifiers: &[[u8; 32]], state: &LedgerState) -> Outcome
 }
 
 /// Runs a `NodeRpcRequest::PqPoolTransact` of `tx_bytes`. A deposit is charged to its
-/// Pocket's daily limit on the day of the seal it runs in.
+/// Account's daily limit on the day of the seal it runs in.
 pub fn transact(
     chain: &ChainDomain,
     tx_bytes: &[u8],
@@ -278,39 +278,39 @@ pub fn transact_decoded(
     if nf_keys.iter().any(|k| state.pq_pool_fast.is_frozen(k)) {
         return no("nullifier frozen: its owner signed two competing spends");
     }
-    let mut pocket_updates = Vec::new();
+    let mut account_updates = Vec::new();
     let deposit = tx.deposit.as_ref().map_or(0, |d| d.amount);
     if let Some(d) = &tx.deposit {
-        if !verify_pocket_sig_in(state, &d.public_key, &d.from, &id, &d.signature) {
+        if !verify_address_sig_in(state, &d.public_key, &d.from, &id, &d.signature) {
             return no("invalid deposit signature");
         }
-        // A deposit of nothing would still reset the Pocket's daily spend without lowering its
-        // balance, which is how a seal knows which Pockets an operation spends from.
+        // A deposit of nothing would still reset the Account's daily spend without lowering its
+        // balance, which is how a seal knows which Accounts an operation spends from.
         if d.amount == 0 {
             return no("a deposit must move an amount");
         }
-        if !state.pockets.contains_key(&d.from) {
+        if !state.accounts.contains_key(&d.from) {
             return no("depositing Pocket not found");
         }
-        // The ledger charges the deposit to the Pocket's daily limit on the seal's day.
+        // The ledger charges the deposit to the Account's daily limit on the seal's day.
         let Ok(dry) = state.contract_debit_preview(&d.from, Amount::from_bits(d.amount)) else {
             return no("insufficient Pocket balance or exceeds daily spend limit for the deposit");
         };
-        pocket_updates.push((d.from, dry.balance));
+        account_updates.push((d.from, dry.balance));
     }
 
     let mut estate = None;
     let withdrawn = if let Some(w) = tx.withdrawal {
-        let Some(bal) = state.pockets.get(&w.to).map(|p| p.state.balance) else {
+        let Some(bal) = state.accounts.get(&w.to).map(|p| p.state.balance) else {
             return no("withdrawal recipient Pocket not found");
         };
         let Some(new_bal) = bal.checked_add(Amount::from_bits(w.amount)) else {
             return no("recipient balance overflow");
         };
-        if pocket_updates.iter().any(|(a, _)| *a == w.to) {
+        if account_updates.iter().any(|(a, _)| *a == w.to) {
             return no("deposit and withdrawal to the same Pocket");
         }
-        pocket_updates.push((w.to, new_bal));
+        account_updates.push((w.to, new_bal));
         w.amount
     } else if let Some(ls) = tx.legacy_sweep {
         let Some(st) = state.legacy_states.get(&ls.account) else {
@@ -381,7 +381,7 @@ pub fn transact_decoded(
         .map(|(era, r)| anchor_key(era, r))
         .collect();
     roots.push(anchor_key(forest.active_era, &new_root));
-    let fs = charge_split(ctx.supply_floor_bps, Amount::from_bits(tx.fee));
+    let fs = charge_split(ctx.legacy_supply_floor_bps, Amount::from_bits(tx.fee));
     let record = WalRecord::UpsertPqPool {
         tx_id: id,
         nullifiers: nf_keys,
@@ -389,7 +389,7 @@ pub fn transact_decoded(
         roots,
         frontier: frontier.to_bytes(),
         new_pool_balance: Amount::from_bits(new_pool),
-        pocket_updates,
+        account_updates,
         fee_burned: fs.burned,
     };
     let kind = if tx.legacy_sweep.is_some() {

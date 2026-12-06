@@ -36,33 +36,33 @@
 //! fee split under each supply rule, and a bundle that writes nothing when its guard trips.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::lanes::sign_parallel_lane_pay;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::{Ctx, Outcome};
 
 const NOW: u64 = 1_800_000_000;
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -78,12 +78,12 @@ fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
 #[test]
 fn lane_payment_writes_one_record_and_advances_the_lane() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let recipient = pocket_keypair(&[2; 32]).address();
+    let recipient = account_keypair(&[2; 32]).address();
     let amount = Amount::from_credits(3).unwrap();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let mut state = with_pockets(&[[1; 32], [2; 32]]);
-        let (sender, sender_pubkey, tx_id, sig65) =
+        let mut state = with_accounts(&[[1; 32], [2; 32]]);
+        let (sender, sender_pubkey, tx_id, signature_bytes) =
             sign_parallel_lane_pay(&chain, &[1; 32], &recipient, 7, 0, amount, ctx.min_fee)
                 .unwrap();
         let req = NodeRpcRequest::ParallelLanePay {
@@ -95,7 +95,7 @@ fn lane_payment_writes_one_record_and_advances_the_lane() {
             lane_seq: 0,
             amount,
             fee: ctx.min_fee,
-            sig65,
+            signature_bytes,
         };
         let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
             panic!("a valid lane payment writes");
@@ -118,7 +118,7 @@ fn lane_payment_writes_one_record_and_advances_the_lane() {
             state.apply_in_memory(record, true);
         }
         assert_eq!(
-            state.pockets[&recipient].state.balance,
+            state.accounts[&recipient].state.balance,
             Amount::from_credits(53).unwrap()
         );
         let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {

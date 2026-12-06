@@ -59,8 +59,8 @@ pub mod rpc_key_rotation;
 pub mod rpc_legacy;
 pub mod rpc_node_update;
 pub mod rpc_vault;
-#[cfg(any(test, feature = "release-suite"))]
-mod wire_test_kit;
+#[doc(hidden)]
+pub mod wire_test_kit;
 
 #[cfg(feature = "release-suite")]
 pub use release_suite::check_pinned_messages;

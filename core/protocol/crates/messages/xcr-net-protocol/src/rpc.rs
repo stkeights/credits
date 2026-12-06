@@ -74,16 +74,16 @@ pub fn contract_op_id(encoded_rpc: &[u8]) -> Hash32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeRpcRequest {
     GetStatus,
-    /// Opens the Pocket of `public_key`, signed by that key over the address, the daily limit,
-    /// the starting grant and the network (`xcr_contracts::pocket_registration`).
-    RegisterPocket {
+    /// Opens the Account of `public_key`, signed by that key over the address, the daily limit,
+    /// the starting grant and the network (`xcr_contracts::account_registration`).
+    RegisterAccount {
         address: Address,
         public_key: PublicKey,
         grant_from_miner: Amount,
         daily_limit: Amount,
         signature: Vec<u8>,
     },
-    GetPocket {
+    GetAccount {
         address: Address,
     },
     SubmitBulletproofFastPay {
@@ -109,10 +109,10 @@ pub enum NodeRpcRequest {
     GetStealthOutputs,
     ClaimStealthUtxo {
         one_time_address: Address,
-        claimant_pocket: Address,
+        claimant_account: Address,
         claimant_pubkey: PublicKey,
         spend_pub: [u8; 32],
-        kdf: [u8; 32],
+        stealth_tweak: [u8; 32],
         /// Hybrid spend-key signature with its key bundle (5,359 bytes).
         claim_signature: Vec<u8>,
     },
@@ -169,7 +169,7 @@ pub enum NodeRpcRequest {
         hashlock: Hash32,
         expiry_unix: u64,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     ClaimHtlc {
         escrow_id: Hash32,
@@ -193,12 +193,12 @@ pub enum NodeRpcRequest {
         fee: Amount,
         expiry_unix: u64,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     ClosePayChannel {
         channel_id: Hash32,
         cumulative_amount: Amount,
-        voucher_sig65: Vec<u8>,
+        voucher_signature_bytes: Vec<u8>,
     },
     GetPayChannels,
     CashOrCancelCheck {
@@ -207,7 +207,7 @@ pub enum NodeRpcRequest {
         check_id: Hash32,
         actor_pubkey: PublicKey,
         actual_amount: Amount,
-        actor_sig65: Vec<u8>,
+        actor_signature_bytes: Vec<u8>,
     },
     PostSwapOffer {
         offer_bytes: Vec<u8>,
@@ -221,7 +221,7 @@ pub enum NodeRpcRequest {
         amount: Amount,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     SpendScriptVault {
         vault_id: Hash32,
@@ -239,7 +239,7 @@ pub enum NodeRpcRequest {
         fee: Amount,
         spend_salt: [u8; 16],
         actor_pubkey: PublicKey,
-        actor_sig65: Vec<u8>,
+        actor_signature_bytes: Vec<u8>,
         sponsor: Option<(Address, PublicKey, Vec<u8>)>,
     },
     IssueToken {
@@ -251,7 +251,7 @@ pub enum NodeRpcRequest {
         decimals: u8,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     SendToken {
         xfer_id: Hash32,
@@ -262,7 +262,7 @@ pub enum NodeRpcRequest {
         units: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     GetTokenBalances {
         owner: Option<Address>,
@@ -278,7 +278,7 @@ pub enum NodeRpcRequest {
         /// Paid by the creator, at least the network's minimum.
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     JoinGroupPledge {
         pledge_id: Hash32,
@@ -288,7 +288,7 @@ pub enum NodeRpcRequest {
         amount: Amount,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     FinalizeGroupPledge {
         group_pledge_id: Hash32,
@@ -305,13 +305,13 @@ pub enum NodeRpcRequest {
         immediate_or_cancel: bool,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     CancelOrder {
         order_id: Hash32,
         maker: Address,
         maker_pubkey: PublicKey,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     ConvertingPayment {
         tx_id: Hash32,
@@ -324,7 +324,7 @@ pub enum NodeRpcRequest {
         min_out_amount_or_units: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     TokenFeeTransfer {
         xfer_id: Hash32,
@@ -335,7 +335,7 @@ pub enum NodeRpcRequest {
         units: u64,
         fee_token_units: u64,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     GetOrderBook {
         asset_id: Option<Hash32>,
@@ -350,7 +350,7 @@ pub enum NodeRpcRequest {
         stealth_uri: String,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     ResolveHandle {
         name: String,
@@ -364,7 +364,7 @@ pub enum NodeRpcRequest {
         owner_pubkey: PublicKey,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     ParallelLanePay {
         tx_id: Hash32,
@@ -375,7 +375,7 @@ pub enum NodeRpcRequest {
         lane_seq: u64,
         amount: Amount,
         fee: Amount,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     GetDeedsAndEndorsements {
         owner_or_subject: Option<Address>,
@@ -389,7 +389,7 @@ pub enum NodeRpcRequest {
         max_xcr_debit: Amount,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     IssueOrTransferDeed {
         is_transfer: bool,
@@ -403,7 +403,7 @@ pub enum NodeRpcRequest {
         content_hash: Hash32,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     IssueOrRevokeEndorsement {
         is_revoke: bool,
@@ -417,7 +417,7 @@ pub enum NodeRpcRequest {
         expiry_unix: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     PollAction {
         /// `0 = CreateProposal`, `1 = DelegateVote`, `2 = CastVote`.
@@ -432,7 +432,7 @@ pub enum NodeRpcRequest {
         deadline_unix: u64,
         choice: u8,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     SetDepositFilter {
         tx_id: Hash32,
@@ -442,7 +442,7 @@ pub enum NodeRpcRequest {
         strict_allowlist_only: bool,
         allowlist: Vec<Address>,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     GetPollSummary,
     /// Looks up one deed or one endorsement by its id (read-only). Answered with
@@ -465,7 +465,7 @@ pub enum NodeRpcRequest {
         asset_units_or_lp_shares: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     BestPriceSwap {
         tx_id: Hash32,
@@ -477,7 +477,7 @@ pub enum NodeRpcRequest {
         min_out_units_or_bits: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     GetPoolsAndPrices,
     SubmitPriceReport {
@@ -487,7 +487,7 @@ pub enum NodeRpcRequest {
         feed_id: String,
         price_micros: u64,
         timestamp_unix: u64,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     LocalCurrencyPayment {
         tx_id: Hash32,
@@ -499,7 +499,7 @@ pub enum NodeRpcRequest {
         max_xcr_spend: Amount,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     FreeDailyTransfer {
         tx_id: Hash32,
@@ -509,7 +509,7 @@ pub enum NodeRpcRequest {
         utc_day: u64,
         slot_index: u8,
         amount: Amount,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     CreateHeldPayment {
         claim_id: Hash32,
@@ -520,13 +520,13 @@ pub enum NodeRpcRequest {
         expiry_unix: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     ClaimOrReclaimHeldPayment {
         claim_id: Hash32,
         actor: Address,
         actor_pubkey: PublicKey,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     CreateDrop {
         drop_id: Hash32,
@@ -539,7 +539,7 @@ pub enum NodeRpcRequest {
         claim_key_root: Hash32,
         expiry_unix: u64,
         fee: Amount,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// One share of a drop for `claimant`, signed over (drop, claimant, chain) by the claim key
     /// the link's secret derives and by the claimant. The secret never leaves the claimant's
@@ -557,7 +557,7 @@ pub enum NodeRpcRequest {
         drop_id: Hash32,
         creator: Address,
         creator_pubkey: PublicKey,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     BurnWithReceipt {
         burn_id: Hash32,
@@ -568,7 +568,7 @@ pub enum NodeRpcRequest {
         memo: String,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     BindOrUseRestrictedKey {
         is_execute: bool,
@@ -583,7 +583,7 @@ pub enum NodeRpcRequest {
         price_bits: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// A lane payment that no seal runs before `not_before_unix` (`tag 194`). `tx_id` is
     /// `xcr_contracts::lanes_and_bundles::parallel_lane_pay_v2_digest`, which commits to that
@@ -598,7 +598,7 @@ pub enum NodeRpcRequest {
         amount: Amount,
         fee: Amount,
         not_before_unix: u64,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// The owner moves payment lane `lane_id` forward to `new_seq` without paying anyone
     /// (`tag 195`): every payment signed on that lane with a lower sequence number can then
@@ -610,7 +610,7 @@ pub enum NodeRpcRequest {
         lane_id: u32,
         new_seq: u64,
         fee: Amount,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// The owner binds `proxy_pubkey` as a trade-only restricted key with its limits
     /// (`tag 196`). `band_bytes` is an encoded `xcr_contracts::restricted_keys::TradeKeyBand`
@@ -623,7 +623,7 @@ pub enum NodeRpcRequest {
         band_bytes: Vec<u8>,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// How much of each limited key has been spent and whether it was revoked (read-only).
     GetLimitedKeyStates {
@@ -639,7 +639,7 @@ pub enum NodeRpcRequest {
         pay_until_unix: u64,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// Hands in a payment signed offline against an allowance (an encoded
     /// `xcr_sdk::offline_allowance::OfflinePayment`). Anyone may hand it in: it can only pay its
@@ -673,11 +673,11 @@ pub enum NodeRpcRequest {
         owner: Address,
     },
     /// Changes a limited key's spending cap and end date, signed by its owner (tag 122). Family
-    /// Pockets use it to raise or lower a child's cap without a new key.
+    /// Accounts use it to raise or lower a child's cap without a new key.
     AdjustLimitedKey(crate::rpc_family_guardian::LimitedKeyAdjustWire),
     /// What the network knows about one limited key, with its latest payments (read-only, tag
-    /// 123). Answered with [`NodeRpcResponse::FamilyPocketRecord`].
-    GetFamilyPocket {
+    /// 123). Answered with [`NodeRpcResponse::FamilyAccountRecord`].
+    GetFamilyAccount {
         session_id: Hash32,
     },
     /// Up to `limit` peers this node knows on its network and run, for a wallet's introductions
@@ -739,7 +739,7 @@ pub enum NodeRpcRequest {
         cookie: [u8; 8],
         inner: Box<NodeRpcRequest>,
     },
-    /// Deposits XCR from `Pocket` into on-chain 24-hour `Savings Vault` (`tag 180`).
+    /// Deposits XCR from `Account` into on-chain 24-hour `Savings Vault` (`tag 180`).
     VaultDeposit(crate::rpc_vault::VaultDepositWire),
     /// Queues a time-locked withdrawal from on-chain `Savings Vault` (`tag 181`).
     VaultQueueWithdrawal(crate::rpc_vault::VaultQueueWire),
@@ -752,7 +752,7 @@ pub enum NodeRpcRequest {
     /// Sets, updates, or clears an account's multi-recipient `LegacySplitPolicy` (`tag 184`).
     SetLegacySplitPolicy(crate::rpc_legacy::LegacySetPolicyWire),
     /// Zero-fee signed check-in resetting `last_active_epoch` (`tag 185`).
-    HeartbeatPing(crate::rpc_legacy::HeartbeatPingWire),
+    ProofOfLife(crate::rpc_legacy::ProofOfLifeWire),
     /// Owner or WOTS+ Guardian 1-tap veto cancelling an active legacy claim (`tag 187`).
     /// (Beginning a claim and finalizing a distribution, tags 186 and 188, are retired: every
     /// node does both at the epoch seal.)
@@ -815,7 +815,7 @@ pub enum NodeRpcRequest {
     /// `paychan_reclaim_digest` (`tag 72`), only `PAYCHAN_RECLAIM_GRACE_SECS` after its expiry.
     ReclaimPayChannel {
         channel_id: Hash32,
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// The owner registers, replaces or removes (`copilot: None`) the co-pilot of their
     /// cancellable sends (`xcr_sdk::cancel_copilot`, `tag 202`). `tx_id` is the signed id.
@@ -881,7 +881,7 @@ pub enum NodeRpcRequest {
         /// Paid by the creator, at least the network's minimum.
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// A backer vetoes the unreleased tranches of a funded milestone pledge, or withdraws
     /// their veto (`withdraw`, `tag 207`). `veto_id` is the signed id. Once the backers who
@@ -896,7 +896,7 @@ pub enum NodeRpcRequest {
         withdraw: bool,
         fee: Amount,
         salt: [u8; 16],
-        sig65: Vec<u8>,
+        signature_bytes: Vec<u8>,
     },
     /// A milestone pledge with its schedule and vetoes (read-only, `tag 208`), answered with
     /// [`NodeRpcResponse::MilestonePledgeStatus`]. With `backer`, the answer also says what
@@ -998,7 +998,7 @@ pub enum NodeRpcResponse {
         state_root: Hash32,
         validator_address: Address,
     },
-    PocketInfo {
+    AccountInfo {
         found: bool,
         balance: Amount,
         nonce: u64,
@@ -1013,8 +1013,8 @@ pub enum NodeRpcResponse {
         new_state_root: Hash32,
         message: String,
     },
-    /// A Pocket's leaf in the node's light-client state tree, with its proof. The leaf holds the
-    /// Pocket's daily limit, what it has spent and the day it was spent on, so a wallet checks
+    /// An Account's leaf in the node's light-client state tree, with its proof. The leaf holds the
+    /// Account's daily limit, what it has spent and the day it was spent on, so a wallet checks
     /// those too (`xcr_zk::StateLeaf`).
     LightAccountProof {
         found: bool,
@@ -1042,7 +1042,7 @@ pub enum NodeRpcResponse {
         accepted: bool,
         claimed_amount: Amount,
         fee_burned: Amount,
-        new_pocket_balance: Amount,
+        new_account_balance: Amount,
         new_state_root: Hash32,
         message: String,
     },
@@ -1127,7 +1127,7 @@ pub enum NodeRpcResponse {
         assets: Vec<AssetWireRecord>,
     },
     SupplyAndContractsSummary {
-        pockets_total: Amount,
+        accounts_total: Amount,
         stealth_utxos_total: Amount,
         locked_contracts_total: Amount,
         circulating_supply: Amount,
@@ -1195,7 +1195,7 @@ pub enum NodeRpcResponse {
     /// An account's guardian key record (tag 75).
     GuardianKeyRecord(crate::rpc_family_guardian::GuardianKeyWire),
     /// One limited key's state, owner changes and latest payments (tag 76).
-    FamilyPocketRecord(crate::rpc_family_guardian::FamilyPocketWire),
+    FamilyAccountRecord(crate::rpc_family_guardian::FamilyAccountWire),
     /// Pending cancellable sends from or to the queried address, at most
     /// [`MAX_CANCELLABLE_SENDS_REPLY`], with the node's clock and the grace after each deadline
     /// before the send settles, so a wallet can show "cancellable for 12 min".
@@ -1282,7 +1282,7 @@ pub enum NodeRpcResponse {
     /// that is more than `total_pledged`. `veto_refund` is what a veto passing now would send
     /// back to the backers in total. The `backer_*` fields answer for the backer the request
     /// named: what they pledged, whether their veto stands, their share of `veto_refund`, and
-    /// a refund decided for them that is still held because their Pocket could not take it.
+    /// a refund decided for them that is still held because their Account could not take it.
     MilestonePledgeStatus {
         found: bool,
         title: String,

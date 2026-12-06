@@ -162,7 +162,7 @@ pub fn issue_or_transfer_deed(
         content_hash,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -170,10 +170,10 @@ pub fn issue_or_transfer_deed(
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(state, *deed_id, Amount::ZERO, "deed op already finalized");
     }
-    if *fee < ctx.min_fee || !state.pockets.contains_key(recipient) {
+    if *fee < ctx.min_fee || !state.accounts.contains_key(recipient) {
         return reject(state, *tx_id, "invalid fee or recipient");
     }
-    let Some(cur_bal) = state.pockets.get(actor).map(|p| p.state.balance) else {
+    let Some(cur_bal) = state.accounts.get(actor).map(|p| p.state.balance) else {
         return reject(state, *tx_id, "actor Pocket not found");
     };
     let Some(new_bal) = cur_bal.checked_sub(*fee) else {
@@ -198,7 +198,7 @@ pub fn issue_or_transfer_deed(
             || *tx_id != *deed_id
             || collection.is_empty()
             || title.is_empty()
-            || !verify_deed_sig_in(state, actor_pubkey, actor, deed_id, sig65)
+            || !verify_deed_sig_in(state, actor_pubkey, actor, deed_id, signature_bytes)
         {
             return reject(state, *deed_id, "invalid deed mint");
         }
@@ -217,7 +217,7 @@ pub fn issue_or_transfer_deed(
         let expected = deed_transfer_digest(chain, deed_id, actor, recipient, *fee, salt);
         if cur_art.owner != *actor
             || expected != *tx_id
-            || !verify_deed_sig_in(state, actor_pubkey, actor, tx_id, sig65)
+            || !verify_deed_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
         {
             return reject(state, *tx_id, "invalid deed transfer");
         }
@@ -225,7 +225,7 @@ pub fn issue_or_transfer_deed(
         cur_art
     };
 
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let message = format!(
         "1-of-1 bearer deed `{}` owned by {}",
         stored_art.title,
@@ -236,7 +236,7 @@ pub fn issue_or_transfer_deed(
             tx_id: *tx_id,
             deed: Some(stored_art),
             endorsement: None,
-            pocket_updates: vec![(*actor, new_bal)],
+            account_updates: vec![(*actor, new_bal)],
             fee_burned: fs.burned,
         }],
         Some(fs),

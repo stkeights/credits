@@ -111,18 +111,84 @@ pub fn choose_authors(per_author: &BTreeMap<Address, AuthorShares>) -> BTreeSet<
     chosen
 }
 
-/// The shares a proposer puts in its seal ([`choose_authors`]), in the DAG's own order.
+/// Selects a parent-closed subset of shares for an epoch seal (`<= MAX_EPOCH_SEAL_SHARES` and
+/// `<= MAX_SEAL_SHARES_WIRE_BYTES`, `CONS-01`), pulling in any unselected ancestor authors of a
+/// candidate author before inserting it and skipping any candidate whose unselected ancestor
+/// closure exceeds remaining seal capacity so descendants never cascade-orphan high-weight work.
 pub fn select_seal_shares(
     dag: &EpochShareDag,
     share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
 ) -> SealShares {
-    let all = dag_shares(dag, share_meta);
-    let chosen = choose_authors(&author_shares(&all, |author| dag.worker_weight(author)));
+    let all = shares_with_parents_present(dag_shares(dag, share_meta));
+    let per_author = author_shares(&all, |author| dag.worker_weight(author));
+    if per_author.is_empty() {
+        return Vec::new();
+    }
+    let id_to_author: BTreeMap<Hash32, Address> =
+        all.iter().map(|(sh, _, _)| (sh.id, sh.author)).collect();
+    let mut parent_authors: BTreeMap<Address, BTreeSet<Address>> = BTreeMap::new();
+    for (sh, _, _) in &all {
+        let deps = parent_authors.entry(sh.author).or_default();
+        for p in &sh.parents {
+            if let Some(&pa) = id_to_author.get(p)
+                && pa != sh.author
+            {
+                deps.insert(pa);
+            }
+        }
+    }
+
+    let mut order: Vec<(&Address, &AuthorShares)> = per_author.iter().collect();
+    order.sort_by(|a, b| b.1.weight.cmp(&a.1.weight).then(a.0.cmp(b.0)));
+
+    let mut chosen: BTreeSet<Address> = BTreeSet::new();
+    let (mut count, mut bytes) = (0usize, 0usize);
+    for &(author, _) in &order {
+        if chosen.contains(author) {
+            continue;
+        }
+        let mut closure: BTreeSet<Address> = BTreeSet::new();
+        let mut stack = vec![*author];
+        let mut missing_dep = false;
+        while let Some(cur) = stack.pop() {
+            if chosen.contains(&cur) || !closure.insert(cur) {
+                continue;
+            }
+            if !per_author.contains_key(&cur) {
+                missing_dep = true;
+                break;
+            }
+            if let Some(deps) = parent_authors.get(&cur) {
+                for &dep in deps {
+                    if !chosen.contains(&dep) && !closure.contains(&dep) {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+        if missing_dep {
+            continue;
+        }
+        let (mut add_count, mut add_bytes) = (0usize, 0usize);
+        for a in &closure {
+            if let Some(per) = per_author.get(a) {
+                add_count = add_count.saturating_add(per.count);
+                add_bytes = add_bytes.saturating_add(per.bytes);
+            }
+        }
+        if count.saturating_add(add_count) <= MAX_EPOCH_SEAL_SHARES
+            && bytes.saturating_add(add_bytes) <= MAX_SEAL_SHARES_WIRE_BYTES
+        {
+            chosen.extend(closure);
+            count += add_count;
+            bytes += add_bytes;
+        }
+    }
+
     let out: SealShares = all
         .into_iter()
         .filter(|(share, _, _)| chosen.contains(&share.author))
         .collect();
-    // A share is only verifiable with its parents in the same seal.
     shares_with_parents_present(out)
 }
 

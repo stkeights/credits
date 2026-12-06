@@ -32,15 +32,15 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The drop operations as pure functions: a Pocket claims one share once, a new claimant's
-//! Pocket is opened by the claim, and the creator takes back what is left only after expiry.
+//! The drop operations as pure functions: an Account claims one share once, a new claimant's
+//! Account is opened by the claim, and the creator takes back what is left only after expiry.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::drops::{sign_drop_claim, sign_drop_create, sign_drop_reclaim};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId};
 
 use crate::{Ctx, Outcome, charge_split};
 
@@ -53,15 +53,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(balance, balance),
+                state: AccountState::new(balance, balance),
             },
             true,
         );
@@ -69,10 +69,10 @@ fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -108,13 +108,13 @@ fn claim(chain: &ChainDomain, drop_id: &xcr_types::Hash32, seed: &[u8; 32]) -> N
 }
 
 #[test]
-fn a_drop_pays_each_pocket_once_and_the_rest_back_after_expiry() {
+fn a_drop_pays_each_account_once_and_the_rest_back_after_expiry() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(5_000);
     let fee = ctx.min_fee;
-    let mut state = with_pockets(&[ALICE], xcr(10));
+    let mut state = with_accounts(&[ALICE], xcr(10));
     let expiry = NOW + 60;
-    let (creator, creator_pubkey, drop_id, claim_key_root, _, sig65) =
+    let (creator, creator_pubkey, drop_id, claim_key_root, _, signature_bytes) =
         sign_drop_create(&chain, &ALICE, xcr(1), 3, SECRET, expiry, fee).unwrap();
     let create = NodeRpcRequest::CreateDrop {
         drop_id,
@@ -125,21 +125,21 @@ fn a_drop_pays_each_pocket_once_and_the_rest_back_after_expiry() {
         claim_key_root,
         expiry_unix: expiry,
         fee,
-        sig65,
+        signature_bytes,
     };
     let Outcome::Write(change) = run(&chain, &create, &mut state, &ctx) else {
         panic!("a drop is funded");
     };
     assert_eq!(change.fees, vec![charge_split(5_000, fee)]);
-    let funded = state.pockets[&creator].state.balance;
+    let funded = state.accounts[&creator].state.balance;
 
     let bob = claim(&chain, &drop_id, &BOB);
     assert!(matches!(
         run(&chain, &bob, &mut state, &ctx),
         Outcome::Write(_)
     ));
-    let bob_address = pocket_keypair(&BOB).address();
-    assert_eq!(state.pockets[&bob_address].state.balance, xcr(1));
+    let bob_address = account_keypair(&BOB).address();
+    assert_eq!(state.accounts[&bob_address].state.balance, xcr(1));
     // The same claim again is already done, and nothing more is paid.
     assert!(matches!(
         run(&chain, &bob, &mut state, &ctx),
@@ -147,12 +147,12 @@ fn a_drop_pays_each_pocket_once_and_the_rest_back_after_expiry() {
     ));
     assert_eq!(state.drops[&drop_id].remaining_claims, 2);
 
-    let (creator, creator_pubkey, sig65) = sign_drop_reclaim(&chain, &ALICE, &drop_id);
+    let (creator, creator_pubkey, signature_bytes) = sign_drop_reclaim(&chain, &ALICE, &drop_id);
     let reclaim = NodeRpcRequest::ReclaimDrop {
         drop_id,
         creator,
         creator_pubkey,
-        sig65,
+        signature_bytes,
     };
     assert!(!accepted(&run(&chain, &reclaim, &mut state, &ctx)));
     let late = Ctx {
@@ -167,7 +167,7 @@ fn a_drop_pays_each_pocket_once_and_the_rest_back_after_expiry() {
     )));
     assert!(accepted(&run(&chain, &reclaim, &mut state, &late)));
     assert_eq!(
-        state.pockets[&creator].state.balance,
+        state.accounts[&creator].state.balance,
         funded.checked_add(xcr(2)).unwrap()
     );
 }

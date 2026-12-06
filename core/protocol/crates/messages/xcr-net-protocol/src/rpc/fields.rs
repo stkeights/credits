@@ -82,7 +82,7 @@ impl Codec<Box<NodeRpcRequest>> for CookieInner {
     fn sample(&self, s: &mut Sampler) -> Box<NodeRpcRequest> {
         Box::new(match s.mode {
             SampleMode::Smallest => NodeRpcRequest::GetStatus,
-            SampleMode::Typical => NodeRpcRequest::GetPocket {
+            SampleMode::Typical => NodeRpcRequest::GetAccount {
                 address: Addr.sample(s),
             },
             SampleMode::Largest => NodeRpcRequest::PqPoolTransact {

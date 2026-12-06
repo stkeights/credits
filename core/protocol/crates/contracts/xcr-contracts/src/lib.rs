@@ -53,6 +53,7 @@
 //! a signature made for one network, or for an earlier run of the same network, verifies on no
 //! other. There is no way to compute one of them without a network.
 
+pub mod account_registration;
 pub mod bundles;
 pub mod burn_receipts;
 pub mod cancel_copilot;
@@ -80,7 +81,6 @@ pub mod offline_allowance;
 pub mod onchain_names;
 pub mod order_book;
 pub mod paychan;
-pub mod pocket_registration;
 pub mod polls;
 pub mod price_feeds;
 pub mod restricted_keys;
@@ -95,3 +95,14 @@ pub use release_probe::release_probe;
 #[cfg(test)]
 pub(crate) const TEST_CHAIN: xcr_types::ChainDomain =
     xcr_types::ChainDomain::new("xcr-contracts-test", xcr_types::Hash32([0x3c; 32]));
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `account_registration` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod pocket_registration {
+    pub use super::account_registration::*;
+}
+// xcr-rename: keep-end

@@ -53,12 +53,12 @@ fn sample() -> (
     Address,
 ) {
     let bob = StealthKeypair::from_seed(&[0x61; 32]);
-    let (out, kdf) = derive_stealth_output(&bob.meta_address(), &[0x62; 32]).unwrap();
-    let pocket = Address::from_bytes([0x63; 32]);
+    let (out, stealth_tweak) = derive_stealth_output(&bob.meta_address(), &[0x62; 32]).unwrap();
+    let account = Address::from_bytes([0x63; 32]);
     let sig = bob.sign_claim(
         &xcr_consensus::NetworkProfile::LocalDevnet.chain_domain(),
         &out.one_time_address,
-        &pocket,
+        &account,
     );
     (
         out.one_time_address,
@@ -66,9 +66,9 @@ fn sample() -> (
         out.view_tag,
         out.kem_ciphertext,
         bob.meta_address().spend_pub,
-        kdf,
+        stealth_tweak,
         sig,
-        pocket,
+        account,
     )
 }
 
@@ -81,7 +81,7 @@ fn claimant() -> PublicKey {
 
 #[test]
 fn rpc_stealth_messages_round_trip() {
-    let (ota, eph, vt, ct, spend_pub, kdf, sig, pocket) = sample();
+    let (ota, eph, vt, ct, spend_pub, stealth_tweak, sig, account) = sample();
     let requests = [
         NodeRpcRequest::AnnounceStealthOutput {
             one_time_address: ota,
@@ -98,10 +98,10 @@ fn rpc_stealth_messages_round_trip() {
         },
         NodeRpcRequest::ClaimStealthUtxo {
             one_time_address: ota,
-            claimant_pocket: pocket,
+            claimant_account: account,
             claimant_pubkey: claimant(),
             spend_pub,
-            kdf,
+            stealth_tweak,
             claim_signature: sig.clone(),
         },
     ];

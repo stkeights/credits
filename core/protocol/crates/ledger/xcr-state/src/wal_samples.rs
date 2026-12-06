@@ -39,7 +39,7 @@
 
 use xcr_contracts::wire::{SampleMode, Sampler};
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{Address, Amount, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32};
 
 use crate::records::*;
 use crate::wal_record::WalRecord;
@@ -159,8 +159,8 @@ impl Maker {
         }
     }
 
-    fn pocket_state(&mut self) -> PocketState {
-        PocketState {
+    fn account_state(&mut self) -> AccountState {
+        AccountState {
             balance: self.amt(),
             nonce: self.u64(),
             daily_spent: self.amt(),
@@ -170,11 +170,11 @@ impl Maker {
         }
     }
 
-    fn onboard(&mut self) -> (Address, PublicKey, PocketState) {
-        (self.addr(), self.pubkey(), self.pocket_state())
+    fn onboard(&mut self) -> (Address, PublicKey, AccountState) {
+        (self.addr(), self.pubkey(), self.account_state())
     }
 
-    pub fn pockets(&mut self, n: usize) -> Vec<(Address, Amount)> {
+    pub fn accounts(&mut self, n: usize) -> Vec<(Address, Amount)> {
         (0..n).map(|_| (self.addr(), self.amt())).collect()
     }
 
@@ -230,7 +230,7 @@ type Build = fn(&mut Maker) -> WalRecord;
 /// builder asks for them.
 const KINDS: &[(&str, Build, &[&str])] = &[
     ("PublishKeyBundle", key_bundle, &[]),
-    ("UpsertPocket", pocket, &[]),
+    ("UpsertPocket", account, &[]),
     ("RecordFastFinality", fast_finality, &["nullifier"]),
     ("RecordEpochSettlement", epoch_settlement, &[]),
     ("UpsertVault", vault, &[]),
@@ -303,6 +303,7 @@ const KINDS: &[(&str, Build, &[&str])] = &[
     ("RestoreReleaseHandover", restore_release_handover, &[]),
     ("SetPqPoolFastState", pool_fast_state, &[]),
     ("SetSignalTally", signal_tally, &[]),
+    ("SetFeeYear", trailing_fee_ems, &[]),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.
@@ -332,3 +333,17 @@ pub fn all() -> Vec<Sample> {
     out.extend(extra::edge_cases());
     out
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+impl Maker {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `accounts` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn pockets(&mut self, n: usize) -> Vec<(Address, Amount)> {
+        Self::accounts(self, n)
+    }
+}
+// xcr-rename: keep-end

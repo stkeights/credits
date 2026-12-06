@@ -71,9 +71,9 @@ fn state_empty_hashes() -> &'static [Hash32; MAX_STATE_TREE_DEPTH + 1] {
     })
 }
 
-/// Canonical account state leaf committed inside `AuthenticatedStateTree`: a Pocket's balance
+/// Canonical account state leaf committed inside `AuthenticatedStateTree`: an Account's balance
 /// and nonce, and its daily limit with what it has spent on its current day, so a proof shows
-/// what the Pocket may still spend today. The Pocket's key is pinned by its address (the
+/// what the Account may still spend today. The Account's key is pinned by its address (the
 /// address is the key's hash) until accounts can rotate keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateLeaf {
@@ -86,8 +86,8 @@ pub struct StateLeaf {
 }
 
 impl StateLeaf {
-    /// The leaf of `address`'s Pocket in `state`.
-    pub const fn of_pocket(address: Address, state: &xcr_types::PocketState) -> Self {
+    /// The leaf of `address`'s Account in `state`.
+    pub const fn of_account(address: Address, state: &xcr_types::AccountState) -> Self {
         Self {
             address,
             balance: state.balance,
@@ -153,6 +153,15 @@ impl StateInclusionProof {
 
     /// Verifies `leaf` against a quorum-certified `expected_state_root` in microseconds.
     pub fn verify(&self, leaf: &StateLeaf, expected_state_root: &Hash32) -> bool {
+        if self.siblings.len() > MAX_STATE_TREE_DEPTH
+            || self.siblings.len() > 64
+            || (self.leaf_index as u64)
+                .checked_shr(self.siblings.len() as u32)
+                .unwrap_or(0)
+                != 0
+        {
+            return false;
+        }
         let mut cur = leaf.hash();
         let mut idx = self.leaf_index as usize;
         for sibling in &self.siblings {
@@ -368,13 +377,29 @@ impl SuccinctEpochProof {
 
         let e = Scalar::hash_from_parts(
             "XCR.LIGHT.SUPPLY_CHAL.V1",
-            &[header_hash.as_bytes(), &excess_bytes, &schnorr_nonce_pt],
+            &[
+                header_hash.as_bytes(),
+                &prev_supply_commit,
+                &new_supply_commit,
+                &excess_bytes,
+                &schnorr_nonce_pt,
+            ],
         );
         let schnorr_s = k + (e * delta_blind);
 
         let inductive_chain_seal = domain_hash(
-            "XCR.LIGHT.CHAIN_SEAL.V1",
-            &[prev_chain_seal.as_bytes(), header_hash.as_bytes()],
+            "XCR.LIGHT.CHAIN_SEAL.V2",
+            &[
+                prev_chain_seal.as_bytes(),
+                header_hash.as_bytes(),
+                &prev_supply.bits().to_le_bytes(),
+                &minted_delta.bits().to_le_bytes(),
+                &burned_delta.bits().to_le_bytes(),
+                &prev_supply_commit,
+                &new_supply_commit,
+                &schnorr_nonce_pt,
+                schnorr_s.as_bytes(),
+            ],
         );
 
         let mut quorum_signatures = Vec::with_capacity(quorum_signers.len());
@@ -413,6 +438,12 @@ impl SuccinctEpochProof {
         committee_directory: &[(Address, PublicKey, u64)],
         quorum_threshold: u64,
     ) -> bool {
+        if quorum_threshold == 0 {
+            return false;
+        }
+        let Some(schnorr_s) = Scalar::from_canonical_bytes(&self.schnorr_s.0) else {
+            return false;
+        };
         let Some(expected_supply) = prev_supply
             .checked_add(self.minted_delta)
             .and_then(|s| s.checked_sub(self.burned_delta))
@@ -425,8 +456,18 @@ impl SuccinctEpochProof {
 
         let header_hash = header.header_hash();
         let expected_seal = domain_hash(
-            "XCR.LIGHT.CHAIN_SEAL.V1",
-            &[prev_chain_seal.as_bytes(), header_hash.as_bytes()],
+            "XCR.LIGHT.CHAIN_SEAL.V2",
+            &[
+                prev_chain_seal.as_bytes(),
+                header_hash.as_bytes(),
+                &prev_supply.bits().to_le_bytes(),
+                &self.minted_delta.bits().to_le_bytes(),
+                &self.burned_delta.bits().to_le_bytes(),
+                &self.prev_supply_commit,
+                &self.new_supply_commit,
+                &self.schnorr_nonce_pt,
+                schnorr_s.as_bytes(),
+            ],
         );
         if expected_seal != self.inductive_chain_seal {
             return false;
@@ -448,12 +489,14 @@ impl SuccinctEpochProof {
             "XCR.LIGHT.SUPPLY_CHAL.V1",
             &[
                 header_hash.as_bytes(),
+                &self.prev_supply_commit,
+                &self.new_supply_commit,
                 &excess_pt.to_bytes(),
                 &self.schnorr_nonce_pt,
             ],
         );
         if EdwardsPoint::vartime_multiscalar_mul_with_tables(
-            &[(self.schnorr_s, EdwardsPoint::pedersen_h_table())],
+            &[(schnorr_s, EdwardsPoint::pedersen_h_table())],
             &[(-e, excess_pt)],
         ) != r_pt
         {
@@ -555,6 +598,20 @@ impl SuccinctEpochProof {
     }
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+impl StateLeaf {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `of_account` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub const fn of_pocket(address: Address, state: &xcr_types::AccountState) -> Self {
+        Self::of_account(address, state)
+    }
+}
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,7 +676,7 @@ mod tests {
             ..alice_leaf
         };
         assert!(!alice_proof.verify(&fake_leaf, &state_root));
-        // A node cannot claim the Pocket may spend more today than it may.
+        // A node cannot claim the Account may spend more today than it may.
         let fresh_day = StateLeaf {
             daily_limit: Amount::from_credits(1_000).unwrap(),
             ..alice_leaf
@@ -816,5 +873,88 @@ mod tests {
             forged.schnorr_nonce_pt = bad;
             assert!(!forged.verify_transition(&seal, Amount::ZERO, &hdr, &dir, 100));
         }
+    }
+
+    #[test]
+    fn epoch_proof_binds_supply_commitments_rejects_zero_threshold_and_bounds_leaf_index() {
+        assert_eq!(EpochStateHeader::WIRE_LEN, 188);
+        let v1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x61; 32]);
+        let dir = vec![(v1.address(), v1.public_key(), 100u64)];
+        let mut signers = vec![(v1.address(), v1)];
+        let hdr = EpochStateHeader {
+            epoch: EpochId(1),
+            prev_header_hash: Hash32::ZERO,
+            prev_state_root: Hash32::ZERO,
+            new_state_root: Hash32::from_bytes([0x11; 32]),
+            shard_roots_merkle: Hash32::from_bytes([0x22; 32]),
+            circulating_supply: Amount::from_bits(900),
+            total_burned: Amount::from_bits(100),
+            verified_tx_count: 1,
+            next_committee_root: Hash32::from_bytes([0x33; 32]),
+        };
+        let seal = domain_hash("XCR.LIGHT.GENESIS_SEAL.V1", &[]);
+        let proof = SuccinctEpochProof::prove_epoch_transition(
+            &seal,
+            Amount::from_bits(500),
+            Scalar::from_u64(11),
+            Amount::from_bits(500),
+            Amount::from_bits(100),
+            Scalar::from_u64(29),
+            &hdr,
+            &mut signers,
+        )
+        .unwrap();
+        assert!(proof.verify_transition(&seal, Amount::from_bits(500), &hdr, &dir, 100));
+
+        // Zero quorum threshold MUST be rejected even with valid signatures or empty signatures:
+        assert!(!proof.verify_transition(&seal, Amount::from_bits(500), &hdr, &dir, 0));
+        let mut unsigned = proof.clone();
+        unsigned.quorum_signatures.clear();
+        assert!(!unsigned.verify_transition(&seal, Amount::from_bits(500), &hdr, &dir, 0));
+
+        // Relay attempting to re-blind supply commitments with fresh prime-order commitments
+        // (preserving delta_blind and recomputing Schnorr proof, without quorum keys) MUST fail:
+        let mut reblinded = proof.clone();
+        reblinded.prev_supply_commit =
+            PedersenCommitment::commit(Amount::from_bits(500), Scalar::from_u64(999)).to_bytes();
+        reblinded.new_supply_commit =
+            PedersenCommitment::commit(Amount::from_bits(900), Scalar::from_u64(1017)).to_bytes();
+        assert!(!reblinded.verify_transition(&seal, Amount::from_bits(500), &hdr, &dir, 100));
+
+        // Wrong prev_supply (even if minted/burned adjusted) MUST fail:
+        assert!(!proof.verify_transition(&seal, Amount::from_bits(400), &hdr, &dir, 100));
+
+        // StateInclusionProof trailing high index bits (`leaf_index >= 2^depth`) MUST fail:
+        let alice = Address::from_bytes([0x10; 32]);
+        let bob = Address::from_bytes([0x20; 32]);
+        let tree = AuthenticatedStateTree::build(vec![
+            StateLeaf {
+                address: alice,
+                balance: Amount::from_bits(50),
+                nonce: 0,
+                daily_limit: Amount::ZERO,
+                daily_spent: Amount::ZERO,
+                current_day: 0,
+            },
+            StateLeaf {
+                address: bob,
+                balance: Amount::from_bits(60),
+                nonce: 0,
+                daily_limit: Amount::ZERO,
+                daily_spent: Amount::ZERO,
+                current_day: 0,
+            },
+        ]);
+        let (leaf, inc) = tree.prove(&alice).unwrap();
+        assert_eq!(inc.siblings.len(), 1);
+        assert!(inc.verify(&leaf, &tree.root()));
+
+        let mut aliased = inc.clone();
+        aliased.leaf_index |= 1 << inc.siblings.len();
+        assert!(!aliased.verify(&leaf, &tree.root()));
+
+        let mut overdeep = inc;
+        overdeep.siblings.resize(65, Hash32::ZERO);
+        assert!(!overdeep.verify(&leaf, &tree.root()));
     }
 }

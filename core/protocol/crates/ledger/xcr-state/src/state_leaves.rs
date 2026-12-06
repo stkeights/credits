@@ -395,16 +395,16 @@ pub fn paychan_leaf_hash(ch: &StoredPayChannel) -> Hash32 {
     )
 }
 
-/// A Pocket's leaf: everything the ledger rules read from a Pocket. Its balance and nonce, its
-/// daily limit with what it has spent on its current day (so a proof of a Pocket proves what it
+/// An Account's leaf: everything the ledger rules read from an Account. Its balance and nonce, its
+/// daily limit with what it has spent on its current day (so a proof of an Account proves what it
 /// may still spend today, and two nodes that disagree on a daily spend have different roots),
 /// and its spare commitment ([`Hash32::ZERO`] while unset, so setting it later changes only that
-/// Pocket's leaf).
+/// Account's leaf).
 ///
-/// The Pocket's public key is not in the leaf: the address is the hash of the key, so the
+/// The Account's public key is not in the leaf: the address is the hash of the key, so the
 /// address pins the key. Until accounts can rotate keys (the spare commitment is reserved for
 /// that), a leaf for an address is a leaf for exactly one key.
-pub fn pocket_leaf_hash(addr: &Address, state: &xcr_types::PocketState) -> Hash32 {
+pub fn account_leaf_hash(addr: &Address, state: &xcr_types::AccountState) -> Hash32 {
     domain_hash(
         "XCR.STATE.POCKET_LEAF.V4",
         &[
@@ -459,3 +459,68 @@ pub fn vault_leaf_hash(owner: &Address, v: &VaultState) -> Hash32 {
         ],
     )
 }
+
+#[inline]
+pub fn key_record_leaf_hash(
+    address: &Address,
+    record: &xcr_contracts::key_rotation::KeyRecord,
+) -> Hash32 {
+    let (has_escape, escape) = match record.escape_root {
+        Some(root) => (1u8, root),
+        None => (0u8, Hash32::ZERO),
+    };
+    domain_hash(
+        "XCR.STATE_LEAF.KEY_RECORD.V1",
+        &[
+            address.as_bytes(),
+            &record.generation.to_le_bytes(),
+            &[record.active_pubkey.scheme as u8],
+            record.active_pubkey.merkle_root.as_bytes(),
+            &[has_escape],
+            escape.as_bytes(),
+            &[u8::from(record.escape_signed_only)],
+        ],
+    )
+}
+
+#[inline]
+pub fn miner_balance_leaf_hash(address: &Address, amount: Amount) -> Hash32 {
+    domain_hash(
+        "XCR.STATE_LEAF.MINER_BAL.V1",
+        &[address.as_bytes(), &amount.bits().to_le_bytes()],
+    )
+}
+
+#[inline]
+pub fn free_transfer_slot_leaf_hash(sender: &Address, day: u64, used: u8) -> Hash32 {
+    domain_hash(
+        "XCR.STATE_LEAF.FREE_SLOT.V1",
+        &[sender.as_bytes(), &day.to_le_bytes(), &[used]],
+    )
+}
+
+#[inline]
+pub fn max_order_seq_leaf_hash(max_order_seq: u64) -> Hash32 {
+    domain_hash(
+        "XCR.STATE_LEAF.MAX_ORDER_SEQ.V1",
+        &[&max_order_seq.to_le_bytes()],
+    )
+}
+
+/// Persistent one-time marker preventing replay of a closed and pruned HTLC (`STATE-02`).
+#[inline]
+pub fn htlc_opened_marker(escrow_id: &[u8; 32]) -> Hash32 {
+    domain_hash("XCR.NULLIFIER.HTLC_OPEN.V1", &[escrow_id])
+}
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `account_leaf_hash` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn pocket_leaf_hash(addr: &Address, state: &xcr_types::AccountState) -> Hash32 {
+    account_leaf_hash(addr, state)
+}
+// xcr-rename: keep-end

@@ -52,16 +52,16 @@ fn deposit_transfer_withdraw() {
     let bob = SpendingKey::from_seed(&[2; 32]);
     let addr = address_from_uri(&address_to_uri(&alice.address())).unwrap();
     assert_eq!(addr, alice.address());
-    let mut pocket = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [3; 32]);
+    let mut sender_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [3; 32]);
 
-    // Deposit 1,000 from a Pocket (fee 10): no inputs, one output of 990.
+    // Deposit 1,000 from an Account (fee 10): no inputs, one output of 990.
     let mut tree = NoteTree::new();
     let mut frontier = NoteFrontier::default();
     let out = create_note(&addr, 990, b"", &[4; 32]).unwrap();
     let deposit = Deposit {
-        from: pocket.address(),
+        from: sender_kp.address(),
         amount: 1_000,
-        public_key: pocket.public_key(),
+        public_key: sender_kp.public_key(),
         signature: Vec::new(),
     };
     let mut tx = build_pool_tx(
@@ -75,7 +75,7 @@ fn deposit_transfer_withdraw() {
         [5; 32],
     )
     .unwrap();
-    let sig = pocket
+    let sig = sender_kp
         .sign_publishing_key_bundle(tx.tx_id(&CHAIN).as_bytes())
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
@@ -83,7 +83,7 @@ fn deposit_transfer_withdraw() {
     eprintln!("deposit tx: {} bytes", bytes.len());
     let tx = PoolTx::from_bytes(&bytes).unwrap();
     assert_eq!(tx.verify_proof(&CHAIN), Ok(()));
-    assert!(pocket.public_key().verify(
+    assert!(sender_kp.public_key().verify(
         tx.tx_id(&CHAIN).as_bytes(),
         &tx.deposit_signature().unwrap()
     ));
@@ -104,7 +104,7 @@ fn deposit_transfer_withdraw() {
         assert!(bad.verify_proof(&CHAIN).is_err());
     }
 
-    // Alice sends 600 to Bob and withdraws 380 to a Pocket, paying a 10 fee.
+    // Alice sends 600 to Bob and withdraws 380 to an Account, paying a 10 fee.
     let note = alice.incoming_viewing_key().decrypt(&out.1).unwrap();
     let input = SpendInput {
         note,
@@ -254,7 +254,7 @@ fn the_largest_pool_transaction_fits_the_size_limit() {
     use xcr_stark::pool_tx::MAX_POOL_TX_BYTES;
 
     let alice = SpendingKey::from_seed(&[1; 32]);
-    let mut pocket = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [3; 32]);
+    let mut sender_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [3; 32]);
     let mut tree = NoteTree::new();
     let n1 = create_note(&alice.address(), 1_000, b"", &[4; 32]).unwrap();
     let n2 = create_note(&alice.address(), 2_000, b"", &[5; 32]).unwrap();
@@ -274,9 +274,9 @@ fn the_largest_pool_transaction_fits_the_size_limit() {
     let o1 = create_note(&alice.address(), 1_500, &memo, &[6; 32]).unwrap();
     let o2 = create_note(&alice.address(), 1_490, &memo, &[8; 32]).unwrap();
     let deposit = Deposit {
-        from: pocket.address(),
+        from: sender_kp.address(),
         amount: 100,
-        public_key: pocket.public_key(),
+        public_key: sender_kp.public_key(),
         signature: Vec::new(),
     };
     let withdrawal = Withdrawal {
@@ -294,7 +294,7 @@ fn the_largest_pool_transaction_fits_the_size_limit() {
         [5; 32],
     )
     .unwrap();
-    let sig = pocket
+    let sig = sender_kp
         .sign_publishing_key_bundle(tx.tx_id(&CHAIN).as_bytes())
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
@@ -314,13 +314,13 @@ fn the_largest_pool_transaction_fits_the_size_limit() {
 #[test]
 fn a_pool_transaction_is_bound_to_its_network_and_genesis() {
     let alice = SpendingKey::from_seed(&[0x31; 32]);
-    let mut pocket = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x32; 32]);
+    let mut sender_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x32; 32]);
     let tree = NoteTree::new();
     let out = create_note(&alice.address(), 990, b"", &[0x33; 32]).unwrap();
     let deposit = Deposit {
-        from: pocket.address(),
+        from: sender_kp.address(),
         amount: 1_000,
-        public_key: pocket.public_key(),
+        public_key: sender_kp.public_key(),
         signature: Vec::new(),
     };
     let mut tx = build_pool_tx(
@@ -334,13 +334,13 @@ fn a_pool_transaction_is_bound_to_its_network_and_genesis() {
         [0x34; 32],
     )
     .unwrap();
-    let sig = pocket
+    let sig = sender_kp
         .sign_publishing_key_bundle(tx.tx_id(&CHAIN).as_bytes())
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
     let tx = PoolTx::from_bytes(&tx.to_bytes()).unwrap();
     assert_eq!(tx.verify_proof(&CHAIN), Ok(()));
-    assert!(pocket.public_key().verify(
+    assert!(sender_kp.public_key().verify(
         tx.tx_id(&CHAIN).as_bytes(),
         &tx.deposit_signature().unwrap()
     ));
@@ -351,7 +351,7 @@ fn a_pool_transaction_is_bound_to_its_network_and_genesis() {
         assert_ne!(tx.binding(&other), tx.binding(&CHAIN));
         assert_ne!(tx.tx_id(&other), tx.tx_id(&CHAIN));
         assert!(tx.verify_proof(&other).is_err());
-        assert!(!pocket.public_key().verify(
+        assert!(!sender_kp.public_key().verify(
             tx.tx_id(&other).as_bytes(),
             &tx.deposit_signature().unwrap()
         ));

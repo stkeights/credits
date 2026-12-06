@@ -42,7 +42,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 /// Corrupted copies of `bytes`: truncations, one extra byte, and single-byte changes. Short
 /// messages are probed at every position; long ones at their start, their end and evenly
 /// spaced positions between, so a multi-megabyte sample stays quick.
-pub(crate) fn mutations(bytes: &[u8]) -> Vec<Vec<u8>> {
+pub fn mutations(bytes: &[u8]) -> Vec<Vec<u8>> {
     let len = bytes.len();
     let (head, spread, values): (usize, usize, &[u8]) = if len <= 8 * 1024 {
         (400, 200, &[0, 1, 2, 0x7f, 0xff])
@@ -74,19 +74,20 @@ pub(crate) fn mutations(bytes: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A small deterministic generator (xorshift64*), so a failing input can be found again.
-pub(crate) struct XorShift(u64);
+pub struct XorShift(u64);
 
 impl XorShift {
-    pub(crate) fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Self(seed | 1)
     }
 
-    pub(crate) fn next(&mut self) -> u64 {
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -96,7 +97,7 @@ impl XorShift {
     }
 
     /// A number in `0..n`, or 0 when `n` is 0.
-    pub(crate) fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
@@ -104,12 +105,12 @@ impl XorShift {
         }
     }
 
-    pub(crate) fn bytes(&mut self, n: usize) -> Vec<u8> {
+    pub fn bytes(&mut self, n: usize) -> Vec<u8> {
         (0..n).map(|_| self.next() as u8).collect()
     }
 
     /// Random bytes, `min` plus up to `spread - 1` of them.
-    pub(crate) fn bytes_between(&mut self, min: usize, spread: usize) -> Vec<u8> {
+    pub fn bytes_between(&mut self, min: usize, spread: usize) -> Vec<u8> {
         let n = min + self.below(spread);
         self.bytes(n)
     }
@@ -123,7 +124,7 @@ const HUGE_U64: [u64; 3] = [u64::MAX, 1 << 63, 1 << 32];
 /// or 8-byte field set to a huge value, a run of bytes removed, random bytes inserted or
 /// appended, and the whole thing replaced by random bytes behind the same first byte. They
 /// are made one at a time, so a multi-megabyte sample is never held more than twice.
-pub(crate) fn hostile_variants<'a>(
+pub fn hostile_variants<'a>(
     rng: &mut XorShift,
     valid: &'a [u8],
     rounds: usize,
@@ -192,7 +193,7 @@ fn hostile_variant(rng: &mut XorShift, valid: &[u8]) -> Vec<u8> {
 /// Every placement of a huge length or count in `valid`: each 2, 4 and 8-byte window set to
 /// the largest values. Long encodings are probed at their start and at spread positions; the
 /// copies are made one at a time.
-pub(crate) fn length_bombs(valid: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+pub fn length_bombs(valid: &[u8]) -> impl Iterator<Item = Vec<u8>> {
     let len = valid.len();
     let (head, spread) = if len <= 256 * 1024 {
         (256, 128)
@@ -213,7 +214,7 @@ pub(crate) fn length_bombs(valid: &[u8]) -> impl Iterator<Item = Vec<u8>> {
 
 /// Feeds every input to `decode` and fails, naming the shortest offending input, if any of
 /// them panics. Returns how many inputs were tried.
-pub(crate) fn assert_never_panics<T>(
+pub fn assert_never_panics<T>(
     what: &str,
     inputs: impl IntoIterator<Item = Vec<u8>>,
     decode: impl Fn(&[u8]) -> T,

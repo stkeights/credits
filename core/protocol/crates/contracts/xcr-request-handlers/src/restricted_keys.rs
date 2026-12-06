@@ -37,7 +37,7 @@
 //! The owner binds a poll-only key ([`NodeRpcRequest::BindOrUseRestrictedKey`]) or a
 //! trade-only key with its band of limits ([`NodeRpcRequest::BindTradeKey`]). A poll-only key
 //! votes in the owner's name; a trade-only key posts orders for the owner within its band, and
-//! everything an order takes and later pays stays in the owner's Pocket.
+//! everything an order takes and later pays stays in the owner's Account.
 //! [`NodeRpcRequest::GetRestrictedKey`] answers with the key in force ([`key_info`]).
 
 use xcr_contracts::key_rotation::may_act;
@@ -48,11 +48,15 @@ use xcr_contracts::restricted_keys::{
     verify_restricted_key_sig, verify_trade_key_bind_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_state::{LedgerState, StoredOrder, StoredTradeKey, WalRecord};
+use xcr_state::{LedgerState, MAX_POLL_VOTERS, StoredOrder, StoredTradeKey, WalRecord};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::polls::POLLS_NOT_ON_THIS_NETWORK;
+use crate::staged_ledger::StagedLedger;
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+
+/// Maximum active restricted delegate keys bound to a single owner (`STATE-09`).
+pub const MAX_RESTRICTED_KEYS_PER_OWNER: usize = 64;
 
 /// Why the first form of bind is refused for a trade-only key.
 pub const TRADE_KEY_NEEDS_LIMITS: &str = "a trade-only key must be bound with its limits: the token it may trade, its lowest sell \
@@ -64,7 +68,7 @@ pub const TRADE_KEY_NEEDS_LIMITS: &str = "a trade-only key must be bound with it
 pub const TRADE_KEY_HAS_NO_LIMITS: &str =
     "this trade-only key has no limits on record: its owner must bind it again with limits";
 
-/// The owner binds a trade-only key with its band. One record lowers the owner's Pocket by the
+/// The owner binds a trade-only key with its band. One record lowers the owner's Account by the
 /// fee and stores the key, the band and a fresh daily usage.
 pub fn bind_trade_key(
     chain: &ChainDomain,
@@ -82,7 +86,7 @@ pub fn bind_trade_key(
         band_bytes,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -108,7 +112,7 @@ pub fn bind_trade_key(
         *fee,
         salt,
         tx_id,
-        sig65,
+        signature_bytes,
     ) {
         return reject(state, *tx_id, &e.to_string());
     }
@@ -118,13 +122,35 @@ pub fn bind_trade_key(
     if !state.tokens.contains_key(&band.asset_id) {
         return reject(state, *tx_id, "the token this key may trade does not exist");
     }
-    let Some(o_cur) = state.pockets.get(owner).map(|p| p.state.balance) else {
+    let delegate = proxy_pubkey.to_address();
+    let already_active = state
+        .role_proxies
+        .get(&(*owner, delegate))
+        .is_some_and(|&(_, r, _)| r > 0);
+    if !already_active {
+        let active_count = state
+            .role_proxies
+            .range(
+                (*owner, Address::from_bytes([0u8; 32]))
+                    ..=(*owner, Address::from_bytes([0xFF; 32])),
+            )
+            .filter(|(_, (_, r, _))| *r > 0)
+            .count();
+        if active_count >= MAX_RESTRICTED_KEYS_PER_OWNER {
+            return reject(
+                state,
+                *tx_id,
+                "maximum active restricted keys per owner reached",
+            );
+        }
+    }
+    let Some(o_cur) = state.accounts.get(owner).map(|p| p.state.balance) else {
         return reject(state, *tx_id, "owner Pocket not found");
     };
     let Some(o_new) = o_cur.checked_sub(*fee) else {
         return reject(state, *tx_id, "insufficient owner XCR for fee");
     };
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     records.push(WalRecord::UpsertTradeKey {
         tx_id: *tx_id,
         key: StoredTradeKey {
@@ -136,7 +162,7 @@ pub fn bind_trade_key(
         },
         order_updates: Vec::new(),
         asset_updates: Vec::new(),
-        pocket_updates: vec![(*owner, o_new)],
+        account_updates: vec![(*owner, o_new)],
         fee_burned: fs.burned,
     });
     Change::receipt(
@@ -180,7 +206,7 @@ pub fn bind_or_use(
         price_bits,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -204,7 +230,7 @@ pub fn bind_or_use(
             let expected = restricted_key_bind_digest(chain, owner, proxy_pubkey, *role, salt);
             let fee_bound =
                 xcr_contracts::restricted_keys::restricted_key_signing_digest(chain, tx_id, *fee);
-            let bind_sig_ok = verify_restricted_key_sig(actor_pubkey, &fee_bound, sig65);
+            let bind_sig_ok = verify_restricted_key_sig(actor_pubkey, &fee_bound, signature_bytes);
             if !may_act(state, owner, actor_pubkey)
                 || *role > KEY_ROLE_TRADE_ONLY
                 || expected != *tx_id
@@ -213,13 +239,37 @@ pub fn bind_or_use(
             {
                 return reject(state, *tx_id, "invalid RestrictedKey bind signature");
             }
-            let Some(o_cur) = state.pockets.get(owner).map(|p| p.state.balance) else {
+            if *role > 0 {
+                let delegate = proxy_pubkey.to_address();
+                let already_active = state
+                    .role_proxies
+                    .get(&(*owner, delegate))
+                    .is_some_and(|&(_, r, _)| r > 0);
+                if !already_active {
+                    let active_count = state
+                        .role_proxies
+                        .range(
+                            (*owner, Address::from_bytes([0u8; 32]))
+                                ..=(*owner, Address::from_bytes([0xFF; 32])),
+                        )
+                        .filter(|(_, (_, r, _))| *r > 0)
+                        .count();
+                    if active_count >= MAX_RESTRICTED_KEYS_PER_OWNER {
+                        return reject(
+                            state,
+                            *tx_id,
+                            "maximum active restricted keys per owner reached",
+                        );
+                    }
+                }
+            }
+            let Some(o_cur) = state.accounts.get(owner).map(|p| p.state.balance) else {
                 return reject(state, *tx_id, "owner Pocket not found");
             };
             let Some(o_new) = o_cur.checked_sub(*fee) else {
                 return reject(state, *tx_id, "insufficient owner XCR for fee");
             };
-            let fs = charge_split(ctx.supply_floor_bps, *fee);
+            let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
             let role_name = match *role {
                 0 => "Revoked",
                 KEY_ROLE_POLL_ONLY => "PollOnly (0 withdrawal power)",
@@ -231,7 +281,7 @@ pub fn bind_or_use(
                 poll: None,
                 order_updates: Vec::new(),
                 asset_updates: Vec::new(),
-                pocket_updates: vec![(*owner, o_new)],
+                account_updates: vec![(*owner, o_new)],
                 fee_burned: fs.burned,
             });
             Change::receipt(
@@ -266,7 +316,7 @@ pub fn bind_or_use(
             );
             let fee_bound =
                 xcr_contracts::restricted_keys::restricted_key_signing_digest(chain, tx_id, *fee);
-            let use_sig_ok = verify_restricted_key_sig(actor_pubkey, &fee_bound, sig65);
+            let use_sig_ok = verify_restricted_key_sig(actor_pubkey, &fee_bound, signature_bytes);
             if bound_pk != *actor_pubkey
                 || bound_role != *role
                 || expected != *tx_id
@@ -284,21 +334,37 @@ pub fn bind_or_use(
                 if !polls_enabled {
                     return reject(state, *tx_id, POLLS_NOT_ON_THIS_NETWORK);
                 }
+                if !state.wallet_holds_xcr(owner) {
+                    return reject(state, *tx_id, "voting in a poll requires a funded wallet");
+                }
                 if *vote_choice_or_side > 2 {
                     return reject(state, *tx_id, "invalid vote choice");
                 }
                 let Some(mut prop) = state.polls.get(target_id).cloned() else {
                     return reject(state, *tx_id, "poll not found");
                 };
-                prop.votes.retain(|(v, _)| v != owner);
-                prop.votes.push((*owner, *vote_choice_or_side));
+                if now_unix >= prop.deadline_unix {
+                    return reject(state, *tx_id, "this poll has closed");
+                }
+                if let Some(slot) = prop.votes.iter_mut().find(|(v, _)| v == owner) {
+                    slot.1 = *vote_choice_or_side;
+                } else {
+                    if prop.votes.len() >= MAX_POLL_VOTERS {
+                        return reject(
+                            state,
+                            *tx_id,
+                            "this poll has reached the maximum voter limit",
+                        );
+                    }
+                    prop.votes.push((*owner, *vote_choice_or_side));
+                }
                 records.push(WalRecord::UpsertRestrictedKey {
                     tx_id: *tx_id,
                     proxy_bind: None,
                     poll: Some(prop.clone()),
                     order_updates: Vec::new(),
                     asset_updates: Vec::new(),
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 });
                 Change::receipt(
@@ -344,58 +410,117 @@ pub fn bind_or_use(
                     usage,
                     ..stored.clone()
                 };
-                let Some(o_cur) = state.pockets.get(owner).map(|p| p.state.balance) else {
+                if !state.accounts.contains_key(owner) {
                     return reject(state, *tx_id, "owner Pocket not found");
-                };
-                let max_seq = state.max_order_seq;
-                let (escrow_xcr, pocket_new, asset_updates) = if is_sell {
-                    let cur_u = state
-                        .asset_balances
-                        .get(&(*owner, *target_id))
-                        .copied()
-                        .unwrap_or(0);
-                    if cur_u < *units {
-                        return reject(state, *tx_id, "insufficient owner asset");
+                }
+                let mut stage = StagedLedger::new(state);
+                if let Err(e) = stage.debit_xcr(owner, *fee) {
+                    return reject(state, *tx_id, e);
+                }
+                let bond = Amount::from_bits(ctx.state_hygiene.order_storage_bond_bits);
+                let escrow_xcr = if is_sell {
+                    if let Err(e) = stage.debit_asset(owner, target_id, *units) {
+                        return reject(state, *tx_id, e);
                     }
-                    let Some(nb) = o_cur.checked_sub(*fee) else {
-                        return reject(state, *tx_id, "insufficient owner XCR fee");
-                    };
-                    (Amount::ZERO, nb, vec![(*owner, *target_id, cur_u - *units)])
+                    let (sold, xcr_bits) =
+                        match stage.sell_into_bids(target_id, *units, *price_bits) {
+                            Ok(v) => v,
+                            Err(e) => return reject(state, *tx_id, e),
+                        };
+                    if let Err(e) = stage.credit_xcr(owner, Amount::from_bits(xcr_bits)) {
+                        return reject(state, *tx_id, e);
+                    }
+                    let rem = *units - sold;
+                    if rem > 0 {
+                        if !bond.is_zero()
+                            && let Err(e) = stage.debit_xcr(owner, bond)
+                        {
+                            return reject(state, *tx_id, e);
+                        }
+                        let seq = stage.next_seq;
+                        stage.next_seq += 1;
+                        stage.orders.insert(
+                            *tx_id,
+                            StoredOrder {
+                                order_id: *tx_id,
+                                seq_priority: seq,
+                                maker: *owner,
+                                asset_id: *target_id,
+                                is_sell_asset: true,
+                                remaining_units: rem,
+                                price_bits_per_unit: *price_bits,
+                                escrowed_xcr: bond,
+                                closed: false,
+                            },
+                        );
+                        bond
+                    } else {
+                        Amount::ZERO
+                    }
                 } else {
-                    let Some(q) = LimitOrder::checked_quote_bits(*units, *price_bits) else {
+                    let Some(max_quote_bits) = LimitOrder::checked_quote_bits(*units, *price_bits)
+                    else {
                         return reject(state, *tx_id, "order quote overflow");
                     };
-                    let esc = Amount::from_bits(q);
-                    let Some(tot) = esc.checked_add(*fee) else {
-                        return reject(state, *tx_id, "overflow");
-                    };
-                    let Some(nb) = o_cur.checked_sub(tot) else {
-                        return reject(state, *tx_id, "insufficient owner XCR");
-                    };
-                    (esc, nb, Vec::new())
+                    if let Err(e) = stage.debit_xcr(owner, Amount::from_bits(max_quote_bits)) {
+                        return reject(state, *tx_id, e);
+                    }
+                    let (bought, spent_bits) =
+                        match stage.buy_from_asks(target_id, *units, *price_bits, max_quote_bits) {
+                            Ok(v) => v,
+                            Err(e) => return reject(state, *tx_id, e),
+                        };
+                    stage.credit_asset(owner, target_id, bought);
+                    let rem_units = *units - bought;
+                    let rem_escrow_bits = rem_units * (*price_bits);
+                    let refund_bits = max_quote_bits - spent_bits - rem_escrow_bits;
+                    if let Err(e) = stage.credit_xcr(owner, Amount::from_bits(refund_bits)) {
+                        return reject(state, *tx_id, e);
+                    }
+                    if rem_units > 0 {
+                        let Some(total_escrow_bits) = rem_escrow_bits.checked_add(bond.bits())
+                        else {
+                            return reject(state, *tx_id, "order escrow + bond overflow");
+                        };
+                        if !bond.is_zero()
+                            && let Err(e) = stage.debit_xcr(owner, bond)
+                        {
+                            return reject(state, *tx_id, e);
+                        }
+                        let esc = Amount::from_bits(total_escrow_bits);
+                        let seq = stage.next_seq;
+                        stage.next_seq += 1;
+                        stage.orders.insert(
+                            *tx_id,
+                            StoredOrder {
+                                order_id: *tx_id,
+                                seq_priority: seq,
+                                maker: *owner,
+                                asset_id: *target_id,
+                                is_sell_asset: false,
+                                remaining_units: rem_units,
+                                price_bits_per_unit: *price_bits,
+                                escrowed_xcr: esc,
+                                closed: false,
+                            },
+                        );
+                        esc
+                    } else {
+                        Amount::ZERO
+                    }
                 };
-                let ord = StoredOrder {
-                    order_id: *tx_id,
-                    seq_priority: max_seq + 1,
-                    maker: *owner,
-                    asset_id: *target_id,
-                    is_sell_asset: is_sell,
-                    remaining_units: *units,
-                    price_bits_per_unit: *price_bits,
-                    escrowed_xcr: escrow_xcr,
-                    closed: false,
-                };
-                let fs = charge_split(ctx.supply_floor_bps, *fee);
-                // One record: the order, what it took from the owner, and the key's usage
-                // after it.
+                let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
+                let ((order_updates, asset_updates, account_updates), archive_rec) =
+                    stage.into_deltas_with_archive();
                 records.push(WalRecord::UpsertTradeKey {
                     tx_id: *tx_id,
                     key,
-                    order_updates: vec![ord],
+                    order_updates,
                     asset_updates,
-                    pocket_updates: vec![(*owner, pocket_new)],
+                    account_updates,
                     fee_burned: fs.burned,
                 });
+                records.extend(archive_rec);
                 Change::receipt(
                     records,
                     Some(fs),
@@ -452,5 +577,312 @@ pub fn key_info(
         day: today,
         units_today,
         fee_bits_today,
+    }
+}
+
+#[cfg(test)]
+mod state_14_16_17_tests {
+    use super::*;
+    use xcr_consensus::{NetworkProfile, RuleSchedule};
+    use xcr_contracts::deposit_filter::sign_deposit_filter;
+    use xcr_contracts::group_pledges::{sign_group_pledge_create, sign_group_pledge_join};
+    use xcr_contracts::keys::{account_keypair, sign_self_contained};
+    use xcr_contracts::order_book::LimitOrder;
+    use xcr_contracts::restricted_keys::{restricted_key_signing_digest, sign_trade_key_bind};
+    use xcr_contracts::tokens::TokenIssue;
+    use xcr_state::{ArchiveRecord, ArchivedAccountLeaf, DormantArchiveTree};
+    use xcr_types::{AccountState, EpochId};
+
+    #[test]
+    fn unfunded_zero_fee_ops_rejected_state_14_and_trade_key_matches_orders_state_16_and_archived_credits_state_17()
+     {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(0));
+        let ctx = Ctx::new(rules, 1_900_000_000);
+        let fee = ctx.min_fee;
+
+        let s_alice = [0x11; 32];
+        let s_bob = [0x22; 32];
+        let s_empty = [0x33; 32];
+        let s_proxy = [0x44; 32];
+        let alice = account_keypair(&s_alice);
+        let bob = account_keypair(&s_bob);
+        let empty = account_keypair(&s_empty);
+        let proxy = account_keypair(&s_proxy);
+
+        let mut state = LedgerState::new();
+        let bal = Amount::from_credits(50).unwrap();
+        for (kp, b) in [(&alice, bal), (&bob, bal), (&empty, Amount::ZERO)] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(b, bal),
+                },
+                true,
+            );
+        }
+
+        // STATE-14: 0-balance Account cannot set DepositFilter for free.
+        let (e_addr, e_pk, df_id, df_sig) = sign_deposit_filter(
+            &chain,
+            &s_empty,
+            Amount::from_bits(100),
+            false,
+            &[],
+            [1; 16],
+        )
+        .unwrap();
+        let df_req = NodeRpcRequest::SetDepositFilter {
+            tx_id: df_id,
+            owner: e_addr,
+            owner_pubkey: e_pk,
+            min_deposit: Amount::from_bits(100),
+            strict_allowlist_only: false,
+            allowlist: Vec::new(),
+            salt: [1; 16],
+            signature_bytes: df_sig,
+        };
+        let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. })) =
+            crate::execute(&chain, &df_req, &state, &ctx)
+        else {
+            panic!("expected rejected receipt");
+        };
+        assert!(!accepted, "0-balance DepositFilter spam must be rejected");
+
+        // Issue token and give Bob XCR to post a resting bid, then archive Bob's Account (STATE-17)
+        // and cross Bob's bid using Alice's TradeOnly restricted key (STATE-16)!
+        let m = TokenIssue::sign_new(&chain, &s_alice, "DEX", 1_000, 0, fee, [2; 16]).unwrap();
+        let issue = NodeRpcRequest::IssueToken {
+            asset_id: m.asset_id,
+            issuer: m.issuer,
+            issuer_pubkey: m.issuer_pubkey,
+            ticker: m.ticker,
+            total_supply: m.total_supply,
+            decimals: m.decimals,
+            fee: m.fee,
+            salt: m.salt,
+            signature_bytes: m.signature_bytes,
+        };
+        let Some(Outcome::Write(ch)) = crate::execute(&chain, &issue, &state, &ctx) else {
+            panic!("issue must succeed");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // Bob places resting bid for 10 units @ 1_000_000 bits/unit.
+        let bid = LimitOrder::sign_new(
+            &chain, &s_bob, m.asset_id, false, 10, 1_000_000, false, fee, [3; 16],
+        )
+        .unwrap();
+        let bid_id = bid.order_id;
+        let bid_req = NodeRpcRequest::PlaceOrder {
+            order_id: bid.order_id,
+            maker: bid.maker,
+            maker_pubkey: bid.maker_pubkey,
+            asset_id: m.asset_id,
+            is_sell_asset: false,
+            asset_units: 10,
+            price_bits_per_unit: 1_000_000,
+            fee,
+            salt: [3; 16],
+            signature_bytes: bid.signature_bytes,
+            immediate_or_cancel: false,
+        };
+        let Some(Outcome::Write(ch)) = crate::execute(&chain, &bid_req, &state, &ctx) else {
+            panic!("bid must succeed");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // Bob also joins a GroupPledge that will miss its goal and refund while Bob is archived!
+        let deadline = ctx.now_unix + 60;
+        let (_, c_pk, gp_id, gp_sig) = sign_group_pledge_create(
+            &chain,
+            &s_alice,
+            &alice.address(),
+            "Goal",
+            Amount::from_credits(100).unwrap(),
+            deadline,
+            fee,
+            [4; 16],
+        )
+        .unwrap();
+        let gp_create = NodeRpcRequest::CreateGroupPledge {
+            group_pledge_id: gp_id,
+            creator: alice.address(),
+            creator_pubkey: c_pk,
+            beneficiary: alice.address(),
+            title: "Goal".to_owned(),
+            goal_amount: Amount::from_credits(100).unwrap(),
+            deadline_unix: deadline,
+            fee,
+            salt: [4; 16],
+            signature_bytes: gp_sig,
+        };
+        let Some(Outcome::Write(ch)) = crate::execute(&chain, &gp_create, &state, &ctx) else {
+            panic!("gp create");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+        let pledge_amt = Amount::from_credits(5).unwrap();
+        let (_, b_pk, join_id, join_sig) =
+            sign_group_pledge_join(&chain, &s_bob, &gp_id, pledge_amt, fee, [5; 16]);
+        let gp_join = NodeRpcRequest::JoinGroupPledge {
+            pledge_id: join_id,
+            group_pledge_id: gp_id,
+            backer: bob.address(),
+            backer_pubkey: b_pk,
+            amount: pledge_amt,
+            fee,
+            salt: [5; 16],
+            signature_bytes: join_sig,
+        };
+        let Some(Outcome::Write(ch)) = crate::execute(&chain, &gp_join, &state, &ctx) else {
+            panic!("gp join");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // Archive Bob's Account!
+        let bob_account = state.accounts[&bob.address()].clone();
+        let leaf = ArchivedAccountLeaf {
+            address: bob.address(),
+            public_key: bob_account.public_key,
+            balance: bob_account.state.balance,
+            nonce: bob_account.state.nonce,
+            daily_limit: bob_account.state.daily_limit,
+            archived_at_epoch: EpochId(5),
+            aux_commitment: bob_account.state.aux_commitment,
+        };
+        let arch_tree = DormantArchiveTree::build(vec![leaf]);
+        let arch_root = arch_tree.root();
+        state.apply_in_memory(
+            WalRecord::Archive(ArchiveRecord::Archive {
+                archive_root: arch_root,
+                evict_key_bundles: false,
+                addresses: vec![bob.address()],
+            }),
+            true,
+        );
+        assert!(!state.accounts.contains_key(&bob.address()));
+        let bob_archived_before = state.archived_stubs[&bob.address()].archived_bits;
+
+        // Bind TradeOnly key for Alice and cross Bob's resting bid!
+        let band = TradeKeyBand {
+            asset_id: m.asset_id,
+            min_sell_price_bits: 900_000,
+            max_buy_price_bits: 800_000,
+            max_units_per_order: Some(100),
+            max_units_per_day: 1_000,
+            max_fee_bits_per_order: fee.bits() * 10,
+            max_fee_bits_per_day: fee.bits() * 100,
+        };
+        let (_, o_pk, bind_id, bind_sig) =
+            sign_trade_key_bind(&chain, &s_alice, &proxy.public_key(), &band, fee, [6; 16])
+                .unwrap();
+        let bind_req = NodeRpcRequest::BindTradeKey {
+            tx_id: bind_id,
+            owner: alice.address(),
+            owner_pubkey: o_pk,
+            proxy_pubkey: proxy.public_key(),
+            band_bytes: band.encode().to_vec(),
+            fee,
+            salt: [6; 16],
+            signature_bytes: bind_sig,
+        };
+        let Some(Outcome::Write(ch)) = crate::execute(&chain, &bind_req, &state, &ctx) else {
+            panic!("bind trade key");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        let alice_bal_before = state.accounts[&alice.address()].state.balance;
+        let mut proxy_mut = account_keypair(&s_proxy);
+        let p_pk = proxy_mut.public_key();
+        let use_id = restricted_key_use_digest(
+            &chain,
+            &alice.address(),
+            &bind_id,
+            KEY_ROLE_TRADE_ONLY,
+            &m.asset_id,
+            1,
+            10,
+            950_000,
+            &[7; 16],
+        );
+        let fee_bound = restricted_key_signing_digest(&chain, &use_id, fee);
+        let use_sig = sign_self_contained(&mut proxy_mut, fee_bound.as_bytes());
+        let use_req = NodeRpcRequest::BindOrUseRestrictedKey {
+            is_execute: true,
+            tx_id: use_id,
+            owner: alice.address(),
+            actor_pubkey: p_pk,
+            proxy_pubkey: p_pk,
+            role: KEY_ROLE_TRADE_ONLY,
+            target_id: m.asset_id,
+            vote_choice_or_side: 1,
+            units: 10,
+            price_bits: 950_000,
+            fee,
+            salt: [7; 16],
+            signature_bytes: use_sig,
+        };
+        let Some(Outcome::Write(ch)) = crate::execute(&chain, &use_req, &state, &ctx) else {
+            panic!("TradeOnly crossed sell must succeed even when bid maker is archived");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+        // STATE-16: TradeOnly order matched immediately against Bob's bid (10 * 1_000_000 bits)!
+        assert!(state.book_orders[&bid_id].closed);
+        assert!(!state.book_orders.contains_key(&use_id));
+        assert_eq!(state.asset_balances[&(bob.address(), m.asset_id)], 10);
+        assert_eq!(
+            state.accounts[&alice.address()].state.balance,
+            alice_bal_before
+                .checked_add(Amount::from_bits(10_000_000))
+                .unwrap()
+                .checked_sub(fee)
+                .unwrap()
+        );
+
+        // STATE-17: Finalize expired GroupPledge -> refunds archived Bob!
+        let mut expired_ctx = ctx;
+        expired_ctx.now_unix = deadline + 1;
+        let fin_req = NodeRpcRequest::FinalizeGroupPledge {
+            group_pledge_id: gp_id,
+        };
+        let Some(Outcome::Write(ch)) = crate::execute(&chain, &fin_req, &state, &expired_ctx)
+        else {
+            panic!("GroupPledge refund must succeed for archived backer");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+        let expected_bond = ctx.state_hygiene.order_storage_bond_bits;
+        assert_eq!(
+            state.archived_stubs[&bob.address()].archived_bits,
+            bob_archived_before + expected_bond + pledge_amt.bits()
+        );
+
+        // Reviving Bob's archived Account restores original leaf balance + bond + pledge refund!
+        state.apply_in_memory(
+            WalRecord::Archive(ArchiveRecord::Revive {
+                archive_root: arch_root,
+                leaf,
+            }),
+            true,
+        );
+        assert_eq!(
+            state.accounts[&bob.address()].state.balance.bits(),
+            bob_archived_before + expected_bond + pledge_amt.bits()
+        );
     }
 }

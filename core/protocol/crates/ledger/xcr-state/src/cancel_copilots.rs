@@ -163,7 +163,7 @@ impl LedgerState {
                 .map(|&copilot| WalRecord::UpsertCopilot {
                     tx_id: anchor_tx,
                     copilot,
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 }),
         );

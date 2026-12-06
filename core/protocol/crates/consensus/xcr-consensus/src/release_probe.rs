@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_ponc::{EpochSettlement, EpochShareDag, PoncVmConfig};
 use xcr_types::{
-    AccountError, Address, Amount, ChainDomain, EpochId, Hash32, MonetaryPhase, PocketState,
+    AccountError, AccountState, Address, Amount, ChainDomain, EpochId, Hash32, MonetaryPhase,
     Transaction, TransactionKind,
 };
 
@@ -34,7 +34,7 @@ use crate::lifecycle::{
     VerifiableGenesisBeacon,
 };
 use crate::rules::{
-    PRACTICE_SUPPLY_FLOOR_EPOCH, RuleSchedule, SUPPLY_FLOOR_BPS, signalled_protocol_version,
+    LEGACY_SUPPLY_FLOOR_BPS, PRACTICE_RULES_V2_EPOCH, RuleSchedule, signalled_protocol_version,
 };
 use crate::seal_bft::{
     HandoverCertificate, HandoverVote, MAX_SEAL_TIMEOUT_MS, SealCertificate, SealEngine,
@@ -47,7 +47,7 @@ use crate::sharding::{
 };
 use crate::signing_digest::tx_signing_digest;
 use crate::vote_batch::{InclusionProof, MAX_VOTE_BATCH, QuorumCertificate, VoteBatch};
-use crate::work_credit::{EndogenousThermodynamicIndex, MICRO_SCALE};
+use crate::work_credit::{MICRO_SCALE, WorkPerCreditEma};
 
 const CHAIN: ChainDomain = ChainDomain::new("xcr-consensus-probe", Hash32([0x11; 32]));
 
@@ -85,11 +85,11 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 
 fn work_credit() -> Result<String, String> {
     yes(
-        EndogenousThermodynamicIndex::new(0).rate_micros() == 1,
+        WorkPerCreditEma::new(0).rate_micros() == 1,
         "consensus.work_credit a zero initial rate was stored as zero",
     )?;
     let start = 1_000_000u64;
-    let mut rate = EndogenousThermodynamicIndex::new(start);
+    let mut rate = WorkPerCreditEma::new(start);
     let one = Amount::from_credits(1).ok_or("consensus.work_credit one credit did not fit")?;
     yes(
         rate.observe_epoch(0, one) == start,
@@ -116,13 +116,13 @@ fn work_credit() -> Result<String, String> {
         down < before && down + down_step >= before,
         "consensus.work_credit a downward epoch jumped more than one percent",
     )?;
-    let mut spiked = EndogenousThermodynamicIndex::new(start);
+    let mut spiked = WorkPerCreditEma::new(start);
     let jumped = spiked.observe_epoch(u128::MAX / 4, Amount::from_bits(1));
     yes(
         jumped > start && jumped <= start + step,
         "consensus.work_credit one epoch jumped more than the documented one-percent step",
     )?;
-    let mut floor = EndogenousThermodynamicIndex::new(1);
+    let mut floor = WorkPerCreditEma::new(1);
     let nudged = floor.observe_epoch(1_000, one);
     yes(
         nudged == 1 || nudged == 2,
@@ -149,7 +149,8 @@ fn rules() -> Result<String, String> {
     let at0 = main.rules_at(EpochId(0));
     let far = main.rules_at(EpochId(u64::MAX));
     yes(
-        at0.supply_floor_bps == SUPPLY_FLOOR_BPS && far.supply_floor_bps == SUPPLY_FLOOR_BPS,
+        at0.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS
+            && far.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS,
         "consensus.rules mainnet supply floor is not 5000 at epoch 0 and at a far epoch",
     )?;
     yes(
@@ -164,16 +165,16 @@ fn rules() -> Result<String, String> {
 
     let test = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     let genesis = test.rules_at(EpochId(0));
-    let just_before = test.rules_at(EpochId(PRACTICE_SUPPLY_FLOOR_EPOCH.0 - 1));
-    let at_floor = test.rules_at(PRACTICE_SUPPLY_FLOOR_EPOCH);
+    let just_before = test.rules_at(EpochId(PRACTICE_RULES_V2_EPOCH.0 - 1));
+    let at_floor = test.rules_at(PRACTICE_RULES_V2_EPOCH);
     let test_far = test.rules_at(EpochId(u64::MAX));
     yes(
-        genesis.supply_floor_bps == 0 && just_before.supply_floor_bps == 0,
+        genesis.legacy_supply_floor_bps == 0 && just_before.legacy_supply_floor_bps == 0,
         "consensus.rules the practice network supply floor is not 0 before its second entry",
     )?;
     yes(
-        at_floor.supply_floor_bps == SUPPLY_FLOOR_BPS
-            && test_far.supply_floor_bps == SUPPLY_FLOOR_BPS,
+        at_floor.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS
+            && test_far.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS,
         "consensus.rules the practice network supply floor is not 5000 from its second entry on",
     )?;
     yes(
@@ -184,31 +185,31 @@ fn rules() -> Result<String, String> {
     )?;
     yes(
         test.clone()
-            .with_local_test_activation(PRACTICE_SUPPLY_FLOOR_EPOCH, |_| {})
+            .with_local_test_activation(PRACTICE_RULES_V2_EPOCH, |_| {})
             .is_err(),
         "consensus.rules a test activation at an existing epoch was accepted",
     )?;
     let bumped = test
         .clone()
-        .with_local_test_activation(EpochId(PRACTICE_SUPPLY_FLOOR_EPOCH.0 + 1), |r| {
-            r.supply_floor_bps = 1;
+        .with_local_test_activation(EpochId(PRACTICE_RULES_V2_EPOCH.0 + 1), |r| {
+            r.legacy_supply_floor_bps = 1;
         })
         .map_err(|e| format!("consensus.rules a later test activation was refused: {e}"))?;
     yes(
         bumped
-            .rules_at(EpochId(PRACTICE_SUPPLY_FLOOR_EPOCH.0 + 1))
-            .supply_floor_bps
+            .rules_at(EpochId(PRACTICE_RULES_V2_EPOCH.0 + 1))
+            .legacy_supply_floor_bps
             == 1
             && bumped
-                .rules_at(PRACTICE_SUPPLY_FLOOR_EPOCH)
-                .supply_floor_bps
-                == SUPPLY_FLOOR_BPS,
+                .rules_at(PRACTICE_RULES_V2_EPOCH)
+                .legacy_supply_floor_bps
+                == LEGACY_SUPPLY_FLOOR_BPS,
         "consensus.rules a later test activation did not take over only from its epoch",
     )?;
 
     let dev = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     yes(
-        dev.rules_at(EpochId(0)).supply_floor_bps == 0
+        dev.rules_at(EpochId(0)).legacy_supply_floor_bps == 0
             && dev.rules_at(EpochId(u64::MAX)).shielded_pool_deposits,
         "consensus.rules the devnet floor or deposits are not the genesis values",
     )?;
@@ -808,6 +809,7 @@ fn seal_votes() -> Result<String, String> {
     let safety = SealSafetyState {
         epoch: EpochId(4),
         locked: Some((2, seal)),
+        valid: Some((2, seal)),
         signed: BTreeMap::from([((1, SealVoteKind::Precommit), Some(other))]),
     };
     let bytes = safety.encode();
@@ -1348,9 +1350,10 @@ fn vote_batch() -> Result<String, String> {
 }
 
 fn bft_dag() -> Result<String, String> {
-    let kps: Vec<Keypair> = (1..=3).map(ed25519).collect();
+    let mut kps: Vec<Keypair> = (1..=3).map(ed25519).collect();
+    let epoch = EpochId(1);
     let committee = QuorumCommittee::new(
-        EpochId(1),
+        epoch,
         kps.iter()
             .map(|kp| QuorumMember {
                 address: kp.address(),
@@ -1364,8 +1367,9 @@ fn bft_dag() -> Result<String, String> {
         committee.quorum_threshold() == 3,
         "consensus.bft_dag three unit weights did not need every member",
     )?;
-    let mut dag = BftDagEngine::new(committee);
-    let anchor = DagVertex::new(0, kps[0].address(), Vec::new(), Vec::new());
+    let mut dag = BftDagEngine::new(committee, CHAIN);
+    let anchor = DagVertex::sign(CHAIN, epoch, 0, &mut kps[0], Vec::new(), Vec::new())
+        .ok_or("consensus.bft_dag failed to sign anchor vertex")?;
     yes(
         dag.insert_vertex(anchor.clone()),
         "consensus.bft_dag a well-formed vertex was refused",
@@ -1376,33 +1380,34 @@ fn bft_dag() -> Result<String, String> {
         !dag.insert_vertex(forged),
         "consensus.bft_dag a vertex with the wrong id was accepted",
     )?;
-    let missing = DagVertex::new(
+    let missing = DagVertex::sign(
+        CHAIN,
+        epoch,
         1,
-        kps[0].address(),
+        &mut kps[0],
         vec![Hash32::from_bytes([9; 32])],
         Vec::new(),
-    );
+    )
+    .ok_or("consensus.bft_dag failed to sign missing-parent vertex")?;
     yes(
         !dag.insert_vertex(missing),
         "consensus.bft_dag a vertex with a missing parent was accepted",
     )?;
     let mut round1 = Vec::new();
-    for kp in &kps {
-        let vertex = DagVertex::new(1, kp.address(), vec![anchor.id], Vec::new());
+    for kp in &mut kps {
+        let vertex = DagVertex::sign(CHAIN, epoch, 1, kp, vec![anchor.id], Vec::new())
+            .ok_or("consensus.bft_dag failed to sign round-1 vertex")?;
         yes(
             dag.insert_vertex(vertex.clone()),
             "consensus.bft_dag a round-1 vertex on the anchor was refused",
         )?;
         round1.push(vertex);
     }
-    for kp in &kps[..2] {
+    for kp in &mut kps[..2] {
+        let v2 = DagVertex::sign(CHAIN, epoch, 2, kp, vec![round1[0].id], Vec::new())
+            .ok_or("consensus.bft_dag failed to sign round-2 vertex")?;
         yes(
-            dag.insert_vertex(DagVertex::new(
-                2,
-                kp.address(),
-                vec![round1[0].id],
-                Vec::new(),
-            )),
+            dag.insert_vertex(v2),
             "consensus.bft_dag a round-2 vertex was refused",
         )?;
     }
@@ -1410,13 +1415,10 @@ fn bft_dag() -> Result<String, String> {
         !dag.is_committed_3round(&anchor.id),
         "consensus.bft_dag two of three round-2 votes committed the anchor",
     )?;
+    let last_v2 = DagVertex::sign(CHAIN, epoch, 2, &mut kps[2], vec![round1[0].id], Vec::new())
+        .ok_or("consensus.bft_dag failed to sign final round-2 vertex")?;
     yes(
-        dag.insert_vertex(DagVertex::new(
-            2,
-            kps[2].address(),
-            vec![round1[0].id],
-            Vec::new(),
-        )),
+        dag.insert_vertex(last_v2),
         "consensus.bft_dag the last round-2 vertex was refused",
     )?;
     yes(
@@ -1534,10 +1536,10 @@ fn fast_path() -> Result<String, String> {
         ),
         "consensus.fast_path a zero fee was not below the minimum",
     )?;
-    let mut alice = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x72; 32]);
-    let alice_addr = engine.register_pocket(
+    let mut alice = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x72; 32]);
+    let alice_addr = engine.register_account(
         alice.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(10).ok_or("consensus.fast_path ten credits did not fit")?,
             Amount::from_credits(1_000)
                 .ok_or("consensus.fast_path a thousand credits did not fit")?,
@@ -1627,10 +1629,10 @@ fn fast_path() -> Result<String, String> {
         ),
         "consensus.fast_path a transfer larger than the balance was accepted",
     )?;
-    let mut bob = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x73; 32]);
-    let bob_addr = engine.register_pocket(
+    let mut bob = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x73; 32]);
+    let bob_addr = engine.register_account(
         bob.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(10).ok_or("consensus.fast_path ten credits did not fit")?,
             Amount::from_credits(1).ok_or("consensus.fast_path one credit did not fit")?,
         ),
@@ -1647,7 +1649,7 @@ fn fast_path() -> Result<String, String> {
         matches!(
             engine.execute_1rtt_transfer(&over_limit, &mut signers, 1),
             Err(ConsensusError::AccountFailure(
-                AccountError::DailyPocketLimitExceeded { .. }
+                AccountError::DailyAccountLimitExceeded { .. }
             ))
         ),
         "consensus.fast_path a transfer over the daily limit was accepted",
@@ -1753,17 +1755,17 @@ fn sharding() -> Result<String, String> {
         CHAIN,
     );
     let kp = ed25519(0x81);
-    let (shard, addr) = cluster.register_pocket(
+    let (shard, addr) = cluster.register_account(
         kp.public_key(),
-        PocketState::new(Amount::from_bits(1), Amount::from_bits(1)),
+        AccountState::new(Amount::from_bits(1), Amount::from_bits(1)),
     );
     yes(
-        shard == 0 && cluster.pocket_state(&addr).is_some(),
+        shard == 0 && cluster.account_state(&addr).is_some(),
         "consensus.sharding a registered pocket was not found on its shard",
     )?;
     yes(
         cluster
-            .pocket_state(&Address::from_bytes([2; 32]))
+            .account_state(&Address::from_bytes([2; 32]))
             .is_none(),
         "consensus.sharding a missing pocket was returned",
     )?;

@@ -218,13 +218,19 @@ pub fn sign_bundle(
         return Err("Bundle requires 1..=16 operations");
     }
     let ops_bytes = encode_bundle_ops(ops);
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let batch_id = bundle_digest(chain, &sender, &ops_bytes, max_xcr_debit, fee, &salt);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, batch_id.as_bytes());
-    Ok((sender, kp.public_key(), ops_bytes, batch_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, batch_id.as_bytes());
+    Ok((
+        sender,
+        kp.public_key(),
+        ops_bytes,
+        batch_id,
+        signature_bytes,
+    ))
 }
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `sender` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `sender` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -233,14 +239,14 @@ pub fn verify_bundle_sig(
     pubkey: &PublicKey,
     sender: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_bundle_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         sender,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -251,9 +257,9 @@ pub fn verify_bundle_sig_in(
     pubkey: &PublicKey,
     sender: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, sender, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, sender, pubkey, digest, signature_bytes)
 }
 #[cfg(test)]
 mod tests {

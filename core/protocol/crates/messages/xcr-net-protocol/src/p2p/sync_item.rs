@@ -73,10 +73,10 @@ pub enum SyncItem {
         author_pubkey: PublicKey,
         reward_pubkey: PublicKey,
     },
-    Pocket {
+    Account {
         address: Address,
         public_key: PublicKey,
-        state: PocketState,
+        state: AccountState,
     },
     StealthUtxo {
         address: Address,

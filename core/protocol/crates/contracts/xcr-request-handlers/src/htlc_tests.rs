@@ -37,24 +37,24 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::htlc_offers::{generate_htlc_secret, sign_htlc_lock};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::{Ctx, Outcome, Reply};
 
 const NOW: u64 = 1_800_000_000;
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -67,10 +67,10 @@ fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
 
 fn lock_request(fee: Amount) -> NodeRpcRequest {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let recipient = pocket_keypair(&[2; 32]).address();
+    let recipient = account_keypair(&[2; 32]).address();
     let (_, hashlock) = generate_htlc_secret(&[9; 32]);
     let amount = Amount::from_credits(5).unwrap();
-    let (sender, sender_pubkey, escrow_id, sig65) = sign_htlc_lock(
+    let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
         &chain,
         &[1; 32],
         &recipient,
@@ -90,14 +90,14 @@ fn lock_request(fee: Amount) -> NodeRpcRequest {
         hashlock,
         expiry_unix: NOW + 3_600,
         salt: [7; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -108,7 +108,7 @@ fn ctx(supply_floor_bps: u16) -> Ctx {
 #[test]
 fn lock_splits_its_fee_by_the_supply_rule() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_pockets(&[[1; 32], [2; 32]]);
+    let state = with_accounts(&[[1; 32], [2; 32]]);
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
         let fee = ctx.min_fee;
@@ -118,7 +118,7 @@ fn lock_splits_its_fee_by_the_supply_rule() {
         };
         let [
             WalRecord::UpsertHtlc {
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 ..
             },
@@ -134,7 +134,7 @@ fn lock_splits_its_fee_by_the_supply_rule() {
             assert_eq!(split.unburned(), fee);
         }
         assert_eq!(
-            pocket_updates[0].1,
+            account_updates[0].1,
             Amount::from_credits(45).unwrap().checked_sub(fee).unwrap()
         );
         assert!(matches!(change.reply, Reply::Receipt { .. }));
@@ -146,15 +146,15 @@ fn lock_splits_its_fee_by_the_supply_rule() {
 fn refused_or_repeated_locks_write_nothing() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    // No recipient Pocket.
-    let state = with_pockets(&[[1; 32]]);
+    // No recipient Account.
+    let state = with_accounts(&[[1; 32]]);
     let req = lock_request(ctx.min_fee);
     assert!(matches!(
         crate::execute(&chain, &req, &state, &ctx),
         Some(Outcome::Answer(_))
     ));
     // Already locked.
-    let mut state = with_pockets(&[[1; 32], [2; 32]]);
+    let mut state = with_accounts(&[[1; 32], [2; 32]]);
     let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
         panic!("a valid lock writes");
     };

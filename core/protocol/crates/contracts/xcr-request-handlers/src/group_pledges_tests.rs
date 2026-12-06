@@ -37,10 +37,10 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::group_pledges::{sign_group_pledge_create, sign_group_pledge_join};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::{Change, Ctx, Outcome};
 
@@ -52,15 +52,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets() -> LedgerState {
+fn with_accounts() -> LedgerState {
     let mut state = LedgerState::new();
     for seed in [CREATOR, BACKER] {
-        let kp = pocket_keypair(&seed);
+        let kp = account_keypair(&seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                state: AccountState::new(xcr(50), xcr(50)),
             },
             true,
         );
@@ -68,10 +68,10 @@ fn with_pockets() -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16, now_unix: u64) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16, now_unix: u64) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), now_unix)
     }
 }
@@ -87,8 +87,8 @@ fn write(chain: &ChainDomain, req: &NodeRpcRequest, state: &mut LedgerState, ctx
 }
 
 fn create(chain: &ChainDomain, fee: Amount) -> (Hash32, NodeRpcRequest) {
-    let beneficiary = pocket_keypair(&CREATOR).address();
-    let (creator, creator_pubkey, group_pledge_id, sig65) = sign_group_pledge_create(
+    let beneficiary = account_keypair(&CREATOR).address();
+    let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_group_pledge_create(
         chain,
         &CREATOR,
         &beneficiary,
@@ -111,13 +111,13 @@ fn create(chain: &ChainDomain, fee: Amount) -> (Hash32, NodeRpcRequest) {
             deadline_unix: NOW + 3_600,
             fee,
             salt: [1; 16],
-            sig65,
+            signature_bytes,
         },
     )
 }
 
 fn join(chain: &ChainDomain, id: Hash32, amount: Amount, fee: Amount, salt: u8) -> NodeRpcRequest {
-    let (backer, backer_pubkey, pledge_id, sig65) =
+    let (backer, backer_pubkey, pledge_id, signature_bytes) =
         sign_group_pledge_join(chain, &BACKER, &id, amount, fee, [salt; 16]);
     NodeRpcRequest::JoinGroupPledge {
         pledge_id,
@@ -127,7 +127,7 @@ fn join(chain: &ChainDomain, id: Hash32, amount: Amount, fee: Amount, salt: u8) 
         amount,
         fee,
         salt: [salt; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -136,11 +136,11 @@ fn join(chain: &ChainDomain, id: Hash32, amount: Amount, fee: Amount, salt: u8) 
 #[test]
 fn a_missed_goal_refunds_each_backer_in_one_update() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let backer = pocket_keypair(&BACKER).address();
+    let backer = account_keypair(&BACKER).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor, NOW);
         let fee = ctx.min_fee;
-        let mut state = with_pockets();
+        let mut state = with_accounts();
         let (id, req) = create(&chain, fee);
         write(&chain, &req, &mut state, &ctx);
         for (amount, salt) in [(xcr(3), 1), (xcr(4), 2)] {
@@ -158,7 +158,7 @@ fn a_missed_goal_refunds_each_backer_in_one_update() {
             };
             assert_eq!(*fee_burned, split.burned);
         }
-        let before = state.pockets[&backer].state.balance;
+        let before = state.accounts[&backer].state.balance;
         let finalize = NodeRpcRequest::FinalizeGroupPledge {
             group_pledge_id: id,
         };
@@ -177,7 +177,7 @@ fn a_missed_goal_refunds_each_backer_in_one_update() {
         let [
             WalRecord::UpsertGroupPledge {
                 group_pledge,
-                pocket_updates,
+                account_updates,
                 ..
             },
         ] = change.records.as_slice()
@@ -186,7 +186,7 @@ fn a_missed_goal_refunds_each_backer_in_one_update() {
         };
         assert_eq!(group_pledge.status, 2);
         assert_eq!(
-            pocket_updates,
+            account_updates,
             &vec![(backer, before.checked_add(xcr(7)).unwrap())]
         );
     }

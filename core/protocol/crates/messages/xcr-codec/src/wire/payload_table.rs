@@ -38,7 +38,7 @@
 //! ```text
 //! payload_table! {
 //!     WalRecord;
-//!     TAG_SETTLE_CHECK => SettleCheck { check_id: Hash, fee_burned: Amt, pocket_updates: Pockets },
+//!     TAG_SETTLE_CHECK => SettleCheck { check_id: Hash, fee_burned: Amt, account_updates: Accounts },
 //!     TAG_SPEND_NOTE => LimitedKeySpendNote(note: SpendNote),
 //! }
 //! ```

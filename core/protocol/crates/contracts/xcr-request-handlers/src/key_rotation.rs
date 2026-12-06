@@ -37,10 +37,10 @@
 //!
 //! - `RotateAccountKey`: runs a key rotation certificate
 //!   ([`xcr_contracts::key_rotation::check_key_rotation`]) in the seal of its epoch and stores
-//!   the account's new key record. The seal reserves the account's Pocket (a key change spends
+//!   the account's new key record. The seal reserves the account's Account (a key change spends
 //!   from it), so no payment signed by the old key is voted on across the change, and from this
 //!   seal on every check of "may this key act for this account" takes the new key only. The
-//!   change charges the network's base fee from the Pocket and counts as a sign of life for the
+//!   change charges the network's base fee from the Account and counts as a sign of life for the
 //!   account's inheritance plan.
 //! - `RegisterEscapeKey`: registers the account's hash-only escape key, once
 //!   ([`xcr_contracts::key_rotation::check_escape_root_registration`]), optionally accepting
@@ -50,13 +50,13 @@
 //! Both operations are refused, with [`NOT_ACTIVE`], until a signalled upgrade switches key
 //! rotation on (`xcr_consensus::KeyRotationRules::enabled`). Refused too, for now: accounts
 //! whose key is a multisig policy (`docs/KEY_ROTATION_PLAN.md` §4, problem 12), and accounts
-//! whose Pocket is archived (revive it first).
+//! whose Account is archived (revive it first).
 
 use xcr_contracts::key_rotation::{
-    RotationLimits, check_escape_root_registration, check_key_rotation,
+    RotationLimits, check_escape_root_registration, check_key_rotation, next_escape_sig_nullifier,
 };
 use xcr_contracts::keys::ACCOUNT_SCHEME;
-use xcr_crypto::{KeyRotationCert, SignatureScheme};
+use xcr_crypto::{KeyRotationCert, RotationAuth, SignatureScheme};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_net_protocol::rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
 use xcr_state::{LedgerState, WalRecord};
@@ -123,19 +123,26 @@ pub fn rotate(
         return reject(state, id, "malformed key change certificate");
     };
     let account = cert.account;
-    let Some(pocket) = state.pockets.get(&account) else {
+    let Some(stored) = state.accounts.get(&account) else {
         return reject(
             state,
             id,
             "the account has no Pocket here: revive an archived Pocket before changing its key",
         );
     };
-    if pocket.public_key.scheme == SignatureScheme::HybridMultisig {
+    if stored.public_key.scheme == SignatureScheme::HybridMultisig {
         return reject(
             state,
             id,
             "a multisig account can't change its key yet: change the policy by moving to a new \
              multisig account",
+        );
+    }
+    if ctx.hybrid_accounts_only && !cert.new_pubkey.scheme.is_pq_safe() {
+        return reject(
+            state,
+            id,
+            "the new key's signature scheme must be post-quantum safe on this network",
         );
     }
     let limits = RotationLimits {
@@ -155,18 +162,34 @@ pub fn rotate(
         Ok(record) => record,
         Err(e) => return reject(state, id, &e.to_string()),
     };
+    let escape_nullifier = if matches!(cert.auth, RotationAuth::PostLatticeEscape { .. }) {
+        let Some(root) = record.escape_root else {
+            return reject(state, id, "this account has no escape key registered");
+        };
+        match next_escape_sig_nullifier(&root, |n| state.spent_nullifiers.contains(n)) {
+            Ok(n) => Some(n),
+            Err(e) => return reject(state, id, &e.to_string()),
+        }
+    } else {
+        None
+    };
     let fee = ctx.min_fee;
-    let Some(new_bal) = pocket.state.balance.checked_sub(fee) else {
+    let Some(new_bal) = stored.state.balance.checked_sub(fee) else {
         return reject(state, id, "insufficient XCR for the key change fee");
     };
-    let fs = charge_split(ctx.supply_floor_bps, fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
     let mut records = vec![WalRecord::SetKeyRecord {
         tx_id: Some(id),
         address: account,
         record,
         fee_burned: fs.burned,
-        pocket_updates: vec![(account, new_bal)],
+        account_updates: vec![(account, new_bal)],
     }];
+    if let Some(nullifier) = escape_nullifier {
+        records.push(WalRecord::RecordSpentNullifiers {
+            nullifiers: vec![nullifier],
+        });
+    }
     // The owner acting is a sign of life for their inheritance plan (`docs/KEY_ROTATION_PLAN.md`
     // §3).
     records.extend(touch_owner_liveness(state, &account, epoch));
@@ -202,10 +225,10 @@ pub fn register_escape_key(
             "escape key already registered",
         );
     }
-    let Some(pocket) = state.pockets.get(&r.account) else {
+    let Some(stored) = state.accounts.get(&r.account) else {
         return reject(state, r.tx_id, "account not found");
     };
-    if pocket.public_key.scheme == SignatureScheme::HybridMultisig {
+    if stored.public_key.scheme == SignatureScheme::HybridMultisig {
         return reject(
             state,
             r.tx_id,
@@ -226,6 +249,20 @@ pub fn register_escape_key(
     if expected != r.tx_id {
         return reject(state, r.tx_id, "escape key registration id mismatch");
     }
+    if r.escape_root == Hash32::ZERO {
+        return reject(state, r.tx_id, "invalid all-zero escape key root");
+    }
+    if state
+        .key_records
+        .iter()
+        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.escape_root))
+    {
+        return reject(
+            state,
+            r.tx_id,
+            "escape key root is already registered to another account",
+        );
+    }
     let record = match check_escape_root_registration(
         chain,
         &r.account,
@@ -239,16 +276,16 @@ pub fn register_escape_key(
         Ok(record) => record,
         Err(e) => return reject(state, r.tx_id, &e.to_string()),
     };
-    let Some(new_bal) = pocket.state.balance.checked_sub(r.fee) else {
+    let Some(new_bal) = stored.state.balance.checked_sub(r.fee) else {
         return reject(state, r.tx_id, "insufficient XCR for the registration fee");
     };
-    let fs = charge_split(ctx.supply_floor_bps, r.fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, r.fee);
     let mut records = vec![WalRecord::SetKeyRecord {
         tx_id: Some(r.tx_id),
         address: r.account,
         record,
         fee_burned: fs.burned,
-        pocket_updates: vec![(r.account, new_bal)],
+        account_updates: vec![(r.account, new_bal)],
     }];
     records.extend(touch_owner_liveness(state, &r.account, epoch));
     Change::receipt(
@@ -262,4 +299,122 @@ pub fn register_escape_key(
             "escape key registered"
         },
     )
+}
+
+#[cfg(test)]
+mod crypto_03_tests {
+    use super::*;
+    use xcr_consensus::{KeyRotationRules, NetworkProfile, RuleSchedule};
+    use xcr_contracts::key_rotation::{
+        escape_keypair, sign_escape_root_register, sign_key_rotation_with_escape,
+    };
+    use xcr_contracts::keys::account_keypair;
+    use xcr_types::AccountState;
+
+    #[test]
+    fn rejects_cross_account_escape_root_reuse_and_caps_fors_escape_rotations_crypto_03() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(0));
+        let mut ctx = Ctx::new(rules, 1_900_000_000);
+        ctx.key_rotation = KeyRotationRules {
+            enabled: true,
+            max_future_epochs: 4,
+            max_age_epochs: 100,
+            escape_signed_only: false,
+        };
+        let s_alice = [0x11; 32];
+        let s_bob = [0x22; 32];
+        let alice = account_keypair(&s_alice);
+        let bob = account_keypair(&s_bob);
+        let mut state = LedgerState::new();
+        let bal = Amount::from_credits(50).unwrap();
+        for kp in [&alice, &bob] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(bal, bal),
+                },
+                true,
+            );
+        }
+
+        let esc = escape_keypair(&s_alice);
+        let (_, pubkey, tx_id, sig) =
+            sign_escape_root_register(&chain, &s_alice, &esc.public_key(), ctx.min_fee, true);
+        let reg_alice = EscapeKeyRegistrationWire {
+            tx_id,
+            account: alice.address(),
+            pubkey,
+            escape_root: esc.public_key().root,
+            fee: ctx.min_fee,
+            escape_signed_only: true,
+            sig,
+        };
+        let Outcome::Write(c_reg) =
+            register_escape_key(&chain, &reg_alice, &state, &ctx, EpochId(10))
+        else {
+            panic!("Alice escape registration must succeed");
+        };
+        for r in c_reg.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // Bob tries to register the exact same escape_root -> rejected!
+        let (_, b_pk, b_tx, b_sig) =
+            sign_escape_root_register(&chain, &s_bob, &esc.public_key(), ctx.min_fee, false);
+        let reg_bob_reuse = EscapeKeyRegistrationWire {
+            tx_id: b_tx,
+            account: bob.address(),
+            pubkey: b_pk,
+            escape_root: esc.public_key().root,
+            fee: ctx.min_fee,
+            escape_signed_only: false,
+            sig: b_sig,
+        };
+        match register_escape_key(&chain, &reg_bob_reuse, &state, &ctx, EpochId(10)) {
+            Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
+                assert!(
+                    !accepted,
+                    "cross-account escape_root reuse must be rejected"
+                );
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+
+        // Alice rotates 8 times with her FORS escape key -> all 8 succeed; 9th is rejected!
+        let mut cur_pk = alice.public_key();
+        for g in 1..=9u32 {
+            let next_seed = [g as u8 + 0x30; 32];
+            let cert = sign_key_rotation_with_escape(
+                &chain,
+                &alice.address(),
+                g,
+                &cur_pk,
+                &esc,
+                &next_seed,
+                EpochId(10),
+            )
+            .unwrap();
+            let wire = KeyRotationWire::from_cert(&cert);
+            let out = rotate(&chain, &wire, &state, &ctx, EpochId(10));
+            if g <= 8 {
+                let Outcome::Write(ch) = out else {
+                    panic!("FORS escape rotation #{g} must succeed");
+                };
+                for r in ch.records {
+                    state.apply_in_memory(r, true);
+                }
+                cur_pk = account_keypair(&next_seed).public_key();
+            } else {
+                match out {
+                    Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
+                        assert!(!accepted, "9th FORS escape signature must be rejected");
+                    }
+                    other => panic!("expected rejection on 9th FORS rotation, got {other:?}"),
+                }
+            }
+        }
+    }
 }

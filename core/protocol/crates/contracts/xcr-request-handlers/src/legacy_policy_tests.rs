@@ -37,15 +37,15 @@
 //! countdown only once the plan's inactivity window has passed.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::legacy::{
     build_direct_legacy_allocation, heartbeat_ping_digest, legacy_set_policy_digest,
     sign_legacy_owner,
 };
 use xcr_net_protocol::rpc::NodeRpcRequest;
-use xcr_net_protocol::rpc_legacy::{HeartbeatPingWire, LegacySetPolicyWire};
+use xcr_net_protocol::rpc_legacy::{LegacySetPolicyWire, ProofOfLifeWire};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy};
 
 use crate::legacy_policy::{begin_claim, execute_at_epoch};
 use crate::{Ctx, Outcome, charge_split};
@@ -64,11 +64,11 @@ fn apply(outcome: Outcome, state: &mut LedgerState) -> crate::Change {
 }
 
 fn heartbeat(chain: &ChainDomain, epoch: EpochId) -> NodeRpcRequest {
-    let mut kp = pocket_keypair(&ALICE);
+    let mut kp = account_keypair(&ALICE);
     let owner = kp.address();
     let salt = [epoch.0 as u8; 16];
     let tx_id = heartbeat_ping_digest(chain, &owner, epoch, &salt);
-    NodeRpcRequest::HeartbeatPing(HeartbeatPingWire {
+    NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
         tx_id,
         owner,
         owner_pubkey: kp.public_key(),
@@ -83,17 +83,17 @@ fn a_plans_claim_starts_only_after_its_inactivity_window() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     let ctx = Ctx {
-        supply_floor_bps: 5_000,
+        legacy_supply_floor_bps: 5_000,
         ..Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000)
     };
-    let mut kp = pocket_keypair(&ALICE);
+    let mut kp = account_keypair(&ALICE);
     let owner = kp.address();
     let mut state = LedgerState::new();
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: owner,
             public_key: kp.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(10).unwrap(),
                 Amount::from_credits(10).unwrap(),
             ),
@@ -104,7 +104,7 @@ fn a_plans_claim_starts_only_after_its_inactivity_window() {
     let policy = LegacySplitPolicy {
         owner,
         allocations: vec![
-            build_direct_legacy_allocation(pocket_keypair(&BOB).address(), 10_000).unwrap(),
+            build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),
         ],
         inactivity_epochs: window.min_inactivity_epochs,
         grace_epochs: window.min_grace_epochs,

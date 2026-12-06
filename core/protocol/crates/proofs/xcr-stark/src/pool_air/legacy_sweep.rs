@@ -35,11 +35,11 @@
 //! Legacy-sweep statement, witness, AIR, prover, and verifier.
 
 use super::{
-    ACC, Air, BIT, Boundary, CAPACITY_START, CM_DOMAIN, CMR, CYCLE, Digest, FieldElement, Fp, K_AK,
-    K_CM, K_NF, K_NKC, K_OUT, K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA, MAX_NOTE_VALUE,
-    NK, NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS, RB, RC, RC_END, RC_WIN, STATE_WIDTH,
-    StarkError, StarkParams, StarkProof, TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH, digest_bytes,
-    konst, nf_base, nullifier_in_era, nullifier_key_commitment, owner_of, push_era,
+    ACC, Air, BIT, BoundaryConstraint, CAPACITY_START, CM_DOMAIN, CMR, CYCLE, Digest, FieldElement,
+    Fp, K_AK, K_CM, K_NF, K_NKC, K_OUT, K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA,
+    MAX_NOTE_VALUE, NK, NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS, RB, RC, RC_END, RC_WIN,
+    STATE_WIDTH, StarkError, StarkParams, StarkProof, TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH,
+    digest_bytes, konst, nf_base, nullifier_in_era, nullifier_key_commitment, owner_of, push_era,
     round_constraints, round_periodic_columns, rpo, schedule,
 };
 use crate::pool::{LK_DOMAIN, legacy_auth_key};
@@ -268,12 +268,12 @@ impl Air for LegacySweepAir {
         debug_assert_eq!(c + 1, 26);
     }
 
-    fn boundaries(&self) -> Vec<Boundary> {
+    fn boundaries(&self) -> Vec<BoundaryConstraint> {
         let s = &self.statement;
         let mut b = Vec::new();
-        let digest_at = |b: &mut Vec<Boundary>, row: usize, d: &Digest| {
+        let digest_at = |b: &mut Vec<BoundaryConstraint>, row: usize, d: &Digest| {
             for (column, &value) in d.iter().enumerate() {
-                b.push(Boundary { column, row, value });
+                b.push(BoundaryConstraint { column, row, value });
             }
         };
         for (c, kind) in self.sched.iter().enumerate() {
@@ -286,7 +286,7 @@ impl Air for LegacySweepAir {
                 Kind::Nf(i) => digest_at(&mut b, end, &s.nullifiers[i]),
                 Kind::Out(o) => {
                     // Enforce `output.value == 0` so 100% of value exits to the LegacySplitPolicy!
-                    b.push(Boundary {
+                    b.push(BoundaryConstraint {
                         column: RC,
                         row: start,
                         value: Fp::ZERO,
@@ -296,12 +296,12 @@ impl Air for LegacySweepAir {
                 _ => {}
             }
         }
-        b.push(Boundary {
+        b.push(BoundaryConstraint {
             column: ACC,
             row: 0,
             value: Fp::ZERO,
         });
-        b.push(Boundary {
+        b.push(BoundaryConstraint {
             column: ACC,
             row: self.rows() - 1,
             value: Fp::new(s.value_balance as u64),

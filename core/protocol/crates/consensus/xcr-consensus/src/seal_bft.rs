@@ -184,7 +184,7 @@ pub fn seal_vote_message(
 
 /// Checks `signature` over `message` against committee member `validator` and returns the
 /// member's weight. Hybrid members verify through the committee's key bundle registry.
-fn verify_member_signature(
+pub(crate) fn verify_member_signature(
     committee: &QuorumCommittee,
     validator: &Address,
     message: &Hash32,

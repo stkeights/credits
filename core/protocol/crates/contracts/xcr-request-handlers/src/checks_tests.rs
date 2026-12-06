@@ -32,18 +32,18 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The check operations as pure functions: a cash pays a payee with no Pocket by opening one,
+//! The check operations as pure functions: a cash pays a payee with no Account by opening one,
 //! and a cancel writes the spent check and then its cancelled marker; both split the minimum
 //! fee by the supply rule.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::checks::{
-    DigitalCheck, check_cancelled_marker, sign_check_cancel, sign_check_cash,
+    DigitalCheque, cheque_cancelled_marker, sign_check_cancel, sign_check_cash,
 };
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::{Ctx, Outcome};
 
@@ -53,12 +53,12 @@ const PAYEE: [u8; 32] = [2; 32];
 
 fn with_drawer() -> LedgerState {
     let mut state = LedgerState::new();
-    let kp = pocket_keypair(&DRAWER);
+    let kp = account_keypair(&DRAWER);
     state.apply_in_memory(
-        WalRecord::UpsertPocket {
+        WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(
+            state: AccountState::new(
                 Amount::from_credits(50).unwrap(),
                 Amount::from_credits(50).unwrap(),
             ),
@@ -68,19 +68,19 @@ fn with_drawer() -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn check() -> DigitalCheck {
-    DigitalCheck::issue(
+fn check() -> DigitalCheque {
+    DigitalCheque::issue(
         &NetworkProfile::LocalDevnet.chain_domain(),
         &DRAWER,
-        pocket_keypair(&PAYEE).address(),
+        account_keypair(&PAYEE).address(),
         Amount::from_credits(10).unwrap(),
         NOW + 3_600,
         [3; 16],
@@ -88,10 +88,10 @@ fn check() -> DigitalCheck {
     .unwrap()
 }
 
-/// Cashing for a payee with no Pocket writes one record that takes amount and fee from the
-/// drawer and opens the payee's Pocket holding the amount.
+/// Cashing for a payee with no Account writes one record that takes amount and fee from the
+/// drawer and opens the payee's Account holding the amount.
 #[test]
-fn a_cash_opens_the_payees_pocket_and_splits_the_fee() {
+fn a_cash_opens_the_payees_account_and_splits_the_fee() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let state = with_drawer();
     let chk = check();
@@ -103,7 +103,7 @@ fn a_cash_opens_the_payees_pocket_and_splits_the_fee() {
         check_id: chk.check_id,
         actor_pubkey: payee_pk,
         actual_amount: amount,
-        actor_sig65: sig,
+        actor_signature_bytes: sig,
     };
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
@@ -114,9 +114,9 @@ fn a_cash_opens_the_payees_pocket_and_splits_the_fee() {
         assert_eq!(change.fees, vec![split]);
         let [
             WalRecord::SettleCheck {
-                pocket_updates,
+                account_updates,
                 fee_burned,
-                auto_onboard_pocket: Some((payee, _, opened)),
+                auto_onboard_account: Some((payee, _, opened)),
                 ..
             },
         ] = change.records.as_slice()
@@ -124,12 +124,12 @@ fn a_cash_opens_the_payees_pocket_and_splits_the_fee() {
             panic!("one check record that opens the payee's Pocket");
         };
         assert_eq!(*fee_burned, split.burned);
-        assert_eq!(*payee, pocket_keypair(&PAYEE).address());
+        assert_eq!(*payee, account_keypair(&PAYEE).address());
         assert_eq!(opened.balance, amount);
         assert_eq!(
-            pocket_updates,
+            account_updates,
             &vec![(
-                pocket_keypair(&DRAWER).address(),
+                account_keypair(&DRAWER).address(),
                 Amount::from_credits(46)
                     .unwrap()
                     .checked_sub(ctx.min_fee)
@@ -152,7 +152,7 @@ fn a_cancel_writes_the_check_then_its_marker() {
         check_id: chk.check_id,
         actor_pubkey: drawer_pk,
         actual_amount: Amount::ZERO,
-        actor_sig65: sig,
+        actor_signature_bytes: sig,
     };
     let ctx = ctx(5_000);
     let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
@@ -167,5 +167,5 @@ fn a_cancel_writes_the_check_then_its_marker() {
         panic!("the check, then its marker");
     };
     assert_eq!(*check_id, chk.check_id);
-    assert_eq!(nullifiers, &vec![check_cancelled_marker(&chk.check_id)]);
+    assert_eq!(nullifiers, &vec![cheque_cancelled_marker(&chk.check_id)]);
 }

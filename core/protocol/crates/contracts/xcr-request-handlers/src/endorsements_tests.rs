@@ -37,32 +37,32 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::endorsements::{sign_endorsement_issue, sign_endorsement_revoke};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, EpochId, Hash32};
 
 use crate::{Change, Ctx, Outcome};
 
 const NOW: u64 = 1_800_000_000;
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -86,9 +86,9 @@ fn write(outcome: Option<Outcome>) -> Change {
 fn endorsement_revoke_is_free_and_idempotent() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let mut state = with_pockets(&[[1; 32], [2; 32]]);
-    let subject = pocket_keypair(&[2; 32]).address();
-    let (endorser, endorser_pubkey, endorsement_id, sig65) = sign_endorsement_issue(
+    let mut state = with_accounts(&[[1; 32], [2; 32]]);
+    let subject = account_keypair(&[2; 32]).address();
+    let (endorser, endorser_pubkey, endorsement_id, signature_bytes) = sign_endorsement_issue(
         &chain,
         &[1; 32],
         &subject,
@@ -111,7 +111,7 @@ fn endorsement_revoke_is_free_and_idempotent() {
         expiry_unix: NOW + 1_000,
         fee: ctx.min_fee,
         salt: [2; 16],
-        sig65,
+        signature_bytes,
     };
     let change = write(crate::execute(&chain, &issue, &state, &ctx));
     assert_eq!(change.fees.len(), 1);
@@ -132,14 +132,14 @@ fn endorsement_revoke_is_free_and_idempotent() {
         expiry_unix: 0,
         fee: Amount::ZERO,
         salt: [0; 16],
-        sig65: rev_sig,
+        signature_bytes: rev_sig,
     };
     let change = write(crate::execute(&chain, &revoke, &state, &ctx));
     assert!(change.fees.is_empty());
     let [
         WalRecord::UpsertDeedOrEndorsement {
             endorsement: Some(e),
-            pocket_updates,
+            account_updates,
             ..
         },
     ] = change.records.as_slice()
@@ -147,7 +147,7 @@ fn endorsement_revoke_is_free_and_idempotent() {
         panic!("one endorsement record");
     };
     assert!(e.revoked);
-    assert!(pocket_updates.is_empty());
+    assert!(account_updates.is_empty());
     for record in change.records {
         state.apply_in_memory(record, true);
     }

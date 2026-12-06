@@ -982,3 +982,189 @@ fn handover_signatures_of_the_own_committee_back_a_rival_epoch_0() {
         &[rival[0].clone(), skip]
     ));
 }
+
+#[cfg(test)]
+mod remediation_tests {
+    use super::*;
+    use crate::seal_chain::SealChain;
+    use xcr_consensus::QuorumMember;
+
+    #[test]
+    fn expected_genesis_pin_and_unfinalized_epoch0_heavier_handover_reorg() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let seed = hash("epoch 0 cons-02");
+        let own_links = chain_mined_by(&rules, &seed, &[0, 1, 2], 0);
+        let heavier_links = chain_mined_by(&rules, &seed, &[3, 4, 5, 6, 7], 2);
+        let weaker_links = chain_mined_by(&rules, &seed, &[8, 9], 2);
+
+        // 1. Pinned genesis seal rejects any valid-work Epoch 0 with a different seal_id.
+        let expected_id = heavier_links[0].seal_id(&CHAIN);
+        let mut pinned = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
+            .with_expected_genesis_seal(Some(expected_id));
+        let err = pinned
+            .accept_handover_batch(&own_links, &BTreeMap::new())
+            .expect_err("wrong genesis seal_id must be rejected when pinned");
+        assert_eq!(
+            err,
+            ChainRejected("Epoch 0's seal does not match the pinned genesis seal")
+        );
+        pinned
+            .accept_handover_batch(&heavier_links, &BTreeMap::new())
+            .expect("matching pinned genesis chain must be accepted");
+        assert_eq!(pinned.expected_genesis_seal_id(), Some(expected_id));
+        assert!(!pinned.is_unfinalized_epoch0_only());
+
+        // 2. Unpinned bootstrap node with an unfinalized Epoch-0-only seal rejects weaker chains
+        //    with no committee backing, then adopts a strictly higher-work certified chain.
+        let mut unpinned = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed);
+        unpinned
+            .accept_handover_batch(&own_links, &BTreeMap::new())
+            .expect("initial provisional Epoch 0 seal accepted");
+        assert!(unpinned.is_unfinalized_epoch0_only());
+        let initial_work = unpinned.cumulative_work();
+        assert!(initial_work > 0);
+
+        assert!(
+            unpinned
+                .accept_handover_batch(&weaker_links, &BTreeMap::new())
+                .is_err(),
+            "2-author chain below min_authors / lower work must be rejected"
+        );
+
+        unpinned
+            .accept_handover_batch(&heavier_links, &BTreeMap::new())
+            .expect("unfinalized Epoch-0-only chain must yield to heavier certified chain");
+        assert!(!unpinned.is_unfinalized_epoch0_only());
+        assert!(unpinned.cumulative_work() > initial_work);
+        assert_eq!(unpinned.latest_tip().next_epoch, EpochId(3));
+
+        // 3. Once finalized past Epoch 0, even a still-heavier rival Epoch 0 is rejected.
+        let heaviest_rival = chain_mined_by(&rules, &seed, &[10, 11, 12, 13, 14, 15, 16], 3);
+        let err = unpinned
+            .accept_handover_batch(&heaviest_rival, &BTreeMap::new())
+            .expect_err("finalized chain must never reorg Epoch 0");
+        assert_eq!(
+            err,
+            ChainRejected("the chain forks from the seals this node has applied")
+        );
+    }
+
+    #[test]
+    fn epoch_u64_max_overflow_and_malformed_committee_overflow_are_rejected_without_panic() {
+        let f = fixture(2, hash("cons-03-06-08"));
+
+        // 1. CONS-03: EpochId(u64::MAX) header in check_seal_chain returns Err cleanly without panic.
+        let max_tip = ChainTip {
+            next_epoch: EpochId(u64::MAX),
+            seal_id: hash("maxprev"),
+            next_epoch_seed: hash("maxseed"),
+            time_unix: 10_000,
+            committee: Some(f.committee()),
+            endurance: Amount::ZERO,
+            cumulative_work: 1,
+        };
+        let mut overflow_link = f.links[1].clone();
+        overflow_link.header.epoch = EpochId(u64::MAX);
+        overflow_link.header.prev_seal_id = max_tip.seal_id;
+        overflow_link.header.epoch_seed = max_tip.next_epoch_seed;
+        let err = check_seal_chain(
+            &CHAIN,
+            &f.rules,
+            MIN_AUTHORS,
+            &[max_tip],
+            &[overflow_link],
+            &f.bundles,
+        )
+        .expect_err("EpochId(u64::MAX) link must be rejected cleanly");
+        assert_eq!(err, ChainRejected("seal epoch overflow"));
+
+        // Also check verify_seal_shares at EpochId(u64::MAX) returns Err cleanly.
+        match verify_seal_shares(&f.rules, EpochId(u64::MAX), &f.epoch0_seed, &[], &[]) {
+            Err(share_err) => assert_eq!(share_err.0, "seal epoch overflow"),
+            Ok(_) => panic!("EpochId(u64::MAX) seal shares must fail cleanly"),
+        }
+
+        // 2. CONS-06: Malformed next_committee with [u64::MAX, u64::MAX] weights or 0 weight is
+        //    rejected before panicking or collapsing quorum.
+        let mut bad_comm_chain = f.links.clone();
+        bad_comm_chain[1].next_committee[0].2 = u64::MAX;
+        bad_comm_chain[1].next_committee[1].2 = u64::MAX;
+        let err = f
+            .chain(&f.genesis(), &bad_comm_chain)
+            .expect_err("overflowing committee weights must be rejected");
+        assert_eq!(err, ChainRejected("a seal elects a malformed committee"));
+
+        let mut zero_weight_chain = f.links.clone();
+        zero_weight_chain[1].next_committee[0].2 = 0;
+        let err = f
+            .chain(&f.genesis(), &zero_weight_chain)
+            .expect_err("zero-weight committee seat must be rejected");
+        assert_eq!(err, ChainRejected("a seal elects a malformed committee"));
+
+        // 3. CONS-08: Signalled max_committee_members upgrade across a Handover skip-link is
+        //    accepted without replaying intermediate epoch signal tallies, while sequential
+        //    Certified links enforce exact active RuleSchedule limits.
+        let custom_schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| r.max_committee_members = 4)
+            .expect("fixed tight cap")
+            .with_local_test_signalled_activation(1, EpochId(2), 4, 2, |r| {
+                r.max_committee_members = 6;
+            })
+            .expect("signalled cap expansion");
+
+        let mut f_skip = fixture(16, hash("skip-root"));
+        f_skip.rules = custom_schedule;
+        // Expand link[16]'s elected committee to 5 seats (> genesis 4, <= signalled 6), kept
+        // strictly sorted by validator address as required on SealLink::next_committee.
+        let extra_kp = keypair(25);
+        let mut five_members = f_skip.committee().members().to_vec();
+        five_members.push(QuorumMember {
+            address: extra_kp.address(),
+            public_key: extra_kp.public_key(),
+            weight: 10,
+            wan_rtt_ms: 10,
+        });
+        let five_comm = QuorumCommittee::new(EpochId(17), five_members);
+        f_skip.links[16].next_committee = SealLink::seats_of(&five_comm);
+        f_skip.links[16].header.next_committee_root = committee_root(&five_comm);
+        let signers: Vec<Address> = f_skip
+            .committee()
+            .members()
+            .iter()
+            .map(|m| m.address)
+            .collect();
+        f_skip.links[16].proof = SealProof::Certified(certify(
+            &mut f_skip.keys,
+            &signers,
+            &f_skip.links[16],
+            &[hash("skip-root")],
+        ));
+
+        // Sequential verification without signal tally rejects the 5-member committee.
+        let seq_err = f_skip
+            .chain(&f_skip.genesis(), &f_skip.links)
+            .expect_err("sequential Certified link without signal tally must reject 5 > 4");
+        assert_eq!(
+            seq_err,
+            ChainRejected("a seal elects a malformed committee")
+        );
+
+        // Handover skip-link from checkpoint 8 -> checkpoint 16 accepts up to signalled bound (6).
+        let skip = f_skip.skip_chain(16);
+        let skip_tips = f_skip
+            .chain(&f_skip.genesis(), &skip)
+            .expect("Handover skip-link must allow signalled max_committee_members upgrade");
+        assert_eq!(skip_tips.last().unwrap().next_epoch, EpochId(17));
+        assert_eq!(
+            skip_tips
+                .last()
+                .unwrap()
+                .committee
+                .as_ref()
+                .unwrap()
+                .members()
+                .len(),
+            5
+        );
+    }
+}

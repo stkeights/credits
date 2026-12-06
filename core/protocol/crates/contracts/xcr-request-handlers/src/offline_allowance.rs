@@ -73,7 +73,7 @@ use xcr_state::offline_allowances::{
     CLAIM_HELD, CLAIM_PAID, CLAIM_SETTLED_AT_CLOSE, MAX_STORED_OFFLINE_CLAIMS,
 };
 use xcr_state::{LedgerState, StoredOfflineAllowance, StoredOfflineClaim, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain, Hash32};
 
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
 
@@ -96,7 +96,7 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         pay_until_unix,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -127,7 +127,9 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         fee: *fee,
         salt: *salt,
     };
-    if terms.id(chain) != *allowance_id || !verify_allowance_open_in(state, chain, &terms, sig65) {
+    if terms.id(chain) != *allowance_id
+        || !verify_allowance_open_in(state, chain, &terms, signature_bytes)
+    {
         return reject(state, *allowance_id, "invalid offline allowance signature");
     }
     if amount.is_zero() || *amount > cap {
@@ -155,7 +157,7 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let Some(total) = amount.checked_add(*fee) else {
         return reject(state, *allowance_id, "overflow");
     };
-    let Some(balance) = state.pockets.get(owner).map(|p| p.state.balance) else {
+    let Some(balance) = state.accounts.get(owner).map(|p| p.state.balance) else {
         return reject(state, *allowance_id, "owner account not found");
     };
     let Some(new_balance) = balance.checked_sub(total) else {
@@ -165,7 +167,7 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             "insufficient balance for the allowance and its fee",
         );
     };
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let allowance = StoredOfflineAllowance {
         allowance_id: *allowance_id,
         owner: *owner,
@@ -182,8 +184,8 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         vec![WalRecord::UpsertOfflineAllowance {
             tx_id: *allowance_id,
             allowance,
-            auto_onboard_pocket: None,
-            pocket_updates: vec![(*owner, new_balance)],
+            auto_onboard_account: None,
+            account_updates: vec![(*owner, new_balance)],
             fee_burned: fs.burned,
         }],
         Some(fs),
@@ -278,13 +280,13 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
 
     // The recipient's account: credit it, or open one for a new recipient.
     let mut onboard = None;
-    let mut pocket_updates = Vec::new();
-    if let Some(sp) = state.pockets.get(&p.recipient) {
+    let mut account_updates = Vec::new();
+    if let Some(sp) = state.accounts.get(&p.recipient) {
         if !paid_now.is_zero() {
             let Some(nb) = sp.state.balance.checked_add(paid_now) else {
                 return reject(state, payment_id, "overflow");
             };
-            pocket_updates.push((p.recipient, nb));
+            account_updates.push((p.recipient, nb));
         }
     } else {
         let Some(pk) = recipient_pubkey.filter(|pk| may_act(state, &p.recipient, pk)) else {
@@ -302,7 +304,7 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             );
         }
         let daily = Amount::from_credits(ONBOARD_DAILY_LIMIT_CREDITS).unwrap_or(Amount::ZERO);
-        onboard = Some((p.recipient, pk, PocketState::new(paid_now, daily)));
+        onboard = Some((p.recipient, pk, AccountState::new(paid_now, daily)));
     }
 
     if conflict {
@@ -327,8 +329,8 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         vec![WalRecord::UpsertOfflineAllowance {
             tx_id: payment_id,
             allowance: a,
-            auto_onboard_pocket: onboard,
-            pocket_updates,
+            auto_onboard_account: onboard,
+            account_updates,
             fee_burned: Amount::ZERO,
         }],
         None,
@@ -410,7 +412,7 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
         let c = &mut a.claims[i];
         c.status = CLAIM_SETTLED_AT_CLOSE;
         c.paid = *share;
-        if state.pockets.contains_key(&c.recipient) {
+        if state.accounts.contains_key(&c.recipient) {
             *credits.entry(c.recipient).or_default() += share.bits() as u128;
             paid_to_held = paid_to_held.saturating_add(*share);
         } else {
@@ -422,21 +424,21 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let given: u128 = shares.iter().map(|s| s.bits() as u128).sum();
     let back_to_owner = (remaining.bits() as u128).saturating_sub(given + dust.bits() as u128);
     if back_to_owner > 0 {
-        if state.pockets.contains_key(&a.owner) {
+        if state.accounts.contains_key(&a.owner) {
             *credits.entry(a.owner).or_default() += back_to_owner;
         } else {
             burned = burned.saturating_add(Amount::from_bits(back_to_owner as u64));
         }
     }
-    let mut pocket_updates = Vec::with_capacity(credits.len());
+    let mut account_updates = Vec::with_capacity(credits.len());
     for (addr, add) in credits {
-        let Some(cur) = state.pockets.get(&addr).map(|p| p.state.balance) else {
+        let Some(cur) = state.accounts.get(&addr).map(|p| p.state.balance) else {
             continue;
         };
         let Some(nb) = cur.checked_add(Amount::from_bits(add as u64)) else {
             return reject(state, *allowance_id, "overflow");
         };
-        pocket_updates.push((addr, nb));
+        account_updates.push((addr, nb));
     }
     a.paid_out = a.paid_out.saturating_add(paid_to_held);
     a.closed = true;
@@ -449,8 +451,8 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
         vec![WalRecord::UpsertOfflineAllowance {
             tx_id: close_tx_id(allowance_id),
             allowance: a,
-            auto_onboard_pocket: None,
-            pocket_updates,
+            auto_onboard_account: None,
+            account_updates,
             fee_burned: burned,
         }],
         None,

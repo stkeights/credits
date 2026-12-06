@@ -132,7 +132,7 @@ pub fn sign_cancellable_send(
     if amount.is_zero() {
         return Err("a cancellable send must move more than 0 XCR");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     if sender == *recipient {
         return Err("you can't send to yourself");
@@ -167,7 +167,7 @@ pub fn sign_cancellable_send_cancel(
     master_seed: &[u8; 32],
     send_id: &Hash32,
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let cancel_id = cancellable_send_cancel_id(chain, send_id, &sender);
     let sig = crate::keys::sign_self_contained(&mut kp, cancel_id.as_bytes());
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn refuses_empty_and_self_sends() {
         let seed = [0x5c; 32];
-        let me = crate::keys::pocket_keypair(&seed).address();
+        let me = crate::keys::account_keypair(&seed).address();
         let fee = Amount::from_bits(10);
         assert!(
             sign_cancellable_send(

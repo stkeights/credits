@@ -38,7 +38,7 @@
 //! without relying on ICANN domain registrars, DNS servers, or TLS Certificate Authorities:
 //! - Canonical names: `3..=24` chars (`a-z`, `0-9`, `_`, `-`), displayed as `@<name>.xcr`.
 //! - Anti-squatting fee is **100% protocol-routed** (`85%` PoNC miners + `15%` permanent burn; `0%` company cut).
-//! - Maps `@name.xcr` -> `(owner_pocket, owner_pubkey, stealth_meta_uri)` with `1-RTT` key rotation/transfer.
+//! - Maps `@name.xcr` -> `(owner_account, owner_pubkey, stealth_meta_uri)` with `1-RTT` key rotation/transfer.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
@@ -78,6 +78,35 @@ pub fn registration_fee_for_handle(normalized: &str) -> Amount {
     }
 }
 
+/// Epoch- and namespace-aware registration fee (`docs/SELF_REGULATION.md` §3.4 `SR-12`):
+/// - When `launch_dutch_epochs == 0` (`LocalDevnet`), equals [`registration_fee_for_handle`].
+/// - During the launch window (`epoch < launch_dutch_epochs`), scarce `3..=4`-char handles decay
+///   linearly from `50.0 XCR` at `Epoch 0` to `1.0 XCR` at `launch_dutch_epochs` (`30 days`).
+/// - Above `100,000` active handles, adds `+1x` base fee per `100,000` active handles (up to `17x`)
+///   so century-scale namespace squatting stays expensive while human handles stay affordable.
+pub fn registration_fee_for_handle_at_epoch(
+    normalized: &str,
+    epoch: u64,
+    launch_dutch_epochs: u64,
+    active_handle_count: usize,
+) -> Amount {
+    let base = registration_fee_for_handle(normalized);
+    if launch_dutch_epochs == 0 {
+        return base;
+    }
+    let density_mult = 1u128 + ((active_handle_count / 100_000).min(16) as u128);
+    let mut bits = (base.bits() as u128).saturating_mul(density_mult);
+    if normalized.len() <= 4 && epoch < launch_dutch_epochs {
+        let remaining = (launch_dutch_epochs - epoch) as u128;
+        let dutch_extra = (base.bits() as u128)
+            .saturating_mul(49)
+            .saturating_mul(remaining)
+            / (launch_dutch_epochs as u128);
+        bits = bits.saturating_add(dutch_extra);
+    }
+    Amount::from_bits(bits.min(u64::MAX as u128) as u64)
+}
+
 pub fn handle_register_digest(
     chain: &ChainDomain,
     normalized_name: &str,
@@ -112,11 +141,11 @@ pub fn sign_handle_register(
         return Err("stealth URI exceeds 200 bytes");
     }
     let fee = registration_fee_for_handle(&name);
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let owner = kp.address();
     let tx_id = handle_register_digest(chain, &name, &owner, stealth_uri, fee);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((name, owner, kp.public_key(), fee, tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((name, owner, kp.public_key(), fee, tx_id, signature_bytes))
 }
 
 pub fn handle_transfer_digest(
@@ -157,15 +186,15 @@ pub fn sign_handle_transfer(
     if new_stealth_uri.len() > xcr_crypto::STEALTH_URI_MAX_LEN {
         return Err("stealth URI exceeds 200 bytes");
     }
-    let mut kp = crate::keys::pocket_keypair(current_owner_seed);
+    let mut kp = crate::keys::account_keypair(current_owner_seed);
     let owner = kp.address();
     let tx_id =
         handle_transfer_digest(chain, &name, &owner, new_owner, new_stealth_uri, fee, &salt);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((name, owner, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((name, owner, kp.public_key(), tx_id, signature_bytes))
 }
 
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `owner` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `owner` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -174,14 +203,14 @@ pub fn verify_handle_sig(
     pubkey: &PublicKey,
     owner: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_handle_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         owner,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -192,9 +221,9 @@ pub fn verify_handle_sig_in(
     pubkey: &PublicKey,
     owner: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, owner, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, owner, pubkey, digest, signature_bytes)
 }
 
 /// Epochs without signed activity (`5 years` = `2,628,000` 1-minute epochs) after which the
@@ -228,7 +257,7 @@ pub fn handle_release_digest(
     )
 }
 
-/// A signed release: `(normalized_name, owner, owner_pubkey, tx_id, sig65)`.
+/// A signed release: `(normalized_name, owner, owner_pubkey, tx_id, signature_bytes)`.
 pub type SignedHandleRelease = (String, Address, PublicKey, Hash32, Vec<u8>);
 
 /// Signs the release of `raw_handle` with the account key derived from `owner_seed`.
@@ -242,7 +271,7 @@ pub fn sign_handle_release(
     let Some(name) = normalize_xcr_handle(raw_handle) else {
         return Err("invalid handle name");
     };
-    let mut kp = crate::keys::pocket_keypair(owner_seed);
+    let mut kp = crate::keys::account_keypair(owner_seed);
     let owner = kp.address();
     let tx_id = handle_release_digest(chain, &name, &owner, fee, &salt);
     let sig = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());

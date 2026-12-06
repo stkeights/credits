@@ -16,8 +16,8 @@ use xcr_ponc::{
 use xcr_types::{Address, Amount, EpochId, Hash32, SecurityEndurancePool};
 
 use crate::constitution::{
-    ConstitutionViolation, FIXED_ENTRY_NOTICE_EPOCHS, check_successor_report, first_new_rule_epoch,
-    money_report,
+    ConstitutionViolation, FIXED_ENTRY_NOTICE_EPOCHS, MIN_NOTICE_EPOCHS, check_successor_report,
+    first_new_rule_epoch, money_report,
 };
 use crate::epoch::{
     derive_epoch_difficulty_q8, derive_epoch_seed, new_share_dag, new_share_dag_with_history,
@@ -482,9 +482,11 @@ fn epoch_lines() -> Result<String, String> {
         .min_cpu_zero_bits
         .saturating_mul(DIFFICULTY_Q8_ONE_BIT);
     let cutoff = 256 * DIFFICULTY_Q8_ONE_BIT;
-    let raised = floor.saturating_add(cutoff.saturating_sub(floor) / 2);
+    let raised = cutoff.saturating_sub(DIFFICULTY_Q8_ONE_BIT / 4).max(floor);
+    let sparse = cutoff.saturating_sub(DIFFICULTY_Q8_ONE_BIT).max(floor);
     if derive_epoch_difficulty_q8(&floor_rules, &many_cpu) != floor
-        || derive_epoch_difficulty_q8(&raised_rules, &many_cpu[..1]) != floor
+        || derive_epoch_difficulty_q8(&raised_rules, &[]) != floor
+        || derive_epoch_difficulty_q8(&raised_rules, &many_cpu[..1]) != sparse
         || derive_epoch_difficulty_q8(&raised_rules, &many_other) != floor
         || derive_epoch_difficulty_q8(&raised_rules, &many_cpu) != raised
     {
@@ -1029,8 +1031,8 @@ fn seal_lines() -> Result<String, String> {
         return fail("kernel.seal work of weight zero was treated as missing");
     }
 
-    if devnet.rules_at(EpochId(0)).supply_floor_bps != 0
-        || mainnet.rules_at(EpochId(0)).supply_floor_bps == 0
+    if devnet.rules_at(EpochId(0)).legacy_supply_floor_bps != 0
+        || mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps == 0
     {
         return fail("kernel.seal the two fee splits are not both in force");
     }
@@ -1055,6 +1057,8 @@ fn seal_lines() -> Result<String, String> {
         SupplyBeforeSeal {
             circulating: Amount::from_bits(1_000),
             burned: Amount::from_bits(1_000),
+            trailing_fee_ems_bits: 100_000,
+            ..Default::default()
         },
         &guarded_open,
         SecurityEndurancePool::default(),
@@ -1067,6 +1071,7 @@ fn seal_lines() -> Result<String, String> {
     let supply = SupplyBeforeSeal {
         circulating: Amount::from_bits(100),
         burned: Amount::from_bits(50),
+        ..Default::default()
     };
     if supply.floor(0) != Amount::ZERO
         || supply.floor(5_000) != Amount::from_bits(75)
@@ -1283,9 +1288,38 @@ fn constitution_lines() -> Result<String, String> {
             ));
         }
     }
-    let signalled = with_rule(&own, "mainnet", &["activation.kind=signalled"]);
+    let signalled = with_rule(
+        &own,
+        "mainnet",
+        &[
+            "activation.kind=signalled",
+            "activation.bit=0",
+            "activation.start_epoch=0",
+            &format!("activation.window_epochs={MIN_NOTICE_EPOCHS}"),
+            &format!("activation.grace_epochs={MIN_NOTICE_EPOCHS}"),
+        ],
+    );
     if check_successor_report(&own, &signalled, NetworkProfile::Mainnet, 0).is_err() {
         return fail("kernel.constitution a signalled entry was refused");
+    }
+    let short_signalled = with_rule(
+        &own,
+        "mainnet",
+        &[
+            "activation.kind=signalled",
+            "activation.bit=0",
+            "activation.start_epoch=0",
+            "activation.window_epochs=10",
+            "activation.grace_epochs=10",
+        ],
+    );
+    match check_successor_report(&own, &short_signalled, NetworkProfile::Mainnet, 0) {
+        Err(ConstitutionViolation::BadNewEntry { .. }) => {}
+        other => {
+            return Err(format!(
+                "kernel.constitution a short-notice signalled entry was {other:?}"
+            ));
+        }
     }
     let missing = with_rule(&own, "mainnet", &[]);
     match check_successor_report(&own, &missing, NetworkProfile::Mainnet, 0) {

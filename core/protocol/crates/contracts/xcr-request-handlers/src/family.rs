@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pockets: a limited key's cap and end date, and the record of what it spent
+//! Family Accounts: a limited key's cap and end date, and the record of what it spent
 //! (RPC tags 122-123).
 
 use xcr_contracts::limited_keys::{
@@ -40,7 +40,7 @@ use xcr_contracts::limited_keys::{
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_net_protocol::rpc_family_guardian::{
-    FamilyPocketWire, LimitedKeyAdjustWire, MAX_FAMILY_POCKET_SPENDS,
+    FamilyAccountWire, LimitedKeyAdjustWire, MAX_FAMILY_ACCOUNT_SPENDS,
 };
 use xcr_state::{LedgerState, StoredLimitedKeyLimits, WalRecord};
 use xcr_types::{Amount, ChainDomain, Hash32};
@@ -50,7 +50,7 @@ use crate::{Change, Ctx, Outcome, reject, unchanged};
 /// Furthest ahead a limited key's end date may be moved: a year (like a new limited key).
 pub const MAX_LIMITED_KEY_LIFETIME_SECS: u64 = 366 * 86_400;
 
-/// A limited-key change and the Family Pocket record.
+/// A limited-key change and the Family Account record.
 pub fn execute(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -59,8 +59,8 @@ pub fn execute(
 ) -> Outcome {
     match req {
         NodeRpcRequest::AdjustLimitedKey(a) => adjust_limited_key(chain, a, state, ctx),
-        NodeRpcRequest::GetFamilyPocket { session_id } => {
-            Outcome::Answer(family_pocket_record(state, session_id))
+        NodeRpcRequest::GetFamilyAccount { session_id } => {
+            Outcome::Answer(family_account_record(state, session_id))
         }
         _ => unreachable!("dispatched by request type"),
     }
@@ -94,6 +94,13 @@ fn adjust_limited_key(
         || !verify_limited_key_adjust_sig_in(state, &grant, &a.owner_pubkey, &a.tx_id, &a.sig)
     {
         return reject(state, a.tx_id, "only the limited key's owner can change it");
+    }
+    if !state.wallet_holds_xcr(&grant.owner) {
+        return reject(
+            state,
+            a.tx_id,
+            "owner wallet must hold XCR to adjust a limited key",
+        );
     }
     if a.max_spend.is_zero() {
         return reject(
@@ -144,8 +151,8 @@ fn adjust_limited_key(
     )
 }
 
-/// Answers `GetFamilyPocket`.
-pub fn family_pocket_record(state: &LedgerState, session_id: &Hash32) -> NodeRpcResponse {
+/// Answers `GetFamilyAccount`.
+pub fn family_account_record(state: &LedgerState, session_id: &Hash32) -> NodeRpcResponse {
     let (spent, revoked) = state
         .session_states
         .get(session_id)
@@ -159,12 +166,12 @@ pub fn family_pocket_record(state: &LedgerState, session_id: &Hash32) -> NodeRpc
         .map(|notes| {
             notes
                 .iter()
-                .take(MAX_FAMILY_POCKET_SPENDS)
+                .take(MAX_FAMILY_ACCOUNT_SPENDS)
                 .map(|n| (n.spend_id, n.recipient, n.amount, n.fee, n.unix))
                 .collect()
         })
         .unwrap_or_default();
-    NodeRpcResponse::FamilyPocketRecord(FamilyPocketWire {
+    NodeRpcResponse::FamilyAccountRecord(FamilyAccountWire {
         session_id: *session_id,
         spent,
         revoked,
@@ -172,3 +179,15 @@ pub fn family_pocket_record(state: &LedgerState, session_id: &Hash32) -> NodeRpc
         recent,
     })
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `family_account_record` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn family_pocket_record(state: &LedgerState, session_id: &Hash32) -> NodeRpcResponse {
+    family_account_record(state, session_id)
+}
+// xcr-rename: keep-end

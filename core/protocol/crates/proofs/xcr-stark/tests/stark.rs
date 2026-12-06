@@ -36,8 +36,8 @@
 //! mismatched statements are refused.
 
 use xcr_stark::{
-    Air, Boundary, FieldElement, Fp, StarkError, StarkParams, StarkProof, VerifyError, prove,
-    verify,
+    Air, BoundaryConstraint, FieldElement, Fp, StarkError, StarkParams, StarkProof, VerifyError,
+    prove, verify,
 };
 
 const PARAMS: StarkParams = StarkParams::DEFAULT;
@@ -74,19 +74,19 @@ impl Air for Fib {
         out[0] = next[0] - cur[1];
         out[1] = next[1] - cur[0] - cur[1];
     }
-    fn boundaries(&self) -> Vec<Boundary> {
+    fn boundaries(&self) -> Vec<BoundaryConstraint> {
         vec![
-            Boundary {
+            BoundaryConstraint {
                 column: 0,
                 row: 0,
                 value: Fp::ONE,
             },
-            Boundary {
+            BoundaryConstraint {
                 column: 1,
                 row: 0,
                 value: Fp::ONE,
             },
-            Boundary {
+            BoundaryConstraint {
                 column: 1,
                 row: self.rows - 1,
                 value: self.output,
@@ -141,14 +141,14 @@ impl Air for Cube {
     fn evaluate<E: FieldElement>(&self, cur: &[E], next: &[E], per: &[E], out: &mut [E]) {
         out[0] = next[0] - cur[0] * cur[0] * cur[0] - per[0];
     }
-    fn boundaries(&self) -> Vec<Boundary> {
+    fn boundaries(&self) -> Vec<BoundaryConstraint> {
         vec![
-            Boundary {
+            BoundaryConstraint {
                 column: 0,
                 row: 0,
                 value: self.input,
             },
-            Boundary {
+            BoundaryConstraint {
                 column: 0,
                 row: self.rows - 1,
                 value: self.output,
@@ -347,4 +347,47 @@ fn every_tampered_byte_is_caught() {
     }
     assert!(checked > 100, "only {checked} tampered proofs decoded");
     assert!(StarkProof::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+}
+
+#[test]
+fn verifier_and_prover_reject_remainder_degree_below_fri_arity_without_panicking() {
+    let trace = fib_trace(8);
+    let air = Fib {
+        rows: 8,
+        output: trace[1][7],
+        lax: false,
+    };
+    let sample_proof = prove(&air, &trace, &PARAMS, [0; 32]).unwrap();
+    for bad in [
+        StarkParams {
+            blowup: 2,
+            queries: 1,
+            grinding_bits: 0,
+            fri_arity: 16,
+            remainder_degree: 1,
+        },
+        StarkParams {
+            blowup: 4,
+            queries: 1,
+            grinding_bits: 0,
+            fri_arity: 8,
+            remainder_degree: 4,
+        },
+        StarkParams {
+            blowup: 4,
+            queries: 1,
+            grinding_bits: 0,
+            fri_arity: 1,
+            remainder_degree: 4,
+        },
+    ] {
+        assert!(matches!(
+            prove(&air, &trace, &bad, [0; 32]),
+            Err(StarkError::InvalidParams(_))
+        ));
+        assert_eq!(
+            verify(&air, &sample_proof, &bad),
+            Err(VerifyError::BadStatement)
+        );
+    }
 }

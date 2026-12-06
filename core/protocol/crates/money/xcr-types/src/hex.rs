@@ -55,7 +55,7 @@ const HEX_DECODE_LUT: [u8; 256] = {
 /// Appends lowercase hexadecimal representation of `bytes` directly into `out` without formatting overhead.
 #[inline]
 pub fn hex_encode_into(out: &mut String, bytes: &[u8]) {
-    out.reserve(bytes.len() * 2);
+    out.reserve(bytes.len().saturating_mul(2));
     for &b in bytes {
         out.push(HEX_LOWER[(b >> 4) as usize] as char);
         out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
@@ -65,7 +65,7 @@ pub fn hex_encode_into(out: &mut String, bytes: &[u8]) {
 /// Encodes `bytes` as a lowercase hexadecimal `String`.
 #[inline]
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     hex_encode_into(&mut out, bytes);
     out
 }

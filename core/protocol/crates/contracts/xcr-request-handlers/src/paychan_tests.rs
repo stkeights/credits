@@ -37,11 +37,11 @@
 //! returns the rest to the payer.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::paychan::{PayChanVoucher, sign_paychan_open};
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::{Change, Ctx, Outcome};
 
@@ -53,15 +53,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets() -> LedgerState {
+fn with_accounts() -> LedgerState {
     let mut state = LedgerState::new();
     for seed in [PAYER, PAYEE] {
-        let kp = pocket_keypair(&seed);
+        let kp = account_keypair(&seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                state: AccountState::new(xcr(50), xcr(50)),
             },
             true,
         );
@@ -69,10 +69,10 @@ fn with_pockets() -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16, now_unix: u64) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16, now_unix: u64) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), now_unix)
     }
 }
@@ -88,8 +88,8 @@ fn write(chain: &ChainDomain, req: &NodeRpcRequest, state: &mut LedgerState, ctx
 }
 
 fn open(chain: &ChainDomain, fee: Amount) -> (Hash32, NodeRpcRequest) {
-    let payee = pocket_keypair(&PAYEE).address();
-    let (payer, payer_pubkey, channel_id, sig65) =
+    let payee = account_keypair(&PAYEE).address();
+    let (payer, payer_pubkey, channel_id, signature_bytes) =
         sign_paychan_open(chain, &PAYER, &payee, xcr(10), fee, NOW + 3_600, [5; 16]);
     (
         channel_id,
@@ -102,7 +102,7 @@ fn open(chain: &ChainDomain, fee: Amount) -> (Hash32, NodeRpcRequest) {
             fee,
             expiry_unix: NOW + 3_600,
             salt: [5; 16],
-            sig65,
+            signature_bytes,
         },
     )
 }
@@ -112,7 +112,7 @@ fn close(chain: &ChainDomain, channel_id: Hash32, total: Amount) -> NodeRpcReque
     NodeRpcRequest::ClosePayChannel {
         channel_id,
         cumulative_amount: v.cumulative_amount,
-        voucher_sig65: v.signature_65,
+        voucher_signature_bytes: v.signature_bytes,
     }
 }
 
@@ -122,7 +122,7 @@ fn an_open_writes_the_channel_and_its_marker() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     for floor in [0, 5_000] {
         let ctx = ctx(floor, NOW);
-        let mut state = with_pockets();
+        let mut state = with_accounts();
         let (channel_id, req) = open(&chain, ctx.min_fee);
         let change = write(&chain, &req, &mut state, &ctx);
         let split = crate::charge_split(floor, ctx.min_fee);
@@ -144,13 +144,13 @@ fn an_open_writes_the_channel_and_its_marker() {
 #[test]
 fn a_partial_close_keeps_the_rest_until_expiry() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let payer = pocket_keypair(&PAYER).address();
-    let payee = pocket_keypair(&PAYEE).address();
-    let mut state = with_pockets();
+    let payer = account_keypair(&PAYER).address();
+    let payee = account_keypair(&PAYEE).address();
+    let mut state = with_accounts();
     let ctx_now = ctx(0, NOW);
     let (channel_id, req) = open(&chain, ctx_now.min_fee);
     write(&chain, &req, &mut state, &ctx_now);
-    let payer_after_open = state.pockets[&payer].state.balance;
+    let payer_after_open = state.accounts[&payer].state.balance;
 
     let change = write(
         &chain,
@@ -162,7 +162,7 @@ fn a_partial_close_keeps_the_rest_until_expiry() {
     let [
         WalRecord::UpsertPayChan {
             channel,
-            pocket_updates,
+            account_updates,
             ..
         },
     ] = change.records.as_slice()
@@ -171,7 +171,7 @@ fn a_partial_close_keeps_the_rest_until_expiry() {
     };
     assert!(!channel.closed);
     assert_eq!(channel.deposit, xcr(7));
-    assert_eq!(pocket_updates, &vec![(payee, xcr(53))]);
+    assert_eq!(account_updates, &vec![(payee, xcr(53))]);
 
     let later = ctx(0, NOW + 3_600);
     let change = write(
@@ -183,7 +183,7 @@ fn a_partial_close_keeps_the_rest_until_expiry() {
     let [
         WalRecord::UpsertPayChan {
             channel,
-            pocket_updates,
+            account_updates,
             ..
         },
     ] = change.records.as_slice()
@@ -193,7 +193,7 @@ fn a_partial_close_keeps_the_rest_until_expiry() {
     assert!(channel.closed);
     assert_eq!(channel.deposit, Amount::ZERO);
     assert_eq!(
-        pocket_updates,
+        account_updates,
         &vec![
             (payee, xcr(54)),
             (payer, payer_after_open.checked_add(xcr(6)).unwrap())

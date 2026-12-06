@@ -42,7 +42,7 @@
 //!    `P_excess = sum(C_in) - sum(C_out) - fee * B` and verify a Schnorr signature on generator `H`,
 //!    proving `sum(inputs) == sum(outputs) + fee` to the exact `10^-6 XCR` bit.
 
-use xcr_crypto::{EdwardsPoint, Scalar};
+use xcr_crypto::{EdwardsPoint, Scalar, domain_hash};
 use xcr_types::Amount;
 
 /// Homomorphic Curve25519 Pedersen Commitment `C = v*B + r*H`.
@@ -243,14 +243,19 @@ impl RangeProof64 {
         let mut ci_pts = [EdwardsPoint::identity(); 64];
         let mut r0_pts = [EdwardsPoint::identity(); 64];
         for (i, bp) in self.bits.iter().enumerate() {
+            let (Some(e0), Some(s0), Some(_s1)) = (
+                Scalar::from_canonical_bytes(&bp.e0.0),
+                Scalar::from_canonical_bytes(&bp.s0.0),
+                Scalar::from_canonical_bytes(&bp.s1.0),
+            ) else {
+                return false;
+            };
             let Some(ci_pt) = EdwardsPoint::from_bytes_torsion_free(&bp.bit_commitment) else {
                 return false;
             };
             ci_pts[i] = ci_pt;
-            r0_pts[i] = EdwardsPoint::vartime_multiscalar_mul_with_tables(
-                &[(bp.s0, h_tbl)],
-                &[(-bp.e0, ci_pt)],
-            );
+            r0_pts[i] =
+                EdwardsPoint::vartime_multiscalar_mul_with_tables(&[(s0, h_tbl)], &[(-e0, ci_pt)]);
         }
         let r0_bytes_all = EdwardsPoint::batch_to_bytes(&r0_pts[..width]);
 
@@ -311,6 +316,38 @@ pub struct ConfidentialTransferProof {
     pub excess_response: Scalar,
 }
 
+/// Hashes all confidential transfer input commitments, output commitments, and AOS range-proof
+/// components into a collision-resistant Fiat-Shamir transcript digest.
+fn ct_io_transcript_digest(
+    inputs: &[PedersenCommitment],
+    outputs: &[(PedersenCommitment, RangeProof64)],
+) -> [u8; 32] {
+    let mut pts = Vec::with_capacity(inputs.len() + outputs.len());
+    pts.extend(inputs.iter().map(|c| c.0));
+    pts.extend(outputs.iter().map(|(c, _)| c.0));
+    let compressed = EdwardsPoint::batch_to_bytes(&pts);
+    let (in_bytes, out_bytes) = compressed.split_at(inputs.len());
+
+    let mut buf = Vec::with_capacity(8 + compressed.len() * 32 + outputs.len() * 133);
+    buf.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
+    for b in in_bytes {
+        buf.extend_from_slice(b);
+    }
+    buf.extend_from_slice(&(outputs.len() as u32).to_le_bytes());
+    for (c_bytes, (_, rp)) in out_bytes.iter().zip(outputs.iter()) {
+        buf.extend_from_slice(c_bytes);
+        buf.push(rp.bit_width);
+        buf.extend_from_slice(&(rp.bits.len() as u32).to_le_bytes());
+        for bp in &rp.bits {
+            buf.extend_from_slice(&bp.bit_commitment);
+            buf.extend_from_slice(&bp.e0.0);
+            buf.extend_from_slice(&bp.s0.0);
+            buf.extend_from_slice(&bp.s1.0);
+        }
+    }
+    domain_hash("XCR.ZK.CT_IO_TRANSCRIPT.V1", &[&buf]).0
+}
+
 impl ConfidentialTransferProof {
     /// Constructs a full confidential transfer proof from secret input `(amount, blinding)` notes
     /// and desired `(output_amount, bit_width)` targets plus `public_fee`.
@@ -362,9 +399,15 @@ impl ConfidentialTransferProof {
         let excess_bytes = packed[0];
         let r_bytes = packed[1];
 
+        let io_digest = ct_io_transcript_digest(&input_commits, &output_bundles);
         let e = Scalar::hash_from_parts(
             "XCR.ZK.CT_EXCESS_CHAL.V1",
-            &[&excess_bytes, &r_bytes, &public_fee.bits().to_le_bytes()],
+            &[
+                &excess_bytes,
+                &r_bytes,
+                &public_fee.bits().to_le_bytes(),
+                &io_digest,
+            ],
         );
         let s = k + (e * r_excess);
 
@@ -406,20 +449,25 @@ impl ConfidentialTransferProof {
         let fee_pt = EdwardsPoint::mul_basepoint_ct(&Scalar::from_u64(self.public_fee.bits()));
         let excess_pt = sum_in - sum_out - fee_pt;
 
+        let Some(excess_s) = Scalar::from_canonical_bytes(&self.excess_response.0) else {
+            return false;
+        };
         let Some(r_pt) = EdwardsPoint::from_bytes_torsion_free(&self.excess_nonce_point) else {
             return false;
         };
+        let io_digest = ct_io_transcript_digest(&self.inputs, &self.outputs);
         let e = Scalar::hash_from_parts(
             "XCR.ZK.CT_EXCESS_CHAL.V1",
             &[
                 &excess_pt.to_bytes(),
                 &self.excess_nonce_point,
                 &self.public_fee.bits().to_le_bytes(),
+                &io_digest,
             ],
         );
 
         EdwardsPoint::vartime_multiscalar_mul_with_tables(
-            &[(self.excess_response, EdwardsPoint::pedersen_h_table())],
+            &[(excess_s, EdwardsPoint::pedersen_h_table())],
             &[(-e, excess_pt)],
         ) == r_pt
     }
@@ -618,5 +666,47 @@ mod tests {
             forged.excess_nonce_point = bad;
             assert!(!forged.verify());
         }
+    }
+
+    #[test]
+    fn confidential_transfer_binds_inputs_outputs_and_rejects_non_canonical_scalars() {
+        let b1 = Scalar::hash_from_parts("TEST.CT.BIND", &[b"in1"]);
+        let b2 = Scalar::hash_from_parts("TEST.CT.BIND", &[b"in2"]);
+        let ct = ConfidentialTransferProof::create(
+            &[(Amount::from_bits(120), b1), (Amount::from_bits(80), b2)],
+            &[(Amount::from_bits(110), 8), (Amount::from_bits(80), 8)],
+            Amount::from_bits(10),
+            &[0x5a; 32],
+        )
+        .unwrap();
+        assert!(ct.verify());
+
+        // Reordering inputs preserves `sum(C_in)` and `excess_pt`, but MUST fail verification:
+        let mut swapped_in = ct.clone();
+        swapped_in.inputs.swap(0, 1);
+        assert!(!swapped_in.verify());
+
+        // Reordering outputs preserves `sum(C_out)` and `excess_pt`, but MUST fail verification:
+        let mut swapped_out = ct.clone();
+        swapped_out.outputs.swap(0, 1);
+        assert!(!swapped_out.verify());
+
+        // Injecting a matched `(C*, rp*)` into BOTH inputs and outputs (`C* - C* == O`) MUST fail:
+        let b_star = Scalar::hash_from_parts("TEST.CT.BIND", &[b"star"]);
+        let (c_star, rp_star) =
+            RangeProof64::prove(Amount::from_bits(42), b_star, 8, &[0x99; 32]).unwrap();
+        let mut injected = ct.clone();
+        injected.inputs.push(c_star);
+        injected.outputs.push((c_star, rp_star));
+        assert!(!injected.verify());
+
+        // Non-canonical `Scalar([0xff; 32])` (`>= l`) in excess_response or range proof MUST fail:
+        let mut non_canon_excess = ct.clone();
+        non_canon_excess.excess_response = Scalar([0xff; 32]);
+        assert!(!non_canon_excess.verify());
+
+        let mut non_canon_bit_s0 = ct.clone();
+        non_canon_bit_s0.outputs[0].1.bits[0].s0 = Scalar([0xff; 32]);
+        assert!(!non_canon_bit_s0.verify());
     }
 }

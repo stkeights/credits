@@ -36,7 +36,7 @@
 //! and its frame.
 
 use xcr_crypto::{HybridKeyBundle, PublicKey};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState, VaultState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
 use crate::archival::ArchiveRecord;
 use crate::cancel_copilots::StoredCopilot;
@@ -56,7 +56,7 @@ use crate::trade_keys::StoredTradeKey;
 /// 8-byte binary header identifying a Credits v1 Write-Ahead Log.
 pub const WAL_MAGIC: [u8; 8] = *b"XCRWAL01";
 
-pub const TAG_UPSERT_POCKET: u8 = 1;
+pub const TAG_UPSERT_ACCOUNT: u8 = 1;
 pub const TAG_RECORD_FAST_FINALITY: u8 = 2;
 pub const TAG_RECORD_EPOCH_SETTLEMENT: u8 = 3;
 pub const TAG_UPSERT_VAULT: u8 = 4;
@@ -79,7 +79,7 @@ pub const TAG_UPSERT_GOV_OR_SHIELD: u8 = 17;
 pub const TAG_RETIRED_SHIELDED_POOL: u8 = 18;
 pub const TAG_UPSERT_LIQUIDITY_POOL: u8 = 19;
 pub const TAG_UPSERT_PRICE_OR_FREE_TRANSFER: u8 = 20;
-pub const TAG_UPSERT_HELD_GIFT_OR_BURN: u8 = 21;
+pub const TAG_UPSERT_HELD_FUNDS_OR_BURN: u8 = 21;
 pub const TAG_UPSERT_RESTRICTED_KEY: u8 = 22;
 pub const TAG_PUBLISH_KEY_BUNDLE: u8 = 23;
 pub const TAG_UPSERT_PQ_POOL: u8 = 24;
@@ -97,6 +97,8 @@ pub const TAG_OPEN_SEAL: u8 = 54;
 pub const TAG_RELEASE_HANDLE: u8 = 55;
 // `TAG_UPSERT_ESTATE_ESCROW = 56` is in `legacy_splits`.
 // `TAG_SET_KEY_RECORD = 57` is in `key_records`.
+/// WAL record tag for [`WalRecord::SetTrailingFeeEms`] (`docs/SUPPLY_MANAGEMENT.md` §2, `docs/SELF_REGULATION.md` `SR-01`/`SR-07`).
+pub const TAG_SET_TRAILING_FEE_EMS: u8 = 58;
 /// WAL record tag for [`WalRecord::SetPqPoolFastState`].
 pub const TAG_SET_PQ_POOL_FAST_STATE: u8 = 61;
 /// WAL record tag for [`WalRecord::SetSignalTally`].
@@ -113,7 +115,7 @@ pub const MAX_PQ_POOL_FROZEN_ROWS: usize = 8_192;
 pub const MAX_NULLIFIERS_PER_RECORD: usize = 2_048;
 /// Largest encoded note in a pool record.
 pub const MAX_PQ_NOTE_BYTES: usize = 4096;
-/// Maximum items decoded for variable-length WAL update slices (`orders`, `assets`, `pockets`, etc.).
+/// Maximum items decoded for variable-length WAL update slices (`orders`, `assets`, `accounts`, etc.).
 pub const MAX_WAL_COLLECTION_ITEMS: usize = 65_536;
 
 /// Atomic journal entry persisted inside `XCRWAL01`.
@@ -126,10 +128,10 @@ pub enum WalRecord {
         address: Address,
         bundle: HybridKeyBundle,
     },
-    UpsertPocket {
+    UpsertAccount {
         address: Address,
         public_key: PublicKey,
-        state: PocketState,
+        state: AccountState,
     },
     RecordFastFinality {
         tx_id: Hash32,
@@ -148,7 +150,7 @@ pub enum WalRecord {
         epoch: EpochId,
     },
     /// Starts applying a seal: the operations and payouts recorded after it, up to the next
-    /// one, run at this seal's epoch and time (`TAG_OPEN_SEAL = 54`). A Pocket an operation
+    /// one, run at this seal's epoch and time (`TAG_OPEN_SEAL = 54`). An Account an operation
     /// spends from is charged against its daily limit on the seal's day, and shown alive at the
     /// seal's epoch, whatever the node's own clock says (`docs/CONSENSUS_PONC.md` §4.2.4).
     OpenSeal { epoch: EpochId, time_unix: u64 },
@@ -184,6 +186,13 @@ pub enum WalRecord {
         last_epoch: Option<EpochId>,
         rows: Vec<(u16, u128, u128, Option<u64>, Option<u64>)>,
     },
+    /// The 1-year settled-fee moving sum (`A`) and bounded unreplenished 25-year archived Account
+    /// balance after an epoch seal (`TAG_SET_TRAILING_FEE_EMS = 58`, `docs/SUPPLY_MANAGEMENT.md` §2,
+    /// `docs/SELF_REGULATION.md` `SR-01` & `SR-07`).
+    SetTrailingFeeEms {
+        trailing_fee_ems_bits: u128,
+        unreplenished_archived_bits: u64,
+    },
     RecordEpochSettlement {
         epoch: EpochId,
         minted_emission: Amount,
@@ -201,8 +210,8 @@ pub enum WalRecord {
     ClaimStealthUtxo {
         tx_id: Hash32,
         one_time_address: Address,
-        claimant_pocket: Address,
-        new_pocket_balance: Amount,
+        claimant_account: Address,
+        new_account_balance: Amount,
         fee_burned: Amount,
         claim_nullifier: Hash32,
     },
@@ -215,67 +224,67 @@ pub enum WalRecord {
     },
     UpsertHtlc {
         htlc: StoredHtlc,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertPayChan {
         channel: StoredPayChannel,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     SettleCheck {
         check_id: Hash32,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
-        /// A payee with no Pocket is given one here, holding what the cheque pays, in the same
+        /// A payee with no Account is given one here, holding what the cheque pays, in the same
         /// record that takes the drawer's money: cashing a cheque is one record, whole or not
         /// at all.
-        auto_onboard_pocket: Option<(Address, PublicKey, PocketState)>,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
     },
     UpsertScriptVault {
         vault: StoredScriptVault,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertSessionState {
         tx_id: Hash32,
         state: StoredSessionState,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertToken {
         tx_id: Hash32,
         asset: Option<StoredToken>,
         balance_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertGroupPledge {
         tx_id: Hash32,
         group_pledge: StoredGroupPledge,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertOrderBook {
         tx_id: Hash32,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertHandle {
         tx_id: Hash32,
         handle: StoredOnchainHandle,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     /// Returns `@name.xcr` to the open namespace: released by its owner (who pays the fee in
-    /// `pocket_updates`), or freed at a seal because its wallet was empty and dormant
+    /// `account_updates`), or freed at a seal because its wallet was empty and dormant
     /// (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
     ReleaseHandle {
         tx_id: Hash32,
         name: String,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertLaneOrBundle {
@@ -283,14 +292,14 @@ pub enum WalRecord {
         lane_update: Option<(Address, u32, u64)>,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertDeedOrEndorsement {
         tx_id: Hash32,
         deed: Option<StoredDeed>,
         endorsement: Option<StoredEndorsement>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertGovOrShield {
@@ -298,7 +307,7 @@ pub enum WalRecord {
         poll: Option<StoredPoll>,
         delegate_update: Option<(Address, Address)>,
         shield: Option<StoredDepositFilter>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertLiquidityPool {
@@ -307,24 +316,24 @@ pub enum WalRecord {
         lp_updates: Vec<(Address, Hash32, u64)>,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertPriceOrFreeTransfer {
         tx_id: Hash32,
         oracle_report: Option<(String, Address, u64, u64)>,
         free_slot: Option<(Address, u64, u8)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
-    UpsertHeldGiftOrBurn {
+    UpsertHeldFundsOrBurn {
         tx_id: Hash32,
         held_payment: Option<StoredHeldPayment>,
         drop_entry: Option<StoredDrop>,
-        auto_onboard_pocket: Option<(Address, PublicKey, PocketState)>,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
         asset_supply_update: Option<(Hash32, u64)>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         total_burned_delta: Amount,
     },
     UpsertRestrictedKey {
@@ -335,7 +344,7 @@ pub enum WalRecord {
         poll: Option<StoredPoll>,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     /// A trade-only restricted key bound with its limits, or an order it placed
@@ -347,7 +356,7 @@ pub enum WalRecord {
         key: StoredTradeKey,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     /// A quantum-safe (STARK) shielded pool transaction (`docs/QUANTUM_READINESS.md` item 14), or a
@@ -361,7 +370,7 @@ pub enum WalRecord {
         /// The note tree's frontier after this record (empty: unchanged).
         frontier: Vec<u8>,
         new_pool_balance: Amount,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     /// Marks nullifiers spent and changes nothing else. Catch-up import uses it for spent
@@ -373,8 +382,8 @@ pub enum WalRecord {
     UpsertOfflineAllowance {
         tx_id: Hash32,
         allowance: StoredOfflineAllowance,
-        auto_onboard_pocket: Option<(Address, PublicKey, PocketState)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     /// An account's registered vault guardian key (tag 32, `guardian_and_family`).
@@ -394,7 +403,7 @@ pub enum WalRecord {
     UpsertCancellableSend {
         tx_id: Hash32,
         send: StoredCancellableSend,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     /// Heartbeat Legacy Split state created, updated, claimed, or finalized (`TAG_UPSERT_LEGACY_STATE = 45`).
@@ -403,7 +412,7 @@ pub enum WalRecord {
     UpsertCopilot {
         tx_id: Hash32,
         copilot: StoredCopilot,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     /// A milestone pledge after a change: created, joined, a tranche released, a veto cast or
@@ -412,7 +421,7 @@ pub enum WalRecord {
     UpsertMilestonePledge {
         tx_id: Hash32,
         pledge: StoredMilestonePledge,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
     UpsertLegacyState {
@@ -428,7 +437,7 @@ pub enum WalRecord {
         escrow: crate::legacy_splits::CascadingEstateEscrow,
     },
     /// An account's key record: set by a key change or an escape-key registration, and by
-    /// compaction and catch-up sync (no `tx_id`). Applying it also gives the account's Pocket
+    /// compaction and catch-up sync (no `tx_id`). Applying it also gives the account's Account
     /// the record's key and commitment, drops a key bundle that is not the active key's, and
     /// rewrites the key named by the account's handles (`key_records`,
     /// `TAG_SET_KEY_RECORD = 57`, `docs/KEY_ROTATION_PLAN.md`). Written only once a signalled
@@ -438,18 +447,18 @@ pub enum WalRecord {
         address: Address,
         record: xcr_contracts::key_rotation::KeyRecord,
         fee_burned: Amount,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
     },
     /// Full `Savings Vault` transition including `next_withdrawal_id`, queued `pending`
-    /// withdrawals, optional `tx_id`, `Pocket` balance updates, and burned fee (`TAG_UPSERT_VAULT_STATE = 46`).
+    /// withdrawals, optional `tx_id`, `Account` balance updates, and burned fee (`TAG_UPSERT_VAULT_STATE = 46`).
     UpsertVaultState {
         tx_id: Option<Hash32>,
         owner: Address,
         vault: VaultState,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
     },
-    /// Dormant pockets moved to the cold archive, one revived from it, or the archive's whole
+    /// Dormant accounts moved to the cold archive, one revived from it, or the archive's whole
     /// state for compaction and sync (`TAG_ARCHIVE = 47`, `archival`).
     Archive(ArchiveRecord),
 }
@@ -477,35 +486,117 @@ impl WalRecord {
 }
 
 impl WalRecord {
-    /// The Pocket balances this record sets outright, each as `(address, new balance)`.
-    pub fn pocket_updates(&self) -> &[(Address, Amount)] {
+    /// The Account balances this record sets outright, each as `(address, new balance)`.
+    pub fn account_updates(&self) -> &[(Address, Amount)] {
         match self {
-            Self::UpsertHtlc { pocket_updates, .. }
-            | Self::UpsertPayChan { pocket_updates, .. }
-            | Self::SettleCheck { pocket_updates, .. }
-            | Self::UpsertScriptVault { pocket_updates, .. }
-            | Self::UpsertSessionState { pocket_updates, .. }
-            | Self::UpsertToken { pocket_updates, .. }
-            | Self::UpsertGroupPledge { pocket_updates, .. }
-            | Self::UpsertOrderBook { pocket_updates, .. }
-            | Self::UpsertHandle { pocket_updates, .. }
-            | Self::ReleaseHandle { pocket_updates, .. }
-            | Self::UpsertLaneOrBundle { pocket_updates, .. }
-            | Self::UpsertDeedOrEndorsement { pocket_updates, .. }
-            | Self::UpsertGovOrShield { pocket_updates, .. }
-            | Self::UpsertLiquidityPool { pocket_updates, .. }
-            | Self::UpsertPriceOrFreeTransfer { pocket_updates, .. }
-            | Self::UpsertHeldGiftOrBurn { pocket_updates, .. }
-            | Self::UpsertRestrictedKey { pocket_updates, .. }
-            | Self::UpsertTradeKey { pocket_updates, .. }
-            | Self::UpsertPqPool { pocket_updates, .. }
-            | Self::UpsertOfflineAllowance { pocket_updates, .. }
-            | Self::UpsertCancellableSend { pocket_updates, .. }
-            | Self::UpsertCopilot { pocket_updates, .. }
-            | Self::UpsertMilestonePledge { pocket_updates, .. }
-            | Self::UpsertVaultState { pocket_updates, .. }
-            | Self::SetKeyRecord { pocket_updates, .. } => pocket_updates,
+            Self::UpsertHtlc {
+                account_updates, ..
+            }
+            | Self::UpsertPayChan {
+                account_updates, ..
+            }
+            | Self::SettleCheck {
+                account_updates, ..
+            }
+            | Self::UpsertScriptVault {
+                account_updates, ..
+            }
+            | Self::UpsertSessionState {
+                account_updates, ..
+            }
+            | Self::UpsertToken {
+                account_updates, ..
+            }
+            | Self::UpsertGroupPledge {
+                account_updates, ..
+            }
+            | Self::UpsertOrderBook {
+                account_updates, ..
+            }
+            | Self::UpsertHandle {
+                account_updates, ..
+            }
+            | Self::ReleaseHandle {
+                account_updates, ..
+            }
+            | Self::UpsertLaneOrBundle {
+                account_updates, ..
+            }
+            | Self::UpsertDeedOrEndorsement {
+                account_updates, ..
+            }
+            | Self::UpsertGovOrShield {
+                account_updates, ..
+            }
+            | Self::UpsertLiquidityPool {
+                account_updates, ..
+            }
+            | Self::UpsertPriceOrFreeTransfer {
+                account_updates, ..
+            }
+            | Self::UpsertHeldFundsOrBurn {
+                account_updates, ..
+            }
+            | Self::UpsertRestrictedKey {
+                account_updates, ..
+            }
+            | Self::UpsertTradeKey {
+                account_updates, ..
+            }
+            | Self::UpsertPqPool {
+                account_updates, ..
+            }
+            | Self::UpsertOfflineAllowance {
+                account_updates, ..
+            }
+            | Self::UpsertCancellableSend {
+                account_updates, ..
+            }
+            | Self::UpsertCopilot {
+                account_updates, ..
+            }
+            | Self::UpsertMilestonePledge {
+                account_updates, ..
+            }
+            | Self::UpsertVaultState {
+                account_updates, ..
+            }
+            | Self::SetKeyRecord {
+                account_updates, ..
+            } => account_updates,
             _ => &[],
         }
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `TAG_UPSERT_ACCOUNT` (docs/NAMING_MIGRATION.md)"
+)]
+pub const TAG_UPSERT_POCKET: u8 = TAG_UPSERT_ACCOUNT;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `TAG_UPSERT_HELD_FUNDS_OR_BURN` (docs/NAMING_MIGRATION.md)"
+)]
+pub const TAG_UPSERT_HELD_GIFT_OR_BURN: u8 = TAG_UPSERT_HELD_FUNDS_OR_BURN;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `TAG_SET_TRAILING_FEE_EMS` (docs/NAMING_MIGRATION.md)"
+)]
+pub const TAG_SET_FEE_YEAR: u8 = TAG_SET_TRAILING_FEE_EMS;
+#[allow(dead_code, clippy::too_many_arguments)]
+impl WalRecord {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_updates` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn pocket_updates(&self) -> &[(Address, Amount)] {
+        Self::account_updates(self)
+    }
+}
+// xcr-rename: keep-end

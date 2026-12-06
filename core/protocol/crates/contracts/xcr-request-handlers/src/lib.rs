@@ -46,7 +46,7 @@
 //! log, which applies them to the state, and fills in the new state root of the reply. A change
 //! to an operation here is a network upgrade.
 //!
-//! Handlers do not change `PocketState::nonce`, so payment nonces never wait on a contract.
+//! Handlers do not change `AccountState::nonce`, so payment nonces never wait on a contract.
 
 #![forbid(unsafe_code)]
 
@@ -94,6 +94,7 @@ pub use release_probe::release_probe;
 
 use xcr_consensus::{
     CancelWindowRules, HandleExpiryRules, KeyRotationRules, LegacyWindowRules, ProtocolRules,
+    StateHygieneRules,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
@@ -106,9 +107,9 @@ pub struct Ctx {
     pub now_unix: u64,
     /// The lowest fee a contract operation may pay.
     pub min_fee: Amount,
-    /// The supply floor in force ([`ProtocolRules::supply_floor_bps`]), which decides how a fee
+    /// The supply floor in force ([`ProtocolRules::legacy_supply_floor_bps`]), which decides how a fee
     /// is split when it is charged ([`charge_split`]).
-    pub supply_floor_bps: u16,
+    pub legacy_supply_floor_bps: u16,
     pub hybrid_accounts_only: bool,
     pub demo_fiat_mediator_enabled: bool,
     /// Advisory polls are accepted ([`ProtocolRules::polls_enabled`]).
@@ -138,6 +139,9 @@ pub struct Ctx {
     /// Key changes ([`ProtocolRules::key_rotation`]): off on every network until a signalled
     /// upgrade (`docs/KEY_ROTATION_PLAN.md`).
     pub key_rotation: KeyRotationRules,
+    /// State-hygiene bonds, DEX minimum LP lock, and handle launch decay
+    /// ([`ProtocolRules::state_hygiene`]).
+    pub state_hygiene: StateHygieneRules,
 }
 
 impl Ctx {
@@ -146,7 +150,11 @@ impl Ctx {
         Self {
             now_unix,
             min_fee: Amount::from_bits(rules.min_base_fee_bits),
-            supply_floor_bps: rules.supply_floor_bps,
+            legacy_supply_floor_bps: if rules.supply_line && rules.legacy_supply_floor_bps == 0 {
+                1
+            } else {
+                rules.legacy_supply_floor_bps
+            },
             hybrid_accounts_only: rules.hybrid_accounts_only,
             demo_fiat_mediator_enabled: rules.demo_fiat_mediator_enabled,
             polls_enabled: rules.polls_enabled,
@@ -158,22 +166,67 @@ impl Ctx {
             max_offline_allowance: Amount::from_bits(rules.max_offline_allowance_bits),
             shielded_pool_deposits: rules.shielded_pool_deposits,
             key_rotation: rules.key_rotation,
+            state_hygiene: rules.state_hygiene,
         }
     }
 }
 
 /// How a fee is split when it is charged, under the supply floor in force
-/// ([`ProtocolRules::supply_floor_bps`]). Without a supply floor the record that charges it burns
+/// ([`ProtocolRules::legacy_supply_floor_bps`]). Without a supply floor the record that charges it burns
 /// its burned share at once ([`FeeSplit::compute`]); with one nothing burns yet and the whole fee
 /// waits for the seal, which takes the burn or, below the floor, sends it to the Endurance Pool
 /// ([`FeeSplit::charged_for_seal`], `docs/LONG_TERM_SUSTAINABILITY.md` #16). Every operation that
 /// charges a fee splits it here, so the rule is the same on every path.
-pub const fn charge_split(supply_floor_bps: u16, fee: Amount) -> FeeSplit {
-    if supply_floor_bps == 0 {
+pub const fn charge_split(legacy_supply_floor_bps: u16, fee: Amount) -> FeeSplit {
+    if legacy_supply_floor_bps == 0 {
         FeeSplit::compute(fee)
     } else {
         FeeSplit::charged_for_seal(fee)
     }
+}
+
+/// Computes the operation weight units of `req` (`encoded_len` bytes on the wire, `SR-19`).
+///
+/// - State-freeing operations (`CancelOrder`, `ReleaseHandle`, `ClosePayChannel`,
+///   `ClosePayChannelSubBit`, `ReclaimPayChannel`, `CloseOfflineAllowance`, `ReclaimDrop`,
+///   `RefundHtlc`, `ClaimOrReclaimHeldPayment`) always cost `1` weight unit regardless of
+///   signature size so releasing ledger entries stays inexpensive during congestion.
+/// - Shielded pool transactions (`PqPoolTransact`) add `8` proof-verification weight units on top
+///   of their `512`-byte payload units.
+/// - All other operations cost `ceil(max(encoded_len, 1) / 512)` weight units (at least `1`).
+pub fn operation_weight_units(req: &NodeRpcRequest, encoded_len: usize) -> u64 {
+    match req {
+        NodeRpcRequest::WithCookie { inner, .. } | NodeRpcRequest::WithAdminToken { inner, .. } => {
+            operation_weight_units(inner, encoded_len)
+        }
+        NodeRpcRequest::CancelOrder { .. }
+        | NodeRpcRequest::ReleaseHandle { .. }
+        | NodeRpcRequest::ClosePayChannel { .. }
+        | NodeRpcRequest::ClosePayChannelSubBit { .. }
+        | NodeRpcRequest::ReclaimPayChannel { .. }
+        | NodeRpcRequest::CloseOfflineAllowance { .. }
+        | NodeRpcRequest::ReclaimDrop { .. }
+        | NodeRpcRequest::RefundHtlc { .. }
+        | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. } => 1,
+        NodeRpcRequest::PqPoolTransact { .. } => (encoded_len.max(1) as u64)
+            .div_ceil(512)
+            .max(1)
+            .saturating_add(8),
+        _ => (encoded_len.max(1) as u64).div_ceil(512).max(1),
+    }
+}
+
+/// Computes the weight-scaled minimum fee for `req` from `base_fee` and `encoded_len` (`SR-19`).
+pub fn minimum_fee_for_weight(
+    base_fee: Amount,
+    req: &NodeRpcRequest,
+    encoded_len: usize,
+) -> Amount {
+    Amount::from_bits(
+        base_fee
+            .bits()
+            .saturating_mul(operation_weight_units(req, encoded_len)),
+    )
 }
 
 /// What stays on record once a payment channel or script vault has been opened under `id`.
@@ -213,8 +266,8 @@ pub enum Reply {
         amount: Amount,
         message: String,
     },
-    /// A [`NodeRpcResponse::PocketInfo`] for a Pocket the records create, as they leave it.
-    PocketInfo {
+    /// A [`NodeRpcResponse::AccountInfo`] for an Account the records create, as they leave it.
+    AccountInfo {
         balance: Amount,
         nonce: u64,
         daily_limit: Amount,
@@ -224,7 +277,7 @@ pub enum Reply {
     StealthClaim {
         claimed_amount: Amount,
         fee_burned: Amount,
-        new_pocket_balance: Amount,
+        new_account_balance: Amount,
     },
 }
 
@@ -264,11 +317,11 @@ impl Reply {
                 new_state_root,
                 message,
             },
-            Self::PocketInfo {
+            Self::AccountInfo {
                 balance,
                 nonce,
                 daily_limit,
-            } => NodeRpcResponse::PocketInfo {
+            } => NodeRpcResponse::AccountInfo {
                 found: true,
                 balance,
                 nonce,
@@ -277,12 +330,12 @@ impl Reply {
             Self::StealthClaim {
                 claimed_amount,
                 fee_burned,
-                new_pocket_balance,
+                new_account_balance,
             } => NodeRpcResponse::StealthClaimReceipt {
                 accepted: true,
                 claimed_amount,
                 fee_burned,
-                new_pocket_balance,
+                new_account_balance,
                 new_state_root,
                 message: "stealth output claimed into Pocket".to_owned(),
             },
@@ -342,7 +395,7 @@ pub fn execute(
         NodeRpcRequest::RegisterGuardianKey(_) | NodeRpcRequest::GetGuardianKey { .. } => {
             guardian::execute(chain, req, state, ctx)
         }
-        NodeRpcRequest::AdjustLimitedKey(_) | NodeRpcRequest::GetFamilyPocket { .. } => {
+        NodeRpcRequest::AdjustLimitedKey(_) | NodeRpcRequest::GetFamilyAccount { .. } => {
             family::execute(chain, req, state, ctx)
         }
         NodeRpcRequest::FreeDailyTransfer { .. } => {
@@ -359,7 +412,7 @@ pub fn execute(
         NodeRpcRequest::ClaimDrop { .. } => drops::claim(chain, req, state, ctx),
         NodeRpcRequest::ReclaimDrop { .. } => drops::reclaim(chain, req, state, ctx),
         NodeRpcRequest::GetPoolsAndPrices => prices::pools_and_prices(req, state),
-        NodeRpcRequest::SubmitPriceReport { .. } => prices::submit_report(chain, req, state),
+        NodeRpcRequest::SubmitPriceReport { .. } => prices::submit_report(chain, req, state, ctx),
         NodeRpcRequest::LocalCurrencyPayment { .. } => {
             prices::local_currency_payment(chain, req, state, ctx)
         }
@@ -431,7 +484,7 @@ pub fn execute(
         NodeRpcRequest::SendToken { .. } => tokens::send(chain, req, state, ctx),
         NodeRpcRequest::GetTokenBalances { .. } => tokens::balances(req, state),
         NodeRpcRequest::PlaceOrder { .. } => orders::place(chain, req, state, ctx),
-        NodeRpcRequest::CancelOrder { .. } => orders::cancel(chain, req, state),
+        NodeRpcRequest::CancelOrder { .. } => orders::cancel_with_ctx(chain, req, state, ctx),
         NodeRpcRequest::GetOrderBook { .. } => orders::book(req, state),
         NodeRpcRequest::ConvertingPayment { .. } => {
             token_payments::converting_payment(chain, req, state, ctx)
@@ -531,3 +584,119 @@ mod script_vaults_tests;
 mod tokens_tests;
 #[cfg(test)]
 mod vault_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_crypto::{PublicKey, SignatureScheme};
+    use xcr_types::Address;
+
+    fn dummy_pk() -> PublicKey {
+        PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::ZERO,
+        }
+    }
+
+    #[test]
+    fn minimum_fee_for_weight_discounts_state_freeing_ops_and_weights_pool_proofs() {
+        let base = Amount::from_bits(10);
+        let addr = Address::from_bytes([0x11; 32]);
+        let pk = dummy_pk();
+
+        // State-freeing operations always weigh 1 unit even with large hybrid signatures.
+        let freeing = [
+            NodeRpcRequest::CancelOrder {
+                order_id: Hash32::ZERO,
+                maker: addr,
+                maker_pubkey: pk,
+                signature_bytes: vec![0u8; 5_359],
+            },
+            NodeRpcRequest::ReleaseHandle {
+                tx_id: Hash32::ZERO,
+                normalized_name: "alice".to_owned(),
+                owner: addr,
+                owner_pubkey: pk,
+                fee: base,
+                salt: [0u8; 16],
+                signature_bytes: vec![0u8; 5_359],
+            },
+            NodeRpcRequest::ClosePayChannel {
+                channel_id: Hash32::ZERO,
+                cumulative_amount: Amount::ZERO,
+                voucher_signature_bytes: vec![0u8; 5_359],
+            },
+            NodeRpcRequest::ClosePayChannelSubBit {
+                channel_id: Hash32::ZERO,
+                cumulative_pico_xcr_le: [0u8; 16],
+                voucher_sig: vec![0u8; 5_359],
+            },
+            NodeRpcRequest::ReclaimPayChannel {
+                channel_id: Hash32::ZERO,
+                signature_bytes: vec![0u8; 5_359],
+            },
+            NodeRpcRequest::CloseOfflineAllowance {
+                allowance_id: Hash32::ZERO,
+            },
+            NodeRpcRequest::ReclaimDrop {
+                drop_id: Hash32::ZERO,
+                creator: addr,
+                creator_pubkey: pk,
+                signature_bytes: vec![0u8; 5_359],
+            },
+            NodeRpcRequest::RefundHtlc {
+                escrow_id: Hash32::ZERO,
+            },
+            NodeRpcRequest::ClaimOrReclaimHeldPayment {
+                claim_id: Hash32::ZERO,
+                actor: addr,
+                actor_pubkey: pk,
+                signature_bytes: vec![0u8; 5_359],
+            },
+        ];
+        for req in &freeing {
+            assert_eq!(operation_weight_units(req, 6_000), 1);
+            assert_eq!(minimum_fee_for_weight(base, req, 6_000), base);
+        }
+
+        // Standard operations scale at 1 unit per 512 encoded bytes (minimum 1).
+        let place = NodeRpcRequest::PlaceOrder {
+            order_id: Hash32::ZERO,
+            maker: addr,
+            maker_pubkey: pk,
+            asset_id: Hash32::ZERO,
+            is_sell_asset: true,
+            asset_units: 10,
+            price_bits_per_unit: 100,
+            immediate_or_cancel: false,
+            fee: base,
+            salt: [0u8; 16],
+            signature_bytes: Vec::new(),
+        };
+        assert_eq!(operation_weight_units(&place, 0), 1);
+        assert_eq!(operation_weight_units(&place, 512), 1);
+        assert_eq!(operation_weight_units(&place, 513), 2);
+        assert_eq!(operation_weight_units(&place, 5_360), 11);
+        assert_eq!(
+            minimum_fee_for_weight(base, &place, 5_360),
+            Amount::from_bits(110)
+        );
+
+        // Shielded pool transactions add +8 proof-verification weight units on top of byte units.
+        let pool_tx = NodeRpcRequest::PqPoolTransact {
+            tx_bytes: vec![0u8; 4_096],
+        };
+        assert_eq!(operation_weight_units(&pool_tx, 4_096), 8 + 8);
+        assert_eq!(
+            minimum_fee_for_weight(base, &pool_tx, 4_096),
+            Amount::from_bits(160)
+        );
+
+        // Cookie-wrapped requests inherit their inner operation weight.
+        let wrapped_cancel = NodeRpcRequest::WithCookie {
+            cookie: [7u8; 8],
+            inner: Box::new(freeing[0].clone()),
+        };
+        assert_eq!(operation_weight_units(&wrapped_cancel, 6_008), 1);
+    }
+}

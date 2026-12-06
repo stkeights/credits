@@ -34,7 +34,7 @@
 //! **Payment lanes.**
 //!
 //! `lane_id: u32, lane_seq: u64` lets 50+ store POS registers or backend workers sharing one
-//! merchant `Spending Pocket` sign and settle payments concurrently out-of-order without colliding
+//! merchant `Spending Account` sign and settle payments concurrently out-of-order without colliding
 //! on a single sequential `nonce: u64`.
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
@@ -74,14 +74,14 @@ pub fn sign_parallel_lane_pay(
     if lane_id == 0 || lane_id > 10_000 || amount.is_zero() {
         return Err("lane_id must be 1..=10000 and amount > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let tx_id = parallel_lane_pay_digest(chain, &sender, recipient, lane_id, lane_seq, amount, fee);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((sender, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((sender, kp.public_key(), tx_id, signature_bytes))
 }
 
-/// The highest lane id a Pocket may use (lanes are numbered `1..=MAX_LANE_ID`).
+/// The highest lane id an Account may use (lanes are numbered `1..=MAX_LANE_ID`).
 pub const MAX_LANE_ID: u32 = 10_000;
 
 /// What the sender signs for a lane payment that cannot be made before a given time. It is also
@@ -136,7 +136,7 @@ pub fn sign_parallel_lane_pay_v2(
     if next_lane_seq(lane_seq).is_none() {
         return Err("lane_seq is past the end of the lane");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let tx_id = parallel_lane_pay_v2_digest(
         chain,
@@ -148,8 +148,8 @@ pub fn sign_parallel_lane_pay_v2(
         fee,
         not_before_unix,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((sender, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((sender, kp.public_key(), tx_id, signature_bytes))
 }
 
 /// Why a lane payment is refused for its time.
@@ -209,7 +209,7 @@ pub use advance::{
     sign_lane_advance,
 };
 
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `sender` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `sender` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -218,14 +218,14 @@ pub fn verify_lane_sig(
     pubkey: &PublicKey,
     sender: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_lane_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         sender,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -236,9 +236,9 @@ pub fn verify_lane_sig_in(
     pubkey: &PublicKey,
     sender: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, sender, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, sender, pubkey, digest, signature_bytes)
 }
 #[cfg(test)]
 mod tests {
@@ -329,7 +329,7 @@ mod tests {
         assert_ne!(id1, as_v2);
         assert!(!verify_lane_sig(&pk, &snd, &as_v2, &sig1));
         // Someone else's key never verifies for this sender.
-        let other = crate::keys::pocket_keypair(&[0x43; 32]).public_key();
+        let other = crate::keys::account_keypair(&[0x43; 32]).public_key();
         assert!(!verify_lane_sig(&other, &snd, &id, &sig));
     }
 

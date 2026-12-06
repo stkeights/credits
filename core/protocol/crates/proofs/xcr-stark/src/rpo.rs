@@ -372,17 +372,27 @@ pub fn permute(state: &mut [Fp; STATE_WIDTH]) {
 }
 
 /// Hashes a sequence of field elements (`Rpo256::hash_elements` in miden-crypto). The first
-/// capacity element is `len mod 8`; a partial last block is zero-padded. No input hashes to
-/// the all-zero digest.
+/// capacity element is `len mod 8`; a partial last block is zero-padded. Empty input returns
+/// `[Fp::ZERO; 4]` to match upstream `miden-crypto` vectors; use [`hash_elements_in_domain`]
+/// when domain separation on empty inputs is required.
 pub fn hash_elements(elements: &[Fp]) -> Digest {
+    if elements.is_empty() {
+        return [Fp::ZERO; 4];
+    }
     hash_elements_in_domain(elements, Fp::ZERO)
 }
 
-/// [`hash_elements`] with a domain separator in the second capacity element.
+/// [`hash_elements`] with a domain separator in the second capacity element. Always runs at
+/// least one RPO permutation (even when `elements` is empty) so distinct domains yield
+/// distinct non-zero digests.
 pub fn hash_elements_in_domain(elements: &[Fp], domain: Fp) -> Digest {
     let mut state = [Fp::ZERO; STATE_WIDTH];
     state[CAPACITY_START] = Fp::new((elements.len() % RATE_WIDTH) as u64);
     state[CAPACITY_START + 1] = domain;
+    if elements.is_empty() {
+        permute(&mut state);
+        return digest_of(&state);
+    }
     let mut i = 0;
     for &e in elements {
         state[i] = e;
@@ -478,5 +488,17 @@ mod tests {
         let a = apply_mds(&[Fp::ONE; STATE_WIDTH]);
         let b = apply_mds(&[Fp::new(2); STATE_WIDTH]);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hash_elements_in_domain_permutes_empty_input_and_separates_domains() {
+        let d0 = hash_elements_in_domain(&[], Fp::ZERO);
+        let d1 = hash_elements_in_domain(&[], Fp::ONE);
+        let d2 = hash_elements_in_domain(&[], Fp::new(2));
+        assert_ne!(d0, [Fp::ZERO; 4]);
+        assert_ne!(d1, [Fp::ZERO; 4]);
+        assert_ne!(d0, d1);
+        assert_ne!(d1, d2);
+        assert_ne!(d0, d2);
     }
 }

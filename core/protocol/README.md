@@ -6,7 +6,7 @@ The code that computes a rule can change. The hard-coded rule values, and the by
 
 Tests that pin each output come after this move. Until then, a file here is marked `Frozen. A change here breaks the network.`
 
-The operating-system random source (`xcr-os-rng`) lives alongside `xcr-crypto` so this repository compiles standalone with zero external dependencies. The node's seal procedure stays in `xcr-core` and calls the seal rules here.
+The operating-system random source (`xcr-os-rng`) lives alongside `xcr-crypto` so this repository compiles standalone with zero external dependencies; `unsafe` code is forbidden across the other 12 crates (`unsafe_code = "forbid"`) and isolated to `xcr-os-rng`. The node's seal procedure stays in `xcr-core` and calls the seal rules here.
 
 | Group | Crate | What it is |
 | :--- | :--- | :--- |

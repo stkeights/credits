@@ -35,15 +35,15 @@
 //! The records the ledger keeps for each kind of contract and account object.
 
 use xcr_crypto::PublicKey;
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::WalRecord;
 
-/// Stored `Spending Pocket` entry pairing public verification key with live balance/nonce state.
+/// Stored `Spending Account` entry pairing public verification key with live balance/nonce state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredPocket {
+pub struct StoredAccount {
     pub public_key: PublicKey,
-    pub state: PocketState,
+    pub state: AccountState,
 }
 
 /// Materialized Layer-1 Hash-Time-Locked Conditional Escrow (`HTLC`) for cross-chain atomic swaps.
@@ -118,11 +118,11 @@ pub struct StoredGroupPledge {
 /// Supply check: ledger balance sheet and conservation summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SupplyCheckReport {
-    pub pockets_total: Amount,
+    pub accounts_total: Amount,
     pub stealth_utxos_total: Amount,
     pub locked_contracts_total: Amount,
-    /// Held by cold-archived pockets awaiting revival (`archival`).
-    pub archived_pockets_total: Amount,
+    /// Held by cold-archived accounts awaiting revival (`archival`).
+    pub archived_accounts_total: Amount,
     pub circulating_supply: Amount,
     pub total_burned: Amount,
     pub delta_conservation_verified: bool,
@@ -181,6 +181,9 @@ pub struct StoredEndorsement {
     pub revoked: bool,
 }
 
+/// Maximum voters allowed in a single advisory poll (`STATE-09`).
+pub const MAX_POLL_VOTERS: usize = 16_384;
+
 /// Materialized advisory poll (practice network only; changes no rule).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredPoll {
@@ -223,7 +226,7 @@ pub struct StoredHeldPayment {
     pub closed: bool,
 }
 
-/// Materialized drop (`xcrdrop1_`): equal shares, one claim per Pocket.
+/// Materialized drop (`xcrdrop1_`): equal shares, one claim per Account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredDrop {
     pub drop_id: Hash32,
@@ -357,6 +360,15 @@ impl SignalTallyState {
         }
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `StoredAccount` (docs/NAMING_MIGRATION.md)"
+)]
+pub type StoredPocket = StoredAccount;
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod signal_tally_tests {

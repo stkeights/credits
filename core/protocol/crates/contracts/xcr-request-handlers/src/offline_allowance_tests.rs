@@ -43,7 +43,7 @@ use xcr_contracts::offline_allowance::{
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::offline_allowances::{CLAIM_HELD, CLAIM_PAID, CLAIM_SETTLED_AT_CLOSE};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::offline_allowance::{allowances_of, share_remaining, states};
 use crate::{Ctx, Outcome};
@@ -61,7 +61,7 @@ fn xcr(n: u64) -> Amount {
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
-    xcr_contracts::keys::pocket_keypair(seed).address()
+    xcr_contracts::keys::account_keypair(seed).address()
 }
 
 fn chain() -> ChainDomain {
@@ -116,11 +116,11 @@ fn ledger() -> Ledger {
         payouts: Vec::new(),
     });
     for (seed, n) in [(PAYER, 100), (BOB, 10), (CAROL, 10)] {
-        let kp = xcr_contracts::keys::pocket_keypair(&seed);
-        l.write(WalRecord::UpsertPocket {
+        let kp = xcr_contracts::keys::account_keypair(&seed);
+        l.write(WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: PocketState::new(xcr(n), xcr(1_000)),
+            state: AccountState::new(xcr(n), xcr(1_000)),
         });
     }
     l
@@ -135,7 +135,7 @@ fn open_req(terms: &OfflineAllowanceTerms, sig: Vec<u8>) -> NodeRpcRequest {
         pay_until_unix: terms.pay_until_unix,
         fee: terms.fee,
         salt: terms.salt,
-        sig65: sig,
+        signature_bytes: sig,
     }
 }
 
@@ -143,7 +143,7 @@ fn claim_req(p: &OfflinePayment, recipient_seed: Option<&[u8; 32]>) -> NodeRpcRe
     NodeRpcRequest::ClaimOfflinePayment {
         payment_bytes: p.encode(),
         recipient_pubkey: recipient_seed
-            .map(|s| xcr_contracts::keys::pocket_keypair(s).public_key()),
+            .map(|s| xcr_contracts::keys::account_keypair(s).public_key()),
     }
 }
 
@@ -180,7 +180,7 @@ fn message(resp: &NodeRpcResponse) -> String {
 }
 
 fn balance(l: &LedgerState, seed: &[u8; 32]) -> Amount {
-    l.pockets
+    l.accounts
         .get(&addr(seed))
         .map_or(Amount::ZERO, |p| p.state.balance)
 }
@@ -188,7 +188,7 @@ fn balance(l: &LedgerState, seed: &[u8; 32]) -> Amount {
 /// Everything in accounts and locked in contracts, plus fees and burns: never changes.
 fn total(l: &LedgerState) -> u128 {
     let r = l.supply_check_report();
-    r.pockets_total.bits() as u128 + r.locked_contracts_total.bits() as u128
+    r.accounts_total.bits() as u128 + r.locked_contracts_total.bits() as u128
 }
 
 fn open_allowance(l: &mut Ledger, amount: Amount) -> OfflineAllowanceTerms {
@@ -510,6 +510,6 @@ fn opening_charges_the_fee_through_the_supply_floor_split() {
     assert_eq!(change.records.len(), 1);
     assert_eq!(
         change.fees,
-        vec![crate::charge_split(ctx.supply_floor_bps, FEE)]
+        vec![crate::charge_split(ctx.legacy_supply_floor_bps, FEE)]
     );
 }

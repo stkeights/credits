@@ -48,7 +48,7 @@ use xcr_contracts::wire::{
     Addr, Amt, Bundle, Epoch, Hash, I64, List32, NonEmptyBytes, Pubkey, U64, Unique32,
 };
 
-use super::fields::{HandoverCert, Header, Pocket, Reserves, SEAT, SealCert, SealShares, Share};
+use super::fields::{Account, HandoverCert, Header, Reserves, SEAT, SealCert, SealShares, Share};
 use super::*;
 
 wire_table! {
@@ -60,7 +60,7 @@ wire_table! {
     },
     2 => CommitteeMember { address: Addr, public_key: Pubkey, weight: U64 },
     3 => ActiveShare { share: Share, author_pubkey: Pubkey, reward_pubkey: Pubkey },
-    4 => Pocket { address: Addr, public_key: Pubkey, state: Pocket },
+    4 => Account { address: Addr, public_key: Pubkey, state: Account },
     5 => StealthUtxo { address: Addr, amount: Amt },
     6 => SpentNullifier(nullifier: Hash),
     7 => FinalizedTx(tx_id: Hash),

@@ -40,7 +40,7 @@
 //! 2. **Stream Off-Chain (`0` chain txs):** Payer emits monotonically increasing `105-byte`
 //!    [`PayChanVoucher`]s (`xcrchan1_...`) signed with their `65B` Curve25519 Schnorr key.
 //! 3. **Close (`1-RTT`):** Payee submits ONLY the highest `PayChanVoucher` on-chain; `cumulative`
-//!    credits `payee` and `deposit - cumulative` auto-refunds back to `payer`'s `Pocket`.
+//!    credits `payee` and `deposit - cumulative` auto-refunds back to `payer`'s `Account`.
 //! 4. **Reclaim:** if the payee never closes, the payer takes the rest back with a signed
 //!    reclaim, only [`PAYCHAN_RECLAIM_GRACE_SECS`] after expiry. A close must always pay the
 //!    payee more than before, so nobody can end a channel early with a zero or stale voucher.
@@ -84,14 +84,14 @@ pub fn sign_paychan_open(
     expiry_unix: u64,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let payer = kp.address();
     let pk = kp.public_key();
     let channel_id =
         paychan_open_signing_digest(chain, &payer, payee, deposit, fee, expiry_unix, &salt);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, channel_id.as_bytes());
-    let sig65 = sig_vec;
-    (payer, pk, channel_id, sig65)
+    let signature_bytes = sig_vec;
+    (payer, pk, channel_id, signature_bytes)
 }
 
 /// Canonical digest signed by each off-chain cumulative `PayChanVoucher`.
@@ -118,7 +118,7 @@ pub fn paychan_tick_digest(
 pub struct PayChanVoucher {
     pub channel_id: Hash32,
     pub cumulative_amount: Amount,
-    pub signature_65: Vec<u8>,
+    pub signature_bytes: Vec<u8>,
 }
 
 impl PayChanVoucher {
@@ -135,13 +135,13 @@ impl PayChanVoucher {
         channel_id: Hash32,
         cumulative_amount: Amount,
     ) -> Self {
-        let mut kp = crate::keys::pocket_keypair(master_seed);
+        let mut kp = crate::keys::account_keypair(master_seed);
         let msg = paychan_tick_digest(chain, &channel_id, cumulative_amount);
-        let signature_65 = crate::keys::sign_self_contained(&mut kp, msg.as_bytes());
+        let signature_bytes = crate::keys::sign_self_contained(&mut kp, msg.as_bytes());
         Self {
             channel_id,
             cumulative_amount,
-            signature_65,
+            signature_bytes,
         }
     }
 
@@ -165,7 +165,7 @@ impl PayChanVoucher {
 
     /// Verifies the payer's signature against `payer_pubkey`.
     pub fn verify_signature(&self, chain: &ChainDomain, payer_pubkey: &PublicKey) -> bool {
-        let Some(sig) = Signature::from_bytes(&self.signature_65) else {
+        let Some(sig) = Signature::from_bytes(&self.signature_bytes) else {
             return false;
         };
         let msg = paychan_tick_digest(chain, &self.channel_id, self.cumulative_amount);
@@ -173,10 +173,10 @@ impl PayChanVoucher {
     }
 
     pub fn to_uri(&self) -> String {
-        let mut raw = Vec::with_capacity(Self::BODY_LEN + self.signature_65.len());
+        let mut raw = Vec::with_capacity(Self::BODY_LEN + self.signature_bytes.len());
         raw.extend_from_slice(self.channel_id.as_bytes());
         raw.extend_from_slice(&self.cumulative_amount.bits().to_le_bytes());
-        raw.extend_from_slice(&self.signature_65);
+        raw.extend_from_slice(&self.signature_bytes);
         format!("{}{}", Self::PREFIX, hex_encode(&raw))
     }
 
@@ -188,11 +188,11 @@ impl PayChanVoucher {
         }
         let channel_id = Hash32::from_bytes(raw[0..32].try_into().ok()?);
         let cumulative_amount = Amount::from_bits(u64::from_le_bytes(raw[32..40].try_into().ok()?));
-        let signature_65 = raw[Self::BODY_LEN..].to_vec();
+        let signature_bytes = raw[Self::BODY_LEN..].to_vec();
         Some(Self {
             channel_id,
             cumulative_amount,
-            signature_65,
+            signature_bytes,
         })
     }
 }
@@ -236,7 +236,7 @@ impl SubBitPayChanVoucher {
         channel_id: Hash32,
         cumulative_pico_xcr: u128,
     ) -> Self {
-        let mut kp = crate::keys::pocket_keypair(master_seed);
+        let mut kp = crate::keys::account_keypair(master_seed);
         let msg = paychan_subbit_tick_digest(chain, &channel_id, cumulative_pico_xcr);
         let signature = crate::keys::sign_self_contained(&mut kp, msg.as_bytes());
         Self {
@@ -370,7 +370,7 @@ pub fn sign_paychan_reclaim(
     payer_seed: &[u8; 32],
     channel_id: &Hash32,
 ) -> Vec<u8> {
-    let mut kp = crate::keys::pocket_keypair(payer_seed);
+    let mut kp = crate::keys::account_keypair(payer_seed);
     crate::keys::sign_self_contained(
         &mut kp,
         paychan_reclaim_digest(chain, channel_id).as_bytes(),
@@ -772,7 +772,7 @@ mod tests {
         let dep = bits(u64::MAX);
         let none = Amount::ZERO;
         let other_id = Hash32::from_bytes([0x77; 32]);
-        let other_pk = crate::keys::pocket_keypair(&[0x92; 32]).public_key();
+        let other_pk = crate::keys::account_keypair(&[0x92; 32]).public_key();
         for proof in [whole(id, 5), sub(id, 5_000_000)] {
             assert_eq!(
                 proof.settle_amount_bits(&crate::TEST_CHAIN, &other_id, &pk, dep, none),
@@ -818,7 +818,7 @@ mod tests {
         let as_whole = ChannelCloseProof::WholeBit(PayChanVoucher {
             channel_id: id,
             cumulative_amount: bits(5_000_000),
-            signature_65: sv.signature.clone(),
+            signature_bytes: sv.signature.clone(),
         });
         assert_eq!(
             as_whole.settle_amount_bits(&crate::TEST_CHAIN, &id, &pk, dep, none),
@@ -829,7 +829,7 @@ mod tests {
         let as_sub = ChannelCloseProof::SubBit(SubBitPayChanVoucher {
             channel_id: id,
             cumulative_pico_xcr: 5_000_000,
-            signature: wv.signature_65.clone(),
+            signature: wv.signature_bytes.clone(),
         });
         assert_eq!(
             as_sub.settle_amount_bits(&crate::TEST_CHAIN, &id, &pk, dep, none),

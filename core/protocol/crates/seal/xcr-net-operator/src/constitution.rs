@@ -51,13 +51,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use xcr_consensus::{
     Activation, CancelWindowRules, HandleExpiryRules, KeyRotationRules, LegacyWindowRules,
-    NetworkProfile, ProtocolRules, RuleEntry, RuleSchedule,
+    NetworkProfile, ProtocolRules, RuleEntry, RuleSchedule, StateHygieneRules,
 };
 use xcr_crypto::domain_hash;
 use xcr_types::{Amount, EpochId, FeeSplit, Hash32};
 
 use crate::money::{
-    HALVING_EPOCHS, IssuedBefore, check_settlement_mint, epoch_emission, issuance_cap,
+    HALVING_EPOCHS, IssuedBefore, check_restated_issuance, check_settlement_mint, epoch_emission,
+    issuance_cap,
 };
 
 /// First line of every report.
@@ -71,6 +72,9 @@ pub const EMISSION_YEARS: u64 = 1_000;
 /// A fixed-epoch entry may activate no sooner than this many epochs after a node first sees the
 /// release that adds it (one day).
 pub const FIXED_ENTRY_NOTICE_EPOCHS: u64 = 1_440;
+/// Minimum total notice window (`window_epochs + grace_epochs`, and activation lead over
+/// `first_seen_epoch`) required on public networks for `"signalled"` rule upgrades (`CONS-14`).
+pub const MIN_NOTICE_EPOCHS: u64 = FIXED_ENTRY_NOTICE_EPOCHS;
 
 /// The networks every report covers, with the names its lines use.
 pub const NETWORKS: [(NetworkProfile, &str); 3] = [
@@ -135,7 +139,7 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         recursive_zk_fold_enabled,
         dynamic_ponc_difficulty,
         max_zk_work_share_bps,
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         handle_expiry,
         stateless_guardian_keys,
         heir_claim_window_epochs,
@@ -145,7 +149,21 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         records_release_handover,
         seal_time_cap,
         fast_pool_spends,
+        supply_line,
+        elastic_fee_rooms,
+        cohort_committee_rotation,
+        state_hygiene,
     } = rules;
+    let StateHygieneRules {
+        order_storage_bond_bits,
+        token_issue_bond_bits,
+        minimum_lp_liquidity,
+        launch_handle_dutch_epochs,
+        dust_handle_max_dormancy_epochs,
+        account_archive_dormancy_epochs,
+        early_cancel_retention_bps,
+        empty_account_archival_epochs,
+    } = state_hygiene;
     let CancelWindowRules {
         min_secs,
         max_secs,
@@ -215,7 +233,7 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
             dynamic_ponc_difficulty.to_string(),
         ),
         ("max_zk_work_share_bps", max_zk_work_share_bps.to_string()),
-        ("supply_floor_bps", supply_floor_bps.to_string()),
+        ("supply_floor_bps", legacy_supply_floor_bps.to_string()),
         ("handle_expiry.dormancy_epochs", dormancy_epochs.to_string()),
         ("handle_expiry.grace_epochs", grace_epochs.to_string()),
         (
@@ -234,6 +252,44 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         ),
         ("seal_time_cap", seal_time_cap.to_string()),
         ("fast_pool_spends", fast_pool_spends.to_string()),
+        ("supply_line", supply_line.to_string()),
+        ("elastic_fee_rooms", elastic_fee_rooms.to_string()),
+        (
+            "cohort_committee_rotation",
+            cohort_committee_rotation.to_string(),
+        ),
+        (
+            "state_hygiene.order_storage_bond_bits",
+            order_storage_bond_bits.to_string(),
+        ),
+        (
+            "state_hygiene.token_issue_bond_bits",
+            token_issue_bond_bits.to_string(),
+        ),
+        (
+            "state_hygiene.minimum_lp_liquidity",
+            minimum_lp_liquidity.to_string(),
+        ),
+        (
+            "state_hygiene.launch_handle_dutch_epochs",
+            launch_handle_dutch_epochs.to_string(),
+        ),
+        (
+            "state_hygiene.dust_handle_max_dormancy_epochs",
+            dust_handle_max_dormancy_epochs.to_string(),
+        ),
+        (
+            "state_hygiene.pocket_archive_dormancy_epochs",
+            account_archive_dormancy_epochs.to_string(),
+        ),
+        (
+            "state_hygiene.early_cancel_retention_bps",
+            early_cancel_retention_bps.to_string(),
+        ),
+        (
+            "state_hygiene.empty_pocket_archival_epochs",
+            empty_account_archival_epochs.to_string(),
+        ),
         ("key_rotation.enabled", enabled.to_string()),
         (
             "key_rotation.escape_signed_only",
@@ -399,13 +455,34 @@ pub fn money_report(challenge: &Hash32) -> Vec<String> {
         out.push(split_line(
             "with_supply_guard",
             &format!("{}:{}:{}", fee.bits(), circulating.bits(), floor.bits()),
-            FeeSplit::compute_with_supply_guard(fee, circulating, floor),
+            FeeSplit::compute_with_legacy_supply_floor(fee, circulating, floor),
         ));
     }
     for (case, refused) in guard_probes(challenge) {
         out.push(format!(
             "guard settlement {case} {}",
             if refused { "refused" } else { "accepted" }
+        ));
+    }
+    let restate_epoch = EpochId(1 + draw(challenge, "guard.restate", 0) % (50 * HALVING_EPOCHS));
+    let restate_cap = Amount::from_bits(issuance_cap(restate_epoch).min(u64::MAX as u128) as u64);
+    for (network, name) in NETWORKS {
+        let ok_exact = check_restated_issuance(network, restate_epoch, restate_cap).is_err();
+        let over_cap = check_restated_issuance(
+            network,
+            restate_epoch,
+            restate_cap.saturating_add(Amount::from_bits(1)),
+        )
+        .is_err();
+        out.push(format!(
+            "guard restated {name} epoch={} exact_cap {}",
+            restate_epoch.0,
+            if ok_exact { "refused" } else { "accepted" }
+        ));
+        out.push(format!(
+            "guard restated {name} epoch={} cap_plus_one_bit {}",
+            restate_epoch.0,
+            if over_cap { "refused" } else { "accepted" }
         ));
     }
     out.extend(rule_table_lines());
@@ -549,16 +626,18 @@ pub fn check_successor_report(
         }
     }
     if !restarts {
-        check_new_entries(own, &their_facts, name, first_seen_epoch)?;
+        check_new_entries(own, &their_facts, network, name, first_seen_epoch)?;
     }
     Ok(())
 }
 
-/// Entries a release adds after the running node's on its own network: never genesis, and a
-/// fixed one only from a day after the node first saw the release.
+/// Entries a release adds after the running node's on its own network: never genesis, a fixed
+/// one only from a day after the node first saw the release, and on public networks a signalled
+/// one only with at least [`MIN_NOTICE_EPOCHS`] notice (`CONS-14`).
 fn check_new_entries(
     own: &[String],
     their_facts: &BTreeMap<String, &String>,
+    network: NetworkProfile,
     name: &str,
     first_seen_epoch: u64,
 ) -> Result<(), ConstitutionViolation> {
@@ -581,7 +660,36 @@ fn check_new_entries(
             reason,
         };
         match value(index, "activation.kind").as_deref() {
-            Some("signalled") => {}
+            Some("signalled") => {
+                if let Some(bit_str) = value(index, "activation.bit") {
+                    let bit: u8 = bit_str
+                        .parse()
+                        .map_err(|_| bad("a signalled entry with an invalid signal bit"))?;
+                    if u32::from(bit) >= xcr_consensus::SIGNAL_VERSION_SHIFT {
+                        return Err(bad("a signalled entry with signal bit >= 24"));
+                    }
+                }
+                if network != NetworkProfile::LocalDevnet {
+                    let start: u64 = value(index, "activation.start_epoch")
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| bad("a signalled entry without a start_epoch"))?;
+                    let window: u64 = value(index, "activation.window_epochs")
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| bad("a signalled entry without window_epochs"))?;
+                    let grace: u64 = value(index, "activation.grace_epochs")
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| bad("a signalled entry without grace_epochs"))?;
+                    if window == 0
+                        || window.saturating_add(grace) < MIN_NOTICE_EPOCHS
+                        || start.saturating_add(window).saturating_add(grace)
+                            < first_seen_epoch.saturating_add(MIN_NOTICE_EPOCHS)
+                    {
+                        return Err(bad(
+                            "a signalled entry on a public network with less than MIN_NOTICE_EPOCHS notice",
+                        ));
+                    }
+                }
+            }
             Some("fixed") => {
                 let epoch: u64 = value(index, "activation.epoch")
                     .and_then(|v| v.parse().ok())
@@ -794,5 +902,65 @@ mod tests {
             .unwrap();
         more[first] = format!("{}0", more[first]);
         assert!(check_successor_report(&own, &more, NetworkProfile::TestnetBeta, 0).is_err());
+    }
+
+    #[test]
+    fn signalled_entries_on_public_networks_enforce_min_notice_and_restated_guard() {
+        let own = money_report(&challenge(11));
+        let add_signalled = |bit: u8, start: u64, window: u64, grace: u64| -> Vec<String> {
+            let mut t: Vec<String> = own
+                .iter()
+                .map(|l| {
+                    if l == "rules mainnet entries=1" {
+                        "rules mainnet entries=2".to_owned()
+                    } else {
+                        l.clone()
+                    }
+                })
+                .collect();
+            t.push("rule mainnet 1 activation.kind=signalled".to_owned());
+            t.push(format!("rule mainnet 1 activation.bit={bit}"));
+            t.push(format!("rule mainnet 1 activation.start_epoch={start}"));
+            t.push(format!("rule mainnet 1 activation.window_epochs={window}"));
+            t.push(format!("rule mainnet 1 activation.grace_epochs={grace}"));
+            t
+        };
+
+        // Short notice (< MIN_NOTICE_EPOCHS) on Mainnet is rejected (`CONS-14`).
+        let too_fast = add_signalled(0, 100, 500, MIN_NOTICE_EPOCHS - 501);
+        assert!(matches!(
+            check_successor_report(&own, &too_fast, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // Reserved signal bit >= 24 is rejected.
+        let bad_bit = add_signalled(24, 100, MIN_NOTICE_EPOCHS, MIN_NOTICE_EPOCHS);
+        assert!(matches!(
+            check_successor_report(&own, &bad_bit, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // Adequate notice (>= MIN_NOTICE_EPOCHS) and valid bit (< 24) is accepted.
+        let compliant = add_signalled(2, 100, MIN_NOTICE_EPOCHS / 2, MIN_NOTICE_EPOCHS / 2);
+        assert_eq!(
+            check_successor_report(&own, &compliant, NetworkProfile::Mainnet, 100),
+            Ok(())
+        );
+
+        // Tampering with any `guard restated` probe line is caught.
+        let broken_restated: Vec<String> = own
+            .iter()
+            .map(|l| {
+                if l.starts_with("guard restated mainnet ") && l.contains("cap_plus_one_bit") {
+                    l.replace("refused", "accepted")
+                } else {
+                    l.clone()
+                }
+            })
+            .collect();
+        assert!(matches!(
+            check_successor_report(&own, &broken_restated, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::Differs { .. })
+        ));
     }
 }

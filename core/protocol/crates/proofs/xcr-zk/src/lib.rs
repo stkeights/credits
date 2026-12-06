@@ -148,7 +148,7 @@ impl EncryptedIso20022Receipt {
             "XCR.ISO20022.MAC.V1",
             &[view_key, &self.nonce, &self.ciphertext],
         );
-        if expected_tag != self.auth_tag {
+        if !xcr_crypto::ct_eq_slice(expected_tag.as_bytes(), self.auth_tag.as_bytes()) {
             return None;
         }
         let plain = xor_keystream(&self.ciphertext, view_key, &self.nonce);
@@ -160,11 +160,12 @@ fn xor_keystream(input: &[u8], key: &[u8; 32], nonce: &[u8; 16]) -> Vec<u8> {
     let mut out = vec![0u8; input.len()];
     for (block_idx, chunk) in input.chunks(32).enumerate() {
         let ctr = (block_idx as u64).to_le_bytes();
-        let stream = domain_hash("XCR.ISO20022.ENC.V1", &[key, nonce, &ctr]).0;
+        let mut stream = domain_hash("XCR.ISO20022.ENC.V1", &[key, nonce, &ctr]).0;
         let base = block_idx * 32;
         for (i, &b) in chunk.iter().enumerate() {
             out[base + i] = b ^ stream[i];
         }
+        xcr_crypto::zeroize_bytes(&mut stream);
     }
     out
 }

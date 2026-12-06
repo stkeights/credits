@@ -86,15 +86,18 @@ pub mod verifier;
 mod release_probe;
 pub use release_probe::release_probe;
 
-pub use air::{Air, Boundary};
+pub use air::{Air, BoundaryConstraint};
 pub use clean_origin::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, compute_exclusion_nullifier,
     prove_clean_origin, verify_clean_origin,
 };
 pub use field::{FieldElement, Fp, Fp3};
 pub use pq_reserves::{
-    PqCustomerReserveEntry, PqSolvencyProof, PqSolvencyStatement, build_pq_customer_tree,
-    customer_leaf_commitment, prove_pq_solvency, solvency_liability_commitment, verify_pq_solvency,
+    PQ_SOLVENCY_STATEMENT_BYTES, PqCustomerReserveEntry, PqCustomerSumSibling, PqCustomerTree,
+    PqSolvencyProof, PqSolvencyStatement, build_pq_customer_tree, customer_leaf_commitment,
+    merge_customer_nodes, merge_customer_sum_nodes, prove_pq_solvency,
+    prove_pq_solvency_with_os_rng, rpo_merge_sum, solvency_liability_commitment,
+    verify_pq_solvency,
 };
 pub use proof::StarkProof;
 pub use prover::prove;
@@ -202,7 +205,7 @@ pub(crate) struct Layout {
     /// LDE-domain generator.
     pub w: Fp,
     pub periodic: Vec<Vec<Fp>>,
-    pub boundaries: Vec<Boundary>,
+    pub boundaries: Vec<BoundaryConstraint>,
     pub num_constraints: usize,
 }
 
@@ -227,9 +230,9 @@ impl Layout {
         if !p.fri_arity.is_power_of_two() || !(2..=16).contains(&p.fri_arity) {
             return Err(StarkError::InvalidParams("FRI arity must be 2, 4, 8 or 16"));
         }
-        if !p.remainder_degree.is_power_of_two() {
+        if !p.remainder_degree.is_power_of_two() || p.remainder_degree < p.fri_arity {
             return Err(StarkError::InvalidParams(
-                "remainder degree must be a power of two",
+                "remainder degree must be a power of two >= fri_arity",
             ));
         }
         let rows = air.trace_rows();
@@ -273,9 +276,14 @@ impl Layout {
         let chunk_size = n - zk;
         let chunks = comp_bound.div_ceil(chunk_size).max(2);
         let mut bound = n / 2;
+        let mut size = lde / 2;
         let mut fri_layers = 0;
         while bound > p.remainder_degree {
-            bound = (bound / p.fri_arity).max(1);
+            if bound < p.fri_arity || size < p.fri_arity {
+                return Err(StarkError::InvalidParams("FRI fold exceeds domain size"));
+            }
+            bound /= p.fri_arity;
+            size /= p.fri_arity;
             fri_layers += 1;
         }
         Ok(Self {
@@ -371,3 +379,8 @@ impl Layout {
         h
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(deprecated)]
+pub use air::Boundary;
+// xcr-rename: keep-end

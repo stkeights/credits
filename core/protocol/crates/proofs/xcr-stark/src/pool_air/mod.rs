@@ -62,7 +62,7 @@
 //! The permutation schedule per input is `H(ask)`, `H(nk)`, owner, commitment, 32 path steps
 //! and the nullifier. Each output is one commitment.
 
-pub(super) use crate::air::{Air, Boundary};
+pub(super) use crate::air::{Air, BoundaryConstraint};
 pub(super) use crate::field::{FieldElement, Fp};
 pub(super) use crate::pool::{
     CM_DOMAIN, MAX_NOTE_ERA, MAX_NOTE_VALUE, NKC_DOMAIN, Note, OWNER_DOMAIN, TREE_DEPTH,

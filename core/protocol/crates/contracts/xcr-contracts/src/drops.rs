@@ -35,7 +35,7 @@
 //!
 //! Funds `N` (`1..=100`) equal shares. The secret in the link derives a claim keypair; the drop
 //! commits to its public key, and each claim is that key's signature over (drop, claimant, chain),
-//! so a claim seen in transit cannot be redirected. One claim per Pocket, none after expiry; after
+//! so a claim seen in transit cannot be redirected. One claim per Account, none after expiry; after
 //! expiry only the creator's signed reclaim takes back the unclaimed shares.
 use xcr_crypto::{Keypair, PublicKey, Signature, chain_domain_hash, domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
@@ -60,7 +60,7 @@ pub fn decode_drop_uri(uri: &str) -> Option<(Hash32, [u8; 32])> {
 
 /// Seed of the key a drop's link holds: the drop secret derives a full account-scheme keypair,
 /// and a claim is a signature by that key, never the secret itself. A claim seen on the wire can
-/// therefore not be copied and redirected to another Pocket.
+/// therefore not be copied and redirected to another Account.
 fn drop_claim_seed(drop_secret: &[u8; 32]) -> [u8; 32] {
     domain_hash("XCR.DROP.CLAIM_KEY.V1", &[drop_secret]).0
 }
@@ -115,7 +115,7 @@ pub fn sign_drop_create(
     if each_amount.is_zero() || !(1..=100).contains(&max_claims) {
         return Err("each_amount must be > 0 and max_claims in 1..=100");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let creator = kp.address();
     let root = drop_claim_key_root_of_secret(&drop_secret);
     let drop_id = drop_create_digest(
@@ -127,9 +127,16 @@ pub fn sign_drop_create(
         expiry_unix,
         fee,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, drop_id.as_bytes());
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, drop_id.as_bytes());
     let uri = encode_drop_uri(&drop_id, &drop_secret);
-    Ok((creator, kp.public_key(), drop_id, root, uri, sig65))
+    Ok((
+        creator,
+        kp.public_key(),
+        drop_id,
+        root,
+        uri,
+        signature_bytes,
+    ))
 }
 
 /// What the drop's claim key signs to pay one share to `claimant` on this chain.
@@ -142,7 +149,7 @@ pub fn drop_claim_digest(chain: &ChainDomain, drop_id: &Hash32, claimant: &Addre
 }
 
 /// A signed claim of one share of a drop: the claim key the link's secret derives and the
-/// claimant's own Pocket key both sign [`drop_claim_digest`].
+/// claimant's own Account key both sign [`drop_claim_digest`].
 pub struct SignedDropClaim {
     pub claimant: Address,
     pub claimant_pubkey: PublicKey,
@@ -152,15 +159,15 @@ pub struct SignedDropClaim {
 }
 
 /// Signs a claim of one share of `drop_id` for the wallet of `master_seed`: the link's claim
-/// key signs it (so the share can only go to this Pocket) and so does the claimant (so a
-/// Pocket the claim opens is opened by its owner).
+/// key signs it (so the share can only go to this Account) and so does the claimant (so a
+/// Account the claim opens is opened by its owner).
 pub fn sign_drop_claim(
     chain: &ChainDomain,
     drop_secret: &[u8; 32],
     drop_id: &Hash32,
     master_seed: &[u8; 32],
 ) -> SignedDropClaim {
-    let mut owner = crate::keys::pocket_keypair(master_seed);
+    let mut owner = crate::keys::account_keypair(master_seed);
     let claimant = owner.address();
     let digest = drop_claim_digest(chain, drop_id, &claimant);
     let mut kp = drop_claim_keypair(drop_secret);
@@ -190,7 +197,33 @@ pub fn verify_drop_claim(
     drop_claim_key_root(claim_pubkey) == *claim_key_root
         && Signature::from_bytes(claim_sig)
             .is_some_and(|s| claim_pubkey.verify(digest.as_bytes(), &s))
-        && crate::keys::verify_pocket_sig(claimant_pubkey, claimant, &digest, claimant_sig)
+        && crate::keys::verify_address_sig(claimant_pubkey, claimant, &digest, claimant_sig)
+}
+
+/// Ledger-aware drop claim verification supporting rotated account keys (`STATE-13`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_drop_claim_in(
+    keys: &dyn crate::key_rotation::AccountKeys,
+    chain: &ChainDomain,
+    claim_key_root: &Hash32,
+    drop_id: &Hash32,
+    claimant: &Address,
+    claimant_pubkey: &PublicKey,
+    claimant_sig: &[u8],
+    claim_pubkey: &PublicKey,
+    claim_sig: &[u8],
+) -> bool {
+    let digest = drop_claim_digest(chain, drop_id, claimant);
+    drop_claim_key_root(claim_pubkey) == *claim_key_root
+        && Signature::from_bytes(claim_sig)
+            .is_some_and(|s| claim_pubkey.verify(digest.as_bytes(), &s))
+        && crate::keys::verify_address_sig_in(
+            keys,
+            claimant_pubkey,
+            claimant,
+            &digest,
+            claimant_sig,
+        )
 }
 
 /// What a drop's creator signs to take back the unclaimed shares after expiry.
@@ -208,7 +241,7 @@ pub fn sign_drop_reclaim(
     master_seed: &[u8; 32],
     drop_id: &Hash32,
 ) -> (Address, PublicKey, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let creator = kp.address();
     let digest = drop_reclaim_digest(chain, drop_id, &creator);
     let sig = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());

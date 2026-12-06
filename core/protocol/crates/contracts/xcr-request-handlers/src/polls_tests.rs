@@ -38,11 +38,11 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::deposit_filter::sign_deposit_filter;
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::polls::{sign_poll_create, sign_poll_delegate, sign_poll_vote};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::polls::POLLS_NOT_ON_THIS_NETWORK;
 use crate::{Change, Ctx, Outcome};
@@ -51,25 +51,25 @@ const NOW: u64 = 1_800_000_000;
 const ALICE: [u8; 32] = [1; 32];
 const BOB: [u8; 32] = [2; 32];
 
-fn ctx(supply_floor_bps: u16, polls_enabled: bool) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16, polls_enabled: bool) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         polls_enabled,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
 /// Alice holds 50 XCR and Bob 20.
-fn with_pockets() -> LedgerState {
+fn with_accounts() -> LedgerState {
     let mut state = LedgerState::new();
     for (seed, credits) in [(ALICE, 50), (BOB, 20)] {
-        let kp = pocket_keypair(&seed);
+        let kp = account_keypair(&seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(credits).unwrap(),
                     Amount::from_credits(credits).unwrap(),
                 ),
@@ -82,7 +82,7 @@ fn with_pockets() -> LedgerState {
 
 fn poll_request(kind: u8, seed: &[u8; 32], target_id: Hash32, choice: u8) -> NodeRpcRequest {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let (actor, actor_pubkey, tx_id, sig65, title) = match kind {
+    let (actor, actor_pubkey, tx_id, signature_bytes, title) = match kind {
         0 => {
             let (a, pk, id, sig) = sign_poll_create(
                 &chain,
@@ -127,7 +127,7 @@ fn poll_request(kind: u8, seed: &[u8; 32], target_id: Hash32, choice: u8) -> Nod
         deadline_unix: if kind == 0 { NOW + 3_600 } else { 0 },
         choice,
         salt,
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -159,7 +159,7 @@ fn tally(state: &LedgerState, ctx: &Ctx) -> (u64, u64) {
 #[test]
 fn polls_are_refused_where_the_rules_have_none() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_pockets();
+    let state = with_accounts();
     let req = poll_request(0, &ALICE, Hash32::ZERO, 0);
     let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {
         accepted, message, ..
@@ -179,7 +179,7 @@ fn poll_fee_delegation_and_votes() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     for floor in [0, 5_000] {
         let ctx = ctx(floor, true);
-        let mut state = with_pockets();
+        let mut state = with_accounts();
         let create = poll_request(0, &ALICE, Hash32::ZERO, 0);
         let change = write(crate::execute(&chain, &create, &state, &ctx));
         assert_eq!(change.fees, vec![crate::charge_split(floor, ctx.min_fee)]);
@@ -187,10 +187,10 @@ fn poll_fee_delegation_and_votes() {
         let NodeRpcRequest::PollAction { tx_id: poll_id, .. } = create else {
             unreachable!()
         };
-        let alice = pocket_keypair(&ALICE).address();
-        let bob = pocket_keypair(&BOB).address();
-        let alice_bal = state.pockets[&alice].state.balance.bits();
-        let bob_bal = state.pockets[&bob].state.balance.bits();
+        let alice = account_keypair(&ALICE).address();
+        let bob = account_keypair(&BOB).address();
+        let alice_bal = state.accounts[&alice].state.balance.bits();
+        let bob_bal = state.accounts[&bob].state.balance.bits();
 
         let delegate = poll_request(1, &ALICE, Hash32::from_bytes(*bob.as_bytes()), 0);
         let change = write(crate::execute(&chain, &delegate, &state, &ctx));
@@ -226,9 +226,9 @@ fn poll_fee_delegation_and_votes() {
 fn deposit_filter_is_free_and_reported() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0, true);
-    let mut state = with_pockets();
+    let mut state = with_accounts();
     let min_deposit = Amount::from_credits(1).unwrap();
-    let (owner, owner_pubkey, tx_id, sig65) =
+    let (owner, owner_pubkey, tx_id, signature_bytes) =
         sign_deposit_filter(&chain, &ALICE, min_deposit, false, &[], [8; 16]).unwrap();
     let req = NodeRpcRequest::SetDepositFilter {
         tx_id,
@@ -238,7 +238,7 @@ fn deposit_filter_is_free_and_reported() {
         strict_allowlist_only: false,
         allowlist: Vec::new(),
         salt: [8; 16],
-        sig65,
+        signature_bytes,
     };
     let change = write(crate::execute(&chain, &req, &state, &ctx));
     assert!(change.fees.is_empty());

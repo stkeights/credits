@@ -207,6 +207,12 @@ impl SealEngine {
         self.locked
     }
 
+    /// The latest polka-certified valid seal this validator may re-propose (`CONS-05`).
+    #[inline]
+    pub const fn valid(&self) -> Option<(u32, Hash32)> {
+        self.valid
+    }
+
     /// The decision, once reached.
     #[inline]
     pub const fn decided(&self) -> Option<&SealCertificate> {
@@ -228,6 +234,7 @@ impl SealEngine {
         SealSafetyState {
             epoch: self.committee.epoch,
             locked: self.locked,
+            valid: self.valid,
             signed: self.signed.clone(),
         }
     }
@@ -310,6 +317,7 @@ impl SealEngine {
         }
         self.started = true;
         self.locked = state.locked;
+        self.valid = state.valid.or(state.locked);
         self.signed = state.signed.clone();
         let round = self.signed.keys().map(|(r, _)| *r).max().unwrap_or(0);
         let mut actions = Vec::new();
@@ -342,8 +350,8 @@ impl SealEngine {
                 if self.proposer(round) == self.me.expect("validator") {
                     actions.push(SealAction::Propose {
                         round,
-                        valid_round: None,
-                        seal_id: None,
+                        valid_round: self.valid.map(|(r, _)| r),
+                        seal_id: self.valid.map(|(_, id)| id),
                     });
                 }
                 self.schedule(round, SealStep::Propose, &mut actions);

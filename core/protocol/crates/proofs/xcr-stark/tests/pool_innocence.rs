@@ -40,11 +40,11 @@ use xcr_stark::Fp;
 use xcr_stark::clean_origin::clean_leaf;
 use xcr_stark::pool::{NoteTree, SpendingKey, create_note, digest_bytes};
 use xcr_stark::pool_air::SpendInput;
-use xcr_stark::pool_innocence::CleanSet;
 use xcr_stark::pool_innocence::{
-    CleanLeaf, InnocenceError, PoolInnocence, prove_pool_innocence, verify_pool_innocence,
+    CarryError, CleanLeaf, CleanSet, InnocenceError, PoolInnocence, prove_pool_innocence,
+    verify_pool_innocence,
 };
-use xcr_stark::pool_tx::{PoolTx, build_pool_tx};
+use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx, build_pool_tx_in_era};
 use xcr_types::{ChainDomain, Hash32};
 
 const CHAIN: ChainDomain = ChainDomain::new("xcr-stark-poi-test", Hash32([0x6b; 32]));
@@ -171,4 +171,162 @@ fn a_payment_that_spends_no_note_has_no_proof_of_innocence() {
     let mut padded = bytes.clone();
     padded.push(0);
     assert!(PoolInnocence::from_bytes(&padded).is_none());
+}
+
+#[test]
+fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_forward() {
+    use xcr_crypto::{Keypair, SignatureScheme};
+    use xcr_stark::clean_origin::{CleanOriginWitness, prove_clean_origin};
+    use xcr_stark::pool::{MAX_NOTE_ERA, global_position};
+
+    let alice = SpendingKey::from_seed(&[0xc1; 32]);
+    let bob = SpendingKey::from_seed(&[0xc2; 32]);
+    let mut pool_tree = NoteTree::new();
+
+    // Alice holds a tiny 1-bit clean shielded note in the pool and in the published CleanSet:
+    let (clean_note, clean_enc) = create_note(&alice.address(), 1, b"", &[0xc3; 32]).unwrap();
+    let pos = pool_tree.append(clean_enc.cm);
+    let mut clean = CleanSet::from_notes(&[(clean_enc.cm, pos)]);
+    let leaf = clean.leaf(&clean_enc.cm, pos).unwrap();
+
+    let input = SpendInput {
+        note: clean_note.clone(),
+        position: pos,
+        path: pool_tree.path(pos).unwrap(),
+        ask: alice.ask,
+        nk: alice.nk,
+    };
+
+    // Attacker mixes the 1-bit clean note with a 1,000,000-bit unscreened public Deposit:
+    let mut dep_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xc4; 32]);
+    let deposit = Deposit {
+        from: dep_kp.address(),
+        amount: 1_000_000,
+        public_key: dep_kp.public_key(),
+        signature: Vec::new(),
+    };
+    let out = create_note(&bob.address(), 999_991, b"launder", &[0xc5; 32]).unwrap();
+    let out_cm = out.1.cm;
+    let mut mixed_tx = build_pool_tx(
+        &CHAIN,
+        pool_tree.root(),
+        std::slice::from_ref(&input),
+        &[out],
+        10,
+        Some(deposit),
+        None,
+        [0xc6; 32],
+    )
+    .unwrap();
+    let sig = dep_kp
+        .sign_publishing_key_bundle(mixed_tx.tx_id(&CHAIN).as_bytes())
+        .unwrap();
+    mixed_tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
+    assert_eq!(mixed_tx.verify_proof(&CHAIN), Ok(()));
+
+    // 1. Honest prover refuses to build a PoolInnocence for a mixed deposit transaction:
+    assert!(
+        prove_pool_innocence(
+            &CHAIN,
+            &mixed_tx,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&leaf),
+            clean.root(),
+            [0xc7; 32],
+        )
+        .is_err()
+    );
+
+    // 2. Even if an attacker manually proves CleanOriginProof for the 1-bit spent note bound to
+    //    `mixed_tx.tx_id`, BOTH `verify_pool_innocence` and `CleanSet::carry_forward` MUST reject!
+    let manual_witness = CleanOriginWitness::from_note(
+        &clean_note,
+        alice.ask,
+        alice.nk,
+        pos,
+        leaf.position,
+        leaf.siblings.clone(),
+    );
+    let crafted_poi = PoolInnocence {
+        proofs: vec![
+            prove_clean_origin(
+                clean.root(),
+                &manual_witness,
+                mixed_tx.tx_id(&CHAIN).0,
+                [0xc8; 32],
+            )
+            .unwrap(),
+        ],
+    };
+    assert_eq!(
+        verify_pool_innocence(&CHAIN, &mixed_tx, &crafted_poi, clean.roots()),
+        Err(InnocenceError::UnscreenedPublicDeposit)
+    );
+    let pool_with_mixed = vec![clean_enc.cm, out_cm];
+    assert_eq!(
+        clean.carry_forward(&CHAIN, &mixed_tx, &crafted_poi, &pool_with_mixed),
+        Err(CarryError::Innocence(
+            InnocenceError::UnscreenedPublicDeposit
+        ))
+    );
+    assert!(!clean.contains(&out_cm, 1));
+
+    // 3. Multi-era `carry_forward` binds `tx.era` instead of hardcoding era 0, and `add_notes_global`
+    //    preserves full u64 positions without `as u32` truncation:
+    let mut era1_set = CleanSet::new();
+    era1_set.add_notes_in_era(1, &[(clean_enc.cm, pos)]);
+    let era1_leaf = era1_set.leaf_in_era(&clean_enc.cm, 1, pos).unwrap();
+    let (era1_note, era1_enc) = create_note(&alice.address(), 500, b"", &[0xc9; 32]).unwrap();
+    let mut era1_tree = NoteTree::new();
+    let era1_pos = era1_tree.append(era1_enc.cm);
+    let mut era1_clean = CleanSet::new();
+    era1_clean.add_notes_in_era(1, &[(era1_enc.cm, era1_pos)]);
+    let era1_clean_leaf = era1_clean.leaf_in_era(&era1_enc.cm, 1, era1_pos).unwrap();
+    let _ = era1_leaf;
+    let era1_in = SpendInput {
+        note: era1_note,
+        position: era1_pos,
+        path: era1_tree.path(era1_pos).unwrap(),
+        ask: alice.ask,
+        nk: alice.nk,
+    };
+    let era1_out = create_note(&bob.address(), 490, b"", &[0xca; 32]).unwrap();
+    let era1_out_cm = era1_out.1.cm;
+    let era1_tx = build_pool_tx_in_era(
+        &CHAIN,
+        1,
+        era1_tree.root(),
+        std::slice::from_ref(&era1_in),
+        &[era1_out],
+        10,
+        None,
+        None,
+        [0xcb; 32],
+    )
+    .unwrap();
+    let era1_poi = prove_pool_innocence(
+        &CHAIN,
+        &era1_tx,
+        std::slice::from_ref(&era1_in),
+        &[era1_clean_leaf],
+        era1_clean.root(),
+        [0xcc; 32],
+    )
+    .unwrap();
+    let era1_pool = vec![era1_enc.cm, era1_out_cm];
+    assert_eq!(
+        era1_clean.carry_forward(&CHAIN, &era1_tx, &era1_poi, &era1_pool),
+        Ok(1)
+    );
+    assert!(era1_clean.contains_in_era(&era1_out_cm, 1, 1));
+    assert!(!era1_clean.contains_in_era(&era1_out_cm, 0, 1));
+
+    let hi_pos = global_position(2, 7);
+    assert_eq!(era1_clean.add_notes_global(&[(era1_out_cm, hi_pos)]), Ok(1));
+    assert!(era1_clean.contains_in_era(&era1_out_cm, 2, 7));
+    assert!(!era1_clean.contains_in_era(&era1_out_cm, 0, 7));
+    assert_eq!(
+        era1_clean.add_notes_global(&[(era1_out_cm, global_position(MAX_NOTE_ERA + 1, 0))]),
+        Err(CarryError::PositionOutOfRange)
+    );
 }

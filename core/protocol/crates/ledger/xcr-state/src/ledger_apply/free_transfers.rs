@@ -37,11 +37,42 @@
 use xcr_types::Address;
 
 use crate::ledger_state::LedgerState;
+use crate::state_leaves::free_transfer_slot_leaf_hash;
 
 impl LedgerState {
-    pub(super) fn apply_free_slot(&mut self, free_slot: Option<(Address, u64, u8)>) {
+    pub(super) fn apply_free_slot(
+        &mut self,
+        free_slot: Option<(Address, u64, u8)>,
+        update_acc: bool,
+    ) {
         if let Some((snd, day, used)) = free_slot {
-            self.free_transfers_used_today.insert((snd, day), used);
+            let old_used = self.free_transfers_used_today.insert((snd, day), used);
+            if update_acc && old_used != Some(used) {
+                let old_h = old_used
+                    .filter(|&u| u > 0)
+                    .map(|u| free_transfer_slot_leaf_hash(&snd, day, u));
+                let new_h = (used > 0).then(|| free_transfer_slot_leaf_hash(&snd, day, used));
+                self.state_tree.replace(old_h.as_ref(), new_h);
+            }
         }
+    }
+
+    /// Prunes free-transfer counters from days strictly before `min_day`, keeping `state_tree`
+    /// synchronized (`STATE-01`).
+    pub fn prune_free_transfers_before_day(&mut self, min_day: u64) -> usize {
+        let stale: Vec<((Address, u64), u8)> = self
+            .free_transfers_used_today
+            .iter()
+            .filter(|&(&(_, day), _)| day < min_day)
+            .map(|(&k, &u)| (k, u))
+            .collect();
+        for ((snd, day), used) in &stale {
+            self.free_transfers_used_today.remove(&(*snd, *day));
+            if *used > 0 {
+                let old_h = free_transfer_slot_leaf_hash(snd, *day, *used);
+                self.state_tree.replace(Some(&old_h), None);
+            }
+        }
+        stale.len()
     }
 }

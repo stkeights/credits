@@ -1472,3 +1472,107 @@ fn a_state_root_is_attested_only_by_more_than_a_third_of_the_weight() {
     assert!(!certificate.attests_state_root(&committee, &Hash32::ZERO));
     assert!(!certificate.attests_state_root(&committee, &seal("never named")));
 }
+
+/// CONS-05: Full-committee restart after locking on `(0, first)` preserves `valid` on disk
+/// (both V2 and legacy V1 `seal_safety.bin` bytes) so Round 1 re-proposes `first` with
+/// `valid_round = Some(0)` and recovers liveness immediately instead of deadlocking!
+#[test]
+fn locked_committee_recovers_liveness_after_restart_via_persisted_valid() {
+    let mut sim = Sim::new(&[1, 1, 1, 1], &[]);
+    let p0 = sim.proposer(0);
+    let first = seal(&format!("seal-{p0}-0"));
+    sim.start_all();
+    for _ in 0..10_000 {
+        if (0..4).all(|i| sim.engines[i].as_ref().expect("engine").locked().is_some()) {
+            break;
+        }
+        sim.step();
+    }
+    for eng in sim.engines.iter().take(4) {
+        assert_eq!(eng.as_ref().unwrap().locked(), Some((0, first)));
+        assert_eq!(eng.as_ref().unwrap().valid(), Some((0, first)));
+    }
+
+    // Legacy V1 `seal_safety.bin` layout (`flag = 1`, no `valid` bytes) decodes with `valid = locked`:
+    let mut legacy_v1 = Vec::new();
+    legacy_v1.extend_from_slice(&EPOCH.0.to_le_bytes());
+    legacy_v1.push(1u8);
+    legacy_v1.extend_from_slice(&0u32.to_le_bytes());
+    legacy_v1.extend_from_slice(first.as_bytes());
+    legacy_v1.extend_from_slice(&0u32.to_le_bytes());
+    let decoded_legacy = SealSafetyState::decode(&legacy_v1).expect("legacy v1 decodes");
+    assert_eq!(decoded_legacy.locked, Some((0, first)));
+    assert_eq!(decoded_legacy.valid, Some((0, first)));
+
+    // Crash and restart ALL 4 validators from their persisted `SealSafetyState` before decision:
+    let mut restarted: Vec<SealEngine> = (0..4)
+        .map(|i| {
+            let saved = sim.engines[i].as_ref().unwrap().safety_state().encode();
+            let state = SealSafetyState::decode(&saved).expect("v2 safety state decodes");
+            assert_eq!(state.valid, Some((0, first)));
+            let mut eng = SealEngine::new(
+                CHAIN,
+                sim.committee.clone(),
+                &seal("proposer-seed"),
+                Some(sim.addr(i)),
+                SealTimeouts::default(),
+            )
+            .expect("engine");
+            let _ = eng.resume(&state);
+            eng
+        })
+        .collect();
+
+    // Advance all 4 restarted validators past Round 0 Precommit timeout into Round 1:
+    let mut r1_propose_action = None;
+    for (i, eng) in restarted.iter_mut().enumerate() {
+        let actions = eng.on_timeout(0, SealStep::Precommit);
+        assert_eq!(eng.round(), 1);
+        for act in actions {
+            if let SealAction::Propose {
+                round: 1,
+                valid_round,
+                seal_id,
+            } = act
+            {
+                r1_propose_action = Some((i, valid_round, seal_id));
+            }
+        }
+    }
+    let (p1, vr, sid) = r1_propose_action.expect("round 1 proposer emitted Propose");
+    assert_eq!(vr, Some(0));
+    assert_eq!(sid, Some(first));
+
+    // Proposer 1 signs and broadcasts the re-proposed `(round=1, valid_round=Some(0), first)`:
+    let r1_prop = sign_proposal(&mut sim.keys[p1], 1, Some(0), first);
+    let mut pending_votes = Vec::new();
+    for (i, eng) in restarted.iter_mut().enumerate() {
+        for act in eng.on_proposal(r1_prop.clone(), true) {
+            if let SealAction::Vote {
+                round,
+                kind,
+                seal_id,
+            } = act
+            {
+                pending_votes.push(sign_vote(&mut sim.keys[i], round, kind, seal_id));
+            }
+        }
+    }
+    while let Some(v) = pending_votes.pop() {
+        for (i, eng) in restarted.iter_mut().enumerate() {
+            for act in eng.on_vote(v.clone()) {
+                if let SealAction::Vote {
+                    round,
+                    kind,
+                    seal_id,
+                } = act
+                {
+                    pending_votes.push(sign_vote(&mut sim.keys[i], round, kind, seal_id));
+                }
+            }
+        }
+    }
+    for eng in &restarted {
+        assert_eq!(eng.decided().map(|c| c.seal_id), Some(first));
+    }
+}

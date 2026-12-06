@@ -168,7 +168,7 @@ fn an_idle_epoch_leaves_the_endurance_pool_whole() {
     pool.deposit(Amount::from_bits(10_000_000_000));
     for fees in [0u64, 1, 8_500, 123_456] {
         let before = pool.balance.bits();
-        let drip = pool.drip_for_epoch();
+        let drip = pool.release_for_epoch();
         assert!(!drip.is_zero());
         let settled = empty.settle_epoch_unburned(Amount::from_bits(fees), drip);
         assert!(settled.payouts.is_empty() && settled.minted_emission.is_zero());
@@ -677,39 +677,60 @@ fn referenced_upgrades_and_nonce_dedup() {
         Err(ShareError::DuplicateShare(dup_nonce_share.id))
     );
 
-    // `miner_b` references BOTH `weak_0` and `weak_1` as parents (`refs > 0` on both):
+    // `miner_b` references `weak_0` as parent (`refs > 0` on `weak_0`, `refs == 0` on `weak_1`):
     let b_child = ComputeShare::mine_cpu_share(
         EpochId(0),
         &seed,
         miner_b,
         None,
-        vec![weak_0.id, weak_1.id],
+        vec![weak_0.id],
         0,
         2,
         &cfg,
     );
-    dag.submit_share(b_child).unwrap();
+    dag.submit_share(b_child.clone()).unwrap();
 
-    // `miner_a` still upgrades both referenced weak shares to `strong_2` and `strong_3`!
+    // CONS-01: `miner_a` upgrading with `strong_2` evicts ONLY the childless leaf `weak_1`,
+    // preserving `weak_0` so `b_child` is never cascade-orphaned!
     assert_eq!(dag.upsert_best_cpu_share(strong_2.clone()), Ok(true));
-    assert_eq!(dag.upsert_best_cpu_share(strong_3.clone()), Ok(true));
     assert_eq!(
         dag.worker_weight(&miner_a),
-        strong_2.verified_weight + strong_3.verified_weight
+        weak_0.verified_weight + strong_2.verified_weight
     );
+    assert!(dag.shares().iter().any(|s| s.id == weak_0.id));
+    assert!(!dag.shares().iter().any(|s| s.id == weak_1.id));
 
-    // Late-arriving child referencing retired `weak_0.id` still passes `validate_parents`:
-    let late_child = ComputeShare::mine_cpu_share(
+    // Once `strong_2` is ALSO referenced by a child, all of `miner_a`'s slots have children, so
+    // `strong_3` is refused (`Ok(false)`) rather than evicting a parent share:
+    let b_child2 = ComputeShare::mine_cpu_share(
         EpochId(0),
         &seed,
         miner_b,
         None,
-        vec![weak_0.id],
+        vec![strong_2.id],
         500,
         2,
         &cfg,
     );
-    dag.submit_share(late_child).unwrap();
+    dag.submit_share(b_child2).unwrap();
+    assert_eq!(dag.upsert_best_cpu_share(strong_3.clone()), Ok(false));
+
+    // A share referencing evicted `weak_1.id` is rejected as `UnknownParent` so no unsealable
+    // orphan can enter `dag.shares()`:
+    let orphan_on_evicted = ComputeShare::mine_cpu_share(
+        EpochId(0),
+        &seed,
+        miner_b,
+        None,
+        vec![weak_1.id],
+        900,
+        2,
+        &cfg,
+    );
+    assert_eq!(
+        dag.submit_share(orphan_on_evicted),
+        Err(ShareError::UnknownParent(weak_1.id))
+    );
 }
 
 #[test]
@@ -800,4 +821,89 @@ fn q8_dynamic_difficulty_dead_man_decay_relative_z_and_zk_cap_invariants() {
         laptop_paid * 100 >= total_paid * 69,
         "CPU workers must retain >= ~70% share under 30% ZK cap (got {laptop_paid} / {total_paid})"
     );
+}
+
+#[test]
+fn duplicate_parents_sybil_zk_cap_and_reward_account_slot_bounds() {
+    let seed = domain_hash("TEST.CONS10.15", &[b"ep0"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let mut dag = EpochShareDag::new(EpochId(0), seed, 2, cfg).with_max_zk_share_bps(3_000);
+    let laptop = Address::from_bytes([0x11; 32]);
+    let miner_b = Address::from_bytes([0x12; 32]);
+
+    let root_sh = ComputeShare::mine_cpu_share(EpochId(0), &seed, laptop, None, vec![], 0, 2, &cfg);
+    dag.submit_share(root_sh.clone()).unwrap();
+
+    // CONS-15: Duplicate parent hash in `ComputeShare.parents` is rejected:
+    let dup_parent_sh = ComputeShare::mine_cpu_share(
+        EpochId(0),
+        &seed,
+        miner_b,
+        None,
+        vec![root_sh.id, root_sh.id],
+        0,
+        2,
+        &cfg,
+    );
+    assert_eq!(
+        dag.precheck_share_header(&dup_parent_sh),
+        Err(ShareError::DuplicateParent(root_sh.id))
+    );
+    assert_eq!(
+        dag.submit_share(dup_parent_sh),
+        Err(ShareError::DuplicateParent(root_sh.id))
+    );
+
+    // CONS-10: 200 Sybil ZK authors cannot bypass `max_zk_share_bps = 3_000` via `.max(1)` floor!
+    let state_root = Hash32::from_bytes([0xab; 32]);
+    for i in 0..200u16 {
+        let mut sybil = [0x80u8; 32];
+        sybil[0..2].copy_from_slice(&i.to_le_bytes());
+        let zk = ComputeShare::new_zk_prover_share(
+            EpochId(0),
+            &seed,
+            Address::from_bytes(sybil),
+            None,
+            vec![],
+            1,
+            state_root,
+        );
+        dag.submit_share(zk).unwrap();
+    }
+    let settlement = dag.settle_epoch(Amount::ZERO);
+    let laptop_paid = settlement
+        .payouts
+        .iter()
+        .find(|(a, _, _)| *a == laptop)
+        .unwrap()
+        .1
+        .bits();
+    let total_paid: u64 = settlement
+        .payouts
+        .iter()
+        .map(|(_, amt, _)| amt.bits())
+        .sum();
+    assert!(
+        laptop_paid * 100 >= total_paid * 69,
+        "200 Sybil ZK authors must not breach 30% ZK cap (laptop got {laptop_paid} / {total_paid})"
+    );
+
+    // CONS-10: Sybil `author` keys paying the same `reward` Account cannot exceed `MAX_CPU_SHARES_PER_WORKER`:
+    let shared_account = Address::from_bytes([0xee; 32]);
+    let mut reward_dag = EpochShareDag::new(EpochId(0), seed, 2, cfg);
+    for idx in 0..4u8 {
+        let sybil_author = Address::from_bytes([0x90 + idx; 32]);
+        let sh = ComputeShare::mine_cpu_share(
+            EpochId(0),
+            &seed,
+            sybil_author,
+            Some(shared_account),
+            vec![],
+            idx as u64 * 50,
+            2,
+            &cfg,
+        );
+        let accepted = reward_dag.upsert_best_cpu_share(sh).unwrap();
+        assert_eq!(accepted, (idx as usize) < MAX_CPU_SHARES_PER_WORKER);
+    }
 }

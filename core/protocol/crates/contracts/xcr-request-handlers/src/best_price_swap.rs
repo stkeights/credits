@@ -61,7 +61,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         min_out_units_or_bits,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -81,7 +81,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             salt,
         );
         if expected != *tx_id
-            || !verify_pool_sig_in(state, trader_pubkey, trader, tx_id, sig65)
+            || !verify_pool_sig_in(state, trader_pubkey, trader, tx_id, signature_bytes)
             || *fee < min_fee
             || *amount_in_bits_or_units == 0
             || !state.tokens.contains_key(asset_id)
@@ -89,7 +89,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             return reject(state, *tx_id, "invalid BestPriceSwap signature");
         }
         let ticker = state.tokens[asset_id].ticker.clone();
-        let Some(trader_xcr) = state.pockets.get(trader).map(|p| p.state.balance) else {
+        let Some(trader_xcr) = state.accounts.get(trader).map(|p| p.state.balance) else {
             return reject(state, *tx_id, "trader Pocket not found");
         };
         let trader_units = state
@@ -135,14 +135,14 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 let Some(new_xcr) = trader_xcr.checked_sub(tot_xcr_needed) else {
                     return reject(state, *tx_id, "insufficient XCR");
                 };
-                let fs = charge_split(ctx.supply_floor_bps, *fee);
+                let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 records.push(WalRecord::UpsertLiquidityPool {
                     tx_id: *tx_id,
                     pool: Some(pool),
                     lp_updates: Vec::new(),
                     order_updates: Vec::new(),
                     asset_updates: vec![(*trader, *asset_id, trader_units.saturating_add(amm_out))],
-                    pocket_updates: vec![(*trader, new_xcr)],
+                    account_updates: vec![(*trader, new_xcr)],
                     fee_burned: fs.burned,
                 });
                 Change::receipt(
@@ -157,6 +157,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 )
             } else if ob_units > 0 && ob_units >= *min_out_units_or_bits {
                 let mut p_map: BTreeMap<Address, Amount> = BTreeMap::new();
+                let mut stub_map = BTreeMap::new();
                 let Some(trader_after) = Amount::from_bits(ob_spent_bits)
                     .checked_add(*fee)
                     .and_then(|debit| trader_xcr.checked_sub(debit))
@@ -165,17 +166,17 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 };
                 p_map.insert(*trader, trader_after);
                 for (maker, credit_bits) in ob_maker_credits {
-                    // A credit to a missing Pocket would vanish, so the trade does not run.
-                    let Some(base) = p_map
-                        .get(&maker)
-                        .copied()
-                        .or_else(|| state.pockets.get(&maker).map(|p| p.state.balance))
-                    else {
-                        return reject(state, *tx_id, "a maker has no Pocket to be paid into");
-                    };
-                    p_map.insert(maker, base.saturating_add(Amount::from_bits(credit_bits)));
+                    if let Err(e) = crate::staged_ledger::credit_account_or_archived(
+                        state,
+                        &mut p_map,
+                        &mut stub_map,
+                        &maker,
+                        Amount::from_bits(credit_bits),
+                    ) {
+                        return reject(state, *tx_id, e);
+                    }
                 }
-                let fs = charge_split(ctx.supply_floor_bps, *fee);
+                let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 records.push(WalRecord::UpsertLiquidityPool {
                     tx_id: *tx_id,
                     pool: None,
@@ -186,9 +187,10 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         *asset_id,
                         trader_units.saturating_add(ob_units),
                     )],
-                    pocket_updates: p_map.into_iter().collect(),
+                    account_updates: p_map.into_iter().collect(),
                     fee_burned: fs.burned,
                 });
+                records.extend(crate::staged_ledger::archive_stub_record(stub_map));
                 Change::receipt(
                     records,
                     Some(fs),
@@ -216,7 +218,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 .get(asset_id)
                 .and_then(|p| pool_swap_out(p.reserve_asset, p.reserve_xcr.bits(), dx_units))
                 .unwrap_or(0);
-            let (ob_sold, ob_out_bits, ob_orders, ob_maker_assets) =
+            let (ob_sold, ob_out_bits, ob_orders, ob_maker_assets, ob_maker_refunds) =
                 quote_orderbook_sell(state, asset_id, dx_units);
             let ob_effective = if ob_sold == dx_units { ob_out_bits } else { 0 };
 
@@ -245,14 +247,14 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 else {
                     return reject(state, *tx_id, "XCR overflow");
                 };
-                let fs = charge_split(ctx.supply_floor_bps, *fee);
+                let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 records.push(WalRecord::UpsertLiquidityPool {
                     tx_id: *tx_id,
                     pool: Some(pool),
                     lp_updates: Vec::new(),
                     order_updates: Vec::new(),
                     asset_updates: vec![(*trader, *asset_id, trader_units - dx_units)],
-                    pocket_updates: vec![(*trader, new_xcr)],
+                    account_updates: vec![(*trader, new_xcr)],
                     fee_burned: fs.burned,
                 });
                 Change::receipt(
@@ -282,16 +284,34 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 else {
                     return reject(state, *tx_id, "insufficient XCR for fee");
                 };
-                let fs = charge_split(ctx.supply_floor_bps, *fee);
+                let mut p_map: BTreeMap<Address, Amount> = BTreeMap::new();
+                let mut stub_map = BTreeMap::new();
+                p_map.insert(*trader, new_xcr);
+                for (maker, refund_bits) in ob_maker_refunds {
+                    if refund_bits == 0 {
+                        continue;
+                    }
+                    if let Err(e) = crate::staged_ledger::credit_account_or_archived(
+                        state,
+                        &mut p_map,
+                        &mut stub_map,
+                        &maker,
+                        Amount::from_bits(refund_bits),
+                    ) {
+                        return reject(state, *tx_id, e);
+                    }
+                }
+                let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 records.push(WalRecord::UpsertLiquidityPool {
                     tx_id: *tx_id,
                     pool: None,
                     lp_updates: Vec::new(),
                     order_updates: ob_orders,
                     asset_updates: a_map.into_iter().map(|((o, a), u)| (o, a, u)).collect(),
-                    pocket_updates: vec![(*trader, new_xcr)],
+                    account_updates: p_map.into_iter().collect(),
                     fee_burned: fs.burned,
                 });
+                records.extend(crate::staged_ledger::archive_stub_record(stub_map));
                 Change::receipt(
                     records,
                     Some(fs),
@@ -313,8 +333,14 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 /// leaves them, and each maker's credit in bits.
 type OrderbookBuyQuote = (u64, u64, Vec<StoredOrder>, Vec<(Address, u64)>);
 /// What resting bids pay for units: units sold, coins paid, the bids as the fill leaves them,
-/// and each maker's units.
-type OrderbookSellQuote = (u64, u64, Vec<StoredOrder>, Vec<(Address, u64)>);
+/// each maker's units, and any storage-bond XCR refunded on closed bids.
+type OrderbookSellQuote = (
+    u64,
+    u64,
+    Vec<StoredOrder>,
+    Vec<(Address, u64)>,
+    Vec<(Address, u64)>,
+);
 
 fn quote_orderbook_buy(
     state: &LedgerState,
@@ -350,10 +376,13 @@ fn quote_orderbook_buy(
         };
         let mut ask = base_ask.clone();
         ask.remaining_units -= fill;
+        let mut credit_bits = cost;
         if ask.remaining_units == 0 {
             ask.closed = true;
+            credit_bits = credit_bits.saturating_add(ask.escrowed_xcr.bits());
+            ask.escrowed_xcr = Amount::ZERO;
         }
-        maker_credits.push((ask.maker, cost));
+        maker_credits.push((ask.maker, credit_bits));
         touched.push(ask);
         bought += fill;
         spent += cost;
@@ -380,6 +409,7 @@ fn quote_orderbook_sell(
     let mut out_bits = 0u64;
     let mut touched = Vec::new();
     let mut maker_assets = Vec::new();
+    let mut maker_refunds = Vec::new();
     for (price, _, oid) in bid_keys {
         if rem_units == 0 {
             break;
@@ -400,6 +430,10 @@ fn quote_orderbook_sell(
         bid.escrowed_xcr = new_esc;
         if bid.remaining_units == 0 {
             bid.closed = true;
+            if !bid.escrowed_xcr.is_zero() {
+                maker_refunds.push((bid.maker, bid.escrowed_xcr.bits()));
+                bid.escrowed_xcr = Amount::ZERO;
+            }
         }
         maker_assets.push((bid.maker, fill));
         touched.push(bid);
@@ -407,5 +441,5 @@ fn quote_orderbook_sell(
         sold += fill;
         out_bits += proceeds;
     }
-    (sold, out_bits, touched, maker_assets)
+    (sold, out_bits, touched, maker_assets, maker_refunds)
 }

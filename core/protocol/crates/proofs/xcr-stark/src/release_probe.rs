@@ -1021,11 +1021,23 @@ fn proofs() -> Result<String, String> {
         .is_err(),
         "stark.pq_reserves two balances that sum past 60 bits built a tree",
     )?;
-    let (root, total, entries) = build_pq_customer_tree(&[([Fp::ONE; 4], 4, [Fp::new(1); 3])])
-        .map_err(|e| format!("stark.pq_reserves one customer was refused: {e}"))?;
     yes(
-        total == 4 && entries[0].verify_against_root(&root),
-        "stark.pq_reserves the customer opening did not match its root",
+        build_pq_customer_tree(&[
+            ([Fp::ONE; 4], 1, [Fp::ZERO; 3]),
+            ([Fp::ONE; 4], 2, [Fp::new(1); 3]),
+        ])
+        .is_err(),
+        "stark.pq_reserves duplicate customer tags built a tree",
+    )?;
+    let (tree, entries) = build_pq_customer_tree(&[
+        ([Fp::ONE; 4], 4, [Fp::new(1); 3]),
+        ([Fp::new(2); 4], 6, [Fp::new(2); 3]),
+    ])
+    .map_err(|e| format!("stark.pq_reserves valid customers were refused: {e}"))?;
+    let root = tree.root;
+    yes(
+        tree.total_liabilities == 10 && entries.iter().all(|e| e.verify_against_root(&root)),
+        "stark.pq_reserves the customer Merkle-sum openings did not match the root",
     )?;
     let mut lied = entries[0].clone();
     lied.balance_bits = 5;
@@ -1033,9 +1045,21 @@ fn proofs() -> Result<String, String> {
         !lied.verify_against_root(&root),
         "stark.pq_reserves a changed balance still matched the root",
     )?;
+    let mut lied_sib_sum = entries[0].clone();
+    lied_sib_sum.siblings[0].sum_bits = 0;
+    yes(
+        !lied_sib_sum.verify_against_root(&root),
+        "stark.pq_reserves a changed sibling sum still matched the root",
+    )?;
+    let mut lied_idx = entries[0].clone();
+    lied_idx.leaf_index |= 1 << entries[0].siblings.len();
+    yes(
+        !lied_idx.verify_against_root(&root),
+        "stark.pq_reserves a non-canonical leaf_index still matched the root",
+    )?;
     yes(
         matches!(
-            prove_pq_solvency(root, 2, 1, &[0; 32]),
+            prove_pq_solvency(&tree, 9, &[0; 32]),
             Err(StarkError::InvalidTrace(_))
         ),
         "stark.pq_reserves an insolvent statement started a proof",

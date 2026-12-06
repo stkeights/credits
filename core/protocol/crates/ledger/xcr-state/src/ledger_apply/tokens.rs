@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! UpsertToken and the asset-supply update of UpsertHeldGiftOrBurn.
+//! UpsertToken and the asset-supply update of UpsertHeldFundsOrBurn.
 
 use xcr_types::{Address, Amount, Hash32};
 
@@ -46,7 +46,7 @@ impl LedgerState {
         tx_id: Hash32,
         asset: Option<StoredToken>,
         balance_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
@@ -68,7 +68,7 @@ impl LedgerState {
                 self.state_tree.replace(old_h.as_ref(), new_h);
             }
         }
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
         self.finalized_txs.insert(tx_id);
     }

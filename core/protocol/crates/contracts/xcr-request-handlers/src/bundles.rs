@@ -60,7 +60,7 @@ pub fn bundle(
         max_xcr_debit,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -74,13 +74,13 @@ pub fn bundle(
     let expected = bundle_digest(chain, sender, ops_bytes, *max_xcr_debit, *fee, salt);
     if expected != *batch_id
         || *fee < ctx.min_fee
-        || !verify_bundle_sig_in(state, sender_pubkey, sender, batch_id, sig65)
+        || !verify_bundle_sig_in(state, sender_pubkey, sender, batch_id, signature_bytes)
     {
         return reject(state, *batch_id, "invalid Bundle signature");
     }
 
     let mut stage = StagedLedger::new(state);
-    let Some(initial_bal) = stage.pocket_bal(sender) else {
+    let Some(initial_bal) = stage.account_bal(sender) else {
         return reject(state, *batch_id, "sender Pocket not found");
     };
     if let Err(e) = stage.debit_xcr(sender, *fee) {
@@ -90,7 +90,7 @@ pub fn bundle(
     for op in &ops {
         match op {
             BundleOp::TransferXcr { to, amount } => {
-                if amount.is_zero() || !stage.pocket_exists(to) {
+                if amount.is_zero() || !stage.account_exists(to) {
                     return reject(state, *batch_id, "reverted: invalid TransferXcr op");
                 }
                 if let Err(e) = state.check_deposit_filter_allowed(sender, to, *amount) {
@@ -108,7 +108,7 @@ pub fn bundle(
                 to,
                 units,
             } => {
-                if *units == 0 || !stage.pocket_exists(to) {
+                if *units == 0 || !stage.account_exists(to) {
                     return reject(state, *batch_id, "reverted: invalid TransferAsset op");
                 }
                 if let Err(e) = stage.debit_asset(sender, asset_id, *units) {
@@ -167,7 +167,7 @@ pub fn bundle(
         }
     }
 
-    let final_bal = stage.pocket_bal(sender).unwrap_or(Amount::ZERO);
+    let final_bal = stage.account_bal(sender).unwrap_or(Amount::ZERO);
     let net_debit = initial_bal.checked_sub(final_bal).unwrap_or(Amount::ZERO);
     if net_debit > *max_xcr_debit {
         return reject(
@@ -177,18 +177,21 @@ pub fn bundle(
         );
     }
 
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let op_len = ops.len();
-    let (order_updates, asset_updates, pocket_updates) = stage.into_deltas();
+    let ((order_updates, asset_updates, account_updates), archive_rec) =
+        stage.into_deltas_with_archive();
+    let mut records = vec![WalRecord::UpsertLaneOrBundle {
+        tx_id: *batch_id,
+        lane_update: None,
+        order_updates,
+        asset_updates,
+        account_updates,
+        fee_burned: fs.burned,
+    }];
+    records.extend(archive_rec);
     Change::receipt(
-        vec![WalRecord::UpsertLaneOrBundle {
-            tx_id: *batch_id,
-            lane_update: None,
-            order_updates,
-            asset_updates,
-            pocket_updates,
-            fee_burned: fs.burned,
-        }],
+        records,
         Some(fs),
         *batch_id,
         net_debit,

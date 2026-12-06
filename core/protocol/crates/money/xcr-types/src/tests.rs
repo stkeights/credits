@@ -69,7 +69,7 @@ fn denominations_and_fee_split_conserve_every_bit() {
 
     let mut endurance = SecurityEndurancePool::new();
     endurance.deposit(Amount::from_credits(525_600).unwrap());
-    let drip = endurance.drip_for_epoch();
+    let drip = endurance.release_for_epoch();
     assert_eq!(drip, Amount::from_credits(1).unwrap());
 }
 
@@ -118,7 +118,7 @@ fn assert_fee_split_exact(bits: u64) {
 
     for below_floor in [false, true] {
         let supply = Amount::from_bits(if below_floor { 0 } else { u64::MAX });
-        let g = FeeSplit::compute_with_supply_guard(fee, supply, Amount::from_bits(1));
+        let g = FeeSplit::compute_with_legacy_supply_floor(fee, supply, Amount::from_bits(1));
         assert_eq!(g.worker_reward, s.worker_reward);
         let sum = g
             .worker_reward
@@ -175,17 +175,17 @@ fn fee_split_conserves_every_bit_across_the_whole_u64_range() {
 }
 
 #[test]
-fn pocket_limit_and_vault_emergency_cancel() {
-    let mut pocket = PocketState::new(
+fn account_limit_and_vault_emergency_cancel() {
+    let mut account = AccountState::new(
         Amount::from_credits(500).unwrap(),
         Amount::from_credits(100).unwrap(),
     );
-    pocket
+    account
         .spend_fast(Amount::from_credits(60).unwrap(), 0, 1)
         .unwrap();
     assert_eq!(
-        pocket.spend_fast(Amount::from_credits(50).unwrap(), 1, 1),
-        Err(AccountError::DailyPocketLimitExceeded {
+        account.spend_fast(Amount::from_credits(50).unwrap(), 1, 1),
+        Err(AccountError::DailyAccountLimitExceeded {
             remaining_today: Amount::from_credits(40).unwrap(),
             requested: Amount::from_credits(50).unwrap(),
         })
@@ -353,36 +353,42 @@ fn large_fee_split_dynamic_fee_saturation_and_vault_pending_cap() {
 }
 
 #[test]
-fn supply_floor_burn_guard_and_pocket_self_rescue_to_vault() {
+fn supply_floor_burn_guard_and_account_self_rescue_to_vault() {
     let fee = Amount::from_bits(1_000);
     let floor = Amount::from_credits(100_000_000).unwrap();
 
     // Above floor: standard 700 / 150 / 150 split:
-    let normal =
-        FeeSplit::compute_with_supply_guard(fee, Amount::from_credits(150_000_000).unwrap(), floor);
+    let normal = FeeSplit::compute_with_legacy_supply_floor(
+        fee,
+        Amount::from_credits(150_000_000).unwrap(),
+        floor,
+    );
     assert_eq!(normal.worker_reward.bits(), 700);
     assert_eq!(normal.endurance_deposit.bits(), 150);
     assert_eq!(normal.burned.bits(), 150);
 
     // Below floor: worker still gets 700 (30% anti-spam haircut intact), burn recycles to endurance:
-    let guarded =
-        FeeSplit::compute_with_supply_guard(fee, Amount::from_credits(80_000_000).unwrap(), floor);
+    let guarded = FeeSplit::compute_with_legacy_supply_floor(
+        fee,
+        Amount::from_credits(80_000_000).unwrap(),
+        floor,
+    );
     assert_eq!(guarded.worker_reward.bits(), 700);
     assert_eq!(guarded.endurance_deposit.bits(), 300);
     assert_eq!(guarded.burned.bits(), 0);
 
-    // Pocket with tiny historical `daily_limit` (5 bits < 100-bit future fee) cannot `spend_fast`
+    // Account with tiny historical `daily_limit` (5 bits < 100-bit future fee) cannot `spend_fast`
     // externally, yet CAN `rescue_to_own_vault` without bricking:
-    let mut pocket = PocketState::new(Amount::from_bits(50_000), Amount::from_bits(5));
+    let mut account = AccountState::new(Amount::from_bits(50_000), Amount::from_bits(5));
     assert!(matches!(
-        pocket.spend_fast(Amount::from_bits(1_000), 0, 1),
-        Err(AccountError::DailyPocketLimitExceeded { .. })
+        account.spend_fast(Amount::from_bits(1_000), 0, 1),
+        Err(AccountError::DailyAccountLimitExceeded { .. })
     ));
-    pocket
+    account
         .rescue_to_own_vault(Amount::from_bits(49_900), Amount::from_bits(100), 0)
         .expect("self-rescue to own vault bypasses stale daily_limit");
-    assert_eq!(pocket.balance, Amount::ZERO);
-    assert_eq!(pocket.nonce, 1);
+    assert_eq!(account.balance, Amount::ZERO);
+    assert_eq!(account.nonce, 1);
 
     // Elastic 1-bit fee floor (#5) decays smoothly all the way to 1 bit when utilization < 25%:
     let mut elastic = DynamicFeeController::new_elastic_1bit_floor();
@@ -443,4 +449,50 @@ fn hostile_type_decoders_never_panic() {
         });
         assert!(result.is_ok(), "a decoder panicked on {shown}");
     }
+}
+
+#[test]
+fn rescue_to_own_vault_enforces_fee_ceiling_and_nonce_overflow_guards() {
+    // CONS-09: Compromised hot Account key cannot drain balance via an excessive rescue fee.
+    let initial = Amount::from_credits(50_000).unwrap();
+    let mut account = AccountState::new(initial, DEFAULT_ACCOUNT_DAILY_LIMIT);
+    let excessive_fee = Amount::from_bits(MAX_RESCUE_FEE_BITS + 1);
+    assert_eq!(
+        account.rescue_to_own_vault(Amount::from_bits(1), excessive_fee, 0),
+        Err(AccountError::DailyAccountLimitExceeded {
+            remaining_today: Amount::from_bits(MAX_RESCUE_FEE_BITS),
+            requested: excessive_fee,
+        })
+    );
+    assert_eq!(account.balance, initial);
+    assert_eq!(account.nonce, 0);
+
+    // Exact ceiling `MAX_RESCUE_FEE_BITS` succeeds cleanly:
+    let exact_fee = Amount::from_bits(MAX_RESCUE_FEE_BITS);
+    let sweep = initial.checked_sub(exact_fee).unwrap();
+    account
+        .rescue_to_own_vault(sweep, exact_fee, 0)
+        .expect("rescue at exact MAX_RESCUE_FEE_BITS ceiling succeeds");
+    assert_eq!(account.balance, Amount::ZERO);
+    assert_eq!(account.nonce, 1);
+
+    // CONS-16: `nonce == u64::MAX` returns `Err(AccountError::AmountOverflow)` without panicking or mutating state.
+    let mut max_nonce_account =
+        AccountState::new(Amount::from_bits(50_000), Amount::from_bits(50_000));
+    max_nonce_account.nonce = u64::MAX;
+    let snapshot = max_nonce_account.clone();
+    assert_eq!(
+        max_nonce_account.spend_fast(Amount::from_bits(100), u64::MAX, 1),
+        Err(AccountError::AmountOverflow)
+    );
+    assert_eq!(max_nonce_account, snapshot);
+    assert_eq!(
+        max_nonce_account.rescue_to_own_vault(
+            Amount::from_bits(100),
+            Amount::from_bits(10),
+            u64::MAX
+        ),
+        Err(AccountError::AmountOverflow)
+    );
+    assert_eq!(max_nonce_account, snapshot);
 }

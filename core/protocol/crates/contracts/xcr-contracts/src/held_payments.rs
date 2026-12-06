@@ -35,7 +35,7 @@
 //!
 //! Holds `XCR` on-chain for a `recipient_address` that may not be registered yet. If nobody
 //! claims it, the network returns it to the sender at the first epoch seal at or after
-//! `expiry_unix`; nobody has to ask. Claiming creates and funds the recipient's `Spending Pocket`
+//! `expiry_unix`; nobody has to ask. Claiming creates and funds the recipient's `Spending Account`
 //! in one round trip.
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
@@ -74,7 +74,7 @@ pub fn sign_held_payment_create(
     if amount.is_zero() {
         return Err("held payment amount must be > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let id = held_payment_create_digest(
         chain,
@@ -85,8 +85,8 @@ pub fn sign_held_payment_create(
         fee,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, id.as_bytes());
-    Ok((sender, kp.public_key(), id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, id.as_bytes());
+    Ok((sender, kp.public_key(), id, signature_bytes))
 }
 
 pub fn held_payment_claim_digest(
@@ -106,13 +106,13 @@ pub fn sign_held_payment_claim(
     master_seed: &[u8; 32],
     claim_id: &Hash32,
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let actor = kp.address();
     let digest = held_payment_claim_digest(chain, claim_id, &actor);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
-    (actor, kp.public_key(), digest, sig65)
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
+    (actor, kp.public_key(), digest, signature_bytes)
 }
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `actor` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -121,14 +121,14 @@ pub fn verify_gift_or_burn_sig(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_gift_or_burn_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         actor,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -139,7 +139,7 @@ pub fn verify_gift_or_burn_sig_in(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, signature_bytes)
 }

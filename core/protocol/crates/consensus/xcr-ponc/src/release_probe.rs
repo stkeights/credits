@@ -776,15 +776,19 @@ fn settle_lines(cfg: &PoncVmConfig, epoch: EpochId, seed: Hash32) -> Result<(), 
     {
         return Err("ponc.settle an already-burned fee was burned again".into());
     }
-    let guarded =
-        dag.settle_epoch_with_supply_guard(fee, Amount::ZERO, Amount::from_bits(1), Amount::ZERO);
+    let guarded = dag.settle_epoch_with_legacy_supply_floor(
+        fee,
+        Amount::ZERO,
+        Amount::from_bits(1),
+        Amount::ZERO,
+    );
     if guarded.burned_fees != Amount::ZERO
         || guarded.endurance_deposited != Amount::from_bits(3_000)
         || guarded.worker_fee_pool != Amount::from_bits(7_000)
     {
         return Err("ponc.settle a supply below the floor still burned fees".into());
     }
-    let open = dag.settle_epoch_with_supply_guard(
+    let open = dag.settle_epoch_with_legacy_supply_floor(
         fee,
         Amount::from_bits(100),
         Amount::from_bits(1),

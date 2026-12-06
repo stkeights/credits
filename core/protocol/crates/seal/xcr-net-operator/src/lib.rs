@@ -55,4 +55,5 @@ pub mod seal_shares;
 mod release_probe;
 mod seal_chain_tests;
 
+pub use epoch::{MAX_UPWARD_EPOCH_STEP_Q8, derive_epoch_difficulty_bounded_q8};
 pub use release_probe::release_probe;

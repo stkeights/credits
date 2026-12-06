@@ -44,7 +44,7 @@
 //! - **RFC 7748 X25519 ECDH** unlinkable **Stealth Addresses** (`XCR.STEALTH.V1`) with 1-byte view tags
 //! - **RFC 8032 Twisted Edwards Curve25519** & prime-order `Scalar` field (`edwards`)
 //! - **RFC 8391-style WOTS+ (`w = 16`) hash-based one-time signatures** under height-10 Merkle
-//!   trees, with multi-scheme account abstraction (`PocketSchnorr25519`, `Ed25519`,
+//!   trees, with multi-scheme account abstraction (`AccountSchnorr25519`, `Ed25519`,
 //!   `WotsPlusMerkle`)
 
 #![forbid(unsafe_code)]
@@ -84,15 +84,18 @@ pub use aead::{
     HandshakeResp, InitiatorHandshake, PeerIdentity, ResponderHandshake, SessionCipher,
     handshake_network_id,
 };
-pub use argon2::{Argon2Error, Argon2Params, Argon2Variant, argon2, argon2id};
+pub use argon2::{
+    Argon2Error, Argon2Params, Argon2Variant, MAX_ARGON2_LANES, MAX_ARGON2_MEMORY_KIB,
+    MAX_ARGON2_PASSES, argon2, argon2id,
+};
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use ct::{ct_eq_slice, zeroize_bytes, zeroize_slice};
 pub use edwards::{
     EdwardsPoint, PrecomputedPointTable, Scalar, schnorr_sign, schnorr_sign_hedged, schnorr_verify,
 };
 pub use hash_sig::{
-    FORS_SIGNATURE_BYTES, ForsStatelessKeypair, ForsStatelessPublicKey, ForsStatelessSignature,
-    KeyRotationCert, RotationAuth,
+    FORS_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature,
+    KeyRotationCert, MAX_FORS_ESCAPE_SIGNATURES, RotationAuth,
 };
 pub use hybrid::{
     HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_CONTEXT, HYBRID_SIGNATURE_BYTES,
@@ -118,10 +121,10 @@ pub use sha256::{
 pub use stealth::{
     MAX_STEALTH_MEMO_BYTES, STEALTH_KEM_CT_BYTES, STEALTH_KEM_EK_BYTES, STEALTH_META_ADDRESS_BYTES,
     STEALTH_URI_MAX_LEN, STEALTH_VIEW_KEY_BYTES, StealthKeypair, StealthMetaAddress, StealthOutput,
-    StealthViewKey, decrypt_stealth_memo, derive_stealth_output,
-    derive_stealth_output_with_memo_key, one_time_address_for, open_legacy_stealth_memo_v1,
-    open_stealth_memo, parse_stealth_short_code, seal_stealth_memo, stealth_address_id,
-    verify_stealth_claim,
+    StealthViewKey, compute_view_tag, decrypt_stealth_memo, derive_stealth_output,
+    derive_stealth_output_with_memo_key, matches_view_tag, one_time_address_for,
+    open_legacy_stealth_memo_v1, open_stealth_memo, parse_stealth_short_code, seal_stealth_memo,
+    stealth_address_id, verify_stealth_claim,
 };
 pub use x25519::{x25519, x25519_basepoint};
 
@@ -136,3 +139,16 @@ mod tests;
 #[cfg(test)]
 pub(crate) const TEST_CHAIN: xcr_types::ChainDomain =
     xcr_types::ChainDomain::new("xcr-crypto-test", xcr_types::Hash32([0x2c; 32]));
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(deprecated)]
+pub use hash_sig::ForsStatelessKeypair;
+#[allow(deprecated)]
+pub use hash_sig::ForsStatelessPublicKey;
+#[allow(deprecated)]
+pub use hash_sig::ForsStatelessSignature;
+#[allow(deprecated)]
+pub use stealth::compute_scan_tag;
+#[allow(deprecated)]
+pub use stealth::matches_scan_tag;
+// xcr-rename: keep-end

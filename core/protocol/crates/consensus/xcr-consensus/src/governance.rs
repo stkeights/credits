@@ -121,6 +121,7 @@ impl UpgradeProposal {
 #[derive(Clone, Debug, Default)]
 pub struct UpgradeGovernanceEngine {
     proposals: BTreeMap<Hash32, UpgradeProposal>,
+    last_finalized_epoch: Option<EpochId>,
 }
 
 impl UpgradeGovernanceEngine {
@@ -167,6 +168,10 @@ impl UpgradeGovernanceEngine {
         total_epoch_weight: u64,
         signaling_yes_weights: &[(Hash32, u64)],
     ) {
+        if self.last_finalized_epoch.is_some_and(|last| epoch <= last) {
+            return;
+        }
+        self.last_finalized_epoch = Some(epoch);
         for prop in self.proposals.values_mut() {
             match prop.state {
                 ProposalState::Signaling {
@@ -182,7 +187,7 @@ impl UpgradeGovernanceEngine {
                         prop.yes_compute_weight += yes as u128;
                         prop.total_compute_weight += total_epoch_weight as u128;
                     }
-                    if epoch.0 + 1 >= end_epoch.0 && epoch >= start_epoch {
+                    if epoch.0.saturating_add(1) >= end_epoch.0 && epoch >= start_epoch {
                         let bps = prop.approval_bps();
                         if prop.total_compute_weight > 0 && bps >= SUPERMAJORITY_COMPUTE_BPS {
                             prop.state = ProposalState::LockedIn {

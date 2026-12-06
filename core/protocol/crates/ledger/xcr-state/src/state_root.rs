@@ -41,13 +41,14 @@ use crate::cancellable_sends;
 use crate::ledger_state::LedgerState;
 use crate::radix_merkle::RadixMerkleSet;
 use crate::state_leaves::{
-    amm_lp_leaf_hash, amm_pool_leaf_hash, asset_bal_leaf_hash, deed_leaf_hash, delegate_leaf_hash,
-    drop_leaf_hash, endorsement_leaf_hash, group_pledge_leaf_hash, handle_leaf_hash,
-    held_payment_leaf_hash, htlc_leaf_hash, lane_leaf_hash, null_leaf_hash, order_leaf_hash,
-    paychan_leaf_hash, pocket_leaf_hash, poll_leaf_hash, pq_bal_leaf_hash, pq_frontier_leaf_hash,
-    pq_note_leaf_hash, pq_root_leaf_hash, price_feed_leaf_hash, restricted_key_leaf_hash,
-    script_vault_leaf_hash, session_state_leaf_hash, shield_leaf_hash, token_leaf_hash,
-    utxo_leaf_hash, vault_leaf_hash, vault_locked_bits,
+    account_leaf_hash, amm_lp_leaf_hash, amm_pool_leaf_hash, asset_bal_leaf_hash, deed_leaf_hash,
+    delegate_leaf_hash, drop_leaf_hash, endorsement_leaf_hash, free_transfer_slot_leaf_hash,
+    group_pledge_leaf_hash, handle_leaf_hash, held_payment_leaf_hash, htlc_leaf_hash,
+    key_record_leaf_hash, lane_leaf_hash, max_order_seq_leaf_hash, miner_balance_leaf_hash,
+    null_leaf_hash, order_leaf_hash, paychan_leaf_hash, poll_leaf_hash, pq_bal_leaf_hash,
+    pq_frontier_leaf_hash, pq_note_leaf_hash, pq_root_leaf_hash, price_feed_leaf_hash,
+    restricted_key_leaf_hash, script_vault_leaf_hash, session_state_leaf_hash, shield_leaf_hash,
+    token_leaf_hash, utxo_leaf_hash, vault_leaf_hash, vault_locked_bits,
 };
 
 /// What the cached state root was computed from.
@@ -101,7 +102,7 @@ impl LedgerState {
 
     pub fn recompute_state_tree(&mut self) {
         self.mark_state_dirty();
-        let approx_leaves = self.pockets.len()
+        let approx_leaves = self.accounts.len()
             + self.stealth_utxos.len()
             + self.spent_nullifiers.len()
             + self.vaults.len()
@@ -117,15 +118,28 @@ impl LedgerState {
             + self.legacy_states.len()
             + self.estate_escrows.len();
         let mut tree = RadixMerkleSet::with_capacity(approx_leaves);
-        let mut pockets_bits = 0u128;
+        let mut accounts_bits = 0u128;
         let mut stealth_bits = 0u128;
         let mut locked_bits = self.pq_pool_balance.bits() as u128;
         let mut open_sv_count = 0u32;
-        let mut max_order_seq = 0u64;
+        let mut max_order_seq = self.max_order_seq;
 
-        for (addr, sp) in &self.pockets {
-            pockets_bits += sp.state.balance.bits() as u128;
-            tree.insert(pocket_leaf_hash(addr, &sp.state));
+        for (addr, sp) in &self.accounts {
+            accounts_bits += sp.state.balance.bits() as u128;
+            tree.insert(account_leaf_hash(addr, &sp.state));
+        }
+        for (addr, rec) in &self.key_records {
+            tree.insert(key_record_leaf_hash(addr, rec));
+        }
+        for (addr, &amt) in &self.miner_balances {
+            if !amt.is_zero() {
+                tree.insert(miner_balance_leaf_hash(addr, amt));
+            }
+        }
+        for (&(snd, day), &used) in &self.free_transfers_used_today {
+            if used > 0 {
+                tree.insert(free_transfer_slot_leaf_hash(&snd, day, used));
+            }
         }
         for (addr, &amt) in &self.stealth_utxos {
             stealth_bits += amt.bits() as u128;
@@ -188,6 +202,9 @@ impl LedgerState {
                 }
             }
         }
+        if max_order_seq > 0 {
+            tree.insert(max_order_seq_leaf_hash(max_order_seq));
+        }
         for h in self.handles.values() {
             tree.insert(handle_leaf_hash(h));
         }
@@ -223,6 +240,9 @@ impl LedgerState {
         }
         if !self.signal_tally.is_empty() {
             tree.insert(self.signal_tally.leaf_hash());
+        }
+        if let Some(h) = self.fee_year_leaf() {
+            tree.insert(h);
         }
         if !self.pq_pool_balance.is_zero() {
             tree.insert(pq_bal_leaf_hash(self.pq_pool_balance));
@@ -272,10 +292,146 @@ impl LedgerState {
         self.archived_total_bits = self.add_archive_leaves(&mut tree);
         self.release_handover.add_leaves(&mut tree);
         self.state_tree = tree;
-        self.pockets_total_bits = pockets_bits;
+        self.accounts_total_bits = accounts_bits;
         self.stealth_utxos_total_bits = stealth_bits;
         self.locked_contracts_total_bits = locked_bits;
         self.open_script_vaults_count = open_sv_count;
         self.max_order_seq = max_order_seq;
+    }
+}
+
+#[cfg(test)]
+mod state_completeness_tests {
+    use super::*;
+    use crate::records::StoredOrder;
+    use crate::wal_record::WalRecord;
+    use xcr_contracts::key_rotation::KeyRecord;
+    use xcr_crypto::{PublicKey, SignatureScheme};
+    use xcr_types::{Address, Amount, EpochId};
+
+    #[test]
+    fn state_merkle_root_commits_key_records_miner_balances_free_slots_and_order_seq() {
+        let mut st = LedgerState::new();
+        let root0 = st.state_merkle_root();
+
+        // STATE-03: standalone key_records leaf commits even without a live Account (e.g. archived account).
+        let addr = Address::from_bytes([0x41; 32]);
+        let kr = KeyRecord {
+            generation: 1,
+            active_pubkey: PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([0x42; 32]),
+            },
+            escape_root: None,
+            escape_signed_only: false,
+        };
+        st.apply_in_memory(
+            WalRecord::SetKeyRecord {
+                tx_id: None,
+                address: addr,
+                record: kr,
+                fee_burned: Amount::ZERO,
+                account_updates: Vec::new(),
+            },
+            true,
+        );
+        let root_kr = st.state_merkle_root();
+        assert_ne!(root_kr, root0);
+
+        // STATE-01: miner_balances payout distribution changes state_merkle_root.
+        let miner_a = Address::from_bytes([0x51; 32]);
+        let miner_b = Address::from_bytes([0x52; 32]);
+        let mut st_alt = st.clone();
+        st.apply_in_memory(
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: Amount::from_bits(100),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: vec![
+                    (miner_a, Amount::from_bits(70)),
+                    (miner_b, Amount::from_bits(30)),
+                ],
+            },
+            true,
+        );
+        st_alt.apply_in_memory(
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: Amount::from_bits(100),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: vec![
+                    (miner_a, Amount::from_bits(30)),
+                    (miner_b, Amount::from_bits(70)),
+                ],
+            },
+            true,
+        );
+        assert_ne!(st.state_merkle_root(), st_alt.state_merkle_root());
+
+        // STATE-01: free_transfers_used_today commits to state_merkle_root.
+        let before_free = st.state_merkle_root();
+        st.apply_in_memory(
+            WalRecord::UpsertPriceOrFreeTransfer {
+                tx_id: Hash32([0x61; 32]),
+                oracle_report: None,
+                free_slot: Some((addr, 10, 1)),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        let after_free_1 = st.state_merkle_root();
+        assert_ne!(after_free_1, before_free);
+        st.apply_in_memory(
+            WalRecord::UpsertPriceOrFreeTransfer {
+                tx_id: Hash32([0x62; 32]),
+                oracle_report: None,
+                free_slot: Some((addr, 10, 2)),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert_ne!(st.state_merkle_root(), after_free_1);
+
+        // STATE-04: max_order_seq commits even when all orders are closed, and survives recompute + snapshot sentinel.
+        let before_ord = st.state_merkle_root();
+        st.apply_in_memory(
+            WalRecord::UpsertOrderBook {
+                tx_id: Hash32([0x71; 32]),
+                order_updates: vec![StoredOrder {
+                    order_id: Hash32([0x72; 32]),
+                    seq_priority: 42,
+                    maker: addr,
+                    asset_id: Hash32([0x73; 32]),
+                    is_sell_asset: true,
+                    remaining_units: 0,
+                    price_bits_per_unit: 100,
+                    escrowed_xcr: Amount::ZERO,
+                    closed: true,
+                }],
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert_eq!(st.max_order_seq, 42);
+        let incremental_root = st.state_merkle_root();
+        assert_ne!(incremental_root, before_ord);
+        st.book_orders.clear();
+        st.recompute_state_tree();
+        assert_eq!(st.max_order_seq, 42);
+        assert_eq!(st.state_merkle_root(), incremental_root);
+
+        let snap = st.order_seq_snapshot_record(Hash32([0x74; 32])).unwrap();
+        let bytes = snap.to_tagged_bytes();
+        let decoded = WalRecord::from_tagged_bytes(&bytes).unwrap();
+        let mut fresh = LedgerState::new();
+        fresh.apply_in_memory(decoded, true);
+        assert_eq!(fresh.max_order_seq, 42);
+        assert!(fresh.book_orders.is_empty());
     }
 }

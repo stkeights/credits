@@ -48,6 +48,13 @@ use crate::blake2b::{Blake2b, blake2b_into};
 
 /// Argon2 version implemented (RFC 9106 §3.1: `0x13`).
 pub const ARGON2_VERSION: u32 = 0x13;
+/// Defensive upper bound on `m_kib` (`2 GiB = 2 * 1024 * 1024 KiB`), preventing OOM process aborts
+/// on untrusted keystore or envelope headers.
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 2 * 1024 * 1024;
+/// Defensive upper bound on time cost `t` (`256` passes).
+pub const MAX_ARGON2_PASSES: u32 = 256;
+/// Defensive upper bound on parallelism `p` (`64` lanes).
+pub const MAX_ARGON2_LANES: u32 = 64;
 /// Words in one 1 KiB block.
 const QWORDS: usize = 128;
 /// Slices per pass (`SL` in RFC 9106).
@@ -79,11 +86,11 @@ pub struct Argon2Params {
 /// Why Argon2 refused its inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Argon2Error {
-    /// `p` is 0 or above `2^24 - 1`.
+    /// `p` is 0 or above [`MAX_ARGON2_LANES`].
     Lanes,
-    /// `t` is 0.
+    /// `t` is 0 or above [`MAX_ARGON2_PASSES`].
     Passes,
-    /// `m` is below `8 * p` KiB.
+    /// `m` is below `8 * p` KiB or above [`MAX_ARGON2_MEMORY_KIB`].
     Memory,
     /// The salt is shorter than 8 bytes.
     SaltTooShort,
@@ -94,9 +101,9 @@ pub enum Argon2Error {
 impl core::fmt::Display for Argon2Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::Lanes => "Argon2 lanes must be 1..=16777215",
-            Self::Passes => "Argon2 needs at least one pass",
-            Self::Memory => "Argon2 memory must be at least 8 KiB per lane",
+            Self::Lanes => "Argon2 lanes must be 1..=64",
+            Self::Passes => "Argon2 passes must be 1..=256",
+            Self::Memory => "Argon2 memory must be at least 8 KiB per lane and at most 2 GiB",
             Self::SaltTooShort => "Argon2 salt must be at least 8 bytes",
             Self::OutputTooShort => "Argon2 tag must be at least 4 bytes",
         })
@@ -104,15 +111,18 @@ impl core::fmt::Display for Argon2Error {
 }
 
 impl Argon2Params {
-    /// Checks the RFC 9106 §3.1 limits.
+    /// Checks RFC 9106 §3.1 minimums and defensive upper caps (`m_kib <= 2 GiB`, `t <= 256`, `p <= 64`).
     pub fn validate(&self) -> Result<(), Argon2Error> {
-        if self.p == 0 || self.p > 0x00ff_ffff {
+        if self.p == 0 || self.p > MAX_ARGON2_LANES {
             return Err(Argon2Error::Lanes);
         }
-        if self.t == 0 {
+        if self.t == 0 || self.t > MAX_ARGON2_PASSES {
             return Err(Argon2Error::Passes);
         }
-        if u64::from(self.m_kib) < 8 * u64::from(self.p) {
+        let min_m = u64::from(self.p)
+            .checked_mul(8)
+            .ok_or(Argon2Error::Memory)?;
+        if u64::from(self.m_kib) < min_m || self.m_kib > MAX_ARGON2_MEMORY_KIB {
             return Err(Argon2Error::Memory);
         }
         Ok(())
@@ -328,13 +338,27 @@ pub fn argon2(
     if salt.len() < 8 {
         return Err(Argon2Error::SaltTooShort);
     }
-    if out.len() < 4 {
+    if out.len() < 4 || u32::try_from(out.len()).is_err() {
         return Err(Argon2Error::OutputTooShort);
     }
+    if u32::try_from(password.len()).is_err()
+        || u32::try_from(salt.len()).is_err()
+        || u32::try_from(secret.len()).is_err()
+        || u32::try_from(ad.len()).is_err()
+    {
+        return Err(Argon2Error::Memory);
+    }
     let lanes = params.p;
-    let segment_length = params.m_kib / (lanes * SYNC_POINTS);
-    let lane_length = segment_length * SYNC_POINTS;
-    let blocks = (lane_length * lanes) as usize;
+    let lanes_sync = lanes.checked_mul(SYNC_POINTS).ok_or(Argon2Error::Lanes)?;
+    let segment_length = params.m_kib / lanes_sync;
+    if segment_length < 2 {
+        return Err(Argon2Error::Memory);
+    }
+    let lane_length = segment_length
+        .checked_mul(SYNC_POINTS)
+        .ok_or(Argon2Error::Memory)?;
+    let blocks_u32 = lane_length.checked_mul(lanes).ok_or(Argon2Error::Memory)?;
+    let blocks = usize::try_from(blocks_u32).map_err(|_| Argon2Error::Memory)?;
 
     // H0 (RFC 9106 §3.2).
     let le = |x: usize| (x as u32).to_le_bytes();
@@ -359,8 +383,13 @@ pub fn argon2(
         &mut h0[..64],
     );
 
+    let mut memory = Vec::new();
+    memory
+        .try_reserve_exact(blocks)
+        .map_err(|_| Argon2Error::Memory)?;
+    memory.resize(blocks, [0u64; QWORDS]);
     let mut inst = Instance {
-        memory: vec![[0u64; QWORDS]; blocks],
+        memory,
         lanes,
         lane_length,
         segment_length,
@@ -547,6 +576,50 @@ mod tests {
         assert_eq!(
             argon2id::<3>(ok, b"pw", b"12345678").err(),
             Some(Argon2Error::OutputTooShort)
+        );
+
+        // Defensive upper bounds reject OOM/CPU-DoS parameters before allocating:
+        assert_eq!(
+            (Argon2Params {
+                m_kib: MAX_ARGON2_MEMORY_KIB,
+                t: MAX_ARGON2_PASSES,
+                p: MAX_ARGON2_LANES,
+            })
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            (Argon2Params {
+                m_kib: MAX_ARGON2_MEMORY_KIB + 1,
+                ..ok
+            })
+            .validate(),
+            Err(Argon2Error::Memory)
+        );
+        assert_eq!(
+            (Argon2Params {
+                m_kib: u32::MAX,
+                ..ok
+            })
+            .validate(),
+            Err(Argon2Error::Memory)
+        );
+        assert_eq!(
+            (Argon2Params {
+                t: MAX_ARGON2_PASSES + 1,
+                ..ok
+            })
+            .validate(),
+            Err(Argon2Error::Passes)
+        );
+        assert_eq!(
+            (Argon2Params {
+                p: MAX_ARGON2_LANES + 1,
+                m_kib: 1024,
+                t: 1,
+            })
+            .validate(),
+            Err(Argon2Error::Lanes)
         );
     }
 }

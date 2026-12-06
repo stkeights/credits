@@ -69,7 +69,7 @@ fn legacy_note_key(memo_key: &[u8; 32], destination: &Address) -> [u8; 32] {
 
 /// Pads `message` (empty or up to `510` UTF-8 bytes) to **exact `512` bytes** and encrypts it
 /// under ChaCha20-Poly1305 keyed by the allocation output's stealth `memo_key` (from
-/// `derive_stealth_output_with_memo_key`), never by its `kdf`, which claiming the output
+/// `derive_stealth_output_with_memo_key`), never by its `stealth_tweak`, which claiming the output
 /// publishes.
 ///
 /// Output is always `540` bytes (`12B` nonce + `512B` ciphertext + `16B` Poly1305 tag), so nobody
@@ -148,7 +148,7 @@ pub fn build_stealth_legacy_allocation(
     if share_bps == 0 || share_bps > 10_000 {
         return None;
     }
-    let (out, _kdf, memo_key) = derive_stealth_output_with_memo_key(recipient, entropy)?;
+    let (out, _stealth_tweak, memo_key) = derive_stealth_output_with_memo_key(recipient, entropy)?;
     let sealed_note =
         seal_legacy_note_512(&memo_key, &out.one_time_address, entropy, personal_note);
     Some(LegacyAllocation {
@@ -161,7 +161,7 @@ pub fn build_stealth_legacy_allocation(
     })
 }
 
-/// Builds a direct Pocket / Multisig [`LegacyAllocation`] when the owner specifies a bare `Address`
+/// Builds a direct Account / Multisig [`LegacyAllocation`] when the owner specifies a bare `Address`
 /// rather than a stealth meta-address (no ML-KEM key, so `sealed_note` is blank zero bytes).
 pub fn build_direct_legacy_allocation(
     destination: Address,
@@ -198,7 +198,7 @@ pub fn heir_escrow_claim_id(owner: &Address, recipient_index: usize, wave: u32) 
 }
 
 /// Recipient-side scanner for a **finalized** [`LegacyAllocation`]: returns `(one_time_address,
-/// share_bps, kdf, decrypted_personal_note)` if `alloc` belongs to `stealth_kp`.
+/// share_bps, stealth_tweak, decrypted_personal_note)` if `alloc` belongs to `stealth_kp`.
 pub fn scan_finalized_legacy_allocation(
     stealth_kp: &StealthKeypair,
     alloc: &LegacyAllocation,
@@ -212,10 +212,10 @@ pub fn scan_finalized_legacy_allocation(
         view_tag: alloc.view_tag,
         kem_ciphertext: alloc.kem_ciphertext.clone(),
     };
-    let (kdf, memo_key) = stealth_kp.scan_and_open_with_memo_key(&candidate)?;
+    let (stealth_tweak, memo_key) = stealth_kp.scan_and_open_with_memo_key(&candidate)?;
     let note =
         open_legacy_note_512(&memo_key, &alloc.destination, &alloc.sealed_note).unwrap_or_default();
-    Some((alloc.destination, alloc.share_bps, kdf, note))
+    Some((alloc.destination, alloc.share_bps, stealth_tweak, note))
 }
 pub fn policy_commitment_hash(policy: &LegacySplitPolicy) -> Hash32 {
     let mut raw = Vec::with_capacity(64 + policy.allocations.len() * 620);
@@ -364,11 +364,11 @@ mod tests {
         let heir = StealthKeypair::from_seed(&[0x31; 32]);
         let a = build_stealth_legacy_allocation(&heir.meta_address(), 10_000, "hi", &[0x93; 32])
             .unwrap();
-        let (_, _, kdf, msg) = scan_finalized_legacy_allocation(&heir, &a).unwrap();
+        let (_, _, stealth_tweak, msg) = scan_finalized_legacy_allocation(&heir, &a).unwrap();
         assert_eq!(msg, "hi");
-        // `kdf` is published when the output is claimed; it must not open the note (XCR-07).
+        // `stealth_tweak` is published when the output is claimed; it must not open the note (XCR-07).
         assert_eq!(
-            open_legacy_note_512(&kdf, &a.destination, &a.sealed_note),
+            open_legacy_note_512(&stealth_tweak, &a.destination, &a.sealed_note),
             None
         );
     }

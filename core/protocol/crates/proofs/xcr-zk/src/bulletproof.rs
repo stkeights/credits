@@ -323,6 +323,11 @@ impl InnerProductProof {
         if !u_pt.is_torsion_free() || !p_pt.is_torsion_free() {
             return false;
         }
+        if Scalar::from_canonical_bytes(&self.a.0).is_none()
+            || Scalar::from_canonical_bytes(&self.b.0).is_none()
+        {
+            return false;
+        }
 
         if n <= MAX_BP_BITS {
             let mut challenges = [Scalar::ZERO; MAX_BP_ROUNDS];
@@ -762,6 +767,14 @@ impl BulletproofRange64 {
         if !v_commit.0.is_torsion_free() {
             return false;
         }
+        if Scalar::from_canonical_bytes(&self.tau_x.0).is_none()
+            || Scalar::from_canonical_bytes(&self.mu.0).is_none()
+            || Scalar::from_canonical_bytes(&self.t_hat.0).is_none()
+            || Scalar::from_canonical_bytes(&self.ipa.a.0).is_none()
+            || Scalar::from_canonical_bytes(&self.ipa.b.0).is_none()
+        {
+            return false;
+        }
 
         let gens = bp_generators();
         let b_val_table = EdwardsPoint::basepoint_table();
@@ -972,7 +985,14 @@ impl BulletproofRange64 {
         )
         .0;
         for (idx, &(v_commit, proof)) in items.iter().enumerate() {
-            if proof.ipa.l_vec.len() != rounds || proof.ipa.r_vec.len() != rounds {
+            if proof.ipa.l_vec.len() != rounds
+                || proof.ipa.r_vec.len() != rounds
+                || Scalar::from_canonical_bytes(&proof.tau_x.0).is_none()
+                || Scalar::from_canonical_bytes(&proof.mu.0).is_none()
+                || Scalar::from_canonical_bytes(&proof.t_hat.0).is_none()
+                || Scalar::from_canonical_bytes(&proof.ipa.a.0).is_none()
+                || Scalar::from_canonical_bytes(&proof.ipa.b.0).is_none()
+            {
                 return false;
             }
             let v_bytes = v_commit.to_bytes();

@@ -209,7 +209,7 @@ mod tests {
                 pay_until_unix: 1_900_000_000,
                 fee: Amount::from_bits(10),
                 salt: [4; 16],
-                sig65: vec![5; HYBRID_SIGNATURE_WITH_KEY_BYTES],
+                signature_bytes: vec![5; HYBRID_SIGNATURE_WITH_KEY_BYTES],
             },
             NodeRpcRequest::ClaimOfflinePayment {
                 payment_bytes: vec![6; MAX_OFFLINE_PAYMENT_WIRE_BYTES],

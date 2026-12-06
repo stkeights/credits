@@ -86,6 +86,13 @@ pub fn fold_coset(values: &[Fp3], x: Fp, beta: Fp3) -> Fp3 {
 
 /// Folds a whole layer (on the coset `offset <root>`) by `arity` using stack buffers.
 pub fn fold_layer(layer: &[Fp3], arity: usize, offset: Fp, root: Fp, beta: Fp3) -> Vec<Fp3> {
+    assert!(
+        arity >= 2 && layer.len().is_multiple_of(arity),
+        "FRI fold_layer requires arity >= 2 dividing layer"
+    );
+    if layer.is_empty() {
+        return Vec::new();
+    }
     let cosets = layer.len() / arity;
     let offset_inv = offset.inverse();
     let root_inv = root.inverse();
@@ -127,6 +134,10 @@ pub fn fold_layer(layer: &[Fp3], arity: usize, offset: Fp, root: Fp, beta: Fp3) 
 
 /// Leaf `j` of a layer folded by `arity`: its coset, in order.
 pub fn coset_values(layer: &[Fp3], arity: usize, j: usize) -> Vec<Fp3> {
+    assert!(
+        arity >= 2 && layer.len() >= arity && layer.len().is_multiple_of(arity),
+        "FRI coset_values requires arity >= 2 dividing non-empty layer"
+    );
     let cosets = layer.len() / arity;
     (0..arity).map(|t| layer[j + t * cosets]).collect()
 }

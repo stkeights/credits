@@ -47,7 +47,7 @@ pub const MAX_VAULT_OR_LEGACY_SIG_BYTES: usize = xcr_crypto::MAX_MULTISIG_SIGNAT
 /// Maximum pending withdrawals returned in a `VaultInfo` snapshot.
 pub const MAX_VAULT_PENDING_WIRE: usize = 64;
 
-/// Deposits `amount` from `owner`'s `Pocket` into their on-chain 24-hour `Savings Vault`.
+/// Deposits `amount` from `owner`'s `Account` into their on-chain 24-hour `Savings Vault`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultDepositWire {
     pub tx_id: Hash32,

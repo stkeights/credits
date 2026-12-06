@@ -66,7 +66,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("XCR.ENDORSE.ISSUE.V2", "endorsements.rs"),
     ("XCR.ENDORSE.REVOKE.V2", "endorsements.rs"),
     ("XCR.FREE_TRANSFER.V2", "free_transfers.rs"),
-    ("XCR.POCKET.REGISTER.V1", "pocket_registration.rs"),
+    ("XCR.POCKET.REGISTER.V1", "account_registration.rs"),
     ("XCR.GROUP_PLEDGE.CREATE.V3", "group_pledges.rs"),
     ("XCR.GROUP_PLEDGE.JOIN.V2", "group_pledges.rs"),
     ("XCR.GUARDIAN.REGISTER.V2", "guardian_keys.rs"),

@@ -32,42 +32,42 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! UpsertPocket, PublishKeyBundle, KeepStealthRemainder, ClaimStealthUtxo, and auto-onboard pockets.
+//! UpsertAccount, PublishKeyBundle, KeepStealthRemainder, ClaimStealthUtxo, and auto-onboard accounts.
 
 use std::collections::btree_map::Entry;
 
 use xcr_crypto::{HybridKeyBundle, PublicKey};
-use xcr_types::{Address, Amount, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
-use crate::records::StoredPocket;
-use crate::state_leaves::{pocket_leaf_hash, utxo_leaf_hash};
+use crate::records::StoredAccount;
+use crate::state_leaves::{account_leaf_hash, utxo_leaf_hash};
 
 impl LedgerState {
-    /// Takes `address` out of hot `pockets`, keeping the totals and (with `update_acc`) the
-    /// state tree in step. Only archiving removes a pocket ([`Self::archive_pockets`]).
-    pub fn remove_pocket_mem(
+    /// Takes `address` out of hot `accounts`, keeping the totals and (with `update_acc`) the
+    /// state tree in step. Only archiving removes an account ([`Self::archive_accounts`]).
+    pub fn remove_account_mem(
         &mut self,
         address: &Address,
         update_acc: bool,
-    ) -> Option<StoredPocket> {
-        let old = self.pockets.remove(address)?;
-        self.pockets_total_bits -= old.state.balance.bits() as u128;
+    ) -> Option<StoredAccount> {
+        let old = self.accounts.remove(address)?;
+        self.accounts_total_bits -= old.state.balance.bits() as u128;
         if update_acc {
             self.state_tree
-                .remove(&pocket_leaf_hash(address, &old.state));
+                .remove(&account_leaf_hash(address, &old.state));
         }
         Some(old)
     }
 
-    /// The only place a pocket enters hot state. An address with archived pockets awaiting
-    /// revival never gets a pocket below its archived nonce floor here, whoever creates it and
+    /// The only place an account enters hot state. An address with archived accounts awaiting
+    /// revival never gets an account below its archived nonce floor here, whoever creates it and
     /// for whatever reason (a payment in, a reward, a registration): starting it at `0` would
     /// let every payment its owner signed before the archive be replayed (`archival`).
-    pub fn upsert_pocket_mem(
+    pub fn upsert_account_mem(
         &mut self,
         address: Address,
-        mut stored: StoredPocket,
+        mut stored: StoredAccount,
         update_acc: bool,
     ) {
         if let Some(stub) = self.archived_stubs.get(&address)
@@ -75,8 +75,8 @@ impl LedgerState {
         {
             stored.state.nonce = stub.nonce_floor;
         }
-        // An address with a key record answers to the record's key, whatever wrote its Pocket:
-        // a Pocket created again by a reward, a claim or a revival never comes back under the
+        // An address with a key record answers to the record's key, whatever wrote its Account:
+        // an Account created again by a reward, a claim or a revival never comes back under the
         // address's first key (`key_records`).
         if let Some(record) = self.key_records.get(&address) {
             stored.public_key = record.active_pubkey;
@@ -84,16 +84,17 @@ impl LedgerState {
                 xcr_contracts::key_rotation::key_record_commitment(&address, Some(record));
         }
         let new_bal = stored.state.balance;
-        let new_h = update_acc.then(|| pocket_leaf_hash(&address, &stored.state));
-        let old = self.pockets.insert(address, stored);
+        let new_h = update_acc.then(|| account_leaf_hash(&address, &stored.state));
+        let old = self.accounts.insert(address, stored);
         if let Some(ref old) = old {
-            self.pockets_total_bits = self.pockets_total_bits - (old.state.balance.bits() as u128)
+            self.accounts_total_bits = self.accounts_total_bits
+                - (old.state.balance.bits() as u128)
                 + (new_bal.bits() as u128);
         } else {
-            self.pockets_total_bits += new_bal.bits() as u128;
+            self.accounts_total_bits += new_bal.bits() as u128;
         }
         if let Some(new_h) = new_h {
-            let old_h = old.as_ref().map(|o| pocket_leaf_hash(&address, &o.state));
+            let old_h = old.as_ref().map(|o| account_leaf_hash(&address, &o.state));
             self.state_tree.replace(old_h.as_ref(), Some(new_h));
         }
     }
@@ -135,14 +136,14 @@ impl LedgerState {
         }
     }
 
-    pub(super) fn apply_upsert_pocket(
+    pub(super) fn apply_upsert_account(
         &mut self,
         address: Address,
         public_key: PublicKey,
-        state: PocketState,
+        state: AccountState,
         update_acc: bool,
     ) {
-        self.upsert_pocket_mem(address, StoredPocket { public_key, state }, update_acc);
+        self.upsert_account_mem(address, StoredAccount { public_key, state }, update_acc);
     }
 
     pub(super) fn apply_publish_key_bundle(&mut self, address: Address, bundle: HybridKeyBundle) {
@@ -165,21 +166,21 @@ impl LedgerState {
         &mut self,
         tx_id: Hash32,
         one_time_address: Address,
-        claimant_pocket: Address,
-        new_pocket_balance: Amount,
+        claimant_account: Address,
+        new_account_balance: Amount,
         fee_burned: Amount,
         claim_nullifier: Hash32,
         update_acc: bool,
     ) {
         self.remove_stealth_utxo_mem(&one_time_address, update_acc);
-        if let Some(sp) = self.pockets.get_mut(&claimant_pocket) {
+        if let Some(sp) = self.accounts.get_mut(&claimant_account) {
             let old_bal = sp.state.balance;
-            let old_h = pocket_leaf_hash(&claimant_pocket, &sp.state);
-            sp.state.balance = new_pocket_balance;
-            self.pockets_total_bits = self.pockets_total_bits - (old_bal.bits() as u128)
-                + (new_pocket_balance.bits() as u128);
+            let old_h = account_leaf_hash(&claimant_account, &sp.state);
+            sp.state.balance = new_account_balance;
+            self.accounts_total_bits = self.accounts_total_bits - (old_bal.bits() as u128)
+                + (new_account_balance.bits() as u128);
             if update_acc {
-                let new_h = pocket_leaf_hash(&claimant_pocket, &sp.state);
+                let new_h = account_leaf_hash(&claimant_account, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
             }
         }
@@ -191,18 +192,44 @@ impl LedgerState {
         self.insert_nullifier_mem(claim_nullifier, update_acc);
         // A claim runs only at a seal, so it shows its claimant alive at the seal's epoch.
         if let Some(clock) = self.seal_clock {
-            self.touch_legacy_activity_mem(&claimant_pocket, clock.epoch.0, update_acc);
+            self.touch_legacy_activity_mem(&claimant_account, clock.epoch.0, update_acc);
         }
         self.finalized_txs.insert(tx_id);
     }
 
-    pub(super) fn apply_auto_onboard_pocket(
+    pub(super) fn apply_auto_onboard_account(
         &mut self,
-        auto_onboard_pocket: Option<(Address, PublicKey, PocketState)>,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
         update_acc: bool,
     ) {
-        if let Some((addr, public_key, state)) = auto_onboard_pocket {
-            self.upsert_pocket_mem(addr, StoredPocket { public_key, state }, update_acc);
+        if let Some((addr, public_key, state)) = auto_onboard_account {
+            self.upsert_account_mem(addr, StoredAccount { public_key, state }, update_acc);
         }
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+impl LedgerState {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `remove_account_mem` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn remove_pocket_mem(
+        &mut self,
+        address: &Address,
+        update_acc: bool,
+    ) -> Option<StoredAccount> {
+        Self::remove_account_mem(self, address, update_acc)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `upsert_account_mem` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn upsert_pocket_mem(&mut self, address: Address, stored: StoredAccount, update_acc: bool) {
+        Self::upsert_account_mem(self, address, stored, update_acc)
+    }
+}
+// xcr-rename: keep-end

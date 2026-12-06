@@ -40,7 +40,7 @@ use std::sync::OnceLock;
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_types::{Address, Amount, EpochId, Hash32, VaultState};
 
-use crate::archival::ArchivedPocketStub;
+use crate::archival::ArchivedAccountStub;
 use crate::cancel_copilots::StoredCopilot;
 use crate::cancellable_sends::StoredCancellableSend;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
@@ -49,23 +49,24 @@ use crate::legacy_splits::StoredLegacyState;
 use crate::offline_allowances::StoredOfflineAllowance;
 use crate::radix_merkle::RadixMerkleSet;
 use crate::records::{
-    StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement, StoredGroupPledge,
-    StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle, StoredOrder,
-    StoredPayChannel, StoredPocket, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
+    StoredAccount, StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement,
+    StoredGroupPledge, StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle,
+    StoredOrder, StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
 use crate::state_root::StateRootCacheKey;
 
 /// Everything a node holds about the ledger: every account and contract, the totals, and the
 /// state tree behind its root. Records change it only through [`LedgerState::apply_in_memory`],
 /// so every node that applies the same records holds the same state.
+#[derive(Clone)]
 pub struct LedgerState {
     /// The seal whose operations are being applied ([`WalRecord::OpenSeal`]): the day their
     /// spends are charged to and the epoch they show their owners alive at
-    /// (`pocket_spending`). Not part of the state root: every seal sets it before it is used.
-    pub seal_clock: Option<crate::pocket_spending::SealClock>,
+    /// (`account_spending`). Not part of the state root: every seal sets it before it is used.
+    pub seal_clock: Option<crate::account_spending::SealClock>,
     pub state_tree: RadixMerkleSet,
     pub cached_state_root: OnceLock<(StateRootCacheKey, Hash32)>,
-    pub pockets_total_bits: u128,
+    pub accounts_total_bits: u128,
     pub stealth_utxos_total_bits: u128,
     pub locked_contracts_total_bits: u128,
     pub open_script_vaults_count: u32,
@@ -73,7 +74,7 @@ pub struct LedgerState {
     pub latest_epoch: EpochId,
     pub circulating_supply: Amount,
     pub total_burned: Amount,
-    pub pockets: BTreeMap<Address, StoredPocket>,
+    pub accounts: BTreeMap<Address, StoredAccount>,
     /// Published hybrid key bundles (D4), keyed by account. Each one hashes to the commitment in
     /// that account's `PublicKey`, so the state root already covers it.
     pub key_bundles: BTreeMap<Address, HybridKeyBundle>,
@@ -107,6 +108,11 @@ pub struct LedgerState {
     pub pq_pool_fast: crate::PqPoolFastState,
     /// The upgrade-signalling tally (`docs/UPGRADES.md` §3). Empty until a window begins.
     pub signal_tally: crate::SignalTallyState,
+    /// Exponential moving 1-year sum of settled fees (`docs/SUPPLY_MANAGEMENT.md` §2).
+    pub trailing_fee_ems_bits: u128,
+    /// Unreplenished balance (in bits) of cold-archived Accounts available to offset `O = min(B, M)`
+    /// when `S_live < L` (`docs/SELF_REGULATION.md` `SR-07`).
+    pub unreplenished_archived_bits: u64,
     pub liquidity_pools: BTreeMap<Hash32, StoredLiquidityPool>,
     pub amm_lp_shares: BTreeMap<(Address, Hash32), u64>,
     pub price_feeds: BTreeMap<String, BTreeMap<Address, (u64, u64)>>,
@@ -124,7 +130,7 @@ pub struct LedgerState {
     /// Protocol-native Heartbeat Legacy Split states, keyed by owner account.
     pub legacy_states: BTreeMap<Address, StoredLegacyState>,
     /// Key records of accounts that changed their key or registered an escape key
-    /// (`key_records`). Committed through each Pocket's `aux_commitment`; kept when a Pocket is
+    /// (`key_records`). Committed through each Account's `aux_commitment`; kept when an Account is
     /// archived.
     pub key_records: BTreeMap<Address, xcr_contracts::key_rotation::KeyRecord>,
     /// The release handover: the measurement and, once they retired, the epoch the release
@@ -134,9 +140,9 @@ pub struct LedgerState {
     /// Heirs' claim windows of distributed estates, keyed by the deceased owner
     /// (`legacy_splits::CascadingEstateEscrow`).
     pub estate_escrows: BTreeMap<Address, crate::legacy_splits::CascadingEstateEscrow>,
-    /// Addresses with archived pockets not yet revived, each with its nonce floor (`archival`).
-    pub archived_stubs: BTreeMap<Address, ArchivedPocketStub>,
-    /// Archive roots that still have pockets to revive, with how many.
+    /// Addresses with archived accounts not yet revived, each with its nonce floor (`archival`).
+    pub archived_stubs: BTreeMap<Address, ArchivedAccountStub>,
+    /// Archive roots that still have accounts to revive, with how many.
     pub archive_roots: BTreeMap<Hash32, u32>,
     pub archived_total_bits: u128,
     /// Restricted keys in force, by `(owner, delegate)`: the key, its role and the id of the
@@ -162,7 +168,7 @@ impl LedgerState {
             seal_clock: None,
             state_tree: RadixMerkleSet::new(),
             cached_state_root: OnceLock::new(),
-            pockets_total_bits: 0,
+            accounts_total_bits: 0,
             stealth_utxos_total_bits: 0,
             locked_contracts_total_bits: 0,
             open_script_vaults_count: 0,
@@ -170,7 +176,7 @@ impl LedgerState {
             latest_epoch: EpochId(0),
             circulating_supply: Amount::ZERO,
             total_burned: Amount::ZERO,
-            pockets: BTreeMap::new(),
+            accounts: BTreeMap::new(),
             key_bundles: BTreeMap::new(),
             stealth_utxos: BTreeMap::new(),
             miner_balances: BTreeMap::new(),
@@ -196,6 +202,8 @@ impl LedgerState {
             pq_pool_frontier: Vec::new(),
             pq_pool_fast: crate::PqPoolFastState::default(),
             signal_tally: crate::SignalTallyState::default(),
+            trailing_fee_ems_bits: 0,
+            unreplenished_archived_bits: 0,
             liquidity_pools: BTreeMap::new(),
             amm_lp_shares: BTreeMap::new(),
             price_feeds: BTreeMap::new(),
@@ -221,6 +229,43 @@ impl LedgerState {
             limited_key_spends: BTreeMap::new(),
             spent_nullifiers: BTreeSet::new(),
             finalized_txs: BTreeSet::new(),
+        }
+    }
+}
+
+impl LedgerState {
+    /// State-root leaf for `(trailing_fee_ems_bits, unreplenished_archived_bits)`, omitted when both are `0`
+    /// so networks without the supply line keep identical roots.
+    #[inline]
+    pub fn fee_year_leaf(&self) -> Option<Hash32> {
+        Self::fee_year_leaf_of(self.trailing_fee_ems_bits, self.unreplenished_archived_bits)
+    }
+
+    #[inline]
+    pub fn fee_year_leaf_of(
+        trailing_fee_ems_bits: u128,
+        unreplenished_archived_bits: u64,
+    ) -> Option<Hash32> {
+        if trailing_fee_ems_bits == 0 && unreplenished_archived_bits == 0 {
+            None
+        } else {
+            Some(xcr_crypto::domain_hash(
+                "XCR.STATE.FEE_YEAR.V1",
+                &[
+                    &trailing_fee_ems_bits.to_le_bytes(),
+                    &unreplenished_archived_bits.to_le_bytes(),
+                ],
+            ))
+        }
+    }
+
+    /// Appends a [`crate::WalRecord::SetTrailingFeeEms`] snapshot record when non-zero.
+    pub fn push_fee_year_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if self.trailing_fee_ems_bits != 0 || self.unreplenished_archived_bits != 0 {
+            out.push(crate::WalRecord::SetTrailingFeeEms {
+                trailing_fee_ems_bits: self.trailing_fee_ems_bits,
+                unreplenished_archived_bits: self.unreplenished_archived_bits,
+            });
         }
     }
 }

@@ -110,7 +110,7 @@ pub fn sign_pool_liquidity(
     if asset_units_or_lp_shares == 0 || (!is_remove && xcr_amount.is_zero()) {
         return Err("pool liquidity amounts must be > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let provider = kp.address();
     let tx_id = pool_liquidity_digest(
         chain,
@@ -122,8 +122,8 @@ pub fn sign_pool_liquidity(
         fee,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((provider, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((provider, kp.public_key(), tx_id, signature_bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,7 +166,7 @@ pub fn sign_best_price_swap(
     if amount_in_bits_or_units == 0 {
         return Err("swap input must be > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let trader = kp.address();
     let tx_id = best_price_swap_digest(
         chain,
@@ -178,22 +178,27 @@ pub fn sign_best_price_swap(
         fee,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((trader, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((trader, kp.public_key(), tx_id, signature_bytes))
 }
 
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `actor` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_pool_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
-pub fn verify_pool_sig(pubkey: &PublicKey, actor: &Address, digest: &Hash32, sig65: &[u8]) -> bool {
+pub fn verify_pool_sig(
+    pubkey: &PublicKey,
+    actor: &Address,
+    digest: &Hash32,
+    signature_bytes: &[u8],
+) -> bool {
     verify_pool_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         actor,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -204,9 +209,9 @@ pub fn verify_pool_sig_in(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, signature_bytes)
 }
 
 // ============================================================================

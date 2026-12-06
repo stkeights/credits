@@ -34,7 +34,7 @@
 //! **Deposit filter.**
 //!
 //! A merchant, exchange or treasury can set a `min_deposit` and a sender allowlist on *their own*
-//! `Spending Pocket`, to refuse unwanted `1-bit` dust.
+//! `Spending Account`, to refuse unwanted `1-bit` dust.
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
 pub fn deposit_filter_digest(
@@ -73,7 +73,7 @@ pub fn sign_deposit_filter(
     if allowlist.len() > 16 {
         return Err("deposit filter allowlist supports at most 16 addresses");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let owner = kp.address();
     let tx_id = deposit_filter_digest(
         chain,
@@ -83,10 +83,10 @@ pub fn sign_deposit_filter(
         allowlist,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((owner, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((owner, kp.public_key(), tx_id, signature_bytes))
 }
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `actor` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -95,14 +95,14 @@ pub fn verify_shield_sig(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_shield_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         actor,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -113,9 +113,9 @@ pub fn verify_shield_sig_in(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, signature_bytes)
 }
 #[cfg(test)]
 mod tests {
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn deposit_filter_signature_verifies() {
-        let prop = crate::keys::pocket_keypair(&[0x21; 32]).address();
+        let prop = crate::keys::account_keypair(&[0x21; 32]).address();
         let (own, opk, sid, ssig) = sign_deposit_filter(
             &crate::TEST_CHAIN,
             &[0x55; 32],

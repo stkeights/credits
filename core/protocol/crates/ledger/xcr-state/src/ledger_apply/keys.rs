@@ -51,11 +51,11 @@ impl LedgerState {
         address: Address,
         record: KeyRecord,
         fee_burned: Amount,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         update_acc: bool,
     ) {
         self.apply_key_record_mem(address, record, update_acc);
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         if let Some(tx_id) = tx_id {
             self.insert_nullifier_mem(tx_id, update_acc);
             self.finalized_txs.insert(tx_id);
@@ -73,13 +73,13 @@ impl LedgerState {
         key: StoredTradeKey,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
         self.apply_trade_key_mem(key, update_acc);
         self.apply_dex_and_asset_updates(order_updates, asset_updates, update_acc);
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
         self.finalized_txs.insert(tx_id);
     }
@@ -92,7 +92,7 @@ impl LedgerState {
         poll: Option<StoredPoll>,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
@@ -130,7 +130,7 @@ impl LedgerState {
             }
         }
         self.apply_dex_and_asset_updates(order_updates, asset_updates, update_acc);
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
         self.finalized_txs.insert(tx_id);
     }

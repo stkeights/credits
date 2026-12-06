@@ -65,12 +65,18 @@ use xcr_consensus::{
 };
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_net_protocol::p2p::{SealHeader, SealReserves};
+use xcr_ponc::{ComputeShare, WorkProof};
 use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool};
 
+use crate::epoch::consensus_silence_intervals;
 use crate::seal::{
-    SealShares, SupplyBeforeSeal, committee_root, seal_body_digest, seal_header_id, seal_outcome,
-    verify_seal_shares,
+    SealShares, SupplyBeforeSeal, committee_root, seal_body_digest, seal_body_digest_v2,
+    seal_header_id, seal_outcome, verify_seal_shares, verify_seal_shares_with_decay,
 };
+
+/// Canonical Mainnet `Epoch 0` seal pin (`None` prior to launch; set in the first post-launch
+/// release to refuse costless post-launch Sybil `Epoch 0` seal forgeries, `CONS-02`).
+pub const MAINNET_GENESIS_SEAL_ID: Option<Hash32> = None;
 
 /// Why a chain of seals was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +133,25 @@ impl SealLink {
     /// The committee this seal elects, as a [`QuorumCommittee`] (without key bundles).
     pub fn elected_committee(&self) -> QuorumCommittee {
         QuorumCommittee::new(
-            EpochId(self.header.epoch.0 + 1),
+            EpochId(self.header.epoch.0.saturating_add(1)),
+            self.next_committee
+                .iter()
+                .map(|&(address, public_key, weight)| QuorumMember {
+                    address,
+                    public_key,
+                    weight,
+                    wan_rtt_ms: 165,
+                })
+                .collect(),
+        )
+    }
+
+    /// Strictly validates `self.header.epoch.0.checked_add(1)` and constructs the elected
+    /// [`QuorumCommittee`] via [`QuorumCommittee::try_new`] (`CONS-03`, `CONS-06`).
+    pub fn try_elected_committee(&self) -> Option<QuorumCommittee> {
+        let next_epoch = EpochId(self.header.epoch.0.checked_add(1)?);
+        QuorumCommittee::try_new(
+            next_epoch,
             self.next_committee
                 .iter()
                 .map(|&(address, public_key, weight)| QuorumMember {
@@ -165,6 +189,8 @@ pub struct ChainTip {
     pub time_unix: u64,
     /// The Security Endurance Pool after the last seal.
     pub endurance: Amount,
+    /// Cumulative verified compute / certified committee work along this chain (`CONS-02`).
+    pub cumulative_work: u128,
 }
 
 impl ChainTip {
@@ -177,18 +203,31 @@ impl ChainTip {
             committee: None,
             time_unix: 0,
             endurance: Amount::ZERO,
+            cumulative_work: 0,
         }
     }
 
     /// The tip after `link`, which must already have been checked against this tip.
     pub fn after(chain: &ChainDomain, link: &SealLink) -> Self {
+        let link_work: u128 = match &link.proof {
+            SealProof::Genesis(shares) => shares
+                .iter()
+                .map(|(sh, _, _)| u128::from(sh.verified_weight))
+                .sum(),
+            SealProof::Certified(_) | SealProof::Handover(_) => link
+                .next_committee
+                .iter()
+                .map(|&(_, _, w)| u128::from(w))
+                .sum(),
+        };
         Self {
-            next_epoch: EpochId(link.header.epoch.0 + 1),
+            next_epoch: EpochId(link.header.epoch.0.saturating_add(1)),
             seal_id: link.seal_id(chain),
             next_epoch_seed: link.header.next_epoch_seed,
             committee: Some(link.elected_committee()),
             time_unix: link.header.time_unix,
             endurance: link.header.endurance_after,
+            cumulative_work: link_work,
         }
     }
 }
@@ -202,6 +241,35 @@ fn attach_bundles(committee: &mut QuorumCommittee, bundles: &BTreeMap<Address, H
     }
 }
 
+/// Verifies `certificate` against `committee` under the prolonged-silence quorum threshold
+/// ([`QuorumCommittee::quorum_threshold_after_silence`], `SR-20`). Below `4,320` unsealed
+/// intervals (72 hours) or `64` verified PoNC CPU shares, this enforces the strict
+/// `floor(2 * W / 3) + 1` threshold identically to [`SealCertificate::verify`].
+pub fn verify_certificate_after_silence(
+    chain: &ChainDomain,
+    committee: &QuorumCommittee,
+    certificate: &SealCertificate,
+    silent_intervals: u64,
+    verified_cpu_shares: usize,
+) -> bool {
+    if committee.epoch != certificate.epoch
+        || certificate.precommits.is_empty()
+        || certificate.precommits.len() > committee.members().len()
+    {
+        return false;
+    }
+    let threshold = committee.quorum_threshold_after_silence(silent_intervals, verified_cpu_shares);
+    if threshold == committee.quorum_threshold() {
+        return certificate.verify(chain, committee);
+    }
+    let signers = certificate.signers_in(chain, committee);
+    if signers.len() != certificate.precommits.len() {
+        return false;
+    }
+    let weight: u128 = signers.values().map(|&w| u128::from(w)).sum();
+    weight >= u128::from(threshold)
+}
+
 /// Checks `link` against `tip` and returns the tip after it. `bundles` holds the hybrid
 /// validator key bundles the certificate's signers need; `min_genesis_authors` is how many
 /// distinct authors Epoch 0's seal needs (`min_quorum_peers`).
@@ -213,7 +281,150 @@ pub fn check_seal_link(
     link: &SealLink,
     bundles: &BTreeMap<Address, HybridKeyBundle>,
 ) -> Result<ChainTip, ChainRejected> {
+    let default_pin = if rules.network() == NetworkProfile::Mainnet {
+        MAINNET_GENESIS_SEAL_ID
+    } else {
+        None
+    };
+    check_seal_link_with_genesis_pin(
+        chain,
+        rules,
+        min_genesis_authors,
+        default_pin,
+        tip,
+        link,
+        bundles,
+    )
+}
+
+pub fn check_seal_link_with_genesis_pin(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    expected_genesis_seal_id: Option<Hash32>,
+    tip: &ChainTip,
+    link: &SealLink,
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+) -> Result<ChainTip, ChainRejected> {
+    check_seal_link_inner(
+        chain,
+        rules,
+        min_genesis_authors,
+        expected_genesis_seal_id,
+        tip,
+        link,
+        bundles,
+        None,
+    )
+}
+
+/// Checks a certified `link` after prolonged unsealed silence (`>= 72` hours, `SR-20`),
+/// verifying `recovery_shares` against `(link.header.epoch, link.header.epoch_seed)` before
+/// allowing [`QuorumCommittee::quorum_threshold_after_silence`] to step down below `2/3 + 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_seal_link_after_prolonged_silence(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    tip: &ChainTip,
+    link: &SealLink,
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+    epoch_interval_secs: u64,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    recovery_shares: &[(ComputeShare, PublicKey, PublicKey)],
+) -> Result<ChainTip, ChainRejected> {
+    let default_pin = if rules.network() == NetworkProfile::Mainnet {
+        MAINNET_GENESIS_SEAL_ID
+    } else {
+        None
+    };
+    let silence_context = match &link.proof {
+        SealProof::Certified(certificate) => {
+            let silent_intervals = consensus_silence_intervals(
+                tip.time_unix,
+                link.header.time_unix,
+                epoch_interval_secs,
+                certificate.round,
+            );
+            let verified = verify_seal_shares_with_decay(
+                rules,
+                link.header.epoch,
+                &link.header.epoch_seed,
+                last_seal_shares,
+                recovery_shares,
+                silent_intervals,
+            )
+            .map_err(|r| ChainRejected(r.0))?;
+            let verified_cpu_shares = verified
+                .dag
+                .shares()
+                .iter()
+                .filter(|sh| matches!(sh.work, WorkProof::CpuVm { .. }))
+                .count();
+            for (addr, pk, _) in &link.next_committee {
+                let ok = verified
+                    .directory
+                    .binary_search_by(|(a, _, _)| a.cmp(addr))
+                    .is_ok_and(|idx| verified.directory[idx].1 == *pk);
+                if !ok {
+                    return Err(ChainRejected(
+                        "the committee a seal elects is not backed by its verified shares",
+                    ));
+                }
+            }
+            if link.next_committee.len() >= 3 {
+                let total: u128 = link
+                    .next_committee
+                    .iter()
+                    .map(|&(_, _, w)| u128::from(w))
+                    .sum();
+                let n = link.next_committee.len();
+                if link.next_committee.iter().any(|&(_, _, w)| {
+                    if n >= 4 {
+                        u128::from(w) * 3 >= total
+                    } else {
+                        u128::from(w) * 3 > total
+                    }
+                }) {
+                    return Err(ChainRejected("a seal elects a malformed committee"));
+                }
+            }
+            Some((silent_intervals, verified_cpu_shares))
+        }
+        _ => None,
+    };
+    check_seal_link_inner(
+        chain,
+        rules,
+        min_genesis_authors,
+        default_pin,
+        tip,
+        link,
+        bundles,
+        silence_context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_seal_link_inner(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    expected_genesis_seal_id: Option<Hash32>,
+    tip: &ChainTip,
+    link: &SealLink,
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+    silence_relief: Option<(u64, usize)>,
+) -> Result<ChainTip, ChainRejected> {
     let header = &link.header;
+    // CONS-03: Reject `EpochId(u64::MAX)` before any arithmetic or committee construction.
+    let next_epoch = header
+        .epoch
+        .0
+        .checked_add(1)
+        .map(EpochId)
+        .ok_or(ChainRejected("seal epoch overflow"))?;
+
     if let SealProof::Handover(_) = &link.proof {
         // A skip link: from the checkpoint seal the tip is at to the next checkpoint seal. Its
         // previous seal and seed belong to seals it skips, so the handover vouches for them.
@@ -240,22 +451,28 @@ pub fn check_seal_link(
     if header.time_unix < tip.time_unix {
         return Err(ChainRejected("a seal is dated before the seal before it"));
     }
-    let elected = link.elected_committee();
-    let max_members = rules
-        .rules_at(EpochId(header.epoch.0 + 1))
-        .max_committee_members;
-    if elected.members().len() != link.next_committee.len()
-        || elected.members().is_empty()
-        || elected.members().len() > max_members
+    // CONS-08: Accommodate signalled `max_committee_members` upgrades across `Handover` skip-links
+    // when intermediate epochs were skipped, while sequential links enforce exact `rules_at`.
+    let max_members = if matches!(link.proof, SealProof::Handover(_)) {
+        rules.max_signalled_committee_bound_at(next_epoch)
+    } else {
+        rules.rules_at(next_epoch).max_committee_members
+    };
+    if link.next_committee.is_empty()
+        || link.next_committee.len() > max_members
         || link
             .next_committee
             .windows(2)
             .any(|pair| pair[0].0 >= pair[1].0)
-        || link
-            .next_committee
-            .iter()
-            .any(|(address, public_key, _)| public_key.to_address() != *address)
     {
+        return Err(ChainRejected("a seal elects a malformed committee"));
+    }
+    // CONS-06: Validate zero weights, public-key addresses, and `u64` weight-sum overflow via
+    // `try_elected_committee` (`QuorumCommittee::try_new`) BEFORE certificate verification.
+    let Some(elected) = link.try_elected_committee() else {
+        return Err(ChainRejected("a seal elects a malformed committee"));
+    };
+    if elected.members().len() != link.next_committee.len() {
         return Err(ChainRejected("a seal elects a malformed committee"));
     }
     if committee_root(&elected) != header.next_committee_root {
@@ -264,23 +481,23 @@ pub fn check_seal_link(
         ));
     }
     let id = link.seal_id(chain);
-    match (&link.proof, &tip.committee) {
+    let verified_work_delta: u128 = match (&link.proof, &tip.committee) {
         (SealProof::Genesis(shares), None) => {
             if header.epoch != EpochId(0) || tip.seal_id != Hash32::ZERO {
                 return Err(ChainRejected("only Epoch 0's seal is proven by work"));
+            }
+            if let Some(pinned) = expected_genesis_seal_id
+                && id != pinned
+            {
+                return Err(ChainRejected(
+                    "Epoch 0's seal does not match the pinned genesis seal",
+                ));
             }
             let verified = verify_seal_shares(rules, EpochId(0), &header.epoch_seed, &[], shares)
                 .map_err(|rejected| ChainRejected(rejected.0))?;
             if verified.voting_author_count() < min_genesis_authors.max(1) {
                 return Err(ChainRejected(
                     "Epoch 0's seal carries work from too few authors",
-                ));
-            }
-            if header.body_digest
-                != seal_body_digest(&[], &SealReserves::default(), Amount::ZERO, shares)
-            {
-                return Err(ChainRejected(
-                    "Epoch 0's seal is not the one its header names",
                 ));
             }
             let outcome = seal_outcome(
@@ -294,6 +511,22 @@ pub fn check_seal_link(
                     balance: tip.endurance,
                 },
             );
+            let expected_body = if outcome.uses_supply_line_body_v2 {
+                seal_body_digest_v2(
+                    &[],
+                    &SealReserves::default(),
+                    Amount::ZERO,
+                    shares,
+                    outcome.trailing_fee_ems_after_bits,
+                )
+            } else {
+                seal_body_digest(&[], &SealReserves::default(), Amount::ZERO, shares)
+            };
+            if header.body_digest != expected_body {
+                return Err(ChainRejected(
+                    "Epoch 0's seal is not the one its header names",
+                ));
+            }
             if outcome.next_epoch_seed != header.next_epoch_seed
                 || committee_root(&outcome.next_committee) != header.next_committee_root
                 || outcome.endurance_after.balance != header.endurance_after
@@ -302,6 +535,12 @@ pub fn check_seal_link(
                     "Epoch 0's seal does not lead where its header says",
                 ));
             }
+            verified
+                .dag
+                .shares()
+                .iter()
+                .map(|sh| u128::from(sh.verified_weight))
+                .sum()
         }
         (SealProof::Certified(certificate), Some(committee)) => {
             if committee.epoch != header.epoch
@@ -312,14 +551,25 @@ pub fn check_seal_link(
             }
             let mut committee = committee.clone();
             attach_bundles(&mut committee, bundles);
-            if !certificate.verify(chain, &committee) {
+            let verified_ok = match silence_relief {
+                Some((silent_intervals, verified_cpu_shares)) => verify_certificate_after_silence(
+                    chain,
+                    &committee,
+                    certificate,
+                    silent_intervals,
+                    verified_cpu_shares,
+                ),
+                None => certificate.verify(chain, &committee),
+            };
+            if !verified_ok {
                 return Err(ChainRejected(
                     "a seal's certificate is not signed by a quorum of its committee",
                 ));
             }
+            u128::from(committee.total_weight())
         }
         (SealProof::Handover(handover), Some(committee)) => {
-            if handover.from_epoch.0 + 1 != tip.next_epoch.0
+            if handover.from_epoch.0.checked_add(1) != Some(tip.next_epoch.0)
                 || handover.from_seal_id != tip.seal_id
                 || handover.to_epoch != header.epoch
                 || handover.to_seal_id != id
@@ -333,6 +583,7 @@ pub fn check_seal_link(
                     "a handover is not signed by a quorum of the checkpoint committee",
                 ));
             }
+            u128::from(committee.total_weight())
         }
         (SealProof::Genesis(_), Some(_)) => {
             return Err(ChainRejected("only Epoch 0's seal is proven by work"));
@@ -340,8 +591,12 @@ pub fn check_seal_link(
         (SealProof::Certified(_) | SealProof::Handover(_), None) => {
             return Err(ChainRejected("Epoch 0's seal must be proven by its work"));
         }
-    }
-    Ok(ChainTip::after(chain, link))
+    };
+    let mut next_tip = ChainTip::after(chain, link);
+    next_tip.next_epoch = next_epoch;
+    next_tip.committee = Some(elected);
+    next_tip.cumulative_work = tip.cumulative_work.saturating_add(verified_work_delta);
+    Ok(next_tip)
 }
 
 /// Whether a node whose only seal is an Epoch 0 that no certificate has followed yet may leave
@@ -390,6 +645,38 @@ pub fn check_seal_chain(
     links: &[SealLink],
     bundles: &BTreeMap<Address, HybridKeyBundle>,
 ) -> Result<Vec<ChainTip>, ChainRejected> {
+    let default_pin = if rules.network() == NetworkProfile::Mainnet {
+        MAINNET_GENESIS_SEAL_ID
+    } else {
+        None
+    };
+    check_seal_chain_with_genesis_pin(
+        chain,
+        rules,
+        min_genesis_authors,
+        default_pin,
+        trusted,
+        links,
+        bundles,
+    )
+}
+
+pub fn check_seal_chain_with_genesis_pin(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    expected_genesis_seal_id: Option<Hash32>,
+    trusted: &[ChainTip],
+    links: &[SealLink],
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+) -> Result<Vec<ChainTip>, ChainRejected> {
+    // CONS-03: Reject `EpochId(u64::MAX)` on any untrusted link upfront before matching `trusted`.
+    if links
+        .iter()
+        .any(|link| link.header.epoch.0.checked_add(1).is_none())
+    {
+        return Err(ChainRejected("seal epoch overflow"));
+    }
     let mut start = None;
     for from in trusted {
         if from.next_epoch == EpochId(0) {
@@ -398,7 +685,7 @@ pub fn check_seal_chain(
         }
         let Some(joined) = links
             .iter()
-            .position(|link| link.header.epoch.0 + 1 == from.next_epoch.0)
+            .position(|link| link.header.epoch.0.checked_add(1) == Some(from.next_epoch.0))
         else {
             continue;
         };
@@ -418,7 +705,15 @@ pub fn check_seal_chain(
     let mut tip = from.clone();
     let mut tips = Vec::with_capacity(links.len() - start);
     for link in &links[start..] {
-        tip = check_seal_link(chain, rules, min_genesis_authors, &tip, link, bundles)?;
+        tip = check_seal_link_with_genesis_pin(
+            chain,
+            rules,
+            min_genesis_authors,
+            expected_genesis_seal_id,
+            &tip,
+            link,
+            bundles,
+        )?;
         tips.push(tip.clone());
     }
     Ok(tips)
@@ -460,4 +755,388 @@ pub fn check_certified_snapshot(
         ));
     }
     Ok((at.clone(), tips))
+}
+
+/// Stateful seal-chain verifier (`CONS-02`) supporting an optional post-launch genesis seal pin
+/// (`expected_genesis_seal_id`) and verified cumulative-work tracking (`cumulative_work: u128`) so
+/// initial sync can replace an unpinned, unfinalized `Epoch 0`-only provisional chain when a valid
+/// chain with strictly higher verified cumulative work / certified handovers arrives, while
+/// refusing forged genesis forks once pinned or finalized by a committee certificate.
+#[derive(Clone, Debug)]
+pub struct SealChain {
+    chain: ChainDomain,
+    rules: RuleSchedule,
+    min_genesis_authors: usize,
+    epoch0_seed: Hash32,
+    expected_genesis_seal_id: Option<Hash32>,
+    links: Vec<SealLink>,
+    tips: Vec<ChainTip>,
+    cumulative_work: u128,
+}
+
+impl SealChain {
+    pub fn new(
+        chain: ChainDomain,
+        rules: RuleSchedule,
+        min_genesis_authors: usize,
+        epoch0_seed: Hash32,
+    ) -> Self {
+        let expected_genesis_seal_id = if rules.network() == NetworkProfile::Mainnet {
+            MAINNET_GENESIS_SEAL_ID
+        } else {
+            None
+        };
+        Self {
+            chain,
+            rules,
+            min_genesis_authors,
+            epoch0_seed,
+            expected_genesis_seal_id,
+            links: Vec::new(),
+            tips: Vec::new(),
+            cumulative_work: 0,
+        }
+    }
+
+    /// Configures an explicit genesis `Epoch 0` seal pin (`Some(seal_id)` post-launch).
+    pub fn with_expected_genesis_seal(mut self, expected_genesis_seal_id: Option<Hash32>) -> Self {
+        self.expected_genesis_seal_id = expected_genesis_seal_id;
+        self
+    }
+
+    #[inline]
+    pub const fn expected_genesis_seal_id(&self) -> Option<Hash32> {
+        self.expected_genesis_seal_id
+    }
+
+    #[inline]
+    pub const fn cumulative_work(&self) -> u128 {
+        self.cumulative_work
+    }
+
+    pub fn links(&self) -> &[SealLink] {
+        &self.links
+    }
+
+    pub fn latest_tip(&self) -> ChainTip {
+        self.tips
+            .last()
+            .cloned()
+            .unwrap_or_else(|| ChainTip::genesis(self.epoch0_seed))
+    }
+
+    /// Returns `true` iff this chain currently holds only an unpinned, unfinalized `Epoch 0` seal
+    /// with zero `Certified` or `Handover` follow-up seals.
+    pub fn is_unfinalized_epoch0_only(&self) -> bool {
+        self.expected_genesis_seal_id.is_none()
+            && self.links.len() == 1
+            && matches!(self.links[0].proof, SealProof::Genesis(_))
+    }
+
+    /// Verifies and adopts an incoming batch of seals / handovers (`CONS-02`):
+    /// - Enforces `expected_genesis_seal_id` whenever pinned.
+    /// - Extends the existing chain from trusted tips when `incoming` continues it.
+    /// - Replaces a provisional, unpinned `Epoch 0`-only chain when `incoming` is a valid chain
+    ///   from `Epoch 0` with strictly higher verified cumulative work (and either certified
+    ///   committee follow-up/handover links, `> 1/3` own-committee support, or strictly heavier
+    ///   verified `Epoch 0` work), preventing permanent fake-Epoch-0 lock-in during initial sync.
+    pub fn accept_handover_batch(
+        &mut self,
+        incoming: &[SealLink],
+        bundles: &BTreeMap<Address, HybridKeyBundle>,
+    ) -> Result<ChainTip, ChainRejected> {
+        if incoming.is_empty() {
+            return Ok(self.latest_tip());
+        }
+        let genesis_tip = ChainTip::genesis(self.epoch0_seed);
+        if self.links.is_empty() {
+            let new_tips = check_seal_chain_with_genesis_pin(
+                &self.chain,
+                &self.rules,
+                self.min_genesis_authors,
+                self.expected_genesis_seal_id,
+                std::slice::from_ref(&genesis_tip),
+                incoming,
+                bundles,
+            )?;
+            if let Some(last) = new_tips.last() {
+                self.cumulative_work = last.cumulative_work;
+                self.links = incoming.to_vec();
+                self.tips = new_tips;
+            }
+            return Ok(self.latest_tip());
+        }
+
+        let mut trusted = Vec::with_capacity(3);
+        if let Some(last) = self.tips.last() {
+            trusted.push(last.clone());
+        }
+        for (link, tip) in self.links.iter().zip(self.tips.iter()).rev() {
+            if is_checkpoint(self.rules.network(), link.header.epoch)
+                && trusted.first().map(|t| t.seal_id) != Some(tip.seal_id)
+            {
+                trusted.push(tip.clone());
+                break;
+            }
+        }
+
+        match check_seal_chain_with_genesis_pin(
+            &self.chain,
+            &self.rules,
+            self.min_genesis_authors,
+            self.expected_genesis_seal_id,
+            &trusted,
+            incoming,
+            bundles,
+        ) {
+            Ok(appended_tips) => {
+                if let Some(last) = appended_tips.last() {
+                    let existing_len = incoming.len().saturating_sub(appended_tips.len());
+                    self.cumulative_work = last.cumulative_work;
+                    self.links.extend_from_slice(&incoming[existing_len..]);
+                    self.tips.extend(appended_tips);
+                }
+                Ok(self.latest_tip())
+            }
+            Err(err) if self.is_unfinalized_epoch0_only() => {
+                let candidate_tips = check_seal_chain_with_genesis_pin(
+                    &self.chain,
+                    &self.rules,
+                    self.min_genesis_authors,
+                    self.expected_genesis_seal_id,
+                    std::slice::from_ref(&genesis_tip),
+                    incoming,
+                    bundles,
+                )?;
+                let Some(candidate_last) = candidate_tips.last() else {
+                    return Err(err);
+                };
+                let has_certified_followup = incoming
+                    .iter()
+                    .any(|l| matches!(l.proof, SealProof::Certified(_) | SealProof::Handover(_)));
+                let own_backs = self
+                    .tips
+                    .first()
+                    .and_then(|t| t.committee.as_ref())
+                    .is_some_and(|own| backs_rival_genesis(&self.chain, own, incoming));
+                if candidate_last.cumulative_work > self.cumulative_work
+                    && (has_certified_followup || own_backs || incoming.len() == 1)
+                {
+                    self.cumulative_work = candidate_last.cumulative_work;
+                    self.links = incoming.to_vec();
+                    self.tips = candidate_tips;
+                    Ok(self.latest_tip())
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod prolonged_silence_chain_tests {
+    use super::*;
+    use xcr_consensus::{
+        MIN_PROLONGED_SILENCE_CPU_SHARES, PROLONGED_SILENCE_START_INTERVALS,
+        PROLONGED_SILENCE_STEP_INTERVALS, SealPrecommit, SealVoteKind, seal_vote_message,
+    };
+    use xcr_crypto::{Keypair, SignatureScheme, domain_hash};
+
+    #[test]
+    fn prolonged_silence_certificate_and_link_require_72h_plus_64_cpu_shares_and_exceed_one_third()
+    {
+        let chain = ChainDomain::new("xcr-silence-test", Hash32::ZERO);
+        let fast_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.min_cpu_zero_bits = 1;
+                r.ponc_vm = xcr_ponc::PoncVmConfig {
+                    scratchpad_words: 64,
+                    rounds: 64,
+                };
+            })
+            .expect("fast test schedule");
+        let r1 = fast_rules.rules_at(EpochId(1));
+
+        // 6 equal-weight committee members (`W = 600`, strict = `401`, floor = `201`).
+        let mut keys: Vec<Keypair> = (0..6u8)
+            .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [0x20 + i; 32]))
+            .collect();
+        keys.sort_by_key(|k| k.address());
+        let committee = QuorumCommittee::new(
+            EpochId(1),
+            keys.iter()
+                .map(|kp| QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 40,
+                })
+                .collect(),
+        );
+        let tip = ChainTip {
+            next_epoch: EpochId(1),
+            seal_id: domain_hash("XCR.TEST", &[b"parent"]),
+            next_epoch_seed: domain_hash("XCR.TEST", &[b"seed1"]),
+            committee: Some(committee.clone()),
+            time_unix: 10_000,
+            endurance: Amount::ZERO,
+            cumulative_work: 600,
+        };
+
+        // Mine 64 real CPU shares across 32 authors (2 shares each, or 64 distinct authors).
+        let recovery_shares: Vec<(ComputeShare, PublicKey, PublicKey)> = (0
+            ..MIN_PROLONGED_SILENCE_CPU_SHARES)
+            .map(|idx| {
+                let mut s = [0x80u8; 32];
+                s[0] = idx as u8;
+                let miner = Keypair::from_seed(SignatureScheme::Ed25519, s);
+                let sh = ComputeShare::mine_cpu_share(
+                    EpochId(1),
+                    &tip.next_epoch_seed,
+                    miner.address(),
+                    None,
+                    vec![],
+                    0,
+                    r1.min_cpu_zero_bits,
+                    &r1.ponc_vm,
+                );
+                (sh, miner.public_key(), miner.public_key())
+            })
+            .collect();
+
+        // Build an elected committee from the first 4 recovery miners (each capped <= 1/3).
+        let mut next_members: Vec<QuorumMember> = recovery_shares[..4]
+            .iter()
+            .map(|(sh, pk, _)| QuorumMember {
+                address: sh.author,
+                public_key: *pk,
+                weight: 10,
+                wan_rtt_ms: 40,
+            })
+            .collect();
+        next_members.sort_by_key(|m| m.address);
+        let next_comm = QuorumCommittee::new(EpochId(2), next_members);
+
+        // Round corresponding to 72h + 4 steps (96h): threshold drops from 401 -> 401 - 5*25 = 276,
+        // so 3 of 6 surviving members (`weight = 300 > 276`) suffice, while 2 of 6 (`200 <= W/3`) fail!
+        let silent_intervals =
+            PROLONGED_SILENCE_START_INTERVALS + 4 * PROLONGED_SILENCE_STEP_INTERVALS;
+        let round = (silent_intervals as u32) * 4;
+        let header = SealHeader {
+            epoch: EpochId(1),
+            epoch_seed: tip.next_epoch_seed,
+            prev_seal_id: tip.seal_id,
+            time_unix: tip.time_unix + 180,
+            body_digest: domain_hash("XCR.TEST", &[b"body"]),
+            next_epoch_seed: domain_hash("XCR.TEST", &[b"seed2"]),
+            next_committee_root: committee_root(&next_comm),
+            endurance_after: Amount::ZERO,
+        };
+        let seal_id = seal_header_id(&chain, &header);
+
+        let sign_with = |count: usize, keys: &mut [Keypair]| -> SealCertificate {
+            let root = domain_hash("XCR.TEST", &[b"state"]);
+            let precommits = keys[..count]
+                .iter_mut()
+                .map(|kp| {
+                    let msg = seal_vote_message(
+                        &chain,
+                        EpochId(1),
+                        round,
+                        SealVoteKind::Precommit,
+                        Some(&seal_id),
+                        &root,
+                    );
+                    SealPrecommit {
+                        validator: kp.address(),
+                        state_root: root,
+                        signature: kp.sign(msg.as_bytes()).to_bytes(),
+                    }
+                })
+                .collect();
+            SealCertificate {
+                epoch: EpochId(1),
+                round,
+                seal_id,
+                precommits,
+            }
+        };
+
+        let cert_half = sign_with(3, &mut keys); // weight 300 (50%)
+        let cert_third = sign_with(2, &mut keys); // weight 200 (1/3)
+
+        // 1. Header-only `check_seal_link` ALWAYS enforces strict 2/3 + 1 (`401`).
+        let link_half = SealLink {
+            header: header.clone(),
+            proof: SealProof::Certified(cert_half.clone()),
+            next_committee: SealLink::seats_of(&next_comm),
+        };
+        assert!(
+            check_seal_link(&chain, &fast_rules, 3, &tip, &link_half, &BTreeMap::new()).is_err()
+        );
+
+        // 2. `< 72h` or `< 64` CPU shares rejects `cert_half`.
+        assert!(!verify_certificate_after_silence(
+            &chain, &committee, &cert_half, 1_440, 64
+        ));
+        assert!(
+            check_seal_link_after_prolonged_silence(
+                &chain,
+                &fast_rules,
+                3,
+                &tip,
+                &link_half,
+                &BTreeMap::new(),
+                60,
+                &[],
+                &recovery_shares[..63],
+            )
+            .is_err()
+        );
+
+        // 3. `>= 72h` (here 96h) + `64` verified CPU shares accepts `cert_half` (`weight = 300`).
+        let next_tip = check_seal_link_after_prolonged_silence(
+            &chain,
+            &fast_rules,
+            3,
+            &tip,
+            &link_half,
+            &BTreeMap::new(),
+            60,
+            &[],
+            &recovery_shares,
+        )
+        .expect("50% surviving committee must recover after >= 72h with 64 verified CPU shares");
+        assert_eq!(next_tip.next_epoch, EpochId(2));
+
+        // 4. `<= 1/3` minority (`weight = 200 <= 600 / 3`) is NEVER accepted at any silence duration.
+        assert!(!verify_certificate_after_silence(
+            &chain,
+            &committee,
+            &cert_third,
+            u64::MAX,
+            128
+        ));
+        let link_third = SealLink {
+            header,
+            proof: SealProof::Certified(cert_third),
+            next_committee: SealLink::seats_of(&next_comm),
+        };
+        assert!(
+            check_seal_link_after_prolonged_silence(
+                &chain,
+                &fast_rules,
+                3,
+                &tip,
+                &link_third,
+                &BTreeMap::new(),
+                60,
+                &[],
+                &recovery_shares,
+            )
+            .is_err()
+        );
+    }
 }

@@ -38,7 +38,7 @@
 //! Drives the continuous progression of Credits (`XCR`) from `Block 0` (`Supply == 0.000000 XCR`)
 //! across PoNC Share-DAG epochs, dynamic micro-fee updates, closed-loop `70/15/15`
 //! `SecurityEndurancePool` + `15%` fee-burn accounting, `>= 85%` compute governance, and the
-//! sealed work-per-credit rate (`EndogenousThermodynamicIndex`).
+//! sealed work-per-credit rate (`WorkPerCreditEma`).
 
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_ponc::{EpochSettlement, EpochShareDag};
@@ -51,7 +51,7 @@ use crate::btc_genesis::{
     BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules, GenesisCrossing,
     verify_mainnet_genesis_chain,
 };
-use crate::{EndogenousThermodynamicIndex, QuorumCommittee, UpgradeGovernanceEngine};
+use crate::{QuorumCommittee, UpgradeGovernanceEngine, WorkPerCreditEma};
 
 /// Canonical Mainnet `Epoch 0` Fair-Launch unlock timestamp:
 /// **Friday, 1 January 2027 at `00:00:00 UTC` (`1,798,761,600` Unix seconds)** — New Year's Day 2027 (`∀` — "For All").
@@ -343,7 +343,7 @@ pub struct EpochLifecycleEngine {
     pub governance: UpgradeGovernanceEngine,
     pub phase: MonetaryPhase,
     pub fee_controller: DynamicFeeController,
-    pub work_rate: EndogenousThermodynamicIndex,
+    pub work_rate: WorkPerCreditEma,
     pub active_committee: Option<QuorumCommittee>,
 }
 
@@ -370,7 +370,7 @@ impl EpochLifecycleEngine {
             governance: UpgradeGovernanceEngine::new(),
             phase,
             fee_controller: DynamicFeeController::new_default(),
-            work_rate: EndogenousThermodynamicIndex::new(1_000_000),
+            work_rate: WorkPerCreditEma::new(1_000_000),
             active_committee: None,
         }
     }
@@ -388,7 +388,7 @@ impl EpochLifecycleEngine {
     ) -> EpochTransitionReport {
         assert_eq!(share_dag.epoch, self.current_epoch);
 
-        let endurance_drip = self.endurance_pool.drip_for_epoch();
+        let endurance_drip = self.endurance_pool.release_for_epoch();
         let settlement =
             share_dag.settle_epoch_with_endurance(collected_epoch_fees, endurance_drip);
         self.endurance_pool.deposit(settlement.endurance_deposited);

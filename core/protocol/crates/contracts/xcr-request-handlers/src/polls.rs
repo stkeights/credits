@@ -42,7 +42,7 @@ use xcr_contracts::polls::{
     verify_gov_sig_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_state::{LedgerState, StoredPoll, WalRecord};
+use xcr_state::{LedgerState, MAX_POLL_VOTERS, StoredPoll, WalRecord};
 use xcr_types::{Address, Amount, ChainDomain};
 
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
@@ -72,7 +72,7 @@ pub fn action(
         deadline_unix,
         choice,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -83,7 +83,7 @@ pub fn action(
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(state, *tx_id, Amount::ZERO, "poll action already recorded");
     }
-    if !state.pockets.contains_key(actor) {
+    if !state.accounts.contains_key(actor) {
         return reject(state, *tx_id, "actor Pocket not found");
     }
     match *kind {
@@ -102,18 +102,18 @@ pub fn action(
             );
             if expected != *tx_id
                 || title.is_empty()
-                || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, sig65)
+                || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
             {
                 return reject(state, *tx_id, "invalid poll signature");
             }
             if *deadline_unix <= ctx.now_unix {
                 return reject(state, *tx_id, "the poll's deadline has already passed");
             }
-            let cur_bal = state.pockets[actor].state.balance;
+            let cur_bal = state.accounts[actor].state.balance;
             let Some(new_bal) = cur_bal.checked_sub(ctx.min_fee) else {
                 return reject(state, *tx_id, "insufficient fee balance");
             };
-            let fs = charge_split(ctx.supply_floor_bps, ctx.min_fee);
+            let fs = charge_split(ctx.legacy_supply_floor_bps, ctx.min_fee);
             Change::receipt(
                 vec![WalRecord::UpsertGovOrShield {
                     tx_id: *tx_id,
@@ -128,7 +128,7 @@ pub fn action(
                     }),
                     delegate_update: None,
                     shield: None,
-                    pocket_updates: vec![(*actor, new_bal)],
+                    account_updates: vec![(*actor, new_bal)],
                     fee_burned: fs.burned,
                 }],
                 Some(fs),
@@ -138,9 +138,18 @@ pub fn action(
             )
         }
         1 => {
+            if !state.wallet_holds_xcr(actor) {
+                return reject(
+                    state,
+                    *tx_id,
+                    "delegating voting weight requires a funded wallet",
+                );
+            }
             let delegate = Address::from_bytes(target_id.0);
             let expected = poll_delegate_digest(chain, actor, &delegate, salt);
-            if expected != *tx_id || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, sig65) {
+            if expected != *tx_id
+                || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
+            {
                 return reject(state, *tx_id, "invalid delegate delegate sig");
             }
             // The record moves no XCR, so the actor's balance after it is the balance now.
@@ -150,12 +159,12 @@ pub fn action(
                     poll: None,
                     delegate_update: Some((*actor, delegate)),
                     shield: None,
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 }],
                 None,
                 *tx_id,
-                state.pockets[actor].state.balance,
+                state.accounts[actor].state.balance,
                 format!(
                     "liquid delegate voting power delegated to {} (0 XCR locked)",
                     delegate.short_hex()
@@ -169,7 +178,7 @@ pub fn action(
             let expected = poll_vote_digest(chain, target_id, actor, *choice);
             if *choice > 2
                 || expected != *tx_id
-                || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, sig65)
+                || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
             {
                 return reject(state, *tx_id, "invalid poll vote signature");
             }
@@ -177,9 +186,19 @@ pub fn action(
             if ctx.now_unix >= prop.deadline_unix {
                 return reject(state, *tx_id, "this poll has closed");
             }
+            if !state.wallet_holds_xcr(actor) {
+                return reject(state, *tx_id, "voting in a poll requires a funded wallet");
+            }
             if let Some(slot) = prop.votes.iter_mut().find(|(v, _)| v == actor) {
                 slot.1 = *choice;
             } else {
+                if prop.votes.len() >= MAX_POLL_VOTERS {
+                    return reject(
+                        state,
+                        *tx_id,
+                        "this poll has reached the maximum voter limit",
+                    );
+                }
                 prop.votes.push((*actor, *choice));
             }
             let label = match *choice {
@@ -194,12 +213,12 @@ pub fn action(
                     poll: Some(prop),
                     delegate_update: None,
                     shield: None,
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
                 }],
                 None,
                 *target_id,
-                state.pockets[actor].state.balance,
+                state.accounts[actor].state.balance,
                 format!("recorded `{label}` vote on poll"),
             )
         }
@@ -220,7 +239,7 @@ pub fn summary(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let mut delegate_weight_sum: BTreeMap<Address, u128> = BTreeMap::new();
     for (&delegator, &delegate) in &state.poll_delegations {
         distinct_delegates.insert(delegate);
-        if let Some(sp) = state.pockets.get(&delegator) {
+        if let Some(sp) = state.accounts.get(&delegator) {
             *delegate_weight_sum.entry(delegate).or_insert(0) += sp.state.balance.bits() as u128;
         }
     }
@@ -241,7 +260,7 @@ pub fn summary(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
             let mut tallies = [0u128; 3];
             for (&voter, &ch) in &direct_map {
                 let own_w = state
-                    .pockets
+                    .accounts
                     .get(&voter)
                     .map_or(0u128, |sp| sp.state.balance.bits() as u128);
                 let del_w = delegate_weight_sum.get(&voter).copied().unwrap_or(0);
@@ -251,7 +270,7 @@ pub fn summary(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
             for &voter in direct_map.keys() {
                 if let Some(&delegate) = state.poll_delegations.get(&voter)
                     && let Some(&delegate_ch) = direct_map.get(&delegate)
-                    && let Some(sp) = state.pockets.get(&voter)
+                    && let Some(sp) = state.accounts.get(&voter)
                 {
                     tallies[choice_bucket(delegate_ch)] -= sp.state.balance.bits() as u128;
                 }

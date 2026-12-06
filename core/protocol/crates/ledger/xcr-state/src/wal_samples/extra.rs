@@ -61,9 +61,9 @@ pub fn edge_cases() -> Vec<Sample> {
             format!("SettleCheck.pockets{n}"),
             WalRecord::SettleCheck {
                 check_id: m.hash(),
-                pocket_updates: m.pockets(n),
+                account_updates: m.accounts(n),
                 fee_burned: m.amt(),
-                auto_onboard_pocket: None,
+                auto_onboard_account: None,
             },
         );
         edge(
@@ -72,7 +72,7 @@ pub fn edge_cases() -> Vec<Sample> {
                 tx_id: m.hash(),
                 order_updates: m.orders(n),
                 asset_updates: vec![],
-                pocket_updates: vec![],
+                account_updates: vec![],
                 fee_burned: m.amt(),
             },
         );
@@ -82,7 +82,7 @@ pub fn edge_cases() -> Vec<Sample> {
                 tx_id: m.hash(),
                 order_updates: vec![],
                 asset_updates: m.assets(n),
-                pocket_updates: vec![],
+                account_updates: vec![],
                 fee_burned: m.amt(),
             },
         );
@@ -94,7 +94,7 @@ pub fn edge_cases() -> Vec<Sample> {
                 lp_updates: m.assets(n),
                 order_updates: vec![],
                 asset_updates: vec![],
-                pocket_updates: vec![],
+                account_updates: vec![],
                 fee_burned: m.amt(),
             },
         );
@@ -110,7 +110,7 @@ pub fn edge_cases() -> Vec<Sample> {
                     strict_allowlist_only: true,
                     allowlist: m.addrs(n),
                 }),
-                pocket_updates: vec![],
+                account_updates: vec![],
                 fee_burned: m.amt(),
             },
         );
@@ -123,16 +123,16 @@ pub fn edge_cases() -> Vec<Sample> {
                 roots: vec![],
                 frontier: vec![],
                 new_pool_balance: m.amt(),
-                pocket_updates: vec![],
+                account_updates: vec![],
                 fee_burned: m.amt(),
             },
         );
     }
     {
-        // A Pocket whose spare commitment is set, hot and archived.
+        // An Account whose spare commitment is set, hot and archived.
         let mut m = Maker::new(62_000, SampleMode::Typical);
-        let mut record = pocket(&mut m);
-        if let WalRecord::UpsertPocket { state, .. } = &mut record {
+        let mut record = account(&mut m);
+        if let WalRecord::UpsertAccount { state, .. } = &mut record {
             state.aux_commitment = m.hash();
         }
         edge("UpsertPocket.aux_set".to_string(), record);
@@ -196,7 +196,7 @@ pub fn refused() -> Vec<Sample> {
 
     let mut rec = group_pledge(&mut m);
     if let WalRecord::UpsertGroupPledge { group_pledge, .. } = &mut rec {
-        group_pledge.pledges = m.pockets(65_540);
+        group_pledge.pledges = m.accounts(65_540);
     }
     push("UpsertGroupPledge.pledges65540", rec);
 
@@ -209,7 +209,7 @@ pub fn refused() -> Vec<Sample> {
     push("UpsertGovOrShield.votes65540", rec);
 
     let mut rec = held_gift_or_burn(&mut m);
-    if let WalRecord::UpsertHeldGiftOrBurn { drop_entry, .. } = &mut rec {
+    if let WalRecord::UpsertHeldFundsOrBurn { drop_entry, .. } = &mut rec {
         drop_entry.as_mut().unwrap().claimants = m.addrs(65_540);
     }
     push("UpsertHeldGiftOrBurn.claimants65540", rec);

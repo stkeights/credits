@@ -52,7 +52,7 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Ou
         strict_allowlist_only,
         allowlist,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -70,10 +70,15 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Ou
     );
     if expected != *tx_id
         || allowlist.len() > 16
-        || !state.pockets.contains_key(owner)
-        || !verify_shield_sig_in(state, owner_pubkey, owner, tx_id, sig65)
+        || !state.accounts.contains_key(owner)
+        || !state.wallet_holds_xcr(owner)
+        || !verify_shield_sig_in(state, owner_pubkey, owner, tx_id, signature_bytes)
     {
-        return reject(state, *tx_id, "invalid deposit filter signature");
+        return reject(
+            state,
+            *tx_id,
+            "invalid deposit filter signature or unfunded owner",
+        );
     }
     Change::receipt(
         vec![WalRecord::UpsertGovOrShield {
@@ -86,7 +91,7 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Ou
                 strict_allowlist_only: *strict_allowlist_only,
                 allowlist: allowlist.clone(),
             }),
-            pocket_updates: Vec::new(),
+            account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         }],
         None,

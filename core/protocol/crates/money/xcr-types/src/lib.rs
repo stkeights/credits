@@ -33,7 +33,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Core deterministic types, fixed-point `XCR` arithmetic, `Pocket & Vault` state
+//! Core deterministic types, fixed-point `XCR` arithmetic, `Account & Vault` state
 //! machines, 4-dot `CredchipStatus`, and phased monetary primitives for Credits (`XCR`).
 //!
 //! Layer 1 deliberately omits any `freeze` or `blacklist` fields on accounts so bearer
@@ -86,7 +86,7 @@ pub const FEE_WORKER_SHARE_BPS: u64 = 7_000;
 pub const FEE_ENDURANCE_SHARE_BPS: u64 = 1_500;
 
 /// Exponential per-epoch drip divisor for `SecurityEndurancePool` (`525,600` 1-min epochs = 1 year).
-pub const ENDURANCE_EPOCH_DRIP_DIVISOR: u64 = 525_600;
+pub const ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS: u64 = 525_600;
 
 mod accounts;
 mod amount;
@@ -114,3 +114,12 @@ mod tests;
 mod release_probe;
 
 pub use release_probe::release_probe;
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS` (docs/NAMING_MIGRATION.md)"
+)]
+pub const ENDURANCE_EPOCH_DRIP_DIVISOR: u64 = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS;
+// xcr-rename: keep-end

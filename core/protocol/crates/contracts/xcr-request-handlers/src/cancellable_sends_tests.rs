@@ -39,10 +39,10 @@
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::cancel_copilot::{CopilotChange, sign_copilot_cancel, sign_copilot_register};
 use xcr_contracts::cancellable_sends::sign_cancellable_send;
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{CANCELLABLE_CANCELLED, CANCELLABLE_SETTLED, LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
 use crate::{Change, Ctx, Outcome};
 
@@ -55,15 +55,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets() -> LedgerState {
+fn with_accounts() -> LedgerState {
     let mut state = LedgerState::new();
     for seed in [ALICE, BOB, CAROL] {
-        let kp = pocket_keypair(&seed);
+        let kp = account_keypair(&seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(xcr(50), xcr(50)),
+                state: AccountState::new(xcr(50), xcr(50)),
             },
             true,
         );
@@ -71,10 +71,10 @@ fn with_pockets() -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16, now_unix: u64) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16, now_unix: u64) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), now_unix)
     }
 }
@@ -99,7 +99,7 @@ fn send(
     let s = sign_cancellable_send(
         chain,
         &ALICE,
-        &pocket_keypair(&BOB).address(),
+        &account_keypair(&BOB).address(),
         amount,
         NOW + window,
         fee,
@@ -128,15 +128,15 @@ fn send(
 #[test]
 fn a_copilot_cancel_refunds_the_sender_and_spends_its_id() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
-    let alice = pocket_keypair(&ALICE).address();
+    let alice = account_keypair(&ALICE).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor, NOW);
         let fee = ctx.min_fee;
-        let mut state = with_pockets();
+        let mut state = with_accounts();
         let reg = sign_copilot_register(
             &chain,
             &ALICE,
-            CopilotChange::Set(pocket_keypair(&CAROL).public_key()),
+            CopilotChange::Set(account_keypair(&CAROL).public_key()),
             0,
             fee,
             [1; 16],
@@ -169,9 +169,9 @@ fn a_copilot_cancel_refunds_the_sender_and_spends_its_id() {
         assert_eq!(*fee_burned, split.burned);
         assert_eq!(
             send.copilot_at_creation,
-            Some(pocket_keypair(&CAROL).public_key())
+            Some(account_keypair(&CAROL).public_key())
         );
-        let before = state.pockets[&alice].state.balance;
+        let before = state.accounts[&alice].state.balance;
 
         let (copilot_pubkey, signed_id, sig) = sign_copilot_cancel(&chain, &CAROL, &id, &alice);
         let cancel = NodeRpcRequest::CopilotCancelSend {
@@ -185,7 +185,7 @@ fn a_copilot_cancel_refunds_the_sender_and_spends_its_id() {
         let [
             WalRecord::UpsertCancellableSend {
                 send,
-                pocket_updates,
+                account_updates,
                 ..
             },
             WalRecord::RecordSpentNullifiers { nullifiers },
@@ -195,7 +195,7 @@ fn a_copilot_cancel_refunds_the_sender_and_spends_its_id() {
         };
         assert_eq!(send.status, CANCELLABLE_CANCELLED);
         assert_eq!(
-            pocket_updates,
+            account_updates,
             &vec![(alice, before.checked_add(xcr(5)).unwrap())]
         );
         assert_eq!(nullifiers, &vec![signed_id]);
@@ -206,9 +206,9 @@ fn a_copilot_cancel_refunds_the_sender_and_spends_its_id() {
 #[test]
 fn two_sends_due_at_one_seal_credit_the_recipient_twice() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
-    let bob = pocket_keypair(&BOB).address();
+    let bob = account_keypair(&BOB).address();
     let ctx = ctx(0, NOW);
-    let mut state = with_pockets();
+    let mut state = with_accounts();
     let window = ctx.cancel_window.min_secs;
     for (amount, salt) in [(xcr(3), 1), (xcr(4), 2)] {
         write(
@@ -226,11 +226,11 @@ fn two_sends_due_at_one_seal_credit_the_recipient_twice() {
         .map(|r| match r {
             WalRecord::UpsertCancellableSend {
                 send,
-                pocket_updates,
+                account_updates,
                 ..
             } => {
                 assert_eq!(send.status, CANCELLABLE_SETTLED);
-                pocket_updates[0]
+                account_updates[0]
             }
             other => panic!("{other:?}"),
         })
@@ -244,7 +244,7 @@ fn two_sends_due_at_one_seal_credit_the_recipient_twice() {
     for record in records {
         state.apply_in_memory(record, true);
     }
-    assert_eq!(state.pockets[&bob].state.balance, xcr(57));
+    assert_eq!(state.accounts[&bob].state.balance, xcr(57));
     assert!(
         crate::cancellable_sends::settle_due(&state, ctx.cancel_window.settle_grace_secs, due)
             .is_empty()

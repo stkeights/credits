@@ -71,7 +71,7 @@ use crate::clean_origin::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, clean_leaf_in_era,
     prove_clean_origin, verify_clean_origin,
 };
-use crate::pool::{NoteTree, digest_bytes, digest_from_bytes, nullifier_in_era};
+use crate::pool::{MAX_NOTE_ERA, NoteTree, digest_bytes, digest_from_bytes, nullifier_in_era};
 use crate::pool_air::SpendInput;
 use crate::pool_tx::PoolTx;
 use crate::proof::MAX_PROOF_BYTES;
@@ -134,6 +134,39 @@ impl CleanSet {
         let mut added = 0;
         for (cm, position) in notes {
             let leaf = clean_leaf_in_era(cm, era, *position);
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                self.leaves.entry(digest_bytes(&leaf))
+            {
+                e.insert(self.tree.append(leaf));
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.roots.push(self.tree.root());
+        }
+        added
+    }
+
+    /// Adds notes specified by their full 64-bit [`crate::pool::global_position`]
+    /// (`(era << 32) | index`) without truncating high era bits, rejecting positions past
+    /// [`MAX_NOTE_ERA`].
+    pub fn add_notes_global(&mut self, notes: &[(Digest, u64)]) -> Result<usize, CarryError> {
+        let mut resolved = Vec::with_capacity(notes.len());
+        for &(cm, global_pos) in notes {
+            let era = u32::try_from(global_pos >> 32)
+                .ok()
+                .filter(|&e| e <= MAX_NOTE_ERA)
+                .ok_or(CarryError::PositionOutOfRange)?;
+            let index = global_pos as u32;
+            resolved.push((era, cm, index));
+        }
+        Ok(self.add_notes_resolved(&resolved))
+    }
+
+    fn add_notes_resolved(&mut self, notes: &[(u32, Digest, u32)]) -> usize {
+        let mut added = 0;
+        for &(era, cm, index) in notes {
+            let leaf = clean_leaf_in_era(&cm, era, index);
             if let std::collections::btree_map::Entry::Vacant(e) =
                 self.leaves.entry(digest_bytes(&leaf))
             {
@@ -260,17 +293,37 @@ impl CleanSet {
         poi: &PoolInnocence,
         pool: &[Digest],
     ) -> Result<usize, CarryError> {
+        if tx.deposit.is_some() {
+            return Err(CarryError::Innocence(
+                InnocenceError::UnscreenedPublicDeposit,
+            ));
+        }
         verify_pool_innocence(chain, tx, poi, &self.roots).map_err(CarryError::Innocence)?;
+        if tx.era > MAX_NOTE_ERA {
+            return Err(CarryError::PositionOutOfRange);
+        }
         let mut outputs = Vec::with_capacity(tx.outputs.len());
         for out in &tx.outputs {
             let mut at = pool.iter().enumerate().filter(|(_, cm)| **cm == out.cm);
             match (at.next(), at.next()) {
-                (Some((pos, _)), None) => outputs.push((out.cm, pos as u32)),
+                (Some((pos, _)), None) => {
+                    let pos_u64 = u64::try_from(pos).map_err(|_| CarryError::PositionOutOfRange)?;
+                    let (note_era, note_idx) = if (pos_u64 >> 32) > 0 {
+                        let era = u32::try_from(pos_u64 >> 32)
+                            .ok()
+                            .filter(|&e| e <= MAX_NOTE_ERA && e >= tx.era)
+                            .ok_or(CarryError::PositionOutOfRange)?;
+                        (era, pos_u64 as u32)
+                    } else {
+                        (tx.era, pos_u64 as u32)
+                    };
+                    outputs.push((note_era, out.cm, note_idx));
+                }
                 (None, _) => return Err(CarryError::OutputNotInPool),
                 (Some(_), Some(_)) => return Err(CarryError::AmbiguousOutput),
             }
         }
-        Ok(self.add_notes(&outputs))
+        Ok(self.add_notes_resolved(&outputs))
     }
 }
 
@@ -283,6 +336,8 @@ pub enum CarryError {
     OutputNotInPool,
     /// An output commitment appears more than once in the pool, so its position is ambiguous.
     AmbiguousOutput,
+    /// Note position or era exceeds the field-safe multi-era pool capacity.
+    PositionOutOfRange,
 }
 
 impl fmt::Display for CarryError {
@@ -292,6 +347,9 @@ impl fmt::Display for CarryError {
             Self::OutputNotInPool => f.write_str("the payment's outputs are not in the pool"),
             Self::AmbiguousOutput => {
                 f.write_str("an output commitment appears more than once in the pool")
+            }
+            Self::PositionOutOfRange => {
+                f.write_str("output note position or era exceeds pool capacity")
             }
         }
     }
@@ -363,8 +421,10 @@ impl PoolInnocence {
 /// Why a recipient refuses a Proof of Innocence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InnocenceError {
-    /// The transaction spends no pool note (a deposit's source is a public Pocket).
+    /// The transaction spends no pool note (a deposit's source is a public Account).
     NoShieldedInputs,
+    /// The transaction mixes an unscreened public deposit alongside shielded inputs.
+    UnscreenedPublicDeposit,
     /// There is not exactly one proof per spent note.
     WrongProofCount,
     /// A proof is about a note this transaction does not spend.
@@ -383,6 +443,9 @@ impl fmt::Display for InnocenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoShieldedInputs => f.write_str("the payment spends no shielded note"),
+            Self::UnscreenedPublicDeposit => {
+                f.write_str("the payment mixes in an unscreened public deposit")
+            }
             Self::WrongProofCount => f.write_str("the proof does not cover every spent note"),
             Self::NullifierNotCovered => {
                 f.write_str("the proof is about a note this payment does not spend")
@@ -406,6 +469,11 @@ pub fn prove_pool_innocence(
     association_root: Digest,
     seed: [u8; 32],
 ) -> Result<PoolInnocence, StarkError> {
+    if tx.deposit.is_some() || tx.legacy_sweep.is_some() || tx.era > MAX_NOTE_ERA {
+        return Err(StarkError::InvalidTrace(
+            "mixed public deposits, legacy sweeps, or out-of-range eras cannot prove pool innocence",
+        ));
+    }
     if inputs.is_empty()
         || inputs.len() > MAX_POI_INPUTS
         || inputs.len() != tx.nullifiers.len()
@@ -451,8 +519,14 @@ pub fn verify_pool_innocence(
     poi: &PoolInnocence,
     accepted_roots: &[Digest],
 ) -> Result<(), InnocenceError> {
-    if tx.nullifiers.is_empty() {
+    if tx.nullifiers.is_empty() || tx.legacy_sweep.is_some() {
         return Err(InnocenceError::NoShieldedInputs);
+    }
+    if tx.deposit.is_some() {
+        return Err(InnocenceError::UnscreenedPublicDeposit);
+    }
+    if tx.era > MAX_NOTE_ERA {
+        return Err(InnocenceError::SpendProof(VerifyError::BadStatement));
     }
     if poi.proofs.len() != tx.nullifiers.len() {
         return Err(InnocenceError::WrongProofCount);

@@ -119,10 +119,12 @@ fn stale_releases_are_discounted_in_the_signalling_tally_and_recent_ones_are_not
         }
         other => panic!("a recent miner's weight was discounted: {other:?}"),
     }
-    // A share that names no version (an older release, or work that carries no signals)
-    // counts in full.
-    assert!(matches!(
-        outcome(0),
-        SignalledDeploymentStatus::Failed { .. }
-    ));
+    // CONS-13: A share that names `version == 0` in the top signal byte is treated as genesis
+    // `version == 1` (non-upgraded), so zeroing the top byte cannot evade zombie-lag decay.
+    match outcome(0) {
+        SignalledDeploymentStatus::LockedIn { achieved_bps, .. } => {
+            assert_eq!(achieved_bps, 400 * 10_000 / 462);
+        }
+        other => panic!("zeroed version byte bypassed zombie decay: {other:?}"),
+    }
 }

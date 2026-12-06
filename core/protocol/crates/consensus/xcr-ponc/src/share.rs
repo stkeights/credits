@@ -114,6 +114,9 @@ pub struct ComputeShare {
 /// epoch seals compact.
 pub const MAX_CPU_SHARES_PER_WORKER: usize = 2;
 
+/// Maximum number of parent share hashes a single `ComputeShare` may list (`CONS-15`).
+pub const MAX_SHARE_PARENTS: usize = 64;
+
 /// Minimum leading zero bits required on a `RecursiveZkState` 8-round folded state proof.
 pub const MIN_ZK_ZERO_BITS: u32 = 6;
 
@@ -442,7 +445,7 @@ pub(crate) fn compute_share_id(
     hasher.update(&32u64.to_le_bytes());
     hasher.update(author.as_bytes());
 
-    hasher.update(&((parents.len() as u64) * 32).to_le_bytes());
+    hasher.update(&((parents.len() as u64).saturating_mul(32)).to_le_bytes());
     for p in parents {
         hasher.update(p.as_bytes());
     }
@@ -464,6 +467,11 @@ pub enum ShareError {
         actual: EpochId,
     },
     DuplicateShare(Hash32),
+    DuplicateParent(Hash32),
+    TooManyParents {
+        count: usize,
+        max_allowed: usize,
+    },
     UnknownParent(Hash32),
     InvalidDigest,
     /// The share id isn't the one its fields and work give.

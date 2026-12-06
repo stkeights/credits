@@ -34,14 +34,14 @@
 
 //! **Cancellable sends** held by the ledger (`xcr_sdk::cancellable_sends`).
 //!
-//! A pending send has left the sender's Pocket and is not yet the recipient's: it is counted
+//! A pending send has left the sender's Account and is not yet the recipient's: it is counted
 //! with contract-locked money, and its leaf is in the state root. It ends exactly once, as
 //! either [`CANCELLABLE_CANCELLED`] (the sender got it back) or [`CANCELLABLE_SETTLED`] (the
 //! recipient got it). A record that is no longer pending never changes again, so a node can
 //! never apply both endings to one send.
 //!
 //! Every change is one WAL record (`UpsertCancellableSend`, tag 44) carrying the send's new
-//! state and the Pocket balances it moved.
+//! state and the Account balances it moved.
 
 use std::collections::BTreeMap;
 
@@ -189,7 +189,7 @@ impl LedgerState {
             .map(|s| WalRecord::UpsertCancellableSend {
                 tx_id: anchor_tx,
                 send: s.clone(),
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })
             .collect()

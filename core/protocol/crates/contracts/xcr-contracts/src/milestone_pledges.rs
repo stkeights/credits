@@ -381,7 +381,7 @@ pub fn milestone_pledge_create_digest(
     )
 }
 
-/// Signs the creation of a milestone pledge with the creator's Pocket key. Returns the
+/// Signs the creation of a milestone pledge with the creator's Account key. Returns the
 /// creator, their key, the pledge's id and the signature.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
@@ -399,7 +399,7 @@ pub fn sign_milestone_pledge_create(
     if title.is_empty() || title.len() > 48 || goal_amount.is_zero() {
         return Err("group pledge title must be 1..=48 bytes and goal_amount > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let creator = kp.address();
     let id = milestone_pledge_create_digest(
         chain,
@@ -475,7 +475,7 @@ pub fn veto_action_digest(
     }
 }
 
-/// Signs a veto, or its withdrawal, with the backer's Pocket key. Returns the backer, their
+/// Signs a veto, or its withdrawal, with the backer's Account key. Returns the backer, their
 /// key, the signed id and the signature.
 pub fn sign_group_pledge_veto(
     chain: &ChainDomain,
@@ -485,7 +485,7 @@ pub fn sign_group_pledge_veto(
     fee: Amount,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(backer_master_seed);
+    let mut kp = crate::keys::account_keypair(backer_master_seed);
     let backer = kp.address();
     let id = veto_action_digest(chain, group_pledge_id, &backer, withdraw, fee, &salt);
     let sig = crate::keys::sign_self_contained(&mut kp, id.as_bytes());

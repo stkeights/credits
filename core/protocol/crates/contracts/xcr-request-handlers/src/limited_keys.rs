@@ -74,7 +74,7 @@ pub fn effective_limits(state: &LedgerState, grant: &LimitedKeyGrant) -> (Amount
 }
 
 /// `ExecuteLimitedKey`: the owner revokes a limited key, or the key spends from the owner's
-/// Pocket within its cap and end date. A spend writes the key's new state and balances, then a
+/// Account within its cap and end date. A spend writes the key's new state and balances, then a
 /// note of the payment for the owner.
 pub fn execute(
     chain: &ChainDomain,
@@ -92,7 +92,7 @@ pub fn execute(
         fee,
         spend_salt,
         actor_pubkey,
-        actor_sig65,
+        actor_signature_bytes,
         sponsor,
     } = req
     else {
@@ -104,7 +104,7 @@ pub fn execute(
     if grant.session_id != *session_id {
         return reject(state, *session_id, "session_id mismatch");
     }
-    let Some(actor_sig) = Signature::from_bytes(actor_sig65) else {
+    let Some(actor_sig) = Signature::from_bytes(actor_signature_bytes) else {
         return reject(state, *session_id, "malformed signature");
     };
     let cur_state = state
@@ -138,6 +138,13 @@ pub fn execute(
                 "only Pocket owner can revoke limited key",
             );
         }
+        if !state.wallet_holds_xcr(&grant.owner) && !state.session_states.contains_key(session_id) {
+            return reject(
+                state,
+                *session_id,
+                "revoking an unused limited key requires a funded owner wallet",
+            );
+        }
         let mut rev = cur_state;
         rev.revoked = true;
         let rev_tx = limited_key_revoke_digest(chain, session_id);
@@ -145,7 +152,7 @@ pub fn execute(
             vec![WalRecord::UpsertSessionState {
                 tx_id: rev_tx,
                 state: rev,
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             }],
             None,
@@ -209,12 +216,12 @@ pub fn execute(
     if new_cum > max_spend {
         return reject(state, *spend_id, "exceeds limited key max_spend allowance");
     }
-    if !state.pockets.contains_key(recipient) {
+    if !state.accounts.contains_key(recipient) {
         return reject(state, *spend_id, "recipient Pocket not found");
     }
 
     let mut bal_map: BTreeMap<Address, Amount> = BTreeMap::new();
-    let Some(owner_cur) = state.pockets.get(&grant.owner).map(|p| p.state.balance) else {
+    let Some(owner_cur) = state.accounts.get(&grant.owner).map(|p| p.state.balance) else {
         return reject(state, *spend_id, "owner Pocket not found");
     };
 
@@ -237,7 +244,7 @@ pub fn execute(
         let sp_cur = bal_map
             .get(sp_addr)
             .copied()
-            .or_else(|| state.pockets.get(sp_addr).map(|p| p.state.balance))
+            .or_else(|| state.accounts.get(sp_addr).map(|p| p.state.balance))
             .unwrap_or(Amount::ZERO);
         let Some(new_sp_bal) = sp_cur.checked_sub(*fee) else {
             return reject(state, *spend_id, "fee coverer has insufficient balance");
@@ -256,7 +263,7 @@ pub fn execute(
     let held = bal_map
         .get(recipient)
         .copied()
-        .or_else(|| state.pockets.get(recipient).map(|p| p.state.balance));
+        .or_else(|| state.accounts.get(recipient).map(|p| p.state.balance));
     let Some(rcv_cur) = held else {
         return reject(
             state,
@@ -266,7 +273,7 @@ pub fn execute(
     };
     bal_map.insert(*recipient, rcv_cur.saturating_add(*amount));
 
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let sponsored_tag = if sponsor.is_some() {
         " [fee covered]"
     } else {
@@ -281,7 +288,7 @@ pub fn execute(
                     cumulative_spent: new_cum,
                     revoked: false,
                 },
-                pocket_updates: bal_map.into_iter().collect(),
+                account_updates: bal_map.into_iter().collect(),
                 fee_burned: fs.burned,
             },
             // A note of the payment, so the key's owner can see what it was spent on.

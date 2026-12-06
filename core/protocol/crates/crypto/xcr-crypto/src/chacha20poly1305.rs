@@ -83,16 +83,24 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     for i in 0..16 {
         out[i * 4..i * 4 + 4].copy_from_slice(&s[i].wrapping_add(init[i]).to_le_bytes());
     }
+    crate::zeroize_slice(&mut init);
+    crate::zeroize_slice(&mut s);
     out
 }
 
 /// XORs `data` in place with the ChaCha20 keystream starting at block `counter` (§2.4).
 fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    let blocks = data.len().div_ceil(64);
+    assert!(
+        blocks <= (u32::MAX - counter) as usize + 1,
+        "ChaCha20 block counter overflow"
+    );
     for (i, chunk) in data.chunks_mut(64).enumerate() {
-        let ks = chacha20_block(key, counter.wrapping_add(i as u32), nonce);
+        let mut ks = chacha20_block(key, counter + i as u32, nonce);
         for (d, k) in chunk.iter_mut().zip(ks.iter()) {
             *d ^= k;
         }
+        crate::zeroize_bytes(&mut ks);
     }
 }
 
@@ -159,7 +167,7 @@ impl Poly1305 {
         ];
     }
 
-    fn finish(self) -> [u8; 16] {
+    fn finish(mut self) -> [u8; 16] {
         const M: u32 = 0x03ff_ffff;
         let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.h;
         let mut c = h1 >> 26;
@@ -213,6 +221,9 @@ impl Poly1305 {
             out[i * 4..i * 4 + 4].copy_from_slice(&(f as u32).to_le_bytes());
             carry = f >> 32;
         }
+        crate::zeroize_slice(&mut self.r);
+        crate::zeroize_slice(&mut self.s);
+        crate::zeroize_slice(&mut self.h);
         out
     }
 
@@ -244,10 +255,12 @@ fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
 }
 
 fn aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let block0 = chacha20_block(key, 0, nonce);
+    let mut block0 = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&block0[..32]);
+    crate::zeroize_bytes(&mut block0);
     let mut p = Poly1305::new(&otk);
+    crate::zeroize_bytes(&mut otk);
     p.padded(aad);
     p.padded(ciphertext);
     let mut lens = [0u8; 16];
@@ -273,11 +286,7 @@ pub fn open_in_place(
     tag: &[u8; 16],
 ) -> bool {
     let expected = aead_tag(key, nonce, aad, data);
-    let mut diff = 0u8;
-    for (a, b) in expected.iter().zip(tag.iter()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
+    if !crate::ct_eq_slice(&expected, tag) {
         return false;
     }
     chacha20_xor(key, 1, nonce, data);

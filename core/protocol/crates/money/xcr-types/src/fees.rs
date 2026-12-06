@@ -94,9 +94,9 @@ impl FeeSplit {
     }
 
     /// How a fee is charged on a network whose seals take the burn
-    /// (`ProtocolRules::supply_floor_bps` non-zero): nothing burns when the fee is charged, and
+    /// (`ProtocolRules::legacy_supply_floor_bps` non-zero): nothing burns when the fee is charged, and
     /// the whole fee waits for the seal ([`Self::unburned`] is all of it), which splits the fees
-    /// it settles with [`Self::compute_with_supply_guard`]. The worker part shown is the `70%`
+    /// it settles with [`Self::compute_with_legacy_supply_floor`]. The worker part shown is the `70%`
     /// the seal pays; the rest is the endurance and burn shares, which the seal divides.
     pub const fn charged_for_seal(fee: Amount) -> Self {
         let worker_bits = Self::compute(fee).worker_reward.bits();
@@ -112,7 +112,7 @@ impl FeeSplit {
     /// anti-self-spam validator haircut intact (`worker_reward == 70%`), while routing the `15%`
     /// burn portion into `SecurityEndurancePool` whenever `circulating_supply < supply_floor` so
     /// high global velocity + natural century key loss can never contract supply toward zero.
-    pub const fn compute_with_supply_guard(
+    pub const fn compute_with_legacy_supply_floor(
         fee: Amount,
         circulating_supply: Amount,
         supply_floor: Amount,
@@ -131,6 +131,78 @@ impl FeeSplit {
             base
         }
     }
+
+    /// Splits `fee` under the network-set 1-year fee supply line (`docs/SUPPLY_MANAGEMENT.md` §2)
+    /// with bounded archival live-supply replenishment (`docs/SELF_REGULATION.md` §3.1 `SR-01` &
+    /// `SR-07`), returning `(split, archived_relief_used_bits)`:
+    /// - Workers always keep `70%` (`worker_reward`), preserving the `30%` anti-self-spam haircut.
+    /// - `O = min(B, emission)` offsets new issuance. When `unreplenished_archived_bits == 0`
+    ///   (including every fee-spam scenario), `O` burns unconditionally. When `live_supply_bits <
+    ///   trailing_fee_ems_bits` and `unreplenished_archived_bits > 0`, `O` is relieved up to
+    ///   `min(O, unreplenished_archived_bits, floor(O * (L - S_live) / L))`, routing that relief to
+    ///   `SecurityEndurancePool` so existing tail issuance replaces dead/archived coins.
+    /// - Above the line (`live_supply_bits > trailing_fee_ems_bits`), the remainder `B - O` burns in
+    ///   proportion to `(S_live - L) / S_live`; whatever does not burn goes to the pool.
+    pub const fn compute_with_supply_line(
+        fee: Amount,
+        emission: Amount,
+        live_supply_bits: u128,
+        trailing_fee_ems_bits: u128,
+        unreplenished_archived_bits: u64,
+    ) -> (Self, u64) {
+        let base = Self::compute(fee);
+        let nominal_burn = base.burned.bits();
+        let offset = if nominal_burn < emission.bits() {
+            nominal_burn
+        } else {
+            emission.bits()
+        };
+        let (burned_bits, relief_used) = if trailing_fee_ems_bits > 0
+            && live_supply_bits < trailing_fee_ems_bits
+            && unreplenished_archived_bits > 0
+        {
+            let max_relief = ((offset as u128)
+                .saturating_mul(trailing_fee_ems_bits - live_supply_bits)
+                / trailing_fee_ems_bits) as u64;
+            let relief = if max_relief < unreplenished_archived_bits {
+                max_relief
+            } else {
+                unreplenished_archived_bits
+            };
+            let relief = if relief < offset { relief } else { offset };
+            (offset - relief, relief)
+        } else if live_supply_bits == 0 || live_supply_bits <= trailing_fee_ems_bits {
+            (offset, 0)
+        } else {
+            let extra = (((nominal_burn - offset) as u128)
+                .saturating_mul(live_supply_bits - trailing_fee_ems_bits)
+                / live_supply_bits) as u64;
+            (offset + extra, 0)
+        };
+        let pooled_from_burn = nominal_burn - burned_bits;
+        (
+            Self {
+                total: fee,
+                worker_reward: base.worker_reward,
+                endurance_deposit: Amount::from_bits(
+                    base.endurance_deposit.bits() + pooled_from_burn,
+                ),
+                burned: Amount::from_bits(burned_bits),
+            },
+            relief_used,
+        )
+    }
+}
+
+/// Epochs in one fee year (`525,600` 1-minute epochs), matching issuance halving and endurance drip.
+pub const FEE_EMS_TIME_CONSTANT_EPOCHS: u128 = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS as u128;
+
+/// Updates the ledger's 1-year exponential moving sum of settled fees (`A' = A - floor(A/Y) + U`,
+/// `docs/SUPPLY_MANAGEMENT.md` §2).
+#[inline]
+pub const fn next_trailing_fee_ems_bits(trailing_fee_ems_bits: u128, settled_fees: Amount) -> u128 {
+    (trailing_fee_ems_bits - (trailing_fee_ems_bits / FEE_EMS_TIME_CONSTANT_EPOCHS))
+        .saturating_add(settled_fees.bits() as u128)
 }
 
 /// On-chain **Security Endurance Pool** recycling `15%` of transaction fees across future epochs
@@ -152,11 +224,32 @@ impl SecurityEndurancePool {
     }
 
     /// Releases `1 / 525,600` (at least `1 bit` when non-empty) of the Endurance Pool to workers.
-    pub fn drip_for_epoch(&mut self) -> Amount {
+    pub fn release_for_epoch(&mut self) -> Amount {
         if self.balance.is_zero() {
             return Amount::ZERO;
         }
-        let drip_bits = (self.balance.bits() / ENDURANCE_EPOCH_DRIP_DIVISOR).max(1);
+        let drip_bits = (self.balance.bits() / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS).max(1);
+        let drip = Amount::from_bits(drip_bits);
+        self.balance = self.balance.checked_sub(drip).unwrap_or(Amount::ZERO);
+        drip
+    }
+
+    /// Hysteresis-guarded `3Y` drought rationing (`docs/SELF_REGULATION.md` §3.1 `SR-08`):
+    /// keeps the `1 / 525,600` drip whenever `incoming_deposit * 2 >= normal_drip`, and stretches
+    /// outflow to `1 / (3 * 525,600)` only during severe fee droughts (`incoming_deposit * 2 <
+    /// normal_drip`) so boom reserves cushion multi-year recessions without steady-state bloat.
+    pub fn release_for_epoch_with_inflow(&mut self, incoming_deposit: Amount) -> Amount {
+        if self.balance.is_zero() {
+            return Amount::ZERO;
+        }
+        let bal = self.balance.bits();
+        let normal_drip = bal / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS;
+        let divisor = if incoming_deposit.bits().saturating_mul(2) < normal_drip {
+            ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS * 3
+        } else {
+            ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS
+        };
+        let drip_bits = (bal / divisor).max(1).min(bal);
         let drip = Amount::from_bits(drip_bits);
         self.balance = self.balance.checked_sub(drip).unwrap_or(Amount::ZERO);
         drip
@@ -185,6 +278,21 @@ impl DynamicFeeController {
         Self {
             base_fee_bits: 100,
             min_fee_bits: 1,
+            target_utilization_bps: 5_000,
+        }
+    }
+
+    #[inline]
+    pub const fn new_with_bounds(initial_bits: u64, min_bits: u64) -> Self {
+        let min_fee_bits = if min_bits == 0 { 1 } else { min_bits };
+        let base_fee_bits = if initial_bits < min_fee_bits {
+            min_fee_bits
+        } else {
+            initial_bits
+        };
+        Self {
+            base_fee_bits,
+            min_fee_bits,
             target_utilization_bps: 5_000,
         }
     }
@@ -224,6 +332,144 @@ impl DynamicFeeController {
         }
     }
 }
+
+/// Three orthogonal congestion fee rooms (`docs/SELF_REGULATION.md` §2.4 & §3.1 `SR-06`):
+/// 1. `fast_pay`: 1-RTT committee-certified Account payments (`target = 4,336/epoch`, `cap = 8,672`);
+/// 2. `contract_seal`: ordered epoch-sealed contract operations (`target = 128/epoch`, `cap = 256`);
+/// 3. `shielded_pool`: STARK shielded-pool spends (`target = 1,536/epoch`, `cap = 3,072`).
+///
+/// Spamming one room raises only that room's base fee while leaving the other two at micro-fees,
+/// and quiet eras step down smoothly to `1 bit` (`10^-6 XCR`) when `elastic` is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneFeeMarket {
+    pub fast_pay: DynamicFeeController,
+    pub contract_seal: DynamicFeeController,
+    pub shielded_pool: DynamicFeeController,
+}
+
+impl LaneFeeMarket {
+    pub const FAST_PATH_LANE_CAPACITY: usize = 8_672;
+    pub const SEAL_LANE_CAPACITY: usize = 256;
+    pub const SHIELDED_LANE_CAPACITY: usize = 3_072;
+
+    pub const fn new_for_rules(min_base_fee_bits: u64, elastic_1bit_floor: bool) -> Self {
+        let floor = if elastic_1bit_floor {
+            1
+        } else {
+            min_base_fee_bits
+        };
+        let ctrl = DynamicFeeController::new_with_bounds(min_base_fee_bits, floor);
+        Self {
+            fast_pay: DynamicFeeController::new_with_bounds(ctrl.base_fee_bits, ctrl.min_fee_bits),
+            contract_seal: DynamicFeeController::new_with_bounds(
+                ctrl.base_fee_bits,
+                ctrl.min_fee_bits,
+            ),
+            shielded_pool: DynamicFeeController::new_with_bounds(
+                ctrl.base_fee_bits,
+                ctrl.min_fee_bits,
+            ),
+        }
+    }
+
+    /// Updates all three rooms at an epoch seal from the epoch's observed counts.
+    pub fn on_epoch_sealed(
+        &mut self,
+        fast_pay_count: usize,
+        contract_op_count: usize,
+        pool_spend_count: usize,
+    ) {
+        let bps = |count: usize, cap: usize| -> u32 {
+            if cap == 0 {
+                0
+            } else {
+                ((count.min(cap) as u64 * 10_000) / cap as u64) as u32
+            }
+        };
+        self.fast_pay
+            .on_window_utilization(bps(fast_pay_count, Self::FAST_PATH_LANE_CAPACITY));
+        self.contract_seal
+            .on_window_utilization(bps(contract_op_count, Self::SEAL_LANE_CAPACITY));
+        self.shielded_pool
+            .on_window_utilization(bps(pool_spend_count, Self::SHIELDED_LANE_CAPACITY));
+    }
+}
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `FEE_EMS_TIME_CONSTANT_EPOCHS` (docs/NAMING_MIGRATION.md)"
+)]
+pub const FEE_YEAR_EPOCHS: u128 = FEE_EMS_TIME_CONSTANT_EPOCHS;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `next_trailing_fee_ems_bits` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub const fn next_fee_year_bits(trailing_fee_ems_bits: u128, settled_fees: Amount) -> u128 {
+    next_trailing_fee_ems_bits(trailing_fee_ems_bits, settled_fees)
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `LaneFeeMarket` (docs/NAMING_MIGRATION.md)"
+)]
+pub type ThreeRoomFeeController = LaneFeeMarket;
+#[allow(dead_code, clippy::too_many_arguments)]
+impl FeeSplit {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `compute_with_legacy_supply_floor` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub const fn compute_with_supply_guard(
+        fee: Amount,
+        circulating_supply: Amount,
+        supply_floor: Amount,
+    ) -> Self {
+        Self::compute_with_legacy_supply_floor(fee, circulating_supply, supply_floor)
+    }
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+impl SecurityEndurancePool {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `release_for_epoch` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn drip_for_epoch(&mut self) -> Amount {
+        Self::release_for_epoch(self)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `release_for_epoch_with_inflow` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn drip_for_epoch_drought_rationed(&mut self, incoming_deposit: Amount) -> Amount {
+        Self::release_for_epoch_with_inflow(self, incoming_deposit)
+    }
+}
+#[allow(dead_code, clippy::too_many_arguments)]
+impl LaneFeeMarket {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `FAST_PATH_LANE_CAPACITY` (docs/NAMING_MIGRATION.md)"
+    )]
+    pub const FAST_PAY_ROOM_CAP: usize = Self::FAST_PATH_LANE_CAPACITY;
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `SEAL_LANE_CAPACITY` (docs/NAMING_MIGRATION.md)"
+    )]
+    pub const CONTRACT_SEAL_ROOM_CAP: usize = Self::SEAL_LANE_CAPACITY;
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `SHIELDED_LANE_CAPACITY` (docs/NAMING_MIGRATION.md)"
+    )]
+    pub const SHIELDED_POOL_ROOM_CAP: usize = Self::SHIELDED_LANE_CAPACITY;
+}
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -271,5 +517,68 @@ mod tests {
                 bits as u128
             );
         }
+    }
+
+    #[test]
+    fn supply_line_conserves_bits_repels_spam_and_replenishes_archived_losses() {
+        let emission = Amount::from_credits(5).unwrap();
+        let fee = Amount::from_credits(100).unwrap();
+        let line = 52_560_000 * 1_000_000u128;
+
+        // Spam when `unreplenished == 0`: even with `S_live < L`, `O = 5 XCR` still burns in full.
+        let (spam_split, relief) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
+        assert_eq!(relief, 0);
+        assert_eq!(spam_split.burned, emission);
+        assert_eq!(
+            spam_split.worker_reward.bits()
+                + spam_split.endurance_deposit.bits()
+                + spam_split.burned.bits(),
+            fee.bits()
+        );
+
+        // Archival key loss (`unreplenished > 0` and `S_live < L`): relieves `O` proportionally,
+        // routing the relief to the Endurance Pool while keeping worker reward strictly 70%.
+        let (rep_split, used) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 10_000_000);
+        assert_eq!(used, emission.bits() / 2);
+        assert_eq!(rep_split.burned.bits(), emission.bits() - used);
+        assert_eq!(rep_split.worker_reward, spam_split.worker_reward);
+        assert_eq!(
+            rep_split.worker_reward.bits()
+                + rep_split.endurance_deposit.bits()
+                + rep_split.burned.bits(),
+            fee.bits()
+        );
+    }
+
+    #[test]
+    fn drought_rationed_drip_stretches_outflow_only_during_droughts() {
+        let mut normal = SecurityEndurancePool {
+            balance: Amount::from_credits(525_600).unwrap(),
+        };
+        let mut rationed = normal;
+        // Normal inflow (`>= 50%` of `1 XCR` normal drip): identical `1Y` drip (`1 XCR`).
+        let d1 = normal.release_for_epoch();
+        let d2 = rationed.release_for_epoch_with_inflow(Amount::from_bits(600_000));
+        assert_eq!(d1, d2);
+        // Zero-fee drought: rations at `1 / (3Y)` (`0.333333 XCR`).
+        let mut crash = SecurityEndurancePool {
+            balance: Amount::from_credits(525_600).unwrap(),
+        };
+        let d_crash = crash.release_for_epoch_with_inflow(Amount::ZERO);
+        assert_eq!(d_crash.bits(), 1_000_000 / 3);
+    }
+
+    #[test]
+    fn three_room_controller_isolates_congestion_and_reaches_1bit_floor() {
+        let mut rooms = LaneFeeMarket::new_for_rules(10, true);
+        // Contract room full (256/256), fast-pay & pool quiet (0):
+        for _ in 0..15 {
+            rooms.on_epoch_sealed(0, 256, 0);
+        }
+        assert!(rooms.contract_seal.base_fee().bits() > 10);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
     }
 }

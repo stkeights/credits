@@ -102,8 +102,8 @@ impl StateCommitment {
 /// 4-Dot Credchip visual status indicator surfaced on hardware cards and mobile wallets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CredchipStatus {
-    /// Dot 1: Spending Pocket funded and ready for ~200 ms tap-to-pay.
-    pub pocket_active: bool,
+    /// Dot 1: Spending Account funded and ready for ~200 ms tap-to-pay.
+    pub account_active: bool,
     /// Dot 2: Savings Vault withdrawal time-lock and hash-based (WOTS+) guardian root armed.
     pub vault_shielded: bool,
     /// Dot 3: Client-side ZK Proof of Innocence tree synced for regulated commerce.
@@ -114,7 +114,7 @@ pub struct CredchipStatus {
 
 impl CredchipStatus {
     pub const fn active_dots(&self) -> u8 {
-        (self.pocket_active as u8)
+        (self.account_active as u8)
             + (self.vault_shielded as u8)
             + (self.zk_proof_synced as u8)
             + (self.node_earning as u8)

@@ -40,8 +40,8 @@ use super::*;
 /// for the next one.
 pub const MAX_SEAL_OPS: usize = 256;
 
-/// Most Pockets one seal may reserve for its operations.
-pub const MAX_SEAL_RESERVED_POCKETS: usize = 192;
+/// Most Accounts one seal may reserve for its operations.
+pub const MAX_SEAL_RESERVED_ACCOUNTS: usize = 192;
 /// Most stealth outputs one seal may reserve for its operations.
 pub const MAX_SEAL_RESERVED_STEALTH: usize = 64;
 /// Most pool spends one seal may list ([`SealPoolSpendList`], `docs/CONSENSUS_PONC.md`
@@ -52,7 +52,7 @@ pub const MAX_SEAL_POOL_SPENDS: usize = 3_072;
 pub const MAX_SEAL_POOL_RELEASES: usize = 64;
 /// Most pool spends one [`P2pMessage::RequestPoolSpends`] may ask for.
 pub const MAX_REQUESTED_POOL_SPENDS: usize = 64;
-/// The flag on the Pocket count of [`SealReserves`] that says a pool-spend list follows. A seal
+/// The flag on the Account count of [`SealReserves`] that says a pool-spend list follows. A seal
 /// with no list keeps exactly the bytes, and so the id, it had before lists existed.
 const POOL_LIST_FLAG: u32 = 1 << 31;
 
@@ -64,12 +64,13 @@ pub const MAX_REQUESTED_STEALTH_FUNDING: usize = 64;
 /// Instant payments are not ordered by seals: a payment is final when the committee certifies
 /// it, and it reaches each node when it reaches it. So at the moment a seal's operations run,
 /// two honest nodes may differ in which payments they have applied. An operation that took
-/// money from a Pocket, or claimed a stealth output, would then find different amounts on
+/// money from an Account, or claimed a stealth output, would then find different amounts on
 /// different nodes. A seal therefore says exactly what its operations start from:
 ///
-/// - `pockets`: each Pocket the operations may take money from, with the number of payments the
-///   Pocket has made. A node runs the seal only when the Pocket stands at exactly that number
-///   on its own ledger, and the operations may lower the balance of no other Pocket.
+/// - `account_nonce_pins`: each Account the operations may take money from, with the number of
+///   payments the Account has made (its nonce, pinned as an optimistic-concurrency precondition).
+///   A node runs the seal only when the Account stands at exactly that nonce on its own ledger,
+///   and the operations may lower the balance of no other Account.
 /// - `stealth`: each stealth output the operations may claim, with the amount claimed from
 ///   it. A node runs the seal only when it holds at least that much in the output, and a claim
 ///   takes exactly that much.
@@ -83,7 +84,9 @@ pub const MAX_REQUESTED_STEALTH_FUNDING: usize = 64;
 /// the shares in one proposal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SealReserves {
-    pub pockets: Vec<(Address, u64)>,
+    #[doc(alias = "pockets")]
+    #[doc(alias = "accounts")]
+    pub account_nonce_pins: Vec<(Address, u64)>,
     pub stealth: Vec<(Address, Amount)>,
     pub pool: Option<SealPoolListRef>,
 }
@@ -151,11 +154,14 @@ impl SealPoolSpendList {
 
 impl SealReserves {
     pub fn is_empty(&self) -> bool {
-        self.pockets.is_empty() && self.stealth.is_empty() && self.pool.is_none()
+        self.account_nonce_pins.is_empty() && self.stealth.is_empty() && self.pool.is_none()
     }
 
     pub fn encoded_len(&self) -> usize {
-        4 + self.pockets.len() * 40 + 4 + self.stealth.len() * 40 + self.pool.map_or(0, |_| 40)
+        4 + self.account_nonce_pins.len() * 40
+            + 4
+            + self.stealth.len() * 40
+            + self.pool.map_or(0, |_| 40)
     }
 
     pub fn encode_into(&self, out: &mut Vec<u8>) {
@@ -164,8 +170,8 @@ impl SealReserves {
         } else {
             0
         };
-        out.extend_from_slice(&(self.pockets.len() as u32 | flag).to_le_bytes());
-        for (address, payments_made) in &self.pockets {
+        out.extend_from_slice(&(self.account_nonce_pins.len() as u32 | flag).to_le_bytes());
+        for (address, payments_made) in &self.account_nonce_pins {
             out.extend_from_slice(address.as_bytes());
             out.extend_from_slice(&payments_made.to_le_bytes());
         }
@@ -207,10 +213,10 @@ impl SealReserves {
         }
         let first = take_u32(bytes, pos)?;
         let has_pool = first & POOL_LIST_FLAG != 0;
-        let pockets = list(
+        let accounts = list(
             bytes,
             pos,
-            MAX_SEAL_RESERVED_POCKETS,
+            MAX_SEAL_RESERVED_ACCOUNTS,
             first & !POOL_LIST_FLAG,
         )?;
         let stealth_count = take_u32(bytes, pos)?;
@@ -237,7 +243,7 @@ impl SealReserves {
             None
         };
         Some(Self {
-            pockets,
+            account_nonce_pins: accounts,
             stealth,
             pool,
         })
@@ -316,7 +322,7 @@ const _: () = assert!(
         + 4
         + MAX_SEAL_OPS * 32
         + 8
-        + (MAX_SEAL_RESERVED_POCKETS + MAX_SEAL_RESERVED_STEALTH) * 40
+        + (MAX_SEAL_RESERVED_ACCOUNTS + MAX_SEAL_RESERVED_STEALTH) * 40
         + 40
         + 4 * 1024
         + xcr_consensus::MAX_SEAL_SIGNATURE_BYTES
@@ -336,3 +342,12 @@ const _: () = assert!(
     8 + (MAX_SEAL_POOL_SPENDS + MAX_SEAL_POOL_RELEASES) * 32 + 64
         <= crate::MAX_FRAGMENTED_PACKET_BYTES
 );
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `MAX_SEAL_RESERVED_ACCOUNTS` (docs/NAMING_MIGRATION.md)"
+)]
+pub const MAX_SEAL_RESERVED_POCKETS: usize = MAX_SEAL_RESERVED_ACCOUNTS;
+// xcr-rename: keep-end

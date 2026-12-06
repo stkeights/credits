@@ -37,11 +37,11 @@
 //! coins the amount is worth at that price.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::price_feeds::{sign_local_currency_payment, sign_price_report};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId};
 
 use crate::{Ctx, Outcome, Reply, charge_split};
 
@@ -54,15 +54,15 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(balance, balance),
+                state: AccountState::new(balance, balance),
             },
             true,
         );
@@ -70,10 +70,10 @@ fn with_pockets(seeds: &[[u8; 32]], balance: Amount) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -97,7 +97,7 @@ fn accepted(outcome: &Outcome) -> bool {
 }
 
 fn report(chain: &ChainDomain, seed: &[u8; 32], price_micros: u64, at: u64) -> NodeRpcRequest {
-    let (reporter, reporter_pubkey, tx_id, sig65) =
+    let (reporter, reporter_pubkey, tx_id, signature_bytes) =
         sign_price_report(chain, seed, FEED, price_micros, at).unwrap();
     NodeRpcRequest::SubmitPriceReport {
         tx_id,
@@ -106,7 +106,7 @@ fn report(chain: &ChainDomain, seed: &[u8; 32], price_micros: u64, at: u64) -> N
         feed_id: FEED.to_owned(),
         price_micros,
         timestamp_unix: at,
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -125,7 +125,7 @@ fn message(outcome: Outcome) -> String {
 fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(5_000);
-    let mut state = with_pockets(&[ALICE, BOB], xcr(10));
+    let mut state = with_accounts(&[ALICE, BOB], xcr(10));
     let first = report(&chain, &ALICE, 2_000_000, NOW);
     assert!(message(run(&chain, &first, &mut state, &ctx)).contains("2.000000 (1 reporters)"));
     // Within a minute of the last report: refused.
@@ -135,9 +135,9 @@ fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
     assert!(message(run(&chain, &later, &mut state, &ctx)).contains("4.000000 (1 reporters)"));
 
     // 8.00 at 4.000000 a coin is 2 XCR.
-    let recipient = pocket_keypair(&BOB).address();
+    let recipient = account_keypair(&BOB).address();
     let fee = ctx.min_fee;
-    let (payer, payer_pubkey, tx_id, sig65) =
+    let (payer, payer_pubkey, tx_id, signature_bytes) =
         sign_local_currency_payment(&chain, &ALICE, &recipient, FEED, 800, xcr(3), fee, [9; 16])
             .unwrap();
     let pay = NodeRpcRequest::LocalCurrencyPayment {
@@ -150,17 +150,31 @@ fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
         max_xcr_spend: xcr(3),
         fee,
         salt: [9; 16],
-        sig65,
+        signature_bytes,
     };
     let Outcome::Write(change) = run(&chain, &pay, &mut state, &ctx) else {
         panic!("the payment writes");
     };
     assert_eq!(change.fees, vec![charge_split(5_000, fee)]);
-    assert_eq!(state.pockets[&recipient].state.balance, xcr(12));
+    assert_eq!(state.accounts[&recipient].state.balance, xcr(12));
+    let report_fee = ctx
+        .min_fee
+        .max(Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS));
+    let total_fees = report_fee
+        .checked_add(report_fee)
+        .unwrap()
+        .checked_add(fee)
+        .unwrap();
     assert_eq!(
-        state.pockets[&payer].state.balance,
-        xcr(8).checked_sub(fee).unwrap()
+        state.accounts[&payer].state.balance,
+        xcr(8).checked_sub(total_fees).unwrap()
     );
+
+    // STATE-08: u64::MAX / far-future squatting (> now_unix + 300) is rejected.
+    let future_squat = report(&chain, &ALICE, 4_000_000, NOW + 301);
+    assert!(!accepted(&run(&chain, &future_squat, &mut state, &ctx)));
+    let max_squat = report(&chain, &ALICE, 4_000_000, u64::MAX);
+    assert!(!accepted(&run(&chain, &max_squat, &mut state, &ctx)));
 
     let Some(Outcome::Answer(NodeRpcResponse::PoolsAndPricesSnapshot { feeds, .. })) =
         crate::execute(&chain, &NodeRpcRequest::GetPoolsAndPrices, &state, &ctx)

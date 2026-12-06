@@ -32,12 +32,12 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Ledger state for Family Pockets (WAL tags 33-34).
+//! Ledger state for Family Accounts (WAL tags 33-34).
 //!
 //! - [`StoredLimitedKeyLimits`] (tag 33): an owner's change to a limited key's cap and end
 //!   date. Part of the state root, since spends are checked against it.
 //! - [`StoredLimitedKeySpend`] (tag 34): a note of one limited-key payment, so the key's
-//!   owner (a parent, for a Family Pocket) can see what it was spent on. An index each node
+//!   owner (a parent, for a Family Account) can see what it was spent on. An index each node
 //!   keeps for queries: it is **not** part of the state root, and each node stamps the time
 //!   it saw the payment. At most [`MAX_SPENDS_KEPT_PER_KEY`] per key are kept.
 

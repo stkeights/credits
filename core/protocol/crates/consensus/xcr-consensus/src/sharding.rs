@@ -34,7 +34,7 @@
 
 //! Stage-2 **Horizontal Address-Prefix Quorum Sharding (`ShardedFastPathCluster`)**.
 //!
-//! Because single-owner `FastTransfer` payments only mutate the sender's `Spending Pocket`
+//! Because single-owner `FastTransfer` payments only mutate the sender's `Spending Account`
 //! (`tx.from`) and emit an unlinkable append-only `StealthOutput`, unrelated human payments
 //! never contend on shared state:
 //! - Partitioning the 256-bit `Address` space by its top `prefix_bits` (`S = 2^b` shards) routes
@@ -48,7 +48,7 @@ use std::thread;
 
 use xcr_crypto::{Keypair, PublicKey, domain_hash};
 use xcr_types::{
-    Address, Amount, ChainDomain, EpochId, Hash32, PocketState, Transaction, TransactionKind,
+    AccountState, Address, Amount, ChainDomain, EpochId, Hash32, Transaction, TransactionKind,
 };
 
 use crate::{ConsensusError, FastPathEngine, FinalityCertificate, QuorumCommittee, QuorumMember};
@@ -101,8 +101,13 @@ pub struct WaveExecutionSummary {
     pub global_shard_merkle_root: Hash32,
 }
 
-/// Shuffles and assigns `epoch` validators into `S` Byzantine-safe shard sub-committees using
-/// `epoch_seed` so shard membership cannot be pre-targeted by an adversary.
+/// Minimum validator count per shard required for BFT-safe sub-committee partitioning (`CONS-07`).
+pub const MIN_SAFE_VALIDATORS_PER_SHARD: usize = 64;
+
+/// Shuffles and assigns `epoch` validators into `S` shard sub-committees using per-shard
+/// `domain_hash("XCR.SHARD.ASSIGN.V1", ...)` tickets and per-shard single-entity `< 1/3` weight
+/// capping (`CONS-07`) so shard membership cannot alias cyclically or let one heavy validator
+/// dominate a shard.
 pub fn assign_validators_to_shards(
     epoch: EpochId,
     epoch_seed: &Hash32,
@@ -117,37 +122,82 @@ pub fn assign_validators_to_shards(
             .collect();
     }
 
-    // Score and permute validators unpredictably via `epoch_seed`:
-    let mut ranked: Vec<(Hash32, QuorumMember)> = validators
+    let mut deduped: Vec<QuorumMember> = validators
         .iter()
+        .filter(|m| m.weight > 0)
         .cloned()
-        .map(|m| {
-            let ticket = domain_hash(
-                "XCR.SHARD.PERMUTE.V1",
-                &[
-                    epoch_seed.as_bytes(),
-                    &epoch.0.to_le_bytes(),
-                    m.address.as_bytes(),
-                ],
-            );
-            (ticket, m)
-        })
         .collect();
-    ranked.sort_by_key(|a| a.0);
+    deduped.sort_by_key(|m| m.address);
+    deduped.dedup_by(|b, a| {
+        if a.address == b.address {
+            a.weight = a.weight.saturating_add(b.weight);
+            true
+        } else {
+            false
+        }
+    });
+    if deduped.is_empty() {
+        return (0..shard_count)
+            .map(|_| QuorumCommittee::new(epoch, Vec::new()))
+            .collect();
+    }
 
-    let ordered: Vec<QuorumMember> = ranked.into_iter().map(|(_, m)| m).collect();
-    let per_shard = (ordered.len() / shard_count).max(min_validators_per_shard.min(ordered.len()));
+    let per_shard = (deduped.len() / shard_count).max(min_validators_per_shard.min(deduped.len()));
+    let epoch_le = epoch.0.to_le_bytes();
 
     let mut committees = Vec::with_capacity(shard_count);
     for shard_idx in 0..shard_count {
-        let start = (shard_idx * per_shard) % ordered.len();
-        let mut sub_members = Vec::with_capacity(per_shard);
-        for offset in 0..per_shard {
-            sub_members.push(ordered[(start + offset) % ordered.len()].clone());
-        }
+        let shard_le = (shard_idx as u16).to_le_bytes();
+        let mut ranked: Vec<(Hash32, QuorumMember)> = deduped
+            .iter()
+            .cloned()
+            .map(|m| {
+                let ticket = domain_hash(
+                    "XCR.SHARD.ASSIGN.V1",
+                    &[
+                        epoch_seed.as_bytes(),
+                        &epoch_le,
+                        &shard_le,
+                        m.address.as_bytes(),
+                    ],
+                );
+                (ticket, m)
+            })
+            .collect();
+        ranked.sort_by_key(|a| a.0);
+        let mut sub_members: Vec<QuorumMember> =
+            ranked.into_iter().take(per_shard).map(|(_, m)| m).collect();
+        crate::committee::cap_single_entity_weights(&mut sub_members);
         committees.push(QuorumCommittee::new(epoch, sub_members));
     }
     committees
+}
+
+/// BFT-safe shard partitioner (`CONS-07`): clamps `requested_cfg` downward so every disjoint shard
+/// sub-committee contains at least [`MIN_SAFE_VALIDATORS_PER_SHARD`] (`64`) validators, falling
+/// back to a single full-committee shard (`prefix_bits = 0`) whenever `validators.len() < 128`.
+pub fn partition_safe(
+    epoch: EpochId,
+    epoch_seed: &Hash32,
+    validators: &[QuorumMember],
+    requested_cfg: ShardConfig,
+) -> (ShardConfig, Vec<QuorumCommittee>) {
+    let active_count = validators.iter().filter(|m| m.weight > 0).count();
+    let mut safe_bits = requested_cfg.prefix_bits.min(8);
+    while safe_bits > 0 && (active_count / (1usize << safe_bits)) < MIN_SAFE_VALIDATORS_PER_SHARD {
+        safe_bits -= 1;
+    }
+    let safe_cfg = ShardConfig {
+        prefix_bits: safe_bits,
+    };
+    let committees = assign_validators_to_shards(
+        epoch,
+        epoch_seed,
+        validators,
+        safe_cfg,
+        MIN_SAFE_VALIDATORS_PER_SHARD,
+    );
+    (safe_cfg, committees)
 }
 
 /// Horizontally sharded 1-RTT Fast-Path execution cluster running `S` independent `FastPathEngine`s.
@@ -166,17 +216,17 @@ impl ShardedFastPathCluster {
         Self { config, shards }
     }
 
-    /// Registers a `Spending Pocket` onto its deterministic home shard (`O(1)` prefix route).
-    pub fn register_pocket(&mut self, pubkey: PublicKey, state: PocketState) -> (u16, Address) {
+    /// Registers a `Spending Account` onto its deterministic home shard (`O(1)` prefix route).
+    pub fn register_account(&mut self, pubkey: PublicKey, state: AccountState) -> (u16, Address) {
         let addr = pubkey.to_address();
         let shard_id = self.config.shard_for_address(&addr);
-        self.shards[shard_id as usize].register_pocket(pubkey, state);
+        self.shards[shard_id as usize].register_account(pubkey, state);
         (shard_id, addr)
     }
 
-    pub fn pocket_state(&self, addr: &Address) -> Option<&PocketState> {
+    pub fn account_state(&self, addr: &Address) -> Option<&AccountState> {
         let shard_id = self.config.shard_for_address(addr);
-        self.shards[shard_id as usize].pocket_state(addr)
+        self.shards[shard_id as usize].account_state(addr)
     }
 
     /// Routes an arbitrary batch of single-owner `FastTransfer` transactions to their home shards
@@ -376,6 +426,28 @@ pub fn compute_shard_merkle_root(roots: &[ShardSettlementRoot]) -> Hash32 {
     layer[0]
 }
 
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+impl ShardedFastPathCluster {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `register_account` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn register_pocket(&mut self, pubkey: PublicKey, state: AccountState) -> (u16, Address) {
+        Self::register_account(self, pubkey, state)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_state` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn pocket_state(&self, addr: &Address) -> Option<&AccountState> {
+        Self::account_state(self, addr)
+    }
+}
+// xcr-rename: keep-end
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,10 +501,10 @@ mod tests {
         let mut txs = Vec::with_capacity(12);
         for i in 0u8..12 {
             let mut sender_kp =
-                Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x40 + i; 32]);
-            let (_, sender_addr) = cluster.register_pocket(
+                Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x40 + i; 32]);
+            let (_, sender_addr) = cluster.register_account(
                 sender_kp.public_key(),
-                PocketState::new(
+                AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(25).unwrap(),
                 ),
@@ -463,5 +535,57 @@ mod tests {
         let total_settled: u32 = summary.shard_roots.iter().map(|r| r.settled_tx_count).sum();
         assert_eq!(total_settled, 12);
         assert_ne!(summary.global_shard_merkle_root, Hash32::ZERO);
+    }
+
+    #[test]
+    fn partition_safe_clamps_small_committees_and_caps_per_shard_whale_weights() {
+        let epoch_seed = domain_hash("TEST.SHARD.SAFE", &[b"epoch-7"]);
+        let requested_16 = ShardConfig::new(4).unwrap(); // 16 shards requested
+
+        // 21 global validators (< 2 * MIN_SAFE_VALIDATORS_PER_SHARD): clamps to 1 global shard!
+        let small: Vec<QuorumMember> = (0u8..21)
+            .map(|i| {
+                let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x10 + i; 32]);
+                QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: if i == 0 { 10_000 } else { 10 },
+                    wan_rtt_ms: 100,
+                }
+            })
+            .collect();
+        let (safe_small_cfg, safe_small_comms) =
+            partition_safe(EpochId(7), &epoch_seed, &small, requested_16);
+        assert_eq!(safe_small_cfg.shard_count(), 1);
+        assert_eq!(safe_small_comms.len(), 1);
+        assert_eq!(safe_small_comms[0].members().len(), 21);
+        for m in safe_small_comms[0].members() {
+            assert!(m.weight * 3 < safe_small_comms[0].total_weight());
+        }
+
+        // 256 validators (`256 / 4 == 64 == MIN_SAFE_VALIDATORS_PER_SHARD`): clamps 16 -> 4 shards!
+        let large: Vec<QuorumMember> = (0u16..256)
+            .map(|i| {
+                let mut seed = [0u8; 32];
+                seed[0..2].copy_from_slice(&i.to_le_bytes());
+                let kp = Keypair::from_seed(SignatureScheme::Ed25519, seed);
+                QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: if i == 0 { 1_000_000 } else { 100 },
+                    wan_rtt_ms: 100,
+                }
+            })
+            .collect();
+        let (safe_large_cfg, safe_large_comms) =
+            partition_safe(EpochId(7), &epoch_seed, &large, requested_16);
+        assert_eq!(safe_large_cfg.shard_count(), 4);
+        assert_eq!(safe_large_comms.len(), 4);
+        for comm in &safe_large_comms {
+            assert_eq!(comm.members().len(), MIN_SAFE_VALIDATORS_PER_SHARD);
+            for m in comm.members() {
+                assert!(m.weight * 3 < comm.total_weight());
+            }
+        }
     }
 }

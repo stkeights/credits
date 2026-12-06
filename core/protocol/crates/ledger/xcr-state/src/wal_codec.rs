@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Shared pieces of the record format: list counts, the record MAC, and which tags a record may
+//! Shared pieces of the record format: list counts, the record checksum, and which tags a record may
 //! carry. The layout of each record is in `wal_table`; the log file around them is
 //! `xcr-storage`.
 
@@ -43,7 +43,7 @@ use crate::legacy_splits::TAG_UPSERT_LEGACY_STATE;
 use crate::offline_allowances;
 use crate::wal_record::{
     TAG_KEEP_STEALTH_REMAINDER, TAG_RECORD_SPENT_NULLIFIERS, TAG_RETIRED_SHIELDED_POOL,
-    TAG_UPSERT_CANCELLABLE_SEND, TAG_UPSERT_POCKET, TAG_UPSERT_TRADE_KEY, TAG_UPSERT_VAULT_STATE,
+    TAG_UPSERT_ACCOUNT, TAG_UPSERT_CANCELLABLE_SEND, TAG_UPSERT_TRADE_KEY, TAG_UPSERT_VAULT_STATE,
 };
 
 #[inline]
@@ -90,7 +90,7 @@ pub fn decode_var_count(
     Some(count)
 }
 
-pub fn record_mac_16(seq: u64, tag: u8, payload: &[u8]) -> [u8; 16] {
+pub fn record_checksum_16(seq: u64, tag: u8, payload: &[u8]) -> [u8; 16] {
     let h = domain_hash(
         "XCR.STORAGE.WAL_MAC.V1",
         &[&seq.to_le_bytes(), &[tag], payload],
@@ -113,7 +113,7 @@ pub const fn is_retired_wal_tag(tag: u8) -> bool {
 /// is the range from the first tag to the newest one, less the retired ones; extend it when a tag
 /// is added.
 pub const fn is_known_wal_tag(tag: u8) -> bool {
-    (matches!(tag, TAG_UPSERT_POCKET..=TAG_RECORD_SPENT_NULLIFIERS) && !is_retired_wal_tag(tag))
+    (matches!(tag, TAG_UPSERT_ACCOUNT..=TAG_RECORD_SPENT_NULLIFIERS) && !is_retired_wal_tag(tag))
         || matches!(tag, 32..=34)
         || tag == offline_allowances::TAG_UPSERT_OFFLINE_ALLOWANCE
         || tag == TAG_UPSERT_CANCELLABLE_SEND
@@ -128,8 +128,21 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_RELEASE_HANDLE
         || tag == crate::legacy_splits::TAG_UPSERT_ESTATE_ESCROW
         || tag == crate::key_records::TAG_SET_KEY_RECORD
+        || tag == crate::wal_record::TAG_SET_TRAILING_FEE_EMS
         || tag == crate::release_handover::TAG_RECORD_SEAL_COMPUTE
         || tag == crate::release_handover::TAG_RESTORE_RELEASE_HANDOVER
         || tag == crate::wal_record::TAG_SET_PQ_POOL_FAST_STATE
         || tag == crate::wal_record::TAG_SET_SIGNAL_TALLY
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `record_checksum_16` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn record_mac_16(seq: u64, tag: u8, payload: &[u8]) -> [u8; 16] {
+    record_checksum_16(seq, tag, payload)
+}
+// xcr-rename: keep-end

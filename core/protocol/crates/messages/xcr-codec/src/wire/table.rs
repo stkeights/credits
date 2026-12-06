@@ -38,7 +38,7 @@
 //! wire_table! {
 //!     NodeRpcRequest, delegates(encode_request, decode_request, request_size_hint);
 //!     1 => GetStatus,
-//!     3 => GetPocket { address: Addr },
+//!     3 => GetAccount { address: Addr },
 //!     5 => Error(message: Str(65_535)),
 //!     9 => Page { page: U32, total_pages: U32 } if page < total_pages,
 //!     120..=123 => [RegisterGuardianKey, GetGuardianKey] via crate::rpc_family_guardian,

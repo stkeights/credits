@@ -34,7 +34,7 @@
 
 //! **Safety Vaults** with a guardian's emergency cancel (`docs/CONSENSUS_PONC.md` §4.2).
 //!
-//! An owner deposits coins from the Pocket into the vault ([`deposit`]) and takes them out only
+//! An owner deposits coins from the Account into the vault ([`deposit`]) and takes them out only
 //! by queueing a withdrawal ([`queue_withdrawal`]), which waits out the vault's cooling timelock.
 //! Until it matures, the owner or the guardian key in force may cancel it ([`emergency_cancel`]),
 //! and the amount goes back into the vault. At each seal, [`settle_matured`] pays out every
@@ -68,6 +68,45 @@ pub const MIN_PUBLIC_VAULT_TIMELOCK_MS: u64 = 600_000;
 pub const MIN_LOCAL_VAULT_TIMELOCK_MS: u64 = 1_000;
 /// Maximum Safety Vault timelock (`30 days` = `2,592,000,000 ms`).
 pub const MAX_VAULT_TIMELOCK_MS: u64 = 30 * 86_400_000;
+/// Maximum fee allowed on a Safety Vault operation (`STATE-05`).
+pub const MAX_VAULT_OP_FEE_BITS: u64 = 1_000 * xcr_types::MIN_BASE_FEE_BITS;
+/// Minimum timelock (`24h`) required to exempt a guardian-less Safety Vault deposit from `daily_limit`.
+pub const MIN_EXEMPT_VAULT_TIMELOCK_MS: u64 = 86_400_000;
+
+/// Deterministic one-time nullifier for a WOTS+ Guardian Merkle leaf (`STATE-13`).
+pub fn wots_guardian_leaf_nullifier(guardian_root: &Hash32, leaf_index: u32) -> Hash32 {
+    domain_hash(
+        "XCR.NULLIFIER.WOTS_LEAF.V1",
+        &[guardian_root.as_bytes(), &leaf_index.to_le_bytes()],
+    )
+}
+
+/// Verifies that a stateful WOTS+ Guardian signature leaf index has not already been spent on-chain.
+pub fn check_wots_guardian_nullifier(
+    state: &LedgerState,
+    owner: &Address,
+    is_guardian: bool,
+    sig: &[u8],
+    now_unix: u64,
+) -> Result<Option<Hash32>, &'static str> {
+    if !is_guardian {
+        return Ok(None);
+    }
+    let Some(parsed) = Signature::from_bytes(sig) else {
+        return Err("malformed Guardian signature");
+    };
+    if let Signature::PqWots { leaf_index, .. } = parsed {
+        let Some(guardian_root) = active_guardian_root_at(state, owner, now_unix) else {
+            return Err("no active Guardian key registered for owner");
+        };
+        let nullifier = wots_guardian_leaf_nullifier(&guardian_root, leaf_index);
+        if state.spent_nullifiers.contains(&nullifier) {
+            return Err("WOTS+ Guardian one-time leaf index has already been used");
+        }
+        return Ok(Some(nullifier));
+    }
+    Ok(None)
+}
 
 /// Returns the WOTS+ `GuardianKey` Merkle root currently in force for `owner` at `now_unix`.
 ///
@@ -161,13 +200,16 @@ pub fn deposit(
             "invalid Safety Vault deposit signature".to_owned(),
         ));
     }
-    if v.amount.is_zero() || v.fee.bits() < ctx.min_fee.bits() {
+    if v.amount.is_zero()
+        || v.fee.bits() < ctx.min_fee.bits()
+        || v.fee.bits() > MAX_VAULT_OP_FEE_BITS
+    {
         return Outcome::Answer(receipt(
             state,
             false,
             v.tx_id,
             Amount::ZERO,
-            "deposit amount must be positive and fee must meet network minimum".to_owned(),
+            "deposit amount must be positive and fee must be within network bounds".to_owned(),
         ));
     }
     let min_tl = if ctx.legacy_window.min_inactivity_epochs <= 100 {
@@ -200,7 +242,7 @@ pub fn deposit(
             "amount overflow".to_owned(),
         ));
     };
-    let Some(pocket_bal) = state.pockets.get(&v.owner).map(|p| p.state.balance) else {
+    let Some(account_bal) = state.accounts.get(&v.owner).map(|p| p.state.balance) else {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -209,7 +251,7 @@ pub fn deposit(
             "owner Pocket not found".to_owned(),
         ));
     };
-    let Some(new_pocket_bal) = pocket_bal.checked_sub(total_debit) else {
+    let Some(new_account_bal) = account_bal.checked_sub(total_debit) else {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -244,13 +286,28 @@ pub fn deposit(
         vault.pq_guardian_root = guardian_root;
         vault.guardian_threshold = 1;
     }
+    let exempt_from_daily_limit = vault.timelock_ms >= MIN_EXEMPT_VAULT_TIMELOCK_MS
+        || vault.pq_guardian_root != Hash32::ZERO
+        || vault.guardian_threshold > 0;
+    if !exempt_from_daily_limit && let Err(e) = state.contract_debit_preview(&v.owner, total_debit)
+    {
+        return Outcome::Answer(receipt(
+            state,
+            false,
+            v.tx_id,
+            Amount::ZERO,
+            format!(
+                "Safety Vault deposit without >=24h timelock or Guardian exceeds Pocket daily limit: {e}"
+            ),
+        ));
+    }
 
-    let fs = charge_split(ctx.supply_floor_bps, v.fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, v.fee);
     records.push(WalRecord::UpsertVaultState {
         tx_id: Some(v.tx_id),
         owner: v.owner,
         vault: vault.clone(),
-        pocket_updates: vec![(v.owner, new_pocket_bal)],
+        account_updates: vec![(v.owner, new_account_bal)],
         fee_burned: fs.burned,
     });
     records.extend(touch_owner_liveness(state, &v.owner, epoch));
@@ -301,16 +358,19 @@ pub fn queue_withdrawal(
             "invalid Safety Vault withdrawal signature".to_owned(),
         ));
     }
-    if v.amount.is_zero() || v.fee.bits() < ctx.min_fee.bits() {
+    if v.amount.is_zero()
+        || v.fee.bits() < ctx.min_fee.bits()
+        || v.fee.bits() > MAX_VAULT_OP_FEE_BITS
+    {
         return Outcome::Answer(receipt(
             state,
             false,
             v.tx_id,
             Amount::ZERO,
-            "withdrawal amount must be positive and fee must meet minimum".to_owned(),
+            "withdrawal amount must be positive and fee must be within network bounds".to_owned(),
         ));
     }
-    if !state.pockets.contains_key(&v.destination) {
+    if !state.accounts.contains_key(&v.destination) {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -338,12 +398,21 @@ pub fn queue_withdrawal(
         ));
     }
 
-    // Pay fee from Pocket if available; otherwise allow deducting fee from Vault balance so an
-    // account with 0 XCR in Pocket and funds in Vault is never stranded.
-    let pocket_bal = state.pockets.get(&v.owner).map(|p| p.state.balance);
-    let pocket_updates = if let Some(pbal) = pocket_bal
-        && let Some(next_pbal) = pbal.checked_sub(v.fee)
-    {
+    // Pay fee from Account if available (respecting daily_limit when vault is not exempt);
+    // otherwise allow deducting fee from Vault balance so an account is never stranded.
+    let vault_exempt = vault.timelock_ms >= MIN_EXEMPT_VAULT_TIMELOCK_MS
+        || vault.pq_guardian_root != Hash32::ZERO
+        || vault.guardian_threshold > 0;
+    let account_bal = state.accounts.get(&v.owner).map(|p| p.state.balance);
+    let account_after_fee = if vault_exempt {
+        account_bal.and_then(|pbal| pbal.checked_sub(v.fee))
+    } else {
+        state
+            .contract_debit_preview(&v.owner, v.fee)
+            .ok()
+            .map(|next| next.balance)
+    };
+    let account_updates = if let Some(next_pbal) = account_after_fee {
         vec![(v.owner, next_pbal)]
     } else if let Some(after_fee) = vault.balance.checked_sub(v.fee) {
         vault.balance = after_fee;
@@ -366,12 +435,12 @@ pub fn queue_withdrawal(
         }
     };
 
-    let fs = charge_split(ctx.supply_floor_bps, v.fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, v.fee);
     records.push(WalRecord::UpsertVaultState {
         tx_id: Some(v.tx_id),
         owner: v.owner,
         vault: vault.clone(),
-        pocket_updates,
+        account_updates,
         fee_burned: fs.burned,
     });
     records.extend(touch_owner_liveness(state, &v.owner, epoch));
@@ -434,6 +503,24 @@ pub fn emergency_cancel(
             "invalid owner or Guardian emergency cancel signature".to_owned(),
         ));
     }
+    let wots_nullifier = match check_wots_guardian_nullifier(
+        state,
+        &v.owner,
+        v.is_guardian_wots,
+        &v.sig,
+        ctx.now_unix,
+    ) {
+        Ok(n) => n,
+        Err(reason) => {
+            return Outcome::Answer(receipt(
+                state,
+                false,
+                v.tx_id,
+                Amount::ZERO,
+                reason.to_owned(),
+            ));
+        }
+    };
     let Some(mut vault) = state.vaults.get(&v.owner).cloned() else {
         return Outcome::Answer(receipt(
             state,
@@ -450,11 +537,16 @@ pub fn emergency_cancel(
         }
     };
 
+    if let Some(nullifier) = wots_nullifier {
+        records.push(WalRecord::RecordSpentNullifiers {
+            nullifiers: vec![nullifier],
+        });
+    }
     records.push(WalRecord::UpsertVaultState {
         tx_id: Some(v.tx_id),
         owner: v.owner,
         vault: vault.clone(),
-        pocket_updates: Vec::new(),
+        account_updates: Vec::new(),
         fee_burned: Amount::ZERO,
     });
     records.extend(touch_owner_liveness(state, &v.owner, epoch));
@@ -510,7 +602,7 @@ pub fn state_info(owner: &Address, state: &LedgerState, now_unix: u64) -> NodeRp
 }
 
 /// The records that release every queued Safety Vault withdrawal whose cooling window has
-/// elapsed (`unlock_at_ms <= now_ms`), and how many withdrawals they pay into a Pocket. Owners
+/// elapsed (`unlock_at_ms <= now_ms`), and how many withdrawals they pay into an Account. Owners
 /// are released in address order, and each reads a destination's balance as the releases
 /// before it left it.
 pub fn settle_matured(state: &LedgerState, now_ms: u64) -> (Vec<WalRecord>, usize) {
@@ -535,12 +627,12 @@ pub fn settle_matured(state: &LedgerState, now_ms: u64) -> (Vec<WalRecord>, usiz
                 written
                     .get(&w.destination)
                     .copied()
-                    .or_else(|| state.pockets.get(&w.destination).map(|p| p.state.balance))
+                    .or_else(|| state.accounts.get(&w.destination).map(|p| p.state.balance))
             }) {
                 bal_map.insert(w.destination, cur.saturating_add(w.amount));
                 released_total += 1;
             } else {
-                // Destination Pocket disappeared: return safely to Vault balance so zero XCR is lost.
+                // Destination Account disappeared: return safely to Vault balance so zero XCR is lost.
                 vault.balance = vault.balance.saturating_add(w.amount);
             }
         }
@@ -556,7 +648,7 @@ pub fn settle_matured(state: &LedgerState, now_ms: u64) -> (Vec<WalRecord>, usiz
             tx_id: Some(release_tx),
             owner,
             vault,
-            pocket_updates: bal_map.into_iter().collect(),
+            account_updates: bal_map.into_iter().collect(),
             fee_burned: Amount::ZERO,
         });
     }

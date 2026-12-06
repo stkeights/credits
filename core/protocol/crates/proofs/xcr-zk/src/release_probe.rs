@@ -3,7 +3,7 @@
 //! Range proofs run on the CPU. Nothing here opens a socket or reads a wallet file.
 
 use xcr_crypto::{EdwardsPoint, Keypair, Scalar, SignatureScheme};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::bulletproof::{BulletproofRange64, InnerProductProof};
 use crate::light_client::{
@@ -419,9 +419,9 @@ fn light_line() -> Result<String, String> {
     if empty.prove(&addr).is_some() {
         return Err("zk.light an empty tree proved an address".into());
     }
-    let pocket = PocketState::new(Amount::from_bits(20), Amount::from_bits(100));
-    let leaf = StateLeaf::of_pocket(addr, &pocket);
-    if leaf.balance != pocket.balance || leaf.nonce != 0 {
+    let account = AccountState::new(Amount::from_bits(20), Amount::from_bits(100));
+    let leaf = StateLeaf::of_account(addr, &account);
+    if leaf.balance != account.balance || leaf.nonce != 0 {
         return Err("zk.light a pocket leaf did not copy the pocket".into());
     }
     let other = Address::from_bytes([0x20; 32]);
@@ -577,8 +577,8 @@ fn light_line() -> Result<String, String> {
     if proof.verify_transition(&prev_seal, prev_supply, &header, &directory, 6) {
         return Err("zk.light a transition met a quorum heavier than its signer".into());
     }
-    if !proof.verify_transition(&prev_seal, prev_supply, &header, &directory, 0) {
-        return Err("zk.light a threshold of zero refused a valid transition".into());
+    if proof.verify_transition(&prev_seal, prev_supply, &header, &directory, 0) {
+        return Err("zk.light a threshold of zero was accepted".into());
     }
     if proof.verify_transition(&prev_seal, prev_supply, &header, &[], 1) {
         return Err("zk.light an empty committee met a threshold of one".into());

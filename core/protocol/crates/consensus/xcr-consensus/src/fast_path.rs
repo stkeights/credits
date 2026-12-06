@@ -100,7 +100,7 @@ pub struct FastPathEngine {
     pub committee: QuorumCommittee,
     pub fee_controller: DynamicFeeController,
     chain: ChainDomain,
-    accounts: BTreeMap<Address, (PublicKey, PocketState)>,
+    accounts: BTreeMap<Address, (PublicKey, AccountState)>,
     /// Published hybrid key bundles (D4). Recorded only once a spend that publishes one settles.
     key_bundles: BTreeMap<Address, HybridKeyBundle>,
     non_equivocation_locks: BTreeMap<(Address, u64), Hash32>,
@@ -134,18 +134,18 @@ impl FastPathEngine {
         &self.equivocation_proofs
     }
 
-    pub fn register_pocket(&mut self, pubkey: PublicKey, state: PocketState) -> Address {
+    pub fn register_account(&mut self, pubkey: PublicKey, state: AccountState) -> Address {
         let addr = pubkey.to_address();
         self.accounts.insert(addr, (pubkey, state));
         addr
     }
 
     #[inline]
-    pub fn sync_pocket(&mut self, addr: Address, pubkey: PublicKey, state: PocketState) {
+    pub fn sync_account(&mut self, addr: Address, pubkey: PublicKey, state: AccountState) {
         self.accounts.insert(addr, (pubkey, state));
     }
 
-    pub fn pocket_state(&self, addr: &Address) -> Option<&PocketState> {
+    pub fn account_state(&self, addr: &Address) -> Option<&AccountState> {
         self.accounts.get(addr).map(|(_, st)| st)
     }
 
@@ -198,7 +198,7 @@ impl FastPathEngine {
             return Err(ConsensusError::InvalidClientSignature);
         }
 
-        let (account_pk, cur_pocket) = self
+        let (account_pk, cur_account) = self
             .accounts
             .get(from)
             .ok_or(ConsensusError::UnknownAccount(*from))?;
@@ -244,13 +244,15 @@ impl FastPathEngine {
         let total_debit = amount
             .checked_add(*fee)
             .ok_or(ConsensusError::AccountFailure(AccountError::AmountOverflow))?;
-        let mut next_pocket = cur_pocket.clone();
-        next_pocket
+        let mut next_account = cur_account.clone();
+        next_account
             .spend_fast(total_debit, *nonce, day_index)
             .map_err(ConsensusError::AccountFailure)?;
 
-        // Lock `(from, nonce)` and collect 1-RTT validator votes.
-        self.non_equivocation_locks.insert((*from, *nonce), tx.id);
+        // Prune finalized historical locks for `from` below `cur_account.nonce`:
+        let cur_nonce = cur_account.nonce;
+        self.non_equivocation_locks
+            .retain(|&(acct, n), _| acct != *from || n >= cur_nonce);
 
         // Every counted vote is a real batch-of-one signature, verified against the committee
         // entry (`docs/QUANTUM_READINESS.md` §3.3). One-time (WOTS+) keys never sign per-transaction
@@ -275,6 +277,8 @@ impl FastPathEngine {
             }
         }
 
+        // CONS-12: Confirm 2f+1 quorum weight BEFORE locking `(from, nonce)` so a failed quorum
+        // during rising base fees can never permanently freeze the sender's Account!
         let required = self.committee.quorum_threshold();
         if signed_weight < required {
             return Err(ConsensusError::InsufficientQuorumWeight {
@@ -283,8 +287,10 @@ impl FastPathEngine {
             });
         }
 
-        if let Some((_, pocket_slot)) = self.accounts.get_mut(from) {
-            *pocket_slot = next_pocket;
+        self.non_equivocation_locks.insert((*from, *nonce), tx.id);
+
+        if let Some((_, account_slot)) = self.accounts.get_mut(from) {
+            *account_slot = next_account;
         }
         self.collected_epoch_fees = self.collected_epoch_fees.saturating_add(*fee);
         let fee_split = FeeSplit::compute(*fee);
@@ -306,3 +312,33 @@ impl FastPathEngine {
         })
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+impl FastPathEngine {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `register_account` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn register_pocket(&mut self, pubkey: PublicKey, state: AccountState) -> Address {
+        Self::register_account(self, pubkey, state)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `sync_account` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn sync_pocket(&mut self, addr: Address, pubkey: PublicKey, state: AccountState) {
+        Self::sync_account(self, addr, pubkey, state)
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_state` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn pocket_state(&self, addr: &Address) -> Option<&AccountState> {
+        Self::account_state(self, addr)
+    }
+}
+// xcr-rename: keep-end

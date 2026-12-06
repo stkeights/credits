@@ -36,25 +36,25 @@
 //! splits its fee by the supply rule, and a send to oneself keeps the units.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_contracts::tokens::{TokenIssue, sign_token_send};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::{Ctx, Outcome};
 
 const NOW: u64 = 1_800_000_000;
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -65,10 +65,10 @@ fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -85,7 +85,7 @@ fn issue_request(fee: Amount) -> NodeRpcRequest {
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,
-        sig65: m.sig65,
+        signature_bytes: m.signature_bytes,
     }
 }
 
@@ -113,7 +113,7 @@ fn issue_and_send_split_their_fees_by_the_supply_rule() {
         let ctx = ctx(floor);
         let fee = ctx.min_fee;
         let split = crate::charge_split(floor, fee);
-        let mut state = with_pockets(&[[1; 32], [2; 32]]);
+        let mut state = with_accounts(&[[1; 32], [2; 32]]);
         let issue = issue_request(fee);
         let NodeRpcRequest::IssueToken { asset_id, .. } = issue else {
             unreachable!()
@@ -133,9 +133,9 @@ fn issue_and_send_split_their_fees_by_the_supply_rule() {
             }))
         ));
 
-        let issuer = pocket_keypair(&[1; 32]).address();
-        let recipient = pocket_keypair(&[2; 32]).address();
-        let (sender, sender_pubkey, xfer_id, sig65) =
+        let issuer = account_keypair(&[1; 32]).address();
+        let recipient = account_keypair(&[2; 32]).address();
+        let (sender, sender_pubkey, xfer_id, signature_bytes) =
             sign_token_send(&chain, &[1; 32], &asset_id, &recipient, 400, fee, [4; 16]);
         let send = NodeRpcRequest::SendToken {
             xfer_id,
@@ -146,7 +146,7 @@ fn issue_and_send_split_their_fees_by_the_supply_rule() {
             units: 400,
             fee,
             salt: [4; 16],
-            sig65,
+            signature_bytes,
         };
         let change = apply(&chain, &send, &mut state, &ctx);
         assert_eq!(change.fees, vec![split]);
@@ -166,7 +166,7 @@ fn issue_and_send_split_their_fees_by_the_supply_rule() {
             &vec![(issuer, asset_id, 600), (recipient, asset_id, 400)]
         );
         assert_eq!(
-            state.pockets[&issuer].state.balance,
+            state.accounts[&issuer].state.balance,
             Amount::from_credits(50)
                 .unwrap()
                 .checked_sub(fee)
@@ -183,14 +183,14 @@ fn a_send_to_oneself_keeps_the_units() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
     let fee = ctx.min_fee;
-    let mut state = with_pockets(&[[1; 32]]);
+    let mut state = with_accounts(&[[1; 32]]);
     let issue = issue_request(fee);
     let NodeRpcRequest::IssueToken { asset_id, .. } = issue else {
         unreachable!()
     };
     apply(&chain, &issue, &mut state, &ctx);
-    let me = pocket_keypair(&[1; 32]).address();
-    let (sender, sender_pubkey, xfer_id, sig65) =
+    let me = account_keypair(&[1; 32]).address();
+    let (sender, sender_pubkey, xfer_id, signature_bytes) =
         sign_token_send(&chain, &[1; 32], &asset_id, &me, 10, fee, [5; 16]);
     let send = NodeRpcRequest::SendToken {
         xfer_id,
@@ -201,7 +201,7 @@ fn a_send_to_oneself_keeps_the_units() {
         units: 10,
         fee,
         salt: [5; 16],
-        sig65,
+        signature_bytes,
     };
     let change = apply(&chain, &send, &mut state, &ctx);
     let [

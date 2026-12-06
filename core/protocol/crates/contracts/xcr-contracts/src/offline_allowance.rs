@@ -173,7 +173,7 @@ pub fn sign_allowance_open(
     fee: Amount,
     salt: [u8; 16],
 ) -> (OfflineAllowanceTerms, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let terms = OfflineAllowanceTerms {
         owner: kp.address(),
         owner_pubkey: kp.public_key(),
@@ -398,7 +398,7 @@ pub fn sign_offline_payment(
     recipient: &Address,
     made_unix: u64,
 ) -> Result<OfflinePayment, &'static str> {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     if kp.address() != terms.owner {
         return Err("this allowance belongs to another wallet");
     }
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn payment_round_trips_and_verifies_offline() {
         let payer = [0x11; 32];
-        let shop = crate::keys::pocket_keypair(&[0x22; 32]).address();
+        let shop = crate::keys::account_keypair(&[0x22; 32]).address();
         let terms = allowance(&payer);
         let p = sign_offline_payment(
             &crate::TEST_CHAIN,
@@ -630,7 +630,7 @@ mod tests {
     #[test]
     fn receiver_checks_what_it_can_offline() {
         let payer = [0x11; 32];
-        let me = crate::keys::pocket_keypair(&[0x22; 32]).address();
+        let me = crate::keys::account_keypair(&[0x22; 32]).address();
         let terms = allowance(&payer);
         let pay = |counter, start, amt| {
             sign_offline_payment(

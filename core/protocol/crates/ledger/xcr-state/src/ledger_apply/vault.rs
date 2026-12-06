@@ -81,12 +81,12 @@ impl LedgerState {
         tx_id: Option<Hash32>,
         owner: Address,
         vault: VaultState,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
         self.upsert_vault_mem(owner, vault, update_acc);
-        self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         if let Some(id) = tx_id {
             self.insert_nullifier_mem(id, update_acc);
             self.finalized_txs.insert(id);

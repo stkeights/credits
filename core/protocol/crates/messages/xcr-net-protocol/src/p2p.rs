@@ -51,7 +51,7 @@ use xcr_crypto::{
     STEALTH_META_ADDRESS_BYTES,
 };
 use xcr_ponc::{ComputeShare, WorkProof};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState, Transaction, TransactionKind};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind};
 
 use crate::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
 

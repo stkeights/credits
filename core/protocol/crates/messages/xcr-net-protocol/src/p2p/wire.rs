@@ -173,12 +173,6 @@ pub(super) fn decode_share(bytes: &[u8], pos: &mut usize) -> Option<ComputeShare
             nonce: take_u64(bytes, pos)?,
             digest: Hash32::from_bytes(take32(bytes, pos)?),
         },
-        2 => WorkProof::RecursiveZkState {
-            verified_tx_count: take_u32(bytes, pos)?,
-            zk_nonce: 0,
-            state_root: Hash32::from_bytes(take32(bytes, pos)?),
-            proof_digest: Hash32::from_bytes(take32(bytes, pos)?),
-        },
         3 => WorkProof::EdgeRelay {
             relayed_packets: take_u32(bytes, pos)?,
             receipt_root: Hash32::from_bytes(take32(bytes, pos)?),

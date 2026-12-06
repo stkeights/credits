@@ -38,11 +38,11 @@ use xcr_types::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::release_handover::HandoverSummary;
-use crate::state_leaves::pocket_leaf_hash;
+use crate::state_leaves::{account_leaf_hash, miner_balance_leaf_hash};
 
 impl LedgerState {
     pub(super) fn apply_open_seal(&mut self, epoch: EpochId, time_unix: u64) {
-        self.seal_clock = Some(crate::pocket_spending::SealClock::at(epoch, time_unix));
+        self.seal_clock = Some(crate::account_spending::SealClock::at(epoch, time_unix));
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -82,17 +82,17 @@ impl LedgerState {
         epoch: EpochId,
         update_acc: bool,
     ) {
-        if let Some(sp) = self.pockets.get_mut(&sender) {
+        if let Some(sp) = self.accounts.get_mut(&sender) {
             let old_bal = sp.state.balance;
-            let old_h = pocket_leaf_hash(&sender, &sp.state);
+            let old_h = account_leaf_hash(&sender, &sp.state);
             sp.state.nonce = new_nonce;
             sp.state.balance = new_balance;
             sp.state.daily_spent = new_daily_spent;
             sp.state.current_day = day_index;
-            self.pockets_total_bits =
-                self.pockets_total_bits - (old_bal.bits() as u128) + (new_balance.bits() as u128);
+            self.accounts_total_bits =
+                self.accounts_total_bits - (old_bal.bits() as u128) + (new_balance.bits() as u128);
             if update_acc {
-                let new_h = pocket_leaf_hash(&sender, &sp.state);
+                let new_h = account_leaf_hash(&sender, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
             }
         }
@@ -121,6 +121,7 @@ impl LedgerState {
         minted_emission: Amount,
         burned_fees: Amount,
         payouts: Vec<(Address, Amount)>,
+        update_acc: bool,
     ) {
         self.latest_epoch = epoch;
         self.circulating_supply = self
@@ -130,8 +131,18 @@ impl LedgerState {
             .unwrap_or(Amount::ZERO);
         self.total_burned = self.total_burned.saturating_add(burned_fees);
         for (addr, amt) in payouts {
-            let entry = self.miner_balances.entry(addr).or_default();
-            *entry = entry.saturating_add(amt);
+            let old_amt = self
+                .miner_balances
+                .get(&addr)
+                .copied()
+                .unwrap_or(Amount::ZERO);
+            let new_amt = old_amt.saturating_add(amt);
+            self.miner_balances.insert(addr, new_amt);
+            if update_acc && new_amt != old_amt {
+                let old_h = (!old_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, old_amt));
+                let new_h = (!new_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, new_amt));
+                self.state_tree.replace(old_h.as_ref(), new_h);
+            }
         }
     }
 
@@ -149,5 +160,23 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.signal_tally = next;
+    }
+
+    pub(super) fn apply_set_fee_year(
+        &mut self,
+        trailing_fee_ems_bits: u128,
+        unreplenished_archived_bits: u64,
+        update_acc: bool,
+    ) {
+        if update_acc
+            && (self.trailing_fee_ems_bits != trailing_fee_ems_bits
+                || self.unreplenished_archived_bits != unreplenished_archived_bits)
+        {
+            let old_h = self.fee_year_leaf();
+            let new_h = Self::fee_year_leaf_of(trailing_fee_ems_bits, unreplenished_archived_bits);
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.trailing_fee_ems_bits = trailing_fee_ems_bits;
+        self.unreplenished_archived_bits = unreplenished_archived_bits;
     }
 }

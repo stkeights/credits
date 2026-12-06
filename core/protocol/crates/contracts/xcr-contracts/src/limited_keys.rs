@@ -36,7 +36,7 @@
 //!
 //! 1. **Limited keys:** give an app, a script or an agent its own signing key (`session_pubkey`)
 //!    with a spending cap, one allowed recipient and an expiry, all enforced by consensus
-//!    (`max_spend`, `allowed_recipient`, `expiry_unix`). Your Pocket key never reaches the app,
+//!    (`max_spend`, `allowed_recipient`, `expiry_unix`). Your Account key never reaches the app,
 //!    and you can revoke the limited key in one round trip. Unless someone covers it, each
 //!    payment's network fee counts toward the cap too, so the key can never cost the owner
 //!    more than `max_spend`.
@@ -60,7 +60,7 @@ pub struct LimitedKeyGrant {
     pub allowed_recipient: Option<Address>,
     pub expiry_unix: u64,
     pub salt: [u8; 16],
-    pub owner_sig65: Vec<u8>,
+    pub owner_signature_bytes: Vec<u8>,
     /// Optional 32-byte session secret included when exporting `xcrlimitkey1_` to the authorized app.
     pub session_secret: Option<[u8; 32]>,
 }
@@ -113,13 +113,13 @@ impl LimitedKeyGrant {
         if max_spend.is_zero() {
             return Err("limited key max_spend must be > 0");
         }
-        let mut owner_kp = crate::keys::pocket_keypair(owner_master_seed);
+        let mut owner_kp = crate::keys::account_keypair(owner_master_seed);
         let owner = owner_kp.address();
         let owner_pubkey = owner_kp.public_key();
 
         let session_secret =
             domain_hash("XCR.LIMITED_KEY.EPH_SK.V1", &[&entropy, owner.as_bytes()]).0;
-        let session_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, session_secret);
+        let session_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, session_secret);
         let session_pubkey = session_kp.public_key();
 
         // The salt is published in the grant, so derive it independently instead of exposing
@@ -138,7 +138,7 @@ impl LimitedKeyGrant {
             &salt,
         );
         let sig_vec = crate::keys::sign_self_contained(&mut owner_kp, session_id.as_bytes());
-        let owner_sig65 = sig_vec;
+        let owner_signature_bytes = sig_vec;
         Ok(Self {
             session_id,
             owner,
@@ -148,7 +148,7 @@ impl LimitedKeyGrant {
             allowed_recipient,
             expiry_unix,
             salt,
-            owner_sig65,
+            owner_signature_bytes,
             session_secret: Some(session_secret),
         })
     }
@@ -194,7 +194,7 @@ impl LimitedKeyGrant {
         if expected != self.session_id {
             return false;
         }
-        let Some(sig) = Signature::from_bytes(&self.owner_sig65) else {
+        let Some(sig) = Signature::from_bytes(&self.owner_signature_bytes) else {
             return false;
         };
         self.owner_pubkey.verify(self.session_id.as_bytes(), &sig)
@@ -219,8 +219,8 @@ impl LimitedKeyGrant {
         out.extend_from_slice(&self.expiry_unix.to_le_bytes());
         out.extend_from_slice(&self.salt);
         // Length-prefixed: 65 bytes for Schnorr owners, up to 5,359 for hybrid owners.
-        out.extend_from_slice(&(self.owner_sig65.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.owner_sig65);
+        out.extend_from_slice(&(self.owner_signature_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.owner_signature_bytes);
         match self.session_secret {
             Some(sk) => {
                 out.push(1);
@@ -274,7 +274,7 @@ impl LimitedKeyGrant {
         if sig_len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
             return None;
         }
-        let owner_sig65 = raw.get(pos..pos + sig_len)?.to_vec();
+        let owner_signature_bytes = raw.get(pos..pos + sig_len)?.to_vec();
         pos += sig_len;
         let has_sk = *raw.get(pos)?;
         pos += 1;
@@ -305,7 +305,7 @@ impl LimitedKeyGrant {
             allowed_recipient,
             expiry_unix,
             salt,
-            owner_sig65,
+            owner_signature_bytes,
             session_secret,
         };
         g.verify_grant_in(keys, chain).then_some(g)
@@ -336,15 +336,15 @@ impl LimitedKeyGrant {
         {
             return Err("recipient violates limited key allowed_recipient policy");
         }
-        let mut kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, sk);
+        let mut kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, sk);
         if kp.public_key() != self.session_pubkey {
             return Err("session_secret does not match session_pubkey");
         }
         let spend_id =
             limited_key_spend_digest(chain, &self.session_id, &recipient, amount, &spend_salt);
         let sig_vec = crate::keys::sign_self_contained(&mut kp, spend_id.as_bytes());
-        let sig65 = sig_vec;
-        Ok((spend_id, sig65))
+        let signature_bytes = sig_vec;
+        Ok((spend_id, signature_bytes))
     }
 }
 
@@ -386,11 +386,11 @@ pub fn sign_covered_fee(
     spend_id: &Hash32,
     fee: Amount,
 ) -> (Address, PublicKey, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(sponsor_master_seed);
+    let mut kp = crate::keys::account_keypair(sponsor_master_seed);
     let msg = covered_fee_digest(chain, spend_id, fee);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, msg.as_bytes());
-    let sig65 = sig_vec;
-    (kp.address(), kp.public_key(), sig65)
+    let signature_bytes = sig_vec;
+    (kp.address(), kp.public_key(), signature_bytes)
 }
 
 pub fn sign_limited_key_revoke(
@@ -398,11 +398,11 @@ pub fn sign_limited_key_revoke(
     owner_master_seed: &[u8; 32],
     session_id: &Hash32,
 ) -> (Address, PublicKey, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(owner_master_seed);
+    let mut kp = crate::keys::account_keypair(owner_master_seed);
     let msg = limited_key_revoke_digest(chain, session_id);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, msg.as_bytes());
-    let sig65 = sig_vec;
-    (kp.address(), kp.public_key(), sig65)
+    let signature_bytes = sig_vec;
+    (kp.address(), kp.public_key(), signature_bytes)
 }
 
 /// What the owner signs to change a limited key's cap and end date. Also the change's id.
@@ -442,7 +442,7 @@ pub fn sign_limited_key_adjust(
     max_spend: Amount,
     expiry_unix: u64,
 ) -> LimitedKeyAdjustment {
-    let mut kp = crate::keys::pocket_keypair(owner_seed);
+    let mut kp = crate::keys::account_keypair(owner_seed);
     let tx_id =
         limited_key_adjust_digest(chain, &grant.session_id, version, max_spend, expiry_unix);
     let sig = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());

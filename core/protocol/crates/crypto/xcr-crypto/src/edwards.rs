@@ -758,7 +758,7 @@ impl PartialEq for EdwardsPoint {
         for i in 0..32 {
             diff |= (xz1[i] ^ xz2[i]) | (yz1[i] ^ yz2[i]);
         }
-        diff == 0
+        core::hint::black_box(diff) == 0
     }
 }
 
@@ -1346,12 +1346,12 @@ pub fn schnorr_sign_hedged(
 }
 
 /// Verifies a 64-byte Curve25519 Schnorr signature (`s * B - e * PK == R`) via Straus MSM,
-/// rejecting any `pk` or `R` outside the prime-order subgroup (`!is_torsion_free()`).
+/// rejecting the identity point and any `pk` or `R` outside the prime-order subgroup (`!is_prime_order()`).
 pub fn schnorr_verify(pub_bytes: &[u8; 32], message: &[u8], sig64: &[u8; 64]) -> bool {
     let Some(pk) = EdwardsPoint::from_bytes(pub_bytes) else {
         return false;
     };
-    if !pk.is_torsion_free() {
+    if !pk.is_prime_order() {
         return false;
     }
     let mut r_arr = [0u8; 32];
@@ -1361,7 +1361,7 @@ pub fn schnorr_verify(pub_bytes: &[u8; 32], message: &[u8], sig64: &[u8; 64]) ->
     let Some(r_pt) = EdwardsPoint::from_bytes(&r_arr) else {
         return false;
     };
-    if !r_pt.is_torsion_free() {
+    if !r_pt.is_prime_order() {
         return false;
     }
     let Some(s) = Scalar::from_canonical_bytes(&s_arr) else {
@@ -1758,5 +1758,28 @@ mod tests {
         assert!(schnorr_verify(&pk_bytes, b"tx-before-vm-restore", &snap_1));
         assert!(schnorr_verify(&pk_bytes, b"tx-after-vm-restore", &snap_2));
         assert_ne!(snap_1[..32], snap_2[..32]);
+    }
+
+    #[test]
+    fn schnorr_verify_rejects_identity_public_key_and_identity_nonce() {
+        let id_bytes = EdwardsPoint::identity().to_bytes();
+        assert_eq!(id_bytes[0], 1);
+        assert!(id_bytes[1..].iter().all(|&b| b == 0));
+
+        // Keyless forgery `(pk = O, R = O, s = 0)` MUST return false:
+        let mut zero_sig = [0u8; 64];
+        zero_sig[..32].copy_from_slice(&id_bytes);
+        assert!(!schnorr_verify(&id_bytes, b"arbitrary-msg", &zero_sig));
+
+        // Keyless forgery `(pk = O, R = B, s = 1)` (prime-order R, identity PK) MUST return false:
+        let mut one_sig = [0u8; 64];
+        one_sig[..32].copy_from_slice(&EdwardsPoint::basepoint_b().to_bytes());
+        one_sig[32] = 1;
+        assert!(!schnorr_verify(&id_bytes, b"arbitrary-msg", &one_sig));
+
+        // Valid prime-order PK with identity nonce `R = O` MUST return false:
+        let sk = Scalar::from_u64(42);
+        let pk_bytes = EdwardsPoint::mul_basepoint_ct(&sk).to_bytes();
+        assert!(!schnorr_verify(&pk_bytes, b"arbitrary-msg", &zero_sig));
     }
 }

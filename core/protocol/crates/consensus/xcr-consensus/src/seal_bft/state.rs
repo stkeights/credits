@@ -102,29 +102,43 @@ pub enum SealAction {
     Equivocation(SealEquivocation),
 }
 
-/// The part of a validator's state that must survive a restart: what it is locked on and every
-/// vote it has signed in this epoch.
+/// The part of a validator's state that must survive a restart: what it is locked on, the latest
+/// polka-certified valid seal it may re-propose (`CONS-05`), and every vote it has signed in this epoch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SealSafetyState {
     pub epoch: EpochId,
     pub locked: Option<(u32, Hash32)>,
+    pub valid: Option<(u32, Hash32)>,
     pub signed: BTreeMap<(u32, SealVoteKind), Option<Hash32>>,
 }
 
+const SAFETY_V2_FLAG_BIT: u8 = 0x80;
+
 impl SealSafetyState {
-    /// `epoch (8) ‖ locked (1) ‖ locked round (4) ‖ locked id (32) ‖ count (4) ‖ votes`, each
-    /// `round (4) ‖ kind (1) ‖ has seal id (1) ‖ seal id (32)`.
+    /// V2 wire layout (`0x80` bit on the lock flag byte):
+    /// `epoch (8) ‖ (0x80 | locked_flag) (1) ‖ locked round (4) ‖ locked id (32)`
+    /// `‖ valid_flag (1) ‖ valid round (4) ‖ valid id (32) ‖ count (4) ‖ votes`,
+    /// each `round (4) ‖ kind (1) ‖ has seal id (1) ‖ seal id (32)`.
+    /// [`Self::decode`] also accepts legacy V1 bytes (`locked_flag` in `{0, 1}` without `valid`),
+    /// setting `valid = locked`.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(49 + self.signed.len() * 38);
+        let mut out = Vec::with_capacity(86 + self.signed.len().saturating_mul(38));
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         let zero = Hash32::from_bytes([0u8; 32]);
         let (flag, round, id) = match &self.locked {
             Some((round, id)) => (1u8, *round, id),
             None => (0u8, 0, &zero),
         };
-        out.push(flag);
+        out.push(SAFETY_V2_FLAG_BIT | flag);
         out.extend_from_slice(&round.to_le_bytes());
         out.extend_from_slice(id.as_bytes());
+        let (v_flag, v_round, v_id) = match &self.valid {
+            Some((round, id)) => (1u8, *round, id),
+            None => (0u8, 0, &zero),
+        };
+        out.push(v_flag);
+        out.extend_from_slice(&v_round.to_le_bytes());
+        out.extend_from_slice(v_id.as_bytes());
         out.extend_from_slice(&(self.signed.len() as u32).to_le_bytes());
         for ((round, kind), id) in &self.signed {
             out.extend_from_slice(&round.to_le_bytes());
@@ -137,9 +151,25 @@ impl SealSafetyState {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let epoch = EpochId(take_u64(bytes, &mut pos)?);
-        let is_locked = take_flag(bytes, &mut pos)?;
+        let raw_lock_byte = take_array::<1>(bytes, &mut pos)?[0];
+        let (is_v2, is_locked) = match raw_lock_byte {
+            0 => (false, false),
+            1 => (false, true),
+            b if b == SAFETY_V2_FLAG_BIT => (true, false),
+            b if b == (SAFETY_V2_FLAG_BIT | 1) => (true, true),
+            _ => return None,
+        };
         let locked_round = take_u32(bytes, &mut pos)?;
         let locked_id = Hash32::from_bytes(take_array::<32>(bytes, &mut pos)?);
+        let locked = is_locked.then_some((locked_round, locked_id));
+        let valid = if is_v2 {
+            let is_valid = take_flag(bytes, &mut pos)?;
+            let valid_round = take_u32(bytes, &mut pos)?;
+            let valid_id = Hash32::from_bytes(take_array::<32>(bytes, &mut pos)?);
+            is_valid.then_some((valid_round, valid_id))
+        } else {
+            locked
+        };
         let count = take_u32(bytes, &mut pos)? as usize;
         if count > MAX_SAFETY_STATE_VOTES {
             return None;
@@ -158,7 +188,8 @@ impl SealSafetyState {
         }
         Some(Self {
             epoch,
-            locked: is_locked.then_some((locked_round, locked_id)),
+            locked,
+            valid,
             signed,
         })
     }

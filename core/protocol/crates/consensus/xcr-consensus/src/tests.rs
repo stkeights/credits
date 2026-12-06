@@ -85,9 +85,9 @@ fn two_of_three_multisig_account_spends_with_two_member_signatures() {
     let policy =
         xcr_crypto::MultisigPolicy::new(2, members.iter().map(Keypair::public_key).collect())
             .unwrap();
-    let treasury = engine.register_pocket(
+    let treasury = engine.register_account(
         policy.account_public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(100).unwrap(),
             Amount::from_credits(50).unwrap(),
         ),
@@ -124,9 +124,9 @@ fn hybrid_account_publishes_its_key_bundle_on_first_spend_then_omits_it() {
     let (mut engine, mut signers) = four_validator_engine();
     let mut alice = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x41; 32]);
     let bob = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x42; 32]);
-    let alice_addr = engine.register_pocket(
+    let alice_addr = engine.register_account(
         alice.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(100).unwrap(),
             Amount::from_credits(50).unwrap(),
         ),
@@ -196,16 +196,16 @@ fn hybrid_account_publishes_its_key_bundle_on_first_spend_then_omits_it() {
         engine.execute_1rtt_transfer(&tx(&k2, id2, broken), &mut signers, 1),
         Err(ConsensusError::InvalidClientSignature)
     );
-    assert_eq!(engine.pocket_state(&alice_addr).unwrap().nonce, 2);
+    assert_eq!(engine.account_state(&alice_addr).unwrap().nonce, 2);
 }
 
 #[test]
 fn quorum_weight_comes_only_from_verified_signatures() {
     let (mut engine, mut signers) = four_validator_engine();
-    let mut alice = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x71; 32]);
-    let alice_addr = engine.register_pocket(
+    let mut alice = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x71; 32]);
+    let alice_addr = engine.register_account(
         alice.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(10).unwrap(),
             Amount::from_credits(10).unwrap(),
         ),
@@ -324,15 +324,15 @@ fn sync_key_bundle_ignores_bundles_that_do_not_match_the_account() {
     let (mut engine, _) = four_validator_engine();
     let alice = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x51; 32]);
     let bob = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x52; 32]);
-    let pocket = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x53; 32]);
-    let state = PocketState::new(Amount::ZERO, Amount::ZERO);
-    let alice_addr = engine.register_pocket(alice.public_key(), state.clone());
-    let pocket_addr = engine.register_pocket(pocket.public_key(), state);
+    let account = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x53; 32]);
+    let state = AccountState::new(Amount::ZERO, Amount::ZERO);
+    let alice_addr = engine.register_account(alice.public_key(), state.clone());
+    let account_addr = engine.register_account(account.public_key(), state);
 
     engine.sync_key_bundle(alice_addr, bob.hybrid_key_bundle().unwrap().clone());
-    engine.sync_key_bundle(pocket_addr, alice.hybrid_key_bundle().unwrap().clone());
+    engine.sync_key_bundle(account_addr, alice.hybrid_key_bundle().unwrap().clone());
     assert!(engine.key_bundle(&alice_addr).is_none());
-    assert!(engine.key_bundle(&pocket_addr).is_none());
+    assert!(engine.key_bundle(&account_addr).is_none());
 
     engine.sync_key_bundle(alice_addr, alice.hybrid_key_bundle().unwrap().clone());
     assert_eq!(engine.key_bundle(&alice_addr), alice.hybrid_key_bundle());
@@ -378,10 +378,10 @@ fn fast_path_1rtt_settles_and_blocks_double_spend_equivocation() {
     );
 
     let mut engine = FastPathEngine::new(committee, CHAIN);
-    let mut alice_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x44; 32]);
-    let alice_addr = engine.register_pocket(
+    let mut alice_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x44; 32]);
+    let alice_addr = engine.register_account(
         alice_kp.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(100).unwrap(),
             Amount::from_credits(50).unwrap(),
         ),
@@ -450,11 +450,11 @@ fn fast_path_1rtt_settles_and_blocks_double_spend_equivocation() {
 #[test]
 fn fast_path_prechecks_prevent_lock_poisoning_and_forged_equivocation() {
     let (mut engine, mut signers) = four_validator_engine();
-    let mut alice = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x45; 32]);
-    let mut mallory = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x46; 32]);
-    let alice_addr = engine.register_pocket(
+    let mut alice = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x45; 32]);
+    let mut mallory = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x46; 32]);
+    let alice_addr = engine.register_account(
         alice.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(10).unwrap(),
             Amount::from_credits(10).unwrap(),
         ),
@@ -554,10 +554,10 @@ fn engine_and_payment_signed_for(
 ) -> (FastPathEngine, Vec<(Address, Keypair)>, Transaction) {
     let (engine, signers) = four_validator_engine();
     let mut engine = FastPathEngine::new(engine.committee, engine_chain);
-    let mut kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x21; 32]);
-    let from = engine.register_pocket(
+    let mut kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x21; 32]);
+    let from = engine.register_account(
         kp.public_key(),
-        PocketState::new(
+        AccountState::new(
             Amount::from_credits(10).unwrap(),
             Amount::from_credits(10).unwrap(),
         ),
@@ -657,17 +657,22 @@ fn every_network_and_run_has_its_own_chain_domain() {
 
 #[test]
 fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
+    let chain = ChainDomain::new("xcr-bft-dag-test", Hash32::from_bytes([0x55; 32]));
+    let epoch = EpochId(1);
     let a = Hash32::from_bytes([0x01; 32]);
     let b = Hash32::from_bytes([0x02; 32]);
     let c = Hash32::from_bytes([0x03; 32]);
     let author = Address::from_bytes([0xaa; 32]);
 
     // Shifting an element between `parents` and `shared_tx_ids` must change `DagVertex::compute_id`:
-    let v_left = DagVertex::new(1, author, vec![a, b], vec![c]);
-    let v_right = DagVertex::new(1, author, vec![a], vec![b, c]);
-    assert_ne!(v_left.id, v_right.id);
+    let id_left = DagVertex::compute_id(&chain, epoch, 1, &author, &[a, b], &[c]).unwrap();
+    let id_right = DagVertex::compute_id(&chain, epoch, 1, &author, &[a], &[b, c]).unwrap();
+    assert_ne!(id_left, id_right);
+    // Parent bound (> 256) is rejected cleanly with checked arithmetic:
+    let too_many = vec![a; MAX_DAG_VERTEX_PARENTS + 1];
+    assert!(DagVertex::compute_id(&chain, epoch, 1, &author, &too_many, &[]).is_none());
 
-    let kps: Vec<Keypair> = (1u8..=4)
+    let mut kps: Vec<Keypair> = (1u8..=4)
         .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [i; 32]))
         .collect();
     let members = kps
@@ -679,46 +684,103 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
             wan_rtt_ms: 150,
         })
         .collect();
-    let mut dag = BftDagEngine::new(QuorumCommittee::new(EpochId(1), members));
+    let mut dag = BftDagEngine::new(QuorumCommittee::new(epoch, members), chain);
 
-    let anchor = DagVertex::new(0, kps[0].address(), vec![], vec![a]);
+    // Forged signature (signed by non-member keypair claiming `kps[0].address()`) is rejected:
+    let mut outsider = Keypair::from_seed(SignatureScheme::Ed25519, [0x99; 32]);
+    let outsider_v = DagVertex::sign(chain, epoch, 0, &mut outsider, vec![], vec![a]).unwrap();
+    assert!(!dag.insert_vertex(outsider_v.clone()));
+    let mut impersonated = outsider_v;
+    impersonated.author = kps[0].address();
+    impersonated.public_key = kps[0].public_key();
+    impersonated.id =
+        DagVertex::compute_id(&chain, epoch, 0, &impersonated.author, &[], &[a]).unwrap();
+    assert!(!dag.insert_vertex(impersonated));
+
+    let anchor = DagVertex::sign(chain, epoch, 0, &mut kps[0], vec![], vec![a]).unwrap();
     assert!(dag.insert_vertex(anchor.clone()));
 
-    // Byzantine validator `kps[0]` spams 3 distinct vertices in Round 1 and 3 in Round 2:
-    let mut spam_r1 = Vec::new();
-    for tag in 10u8..13 {
-        let v = DagVertex::new(
+    // CONS-04: Byzantine validator `kps[0]` attempts to equivocate with 3 distinct vertices in Round 1:
+    // the first is accepted, and conflicting vertices in the same `(round, author)` are rejected!
+    let r1_v0 = DagVertex::sign(
+        chain,
+        epoch,
+        1,
+        &mut kps[0],
+        vec![anchor.id],
+        vec![Hash32::from_bytes([10; 32])],
+    )
+    .unwrap();
+    assert!(dag.insert_vertex(r1_v0.clone()));
+    // Idempotent re-insertion of identical vertex succeeds:
+    assert!(dag.insert_vertex(r1_v0.clone()));
+    for tag in 11u8..13 {
+        let equiv = DagVertex::sign(
+            chain,
+            epoch,
             1,
-            kps[0].address(),
+            &mut kps[0],
             vec![anchor.id],
             vec![Hash32::from_bytes([tag; 32])],
-        );
-        assert!(dag.insert_vertex(v.clone()));
-        spam_r1.push(v.id);
+        )
+        .unwrap();
+        assert!(!dag.insert_vertex(equiv));
     }
-    for tag in 20u8..23 {
-        let v = DagVertex::new(
-            2,
-            kps[0].address(),
-            spam_r1.clone(),
-            vec![Hash32::from_bytes([tag; 32])],
-        );
-        assert!(dag.insert_vertex(v));
-    }
-    // Single validator weight is 100 < 267 threshold: must NOT commit!
+    assert!(dag.equivocators().contains(&(1, kps[0].address())));
+
+    let r2_v0 = DagVertex::sign(
+        chain,
+        epoch,
+        2,
+        &mut kps[0],
+        vec![r1_v0.id],
+        vec![Hash32::from_bytes([20; 32])],
+    )
+    .unwrap();
+    assert!(dag.insert_vertex(r2_v0));
+
+    // Single validator weight (and equivocated round-1 author) is < 267 threshold: must NOT commit!
     assert!(!dag.has_2f_plus_1_round2_support(&anchor.id));
     assert!(!dag.is_committed_3round(&anchor.id));
 
-    // Add Round 1 and Round 2 support from `kps[1]` and `kps[2]` -> 300 >= 267 commits!
-    let r1_v1 = DagVertex::new(1, kps[1].address(), vec![anchor.id], vec![b]);
-    let r1_v2 = DagVertex::new(1, kps[2].address(), vec![anchor.id], vec![c]);
+    // Add honest Round 1 and Round 2 support from `kps[1..=3]` (300 >= 267) -> commits!
+    let r1_v1 = DagVertex::sign(chain, epoch, 1, &mut kps[1], vec![anchor.id], vec![b]).unwrap();
+    let r1_v2 = DagVertex::sign(chain, epoch, 1, &mut kps[2], vec![anchor.id], vec![c]).unwrap();
+    let r1_v3 = DagVertex::sign(chain, epoch, 1, &mut kps[3], vec![anchor.id], vec![]).unwrap();
     assert!(dag.insert_vertex(r1_v1.clone()));
     assert!(dag.insert_vertex(r1_v2.clone()));
+    assert!(dag.insert_vertex(r1_v3.clone()));
 
-    let r2_v1 = DagVertex::new(2, kps[1].address(), vec![r1_v1.id, r1_v2.id], vec![]);
-    let r2_v2 = DagVertex::new(2, kps[2].address(), vec![r1_v1.id, r1_v2.id], vec![]);
+    let r2_v1 = DagVertex::sign(
+        chain,
+        epoch,
+        2,
+        &mut kps[1],
+        vec![r1_v1.id, r1_v2.id],
+        vec![],
+    )
+    .unwrap();
+    let r2_v2 = DagVertex::sign(
+        chain,
+        epoch,
+        2,
+        &mut kps[2],
+        vec![r1_v1.id, r1_v2.id],
+        vec![],
+    )
+    .unwrap();
+    let r2_v3 = DagVertex::sign(
+        chain,
+        epoch,
+        2,
+        &mut kps[3],
+        vec![r1_v1.id, r1_v3.id],
+        vec![],
+    )
+    .unwrap();
     assert!(dag.insert_vertex(r2_v1));
     assert!(dag.insert_vertex(r2_v2));
+    assert!(dag.insert_vertex(r2_v3));
     assert!(dag.has_2f_plus_1_round2_support(&anchor.id));
     assert!(dag.is_committed_3round(&anchor.id));
 }
@@ -787,4 +849,154 @@ fn elect_from_shares_skips_authors_without_work_and_caps_multi_whale_weights_bel
         );
         assert!(capped_comm.total_weight() - m.weight >= capped_comm.quorum_threshold());
     }
+}
+
+#[test]
+fn cons06_12_13_committee_u128_quorum_fastpath_retry_and_governance_decay_veto() {
+    // CONS-06: `[u64::MAX, u64::MAX]` never panics in `QuorumCommittee::new`, `try_new` rejects
+    // overflow/zero/duplicates, and weights `> u64::MAX / 2` keep exact `floor(2W/3) + 1` quorum!
+    let kp1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x41; 32]);
+    let kp2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x42; 32]);
+    let m1_max = QuorumMember {
+        address: kp1.address(),
+        public_key: kp1.public_key(),
+        weight: u64::MAX,
+        wan_rtt_ms: 50,
+    };
+    let m2_max = QuorumMember {
+        address: kp2.address(),
+        public_key: kp2.public_key(),
+        weight: u64::MAX,
+        wan_rtt_ms: 60,
+    };
+    assert!(QuorumCommittee::try_new(EpochId(1), vec![m1_max.clone(), m2_max.clone()]).is_none());
+    let saturated = QuorumCommittee::new(EpochId(1), vec![m1_max, m2_max]);
+    assert_eq!(saturated.total_weight(), u64::MAX);
+    assert_eq!(saturated.quorum_threshold(), u64::MAX);
+
+    let w_a = u64::MAX / 2 + 100;
+    let w_b = u64::MAX / 2 - 100;
+    let high_sum = QuorumCommittee::try_new(
+        EpochId(1),
+        vec![
+            QuorumMember {
+                address: kp1.address(),
+                public_key: kp1.public_key(),
+                weight: w_a,
+                wan_rtt_ms: 50,
+            },
+            QuorumMember {
+                address: kp2.address(),
+                public_key: kp2.public_key(),
+                weight: w_b,
+                wan_rtt_ms: 60,
+            },
+        ],
+    )
+    .expect("fits in u64::MAX");
+    let expected_q = (((u128::from(w_a) + u128::from(w_b)) * 2) / 3 + 1) as u64;
+    assert_eq!(high_sum.quorum_threshold(), expected_q);
+    assert!(high_sum.quorum_threshold() > w_a); // Neither 50% member can finalize alone!
+
+    // CONS-12: Failed 1-RTT quorum does NOT lock `(from, nonce)`, allowing fee-bumped replacement!
+    let chain = ChainDomain::new("xcr-cons12-test", Hash32::from_bytes([0x12; 32]));
+    let v1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x61; 32]);
+    let v2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x62; 32]);
+    let v3 = Keypair::from_seed(SignatureScheme::Ed25519, [0x63; 32]);
+    let comm = QuorumCommittee::new(
+        EpochId(1),
+        vec![
+            QuorumMember {
+                address: v1.address(),
+                public_key: v1.public_key(),
+                weight: 100,
+                wan_rtt_ms: 10,
+            },
+            QuorumMember {
+                address: v2.address(),
+                public_key: v2.public_key(),
+                weight: 100,
+                wan_rtt_ms: 10,
+            },
+            QuorumMember {
+                address: v3.address(),
+                public_key: v3.public_key(),
+                weight: 100,
+                wan_rtt_ms: 10,
+            },
+        ],
+    );
+    let mut fp = FastPathEngine::new(comm, chain);
+    let mut sender = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x71; 32]);
+    let sender_addr = fp.register_account(
+        sender.public_key(),
+        AccountState::new(
+            Amount::from_credits(10).unwrap(),
+            Amount::from_credits(10).unwrap(),
+        ),
+    );
+    let make_tx = |kp: &mut Keypair, fee_bits: u64| {
+        let kind = TransactionKind::FastTransfer {
+            from: sender_addr,
+            to_stealth: Address::from_bytes([0x88; 32]),
+            stealth_view_tag: 1,
+            amount: Amount::from_credits(1).unwrap(),
+            fee: Amount::from_bits(fee_bits),
+            nonce: 0,
+            commitment: Hash32::from_bytes([0x99; 32]),
+            innocence_nullifier: None,
+        };
+        let id = tx_signing_digest(&chain, &kind);
+        let sig = kp.sign(id.as_bytes()).to_bytes();
+        Transaction {
+            id,
+            kind,
+            signature_bytes: sig,
+        }
+    };
+    let tx_low = make_tx(&mut sender, 100);
+    let mut one_signer = vec![(v1.address(), v1.clone())];
+    assert!(matches!(
+        fp.execute_1rtt_transfer(&tx_low, &mut one_signer, 1),
+        Err(ConsensusError::InsufficientQuorumWeight { .. })
+    ));
+    // Base fee rises; sender signs a fee-bumped replacement at nonce 0 and succeeds!
+    fp.fee_controller.on_window_utilization(10_000);
+    let tx_bumped = make_tx(&mut sender, 200);
+    let mut full_signers = vec![(v1.address(), v1), (v2.address(), v2), (v3.address(), v3)];
+    assert!(
+        fp.execute_1rtt_transfer(&tx_bumped, &mut full_signers, 1)
+            .is_ok()
+    );
+
+    // CONS-13: `version == 0` top byte decays like genesis v1 when active version is v6,
+    // and `HolderTally` >= 10% refusal vetoes an 85%+ miner deployment!
+    let mut sched = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    for ep in 1..=5 {
+        sched = sched
+            .with_local_test_activation(EpochId(ep), |_| {})
+            .unwrap();
+    }
+    assert_eq!(sched.rules_at(EpochId(10)).version, 6);
+    sched = sched
+        .with_local_test_signalled_activation(4, EpochId(10), 2, 2, |r| r.min_base_fee_bits = 42)
+        .unwrap();
+    let v7_yes = (7u32 << SIGNAL_VERSION_SHIFT) | (1 << 4);
+    sched.record_epoch_share_signals(EpochId(10), &[(200, v7_yes), (100, 0)]);
+    sched.record_epoch_share_signals(EpochId(11), &[(200, v7_yes), (100, 0)]);
+    assert_eq!(sched.rules_at(EpochId(14)).min_base_fee_bits, 42);
+
+    let mut vetoed = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+        .with_local_test_signalled_activation(5, EpochId(20), 2, 2, |r| r.min_base_fee_bits = 999)
+        .unwrap();
+    assert!(vetoed.record_holder_signal(2, [0xaa; 32], 150_000, false, 1_000_000));
+    vetoed.record_epoch_share_signals(
+        EpochId(20),
+        &[(1_000, (2 << SIGNAL_VERSION_SHIFT) | (1 << 5))],
+    );
+    vetoed.record_epoch_share_signals(
+        EpochId(21),
+        &[(1_000, (2 << SIGNAL_VERSION_SHIFT) | (1 << 5))],
+    );
+    assert_ne!(vetoed.rules_at(EpochId(100)).min_base_fee_bits, 999);
 }

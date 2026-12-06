@@ -34,22 +34,22 @@
 
 //! **Free daily transfers.**
 //!
-//! Every funded `Spending Pocket` gets **3 fee-free transfers every UTC day**, as long as each
-//! one leaves at least `1.000000 XCR` in the Pocket ([`FREE_TRANSFER_MIN_BALANCE_BITS`]):
-//! a Pocket's balance is its own unlocked money (whatever it has put into a contract is no
+//! Every funded `Spending Account` gets **3 fee-free transfers every UTC day**, as long as each
+//! one leaves at least `1.000000 XCR` in the Account ([`FREE_TRANSFER_MIN_BALANCE_BITS`]):
+//! an Account's balance is its own unlocked money (whatever it has put into a contract is no
 //! longer in it), and the minimum is measured after the transfer, so it cannot be spent through
-//! fee-free transfers. Each one also counts against the Pocket's daily limit like any spend.
+//! fee-free transfers. Each one also counts against the Account's daily limit like any spend.
 //! - Everyday person-to-person payments cost nothing.
 //! - Bots and automated traders pay normal fees once their 3 free transfers are used.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
-/// Number of free transfers per UTC day for funded Pockets.
+/// Number of free transfers per UTC day for funded Accounts.
 pub const FREE_TRANSFERS_PER_DAY: u8 = 3;
 
-/// The `Spending Pocket` balance (`1.000000 XCR`) a free transfer must leave behind, so that
-/// fee-free transfers need money that stays put and cannot be farmed by empty Pockets.
+/// The `Spending Account` balance (`1.000000 XCR`) a free transfer must leave behind, so that
+/// fee-free transfers need money that stays put and cannot be farmed by empty Accounts.
 pub const FREE_TRANSFER_MIN_BALANCE_BITS: u64 = 1_000_000;
 
 pub fn free_transfer_digest(
@@ -84,14 +84,14 @@ pub fn sign_free_transfer(
     if slot_index >= FREE_TRANSFERS_PER_DAY || amount.is_zero() {
         return Err("free transfer slot_index must be 0..3 and amount > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let sender = kp.address();
     let tx_id = free_transfer_digest(chain, &sender, recipient, utc_day, slot_index, amount);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((sender, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((sender, kp.public_key(), tx_id, signature_bytes))
 }
 
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `sender` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `sender` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -100,14 +100,14 @@ pub fn verify_free_transfer_sig(
     pubkey: &PublicKey,
     sender: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_free_transfer_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         sender,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -118,9 +118,9 @@ pub fn verify_free_transfer_sig_in(
     pubkey: &PublicKey,
     sender: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, sender, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, sender, pubkey, digest, signature_bytes)
 }
 
 #[cfg(test)]

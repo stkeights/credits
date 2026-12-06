@@ -36,20 +36,20 @@
 //! it. Either way its id is spent, so it can be used once.
 
 use xcr_contracts::checks::{
-    DigitalCheck, check_cancel_digest, check_cancelled_marker, check_cash_digest,
+    DigitalCheque, check_cancel_digest, check_cash_digest, cheque_cancelled_marker,
 };
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, DEFAULT_POCKET_DAILY_LIMIT, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT};
 
 use crate::{Change, Ctx, Outcome, charge_split, reject};
 
 /// `CashOrCancelCheck`. A cancel takes the network's minimum fee from the drawer and writes the
 /// spent check, then the marker that tells a cancelled check from a cashed one. A cash takes
 /// the amount and the minimum fee from the drawer and pays the payee, opening the payee's
-/// Pocket if need be, all in one record.
+/// Account if need be, all in one record.
 pub fn cash_or_cancel(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -63,7 +63,7 @@ pub fn cash_or_cancel(
         check_id,
         actor_pubkey,
         actual_amount,
-        actor_sig65,
+        actor_signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -78,7 +78,7 @@ pub fn cash_or_cancel(
             message: "digital check already cashed or cancelled".to_owned(),
         });
     }
-    let Some(chk) = DigitalCheck::from_bytes_in(state, chain, check_bytes) else {
+    let Some(chk) = DigitalCheque::from_bytes_in(state, chain, check_bytes) else {
         return reject(
             state,
             *check_id,
@@ -88,7 +88,7 @@ pub fn cash_or_cancel(
     if chk.check_id != *check_id {
         return reject(state, *check_id, "check_id mismatch");
     }
-    let Some(actor_sig) = Signature::from_bytes(actor_sig65) else {
+    let Some(actor_sig) = Signature::from_bytes(actor_signature_bytes) else {
         return reject(state, *check_id, "malformed actor signature");
     };
 
@@ -101,7 +101,7 @@ pub fn cash_or_cancel(
         // A cancel writes state (the spent id) like any other operation, so it pays the
         // network's minimum fee, taken from the drawer by the one record it writes.
         let Some(new_drawer_bal) = state
-            .pockets
+            .accounts
             .get(&chk.drawer)
             .and_then(|sp| sp.state.balance.checked_sub(min_fee))
         else {
@@ -111,18 +111,18 @@ pub fn cash_or_cancel(
                 "the drawer's Pocket cannot pay the fee to cancel",
             );
         };
-        let fs = charge_split(ctx.supply_floor_bps, min_fee);
+        let fs = charge_split(ctx.legacy_supply_floor_bps, min_fee);
         return Change::receipt(
             vec![
                 WalRecord::SettleCheck {
                     check_id: *check_id,
-                    pocket_updates: vec![(chk.drawer, new_drawer_bal)],
+                    account_updates: vec![(chk.drawer, new_drawer_bal)],
                     fee_burned: fs.burned,
-                    auto_onboard_pocket: None,
+                    auto_onboard_account: None,
                 },
                 // The marker that tells a cancelled cheque from a cashed one on chain.
                 WalRecord::RecordSpentNullifiers {
-                    nullifiers: vec![check_cancelled_marker(check_id)],
+                    nullifiers: vec![cheque_cancelled_marker(check_id)],
                 },
             ],
             Some(fs),
@@ -155,13 +155,13 @@ pub fn cash_or_cancel(
     let Some(total_debit) = actual_amount.checked_add(min_fee) else {
         return reject(state, *check_id, "check amount overflow");
     };
-    let Some(drawer_cur_bal) = state.pockets.get(&chk.drawer).map(|sp| sp.state.balance) else {
+    let Some(drawer_cur_bal) = state.accounts.get(&chk.drawer).map(|sp| sp.state.balance) else {
         return reject(state, *check_id, "drawer Pocket not found");
     };
     let Some(new_drawer_bal) = drawer_cur_bal.checked_sub(total_debit) else {
         return reject(state, *check_id, "insufficient drawer Pocket balance");
     };
-    let payee_is_new = !state.pockets.contains_key(&chk.payee);
+    let payee_is_new = !state.accounts.contains_key(&chk.payee);
     if payee_is_new && ctx.hybrid_accounts_only && !actor_pubkey.scheme.is_quantum_safe_account() {
         return reject(
             state,
@@ -170,39 +170,39 @@ pub fn cash_or_cancel(
         );
     }
     let mut updates = Vec::new();
-    let mut auto_onboard_pocket = None;
+    let mut auto_onboard_account = None;
     if chk.drawer == chk.payee {
         let net = drawer_cur_bal.checked_sub(min_fee).unwrap_or(Amount::ZERO);
         updates.push((chk.drawer, net));
     } else {
         updates.push((chk.drawer, new_drawer_bal));
-        match state.pockets.get(&chk.payee) {
+        match state.accounts.get(&chk.payee) {
             Some(payee) => {
                 let Some(payee_after) = payee.state.balance.checked_add(*actual_amount) else {
                     return reject(state, *check_id, "payee balance overflow");
                 };
                 updates.push((chk.payee, payee_after));
             }
-            // A payee with no Pocket is given one, holding the amount, by the same record
+            // A payee with no Account is given one, holding the amount, by the same record
             // that takes the drawer's money.
             None => {
-                auto_onboard_pocket = Some((
+                auto_onboard_account = Some((
                     chk.payee,
                     *actor_pubkey,
-                    PocketState::new(*actual_amount, DEFAULT_POCKET_DAILY_LIMIT),
+                    AccountState::new(*actual_amount, DEFAULT_ACCOUNT_DAILY_LIMIT),
                 ));
             }
         }
     }
-    let fs = charge_split(ctx.supply_floor_bps, min_fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, min_fee);
     // One record: it takes the drawer's money (so it is the one a seal must have reserved
-    // the drawer's Pocket for), pays the payee, and opens the payee's Pocket if need be.
+    // the drawer's Account for), pays the payee, and opens the payee's Account if need be.
     Change::receipt(
         vec![WalRecord::SettleCheck {
             check_id: *check_id,
-            pocket_updates: updates,
+            account_updates: updates,
             fee_burned: fs.burned,
-            auto_onboard_pocket,
+            auto_onboard_account,
         }],
         Some(fs),
         *check_id,
@@ -222,7 +222,7 @@ pub fn status(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     };
     Outcome::Answer(NodeRpcResponse::CheckStatus {
         check_id: *check_id,
-        status: xcr_contracts::checks::check_status(
+        status: xcr_contracts::checks::cheque_status(
             |id| state.spent_nullifiers.contains(id),
             check_id,
         ),

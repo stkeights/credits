@@ -40,7 +40,7 @@
 //! - Backers pledge `XCR` into the protocol-enforced `PledgeVault`.
 //! - If `total_pledged >= goal_amount`, settling transfers `total_pledged` to `beneficiary`.
 //! - If `now_unix >= deadline_unix && total_pledged < goal_amount`, settling automatically refunds
-//!   **100% of every backer's exact pledge** back into their `Spending Pocket` in one atomic WAL frame.
+//!   **100% of every backer's exact pledge** back into their `Spending Account` in one atomic WAL frame.
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
@@ -107,7 +107,7 @@ pub fn sign_group_pledge_create(
     if t.is_empty() || t.len() > 48 || goal_amount.is_zero() {
         return Err("group pledge title must be 1..=48 bytes and goal_amount > 0");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let creator = kp.address();
     let pk = kp.public_key();
     let group_pledge_id = group_pledge_create_digest(
@@ -121,8 +121,8 @@ pub fn sign_group_pledge_create(
         &salt,
     );
     let sig_vec = crate::keys::sign_self_contained(&mut kp, group_pledge_id.as_bytes());
-    let sig65 = sig_vec;
-    Ok((creator, pk, group_pledge_id, sig65))
+    let signature_bytes = sig_vec;
+    Ok((creator, pk, group_pledge_id, signature_bytes))
 }
 
 pub fn group_pledge_join_digest(
@@ -154,13 +154,13 @@ pub fn sign_group_pledge_join(
     fee: Amount,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::pocket_keypair(backer_master_seed);
+    let mut kp = crate::keys::account_keypair(backer_master_seed);
     let backer = kp.address();
     let pk = kp.public_key();
     let pledge_id = group_pledge_join_digest(chain, group_pledge_id, &backer, amount, fee, &salt);
     let sig_vec = crate::keys::sign_self_contained(&mut kp, pledge_id.as_bytes());
-    let sig65 = sig_vec;
-    (backer, pk, pledge_id, sig65)
+    let signature_bytes = sig_vec;
+    (backer, pk, pledge_id, signature_bytes)
 }
 
 #[cfg(test)]

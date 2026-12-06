@@ -37,9 +37,9 @@
 //! Keeps validator hot RAM flat on consumer laptops over decades without ever confiscating,
 //! taxing, or freezing inactive user funds:
 //! - Accounts untouched for `>= dormant_threshold_epochs` (default `1,051,200` = 2 years of
-//!   1-minute epochs) are compacted out of hot `PersistentLedger.pockets` into an immutable
+//!   1-minute epochs) are compacted out of hot `PersistentLedger.accounts` into an immutable
 //!   32-byte `ArchiveRoot` (`DormantArchiveTree`).
-//! - Whenever the owner returns—even 50 years later—presenting `(ArchivedPocketLeaf,
+//! - Whenever the owner returns—even 50 years later—presenting `(ArchivedAccountLeaf,
 //!   ArchiveInclusionProof)` revives 100% of their `balance`, `nonce`, and `public_key` into hot
 //!   state in 1 RTT while recording a one-time `revival_nullifier` so the snapshot cannot be
 //!   replayed twice.
@@ -50,9 +50,9 @@
 //! [`LedgerState::revival_record`] give the records that are logged ([`ArchiveRecord`]), replayed, kept by
 //! compaction, sent in catch-up sync and covered by the state root.
 //!
-//! An archived address keeps a 20-byte [`ArchivedPocketStub`] in hot state until every one of
-//! its archived pockets has been revived. The stub holds the address's **nonce floor**: the
-//! highest nonce it had reached when archived. A pocket created for that address while the stub
+//! An archived address keeps a 20-byte [`ArchivedAccountStub`] in hot state until every one of
+//! its archived accounts has been revived. The stub holds the address's **nonce floor**: the
+//! highest nonce it had reached when archived. An account created for that address while the stub
 //! exists (someone pays it before its owner returns) starts at the floor, never at `0`, so none
 //! of the owner's earlier signed payments can be replayed against the new balance. Reviving
 //! then **merges** the archived balance into whatever the address holds by now and keeps the
@@ -61,16 +61,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use xcr_crypto::{HybridKeyBundle, PublicKey, SignatureScheme, domain_hash};
-use xcr_types::{Address, Amount, EpochId, Hash32, PocketState};
+use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
-use crate::{LedgerState, StoredPocket, WalRecord};
+use crate::{LedgerState, StoredAccount, WalRecord};
 
 pub mod wire;
 
 /// WAL tag of [`WalRecord::Archive`].
 pub const TAG_ARCHIVE: u8 = 47;
-/// Most pockets one [`ArchiveRecord::Archive`] may compact. Keeps the record (64 KiB) within
+/// Most accounts one [`ArchiveRecord::Archive`] may compact. Keeps the record (64 KiB) within
 /// what catch-up sync carries in one contract record (96 KiB).
 pub const MAX_ARCHIVE_BATCH: usize = 2_048;
 /// Roots and stubs per [`ArchiveRecord::Snapshot`]: at most 70 KiB a record, for the same reason.
@@ -78,25 +78,29 @@ const SNAPSHOT_CHUNK: usize = 800;
 
 /// Default inactivity horizon before cold-archiving (`2 years` = `1,051,200` 1-minute epochs).
 pub const DEFAULT_DORMANT_THRESHOLD_EPOCHS: u64 = 1_051_200;
+/// Maximum number of recent non-nullifier fast-payment transaction IDs retained in hot RAM
+/// (`SR-15`). Older fast-payment replay remains prevented by `AccountState::nonce` and
+/// `ArchivedAccountStub::nonce_floor`.
+pub const MAX_RECENT_FAST_TX_IDS: usize = 65_536;
 
-/// Full lossless snapshot of a cold-archived `Spending Pocket`.
+/// Full lossless snapshot of a cold-archived `Spending Account`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArchivedPocketLeaf {
+pub struct ArchivedAccountLeaf {
     pub address: Address,
     pub public_key: PublicKey,
     pub balance: Amount,
     pub nonce: u64,
     pub daily_limit: Amount,
     pub archived_at_epoch: EpochId,
-    /// The Pocket's spare commitment (`PocketState::aux_commitment`), so that it comes back
-    /// with the Pocket. [`Hash32::ZERO`] while unset.
+    /// The Account's spare commitment (`AccountState::aux_commitment`), so that it comes back
+    /// with the Account. [`Hash32::ZERO`] while unset.
     pub aux_commitment: Hash32,
 }
 
-/// How many bytes an archived Pocket takes: 97 for the Pocket and 32 for its spare commitment.
-pub const ARCHIVED_POCKET_LEAF_BYTES: usize = 129;
+/// How many bytes an archived Account takes: 97 for the Account and 32 for its spare commitment.
+pub const ARCHIVED_ACCOUNT_LEAF_BYTES: usize = 129;
 
-impl ArchivedPocketLeaf {
+impl ArchivedAccountLeaf {
     /// A leaf whose spare commitment is unset hashes under V1 as it did before the slot
     /// existed; one whose slot is set hashes under V2 with the commitment.
     pub fn hash(&self) -> Hash32 {
@@ -121,9 +125,9 @@ impl ArchivedPocketLeaf {
         domain_hash("XCR.ARCHIVE.POCKET_LEAF.V2", &parts)
     }
 
-    /// The one-time mark that this exact archived pocket was revived from `archive_root`. It is
+    /// The one-time mark that this exact archived account was revived from `archive_root`. It is
     /// keyed by the archive, the epoch it was made in and the whole leaf, so an address archived
-    /// more than once has a distinct mark for each of its archived pockets.
+    /// more than once has a distinct mark for each of its archived accounts.
     pub fn revival_nullifier(&self, archive_root: &Hash32) -> Hash32 {
         domain_hash(
             "XCR.ARCHIVE.REVIVE_NULLIFIER.V2",
@@ -135,9 +139,9 @@ impl ArchivedPocketLeaf {
         )
     }
 
-    /// The leaf in [`ARCHIVED_POCKET_LEAF_BYTES`] bytes.
-    pub fn to_bytes(&self) -> [u8; ARCHIVED_POCKET_LEAF_BYTES] {
-        let mut out = [0u8; ARCHIVED_POCKET_LEAF_BYTES];
+    /// The leaf in [`ARCHIVED_ACCOUNT_LEAF_BYTES`] bytes.
+    pub fn to_bytes(&self) -> [u8; ARCHIVED_ACCOUNT_LEAF_BYTES] {
+        let mut out = [0u8; ARCHIVED_ACCOUNT_LEAF_BYTES];
         out[0..32].copy_from_slice(self.address.as_bytes());
         out[32] = self.public_key.scheme as u8;
         out[33..65].copy_from_slice(self.public_key.merkle_root.as_bytes());
@@ -150,7 +154,7 @@ impl ArchivedPocketLeaf {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != ARCHIVED_POCKET_LEAF_BYTES {
+        if bytes.len() != ARCHIVED_ACCOUNT_LEAF_BYTES {
             return None;
         }
         let scheme = SignatureScheme::from_u8(bytes[32])?;
@@ -177,7 +181,7 @@ pub struct ArchiveInclusionProof {
 }
 
 impl ArchiveInclusionProof {
-    pub fn verify(&self, leaf: &ArchivedPocketLeaf, expected_archive_root: &Hash32) -> bool {
+    pub fn verify(&self, leaf: &ArchivedAccountLeaf, expected_archive_root: &Hash32) -> bool {
         let mut cur = leaf.hash();
         let mut idx = self.leaf_index as usize;
         for sibling in &self.siblings {
@@ -205,12 +209,12 @@ impl ArchiveInclusionProof {
 /// Immutable cold-archive Merkle tree built over a batch of dormant accounts.
 #[derive(Clone, Debug)]
 pub struct DormantArchiveTree {
-    leaves: Vec<ArchivedPocketLeaf>,
+    leaves: Vec<ArchivedAccountLeaf>,
     levels: Vec<Vec<Hash32>>,
 }
 
 impl DormantArchiveTree {
-    pub fn build(mut leaves: Vec<ArchivedPocketLeaf>) -> Self {
+    pub fn build(mut leaves: Vec<ArchivedAccountLeaf>) -> Self {
         leaves.sort_by_key(|l| l.address);
         leaves.dedup_by(|a, b| a.address == b.address);
 
@@ -242,7 +246,7 @@ impl DormantArchiveTree {
         self.levels.last().unwrap()[0]
     }
 
-    pub fn prove(&self, address: &Address) -> Option<(ArchivedPocketLeaf, ArchiveInclusionProof)> {
+    pub fn prove(&self, address: &Address) -> Option<(ArchivedAccountLeaf, ArchiveInclusionProof)> {
         let pos = self
             .leaves
             .binary_search_by(|l| l.address.cmp(address))
@@ -271,29 +275,29 @@ pub enum RevivalError {
     InvalidMerkleProof,
     InvalidKeyBundleCommitment,
     AlreadyRevived(Hash32),
-    /// The address has no archived pocket left to revive.
+    /// The address has no archived account left to revive.
     NotArchived(Address),
     /// The archived balance added to what the address holds now doesn't fit an `Amount`.
     BalanceOverflow(Address),
     StorageIo(String),
 }
 
-/// What hot state keeps for an address while it has archived pockets not yet revived.
+/// What hot state keeps for an address while it has archived accounts not yet revived.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ArchivedPocketStub {
+pub struct ArchivedAccountStub {
     /// The lowest nonce the address may use next: the highest it had reached when archived.
-    /// Any pocket created for the address while this stub exists starts here.
+    /// Any account created for the address while this stub exists starts here.
     pub nonce_floor: u64,
-    /// Archived pockets of this address that haven't been revived.
+    /// Archived accounts of this address that haven't been revived.
     pub outstanding: u32,
-    /// What those archived pockets hold in total, in bits.
+    /// What those archived accounts hold in total, in bits.
     pub archived_bits: u64,
 }
 
 /// A logged change to the cold archive ([`WalRecord::Archive`], tag 47).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArchiveRecord {
-    /// Moves the hot pockets of `addresses` into the archive tree with root `archive_root`,
+    /// Moves the hot accounts of `addresses` into the archive tree with root `archive_root`,
     /// leaving a stub for each. With `evict_key_bundles` their key bundles leave hot state too.
     Archive {
         archive_root: Hash32,
@@ -303,17 +307,17 @@ pub enum ArchiveRecord {
     /// Brings `leaf`, proven to be in `archive_root`, back into hot state.
     Revive {
         archive_root: Hash32,
-        leaf: ArchivedPocketLeaf,
+        leaf: ArchivedAccountLeaf,
     },
     /// The whole archive state, as compaction and catch-up sync carry it: every archive root
-    /// with the number of its pockets not yet revived, and every stub.
+    /// with the number of its accounts not yet revived, and every stub.
     Snapshot {
         roots: Vec<(Hash32, u32)>,
-        stubs: Vec<(Address, ArchivedPocketStub)>,
+        stubs: Vec<(Address, ArchivedAccountStub)>,
     },
 }
 
-fn stub_leaf_hash(addr: &Address, stub: &ArchivedPocketStub) -> Hash32 {
+fn stub_leaf_hash(addr: &Address, stub: &ArchivedAccountStub) -> Hash32 {
     domain_hash(
         "XCR.STATE.ARCHIVE_STUB.V1",
         &[
@@ -333,7 +337,7 @@ fn archive_root_leaf_hash(root: &Hash32, outstanding: u32) -> Hash32 {
 }
 
 /// What [`LedgerState::archive_plan`] hands back: the tree whose proofs the owners
-/// need to revive, and the key bundles that left hot state with their pockets.
+/// need to revive, and the key bundles that left hot state with their accounts.
 #[derive(Clone, Debug)]
 pub struct ArchivedBatch {
     pub tree: DormantArchiveTree,
@@ -341,19 +345,19 @@ pub struct ArchivedBatch {
 }
 
 impl LedgerState {
-    /// The stub kept for `address` while it has archived pockets not yet revived.
+    /// The stub kept for `address` while it has archived accounts not yet revived.
     #[inline]
-    pub fn archived_stub(&self, address: &Address) -> Option<&ArchivedPocketStub> {
+    pub fn archived_stub(&self, address: &Address) -> Option<&ArchivedAccountStub> {
         self.archived_stubs.get(address)
     }
 
-    /// `true` while `address` has an archived pocket that hasn't been revived.
+    /// `true` while `address` has an archived account that hasn't been revived.
     #[inline]
     pub fn is_archived(&self, address: &Address) -> bool {
         self.archived_stubs.contains_key(address)
     }
 
-    /// The lowest nonce a pocket created for `address` now may start at: its archived nonce
+    /// The lowest nonce an account created for `address` now may start at: its archived nonce
     /// floor, or `0` if it has nothing archived.
     #[inline]
     pub fn archived_nonce_floor(&self, address: &Address) -> u64 {
@@ -362,7 +366,7 @@ impl LedgerState {
             .map_or(0, |s| s.nonce_floor)
     }
 
-    /// Every archive root that still has pockets to revive, with how many.
+    /// Every archive root that still has accounts to revive, with how many.
     pub fn archive_roots(&self) -> impl Iterator<Item = (&Hash32, u32)> {
         self.archive_roots.iter().map(|(r, &n)| (r, n))
     }
@@ -373,11 +377,11 @@ impl LedgerState {
         self.archived_stubs.len()
     }
 
-    /// The record that compacts the hot pockets of `addresses` into one [`DormantArchiveTree`],
+    /// The record that compacts the hot accounts of `addresses` into one [`DormantArchiveTree`],
     /// leaving each address a stub carrying its nonce floor, with the tree whose proofs the
     /// owners need. With `evict_key_bundles` their hybrid key bundles leave hot state too and
-    /// are returned for cold storage. Addresses with no hot pocket are skipped; `None` if none
-    /// had one. Refused when there are more pockets than one batch may hold.
+    /// are returned for cold storage. Addresses with no hot account are skipped; `None` if none
+    /// had one. Refused when there are more accounts than one batch may hold.
     pub fn archive_plan(
         &self,
         addresses: &[Address],
@@ -388,10 +392,10 @@ impl LedgerState {
         let mut leaves = Vec::with_capacity(distinct.len());
         let mut evicted_key_bundles = BTreeMap::new();
         for addr in &distinct {
-            let Some(StoredPocket { public_key, state }) = self.pockets.get(addr) else {
+            let Some(StoredAccount { public_key, state }) = self.accounts.get(addr) else {
                 continue;
             };
-            leaves.push(ArchivedPocketLeaf {
+            leaves.push(ArchivedAccountLeaf {
                 address: *addr,
                 public_key: *public_key,
                 balance: state.balance,
@@ -426,21 +430,21 @@ impl LedgerState {
         )))
     }
 
-    /// The record that wakes an archived pocket, after checking its `<1 KB` inclusion proof and
-    /// that it was not revived before. Applied, it **adds** the pocket's balance to whatever the
+    /// The record that wakes an archived account, after checking its `<1 KB` inclusion proof and
+    /// that it was not revived before. Applied, it **adds** the account's balance to whatever the
     /// address holds by then, and the address keeps the higher of its current nonce and its
     /// archived nonce floor, so payments it received while archived are neither lost nor
-    /// spendable with an old nonce. `key_bundle`, if given, must be the one the pocket's key
+    /// spendable with an old nonce. `key_bundle`, if given, must be the one the account's key
     /// commits to.
     ///
     /// An address with a key record (it changed its key) comes back under the record's active
     /// key, whatever key the archived leaf names: the leaf is proven by the archive root, and the
-    /// record outlives the Pocket (`key_records`). Without a record the leaf's key must hash to
+    /// record outlives the Account (`key_records`). Without a record the leaf's key must hash to
     /// the address, as before.
     pub fn revival_record(
         &self,
         archive_root: Hash32,
-        leaf: &ArchivedPocketLeaf,
+        leaf: &ArchivedAccountLeaf,
         proof: &ArchiveInclusionProof,
         key_bundle: Option<&HybridKeyBundle>,
     ) -> Result<WalRecord, RevivalError> {
@@ -471,7 +475,7 @@ impl LedgerState {
         if stub.archived_bits < leaf.balance.bits() {
             return Err(RevivalError::NotArchived(leaf.address));
         }
-        if let Some(hot) = self.pockets.get(&leaf.address)
+        if let Some(hot) = self.accounts.get(&leaf.address)
             && hot.state.balance.checked_add(leaf.balance).is_none()
         {
             return Err(RevivalError::BalanceOverflow(leaf.address));
@@ -485,7 +489,7 @@ impl LedgerState {
     fn set_stub_mem(
         &mut self,
         address: Address,
-        new: Option<ArchivedPocketStub>,
+        new: Option<ArchivedAccountStub>,
         update_tree: bool,
     ) {
         let old = match new {
@@ -525,14 +529,14 @@ impl LedgerState {
             } => {
                 let mut archived = 0u32;
                 for addr in addresses {
-                    let Some(old) = self.remove_pocket_mem(&addr, update_tree) else {
+                    let Some(old) = self.remove_account_mem(&addr, update_tree) else {
                         continue;
                     };
                     if evict_key_bundles {
                         self.key_bundles.remove(&addr);
                     }
                     let prev = self.archived_stubs.get(&addr).copied().unwrap_or_default();
-                    let stub = ArchivedPocketStub {
+                    let stub = ArchivedAccountStub {
                         nonce_floor: prev.nonce_floor.max(old.state.nonce),
                         outstanding: prev.outstanding.saturating_add(1),
                         archived_bits: prev.archived_bits.saturating_add(old.state.balance.bits()),
@@ -553,25 +557,32 @@ impl LedgerState {
                 let Some(stub) = self.archived_stubs.get(&leaf.address).copied() else {
                     return;
                 };
-                let hot = self.pockets.get(&leaf.address);
+                let left_outstanding = stub.outstanding.saturating_sub(1);
+                let extra_bits = if left_outstanding == 0 {
+                    stub.archived_bits.saturating_sub(leaf.balance.bits())
+                } else {
+                    0
+                };
+                let revive_credit = leaf.balance.saturating_add(Amount::from_bits(extra_bits));
+                let hot = self.accounts.get(&leaf.address);
                 let state = match hot {
-                    Some(sp) => PocketState {
-                        balance: sp.state.balance.saturating_add(leaf.balance),
+                    Some(sp) => AccountState {
+                        balance: sp.state.balance.saturating_add(revive_credit),
                         nonce: sp.state.nonce.max(stub.nonce_floor),
                         daily_spent: sp.state.daily_spent,
                         daily_limit: sp.state.daily_limit,
                         current_day: sp.state.current_day,
-                        // A Pocket opened again at this address since the archive starts
+                        // An Account opened again at this address since the archive starts
                         // with its slot unset, so the archived commitment is the one to keep
-                        // unless the hot Pocket has set its own.
+                        // unless the hot Account has set its own.
                         aux_commitment: if sp.state.aux_commitment == Hash32::ZERO {
                             leaf.aux_commitment
                         } else {
                             sp.state.aux_commitment
                         },
                     },
-                    None => PocketState {
-                        balance: leaf.balance,
+                    None => AccountState {
+                        balance: revive_credit,
                         nonce: leaf.nonce.max(stub.nonce_floor),
                         daily_spent: Amount::ZERO,
                         daily_limit: leaf.daily_limit,
@@ -580,17 +591,21 @@ impl LedgerState {
                     },
                 };
                 let public_key = hot.map_or(leaf.public_key, |sp| sp.public_key);
-                // The pocket goes in while the stub still stands, so it can't start below the
+                // The account goes in while the stub still stands, so it can't start below the
                 // floor even if this leaf is not the address's most recent archive.
-                self.upsert_pocket_mem(
+                self.upsert_account_mem(
                     leaf.address,
-                    StoredPocket { public_key, state },
+                    StoredAccount { public_key, state },
                     update_tree,
                 );
-                let left = ArchivedPocketStub {
+                let left = ArchivedAccountStub {
                     nonce_floor: stub.nonce_floor,
-                    outstanding: stub.outstanding.saturating_sub(1),
-                    archived_bits: stub.archived_bits.saturating_sub(leaf.balance.bits()),
+                    outstanding: left_outstanding,
+                    archived_bits: if left_outstanding == 0 {
+                        0
+                    } else {
+                        stub.archived_bits.saturating_sub(leaf.balance.bits())
+                    },
                 };
                 self.set_stub_mem(
                     leaf.address,
@@ -618,7 +633,7 @@ impl LedgerState {
     }
 
     /// Adds the archive's leaves to a state tree being rebuilt, and returns what the archived
-    /// pockets hold in total.
+    /// accounts hold in total.
     pub fn add_archive_leaves(&self, tree: &mut RadixMerkleSet) -> u128 {
         for (root, &outstanding) in &self.archive_roots {
             tree.insert(archive_root_leaf_hash(root, outstanding));
@@ -631,13 +646,137 @@ impl LedgerState {
         bits
     }
 
+    /// Deterministically selects up to `max_batch` (`<= MAX_ARCHIVE_BATCH`) hot Accounts that have
+    /// had zero signed activity for `>= dormancy_epochs` (`25 years` on Mainnet) and hold no
+    /// active Vault, Legacy Split plan, estate escrow, open DEX order, or `@name.xcr` handle
+    /// (`docs/SELF_REGULATION.md` §3.2 `SR-09`).
+    pub fn dormant_archivable_accounts(
+        &self,
+        epoch: u64,
+        seal_time_unix: u64,
+        dormancy_epochs: u64,
+        max_batch: usize,
+        excluded: &BTreeSet<Address>,
+    ) -> Vec<Address> {
+        self.dormant_archivable_accounts_with_empty_window(
+            epoch,
+            seal_time_unix,
+            dormancy_epochs,
+            0,
+            max_batch,
+            excluded,
+        )
+    }
+
+    /// Like [`Self::dormant_archivable_accounts`], with a shorter empty-account archival window
+    /// (`empty_account_epochs`, `30 days = 43,200` on Mainnet) for zero-balance Accounts that hold
+    /// no active Vault, Legacy Split plan, estate escrow, open DEX order, or `@name.xcr` handle
+    /// (`docs/SELF_REGULATION.md` `SR-14`). Non-zero balance Accounts continue checking
+    /// `dormancy_epochs` (`25 years` on Mainnet).
+    pub fn dormant_archivable_accounts_with_empty_window(
+        &self,
+        epoch: u64,
+        seal_time_unix: u64,
+        dormancy_epochs: u64,
+        empty_account_epochs: u64,
+        max_batch: usize,
+        excluded: &BTreeSet<Address>,
+    ) -> Vec<Address> {
+        if self.accounts.is_empty() {
+            return Vec::new();
+        }
+        let dormancy_secs = dormancy_epochs.saturating_mul(60);
+        let empty_secs = empty_account_epochs.saturating_mul(60);
+        let funded_ready =
+            dormancy_epochs > 0 && epoch >= dormancy_epochs && seal_time_unix >= dormancy_secs;
+        let empty_ready = empty_account_epochs > 0
+            && epoch >= empty_account_epochs
+            && seal_time_unix >= empty_secs;
+        if !funded_ready && !empty_ready {
+            return Vec::new();
+        }
+        let cap = max_batch.clamp(1, MAX_ARCHIVE_BATCH);
+        let handle_owners: BTreeSet<Address> = self.handles.values().map(|h| h.owner).collect();
+        let order_makers: BTreeSet<Address> = self
+            .book_orders
+            .values()
+            .filter(|o| !o.closed && o.remaining_units > 0)
+            .map(|o| o.maker)
+            .collect();
+        let mut out = Vec::new();
+        for (&addr, sp) in &self.accounts {
+            if out.len() >= cap {
+                break;
+            }
+            if excluded.contains(&addr)
+                || self.vaults.contains_key(&addr)
+                || self.legacy_states.contains_key(&addr)
+                || self.estate_escrows.contains_key(&addr)
+                || handle_owners.contains(&addr)
+                || order_makers.contains(&addr)
+            {
+                continue;
+            }
+            let last_spend_ends_unix = if sp.state.current_day == 0 {
+                0
+            } else {
+                sp.state
+                    .current_day
+                    .saturating_add(1)
+                    .saturating_mul(86_400)
+            };
+            let inactive_enough = if sp.state.balance.is_zero() && empty_account_epochs > 0 {
+                empty_ready && seal_time_unix >= last_spend_ends_unix.saturating_add(empty_secs)
+            } else {
+                funded_ready && seal_time_unix >= last_spend_ends_unix.saturating_add(dormancy_secs)
+            };
+            if inactive_enough {
+                out.push(addr);
+            }
+        }
+        out
+    }
+
+    /// Evicts superseded non-nullifier transaction IDs from `finalized_txs` until at most
+    /// `max_recent` non-nullifier entries remain, while retaining every `tx_id` present in
+    /// `spent_nullifiers` so checkpoint compaction never loses its `anchor_tx` (`SR-15`).
+    ///
+    /// Returns the number of evicted entries. `finalized_txs` is not part of
+    /// `state_merkle_root()`, and `AccountState::nonce` plus `ArchivedAccountStub::nonce_floor`
+    /// prevent payment replay.
+    pub fn prune_superseded_fast_tx_ids(&mut self, max_recent: usize) -> usize {
+        if self.finalized_txs.len() <= max_recent {
+            return 0;
+        }
+        let non_nullifier_count = self
+            .finalized_txs
+            .iter()
+            .filter(|tx_id| !self.spent_nullifiers.contains(*tx_id))
+            .count();
+        if non_nullifier_count <= max_recent {
+            return 0;
+        }
+        let to_evict = non_nullifier_count - max_recent;
+        let evicted: Vec<Hash32> = self
+            .finalized_txs
+            .iter()
+            .filter(|tx_id| !self.spent_nullifiers.contains(*tx_id))
+            .take(to_evict)
+            .copied()
+            .collect();
+        for tx_id in &evicted {
+            self.finalized_txs.remove(tx_id);
+        }
+        evicted.len()
+    }
+
     /// The archive state as one or more records, for compaction and catch-up sync.
     pub fn push_archive_snapshot(&self, out: &mut Vec<WalRecord>) {
         if self.archive_roots.is_empty() && self.archived_stubs.is_empty() {
             return;
         }
         let roots: Vec<(Hash32, u32)> = self.archive_roots.iter().map(|(r, &n)| (*r, n)).collect();
-        let stubs: Vec<(Address, ArchivedPocketStub)> =
+        let stubs: Vec<(Address, ArchivedAccountStub)> =
             self.archived_stubs.iter().map(|(a, s)| (*a, *s)).collect();
         let mut root_chunks = roots.chunks(SNAPSHOT_CHUNK);
         let mut stub_chunks = stubs.chunks(SNAPSHOT_CHUNK);
@@ -737,5 +876,247 @@ impl EpochNullifierArchive {
             idx >>= 1;
         }
         &cur == expected_root
+    }
+}
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ArchivedAccountLeaf` (docs/NAMING_MIGRATION.md)"
+)]
+pub type ArchivedPocketLeaf = ArchivedAccountLeaf;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ARCHIVED_ACCOUNT_LEAF_BYTES` (docs/NAMING_MIGRATION.md)"
+)]
+pub const ARCHIVED_POCKET_LEAF_BYTES: usize = ARCHIVED_ACCOUNT_LEAF_BYTES;
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ArchivedAccountStub` (docs/NAMING_MIGRATION.md)"
+)]
+pub type ArchivedPocketStub = ArchivedAccountStub;
+#[allow(dead_code, clippy::too_many_arguments)]
+impl LedgerState {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `dormant_archivable_accounts` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn dormant_archivable_pockets(
+        &self,
+        epoch: u64,
+        seal_time_unix: u64,
+        dormancy_epochs: u64,
+        max_batch: usize,
+        excluded: &BTreeSet<Address>,
+    ) -> Vec<Address> {
+        Self::dormant_archivable_accounts(
+            self,
+            epoch,
+            seal_time_unix,
+            dormancy_epochs,
+            max_batch,
+            excluded,
+        )
+    }
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `dormant_archivable_accounts_with_empty_window` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn dormant_archivable_pockets_with_empty_window(
+        &self,
+        epoch: u64,
+        seal_time_unix: u64,
+        dormancy_epochs: u64,
+        empty_account_epochs: u64,
+        max_batch: usize,
+        excluded: &BTreeSet<Address>,
+    ) -> Vec<Address> {
+        Self::dormant_archivable_accounts_with_empty_window(
+            self,
+            epoch,
+            seal_time_unix,
+            dormancy_epochs,
+            empty_account_epochs,
+            max_batch,
+            excluded,
+        )
+    }
+}
+// xcr-rename: keep-end
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_types::VaultState;
+
+    fn test_pubkey(tag: u8) -> (Address, PublicKey) {
+        let pk = PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::from_bytes([tag; 32]),
+        };
+        (pk.to_address(), pk)
+    }
+
+    #[test]
+    fn empty_account_archival_selects_30d_empty_and_spares_funded_until_25y() {
+        let mut state = LedgerState::new();
+        let limit = Amount::from_bits(1_000_000);
+
+        let (empty_idle, pk1) = test_pubkey(1);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: empty_idle,
+                public_key: pk1,
+                state: AccountState::new(Amount::ZERO, limit),
+            },
+            true,
+        );
+
+        let (empty_recent, pk2) = test_pubkey(2);
+        let mut recent_pstate = AccountState::new(Amount::ZERO, limit);
+        recent_pstate.current_day = 10;
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: empty_recent,
+                public_key: pk2,
+                state: recent_pstate,
+            },
+            true,
+        );
+
+        let (empty_with_vault, pk3) = test_pubkey(3);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: empty_with_vault,
+                public_key: pk3,
+                state: AccountState::new(Amount::ZERO, limit),
+            },
+            true,
+        );
+        state.vaults.insert(
+            empty_with_vault,
+            VaultState::new(Amount::from_bits(5_000), 0, 0, Hash32::ZERO),
+        );
+
+        let (funded_idle, pk4) = test_pubkey(4);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: funded_idle,
+                public_key: pk4,
+                state: AccountState::new(Amount::from_bits(1), limit),
+            },
+            true,
+        );
+
+        let dormancy_25y = 13_140_000u64;
+        let empty_30d = 43_200u64;
+        let excluded = BTreeSet::new();
+
+        // At 30 days: empty_idle is eligible, while empty_recent (active on day 10),
+        // empty_with_vault, and funded_idle are spared.
+        let at_30d = state.dormant_archivable_accounts_with_empty_window(
+            empty_30d,
+            empty_30d * 60,
+            dormancy_25y,
+            empty_30d,
+            MAX_ARCHIVE_BATCH,
+            &excluded,
+        );
+        assert_eq!(at_30d, vec![empty_idle]);
+        assert!(
+            state
+                .dormant_archivable_accounts(
+                    empty_30d,
+                    empty_30d * 60,
+                    dormancy_25y,
+                    MAX_ARCHIVE_BATCH,
+                    &excluded
+                )
+                .is_empty()
+        );
+
+        // At 42 days (past day 11 + 30 days): both empty Accounts without contracts are selected,
+        // while funded_idle remains hot.
+        let epoch_42d = 60_480u64;
+        let mut expected_42d = vec![empty_idle, empty_recent];
+        expected_42d.sort();
+        let at_42d = state.dormant_archivable_accounts_with_empty_window(
+            epoch_42d,
+            epoch_42d * 60,
+            dormancy_25y,
+            empty_30d,
+            MAX_ARCHIVE_BATCH,
+            &excluded,
+        );
+        assert_eq!(at_42d, expected_42d);
+
+        // At 25 years: funded_idle becomes eligible alongside the empty Accounts; Vault owner stays hot.
+        let mut expected_25y = vec![empty_idle, empty_recent, funded_idle];
+        expected_25y.sort();
+        let at_25y = state.dormant_archivable_accounts_with_empty_window(
+            dormancy_25y,
+            dormancy_25y * 60,
+            dormancy_25y,
+            empty_30d,
+            MAX_ARCHIVE_BATCH,
+            &excluded,
+        );
+        assert_eq!(at_25y, expected_25y);
+    }
+
+    #[test]
+    fn prune_superseded_fast_tx_ids_preserves_state_root_and_nullifier_anchors() {
+        let mut state = LedgerState::new();
+        let (addr, pk) = test_pubkey(9);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: addr,
+                public_key: pk,
+                state: AccountState::new(Amount::from_bits(50_000), Amount::from_bits(50_000)),
+            },
+            true,
+        );
+
+        let anchors = [
+            Hash32::from_bytes([0x10; 32]),
+            Hash32::from_bytes([0x50; 32]),
+            Hash32::from_bytes([0x90; 32]),
+        ];
+        for anchor in anchors {
+            state.insert_nullifier_mem(anchor, true);
+            state.finalized_txs.insert(anchor);
+        }
+        for i in 0..10u8 {
+            state
+                .finalized_txs
+                .insert(Hash32::from_bytes([0xA0 + i; 32]));
+        }
+
+        let root_before = state.state_merkle_root();
+        assert_eq!(state.finalized_txs.len(), 13);
+        assert_eq!(state.prune_superseded_fast_tx_ids(20), 0);
+
+        let evicted = state.prune_superseded_fast_tx_ids(4);
+        assert_eq!(evicted, 6);
+        assert_eq!(state.finalized_txs.len(), 7);
+        for anchor in anchors {
+            assert!(
+                state.finalized_txs.contains(&anchor),
+                "nullifier anchor tx must be retained"
+            );
+        }
+        let remaining_fast = state
+            .finalized_txs
+            .iter()
+            .filter(|tx| !state.spent_nullifiers.contains(*tx))
+            .count();
+        assert_eq!(remaining_fast, 4);
+        assert_eq!(state.state_merkle_root(), root_before);
+        assert_eq!(state.prune_superseded_fast_tx_ids(4), 0);
     }
 }

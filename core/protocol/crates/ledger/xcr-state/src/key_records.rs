@@ -39,17 +39,17 @@
 //! or registered an escape key, has a [`KeyRecord`] instead, and from then on only the record's
 //! active key may act for it ([`xcr_contracts::key_rotation::authorised_spend_key`]).
 //!
-//! - **Committed through the Pocket.** The record is not a leaf of its own: its hash
-//!   ([`key_record_commitment`]) fills the Pocket's reserved slot, `PocketState::aux_commitment`,
-//!   so the Pocket's leaf, and with it the state root, commits to who may act for the account.
-//!   An account with no record keeps the slot at zero, as every Pocket did before.
-//! - **It outlives the Pocket.** Archiving a Pocket keeps the record, and the archived leaf
-//!   carries the slot. Any Pocket that is written at an address with a record, including one
+//! - **Committed through the Account.** The record is not a leaf of its own: its hash
+//!   ([`key_record_commitment`]) fills the Account's reserved slot, `AccountState::aux_commitment`,
+//!   so the Account's leaf, and with it the state root, commits to who may act for the account.
+//!   An account with no record keeps the slot at zero, as every Account did before.
+//! - **It outlives the Account.** Archiving an Account keeps the record, and the archived leaf
+//!   carries the slot. Any Account that is written at an address with a record, including one
 //!   created again by a reward, a claim or a revival, takes the record's key and commitment
-//!   ([`LedgerState::upsert_pocket_mem`]), so a rotated account can never answer to its first
+//!   ([`LedgerState::upsert_account_mem`]), so a rotated account can never answer to its first
 //!   key again.
 //! - **It travels.** The log keeps it ([`WalRecord::SetKeyRecord`]), compaction and catch-up
-//!   sync carry it as that record, and a joining node checks each synced Pocket against it.
+//!   sync carry it as that record, and a joining node checks each synced Account against it.
 //!
 //! No record exists until a signalled upgrade switches key rotation on
 //! (`xcr_consensus::KeyRotationRules`); until then this module changes nothing.
@@ -59,7 +59,7 @@ use xcr_contracts::key_rotation::{AccountKeys, KeyRecord, key_record_commitment}
 use xcr_contracts::wire::{Flag, Hash, Opt, Pubkey, U32};
 use xcr_types::{Address, Hash32};
 
-use crate::state_leaves::handle_leaf_hash;
+use crate::state_leaves::{handle_leaf_hash, key_record_leaf_hash};
 use crate::{LedgerState, WalRecord};
 
 /// WAL record tag for [`WalRecord::SetKeyRecord`].
@@ -80,7 +80,7 @@ impl AccountKeys for LedgerState {
 }
 
 impl LedgerState {
-    /// What `account`'s Pocket must hold in its reserved slot: the hash of its key record, or
+    /// What `account`'s Account must hold in its reserved slot: the hash of its key record, or
     /// zero without one.
     pub fn key_commitment(&self, account: &Address) -> Hash32 {
         key_record_commitment(account, self.key_records.get(account))
@@ -89,14 +89,19 @@ impl LedgerState {
     /// Applies a [`WalRecord::SetKeyRecord`]: stores the record and brings everything that
     /// names the account's key into line with it.
     ///
-    /// - The Pocket, if there is one, takes the record's active key and commitment.
+    /// - The Account, if there is one, takes the record's active key and commitment.
     /// - A key bundle that is not the active key's is dropped, so the new key can publish its
     ///   own (`docs/KEY_ROTATION_PLAN.md` §4, problem 5).
     /// - Every `@name.xcr` handle the account owns names the active key from now on.
     pub fn apply_key_record_mem(&mut self, address: Address, record: KeyRecord, update_acc: bool) {
-        self.key_records.insert(address, record);
-        if let Some(pocket) = self.pockets.get(&address).cloned() {
-            self.upsert_pocket_mem(address, pocket, update_acc);
+        let old_rec = self.key_records.insert(address, record);
+        if update_acc {
+            let old_h = old_rec.as_ref().map(|r| key_record_leaf_hash(&address, r));
+            let new_h = key_record_leaf_hash(&address, &record);
+            self.state_tree.replace(old_h.as_ref(), Some(new_h));
+        }
+        if let Some(stored) = self.accounts.get(&address).cloned() {
+            self.upsert_account_mem(address, stored, update_acc);
         }
         if self
             .key_bundles
@@ -135,7 +140,7 @@ impl LedgerState {
                     address,
                     record,
                     fee_burned: xcr_types::Amount::ZERO,
-                    pocket_updates: Vec::new(),
+                    account_updates: Vec::new(),
                 }),
         );
     }

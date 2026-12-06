@@ -63,7 +63,7 @@ pub fn issue_or_revoke_endorsement(
         expiry_unix,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -91,7 +91,7 @@ pub fn issue_or_revoke_endorsement(
         let expected = endorsement_revoke_digest(chain, endorser, endorsement_id);
         if cur_att.endorser != *endorser
             || expected != *tx_id
-            || !verify_endorsement_sig_in(state, endorser_pubkey, endorser, tx_id, sig65)
+            || !verify_endorsement_sig_in(state, endorser_pubkey, endorser, tx_id, signature_bytes)
         {
             return reject(state, *endorsement_id, "invalid endorsement revoke sig");
         }
@@ -101,7 +101,7 @@ pub fn issue_or_revoke_endorsement(
                 tx_id: *tx_id,
                 deed: None,
                 endorsement: Some(cur_att),
-                pocket_updates: Vec::new(),
+                account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             }],
             None,
@@ -126,17 +126,23 @@ pub fn issue_or_revoke_endorsement(
         || *tx_id != *endorsement_id
         || schema.is_empty()
         || *fee < ctx.min_fee
-        || !verify_endorsement_sig_in(state, endorser_pubkey, endorser, endorsement_id, sig65)
+        || !verify_endorsement_sig_in(
+            state,
+            endorser_pubkey,
+            endorser,
+            endorsement_id,
+            signature_bytes,
+        )
     {
         return reject(state, *endorsement_id, "invalid endorsement issue");
     }
-    let Some(cur_bal) = state.pockets.get(endorser).map(|p| p.state.balance) else {
+    let Some(cur_bal) = state.accounts.get(endorser).map(|p| p.state.balance) else {
         return reject(state, *endorsement_id, "endorser Pocket not found");
     };
     let Some(new_bal) = cur_bal.checked_sub(*fee) else {
         return reject(state, *endorsement_id, "insufficient fee");
     };
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
         vec![WalRecord::UpsertDeedOrEndorsement {
             tx_id: *tx_id,
@@ -150,7 +156,7 @@ pub fn issue_or_revoke_endorsement(
                 expiry_unix: *expiry_unix,
                 revoked: false,
             }),
-            pocket_updates: vec![(*endorser, new_bal)],
+            account_updates: vec![(*endorser, new_bal)],
             fee_burned: fs.burned,
         }],
         Some(fs),

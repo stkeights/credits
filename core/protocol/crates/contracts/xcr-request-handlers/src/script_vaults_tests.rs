@@ -34,28 +34,28 @@
 
 //! The script vault operations as pure functions: a lock writes the vault and its opened
 //! marker and takes exactly amount plus fee out of the live supply, a spend pays the whole
-//! vault out (twice to one Pocket on one update), and a spent vault cannot be locked again.
+//! vault out (twice to one Account on one update), and a spent vault cannot be locked again.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::credscript::{CredOp, CredScript, encode_witness_stack, sign_script_vault_lock};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, ChainDomain, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId};
 
 use crate::{Change, Ctx, Outcome};
 
 const NOW: u64 = 1_800_000_000;
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -66,10 +66,10 @@ fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
     state
 }
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -90,7 +90,7 @@ fn always_true() -> CredScript {
 
 fn lock_request(chain: &ChainDomain, amount: Amount, fee: Amount) -> NodeRpcRequest {
     let script_hash = always_true().script_hash();
-    let (depositor, depositor_pubkey, vault_id, sig65) =
+    let (depositor, depositor_pubkey, vault_id, signature_bytes) =
         sign_script_vault_lock(chain, &[1; 32], &script_hash, amount, fee, [6; 16]);
     NodeRpcRequest::LockScriptVault {
         vault_id,
@@ -100,7 +100,7 @@ fn lock_request(chain: &ChainDomain, amount: Amount, fee: Amount) -> NodeRpcRequ
         amount,
         fee,
         salt: [6; 16],
-        sig65,
+        signature_bytes,
     }
 }
 
@@ -112,7 +112,7 @@ fn a_lock_writes_the_vault_and_its_opened_marker() {
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
         let fee = ctx.min_fee;
-        let mut state = with_pockets(&[[1; 32]]);
+        let mut state = with_accounts(&[[1; 32]]);
         let req = lock_request(&chain, Amount::from_credits(5).unwrap(), fee);
         let NodeRpcRequest::LockScriptVault { vault_id, .. } = req else {
             unreachable!()
@@ -137,20 +137,20 @@ fn a_lock_writes_the_vault_and_its_opened_marker() {
     }
 }
 
-/// A spend pays the vault out in full, crediting a Pocket named twice both payouts on one
+/// A spend pays the vault out in full, crediting an Account named twice both payouts on one
 /// update; the same lock is then refused, because the vault was opened before.
 #[test]
 fn a_spent_vault_pays_out_once_and_cannot_be_locked_again() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let mut state = with_pockets(&[[1; 32], [2; 32]]);
+    let mut state = with_accounts(&[[1; 32], [2; 32]]);
     let amount = Amount::from_credits(5).unwrap();
     let lock = lock_request(&chain, amount, ctx.min_fee);
     let NodeRpcRequest::LockScriptVault { vault_id, .. } = lock else {
         unreachable!()
     };
     write(&chain, &lock, &mut state, &ctx);
-    let heir = pocket_keypair(&[2; 32]).address();
+    let heir = account_keypair(&[2; 32]).address();
     let half = Amount::from_credits(2).unwrap();
     let rest = amount.checked_sub(half).unwrap();
     let spend = NodeRpcRequest::SpendScriptVault {
@@ -162,11 +162,16 @@ fn a_spent_vault_pays_out_once_and_cannot_be_locked_again() {
     let before = state.total_live_accounted_bits();
     let change = write(&chain, &spend, &mut state, &ctx);
     assert!(change.fees.is_empty());
-    let [WalRecord::UpsertScriptVault { pocket_updates, .. }] = change.records.as_slice() else {
+    let [
+        WalRecord::UpsertScriptVault {
+            account_updates, ..
+        },
+    ] = change.records.as_slice()
+    else {
         panic!("one vault record");
     };
     assert_eq!(
-        pocket_updates,
+        account_updates,
         &vec![(heir, Amount::from_credits(55).unwrap())]
     );
     assert_eq!(before, state.total_live_accounted_bits());

@@ -38,7 +38,7 @@
 //!
 //! A transaction carries the spend proof's public statement (root, nullifiers, output
 //! commitments), each output's encrypted note, a fee, and optionally a public deposit from a
-//! Pocket and/or a public withdrawal to one:
+//! Account and/or a public withdrawal to one:
 //!
 //! `value_balance = withdrawal + fee - deposit = sum(inputs) - sum(outputs)`.
 //!
@@ -46,7 +46,7 @@
 //! and everything else (fee, deposit and withdrawal details, and every ciphertext byte), so none
 //! of it can be changed without a new proof, and a transaction proven for one network, or for an
 //! earlier run of it, never verifies on another. A deposit is also signed by the depositing
-//! Pocket's hybrid key over [`PoolTx::tx_id`], which commits to the network too.
+//! Account's hybrid key over [`PoolTx::tx_id`], which commits to the network too.
 
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_types::{Address, ChainDomain, Hash32};
@@ -68,17 +68,17 @@ pub const NOTE_KEM_CT_BYTES: usize = 1088;
 /// Largest encoded transaction a node accepts.
 pub const MAX_POOL_TX_BYTES: usize = 100 * 1024;
 
-/// Value entering the pool from a public Pocket.
+/// Value entering the pool from a public Account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deposit {
     pub from: Address,
     pub amount: u64,
     pub public_key: PublicKey,
-    /// The Pocket's signature over [`PoolTx::tx_id`] (empty until signed).
+    /// The Account's signature over [`PoolTx::tx_id`] (empty until signed).
     pub signature: Vec<u8>,
 }
 
-/// Value leaving the pool to a public Pocket.
+/// Value leaving the pool to a public Account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Withdrawal {
     pub to: Address,
@@ -461,7 +461,7 @@ fn binding_of(
 }
 
 /// Builds and proves a transaction for the network `chain`. For a deposit, sign
-/// [`PoolTx::tx_id`] with the Pocket key and put the signature in `deposit.signature` afterwards.
+/// [`PoolTx::tx_id`] with the Account key and put the signature in `deposit.signature` afterwards.
 #[allow(clippy::too_many_arguments)]
 pub fn build_pool_tx(
     chain: &ChainDomain,

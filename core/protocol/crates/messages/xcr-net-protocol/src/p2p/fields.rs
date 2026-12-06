@@ -409,7 +409,7 @@ impl Codec<SealReserves> for Reserves {
             addresses
         }
         SealReserves {
-            pockets: in_order(s, MAX_SEAL_RESERVED_POCKETS)
+            account_nonce_pins: in_order(s, MAX_SEAL_RESERVED_ACCOUNTS)
                 .into_iter()
                 .map(|address| (address, s.next()))
                 .collect(),
@@ -424,10 +424,10 @@ impl Codec<SealReserves> for Reserves {
     }
 }
 
-/// A Pocket's balance, payment count, daily spending and spare commitment.
-pub(super) struct Pocket;
-impl Codec<PocketState> for Pocket {
-    fn put(&self, value: &PocketState, out: &mut Vec<u8>) {
+/// An Account's balance, payment count, daily spending and spare commitment.
+pub(super) struct Account;
+impl Codec<AccountState> for Account {
+    fn put(&self, value: &AccountState, out: &mut Vec<u8>) {
         Amt.put(&value.balance, out);
         U64.put(&value.nonce, out);
         Amt.put(&value.daily_spent, out);
@@ -435,8 +435,8 @@ impl Codec<PocketState> for Pocket {
         U64.put(&value.current_day, out);
         ZeroIsUnset.put(&value.aux_commitment, out);
     }
-    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<PocketState> {
-        Some(PocketState {
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<AccountState> {
+        Some(AccountState {
             balance: Amt.take(bytes, pos)?,
             nonce: U64.take(bytes, pos)?,
             daily_spent: Amt.take(bytes, pos)?,
@@ -445,11 +445,11 @@ impl Codec<PocketState> for Pocket {
             aux_commitment: ZeroIsUnset.take(bytes, pos)?,
         })
     }
-    fn len(&self, value: &PocketState) -> usize {
+    fn len(&self, value: &AccountState) -> usize {
         40 + ZeroIsUnset.len(&value.aux_commitment)
     }
-    fn sample(&self, s: &mut Sampler) -> PocketState {
-        PocketState {
+    fn sample(&self, s: &mut Sampler) -> AccountState {
+        AccountState {
             balance: Amt.sample(s),
             nonce: s.next(),
             daily_spent: Amt.sample(s),

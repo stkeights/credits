@@ -43,7 +43,7 @@ use crate::{Change, Ctx, Outcome, already_done, charge_split, reject};
 
 /// `LaneAdvance`: the owner moves a lane forward without paying anyone, so every payment
 /// already signed on the lane with a lower sequence number can never be made. One record lowers
-/// the owner's Pocket by the fee, stores the lane's new number and spends the operation's id.
+/// the owner's Account by the fee, stores the lane's new number and spends the operation's id.
 pub fn lane_advance(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -57,7 +57,7 @@ pub fn lane_advance(
         lane_id,
         new_seq,
         fee,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -71,7 +71,7 @@ pub fn lane_advance(
         );
     }
     if lane_advance_digest(chain, sender, *lane_id, *new_seq, *fee) != *tx_id
-        || !verify_lane_sig_in(state, sender_pubkey, sender, tx_id, sig65)
+        || !verify_lane_sig_in(state, sender_pubkey, sender, tx_id, signature_bytes)
     {
         return reject(state, *tx_id, "invalid lane advance signature");
     }
@@ -90,15 +90,15 @@ pub fn lane_advance(
     if let Err(e) = stage.debit_xcr(sender, *fee) {
         return reject(state, *tx_id, e);
     }
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
-    let (order_updates, asset_updates, pocket_updates) = stage.into_deltas();
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
+    let (order_updates, asset_updates, account_updates) = stage.into_deltas();
     Change::receipt(
         vec![WalRecord::UpsertLaneOrBundle {
             tx_id: *tx_id,
             lane_update: Some((*sender, *lane_id, *new_seq)),
             order_updates,
             asset_updates,
-            pocket_updates,
+            account_updates,
             fee_burned: fs.burned,
         }],
         Some(fs),

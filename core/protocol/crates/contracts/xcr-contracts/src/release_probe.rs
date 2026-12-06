@@ -59,8 +59,8 @@ fn ensure(module: &str, decision: &str, ok: bool) -> Result<(), String> {
 }
 
 fn who() -> Who {
-    let alice = crate::keys::pocket_keypair(&ALICE);
-    let bob = crate::keys::pocket_keypair(&BOB);
+    let alice = crate::keys::account_keypair(&ALICE);
+    let bob = crate::keys::account_keypair(&BOB);
     Who {
         alice: alice.address(),
         alice_pk: alice.public_key(),
@@ -96,7 +96,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(onchain_names(&c, &w)?);
     lines.push(orders(&c, &w)?);
     lines.push(paychan(&c, &w)?);
-    lines.push(pocket(&c)?);
+    lines.push(account_probe(&c)?);
     lines.push(polls(&c, &w)?);
     lines.push(prices(&c, &w)?);
     lines.push(restricted(&c, &w)?);
@@ -215,12 +215,17 @@ fn cancellable_sends(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "verify",
-        crate::keys::verify_pocket_sig(&sent.sender_pubkey, &sent.sender, &sent.send_id, &sent.sig),
+        crate::keys::verify_address_sig(
+            &sent.sender_pubkey,
+            &sent.sender,
+            &sent.send_id,
+            &sent.sig,
+        ),
     )?;
     ensure(
         m,
         "sig_flip",
-        !crate::keys::verify_pocket_sig(
+        !crate::keys::verify_address_sig(
             &sent.sender_pubkey,
             &sent.sender,
             &sent.send_id,
@@ -250,10 +255,10 @@ fn cancellable_sends(c: &ChainDomain, w: &Who) -> Result<String, String> {
 fn checks(c: &ChainDomain, w: &Who) -> Result<String, String> {
     use crate::checks::*;
     let m = "checks";
-    DigitalCheck::issue(c, &ALICE, w.bob, Amount::ZERO, NOW + 60, SALT)
+    DigitalCheque::issue(c, &ALICE, w.bob, Amount::ZERO, NOW + 60, SALT)
         .err()
         .ok_or_else(|| format!("contracts.{m} zero_ceiling"))?;
-    let check = DigitalCheck::issue(c, &ALICE, w.bob, one(), NOW + 86_400, SALT)
+    let check = DigitalCheque::issue(c, &ALICE, w.bob, one(), NOW + 86_400, SALT)
         .map_err(|e| format!("contracts.{m} issue {e}"))?;
     ensure(m, "verify", check.verify(c))?;
     ensure(
@@ -262,24 +267,28 @@ fn checks(c: &ChainDomain, w: &Who) -> Result<String, String> {
         check.verify_in(&crate::key_rotation::NotRotated, c),
     )?;
     let mut bad = check.clone();
-    bad.drawer_sig65 = flipped(&bad.drawer_sig65);
+    bad.drawer_signature_bytes = flipped(&bad.drawer_signature_bytes);
     ensure(m, "sig_flip", !bad.verify(c))?;
     ensure(
         m,
         "bytes_refuse",
-        DigitalCheck::from_bytes(c, &[]).is_none(),
+        DigitalCheque::from_bytes(c, &[]).is_none(),
     )?;
     let raw = check.to_bytes();
     ensure(
         m,
         "bytes_accept",
-        DigitalCheck::from_bytes(c, &raw).is_some(),
+        DigitalCheque::from_bytes(c, &raw).is_some(),
     )?;
-    ensure(m, "uri_refuse", DigitalCheck::from_uri(c, "nope").is_none())?;
+    ensure(
+        m,
+        "uri_refuse",
+        DigitalCheque::from_uri(c, "nope").is_none(),
+    )?;
     ensure(
         m,
         "uri_accept",
-        DigitalCheck::from_uri(c, &check.to_uri()).is_some(),
+        DigitalCheque::from_uri(c, &check.to_uri()).is_some(),
     )?;
     sign_check_cash(c, &BOB, &check, Amount::ZERO)
         .err()
@@ -290,29 +299,29 @@ fn checks(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "cash_verify",
-        crate::keys::verify_pocket_sig(&payee_pk, &w.bob, &digest, &cash_sig),
+        crate::keys::verify_address_sig(&payee_pk, &w.bob, &digest, &cash_sig),
     )?;
     ensure(
         m,
         "cash_flip",
-        !crate::keys::verify_pocket_sig(&payee_pk, &w.bob, &digest, &flipped(&cash_sig)),
+        !crate::keys::verify_address_sig(&payee_pk, &w.bob, &digest, &flipped(&cash_sig)),
     )?;
     let id = check.check_id;
     ensure(
         m,
         "status_open",
-        check_status(|_| false, &id) == CHECK_STATUS_OPEN,
+        cheque_status(|_| false, &id) == CHECK_STATUS_OPEN,
     )?;
     ensure(
         m,
         "status_cashed",
-        check_status(|h| *h == id, &id) == CHECK_STATUS_CASHED,
+        cheque_status(|h| *h == id, &id) == CHECK_STATUS_CASHED,
     )?;
-    let marker = check_cancelled_marker(&id);
+    let marker = cheque_cancelled_marker(&id);
     ensure(
         m,
         "status_cancelled",
-        check_status(|h| *h == id || *h == marker, &id) == CHECK_STATUS_CANCELLED,
+        cheque_status(|h| *h == id || *h == marker, &id) == CHECK_STATUS_CANCELLED,
     )?;
     Ok(format!(
         "contracts.{m} issue=accept zero=refuse sig_flip=refuse status=open,cashed,cancelled"
@@ -557,12 +566,12 @@ fn group_pledges(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "verify",
-        crate::keys::verify_pocket_sig(&pk, &creator, &id, &sig),
+        crate::keys::verify_address_sig(&pk, &creator, &id, &sig),
     )?;
     ensure(
         m,
         "sig_flip",
-        !crate::keys::verify_pocket_sig(&pk, &creator, &id, &flipped(&sig)),
+        !crate::keys::verify_address_sig(&pk, &creator, &id, &flipped(&sig)),
     )?;
     Ok(format!(
         "contracts.{m} deadline=accept,refuse total=accept overflow=refuse create=accept empty=refuse"
@@ -624,7 +633,7 @@ fn guardian_keys(c: &ChainDomain, w: &Who) -> Result<String, String> {
         ),
     )?;
 
-    let mut kp = crate::keys::pocket_keypair(&ALICE);
+    let mut kp = crate::keys::account_keypair(&ALICE);
     let msg = b"guardian";
     let bytes = crate::keys::sign_self_contained(&mut kp, msg);
     let parsed =
@@ -797,7 +806,7 @@ fn htlc(c: &ChainDomain, w: &Who) -> Result<String, String> {
         offer.verify_in(&crate::key_rotation::NotRotated, c),
     )?;
     let mut bad = offer.clone();
-    bad.signature_65 = flipped(&bad.signature_65);
+    bad.signature_bytes = flipped(&bad.signature_bytes);
     ensure(m, "offer_flip", !bad.verify(c))?;
     ensure(
         m,
@@ -827,12 +836,12 @@ fn htlc(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "lock_verify",
-        crate::keys::verify_pocket_sig(&pk, &sender, &escrow, &sig),
+        crate::keys::verify_address_sig(&pk, &sender, &escrow, &sig),
     )?;
     ensure(
         m,
         "lock_flip",
-        !crate::keys::verify_pocket_sig(&pk, &sender, &escrow, &flipped(&sig)),
+        !crate::keys::verify_address_sig(&pk, &sender, &escrow, &flipped(&sig)),
     )?;
     Ok(format!(
         "contracts.{m} preimage=accept,refuse btc=open eth=closed offer=accept zero=refuse lock_sig_flip=refuse"
@@ -855,7 +864,7 @@ fn key_rotation(c: &ChainDomain, w: &Who) -> Result<String, String> {
         !authorised_spend_key(&w.alice, None, &w.bob_pk),
     )?;
     let digest = Hash32([0x44; 32]);
-    let mut kp = crate::keys::pocket_keypair(&ALICE);
+    let mut kp = crate::keys::account_keypair(&ALICE);
     let sig = crate::keys::sign_self_contained(&mut kp, digest.as_bytes());
     ensure(
         m,
@@ -948,18 +957,18 @@ fn keys(w: &Who) -> Result<String, String> {
     use crate::keys::*;
     let m = "keys";
     let digest = Hash32([0x4b; 32]);
-    let mut kp = pocket_keypair(&ALICE);
+    let mut kp = account_keypair(&ALICE);
     ensure(m, "address", kp.address() == w.alice)?;
     let sig = sign_self_contained(&mut kp, digest.as_bytes());
     ensure(
         m,
         "verify",
-        verify_pocket_sig(&w.alice_pk, &w.alice, &digest, &sig),
+        verify_address_sig(&w.alice_pk, &w.alice, &digest, &sig),
     )?;
     ensure(
         m,
         "verify_in",
-        verify_pocket_sig_in(
+        verify_address_sig_in(
             &crate::key_rotation::NotRotated,
             &w.alice_pk,
             &w.alice,
@@ -970,29 +979,29 @@ fn keys(w: &Who) -> Result<String, String> {
     ensure(
         m,
         "sig_flip",
-        !verify_pocket_sig(&w.alice_pk, &w.alice, &digest, &flipped(&sig)),
+        !verify_address_sig(&w.alice_pk, &w.alice, &digest, &flipped(&sig)),
     )?;
     ensure(
         m,
         "empty_sig",
-        !verify_pocket_sig(&w.alice_pk, &w.alice, &digest, &[]),
+        !verify_address_sig(&w.alice_pk, &w.alice, &digest, &[]),
     )?;
     ensure(
         m,
         "wrong_key",
-        !verify_pocket_sig(&w.bob_pk, &w.alice, &digest, &sig),
+        !verify_address_sig(&w.bob_pk, &w.alice, &digest, &sig),
     )?;
-    let mut old = legacy_pocket_keypair(&ALICE);
+    let mut old = legacy_account_keypair(&ALICE);
     let old_sig = sign_self_contained(&mut old, digest.as_bytes());
     ensure(
         m,
         "legacy_verify",
-        verify_pocket_sig(&old.public_key(), &old.address(), &digest, &old_sig),
+        verify_address_sig(&old.public_key(), &old.address(), &digest, &old_sig),
     )?;
     ensure(
         m,
         "legacy_flip",
-        !verify_pocket_sig(
+        !verify_address_sig(
             &old.public_key(),
             &old.address(),
             &digest,
@@ -1126,7 +1135,7 @@ fn legacy(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(m, "scan_share", scanned.1 == 5_000 && scanned.3 == "heir")?;
 
     let digest = Hash32([0x56; 32]);
-    let mut owner = crate::keys::pocket_keypair(&ALICE);
+    let mut owner = crate::keys::account_keypair(&ALICE);
     let osig = sign_vault_owner(&mut owner, &digest);
     ensure(
         m,
@@ -1187,7 +1196,7 @@ fn limited_keys(c: &ChainDomain, w: &Who) -> Result<String, String> {
         grant.verify_grant_in(&crate::key_rotation::NotRotated, c),
     )?;
     let mut bad = grant.clone();
-    bad.owner_sig65 = flipped(&bad.owner_sig65);
+    bad.owner_signature_bytes = flipped(&bad.owner_signature_bytes);
     ensure(m, "sig_flip", !bad.verify_grant(c))?;
     ensure(
         m,
@@ -1335,23 +1344,27 @@ fn metered(c: &ChainDomain, w: &Who) -> Result<String, String> {
     let m = "metered_checks";
     let meter_secret = [0x4d; 32];
     let meter_pk = meter_keypair(&meter_secret).public_key();
-    MeteredCheck::issue(c, &ALICE, w.bob, Amount::ZERO, NOW + 60, meter_pk, SALT)
+    MeteredCheque::issue(c, &ALICE, w.bob, Amount::ZERO, NOW + 60, meter_pk, SALT)
         .err()
         .ok_or_else(|| format!("contracts.{m} zero_ceiling"))?;
-    let check = MeteredCheck::issue(c, &ALICE, w.bob, one(), NOW + 86_400, meter_pk, SALT)
+    let check = MeteredCheque::issue(c, &ALICE, w.bob, one(), NOW + 86_400, meter_pk, SALT)
         .map_err(|e| format!("contracts.{m} issue {e:?}"))?;
     ensure(m, "verify", check.verify(c).is_ok())?;
     ensure(
         m,
         "bytes_refuse",
-        MeteredCheck::from_bytes(c, &[]).is_none(),
+        MeteredCheque::from_bytes(c, &[]).is_none(),
     )?;
     ensure(
         m,
         "bytes_accept",
-        MeteredCheck::from_bytes(c, &check.to_bytes()).is_some(),
+        MeteredCheque::from_bytes(c, &check.to_bytes()).is_some(),
     )?;
-    ensure(m, "uri_refuse", MeteredCheck::from_uri(c, "nope").is_none())?;
+    ensure(
+        m,
+        "uri_refuse",
+        MeteredCheque::from_uri(c, "nope").is_none(),
+    )?;
     MeterReading::sign(c, &meter_secret, &check, Amount::ZERO, None)
         .err()
         .ok_or_else(|| format!("contracts.{m} reading_zero"))?;
@@ -1489,12 +1502,12 @@ fn milestones(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "verify",
-        crate::keys::verify_pocket_sig(&pk, &creator, &id, &sig),
+        crate::keys::verify_address_sig(&pk, &creator, &id, &sig),
     )?;
     ensure(
         m,
         "sig_flip",
-        !crate::keys::verify_pocket_sig(&pk, &creator, &id, &flipped(&sig)),
+        !crate::keys::verify_address_sig(&pk, &creator, &id, &flipped(&sig)),
     )?;
     Ok(format!(
         "contracts.{m} schedule=accept,empty deadline=accept,passed veto=pass,half refund=accept,unsorted create=accept empty=refuse"
@@ -1718,7 +1731,7 @@ fn orders(c: &ChainDomain, w: &Who) -> Result<String, String> {
         order.verify_in(&crate::key_rotation::NotRotated, c),
     )?;
     let mut bad = order.clone();
-    bad.sig65 = flipped(&bad.sig65);
+    bad.signature_bytes = flipped(&bad.signature_bytes);
     ensure(m, "sig_flip", !bad.verify(c))?;
     sign_converting_payment(
         c,
@@ -1748,7 +1761,7 @@ fn orders(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "convert_verify",
-        crate::keys::verify_pocket_sig(&pk, &payer, &id, &sig),
+        crate::keys::verify_address_sig(&pk, &payer, &id, &sig),
     )?;
     sign_token_fee_transfer(c, &ALICE, &Hash32([1; 32]), &w.bob, u64::MAX, 1, SALT)
         .err()
@@ -1759,12 +1772,12 @@ fn orders(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "fee_verify",
-        crate::keys::verify_pocket_sig(&spk, &sender, &sid, &ssig),
+        crate::keys::verify_address_sig(&spk, &sender, &sid, &ssig),
     )?;
     ensure(
         m,
         "fee_flip",
-        !crate::keys::verify_pocket_sig(&spk, &sender, &sid, &flipped(&ssig)),
+        !crate::keys::verify_address_sig(&spk, &sender, &sid, &flipped(&ssig)),
     )?;
     Ok(format!(
         "contracts.{m} quote=accept,overflow order=accept zero=refuse sig_flip=refuse fee_transfer=accept,overflow"
@@ -1841,42 +1854,42 @@ fn paychan(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ))
 }
 
-fn pocket(c: &ChainDomain) -> Result<String, String> {
-    use crate::pocket_registration::*;
+fn account_probe(c: &ChainDomain) -> Result<String, String> {
+    use crate::account_registration::*;
     let m = "pocket_registration";
     let limit = bits(40_000_000);
-    let (address, pk, sig) = sign_pocket_registration(c, &ALICE, limit, Amount::ZERO);
+    let (address, pk, sig) = sign_account_registration(c, &ALICE, limit, Amount::ZERO);
     ensure(
         m,
         "verify",
-        verify_pocket_registration(c, &address, &pk, limit, Amount::ZERO, &sig),
+        verify_account_registration(c, &address, &pk, limit, Amount::ZERO, &sig),
     )?;
     ensure(
         m,
         "sig_flip",
-        !verify_pocket_registration(c, &address, &pk, limit, Amount::ZERO, &flipped(&sig)),
+        !verify_account_registration(c, &address, &pk, limit, Amount::ZERO, &flipped(&sig)),
     )?;
     ensure(
         m,
         "empty_sig",
-        !verify_pocket_registration(c, &address, &pk, limit, Amount::ZERO, &[]),
+        !verify_account_registration(c, &address, &pk, limit, Amount::ZERO, &[]),
     )?;
     ensure(
         m,
         "other_limit",
-        !verify_pocket_registration(c, &address, &pk, Amount::ZERO, Amount::ZERO, &sig),
+        !verify_account_registration(c, &address, &pk, Amount::ZERO, Amount::ZERO, &sig),
     )?;
-    let mut kp = crate::keys::pocket_keypair(&BOB);
-    let (addr2, pk2, sig2) = sign_pocket_registration_with_key(c, &mut kp, limit, Amount::ZERO);
+    let mut kp = crate::keys::account_keypair(&BOB);
+    let (addr2, pk2, sig2) = sign_account_registration_with_key(c, &mut kp, limit, Amount::ZERO);
     ensure(
         m,
         "with_key",
-        verify_pocket_registration(c, &addr2, &pk2, limit, Amount::ZERO, &sig2),
+        verify_account_registration(c, &addr2, &pk2, limit, Amount::ZERO, &sig2),
     )?;
     ensure(
         m,
         "with_key_flip",
-        !verify_pocket_registration(c, &addr2, &pk2, limit, Amount::ZERO, &flipped(&sig2)),
+        !verify_account_registration(c, &addr2, &pk2, limit, Amount::ZERO, &flipped(&sig2)),
     )?;
     Ok(format!(
         "contracts.{m} register=accept sig_flip=refuse empty=refuse other_limit=refuse"
@@ -2146,7 +2159,7 @@ fn tokens(c: &ChainDomain) -> Result<String, String> {
         issued.verify_in(&crate::key_rotation::NotRotated, c),
     )?;
     let mut bad = issued.clone();
-    bad.sig65 = flipped(&bad.sig65);
+    bad.signature_bytes = flipped(&bad.signature_bytes);
     ensure(m, "sig_flip", !bad.verify(c))?;
     Ok(format!(
         "contracts.{m} ticker=accept,refuse issue=accept zero_supply=refuse decimals=refuse sig_flip=refuse"
@@ -2247,7 +2260,7 @@ fn wire_codecs(w: &Who) -> Result<String, String> {
         "kem_accept",
         Kem.take(&buf, &mut pos).as_deref() == Some(kem.as_slice()),
     )?;
-    let kp = crate::keys::pocket_keypair(&ALICE);
+    let kp = crate::keys::account_keypair(&ALICE);
     let bundle = kp
         .hybrid_key_bundle()
         .cloned()

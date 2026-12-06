@@ -113,11 +113,11 @@ pub fn sign_price_report(
     if !is_valid_feed_id(feed_id) || price_micros == 0 {
         return Err("invalid feed_id or zero price_micros");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let reporter = kp.address();
     let tx_id = price_report_digest(chain, &reporter, feed_id, price_micros, timestamp_unix);
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((reporter, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((reporter, kp.public_key(), tx_id, signature_bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,7 +160,7 @@ pub fn sign_local_currency_payment(
     if !is_valid_feed_id(feed_id) || fiat_cents == 0 || max_xcr_spend.is_zero() {
         return Err("invalid local-currency payment parameters");
     }
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let payer = kp.address();
     let tx_id = local_currency_pay_digest(
         chain,
@@ -172,11 +172,11 @@ pub fn sign_local_currency_payment(
         fee,
         &salt,
     );
-    let sig65 = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((payer, kp.public_key(), tx_id, sig65))
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((payer, kp.public_key(), tx_id, signature_bytes))
 }
 
-/// Checks an account's own signature `sig65` over `digest`: `pubkey` may act for `actor` and
+/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
 /// signed it.
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
@@ -185,14 +185,14 @@ pub fn verify_price_sig(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
     verify_price_sig_in(
         &crate::key_rotation::NotRotated,
         pubkey,
         actor,
         digest,
-        sig65,
+        signature_bytes,
     )
 }
 
@@ -203,9 +203,9 @@ pub fn verify_price_sig_in(
     pubkey: &PublicKey,
     actor: &Address,
     digest: &Hash32,
-    sig65: &[u8],
+    signature_bytes: &[u8],
 ) -> bool {
-    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, sig65)
+    crate::key_rotation::verify_account_sig_in(keys, actor, pubkey, digest, signature_bytes)
 }
 
 #[cfg(test)]

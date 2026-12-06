@@ -34,7 +34,7 @@
 
 //! **Restricted keys.**
 //!
-//! A restricted key is a second key the owner of a Pocket binds to it for one narrow job. It can
+//! A restricted key is a second key the owner of an Account binds to it for one narrow job. It can
 //! never move the owner's money to anyone: a poll-only key casts advisory votes, and a
 //! trade-only key places orders on the built-in order book, where whatever is bought or sold
 //! stays the owner's.
@@ -60,7 +60,7 @@
 //! one of the two loses, and buying then selling the same units can never take XCR out: the
 //! owner pays at most `B` and receives at least `S`. Without that condition a thief could buy
 //! at `B` and sell back at `S < B` over and over, moving `B - S` per unit per round to
-//! themselves with the owner's token balance unchanged, until the Pocket was empty. With it,
+//! themselves with the owner's token balance unchanged, until the Account was empty. With it,
 //! the loss in one day is at most
 //!
 //! ```text
@@ -141,8 +141,12 @@ pub fn restricted_key_use_digest(
     )
 }
 
-pub fn verify_restricted_key_sig(pubkey: &PublicKey, digest: &Hash32, sig65: &[u8]) -> bool {
-    Signature::from_bytes(sig65).is_some_and(|s| pubkey.verify(digest.as_bytes(), &s))
+pub fn verify_restricted_key_sig(
+    pubkey: &PublicKey,
+    digest: &Hash32,
+    signature_bytes: &[u8],
+) -> bool {
+    Signature::from_bytes(signature_bytes).is_some_and(|s| pubkey.verify(digest.as_bytes(), &s))
 }
 
 /// The limits an owner puts on one trade-only key. See the module text for what they bound.
@@ -313,7 +317,7 @@ pub fn sign_trade_key_bind(
     salt: [u8; 16],
 ) -> Result<(Address, PublicKey, Hash32, Vec<u8>), TradeKeyBandError> {
     band.validate()?;
-    let mut kp = crate::keys::pocket_keypair(owner_seed);
+    let mut kp = crate::keys::account_keypair(owner_seed);
     let owner = kp.address();
     let tx_id = trade_key_bind_digest(chain, &owner, proxy_pubkey, band, &salt);
     let sign_msg = restricted_key_signing_digest(chain, &tx_id, fee);
@@ -765,7 +769,7 @@ mod tests {
     #[test]
     fn bind_digest_commits_to_every_limit_and_never_aliases_the_first_form() {
         let owner = Address::from_bytes([1; 32]);
-        let proxy = crate::keys::pocket_keypair(&[2; 32]).public_key();
+        let proxy = crate::keys::account_keypair(&[2; 32]).public_key();
         let salt = [7u8; 16];
         let base = trade_key_bind_digest(&crate::TEST_CHAIN, &owner, &proxy, &band(), &salt);
         assert_ne!(
@@ -801,7 +805,7 @@ mod tests {
             assert!(!seen.contains(&d));
             seen.push(d);
         }
-        let other_proxy = crate::keys::pocket_keypair(&[3; 32]).public_key();
+        let other_proxy = crate::keys::account_keypair(&[3; 32]).public_key();
         for d in [
             trade_key_bind_digest(
                 &crate::TEST_CHAIN,
@@ -821,7 +825,7 @@ mod tests {
     #[test]
     fn bind_signature_is_the_owners_and_covers_band_and_fee() {
         let owner_seed = [0x31; 32];
-        let proxy = crate::keys::pocket_keypair(&[0x32; 32]).public_key();
+        let proxy = crate::keys::account_keypair(&[0x32; 32]).public_key();
         let fee = Amount::from_bits(500);
         let salt = [4u8; 16];
         let (owner, owner_pk, tx_id, sig) =
@@ -861,7 +865,7 @@ mod tests {
             Err(TradeKeyBindError::BadSignature)
         );
         // The proxy cannot bind itself: its own signature over the same message is not the owner's.
-        let mut proxy_kp = crate::keys::pocket_keypair(&[0x32; 32]);
+        let mut proxy_kp = crate::keys::account_keypair(&[0x32; 32]);
         let forged = crate::keys::sign_self_contained(
             &mut proxy_kp,
             restricted_key_signing_digest(&crate::TEST_CHAIN, &tx_id, fee).as_bytes(),
@@ -885,7 +889,7 @@ mod tests {
             Err(TradeKeyBindError::BadSignature)
         );
         // A signature over the bare id, without the fee, is not accepted.
-        let mut owner_kp = crate::keys::pocket_keypair(&owner_seed);
+        let mut owner_kp = crate::keys::account_keypair(&owner_seed);
         let bare = crate::keys::sign_self_contained(&mut owner_kp, tx_id.as_bytes());
         assert_eq!(
             ok(&band(), fee, &tx_id, &bare),
@@ -1230,7 +1234,7 @@ mod tests {
             &salt,
         );
         assert_ne!(use_trade, rebound);
-        let proxy = crate::keys::pocket_keypair(&[2; 32]).public_key();
+        let proxy = crate::keys::account_keypair(&[2; 32]).public_key();
         let bind2 = trade_key_bind_digest(&crate::TEST_CHAIN, &owner, &proxy, &band(), &salt);
         assert_ne!(bind2, use_trade);
         let fee = Amount::from_bits(500);

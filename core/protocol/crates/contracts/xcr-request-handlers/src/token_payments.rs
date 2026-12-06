@@ -63,7 +63,7 @@ pub fn converting_payment(
         min_out_amount_or_units,
         fee,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -88,9 +88,9 @@ pub fn converting_payment(
         salt,
     );
     if expected != *tx_id
-        || !verify_lane_sig_in(state, payer_pubkey, payer, tx_id, sig65)
+        || !verify_lane_sig_in(state, payer_pubkey, payer, tx_id, signature_bytes)
         || *fee < ctx.min_fee
-        || !state.pockets.contains_key(recipient)
+        || !state.accounts.contains_key(recipient)
     {
         return reject(state, *tx_id, "invalid bridged payment");
     }
@@ -153,21 +153,18 @@ pub fn converting_payment(
         );
     }
 
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
-    let (order_updates, asset_updates, pocket_updates) = stage.into_deltas();
-    Change::receipt(
-        vec![WalRecord::UpsertOrderBook {
-            tx_id: *tx_id,
-            order_updates,
-            asset_updates,
-            pocket_updates,
-            fee_burned: fs.burned,
-        }],
-        Some(fs),
-        *tx_id,
-        settled_amt,
-        msg,
-    )
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
+    let ((order_updates, asset_updates, account_updates), archive_rec) =
+        stage.into_deltas_with_archive();
+    let mut records = vec![WalRecord::UpsertOrderBook {
+        tx_id: *tx_id,
+        order_updates,
+        asset_updates,
+        account_updates,
+        fee_burned: fs.burned,
+    }];
+    records.extend(archive_rec);
+    Change::receipt(records, Some(fs), *tx_id, settled_amt, msg)
 }
 
 /// `TokenFeeTransfer`: sends token units and pays the network minimum fee by selling some of
@@ -189,7 +186,7 @@ pub fn token_fee_transfer(
         units,
         fee_token_units,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -215,11 +212,11 @@ pub fn token_fee_transfer(
         return reject(state, *xfer_id, "asset units overflow");
     };
     if expected != *xfer_id
-        || !verify_lane_sig_in(state, sender_pubkey, sender, xfer_id, sig65)
+        || !verify_lane_sig_in(state, sender_pubkey, sender, xfer_id, signature_bytes)
         || *units == 0
         || *fee_token_units == 0
-        || !state.pockets.contains_key(sender)
-        || !state.pockets.contains_key(recipient)
+        || !state.accounts.contains_key(sender)
+        || !state.accounts.contains_key(recipient)
     {
         return reject(state, *xfer_id, "invalid fee-in-token transfer");
     }
@@ -246,16 +243,19 @@ pub fn token_fee_transfer(
     let surplus_xcr = Amount::from_bits(fee_xcr_bits - min_fee.bits());
     let _ = stage.credit_xcr(sender, surplus_xcr);
 
-    let fs = charge_split(ctx.supply_floor_bps, min_fee);
-    let (order_updates, asset_updates, pocket_updates) = stage.into_deltas();
+    let fs = charge_split(ctx.legacy_supply_floor_bps, min_fee);
+    let ((order_updates, asset_updates, account_updates), archive_rec) =
+        stage.into_deltas_with_archive();
+    let mut records = vec![WalRecord::UpsertOrderBook {
+        tx_id: *xfer_id,
+        order_updates,
+        asset_updates,
+        account_updates,
+        fee_burned: fs.burned,
+    }];
+    records.extend(archive_rec);
     Change::receipt(
-        vec![WalRecord::UpsertOrderBook {
-            tx_id: *xfer_id,
-            order_updates,
-            asset_updates,
-            pocket_updates,
-            fee_burned: fs.burned,
-        }],
+        records,
         Some(fs),
         *xfer_id,
         surplus_xcr,

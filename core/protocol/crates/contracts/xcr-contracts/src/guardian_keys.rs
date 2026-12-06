@@ -238,7 +238,7 @@ pub fn sign_guardian_registration(
     new_root: Hash32,
     active_from_unix: u64,
 ) -> SignedGuardianRegistration {
-    let mut kp = crate::keys::pocket_keypair(master_seed);
+    let mut kp = crate::keys::account_keypair(master_seed);
     let owner = kp.address();
     let tx_id = guardian_register_digest(chain, &owner, generation, &new_root, active_from_unix);
     let sig = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());

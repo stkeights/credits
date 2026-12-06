@@ -87,8 +87,8 @@ fn x25519_matches_rfc7748_section_6_1_vector() {
 
 #[test]
 fn asymmetric_wots_merkle_signature_and_tamper_rejection() {
-    // Fast 65-byte Schnorr Pocket signature:
-    let mut fast_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, [0x42; 32]);
+    // Fast 65-byte Schnorr Account signature:
+    let mut fast_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x42; 32]);
     let fast_pk = fast_kp.public_key();
     let msg = b"FastTransfer: 25.000000 XCR";
     let fast_sig = fast_kp.sign(msg);
@@ -310,30 +310,30 @@ fn a_view_key_finds_what_the_full_keys_find_and_claims_nothing() {
     let chain = crate::TEST_CHAIN;
     for i in 0..6u8 {
         let to = if i % 2 == 0 { &bob } else { &carol };
-        let (out, kdf, memo_key) =
+        let (out, stealth_tweak, memo_key) =
             derive_stealth_output_with_memo_key(&to.meta_address(), &[i; 32]).unwrap();
         let found = back.scan_and_open_with_memo_key(&out);
         assert_eq!(found, bob.scan_and_open_with_memo_key(&out));
         if i % 2 == 0 {
-            assert_eq!(found, Some((kdf, memo_key)));
+            assert_eq!(found, Some((stealth_tweak, memo_key)));
             // The witness it learns is not a claim: only the spend key signs one.
-            let pocket = Address([0x44; 32]);
-            let forged = carol.sign_claim(&chain, &out.one_time_address, &pocket);
+            let account = Address([0x44; 32]);
+            let forged = carol.sign_claim(&chain, &out.one_time_address, &account);
             assert!(!verify_stealth_claim(
                 &chain,
                 &out.one_time_address,
-                &pocket,
+                &account,
                 &view.spend_pub(),
-                &kdf,
+                &stealth_tweak,
                 &forged
             ));
-            let real = bob.sign_claim(&chain, &out.one_time_address, &pocket);
+            let real = bob.sign_claim(&chain, &out.one_time_address, &account);
             assert!(verify_stealth_claim(
                 &chain,
                 &out.one_time_address,
-                &pocket,
+                &account,
                 &view.spend_pub(),
-                &kdf,
+                &stealth_tweak,
                 &real
             ));
         } else {
@@ -347,11 +347,11 @@ fn stealth_address_roundtrip_and_unlinkability() {
     let bob = StealthKeypair::from_seed(&[0x11; 32]);
     let carol = StealthKeypair::from_seed(&[0x22; 32]);
 
-    let (out1, kdf1) = derive_stealth_output(&bob.meta_address(), &[0xaa; 32]).unwrap();
+    let (out1, stealth_tweak1) = derive_stealth_output(&bob.meta_address(), &[0xaa; 32]).unwrap();
     let (out2, _) = derive_stealth_output(&bob.meta_address(), &[0xbb; 32]).unwrap();
     assert_ne!(out1.one_time_address, out2.one_time_address);
     assert_eq!(out1.kem_ciphertext.len(), STEALTH_KEM_CT_BYTES);
-    assert_eq!(bob.scan_and_open(&out1), Some(kdf1));
+    assert_eq!(bob.scan_and_open(&out1), Some(stealth_tweak1));
     assert!(bob.scan_output(&out2).is_some());
     assert!(carol.scan_output(&out1).is_none());
 }
@@ -397,7 +397,7 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
     bad[32..34].copy_from_slice(&[0xff, 0xff]);
     assert!(StealthMetaAddress::from_bytes(&bad).is_none());
 
-    let (out, kdf) = derive_stealth_output(&meta, &[0x01; 32]).unwrap();
+    let (out, stealth_tweak) = derive_stealth_output(&meta, &[0x01; 32]).unwrap();
     // Tampering with either half of the key exchange breaks the match: a quantum attacker who
     // recovers the X25519 secret still lacks the ML-KEM secret, and vice versa.
     let mut kem_tampered = out.clone();
@@ -408,44 +408,44 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
     assert!(bob.scan_and_open(&dh_tampered).is_none());
 
     // Claims need the hybrid spend key.
-    let pocket = Address([0x77; 32]);
-    let sig = bob.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &pocket);
+    let account = Address([0x77; 32]);
+    let sig = bob.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &account);
     assert_eq!(sig.len(), HYBRID_SIGNATURE_WITH_KEY_BYTES);
     assert!(verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
-        &pocket,
+        &account,
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &sig
     ));
-    // ...for this pocket and output only.
+    // ...for this account and output only.
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
         &Address([0x78; 32]),
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &sig
     ));
-    let (other, other_kdf) = derive_stealth_output(&meta, &[0x02; 32]).unwrap();
+    let (other, other_stealth_tweak) = derive_stealth_output(&meta, &[0x02; 32]).unwrap();
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &other.one_time_address,
-        &pocket,
+        &account,
         &meta.spend_pub,
-        &other_kdf,
+        &other_stealth_tweak,
         &sig
     ));
-    // The sender knows kdf but not the spend key: another key's signature fails.
+    // The sender knows stealth_tweak but not the spend key: another key's signature fails.
     let mallory = StealthKeypair::from_seed(&[0x32; 32]);
-    let forged = mallory.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &pocket);
+    let forged = mallory.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &account);
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
-        &pocket,
+        &account,
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &forged
     ));
     // A corrupted ML-DSA half alone is enough to reject (byte 100 is inside the ML-DSA-65
@@ -455,9 +455,9 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
-        &pocket,
+        &account,
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &half
     ));
     // ...and so is a corrupted Schnorr half with the ML-DSA half intact.
@@ -466,9 +466,9 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
-        &pocket,
+        &account,
         &meta.spend_pub,
-        &kdf,
+        &stealth_tweak,
         &half
     ));
 }

@@ -43,8 +43,8 @@ use xcr_codec::struct_codec;
 use xcr_contracts::key_rotation::KeyRecord;
 use xcr_contracts::wire::{Addr, Amt, Epoch, ExactBytes, Flag, Hash, Opt, Pubkey, Sig, U32};
 use xcr_crypto::{
-    FORS_SIGNATURE_BYTES, ForsStatelessPublicKey, ForsStatelessSignature, KeyRotationCert,
-    PublicKey, RotationAuth, Signature,
+    FORS_SIGNATURE_BYTES, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, PublicKey,
+    RotationAuth, Signature,
 };
 use xcr_types::{Address, Amount, EpochId, Hash32};
 
@@ -91,8 +91,8 @@ impl KeyRotationWire {
         let auth = match (&self.outgoing_sig, &self.escape) {
             (Some(sig), None) => RotationAuth::OutgoingSpendKey(Signature::from_bytes(sig)?),
             (None, Some((root, sig))) => RotationAuth::PostLatticeEscape {
-                escape_pubkey: ForsStatelessPublicKey { root: *root },
-                escape_sig: ForsStatelessSignature::from_bytes(sig)?,
+                escape_pubkey: ForsFewTimePublicKey { root: *root },
+                escape_sig: ForsFewTimeSignature::from_bytes(sig)?,
             },
             _ => return None,
         };

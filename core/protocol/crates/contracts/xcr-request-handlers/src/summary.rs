@@ -66,7 +66,7 @@ pub fn supply_and_contracts(state: &LedgerState) -> Outcome {
         })
         .collect();
     Outcome::Answer(NodeRpcResponse::SupplyAndContractsSummary {
-        pockets_total: audit.pockets_total,
+        accounts_total: audit.accounts_total,
         stealth_utxos_total: audit.stealth_utxos_total,
         locked_contracts_total: audit.locked_contracts_total,
         circulating_supply: audit.circulating_supply,

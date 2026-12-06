@@ -68,7 +68,10 @@ use xcr_types::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredOrder;
-use crate::state_leaves::{asset_bal_leaf_hash, null_leaf_hash, order_leaf_hash, pocket_leaf_hash};
+use crate::state_leaves::{
+    account_leaf_hash, asset_bal_leaf_hash, max_order_seq_leaf_hash, null_leaf_hash,
+    order_leaf_hash,
+};
 use crate::wal_record::WalRecord;
 
 impl LedgerState {
@@ -80,7 +83,7 @@ impl LedgerState {
 
     pub fn apply_in_memory(&mut self, record: WalRecord, update_acc: bool) {
         self.mark_state_dirty();
-        let debits = crate::pocket_spending::contract_debits(&self.pockets, &record);
+        let debits = crate::account_spending::contract_debits(&self.accounts, &record);
         self.apply_record_in_memory(record, update_acc);
         if !debits.is_empty() {
             self.charge_contract_debits(debits, update_acc);
@@ -101,11 +104,11 @@ impl LedgerState {
             } => {
                 self.apply_restore_release_handover(summary, day_compute, update_acc);
             }
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address,
                 public_key,
                 state,
-            } => self.apply_upsert_pocket(address, public_key, state, update_acc),
+            } => self.apply_upsert_account(address, public_key, state, update_acc),
             WalRecord::PublishKeyBundle { address, bundle } => {
                 self.apply_publish_key_bundle(address, bundle);
             }
@@ -142,7 +145,21 @@ impl LedgerState {
                 worker_fees: _,
                 burned_fees,
                 payouts,
-            } => self.apply_record_epoch_settlement(epoch, minted_emission, burned_fees, payouts),
+            } => self.apply_record_epoch_settlement(
+                epoch,
+                minted_emission,
+                burned_fees,
+                payouts,
+                update_acc,
+            ),
+            WalRecord::SetTrailingFeeEms {
+                trailing_fee_ems_bits,
+                unreplenished_archived_bits,
+            } => self.apply_set_fee_year(
+                trailing_fee_ems_bits,
+                unreplenished_archived_bits,
+                update_acc,
+            ),
             WalRecord::UpsertVault {
                 owner,
                 timelock_ms,
@@ -161,13 +178,13 @@ impl LedgerState {
                 tx_id,
                 owner,
                 vault,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_vault_state(
                 tx_id,
                 owner,
                 vault,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -178,55 +195,55 @@ impl LedgerState {
             WalRecord::ClaimStealthUtxo {
                 tx_id,
                 one_time_address,
-                claimant_pocket,
-                new_pocket_balance,
+                claimant_account,
+                new_account_balance,
                 fee_burned,
                 claim_nullifier,
             } => self.apply_claim_stealth_utxo(
                 tx_id,
                 one_time_address,
-                claimant_pocket,
-                new_pocket_balance,
+                claimant_account,
+                new_account_balance,
                 fee_burned,
                 claim_nullifier,
                 update_acc,
             ),
             WalRecord::UpsertHtlc {
                 htlc,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-            } => self.apply_upsert_htlc(htlc, pocket_updates, fee_burned, update_acc),
+            } => self.apply_upsert_htlc(htlc, account_updates, fee_burned, update_acc),
             WalRecord::UpsertPayChan {
                 channel,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-            } => self.apply_upsert_pay_chan(channel, pocket_updates, fee_burned, update_acc),
+            } => self.apply_upsert_pay_chan(channel, account_updates, fee_burned, update_acc),
             WalRecord::SettleCheck {
                 check_id,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-                auto_onboard_pocket,
+                auto_onboard_account,
             } => self.apply_settle_check(
                 check_id,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-                auto_onboard_pocket,
+                auto_onboard_account,
                 update_acc,
             ),
             WalRecord::UpsertScriptVault {
                 vault,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-            } => self.apply_upsert_script_vault(vault, pocket_updates, fee_burned, update_acc),
+            } => self.apply_upsert_script_vault(vault, account_updates, fee_burned, update_acc),
             WalRecord::UpsertSessionState {
                 tx_id,
                 state,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_session_state(
                 tx_id,
                 state,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -234,25 +251,25 @@ impl LedgerState {
                 tx_id,
                 asset,
                 balance_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_token(
                 tx_id,
                 asset,
                 balance_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
             WalRecord::UpsertGroupPledge {
                 tx_id,
                 group_pledge,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_group_pledge(
                 tx_id,
                 group_pledge,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -260,41 +277,41 @@ impl LedgerState {
                 tx_id,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_order_book(
                 tx_id,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
             WalRecord::UpsertHandle {
                 tx_id,
                 handle,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-            } => self.apply_upsert_handle(tx_id, handle, pocket_updates, fee_burned, update_acc),
+            } => self.apply_upsert_handle(tx_id, handle, account_updates, fee_burned, update_acc),
             WalRecord::ReleaseHandle {
                 tx_id,
                 name,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-            } => self.apply_release_handle(tx_id, name, pocket_updates, fee_burned, update_acc),
+            } => self.apply_release_handle(tx_id, name, account_updates, fee_burned, update_acc),
             WalRecord::UpsertLaneOrBundle {
                 tx_id,
                 lane_update,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_lane_or_bundle(
                 tx_id,
                 lane_update,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -302,12 +319,12 @@ impl LedgerState {
                 tx_id,
                 deed,
                 endorsement,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => {
                 self.apply_deed(deed, update_acc);
                 self.apply_endorsement(endorsement, update_acc);
-                self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+                self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
             }
@@ -316,56 +333,56 @@ impl LedgerState {
                 poll,
                 delegate_update,
                 shield,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => {
                 self.apply_poll_and_delegate(poll, delegate_update, update_acc);
                 self.apply_shield(shield, update_acc);
-                self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+                self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
             }
             WalRecord::UpsertOfflineAllowance {
                 tx_id,
                 allowance,
-                auto_onboard_pocket,
-                pocket_updates,
+                auto_onboard_account,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_offline_allowance(
                 tx_id,
                 allowance,
-                auto_onboard_pocket,
-                pocket_updates,
+                auto_onboard_account,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
             WalRecord::UpsertCancellableSend {
                 tx_id,
                 send,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_cancellable_send(
                 tx_id,
                 send,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
             WalRecord::UpsertCopilot {
                 tx_id,
                 copilot,
-                pocket_updates,
+                account_updates,
                 fee_burned,
-            } => self.apply_upsert_copilot(tx_id, copilot, pocket_updates, fee_burned, update_acc),
+            } => self.apply_upsert_copilot(tx_id, copilot, account_updates, fee_burned, update_acc),
             WalRecord::UpsertMilestonePledge {
                 tx_id,
                 pledge,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_milestone_pledge(
                 tx_id,
                 pledge,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -380,13 +397,13 @@ impl LedgerState {
                 address,
                 record,
                 fee_burned,
-                pocket_updates,
+                account_updates,
             } => self.apply_set_key_record(
                 tx_id,
                 address,
                 record,
                 fee_burned,
-                pocket_updates,
+                account_updates,
                 update_acc,
             ),
             WalRecord::Archive(rec) => self.apply_archive_mem(rec, update_acc),
@@ -413,7 +430,7 @@ impl LedgerState {
                 roots,
                 frontier,
                 new_pool_balance,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_pq_pool(
                 tx_id,
@@ -422,7 +439,7 @@ impl LedgerState {
                 roots,
                 frontier,
                 new_pool_balance,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -432,7 +449,7 @@ impl LedgerState {
                 lp_updates,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_liquidity_pool(
                 tx_id,
@@ -440,7 +457,7 @@ impl LedgerState {
                 lp_updates,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -448,31 +465,35 @@ impl LedgerState {
                 tx_id,
                 oracle_report,
                 free_slot,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => {
                 self.apply_oracle_report(oracle_report, update_acc);
-                self.apply_free_slot(free_slot);
-                self.apply_pocket_and_burn_updates(pocket_updates, fee_burned, update_acc);
+                self.apply_free_slot(free_slot, update_acc);
+                self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
             }
-            WalRecord::UpsertHeldGiftOrBurn {
+            WalRecord::UpsertHeldFundsOrBurn {
                 tx_id,
                 held_payment,
                 drop_entry,
-                auto_onboard_pocket,
+                auto_onboard_account,
                 asset_supply_update,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 total_burned_delta,
             } => {
-                self.apply_auto_onboard_pocket(auto_onboard_pocket, update_acc);
+                self.apply_auto_onboard_account(auto_onboard_account, update_acc);
                 self.apply_held_payment(held_payment, update_acc);
                 self.apply_drop(drop_entry, update_acc);
                 self.apply_asset_supply_update(asset_supply_update, update_acc);
                 self.apply_dex_and_asset_updates(Vec::new(), asset_updates, update_acc);
-                self.apply_pocket_and_burn_updates(pocket_updates, total_burned_delta, update_acc);
+                self.apply_account_and_burn_updates(
+                    account_updates,
+                    total_burned_delta,
+                    update_acc,
+                );
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
             }
@@ -481,14 +502,14 @@ impl LedgerState {
                 key,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_trade_key(
                 tx_id,
                 key,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -498,7 +519,7 @@ impl LedgerState {
                 poll,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
             } => self.apply_upsert_restricted_key(
                 tx_id,
@@ -506,7 +527,7 @@ impl LedgerState {
                 poll,
                 order_updates,
                 asset_updates,
-                pocket_updates,
+                account_updates,
                 fee_burned,
                 update_acc,
             ),
@@ -519,9 +540,21 @@ impl LedgerState {
         asset_updates: Vec<(Address, Hash32, u64)>,
         update_acc: bool,
     ) {
+        let prev_max_seq = self.max_order_seq;
         for ord in order_updates {
             let oid = ord.order_id;
             let ord_seq = ord.seq_priority;
+            // Closed zero-id sentinel carries `max_order_seq` across snapshots without polluting `book_orders`.
+            if oid == Hash32::ZERO
+                && ord.closed
+                && ord.remaining_units == 0
+                && ord.escrowed_xcr.is_zero()
+            {
+                if ord_seq > self.max_order_seq {
+                    self.max_order_seq = ord_seq;
+                }
+                continue;
+            }
             let new_active = !ord.closed && ord.remaining_units > 0;
             let new_locked = if !ord.closed {
                 ord.escrowed_xcr.bits() as u128
@@ -538,16 +571,6 @@ impl LedgerState {
                 self.locked_contracts_total_bits - old_locked + new_locked;
             if ord_seq > self.max_order_seq {
                 self.max_order_seq = ord_seq;
-            } else if old
-                .as_ref()
-                .is_some_and(|o| o.seq_priority == self.max_order_seq && ord_seq < o.seq_priority)
-            {
-                self.max_order_seq = self
-                    .book_orders
-                    .values()
-                    .map(|o| o.seq_priority)
-                    .max()
-                    .unwrap_or(0);
             }
             if update_acc {
                 let old_h = old
@@ -556,6 +579,12 @@ impl LedgerState {
                     .map(order_leaf_hash);
                 self.state_tree.replace(old_h.as_ref(), new_h);
             }
+        }
+        if update_acc && self.max_order_seq != prev_max_seq {
+            let old_seq_h = (prev_max_seq > 0).then(|| max_order_seq_leaf_hash(prev_max_seq));
+            let new_seq_h =
+                (self.max_order_seq > 0).then(|| max_order_seq_leaf_hash(self.max_order_seq));
+            self.state_tree.replace(old_seq_h.as_ref(), new_seq_h);
         }
         for (owner, aid, new_units) in asset_updates {
             let old_units = self.asset_balances.insert((owner, aid), new_units);
@@ -569,21 +598,55 @@ impl LedgerState {
         }
     }
 
-    pub fn apply_pocket_and_burn_updates(
+    /// Snapshot record preserving `max_order_seq` when no open order carries the high-water mark (`STATE-04`).
+    pub fn order_seq_snapshot_record(&self, anchor_tx: Hash32) -> Option<WalRecord> {
+        if self.max_order_seq == 0 {
+            return None;
+        }
+        let open_max = self
+            .book_orders
+            .values()
+            .filter(|o| !o.closed && o.remaining_units > 0)
+            .map(|o| o.seq_priority)
+            .max()
+            .unwrap_or(0);
+        if open_max >= self.max_order_seq {
+            return None;
+        }
+        Some(WalRecord::UpsertOrderBook {
+            tx_id: anchor_tx,
+            order_updates: vec![StoredOrder {
+                order_id: Hash32::ZERO,
+                seq_priority: self.max_order_seq,
+                maker: Address::from_bytes([0u8; 32]),
+                asset_id: Hash32::ZERO,
+                is_sell_asset: true,
+                remaining_units: 0,
+                price_bits_per_unit: 0,
+                escrowed_xcr: Amount::ZERO,
+                closed: true,
+            }],
+            asset_updates: Vec::new(),
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        })
+    }
+
+    pub fn apply_account_and_burn_updates(
         &mut self,
-        pocket_updates: Vec<(Address, Amount)>,
+        account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
     ) {
-        for (addr, new_bal) in pocket_updates {
-            if let Some(sp) = self.pockets.get_mut(&addr) {
+        for (addr, new_bal) in account_updates {
+            if let Some(sp) = self.accounts.get_mut(&addr) {
                 let old_bal = sp.state.balance;
-                let old_p = pocket_leaf_hash(&addr, &sp.state);
+                let old_p = account_leaf_hash(&addr, &sp.state);
                 sp.state.balance = new_bal;
-                self.pockets_total_bits =
-                    self.pockets_total_bits - (old_bal.bits() as u128) + (new_bal.bits() as u128);
+                self.accounts_total_bits =
+                    self.accounts_total_bits - (old_bal.bits() as u128) + (new_bal.bits() as u128);
                 if update_acc {
-                    let new_p = pocket_leaf_hash(&addr, &sp.state);
+                    let new_p = account_leaf_hash(&addr, &sp.state);
                     self.state_tree.replace(Some(&old_p), Some(new_p));
                 }
             }
@@ -597,3 +660,22 @@ impl LedgerState {
         }
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+impl LedgerState {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `apply_account_and_burn_updates` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn apply_pocket_and_burn_updates(
+        &mut self,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+        update_acc: bool,
+    ) {
+        Self::apply_account_and_burn_updates(self, account_updates, fee_burned, update_acc)
+    }
+}
+// xcr-rename: keep-end

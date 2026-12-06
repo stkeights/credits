@@ -41,9 +41,11 @@ use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, StoredHtlc, WalRecord};
 use xcr_types::{Amount, ChainDomain};
 
+pub use xcr_state::htlc_opened_marker;
+
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
 
-/// `LockHtlc`: locks `amount` from the sender's Pocket until the preimage of `hashlock` is
+/// `LockHtlc`: locks `amount` from the sender's Account until the preimage of `hashlock` is
 /// revealed or `expiry_unix` passes.
 pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::LockHtlc {
@@ -56,7 +58,7 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         hashlock,
         expiry_unix,
         salt,
-        sig65,
+        signature_bytes,
     } = req
     else {
         unreachable!("dispatched by request type")
@@ -69,6 +71,14 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             "HTLC already locked (idempotent)",
         );
     }
+    let marker = htlc_opened_marker(escrow_id.as_bytes());
+    if state.spent_nullifiers.contains(&marker) {
+        return reject(
+            state,
+            *escrow_id,
+            "HTLC escrow_id was already opened and closed",
+        );
+    }
     let expected_id = htlc_lock_signing_digest(
         chain,
         sender,
@@ -79,7 +89,7 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         *expiry_unix,
         salt,
     );
-    let sig_ok = Signature::from_bytes(sig65)
+    let sig_ok = Signature::from_bytes(signature_bytes)
         .is_some_and(|s| sender_pubkey.verify(expected_id.as_bytes(), &s));
     if !may_act(state, sender, sender_pubkey) || expected_id != *escrow_id || !sig_ok {
         return reject(state, *escrow_id, "invalid HTLC lock signature or digest");
@@ -91,7 +101,7 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             "invalid HTLC amount, fee, or past expiry",
         );
     }
-    if !state.pockets.contains_key(recipient) {
+    if !state.accounts.contains_key(recipient) {
         return reject(
             state,
             *escrow_id,
@@ -101,13 +111,13 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let Some(total_debit) = amount.checked_add(*fee) else {
         return reject(state, *escrow_id, "HTLC amount overflow");
     };
-    let Some(sender_sp) = state.pockets.get(sender) else {
+    let Some(sender_sp) = state.accounts.get(sender) else {
         return reject(state, *escrow_id, "sender Pocket not found");
     };
     let Some(new_sender_bal) = sender_sp.state.balance.checked_sub(total_debit) else {
         return reject(state, *escrow_id, "insufficient Pocket balance for HTLC");
     };
-    let fs = charge_split(ctx.supply_floor_bps, *fee);
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let htlc = StoredHtlc {
         escrow_id: *escrow_id,
         sender: *sender,
@@ -121,7 +131,7 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     Change::receipt(
         vec![WalRecord::UpsertHtlc {
             htlc,
-            pocket_updates: vec![(*sender, new_sender_bal)],
+            account_updates: vec![(*sender, new_sender_bal)],
             fee_burned: fs.burned,
         }],
         Some(fs),
@@ -160,7 +170,7 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
             "HTLC not open or SHA-256 preimage mismatch",
         );
     }
-    let Some(rcv_sp) = state.pockets.get(&existing.recipient) else {
+    let Some(rcv_sp) = state.accounts.get(&existing.recipient) else {
         return reject(state, *escrow_id, "recipient Pocket missing");
     };
     let new_rcv_bal = rcv_sp.state.balance.saturating_add(existing.amount);
@@ -170,7 +180,7 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     Change::receipt(
         vec![WalRecord::UpsertHtlc {
             htlc: updated,
-            pocket_updates: vec![(existing.recipient, new_rcv_bal)],
+            account_updates: vec![(existing.recipient, new_rcv_bal)],
             fee_burned: Amount::ZERO,
         }],
         None,
@@ -198,7 +208,7 @@ pub fn refund(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
             "HTLC not open or timelock has not expired yet",
         );
     }
-    let Some(snd_sp) = state.pockets.get(&existing.sender) else {
+    let Some(snd_sp) = state.accounts.get(&existing.sender) else {
         return reject(state, *escrow_id, "sender Pocket missing");
     };
     let new_snd_bal = snd_sp.state.balance.saturating_add(existing.amount);
@@ -207,7 +217,7 @@ pub fn refund(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     Change::receipt(
         vec![WalRecord::UpsertHtlc {
             htlc: updated,
-            pocket_updates: vec![(existing.sender, new_snd_bal)],
+            account_updates: vec![(existing.sender, new_snd_bal)],
             fee_burned: Amount::ZERO,
         }],
         None,
@@ -238,4 +248,103 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
         _ => state.htlcs.values().rev().take(32).map(row).collect(),
     };
     Outcome::Answer(NodeRpcResponse::HtlcList { escrows })
+}
+
+#[cfg(test)]
+mod state_02_tests {
+    use super::*;
+    use xcr_consensus::{NetworkProfile, RuleSchedule};
+    use xcr_contracts::htlc_offers::sign_htlc_lock;
+    use xcr_contracts::keys::account_keypair;
+    use xcr_types::{AccountState, EpochId, Hash32};
+
+    #[test]
+    fn closed_and_pruned_htlc_cannot_be_replayed_state_02() {
+        let chain = NetworkProfile::TestnetBeta.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
+        let rules = schedule.rules_at(EpochId(0));
+        let ctx = Ctx::new(rules, 1_900_000_000);
+        let alice = account_keypair(&[0x11; 32]);
+        let bob = account_keypair(&[0x22; 32]);
+        let mut state = LedgerState::new();
+        for kp in [&alice, &bob] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(
+                        Amount::from_credits(100).unwrap(),
+                        Amount::from_credits(100).unwrap(),
+                    ),
+                },
+                true,
+            );
+        }
+
+        let preimage = [0x55; 32];
+        let hashlock = Hash32(xcr_crypto::sha256(&preimage));
+        let amount = Amount::from_credits(10).unwrap();
+        let fee = ctx.min_fee;
+        let expiry = ctx.now_unix + 600;
+        let salt = [0x99; 16];
+        let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
+            &chain,
+            &[0x11; 32],
+            &bob.address(),
+            amount,
+            fee,
+            &hashlock,
+            expiry,
+            salt,
+        );
+        let lock_req = NodeRpcRequest::LockHtlc {
+            escrow_id,
+            sender,
+            sender_pubkey,
+            recipient: bob.address(),
+            amount,
+            fee,
+            hashlock,
+            expiry_unix: expiry,
+            salt,
+            signature_bytes,
+        };
+
+        let Outcome::Write(c1) = lock(&chain, &lock_req, &state, &ctx) else {
+            panic!("initial HTLC lock must succeed");
+        };
+        for rec in c1.records {
+            state.apply_in_memory(rec, true);
+        }
+        assert!(
+            state
+                .spent_nullifiers
+                .contains(&htlc_opened_marker(escrow_id.as_bytes()))
+        );
+
+        // Claim the HTLC and simulate checkpoint pruning of closed HTLC entries.
+        let claim_req = NodeRpcRequest::ClaimHtlc {
+            escrow_id,
+            preimage,
+        };
+        let Outcome::Write(c2) = claim(&claim_req, &state, &ctx) else {
+            panic!("HTLC claim must succeed");
+        };
+        for rec in c2.records {
+            state.apply_in_memory(rec, true);
+        }
+        state.htlcs.retain(|_, h| h.status == 0);
+        assert!(!state.htlcs.contains_key(&escrow_id));
+
+        // Replaying the original LockHtlc after pruning MUST be rejected!
+        match lock(&chain, &lock_req, &state, &ctx) {
+            Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
+                assert!(
+                    !accepted,
+                    "replayed LockHtlc after close+prune must be rejected"
+                );
+            }
+            other => panic!("expected rejected ContractReceipt, got {other:?}"),
+        }
+    }
 }

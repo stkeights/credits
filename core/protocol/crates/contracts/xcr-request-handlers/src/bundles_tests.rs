@@ -37,32 +37,32 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::bundles::{BundleOp, sign_bundle};
-use xcr_contracts::keys::pocket_keypair;
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{Amount, EpochId, PocketState};
+use xcr_types::{AccountState, Amount, EpochId};
 
 use crate::{Ctx, Outcome};
 
 const NOW: u64 = 1_800_000_000;
 
-fn ctx(supply_floor_bps: u16) -> Ctx {
+fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
-        supply_floor_bps,
+        legacy_supply_floor_bps,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
     for seed in seeds {
-        let kp = pocket_keypair(seed);
+        let kp = account_keypair(seed);
         state.apply_in_memory(
-            WalRecord::UpsertPocket {
+            WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: PocketState::new(
+                state: AccountState::new(
                     Amount::from_credits(50).unwrap(),
                     Amount::from_credits(50).unwrap(),
                 ),
@@ -79,19 +79,19 @@ fn with_pockets(seeds: &[[u8; 32]]) -> LedgerState {
 fn bundle_applies_all_ops_or_none() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let state = with_pockets(&[[1; 32], [2; 32], [3; 32]]);
+    let state = with_accounts(&[[1; 32], [2; 32], [3; 32]]);
     let ops = [
         BundleOp::TransferXcr {
-            to: pocket_keypair(&[2; 32]).address(),
+            to: account_keypair(&[2; 32]).address(),
             amount: Amount::from_credits(2).unwrap(),
         },
         BundleOp::TransferXcr {
-            to: pocket_keypair(&[3; 32]).address(),
+            to: account_keypair(&[3; 32]).address(),
             amount: Amount::from_credits(4).unwrap(),
         },
     ];
     let request = |max_xcr_debit: Amount| {
-        let (sender, sender_pubkey, ops_bytes, batch_id, sig65) =
+        let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
             sign_bundle(&chain, &[1; 32], &ops, max_xcr_debit, ctx.min_fee, [5; 16]).unwrap();
         NodeRpcRequest::ExecuteBundle {
             batch_id,
@@ -101,7 +101,7 @@ fn bundle_applies_all_ops_or_none() {
             max_xcr_debit,
             fee: ctx.min_fee,
             salt: [5; 16],
-            sig65,
+            signature_bytes,
         }
     };
     let net = Amount::from_credits(6)

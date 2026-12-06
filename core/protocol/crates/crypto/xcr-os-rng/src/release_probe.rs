@@ -21,6 +21,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     ])
 }
 
+#[allow(unsafe_code)]
 fn wipes() -> Result<(), String> {
     let mut empty = [0u8; 0];
     wipe_bytes(&mut empty);
