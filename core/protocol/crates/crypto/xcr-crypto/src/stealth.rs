@@ -34,12 +34,13 @@
 
 //! Stealth addresses: unlinkable one-time receiving addresses with 1-byte view tags.
 
-use crate::account_keys::{Keypair, PublicKey, Signature, SignatureScheme};
-use crate::ct::{ct_eq_slice, zeroize_bytes};
+use crate::constant_time::ct_eq_slice;
 use crate::hybrid::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 use crate::ml_kem::{ML_KEM_768, PreparedMlKemDecapsKey};
 use crate::sha256::{chain_domain_hash, domain_hash};
+use crate::signing_keys::{Keypair, PublicKey, Signature, SignatureScheme};
 use crate::x25519::{x25519, x25519_basepoint};
+use crate::zeroize::zeroize_bytes;
 use xcr_types::{Address, ChainDomain, Hash32};
 
 /// Public stealth address shareable on invoices, profiles and QR codes (`address/private:…`).

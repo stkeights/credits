@@ -5,14 +5,10 @@
 
 use xcr_types::{Address, ChainDomain, EpochId, Hash32};
 
-use crate::account_keys::{EphemeralLeafStore, OneTimeLeafStore, OneTimeSignError};
-use crate::hash_sig::{
-    FORS_TREES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert,
-    RotationAuth,
-};
 use crate::hybrid::HYBRID_ML_DSA_SIG_BYTES;
 use crate::ml_dsa::MlDsaError;
 use crate::ml_kem::MlKemError;
+use crate::wots_merkle::{EphemeralLeafStore, OneTimeLeafStore, OneTimeSignError};
 use crate::{
     Argon2Error, Argon2Params, Argon2Variant, Blake2b, EdwardsPoint, HYBRID_KEY_BUNDLE_BYTES,
     HYBRID_SIGNATURE_WITH_KEY_BYTES, HandshakeAuth, HandshakeAuthError, HandshakeInit,
@@ -27,6 +23,10 @@ use crate::{
     parse_payable_address, parse_stealth_short_code, schnorr_sign, schnorr_sign_hedged,
     schnorr_verify, sha3_224, sha3_256, sha3_384, sha3_512, sha256, sha256_compress_words,
     shake128, shake256, x25519, x25519_basepoint, zeroize_bytes, zeroize_slice,
+};
+use crate::{
+    FORS_TREES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert,
+    RotationAuth,
 };
 
 /// The crate's pre-sign report. `Err` names the decision that came out the wrong way.
@@ -529,7 +529,7 @@ fn aead_line() -> Result<String, String> {
         return Err("crypto.aead an empty session packet did not open".into());
     }
     let mut ahead = vec![0u8; 24];
-    let far = (crate::aead::REKEY_INTERVAL * 5).to_le_bytes();
+    let far = (crate::session_cipher::REKEY_INTERVAL * 5).to_le_bytes();
     ahead[..8].copy_from_slice(&far);
     if recv.open(&ahead).is_some() {
         return Err("crypto.aead a nonce five rekey epochs ahead was accepted".into());

@@ -48,7 +48,7 @@
 
 use xcr_types::{Address, decode_hex_array, decode_hex_vec, hex_encode_into};
 
-use crate::ct::ct_eq_slice;
+use crate::constant_time::ct_eq_slice;
 use crate::domain_hash;
 
 /// Word for a public payable Account address.

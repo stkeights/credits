@@ -51,8 +51,9 @@ use std::sync::OnceLock;
 
 use xcr_types::Hash32;
 
-use crate::edwards::{EdwardsPoint, Scalar, schnorr_verify};
+use crate::edwards25519::{EdwardsPoint, Scalar};
 use crate::ml_dsa::{ML_DSA_65, MlDsaSecretKey, PreparedMlDsaPublicKey};
+use crate::schnorr25519::schnorr_verify;
 use crate::{SignatureScheme, domain_hash, os_random_32};
 
 /// Schnorr (edwards25519) public key length inside a [`HybridKeyBundle`].
@@ -227,7 +228,7 @@ impl HybridSecret {
     pub(crate) fn sign(&self, message: &[u8]) -> ([u8; 64], Box<[u8]>) {
         let bound = bound_message(&self.commitment, message);
         let mut aux_schnorr = os_random_32();
-        let sig64 = crate::edwards::schnorr_sign_hedged(
+        let sig64 = crate::schnorr25519::schnorr_sign_hedged(
             &self.schnorr_secret,
             &self.bundle.schnorr_pk,
             &bound,

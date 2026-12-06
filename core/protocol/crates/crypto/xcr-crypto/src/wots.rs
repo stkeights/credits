@@ -34,10 +34,10 @@
 
 //! WOTS+ one-time signature chains (w = 16) used under the account Merkle tree.
 
-use crate::account_keys::WOTS_CHAINS;
 use crate::sha256::{
     SHA256_IV, compress_state, domain_hash, sha256_compress_words, state_to_bytes,
 };
+use crate::wots_merkle::WOTS_CHAINS;
 use xcr_types::Hash32;
 
 // `V2` tags: the height-10 tree derives fresh one-time secrets, so no one-time key from the

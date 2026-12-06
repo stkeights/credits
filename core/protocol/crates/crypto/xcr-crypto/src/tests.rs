@@ -34,10 +34,6 @@
 
 //! Tests that span the crate's modules.
 
-use crate::account_keys::{
-    EphemeralLeafStore, Keypair, OneTimeLeafStore, OneTimeSignError, Signature, SignatureScheme,
-    WOTS_MAX_SIGNATURES, WOTS_SIGNATURE_BYTES,
-};
 use crate::hybrid::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 use crate::sha256::{Sha256, chain_domain_hash, domain_hash, sha256};
 use crate::stealth::{
@@ -48,6 +44,10 @@ use crate::stealth::{
 };
 use crate::wots::wots_chain_advance;
 use crate::x25519::{x25519, x25519_basepoint};
+use crate::{
+    EphemeralLeafStore, Keypair, OneTimeLeafStore, OneTimeSignError, Signature, SignatureScheme,
+    WOTS_MAX_SIGNATURES, WOTS_SIGNATURE_BYTES,
+};
 use xcr_types::{Address, Hash32};
 
 #[test]

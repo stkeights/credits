@@ -88,25 +88,52 @@ pub const FEE_ENDURANCE_SHARE_BPS: u64 = 1_500;
 /// Exponential per-epoch drip divisor for `SecurityEndurancePool` (`525,600` 1-min epochs = 1 year).
 pub const ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS: u64 = 525_600;
 
-mod accounts;
+pub mod account_state;
 mod amount;
 mod chain_domain;
-mod commitment;
+pub mod credchip_status;
 mod fees;
 mod hex;
 mod ids;
-mod legacy_policy;
+pub mod inheritance;
+pub mod state_commitment;
 mod transactions;
+pub mod vault_state;
 
-pub use accounts::*;
+pub use account_state::*;
 pub use amount::*;
 pub use chain_domain::*;
-pub use commitment::*;
+pub use credchip_status::*;
 pub use fees::*;
 pub use hex::*;
 pub use ids::*;
-pub use legacy_policy::*;
+pub use inheritance::*;
+pub use state_commitment::*;
 pub use transactions::*;
+pub use vault_state::*;
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "split into `account_state` and `vault_state`")]
+pub mod accounts {
+    pub use super::account_state::*;
+    pub use super::vault_state::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `state_commitment` and `credchip_status`"
+)]
+pub mod commitment {
+    pub use super::credchip_status::*;
+    pub use super::state_commitment::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
+pub mod legacy_policy {
+    pub use super::inheritance::*;
+}
 
 #[cfg(test)]
 mod tests;
