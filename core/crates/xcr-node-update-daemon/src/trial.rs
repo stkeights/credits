@@ -34,6 +34,7 @@ pub fn isolate(command: &mut Command) {
 }
 
 /// `true` when `text`, as `netstat -ano` prints it, lists a TCP or UDP row owned by `pid`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) fn netstat_lists_pid(text: &str, pid: u32) -> bool {
     let want = pid.to_string();
     text.lines().any(|line| {
