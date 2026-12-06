@@ -23,6 +23,7 @@ use crate::files::write_wallet;
 /// The launch key already pinned. A keyholder's command refuses this value.
 const LAUNCH_KEY: &str = "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9";
 
+#[allow(clippy::enum_variant_names)]
 enum Command {
     LaunchKey,
     EnrollKey,

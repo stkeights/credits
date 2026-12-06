@@ -6,13 +6,13 @@ The phrase is the only secret. The tool hashes it with SHA-512 and stretches tho
 
 Typing the phrase again rebuilds the same key. There is no 24-word list to keep.
 
-A single short word is refused, because it can be guessed. Use a phrase of at least four words, or one made-up word of 20 characters or more.
+A single short word or repeated pattern is refused, because it can be guessed. Use a phrase of at least four distinct words (at least four words of 3+ characters and at least 16 characters in total), or one made-up word of 20 characters or more, with at least 6 distinct characters and no control, hidden, or combining characters.
 
 The seed carries the version mark `xcr-cli` expects, so that program accepts the file. The mark does not mean the seed came from the operating system. Anyone who knows the phrase can rebuild it.
 
 ## Build
 
-Keep this directory beside `xcr-core` (that folder must be named `xcr-core`).
+`Cargo.toml` pins `xcr-org/xcr-immutable` and `xcr-org/xcr-core` by commit `rev` (keep sibling `xcr-immutable` and `xcr-core` checkouts alongside this directory when building with local patches).
 
 ```
 cargo build --release

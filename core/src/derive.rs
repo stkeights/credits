@@ -131,8 +131,9 @@ pub fn phrase_digest(phrase: &str) -> [u8; 64] {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn derive_with(raw: &str, cost: Argon2Params) -> Result<OperatorKeys, &'static str> {
     let mut root = stretch(raw, cost)?;
-    let ssh_seed = domain_hash(SSH_SEED, &[&root]).0;
+    let mut ssh_seed = domain_hash(SSH_SEED, &[&root]).0;
     let ssh_public = ssh_ed25519::public_key(&ssh_seed);
+    wipe_bytes(&mut ssh_seed);
     let keys = OperatorKeys {
         ssh_line: ssh_ed25519::public_line(&ssh_public),
         ssh_fingerprint: ssh_ed25519::fingerprint(&ssh_public),
@@ -150,7 +151,7 @@ pub fn derive_with(raw: &str, cost: Argon2Params) -> Result<OperatorKeys, &'stat
 
 fn stretch(raw: &str, cost: Argon2Params) -> Result<[u8; 64], &'static str> {
     let phrase = accepted_phrase(raw)?;
-    let mut password = phrase_digest(phrase);
+    let mut password = phrase_digest(phrase.as_str());
     let root = argon2id::<64>(cost, &password, ROOT_SALT).unwrap_or_else(|e| {
         panic!("the phrase KDF is called with fixed parameters: {e}");
     });
@@ -168,13 +169,18 @@ fn marked_with(root: &[u8], domain: &str, extra: &[u8]) -> ZeroizingSeed {
     search_mark(base)
 }
 
-fn search_mark(base: [u8; 32]) -> ZeroizingSeed {
+fn search_mark(mut base: [u8; 32]) -> ZeroizingSeed {
     for counter in 0u64..(1 << 20) {
-        let candidate = domain_hash(CANDIDATE, &[&base, &counter.to_le_bytes()]).0;
+        let mut candidate = domain_hash(CANDIDATE, &[&base, &counter.to_le_bytes()]).0;
         if is_current_seed(&candidate) {
-            return ZeroizingSeed::new(candidate);
+            let seed = ZeroizingSeed::new(candidate);
+            wipe_bytes(&mut candidate);
+            wipe_bytes(&mut base);
+            return seed;
         }
+        wipe_bytes(&mut candidate);
     }
+    wipe_bytes(&mut base);
     panic!("no version mark in 2^20 candidates");
 }
 
@@ -272,6 +278,14 @@ mod tests {
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
              2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
+    }
+
+    #[test]
+    fn internal_whitespace_runs_derive_identical_keys() {
+        let a = derive_classical_with("correct horse battery staple", FAST).unwrap();
+        let b =
+            derive_classical_with("  correct   horse\u{00a0}battery  staple  ", FAST).unwrap();
+        assert_eq!(a.as_bytes(), b.as_bytes());
     }
 
     #[test]

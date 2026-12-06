@@ -9,15 +9,18 @@ use crate::sha512::sha512;
 
 /// The 32-byte Ed25519 public key for `seed`.
 pub fn public_key(seed: &[u8; 32]) -> [u8; 32] {
-    let digest = sha512(seed);
+    let mut digest = sha512(seed);
     let mut scalar_bytes = [0u8; 32];
     scalar_bytes.copy_from_slice(&digest[..32]);
+    xcr_secrets::wipe_bytes(&mut digest);
     scalar_bytes[0] &= 248;
     scalar_bytes[31] &= 63;
     scalar_bytes[31] |= 64;
     let mut wide = [0u8; 64];
     wide[..32].copy_from_slice(&scalar_bytes);
+    xcr_secrets::wipe_bytes(&mut scalar_bytes);
     let scalar = Scalar::from_bytes_mod_order_wide(&wide);
+    xcr_secrets::wipe_bytes(&mut wide);
     EdwardsPoint::mul_basepoint_ct(&scalar).to_bytes()
 }
 

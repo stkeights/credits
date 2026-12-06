@@ -28,7 +28,9 @@ fn write_new(path: &Path, magic: &[u8; 8], seed: &[u8; 32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(40);
     buf.extend_from_slice(magic);
     buf.extend_from_slice(seed);
-    xcr_secrets::write_owner_only_file(path, &buf)
+    let res = xcr_secrets::write_owner_only_file(path, &buf);
+    xcr_secrets::wipe_vec(&mut buf);
+    res
 }
 
 #[cfg(test)]

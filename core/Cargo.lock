@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-durable-fs"
-version = "0.5.6"
+version = "0.5.7"
 
 [[package]]
 name = "xcr-keys"
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-release"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-secrets"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -70,3 +70,67 @@ dependencies = [
 [[package]]
 name = "xcr-types"
 version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-contracts"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-net-operator"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-net-protocol"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-request-handlers"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-stark"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-state"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-zk"
+version = "0.5.6"
+
+[[patch.unused]]
+name = "xcr-cli"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-gpu-sys"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-net-link"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-node"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-node-ledger"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-node-update-daemon"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-sdk"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-storage"
+version = "0.5.7"
+
+[[patch.unused]]
+name = "xcr-wallet"
+version = "0.5.7"

@@ -120,9 +120,11 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     compress(&mut state, &block);
 
     let mut out = [0u8; 64];
-    for (i, word) in state.iter().enumerate() {
+    for (i, word) in state.iter_mut().enumerate() {
         out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+        *word = std::hint::black_box(0);
     }
+    xcr_secrets::wipe_bytes(&mut block);
     out
 }
 
@@ -175,6 +177,9 @@ fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    for word in &mut w {
+        *word = std::hint::black_box(0);
+    }
 }
 
 #[cfg(test)]
