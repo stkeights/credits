@@ -46,7 +46,7 @@ use core::fmt;
 use xcr_crypto::{ct_eq_slice, domain_hash};
 
 use crate::hex::{hex_decode, hex_encode};
-use crate::keystore::ZeroizingSeed;
+use crate::keystore_v6::ZeroizingSeed;
 use crate::mnemonic::format_backup_card_24;
 use crate::qr::{QrCode, QrError};
 

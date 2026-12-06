@@ -34,7 +34,7 @@
 
 use super::*;
 use crate::bundles::{bundle_digest, decode_bundle_ops, verify_bundle_sig};
-use crate::text_parts::QR_PART_CHARS;
+use crate::multipart_qr::QR_PART_CHARS;
 
 fn seed(n: u8) -> [u8; 32] {
     [n; 32]

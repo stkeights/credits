@@ -57,7 +57,7 @@ use xcr_crypto::{
 };
 use xcr_types::Amount;
 
-use crate::onchain_names::normalize_xcr_handle;
+use crate::handles::normalize_xcr_handle;
 use crate::payment_uri::PaymentRequestUri;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

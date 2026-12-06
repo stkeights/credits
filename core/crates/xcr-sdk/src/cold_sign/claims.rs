@@ -64,7 +64,7 @@ use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use super::ColdSignError;
 use crate::hex::{hex_decode, hex_encode};
-use crate::text_parts::{
+use crate::multipart_qr::{
     MAX_PARTS, PartCollector, PartProgress, QR_PART_CHARS, b64url_decode, b64url_encode,
     parse_part, split_into_parts,
 };

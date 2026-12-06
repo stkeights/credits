@@ -42,78 +42,70 @@
 //! **Licence:** `Apache-2.0`. Brand and ticker marks remain governed by `TRADEMARK.md`.
 //! See `LICENSE`, `LICENSING.md`, and `TRADEMARK.md` at the repository root.
 
-pub mod account_registration;
 pub mod address_check;
-pub mod admin_cookie;
 pub mod bolt11_swap;
 pub mod bundle_plans;
-pub mod bundles;
-pub mod burn_receipts;
-pub mod cancel_copilot;
-pub mod cancellable_sends;
 pub mod cash_links;
-pub mod century_backup;
-pub mod checkout;
-pub mod checks;
-pub mod co_pilot;
 pub mod cold_sign;
-pub mod credscript;
 pub mod deeds;
-pub mod deposit_filter;
-pub mod desktop_update;
-pub mod drops;
-pub mod duress;
+pub mod duress_policy;
 pub mod endorsements;
 pub mod estate_seal;
 pub mod family_accounts;
-pub mod free_transfers;
-pub mod group_pledges;
 pub mod group_tabs;
 pub mod guardian_keys;
 pub mod handles;
-pub mod held_payments;
-pub mod hex;
 pub mod history;
-pub mod htlc_offers;
+pub mod http_client;
 pub mod key_rotation;
-pub mod keystore;
-pub mod lanes;
-pub mod legacy;
+pub mod keystore_legacy;
+pub mod keystore_v6;
 pub mod light_client;
-pub mod limited_keys;
-pub mod liquidity_pools;
-pub mod metered_checks;
-pub mod milestone_pledges;
+pub mod merchant_checkout;
 pub mod mnemonic;
+pub mod multipart_qr;
 pub mod multisig;
-pub mod node_update;
-pub mod offline_allowance;
-pub mod onchain_names;
-pub mod order_book;
 pub mod ownership;
-pub mod paychan;
 pub mod payment_plans;
 pub mod payment_receipts;
 pub mod payment_uri;
-pub mod polls;
-pub mod presigned_keys;
-pub mod price_feeds;
+pub mod presigned_transfers;
 pub mod qr;
 pub mod recipient;
-pub mod release_authority;
+pub mod recipient_shield;
+pub mod reed_solomon_backup;
 pub mod reserves;
 pub mod restricted_keys;
 pub mod seed_version;
 pub mod shamir;
 pub mod silent_sos;
+pub mod subscription_schedules;
 pub mod subscriptions;
-pub mod text_parts;
-pub mod tokens;
-pub mod vault;
 pub mod vault_ledger;
 pub mod wallet_keys;
 pub mod wallet_notebook;
 pub mod wots_leaf_store;
+
+pub use xcr_codec::hex;
+pub use xcr_contracts::{
+    account_registration, bundles, burn_receipts, cancel_copilot as cosigner_cancel,
+    cancellable_sends, checks as cheques, credscript, deposit_filter, drops, free_transfers,
+    group_pledges, held_payments, htlc_offers as atomic_swap_offers, htlc_offers as htlc, lanes,
+    legacy as inheritance, limited_keys as fee_sponsorship, limited_keys as session_keys,
+    liquidity_pools as amm_pools, liquidity_pools as smart_order_router,
+    metered_checks as metered_cheques, milestone_pledges, offline_allowance, order_book,
+    order_book as token_payments, paychan, polls, price_feeds as fiat_indexed_pay,
+    price_feeds as oracle_feeds, tokens, vault,
+};
+pub use xcr_release::{desktop_update, node_update};
+pub use xcr_secrets::admin_cookie;
+
+/// Release authority, replacement policies, and signed download archive manifests.
+pub mod release_authority {
+    pub use xcr_release::archive_manifest::*;
+    pub use xcr_release::release_authority::*;
+    pub use xcr_release::release_succession::*;
+}
 
 mod release_probe;
 pub use release_probe::release_probe;
@@ -129,6 +121,11 @@ pub use address_check::{
 pub use admin_cookie::{
     ADMIN_COOKIE_ENV, ADMIN_COOKIE_FILE, load_or_create_admin_token, read_admin_token,
     register_local_admin_token, resolve_admin_token_for_node, set_explicit_admin_cookie_path,
+};
+pub use amm_pools::{
+    BestPriceQuote, BookLevel, SwapVenue, best_price_swap_digest, isqrt_u128,
+    pool_liquidity_digest, pool_matching_units, pool_swap_out, quote_best_price_swap,
+    reference_mid_price, sign_best_price_swap, sign_pool_liquidity, verify_pool_sig,
 };
 pub use bolt11_swap::{Bolt11Invoice, bech32_decode, bech32_encode, build_bitcoin_p2wsh_htlc};
 pub use bundle_plans::{
@@ -151,21 +148,10 @@ pub use cash_links::{
     SignedCashLinkSweep, cash_link_address, derive_cash_link_seed, normalize_cash_link_pin,
     sign_cash_link_claim, sign_cash_link_create, sign_cash_link_sweep,
 };
-pub use century_backup::{
-    CENTURY_BACKUP_DATA_GROUPS, CENTURY_BACKUP_PARITY_GROUPS, CENTURY_BACKUP_TOTAL_GROUPS,
-    CENTURY_BACKUP_URI_PREFIX, CenturyBackupError, encode_century_backup_uri,
-    encode_century_rs_codeword, format_century_backup_plate, recover_century_backup,
-};
-pub use checks::{
+pub use cheques::{
     CHECK_STATUS_CANCELLED, CHECK_STATUS_CASHED, CHECK_STATUS_OPEN, DigitalCheque,
     check_cancel_digest, check_cash_digest, cheque_cancelled_marker, cheque_status,
     sign_check_cancel, sign_check_cash,
-};
-pub use co_pilot::{
-    ChangeOutcome, CoPilot, CoPilotBook, CoPilotMemo, DEFAULT_SHIELD_THRESHOLD_BITS,
-    DEFAULT_SHIELD_WINDOW_SECS, InstantReason, KnownParty, ReceivedNote, ShieldDecision,
-    ShieldPolicy, ShieldReason, ShieldedSend, ShieldedSendNote, UndoCode, Ward, clamp_window,
-    network_window_limits, undo_token,
 };
 pub use cold_sign::{
     ColdClaim, ColdClaimReplyCollector, ColdClaimReplyProgress, ColdClaimRequest,
@@ -195,11 +181,8 @@ pub use drops::{
     drop_claim_key_root_of_secret, drop_claim_keypair, drop_create_digest, drop_reclaim_digest,
     encode_drop_uri, sign_drop_claim, sign_drop_create, sign_drop_reclaim, verify_drop_claim,
 };
-pub use duress::{
-    DuressError, LEGACY_PAIRED_WALLET_LEN, MIN_DURESS_PIN_LEN, OpenedWallet,
-    PAIRED_ARGON2_WALLET_MAGIC, PAIRED_HARDENED_WALLET_MAGIC, PAIRED_WALLET_LEN,
-    PAIRED_WALLET_MAGIC, SlotRole, clear_decoy, is_paired_wallet_bytes, is_wallet_file_bytes,
-    open_and_pair, open_any_wallet, open_paired_wallet, reseal_slot, seal_paired_wallet, set_decoy,
+pub use duress_policy::{
+    DuressError, MIN_DURESS_PIN_LEN, clear_decoy, open_and_pair, reseal_slot, set_decoy,
 };
 pub use endorsements::{
     ENDORSEMENT_ISSUED, ENDORSEMENT_PROOF_PREFIX, EndorsementProof, EndorsementVerdict,
@@ -229,7 +212,13 @@ pub use group_tabs::{
     settlement_bundles, sign_expense,
 };
 pub use guardian_keys::StatelessGuardianKey;
-pub use handles::{LocalHandleBook, format_well_known_pay_json, resolve_remote_handle};
+pub use handles::{
+    DEFAULT_HANDLE_GRACE_EPOCHS, DEFAULT_HANDLE_LEASE_EPOCHS, LocalHandleBook,
+    SignedHandleRegistration, SignedHandleRelease, format_well_known_pay_json, format_xcr_handle,
+    handle_register_digest, handle_release_digest, handle_transfer_digest, normalize_xcr_handle,
+    registration_fee_for_handle, resolve_remote_handle, sign_handle_register, sign_handle_release,
+    sign_handle_transfer, verify_handle_sig,
+};
 pub use held_payments::{
     held_payment_claim_digest, held_payment_create_digest, sign_held_payment_claim,
     sign_held_payment_create, verify_gift_or_burn_sig,
@@ -243,17 +232,29 @@ pub use history::{
     KIND_MOVED_OUT, KIND_RECEIVED, KIND_SENT, KIND_TO_PRIVATE, MAX_HISTORY_ENTRIES,
     current_utc_year, format_utc_minute, kind_for_private_payment, tax_csv, utc_date_string,
 };
-pub use htlc_offers::{
+pub use htlc::{
     AtomicSwapOffer, EVM_SWAP_CONTRACT_AUDITED, EVM_SWAPS_CLOSED_ON_MAINNET,
     counter_asset_is_script_htlc, generate_htlc_secret, htlc_lock_signing_digest, sign_htlc_lock,
     swap_offer_open_on_mainnet, verify_htlc_preimage,
 };
-pub use keystore::{
-    ENCRYPTED_WALLET_LEN, ENCRYPTED_WALLET_MAGIC, KEYSTORE_KDF, KeystoreError, ONE_SLOT_WALLET_LEN,
-    ONE_SLOT_WALLET_MAGIC, PLAIN_WALLET_MAGIC, ZeroizingPassphrase, ZeroizingSeed,
-    derive_passphrase_kek, encrypt_wallet_seed, is_encrypted_wallet_bytes,
-    is_one_slot_wallet_bytes, keystore_needs_upgrade, newer_wallet_format, open_wallet_bytes,
-    seal_keystore, seal_legacy_xcrenc01, seal_legacy_xcrenc03,
+pub use inheritance::{
+    DEFAULT_LEGACY_GRACE_EPOCHS, DEFAULT_LEGACY_INACTIVITY_EPOCHS, MAX_LEGACY_NOTE_TEXT_BYTES,
+    build_direct_legacy_allocation, build_stealth_legacy_allocation, heartbeat_ping_digest,
+    heir_escrow_claim_id, legacy_cancel_claim_digest, legacy_set_policy_digest,
+    legacy_status_query_digest, open_legacy_note_512, policy_commitment_hash,
+    scan_finalized_legacy_allocation, seal_legacy_note_512, sign_legacy_owner,
+};
+pub use keystore_legacy::{
+    ENCRYPTED_WALLET_LEN, ENCRYPTED_WALLET_MAGIC, LEGACY_PAIRED_WALLET_LEN,
+    PAIRED_HARDENED_WALLET_MAGIC, PAIRED_WALLET_MAGIC, PLAIN_WALLET_MAGIC, derive_passphrase_kek,
+    encrypt_wallet_seed, is_one_slot_wallet_bytes, seal_legacy_xcrenc01, seal_legacy_xcrenc03,
+};
+pub use keystore_v6::{
+    KEYSTORE_KDF, KeystoreError, ONE_SLOT_WALLET_LEN, ONE_SLOT_WALLET_MAGIC, OpenedWallet,
+    PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole, ZeroizingPassphrase, ZeroizingSeed,
+    is_encrypted_wallet_bytes, is_paired_wallet_bytes, is_wallet_file_bytes,
+    keystore_needs_upgrade, newer_wallet_format, open_any_wallet, open_paired_wallet,
+    open_wallet_bytes, seal_keystore, seal_paired_wallet,
 };
 pub use lanes::{
     LaneAdvanceError, LanePayTimeError, MAX_LANE_ADVANCE_SEQ, MAX_LANE_ID, check_lane_advance,
@@ -261,24 +262,8 @@ pub use lanes::{
     parallel_lane_pay_v2_digest, sign_lane_advance, sign_parallel_lane_pay,
     sign_parallel_lane_pay_v2, verify_lane_sig,
 };
-pub use legacy::{
-    DEFAULT_LEGACY_GRACE_EPOCHS, DEFAULT_LEGACY_INACTIVITY_EPOCHS, MAX_LEGACY_NOTE_TEXT_BYTES,
-    build_direct_legacy_allocation, build_stealth_legacy_allocation, heartbeat_ping_digest,
-    heir_escrow_claim_id, legacy_cancel_claim_digest, legacy_set_policy_digest,
-    legacy_status_query_digest, open_legacy_note_512, policy_commitment_hash,
-    scan_finalized_legacy_allocation, seal_legacy_note_512, sign_legacy_owner,
-};
 pub use light_client::{LightClientError, MobileLightClient};
-pub use limited_keys::{
-    LimitedKeyGrant, covered_fee_digest, limited_key_revoke_digest, limited_key_spend_digest,
-    sign_covered_fee, sign_limited_key_revoke,
-};
-pub use liquidity_pools::{
-    BestPriceQuote, BookLevel, SwapVenue, best_price_swap_digest, isqrt_u128,
-    pool_liquidity_digest, pool_matching_units, pool_swap_out, quote_best_price_swap,
-    reference_mid_price, sign_best_price_swap, sign_pool_liquidity, verify_pool_sig,
-};
-pub use metered_checks::{
+pub use metered_cheques::{
     MeterReading, MeteredCash, MeteredCheque, MeteredChequeError, check_metered_cancel,
     check_metered_cash, meter_keypair, meter_reading_digest, metered_cancel_digest,
     metered_cash_digest, sign_metered_cancel, sign_metered_cash,
@@ -304,11 +289,9 @@ pub use node_update::{
     REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS, ReproducibleBuildAttestation, chunk_leaf_hash,
     verify_binary_chunk, verify_release_authority_at_epoch,
 };
-pub use onchain_names::{
-    DEFAULT_HANDLE_GRACE_EPOCHS, DEFAULT_HANDLE_LEASE_EPOCHS, SignedHandleRegistration,
-    SignedHandleRelease, format_xcr_handle, handle_register_digest, handle_release_digest,
-    handle_transfer_digest, normalize_xcr_handle, registration_fee_for_handle,
-    sign_handle_register, sign_handle_release, sign_handle_transfer, verify_handle_sig,
+pub use oracle_feeds::{
+    compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, local_currency_pay_digest,
+    price_report_digest, sign_local_currency_payment, sign_price_report, verify_price_sig,
 };
 pub use order_book::{
     LimitOrder, converting_payment_digest, order_cancel_digest, sign_converting_payment,
@@ -335,19 +318,24 @@ pub use polls::{
     check_poll_parameter, poll_create_digest, poll_delegate_digest, poll_vote_digest,
     sign_poll_create, sign_poll_delegate, sign_poll_vote, verify_gov_sig,
 };
-pub use presigned_keys::{
-    MAX_SCHEDULE_PAYMENTS, PresignedTransfer, PresignedTransferV2, SignedPresignedTransfer,
-    SignedPresignedTransferV2, SubscriptionSchedule, SubscriptionTerms, format_pay_button_json,
-    presign_subscription_schedule, verify_subscription_schedule,
-};
-pub use price_feeds::{
-    compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, local_currency_pay_digest,
-    price_report_digest, sign_local_currency_payment, sign_price_report, verify_price_sig,
+pub use presigned_transfers::{
+    PresignedTransfer, PresignedTransferV2, SignedPresignedTransfer, SignedPresignedTransferV2,
 };
 pub use qr::{MAX_QR_PAYLOAD_BYTES, QrCode, QrError};
 pub use recipient::{
     HandleLookup, ParsedRecipient, Recipient, RecipientError, ResolveError, StealthTarget,
     parse_recipient, resolve_stealth_target,
+};
+pub use recipient_shield::{
+    ChangeOutcome, CoPilot, CoPilotBook, CoPilotMemo, DEFAULT_SHIELD_THRESHOLD_BITS,
+    DEFAULT_SHIELD_WINDOW_SECS, InstantReason, KnownParty, ReceivedNote, ShieldDecision,
+    ShieldPolicy, ShieldReason, ShieldedSend, ShieldedSendNote, UndoCode, Ward, clamp_window,
+    network_window_limits, undo_token,
+};
+pub use reed_solomon_backup::{
+    CENTURY_BACKUP_DATA_GROUPS, CENTURY_BACKUP_PARITY_GROUPS, CENTURY_BACKUP_TOTAL_GROUPS,
+    CENTURY_BACKUP_URI_PREFIX, CenturyBackupError, encode_century_backup_uri,
+    encode_century_rs_codeword, format_century_backup_plate, recover_century_backup,
 };
 pub use release_authority::{
     ARCHIVE_MANIFEST_FORMAT, ArchiveCheckError, ArchiveExpectation, MAX_RELEASE_ARCHIVES,
@@ -367,12 +355,20 @@ pub use restricted_keys::{
 pub use seed_version::{
     MOVE_TO_NEW_WALLET_MEMO, SEED_MARK, is_current_seed, keystore_leaks_seed, new_master_seed,
 };
+pub use session_keys::{
+    LimitedKeyGrant, covered_fee_digest, limited_key_revoke_digest, limited_key_spend_digest,
+    sign_covered_fee, sign_limited_key_revoke,
+};
 pub use shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
 pub use silent_sos::{
     AlertState, CancelTicket, DEFAULT_SOS_TICKETS, GuardianBook, GuardianPack, MAX_SOS_GUARDIANS,
     MAX_SOS_TICKETS, SOS_KIT_FILE_LEN, SOS_MEMO_CHARS, SOS_PACK_PREFIX, SosAlert, SosError,
     SosGuardian, SosKit, SosMessage, SosReason, SosVerdict, Ward as SosWard, looks_like_sos_memo,
     sos_courier_seed, sos_cover_bytes, sos_vault_tag,
+};
+pub use subscription_schedules::{
+    MAX_SCHEDULE_PAYMENTS, SubscriptionSchedule, SubscriptionTerms, format_pay_button_json,
+    presign_subscription_schedule, verify_subscription_schedule,
 };
 pub use subscriptions::{SubscriptionBook, SubscriptionMandate};
 pub use tokens::{TokenIssue, sign_token_send, token_send_digest};
@@ -408,7 +404,9 @@ pub use xcr_secrets::key_file;
 /// Files and folders only the current OS user can open (owner-only on Unix and Windows), for
 /// any secret a program keeps in a file.
 pub use xcr_secrets::owner_only;
-pub use xcr_secrets::{wipe_bytes, wipe_vec};
+pub use xcr_secrets::{
+    wipe_bytes, wipe_slice, wipe_vec, zeroize_bytes, zeroize_slice, zeroize_vec,
+};
 
 use std::sync::OnceLock;
 
@@ -653,10 +651,10 @@ pub const SDK_UI_MESSAGE_SOURCES: &[(&str, &str)] = &[
     ("payment_plans.rs", include_str!("payment_plans.rs")),
     ("bundle_plans.rs", include_str!("bundle_plans.rs")),
     ("key_rotation.rs", include_str!("key_rotation.rs")),
-    ("cancellable_sends.rs", include_str!("cancellable_sends.rs")),
-    ("offline_allowance.rs", include_str!("offline_allowance.rs")),
     ("wallet_notebook.rs", include_str!("wallet_notebook.rs")),
-    ("duress.rs", include_str!("duress.rs")),
+    ("keystore_v6.rs", include_str!("keystore_v6.rs")),
+    ("keystore_legacy.rs", include_str!("keystore_legacy.rs")),
+    ("duress_policy.rs", include_str!("duress_policy.rs")),
     ("reserves.rs", include_str!("reserves.rs")),
     ("payment_receipts.rs", include_str!("payment_receipts.rs")),
     ("recipient.rs", include_str!("recipient.rs")),
@@ -745,6 +743,146 @@ impl CreditWallet {
         Self::account_address(self)
     }
 }
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `cheques` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod checks {
+    pub use super::cheques::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `metered_cheques` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod metered_checks {
+    pub use super::metered_cheques::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `cosigner_cancel` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod cancel_copilot {
+    pub use super::cosigner_cancel::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `inheritance` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod legacy {
+    pub use super::inheritance::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `session_keys` and `fee_sponsorship` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod limited_keys {
+    pub use super::session_keys::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `amm_pools` and `smart_order_router` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod liquidity_pools {
+    pub use super::amm_pools::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "merged into `handles` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod onchain_names {
+    pub use xcr_contracts::onchain_names::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `oracle_feeds` and `fiat_indexed_pay` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod price_feeds {
+    pub use super::oracle_feeds::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `htlc` and `atomic_swap_offers` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod htlc_offers {
+    pub use super::htlc::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `reed_solomon_backup` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod century_backup {
+    pub use super::reed_solomon_backup::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `multipart_qr` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod text_parts {
+    pub use super::multipart_qr::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `recipient_shield` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod co_pilot {
+    pub use super::recipient_shield::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `presigned_transfers` and `subscription_schedules` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod presigned_keys {
+    pub use super::presigned_transfers::*;
+    pub use super::subscription_schedules::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `merchant_checkout` and `http_client` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod checkout {
+    pub use super::http_client::*;
+    pub use super::merchant_checkout::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `keystore_v6` and `keystore_legacy` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod keystore {
+    pub use super::keystore_legacy::*;
+    pub use super::keystore_v6::*;
+}
+#[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `duress_policy`, `keystore_v6`, and `keystore_legacy` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod duress {
+    pub use super::duress_policy::*;
+    pub use super::keystore_legacy::{
+        LEGACY_PAIRED_WALLET_LEN, LEGACY_SLOT_LEN, PAIRED_HARDENED_WALLET_MAGIC,
+        PAIRED_WALLET_MAGIC,
+    };
+    pub use super::keystore_v6::{
+        OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole,
+        is_paired_wallet_bytes, is_wallet_file_bytes, open_any_wallet, open_paired_wallet,
+        seal_paired_wallet,
+    };
+}
 #[allow(deprecated)]
 pub use account_registration::pocket_registration_digest;
 #[allow(deprecated)]
@@ -754,21 +892,21 @@ pub use account_registration::sign_pocket_registration_with_key;
 #[allow(deprecated)]
 pub use account_registration::verify_pocket_registration;
 #[allow(deprecated)]
-pub use century_backup::encode_century_bytes;
+pub use cheques::DigitalCheck;
 #[allow(deprecated)]
-pub use checks::DigitalCheck;
+pub use cheques::check_cancelled_marker;
 #[allow(deprecated)]
-pub use checks::check_cancelled_marker;
-#[allow(deprecated)]
-pub use checks::check_status;
+pub use cheques::check_status;
 #[allow(deprecated)]
 pub use history::PocketBook;
 #[allow(deprecated)]
-pub use metered_checks::MeteredCheck;
+pub use metered_cheques::MeteredCheck;
 #[allow(deprecated)]
-pub use metered_checks::MeteredCheckError;
+pub use metered_cheques::MeteredCheckError;
 #[allow(deprecated)]
 pub use ownership::prove_pocket_ownership;
+#[allow(deprecated)]
+pub use reed_solomon_backup::encode_century_bytes;
 #[allow(deprecated)]
 pub use wallet_keys::POCKET_KEY_TAG;
 #[allow(deprecated)]

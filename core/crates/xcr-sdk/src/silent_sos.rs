@@ -35,7 +35,7 @@
 //! **Silent guardian SOS**: what a wallet opened with its duress PIN sends, unseen, to people
 //! the owner chose beforehand, and what those people's wallets do with it.
 //!
-//! Someone forced to move money types their duress PIN ([`crate::duress`]). The decoy wallet
+//! Someone forced to move money types their duress PIN ([`crate::duress_policy`]). The decoy wallet
 //! opens and does what it is told: a Safety Vault withdrawal is really queued, a payment is
 //! really sent. Beside it one small private payment goes to each guardian, with a note. The
 //! note is an [`SosMessage`]. A guardian's wallet that finds one cancels the named withdrawal
@@ -93,7 +93,7 @@ use xcr_crypto::{
 };
 use xcr_types::{Address, Amount, Hash32};
 
-use crate::text_parts::{b64url_decode, b64url_encode};
+use crate::multipart_qr::{b64url_decode, b64url_encode};
 use crate::vault::{sign_vault_owner, vault_emergency_cancel_digest, verify_owner_sig};
 
 /// Bytes of an SOS message before base64.

@@ -43,7 +43,7 @@ use super::{
     UnsignedColdTransfer,
 };
 use crate::handles::LocalHandleBook;
-use crate::text_parts::{PartCollector, PartProgress};
+use crate::multipart_qr::{PartCollector, PartProgress};
 
 /// What the review screen says about a request whose recipient the offline device couldn't
 /// check (an `xcrunsigned1_` request).

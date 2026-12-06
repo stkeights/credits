@@ -51,7 +51,7 @@ use core::fmt;
 
 use xcr_crypto::domain_hash;
 
-use crate::keystore::ZeroizingSeed;
+use crate::keystore_v6::ZeroizingSeed;
 
 /// Total 3-digit groups (`000`–`255`) in a Century Backup plate (`36` data + `8` parity).
 pub const CENTURY_BACKUP_TOTAL_GROUPS: usize = 44;

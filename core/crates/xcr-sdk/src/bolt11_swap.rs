@@ -448,7 +448,7 @@ pub fn convert_bits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::htlc_offers::generate_htlc_secret;
+    use crate::htlc::generate_htlc_secret;
 
     #[test]
     fn bolt11_invoice_roundtrip_preimage_unlock_and_btc_p2wsh_address() {

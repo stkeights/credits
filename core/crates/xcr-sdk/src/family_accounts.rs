@@ -35,7 +35,7 @@
 //! **Family Accounts**: a child's or teen's wallet spends on its own key, within a cap and an end
 //! date set by a parent, and asks the parent to approve anything larger.
 //!
-//! Built on limited keys ([`crate::limited_keys`]), which the network already enforces:
+//! Built on limited keys ([`crate::session_keys`]), which the network already enforces:
 //!
 //! 1. **Joining.** The child's app makes its own key and shows a join code
 //!    ([`FamilyJoinCode`], `xcrfamilyjoin1_…`) with the key, a name and the child's own address.
@@ -66,11 +66,11 @@ use xcr_types::ChainDomain;
 use xcr_types::{Address, Amount, Hash32};
 
 use crate::hex::{hex_decode, hex_encode};
-pub use crate::limited_keys::{
+pub use crate::session_keys::{
     LimitedKeyAdjustment, limited_key_adjust_digest, sign_limited_key_adjust,
     verify_limited_key_adjust_sig,
 };
-use crate::limited_keys::{LimitedKeyGrant, limited_key_spend_digest};
+use crate::session_keys::{LimitedKeyGrant, limited_key_spend_digest};
 use crate::wallet_keys::{ACCOUNT_SCHEME, sign_self_contained};
 
 /// Longest name in a join code, in bytes.

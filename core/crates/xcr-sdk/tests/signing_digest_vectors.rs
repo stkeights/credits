@@ -136,15 +136,15 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "checks::check_cash_digest",
-            xcr_sdk::checks::check_cash_digest(&chain, &h32(1), Amount::from_bits(1014)),
+            xcr_sdk::cheques::check_cash_digest(&chain, &h32(1), Amount::from_bits(1014)),
         ),
         (
             "checks::check_cancel_digest",
-            xcr_sdk::checks::check_cancel_digest(&chain, &h32(1)),
+            xcr_sdk::cheques::check_cancel_digest(&chain, &h32(1)),
         ),
         (
             "checks::DigitalCheck::compute_id",
-            xcr_sdk::checks::DigitalCheque::compute_id(
+            xcr_sdk::cheques::DigitalCheque::compute_id(
                 &chain,
                 &addr(1),
                 &pk(2),
@@ -339,7 +339,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "htlc_offers::htlc_lock_signing_digest",
-            xcr_sdk::htlc_offers::htlc_lock_signing_digest(
+            xcr_sdk::htlc::htlc_lock_signing_digest(
                 &chain,
                 &addr(1),
                 &addr(2),
@@ -352,7 +352,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "htlc_offers::AtomicSwapOffer::compute_id",
-            xcr_sdk::htlc_offers::AtomicSwapOffer::compute_id(
+            xcr_sdk::atomic_swap_offers::AtomicSwapOffer::compute_id(
                 &chain,
                 &addr(1),
                 &pk(2),
@@ -421,7 +421,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "legacy::legacy_set_policy_digest",
-            xcr_sdk::legacy::legacy_set_policy_digest(
+            xcr_sdk::inheritance::legacy_set_policy_digest(
                 &chain,
                 &addr(1),
                 false,
@@ -432,15 +432,20 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "legacy::heartbeat_ping_digest",
-            xcr_sdk::legacy::heartbeat_ping_digest(&chain, &addr(1), EpochId(902), &[163u8; 16]),
+            xcr_sdk::inheritance::heartbeat_ping_digest(
+                &chain,
+                &addr(1),
+                EpochId(902),
+                &[163u8; 16],
+            ),
         ),
         (
             "legacy::legacy_status_query_digest",
-            xcr_sdk::legacy::legacy_status_query_digest(&chain, &addr(1), EpochId(904)),
+            xcr_sdk::inheritance::legacy_status_query_digest(&chain, &addr(1), EpochId(904)),
         ),
         (
             "legacy::legacy_cancel_claim_digest",
-            xcr_sdk::legacy::legacy_cancel_claim_digest(
+            xcr_sdk::inheritance::legacy_cancel_claim_digest(
                 &chain,
                 &addr(1),
                 false,
@@ -450,7 +455,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "limited_keys::limited_key_spend_digest",
-            xcr_sdk::limited_keys::limited_key_spend_digest(
+            xcr_sdk::session_keys::limited_key_spend_digest(
                 &chain,
                 &h32(1),
                 &addr(2),
@@ -460,15 +465,15 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "limited_keys::limited_key_revoke_digest",
-            xcr_sdk::limited_keys::limited_key_revoke_digest(&chain, &h32(1)),
+            xcr_sdk::session_keys::limited_key_revoke_digest(&chain, &h32(1)),
         ),
         (
             "limited_keys::covered_fee_digest",
-            xcr_sdk::limited_keys::covered_fee_digest(&chain, &h32(1), Amount::from_bits(1014)),
+            xcr_sdk::fee_sponsorship::covered_fee_digest(&chain, &h32(1), Amount::from_bits(1014)),
         ),
         (
             "limited_keys::LimitedKeyGrant::compute_id",
-            xcr_sdk::limited_keys::LimitedKeyGrant::compute_id(
+            xcr_sdk::session_keys::LimitedKeyGrant::compute_id(
                 &chain,
                 &addr(1),
                 &pk(2),
@@ -481,7 +486,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "liquidity_pools::pool_liquidity_digest",
-            xcr_sdk::liquidity_pools::pool_liquidity_digest(
+            xcr_sdk::amm_pools::pool_liquidity_digest(
                 &chain,
                 true,
                 &addr(2),
@@ -494,7 +499,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "liquidity_pools::best_price_swap_digest",
-            xcr_sdk::liquidity_pools::best_price_swap_digest(
+            xcr_sdk::smart_order_router::best_price_swap_digest(
                 &chain,
                 &addr(1),
                 &h32(2),
@@ -519,7 +524,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "onchain_names::handle_register_digest",
-            xcr_sdk::onchain_names::handle_register_digest(
+            xcr_sdk::handles::handle_register_digest(
                 &chain,
                 "normalized_name-1",
                 &addr(2),
@@ -529,7 +534,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "onchain_names::handle_transfer_digest",
-            xcr_sdk::onchain_names::handle_transfer_digest(
+            xcr_sdk::handles::handle_transfer_digest(
                 &chain,
                 "normalized_name-1",
                 &addr(2),
@@ -541,7 +546,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "onchain_names::handle_release_digest",
-            xcr_sdk::onchain_names::handle_release_digest(
+            xcr_sdk::handles::handle_release_digest(
                 &chain,
                 "normalized_name-1",
                 &addr(2),
@@ -682,7 +687,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "price_feeds::price_report_digest",
-            xcr_sdk::price_feeds::price_report_digest(
+            xcr_sdk::oracle_feeds::price_report_digest(
                 &chain,
                 &addr(1),
                 "feed_id-2",
@@ -692,7 +697,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "price_feeds::local_currency_pay_digest",
-            xcr_sdk::price_feeds::local_currency_pay_digest(
+            xcr_sdk::fiat_indexed_pay::local_currency_pay_digest(
                 &chain,
                 &addr(1),
                 &addr(2),
@@ -806,10 +811,10 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "cancel_copilot::copilot_register_digest(set)",
-            xcr_sdk::cancel_copilot::copilot_register_digest(
+            xcr_sdk::cosigner_cancel::copilot_register_digest(
                 &chain,
                 &addr(1),
-                &xcr_sdk::cancel_copilot::CopilotChange::Set(pk(2)),
+                &xcr_sdk::cosigner_cancel::CopilotChange::Set(pk(2)),
                 1700000039,
                 Amount::from_bits(1028),
                 &[165u8; 16],
@@ -817,10 +822,10 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "cancel_copilot::copilot_register_digest(remove)",
-            xcr_sdk::cancel_copilot::copilot_register_digest(
+            xcr_sdk::cosigner_cancel::copilot_register_digest(
                 &chain,
                 &addr(1),
-                &xcr_sdk::cancel_copilot::CopilotChange::Remove,
+                &xcr_sdk::cosigner_cancel::CopilotChange::Remove,
                 1700000039,
                 Amount::from_bits(1028),
                 &[165u8; 16],
@@ -828,7 +833,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "cancel_copilot::copilot_cancel_digest",
-            xcr_sdk::cancel_copilot::copilot_cancel_digest(&chain, &h32(1), &addr(2), &addr(3)),
+            xcr_sdk::cosigner_cancel::copilot_cancel_digest(&chain, &h32(1), &addr(2), &addr(3)),
         ),
         (
             "key_rotation::KeyRotationCert::signing_digest",
@@ -864,7 +869,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "metered_checks::MeteredCheck::compute_id",
-            xcr_sdk::metered_checks::MeteredCheque::compute_id(
+            xcr_sdk::metered_cheques::MeteredCheque::compute_id(
                 &chain,
                 &addr(1),
                 &pk(2),
@@ -877,11 +882,15 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "metered_checks::meter_reading_digest",
-            xcr_sdk::metered_checks::meter_reading_digest(&chain, &h32(1), Amount::from_bits(1014)),
+            xcr_sdk::metered_cheques::meter_reading_digest(
+                &chain,
+                &h32(1),
+                Amount::from_bits(1014),
+            ),
         ),
         (
             "metered_checks::metered_cash_digest",
-            xcr_sdk::metered_checks::metered_cash_digest(
+            xcr_sdk::metered_cheques::metered_cash_digest(
                 &chain,
                 &h32(1),
                 Amount::from_bits(1014),
@@ -890,12 +899,12 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
         ),
         (
             "metered_checks::metered_cancel_digest",
-            xcr_sdk::metered_checks::metered_cancel_digest(&chain, &h32(1)),
+            xcr_sdk::metered_cheques::metered_cancel_digest(&chain, &h32(1)),
         ),
         (
             "metered_checks::meter_keypair(address)",
             Hash32(
-                xcr_sdk::metered_checks::meter_keypair(&[7u8; 32])
+                xcr_sdk::metered_cheques::meter_keypair(&[7u8; 32])
                     .address()
                     .0,
             ),

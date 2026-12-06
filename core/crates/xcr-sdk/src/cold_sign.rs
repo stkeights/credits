@@ -45,7 +45,7 @@
 //!    Schnorr + ML-DSA-65 key ([`ColdSignRequest::sign_offline`]). The reply
 //!    ([`SignedColdTransfer`]) carries the whole signature and its key bundle, 5,391 bytes, so it
 //!    is shown as [`SignedColdTransfer::SINGLE_KEY_QR_PARTS`] QR codes one after another
-//!    ([`SignedColdTransfer::to_qr_parts`], [`crate::text_parts`]).
+//!    ([`SignedColdTransfer::to_qr_parts`], [`crate::multipart_qr`]).
 //! 3. **Online watch-only device:** scans the codes in any order with a [`ColdReplyCollector`],
 //!    which joins them, checks that the reply answers this exact transfer and that both halves
 //!    of the signature verify, and hands back the transaction to broadcast.
@@ -75,11 +75,11 @@ use xcr_types::ChainDomain;
 use xcr_types::{Address, Amount, Hash32, Transaction, TransactionKind};
 
 use crate::hex::{hex_decode, hex_encode};
-use crate::qr::{QrCode, QrError};
-use crate::text_parts::{
+use crate::multipart_qr::{
     MAX_PARTS, PartCollector, PartProgress, QR_PART_CHARS, b64url_decode, b64url_encode,
     parse_part, split_into_parts,
 };
+use crate::qr::{QrCode, QrError};
 
 /// Why a cold-signing step was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,7 +432,7 @@ impl SignedColdTransfer {
     }
 
     /// The reply as numbered `xcrpart1_` parts of at most [`QR_PART_CHARS`] characters of code
-    /// each, to show as QR codes one after another ([`crate::text_parts`]). The watch-only
+    /// each, to show as QR codes one after another ([`crate::multipart_qr`]). The watch-only
     /// device reads them in any order with a [`ColdReplyCollector`].
     pub fn to_qr_parts(&self) -> Vec<String> {
         // `MAX_QR_PARTS <= MAX_PARTS` is checked at compile time below, and the reply is ASCII.
@@ -466,7 +466,7 @@ pub enum ColdReplyProgress {
 ///
 /// Parts may arrive in any order and any number of times. A reply is only ever returned whole
 /// and checked: its parts must join into the code they were split from
-/// ([`crate::text_parts::PartCollector`], which starts over if a part of another code arrives),
+/// ([`crate::multipart_qr::PartCollector`], which starts over if a part of another code arrives),
 /// that code must be an `xcrsigned2_` reply naming this transfer, and its signature must verify
 /// for the account ([`UnsignedColdTransfer::attach_verified_signature`]). The first part of a
 /// reply starts with the transfer id, so a reply to a different transfer is refused as soon as

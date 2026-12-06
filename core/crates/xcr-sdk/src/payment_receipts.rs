@@ -60,8 +60,8 @@ use xcr_crypto::{
 use xcr_types::{Address, Amount, ChainDomain, Hash32, TransactionKind};
 use xcr_zk::Iso20022Memo;
 
-use crate::checkout::link_param;
 use crate::hex::{hex_decode, hex_encode};
+use crate::merchant_checkout::link_param;
 use crate::payment_uri::url_encode;
 
 /// Text form of a sealed receipt.

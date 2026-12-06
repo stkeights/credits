@@ -63,7 +63,7 @@
 //!
 //! Every code is url-safe base64 after its prefix. Quantum-safe signatures are about 5.4 KB
 //! each, so entry codes are long; [`code_parts`] splits any of them with the existing
-//! `xcrpart1_` parts ([`crate::text_parts`]) and [`join_code_parts`] joins them again.
+//! `xcrpart1_` parts ([`crate::multipart_qr`]) and [`join_code_parts`] joins them again.
 //!
 //! # Indivisible remainders
 //!
@@ -123,7 +123,7 @@ use crate::bundle_plans::MAX_BUNDLE_STEPS;
 use crate::bundles::{
     BundleOp, SignedBundle, bundle_digest, decode_bundle_ops, encode_bundle_ops, sign_bundle,
 };
-use crate::text_parts::{
+use crate::multipart_qr::{
     PART_PREFIX, PartCollector, PartProgress, b64url_decode, b64url_encode, split_into_parts,
 };
 use crate::wallet_keys::{account_keypair, sign_self_contained, verify_address_sig};

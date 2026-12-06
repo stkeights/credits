@@ -36,10 +36,10 @@
 
 use super::*;
 use crate::handles::LocalHandleBook;
+use crate::multipart_qr::QR_PART_CHARS;
 use crate::multisig::{
     multisig_combine_cold_transfer, multisig_sign_cold_request, policy_from_uri, policy_to_uri,
 };
-use crate::text_parts::QR_PART_CHARS;
 use crate::wallet_keys::{account_keypair, stealth_keypair, stealth_view_key};
 use xcr_crypto::{
     MultisigPolicy, StealthMetaAddress, StealthOutput, derive_stealth_output, open_stealth_memo,
@@ -268,12 +268,12 @@ fn a_changed_recipient_or_amount_is_refused() {
         ColdTransferRequest::from_uri(&uri[..uri.len() - 8]),
         Err(ColdSignError::NotARequest)
     );
-    let mut raw = crate::text_parts::b64url_decode(&uri[13..]).unwrap();
+    let mut raw = crate::multipart_qr::b64url_decode(&uri[13..]).unwrap();
     raw[UnsignedColdTransfer::RAW_LEN + 32] = 2;
     assert_eq!(
         ColdTransferRequest::from_uri(&format!(
             "xcrunsigned2_{}",
-            crate::text_parts::b64url_encode(&raw)
+            crate::multipart_qr::b64url_encode(&raw)
         )),
         Err(ColdSignError::NotARequest)
     );

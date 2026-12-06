@@ -54,7 +54,7 @@ use xcr_types::{Address, Amount, ChainDomain};
 use xcr_zk::PedersenCommitment;
 
 use super::{ColdSignError, SignedColdTransfer, UnsignedColdTransfer};
-use crate::text_parts::{QR_PART_CHARS, b64url_decode, b64url_encode, split_into_parts};
+use crate::multipart_qr::{QR_PART_CHARS, b64url_decode, b64url_encode, split_into_parts};
 
 /// Everything a cold transfer's output is made from, worked out the same way by the online
 /// device that prepares it and the offline device that checks it.

@@ -74,11 +74,11 @@ use xcr_crypto::domain_hash;
 use xcr_types::Address;
 
 use crate::hex::hex_encode;
-use crate::shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
-use crate::text_parts::{
+use crate::multipart_qr::{
     PART_PREFIX, PartCollector, PartProgress, QR_PART_CHARS, b64url_decode, b64url_encode,
     parse_part, split_into_parts,
 };
+use crate::shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
 
 /// Text prefix of one estate guardian card.
 pub const ESTATE_CARD_PREFIX: &str = "xcrestate1_";
@@ -879,7 +879,7 @@ mod tests {
         largest.legacy_key = vec![9; MAX_ESTATE_KEY_BYTES];
         let all = split_estate_kit(&largest, 2, 2, &[1; 32]).unwrap();
         assert_eq!(combine_estate_cards(&all).unwrap(), largest);
-        assert!(all[0].to_qr_parts().len() <= crate::text_parts::MAX_PARTS);
+        assert!(all[0].to_qr_parts().len() <= crate::multipart_qr::MAX_PARTS);
     }
 
     #[test]

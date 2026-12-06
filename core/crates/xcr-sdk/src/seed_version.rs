@@ -42,15 +42,15 @@ pub use xcr_secrets::seed_version::*;
 /// anyone holding one can check guesses at the seed offline, without the password.
 #[must_use]
 pub fn keystore_leaks_seed(wallet_file: &[u8], seed: &[u8; 32]) -> bool {
-    (crate::keystore::is_one_slot_wallet_bytes(wallet_file)
-        || crate::keystore::is_hardened_wallet_bytes(wallet_file))
+    (crate::keystore_legacy::is_one_slot_wallet_bytes(wallet_file)
+        || crate::keystore_legacy::is_hardened_wallet_bytes(wallet_file))
         && wallet_file[8..24] == seed[..16]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keystore::seal_legacy_xcrenc03;
+    use crate::keystore_legacy::seal_legacy_xcrenc03;
     use crate::{decode_mnemonic_24, encode_mnemonic_24, seal_paired_wallet};
 
     #[test]

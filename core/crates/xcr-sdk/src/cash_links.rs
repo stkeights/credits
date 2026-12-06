@@ -120,7 +120,7 @@ use xcr_codec::base64url::{b64url_decode, b64url_encode};
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_types::{Address, Amount, Hash32};
 
-use crate::keystore::ZeroizingSeed;
+use crate::keystore_v6::ZeroizingSeed;
 
 /// Prefix of a cash link's text form. Not to be confused with `xcrclaim1_`, an endorsement
 /// proof ([`crate::ENDORSEMENT_PROOF_PREFIX`]): neither parser accepts the other's prefix.
@@ -874,7 +874,7 @@ mod tests {
             };
             assert_ne!(
                 base,
-                crate::keystore::derive_keystore_key("4821", &salt, p).unwrap()
+                crate::keystore_v6::derive_keystore_key("4821", &salt, p).unwrap()
             );
             assert_ne!(base, xcr_crypto::argon2id::<32>(p, b"4821", &salt).unwrap());
         }

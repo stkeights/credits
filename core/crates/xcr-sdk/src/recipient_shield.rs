@@ -62,7 +62,7 @@
 //!
 //! **What the network allows.** A cancellable send can be cancelled by the sender's own key
 //! and by the co-pilot key the sender had registered on chain when the send was made
-//! ([`crate::cancel_copilot`]; `xcr_wallet::copilot_chain` registers one and cancels with
+//! ([`crate::cosigner_cancel`]; `xcr_wallet::copilot_chain` registers one and cancels with
 //! it). That is separate from this module: the co-pilot named here is told and can ask, and
 //! needs no registration. Without a registered co-pilot, the one cancel-only power is a cancel
 //! the owner signed in advance: what the owner signs to cancel a send never changes, and anyone may hand that
@@ -91,7 +91,7 @@ use crate::cancellable_sends::{
     DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS, cancellable_send_cancel_id, sign_cancellable_send_cancel,
 };
 use crate::hex::{hex_decode, hex_decode_array, hex_encode};
-use crate::text_parts::{b64url_decode, b64url_encode};
+use crate::multipart_qr::{b64url_decode, b64url_encode};
 
 /// The cancel window a shielded send gets unless the owner chooses another: 4 hours.
 pub const DEFAULT_SHIELD_WINDOW_SECS: u64 = 4 * 3_600;

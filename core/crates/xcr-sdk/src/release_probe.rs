@@ -222,11 +222,11 @@ fn bundle_plans() -> Result<String, String> {
 
 fn cancel_copilot() -> Result<String, String> {
     let key = hybrid_pk(4);
-    let code = crate::cancel_copilot::copilot_key_code(&key);
-    if crate::cancel_copilot::parse_copilot_key_code(&code) != Some(key) {
+    let code = crate::cosigner_cancel::copilot_key_code(&key);
+    if crate::cosigner_cancel::parse_copilot_key_code(&code) != Some(key) {
         return fail("cancel_copilot", "accept_code");
     }
-    if crate::cancel_copilot::parse_copilot_key_code("nope").is_some() {
+    if crate::cosigner_cancel::parse_copilot_key_code("nope").is_some() {
         return fail("cancel_copilot", "refuse_code");
     }
     Ok(row("cancel_copilot", "hybrid_code", "malformed_code"))
@@ -274,11 +274,11 @@ fn century_backup() -> Result<String, String> {
 }
 
 fn checkout() -> Result<String, String> {
-    if crate::checkout::parse_cents("15.50") != Some(1_550) {
+    if crate::merchant_checkout::parse_cents("15.50") != Some(1_550) {
         return fail("checkout", "accept_cents");
     }
-    if crate::checkout::parse_cents("nope").is_some()
-        || crate::checkout::parse_cents("15.555").is_some()
+    if crate::merchant_checkout::parse_cents("nope").is_some()
+        || crate::merchant_checkout::parse_cents("15.555").is_some()
     {
         return fail("checkout", "refuse_cents");
     }
@@ -304,8 +304,8 @@ fn co_pilot() -> Result<String, String> {
         threshold: Amount::from_bits(100),
         window_secs: 60,
     };
-    let small = crate::co_pilot::decide(&policy, &["ada"], Amount::from_bits(99), &[], 0);
-    let large = crate::co_pilot::decide(&policy, &["ada"], Amount::from_bits(100), &[], 0);
+    let small = crate::recipient_shield::decide(&policy, &["ada"], Amount::from_bits(99), &[], 0);
+    let large = crate::recipient_shield::decide(&policy, &["ada"], Amount::from_bits(100), &[], 0);
     if !matches!(small, crate::ShieldDecision::Instant(_)) {
         return fail("co_pilot", "accept_below_threshold");
     }
@@ -1171,11 +1171,11 @@ fn subscriptions() -> Result<String, String> {
 }
 
 fn text_parts() -> Result<String, String> {
-    if crate::text_parts::split_into_parts("hello", 8).is_none() {
+    if crate::multipart_qr::split_into_parts("hello", 8).is_none() {
         return fail("text_parts", "accept_short");
     }
-    if crate::text_parts::split_into_parts("hello", 0).is_some()
-        || crate::text_parts::split_into_parts("héllo", 8).is_some()
+    if crate::multipart_qr::split_into_parts("hello", 0).is_some()
+        || crate::multipart_qr::split_into_parts("héllo", 8).is_some()
     {
         return fail("text_parts", "refuse_parts");
     }

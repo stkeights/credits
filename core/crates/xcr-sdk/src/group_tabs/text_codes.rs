@@ -136,9 +136,9 @@ pub(super) fn code_body<'a>(code: &'a str, prefix: &str) -> Result<Vec<u8>, TabE
 }
 
 /// Splits a long group tab code into numbered `xcrpart1_` parts of at most `part_chars`
-/// characters of code each ([`crate::text_parts::QR_PART_CHARS`] for QR codes,
-/// [`crate::text_parts::SMS_PART_CHARS`] for text messages). `None` if it would take more than
-/// [`crate::text_parts::MAX_PARTS`] parts.
+/// characters of code each ([`crate::multipart_qr::QR_PART_CHARS`] for QR codes,
+/// [`crate::multipart_qr::SMS_PART_CHARS`] for text messages). `None` if it would take more than
+/// [`crate::multipart_qr::MAX_PARTS`] parts.
 pub fn code_parts(code: &str, part_chars: usize) -> Option<Vec<String>> {
     split_into_parts(code, part_chars)
 }

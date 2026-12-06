@@ -51,6 +51,8 @@ use xcr_crypto::StealthMetaAddress;
 
 use crate::payment_uri::url_encode;
 
+pub use xcr_contracts::onchain_names::*;
+
 /// Local TSV address-book mapping `@alias` -> `address/private:...` Stealth Meta-Address URI.
 #[derive(Clone, Debug, Default)]
 pub struct LocalHandleBook {
