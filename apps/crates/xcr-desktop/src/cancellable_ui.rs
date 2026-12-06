@@ -41,7 +41,7 @@
 //!   window on.
 
 use eframe::egui;
-use xcr_cli::cancellable::time_left_label;
+use xcr_wallet::cancellable::time_left_label;
 use xcr_sdk::cancellable_sends::CancellableStatus;
 use xcr_types::Amount;
 use xcr_ui::{Avatar, Button, Icon, ListRow, StatusChip, TextField, Tone, space};
@@ -70,7 +70,7 @@ pub fn window_option(
     let parsed = xcr_sdk::parse_recipient(to).ok()?;
     if !matches!(
         parsed.recipient,
-        xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_)
+        xcr_sdk::Recipient::Account(_) | xcr_sdk::Recipient::Handle(_)
     ) {
         return None;
     }
@@ -256,7 +256,7 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx, st: &mut CancellableUi) {
 
 /// The review for cancelling a payment this wallet sent with a cancel window: from Pending
 /// payments, and from the toast's Undo right after sending.
-pub(crate) fn cancel_review(p: &xcr_cli::cancellable::PendingSend) -> Review {
+pub(crate) fn cancel_review(p: &xcr_wallet::cancellable::PendingSend) -> Review {
     Review::new(
         "You're cancelling a payment",
         "Cancel payment",

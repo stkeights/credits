@@ -39,11 +39,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use xcr_cli::cli_scan_and_claim_stealth_v2_with_seed;
+use xcr_wallet::cli_scan_and_claim_stealth_v2_with_seed;
 use xcr_consensus::{
     GenesisStandbyStatus, MAINNET_BTC_GENESIS_CHECKPOINT, VerifiableGenesisBeacon,
 };
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::{
     gpu_zk_device_name, is_gpu_zk_boost_enabled, local_gpu_zk_evals_per_sec,
     local_ponc_epoch_weight, local_ponc_hashrate_hps,
@@ -291,16 +291,16 @@ pub(super) fn poll_network_and_wallet(
         });
     }
 
-    let pocket_res = rpc_pool.call_prefer_primary(
+    let account_res = rpc_pool.call_prefer_primary(
         primary,
         fallback,
-        &NodeRpcRequest::GetPocket { address: addr },
+        &NodeRpcRequest::GetAccount { address: addr },
     );
 
-    if let Ok(NodeRpcResponse::PocketInfo { found, balance, .. }) = pocket_res {
+    if let Ok(NodeRpcResponse::AccountInfo { found, balance, .. }) = account_res {
         // Keep the tax history in step with the balance (only while unlocked: it's encrypted
         // with the seed). Changes while locked are picked up at the next unlocked reading.
-        // It counts Pocket plus Safety Vault, both read now, so moving XCR into the Safety
+        // It counts Account plus Safety Vault, both read now, so moving XCR into the Safety
         // Vault and back home is not taken for income (see `observe_with_vault`).
         let vault = match rpc_pool.call_prefer_primary(
             primary,
@@ -313,14 +313,14 @@ pub(super) fn poll_network_and_wallet(
         if let Some(seed) = seed_here()
             && let Some(vault) = &vault
         {
-            let pocket = if found { balance } else { Amount::ZERO };
+            let account = if found { balance } else { Amount::ZERO };
             if let Some((kind, amount)) =
-                observe_with_vault(app_dir, addr, active_mode, &seed, pocket, vault, state)
+                observe_with_vault(app_dir, addr, active_mode, &seed, account, vault, state)
             {
                 crate::safety_tab::after_balance_change(state, kind, amount);
             }
         }
-        // A withdrawal home landing in the Pocket is the person's own money coming back, not
+        // A withdrawal home landing in the Account is the person's own money coming back, not
         // something earned or received: the feed says so, as the history does.
         let from_vault = vault.as_ref().map_or(Amount::ZERO, |v| {
             feed_returned_home(addr, active_mode, v, state)
@@ -447,11 +447,14 @@ pub(super) fn poll_network_and_wallet(
             super::tax::stamp_new_payments(app_dir, addr, active_mode, seed, &feeds);
         }
         cancellable::poll(app_dir, state, seed, primary);
-        if seed.is_some() && read_state(state).node_online {
+        if let Some(s) = seed
+            && read_state(state).node_online
+        {
             refresh_vault_and_legacy_from_node(
                 app_dir,
                 active_mode,
                 addr,
+                &s,
                 primary,
                 fallback,
                 state,

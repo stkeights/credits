@@ -138,7 +138,7 @@ pub fn keep_loaded(snap: &UiSnapshot, st: &mut SafetyUi, cmd_tx: &Sender<UserCom
     if !snap.initialized || snap.locked {
         return;
     }
-    let scope = (snap.pocket_address, snap.active_mode);
+    let scope = (snap.account_address, snap.active_mode);
     if st.loaded_for != Some(scope) {
         st.loaded_for = Some(scope);
         let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::RefreshVaultAndLegacy));
@@ -268,7 +268,7 @@ fn live_veto_banner(
             .on_hover_text("Tells the network this wallet is in use, as any payment does.")
             .clicked()
         {
-            let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::HeartbeatPing));
+            let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::ProofOfLife));
         }
     });
     ui.add_space(space::SM);

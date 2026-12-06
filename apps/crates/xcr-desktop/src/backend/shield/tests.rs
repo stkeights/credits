@@ -96,7 +96,7 @@ fn the_shield_holds_large_payments_to_new_recipients_and_the_form_knows_before_s
     });
     let snap = read_state(&state);
     assert!(snap.shield.loaded, "the shield is read when a wallet opens");
-    assert_eq!(snap.shield.owner, snap.pocket_address);
+    assert_eq!(snap.shield.owner, snap.account_address);
     assert!(!snap.shield.policy.enabled);
 
     let window = xcr_sdk::co_pilot::DEFAULT_SHIELD_WINDOW_SECS;
@@ -111,7 +111,7 @@ fn the_shield_holds_large_payments_to_new_recipients_and_the_form_knows_before_s
         Some("Your scam shield is on.")
     );
     assert!(snap.shield.policy.enabled);
-    assert!(shield_book_path(&dir, &snap.pocket_address, snap.active_mode).exists());
+    assert!(shield_book_path(&dir, &snap.account_address, snap.active_mode).exists());
 
     let big = Amount::from_credits(120).unwrap();
     let small = Amount::from_credits(10).unwrap();

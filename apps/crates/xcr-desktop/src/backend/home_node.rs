@@ -402,7 +402,7 @@ pub(super) fn refresh(real: &Path, state: &super::SharedUiState) {
         real,
         st.active_mode,
         own_key(&st, st.active_mode),
-        st.pocket_address,
+        st.account_address,
     );
     if st.home_node != v {
         mutate_state(state, |s| s.home_node = v);

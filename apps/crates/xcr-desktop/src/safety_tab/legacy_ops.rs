@@ -37,12 +37,12 @@
 
 use std::fmt::Display;
 
-use xcr_cli::vault_and_legacy_cli::{
+use xcr_wallet::legacy_cli::{
     build_legacy_policy_from_specs, cancel_legacy_claim_with_seed, export_executor_card,
     heartbeat_ping_with_seed, scan_and_optionally_claim_finalized_legacies_with_seed,
     set_legacy_policy_with_seed,
 };
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 use crate::backend::{
@@ -123,7 +123,7 @@ pub(super) fn save_plan(cmd: SafetyCommand, ctx: &SafetyCtx<'_>) {
             false,
         );
     }
-    let target = (snap.active_mode, snap.pocket_address);
+    let target = (snap.active_mode, snap.account_address);
     let wallet_opt =
         (!decoy_open(ctx.app_dir) && ctx.wallet_file.exists()).then_some(ctx.wallet_file);
     let policy = match ctx.ask_either_node(|node| {
@@ -169,7 +169,7 @@ pub(super) fn clear_plan(ctx: &SafetyCtx<'_>) {
         return;
     };
     let snap = read_state(ctx.state);
-    let target = (snap.active_mode, snap.pocket_address);
+    let target = (snap.active_mode, snap.account_address);
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let res =
         ctx.ask_either_node(|node| set_legacy_policy_with_seed(&wallet.seed, None, fee, node));
@@ -193,7 +193,7 @@ pub(super) fn heartbeat_ping(ctx: &SafetyCtx<'_>) {
         return;
     };
     let snap = read_state(ctx.state);
-    let target = (snap.active_mode, snap.pocket_address);
+    let target = (snap.active_mode, snap.account_address);
     let res = ctx.ask_either_node(|node| heartbeat_ping_with_seed(&wallet.seed, node));
     let words = FailureWords {
         refused: "The network didn't take the check-in",
@@ -218,7 +218,7 @@ pub(super) fn cancel_claim(ctx: &SafetyCtx<'_>) {
     let seed = wallet.seed;
     let snap = read_state(ctx.state);
     let mode = snap.active_mode;
-    let owner = snap.pocket_address;
+    let owner = snap.account_address;
     let (g_ctx, wots_ready) =
         probe_device_wots_guardian(&wallet.data_dir, mode, seed, ctx.primary, ctx.state);
     let with_wallet_key =
@@ -288,7 +288,7 @@ pub(super) fn scan_finalized(ctx: &SafetyCtx<'_>) {
     let seed = &wallet.seed;
     let snap = read_state(ctx.state);
     let mode = snap.active_mode;
-    let owner = snap.pocket_address;
+    let owner = snap.account_address;
     let res = ctx.ask_either_node(|node| {
         scan_and_optionally_claim_finalized_legacies_with_seed(seed, None, true, node)
     });
@@ -325,7 +325,7 @@ pub(super) fn scan_finalized(ctx: &SafetyCtx<'_>) {
     }
     let count = found.len();
     mutate_state(ctx.state, |st| {
-        if st.active_mode == mode && st.pocket_address == owner {
+        if st.active_mode == mode && st.account_address == owner {
             st.legacy.finalized_gifts = found;
             st.legacy.last_gift_scan_count = Some(count);
         }

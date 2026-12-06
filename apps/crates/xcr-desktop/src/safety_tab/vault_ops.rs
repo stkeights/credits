@@ -43,7 +43,7 @@ pub(super) fn refresh(ctx: &SafetyCtx<'_>) {
         return;
     };
     let snap = read_state(ctx.state);
-    ctx.refresh_vault_and_legacy(&wallet, snap.active_mode, snap.pocket_address);
+    ctx.refresh_vault_and_legacy(&wallet, snap.active_mode, snap.account_address);
 }
 
 /// Queues a withdrawal to `destination`, or to the wallet itself when it is blank.

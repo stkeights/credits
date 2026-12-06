@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use xcr_crypto::PublicKey;
-use xcr_net::PeerBook;
+use xcr_net_link::PeerBook;
 use xcr_node::{
     current_ponc_miner_threads, is_gpu_zk_boost_enabled, set_gpu_zk_boost_enabled,
     set_ponc_miner_threads,

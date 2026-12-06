@@ -40,7 +40,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
+use xcr_wallet::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
 use xcr_sdk::CashLink;
 use xcr_types::{Address, Amount, Hash32};
 
@@ -56,7 +56,7 @@ use super::view::{PaymentsUi, fee, now_unix, render_more, take_code_from_send_bo
 const SEED: [u8; 32] = [0x5a; 32];
 
 fn me() -> Address {
-    xcr_sdk::pocket_keypair(&SEED).address()
+    xcr_sdk::account_keypair(&SEED).address()
 }
 
 fn xcr(n: u64) -> Amount {
@@ -66,7 +66,7 @@ fn xcr(n: u64) -> Amount {
 fn wallet() -> UiSnapshot {
     UiSnapshot {
         initialized: true,
-        pocket_address: me(),
+        account_address: me(),
         balance: xcr(100),
         ..UiSnapshot::default()
     }

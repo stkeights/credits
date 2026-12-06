@@ -187,7 +187,7 @@ pub(super) fn show(
         match plate::rebuild(&cells) {
             Ok(r) => {
                 let keys = xcr_sdk::network_seed(r.seed.as_bytes(), network);
-                let address = xcr_sdk::pocket_keypair(&keys).address().short_hex();
+                let address = xcr_sdk::account_keypair(&keys).address().short_hex();
                 st.found = Some(Found {
                     words: r.words.clone(),
                     filled_in: r.filled_in.clone(),

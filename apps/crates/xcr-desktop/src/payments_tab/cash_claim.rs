@@ -36,7 +36,7 @@
 //! you, and review.
 
 use eframe::egui;
-use xcr_cli::cash_links::{CashLinkState, read_cash_link};
+use xcr_wallet::cash_links::{CashLinkState, read_cash_link};
 use xcr_sdk::cash_links::normalize_cash_link_pin;
 use xcr_sdk::format_utc_minute;
 use xcr_ui::{Banner, Icon, TextField, Tone, space};

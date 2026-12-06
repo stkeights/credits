@@ -38,7 +38,7 @@
 //! Mobile's.
 //!
 //! A child of `backend`, so it runs with the [`Worker`]'s helpers. The lock is an ordinary
-//! Credits hash-locked payment signed here (`xcr_cli::cli_htlc_lock_with_seed`, which also runs
+//! Credits hash-locked payment signed here (`xcr_wallet::cli_htlc_lock_with_seed`, which also runs
 //! core's co-pilot check), tied to the invoice's payment hash with a time limit inside the
 //! invoice's expiry, as core's `cli_lock_xcr_to_bolt11` does. That core function opens a wallet
 //! file by its path, which the app can't hand it, so its time-limit rule is applied here
@@ -53,8 +53,8 @@ use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use xcr_cli::swaps::{self, HtlcView, map_wire_htlcs};
-use xcr_net::NodeRpcResponse;
+use xcr_wallet::swaps::{self, HtlcView, map_wire_htlcs};
+use xcr_net_link::NodeRpcResponse;
 use xcr_sdk::{htlc_lock_signing_digest, random_salt16};
 use xcr_types::{Address, Amount, Hash32};
 
@@ -118,14 +118,14 @@ impl Trigger {
             self.scope = None;
             return None;
         }
-        let scope = Some((st.pocket_address, st.active_mode));
+        let scope = Some((st.account_address, st.active_mode));
         if self.scope != scope {
             *self = Self { scope, last: None };
             return Some(LightningCommand::Load);
         }
-        let items = st.lightning.items_for(st.pocket_address, st.active_mode);
+        let items = st.lightning.items_for(st.account_address, st.active_mode);
         let due =
-            !lightning::due_back(items, &st.atomic_swaps.htlcs, &st.pocket_address, now).is_empty();
+            !lightning::due_back(items, &st.atomic_swaps.htlcs, &st.account_address, now).is_empty();
         let quiet = self.last.is_none_or(|t| t.elapsed() >= MIN_GAP);
         if st.node_online && due && quiet {
             self.last = Some(Instant::now());
@@ -255,7 +255,7 @@ impl Worker<'_> {
 
     /// The network's locks, read now, and kept in the snapshot for the screens.
     pub(super) fn fresh_htlcs(&self) -> Result<Vec<HtlcView>, String> {
-        let list = xcr_cli::cli_htlc_list(self.endpoint()).map_err(|e| network_error(&e))?;
+        let list = xcr_wallet::cli_htlc_list(self.endpoint()).map_err(|e| network_error(&e))?;
         let htlcs = map_wire_htlcs(list);
         mutate_state(self.state(), |st| st.atomic_swaps.htlcs = htlcs.clone());
         Ok(htlcs)
@@ -268,8 +268,8 @@ impl Worker<'_> {
             return;
         };
         let st = read_state(self.state());
-        let items = st.lightning.items_for(st.pocket_address, st.active_mode);
-        let due: Vec<LnItem> = lightning::due_back(items, &htlcs, &st.pocket_address, now_secs())
+        let items = st.lightning.items_for(st.account_address, st.active_mode);
+        let due: Vec<LnItem> = lightning::due_back(items, &htlcs, &st.account_address, now_secs())
             .into_iter()
             .cloned()
             .collect();
@@ -314,8 +314,16 @@ impl Worker<'_> {
         // The lock's ID, worked out as core signs it, kept before anything is sent: an answer
         // lost on a poor connection never loses track of the XCR.
         let salt = random_salt16("XCR.DESKTOP.LIGHTNING_LOCK.V1");
-        let escrow_id =
-            htlc_lock_signing_digest(&me, &maker, xcr, fee(), &inv.payment_hash, expiry, &salt);
+        let escrow_id = htlc_lock_signing_digest(
+            &self.chain(),
+            &me,
+            &maker,
+            xcr,
+            fee(),
+            &inv.payment_hash,
+            expiry,
+            &salt,
+        );
         let item = LnItem {
             role: Role::Payer,
             escrow_id,
@@ -328,7 +336,7 @@ impl Worker<'_> {
         if !self.update_lightning(seed, |items| lightning::upsert(items, item)) {
             return;
         }
-        let res = xcr_cli::cli_htlc_lock_with_seed(
+        let res = xcr_wallet::cli_htlc_lock_with_seed(
             seed,
             &lightning::full_address(&maker),
             xcr,

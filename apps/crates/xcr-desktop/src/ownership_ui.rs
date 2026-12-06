@@ -39,7 +39,7 @@ use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_cli::deeds_and_endorsements::{
+use xcr_wallet::{
     DeedView, EndorsementView, check_deed_fields, check_endorsement_fields, deed_fee,
 };
 use xcr_types::Address;
@@ -229,7 +229,7 @@ pub fn render_deeds_and_endorsements(ui: &mut egui::Ui, cx: &Cx, st: &mut Owners
     if snap.locked || !snap.initialized {
         return;
     }
-    let key = (snap.pocket_address, snap.active_mode);
+    let key = (snap.account_address, snap.active_mode);
     if !snap.ownership.is_loaded_for(&key) && st.requested_for != Some(key) {
         st.requested_for = Some(key);
         send(cmd_tx, OwnershipCommand::Refresh);
@@ -252,7 +252,7 @@ fn render_deeds_card(
     cmd_tx: &mpsc::Sender<UserCommand>,
     pal: &ThemePalette,
 ) {
-    let me = snap.pocket_address;
+    let me = snap.account_address;
     let own = &snap.ownership;
     let th = kit::theme(pal);
     let (_, refresh) = kit::card_with_action(ui, &th, "Deeds", "Refresh", |ui| {
@@ -350,7 +350,7 @@ fn render_deed_details(
     deed: &DeedView,
     history: &[(u64, String)],
 ) {
-    let me = snap.pocket_address;
+    let me = snap.account_address;
     ui.add_space(4.0);
     pal.well_frame(12, 8).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -562,7 +562,7 @@ fn render_endorsements_card(
     cmd_tx: &mpsc::Sender<UserCommand>,
     pal: &ThemePalette,
 ) {
-    let me = snap.pocket_address;
+    let me = snap.account_address;
     let own = &snap.ownership;
     let now = now_unix();
     kit::card(ui, &kit::theme(pal), "Endorsements", |ui| {
@@ -767,7 +767,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
     if snap.locked || !snap.initialized {
         return;
     }
-    let key = (snap.pocket_address, snap.active_mode);
+    let key = (snap.account_address, snap.active_mode);
     if !snap.ownership.is_loaded_for(&key) && st.requested_for != Some(key) {
         st.requested_for = Some(key);
         send(cmd_tx, OwnershipCommand::Refresh);
@@ -821,7 +821,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
         );
         ui.label(format!(
             "Approved senders, always accepted (@handles or addresses, one per line, up to {}):",
-            xcr_cli::deposit_filter::MAX_ALLOWLIST
+            xcr_wallet::deposit_filter::MAX_ALLOWLIST
         ));
         ui.add(
             kit::input_multiline(&mut st.filter_allowlist)
@@ -834,10 +834,10 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
         } else {
             xcr_sdk::parse_decimal_xcr(st.filter_min.trim())
         };
-        let allowlist = xcr_cli::deposit_filter::split_allowlist(&st.filter_allowlist);
+        let allowlist = xcr_wallet::deposit_filter::split_allowlist(&st.filter_allowlist);
         let check = match min {
             None => Err("Enter the minimum as an amount, e.g. 1.00."),
-            Some(_) if allowlist.len() > xcr_cli::deposit_filter::MAX_ALLOWLIST => {
+            Some(_) if allowlist.len() > xcr_wallet::deposit_filter::MAX_ALLOWLIST => {
                 Err("That's more approved senders than a filter holds.")
             }
             Some(m) if m.is_zero() && !st.filter_only_approved => {
@@ -900,7 +900,7 @@ mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use xcr_cli::deeds_and_endorsements::EndorsementView;
+    use xcr_wallet::EndorsementView;
     use xcr_types::{Amount, Hash32};
 
     fn me() -> Address {
@@ -921,7 +921,7 @@ mod tests {
     fn snapshot() -> UiSnapshot {
         let mut s = UiSnapshot {
             initialized: true,
-            pocket_address: me(),
+            account_address: me(),
             full_address_hex: hex(&me()),
             balance: Amount::from_credits(10).unwrap(),
             ..UiSnapshot::default()

@@ -37,18 +37,18 @@
 //! shop's void note.
 //!
 //! A child of `backend`, so it runs with the [`Worker`]'s helpers. The deed itself is core's
-//! (`xcr_cli::deeds_and_endorsements`): issued here rather than through the Ownership panel's
+//! (`xcr_wallet`): issued here rather than through the Ownership panel's
 //! command because the warranty book needs the new deed's id, which that command keeps to
 //! itself. The same steps and words as Credits Mobile's `controller/warranty.rs`.
 
 use std::path::PathBuf;
 
-use xcr_cli::deeds_and_endorsements::{
+use xcr_wallet::{
     DeedView, deed_fee, issue_deed_with_seed, list_deeds_and_endorsements,
     lookup_deed_or_endorsement,
 };
-use xcr_cli::ownership_panel::journal_file_name;
-use xcr_net::NodeRpcResponse;
+use xcr_wallet::ownership_panel::journal_file_name;
+use xcr_net_link::NodeRpcResponse;
 use xcr_types::Hash32;
 
 use super::mutate_state as mutate;
@@ -187,7 +187,7 @@ impl Worker<'_> {
             .cloned()
             .collect();
         mutate(self.state(), |s| {
-            if (s.pocket_address, s.active_mode) != here {
+            if (s.account_address, s.active_mode) != here {
                 return;
             }
             let fresh = s.warranty.loaded_for != Some(here);
@@ -409,7 +409,7 @@ mod tests {
         let s = app.snap();
         assert_eq!(
             s.warranty.loaded_for,
-            Some((s.pocket_address, s.active_mode))
+            Some((s.account_address, s.active_mode))
         );
         assert_eq!(s.warranty.issued.len(), 1);
         assert_eq!(
@@ -435,7 +435,7 @@ mod tests {
         let s = app.snap();
         assert_eq!(
             s.warranty.loaded_for,
-            Some((s.pocket_address, s.active_mode))
+            Some((s.account_address, s.active_mode))
         );
         assert!(s.warranty.issued.is_empty() && s.warranty.held.is_empty());
         app.worker(|w| {

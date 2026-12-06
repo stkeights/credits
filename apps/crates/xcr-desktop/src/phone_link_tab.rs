@@ -95,7 +95,7 @@ fn network_words(mode: ActiveNetworkMode) -> &'static str {
 
 /// The view for the wallet and network open now; an empty one while another's is loaded.
 fn view(snap: &UiSnapshot) -> HomeNodeView {
-    if snap.home_node.scope == Some((snap.pocket_address, snap.active_mode)) {
+    if snap.home_node.scope == Some((snap.account_address, snap.active_mode)) {
         snap.home_node.clone()
     } else {
         HomeNodeView::default()
@@ -108,7 +108,7 @@ pub fn render(ui: &mut egui::Ui, cx: &mut Cx) {
     let mut st: PhoneLinkUi = ui.data_mut(|d| d.get_temp(id).unwrap_or_default());
     // A wallet or network the card hasn't been read for yet: read it now rather than at the
     // poller's next round.
-    let now = Some((cx.snap.pocket_address, cx.snap.active_mode));
+    let now = Some((cx.snap.account_address, cx.snap.active_mode));
     if cx.snap.home_node.scope != now && st.asked != now {
         st.asked = now;
         cx.send(UserCommand::HomeNode(HomeNodeCommand::Refresh));

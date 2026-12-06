@@ -57,9 +57,9 @@
 //! throwaway folder), so it shows nothing there that an ordinary new wallet would not.
 
 use eframe::egui;
-use xcr_cli::cancellable::time_left_label;
-use xcr_cli::co_pilot::WatchedStatus;
-use xcr_cli::milestone_pledges::MilestoneOutcome;
+use xcr_wallet::cancellable::time_left_label;
+use xcr_wallet::co_pilot::WatchedStatus;
+use xcr_wallet::milestone_pledges::MilestoneOutcome;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Address, Amount};
 use xcr_ui::{Avatar, Banner, Icon, ListRow, StatusChip, Tone, space};
@@ -135,7 +135,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 /// Everything that needs the person now, most urgent first.
 pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
     let mut out = Vec::new();
-    let here = Some((snap.pocket_address, snap.active_mode));
+    let here = Some((snap.account_address, snap.active_mode));
     let show = |a: Amount| snap.display_amount(a);
     let mut add = |urgency, by_unix, title: String, detail: String, icon, tone, go| {
         out.push(Prompt {
@@ -395,7 +395,7 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
             .cash_links
             .mine
             .iter()
-            .filter(|v| xcr_cli::cash_links::cash_link_needs_take_back(v, now))
+            .filter(|v| xcr_wallet::cash_links::cash_link_needs_take_back(v, now))
             .collect();
         if let Some(first) = expired.first() {
             let total = expired
@@ -502,7 +502,7 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
 /// on the command thread for nothing.
 pub fn refresh_once(cx: &Cx, done_for: &mut Option<(Address, ActiveNetworkMode)>) {
     let snap = cx.snap;
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     if !snap.node_online || snap.locked || !snap.initialized || *done_for == Some(here) {
         return;
     }
@@ -688,7 +688,7 @@ mod tests {
         use crate::backend::metered::WrittenCheque;
         let mut snap = crate::screenshots::sample(false);
         let now = kit::now_unix();
-        snap.metered.owner = Some((snap.pocket_address, snap.active_mode));
+        snap.metered.owner = Some((snap.account_address, snap.active_mode));
         snap.metered.written = vec![WrittenCheque {
             check_id: xcr_types::Hash32([9; 32]),
             payee: Address::from_bytes([4; 32]),

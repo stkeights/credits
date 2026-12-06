@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Together, "Split costs": share costs with friends (`xcr_cli::group_tabs`).
+//! Together, "Split costs": share costs with friends (`xcr_wallet::group_tabs`).
 //!
 //! Friends keep a group on their own devices and pass codes to each other: an invitation to
 //! join, an entry for each shared cost, and each person's agreement to their share. Nothing

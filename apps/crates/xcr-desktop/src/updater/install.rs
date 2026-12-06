@@ -87,7 +87,7 @@ pub fn install_and_relaunch(
             ));
         };
         let exe_name = exe.file_name().unwrap_or_default();
-        macos::install_bundle(staged_path, &bundle, exe_name)?;
+        macos::install_bundle(bytes, &bundle, exe_name)?;
         let _ = fs::remove_file(staged_path);
         let opened = std::process::Command::new("/usr/bin/open")
             .arg("-n")
@@ -306,14 +306,30 @@ fn split_parent(path: &Path) -> io::Result<(&Path, &OsStr)> {
     }
 }
 
+/// Designated macOS code-signing requirement pinned by the self-updater: bundle identifier
+/// `io.github.xcr-org.credits-desktop` anchored under Apple's root CA (`anchor apple generic`).
+pub const MACOS_DESIGNATED_REQUIREMENT: &str =
+    "=identifier \"io.github.xcr-org.credits-desktop\" and anchor apple generic";
+
+/// Resolves `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` without falling back
+/// to CWD or `PATH`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn windows_powershell_binary(
+    system_root: Option<&OsStr>,
+) -> io::Result<PathBuf> {
+    let sys32 = crate::updater::windows_system32_binary(system_root, "WindowsPowerShell")?;
+    Ok(sys32.join("v1.0").join("powershell.exe"))
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use std::process::Command;
 
-    /// Unpacks the verified archive beside `bundle`, checks the bundle in it, and swaps it in.
+    /// Unpacks the verified archive bytes beside `bundle`, checks the bundle in it, and swaps it in.
     pub(super) fn install_bundle(
-        zip: &Path,
+        verified_zip_bytes: &[u8],
         bundle: &Path,
         exe_name: &OsStr,
     ) -> Result<(), String> {
@@ -321,20 +337,27 @@ mod macos {
         let pid = std::process::id();
         let staging = dir.join(format!(".{}.update-{pid}", name.to_string_lossy()));
         let _ = fs::remove_dir_all(&staging);
-        fs::create_dir(&staging).map_err(|e| {
-            format!(
-                "couldn't write beside {}: {e}. Install the new updated version with its installer.",
-                bundle.display()
-            )
-        })?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|e| {
+                format!(
+                    "couldn't write beside {}: {e}. Install the new updated version with its installer.",
+                    bundle.display()
+                )
+            })?;
         let result = (|| {
+            let zip = staging.join("verified-update.app.zip");
+            xcr_secrets::write_owner_only_file(&zip, verified_zip_bytes)
+                .map_err(|e| format!("couldn't stage verified archive: {e}"))?;
             // `ditto` keeps the bundle's extended attributes and signature exactly as signed.
             let status = Command::new("/usr/bin/ditto")
                 .args(["-x", "-k"])
-                .arg(zip)
+                .arg(&zip)
                 .arg(&staging)
                 .status()
                 .map_err(|e| format!("couldn't unpack the update: {e}"))?;
+            let _ = fs::remove_file(&zip);
             if !status.success() {
                 return Err(format!("unpacking the update failed ({status})"));
             }
@@ -348,14 +371,22 @@ mod macos {
         result
     }
 
-    /// `codesign --verify --deep --strict`, where the tool exists (it ships with macOS).
+    /// `codesign --verify --deep --strict -R ...`, failing closed if `/usr/bin/codesign` is absent.
     fn codesign_verify(app: &Path) -> Result<(), String> {
         let codesign = Path::new("/usr/bin/codesign");
-        if !codesign.exists() {
-            return Ok(());
+        if !codesign.is_file() {
+            return Err(String::from(
+                "couldn't verify the update because /usr/bin/codesign is missing",
+            ));
         }
         let out = Command::new(codesign)
-            .args(["--verify", "--deep", "--strict"])
+            .args([
+                "--verify",
+                "--deep",
+                "--strict",
+                "-R",
+                MACOS_DESIGNATED_REQUIREMENT,
+            ])
             .arg(app)
             .output()
             .map_err(|e| format!("couldn't run codesign: {e}"))?;
@@ -431,37 +462,54 @@ mod windows {
         }
 
         // Fallback: if antivirus or a previously renamed `.old` handle blocked the in-place
-        // rename (`os error 5`), spawn a silent post-exit PowerShell swapper that waits for `pid`
-        // to exit, copies the verified staged binary into place, and relaunches.
+        // rename (`os error 5`), write the in-memory verified `bytes` to an owner-only staging
+        // file and pass an inline SHA-256-verifying command directly to System32 PowerShell
+        // (never writing a `.ps1` file on disk and re-checking SHA-256 right before moving).
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let helper_ps1 = app_dir.join("apply_staged_update.ps1");
+        let post_exit_dir = app_dir.join("updates");
+        xcr_secrets::ensure_owner_only_dir(app_dir)
+            .map_err(|e| format!("couldn't secure app folder: {e}"))?;
+        xcr_secrets::ensure_owner_only_dir(&post_exit_dir)
+            .map_err(|e| format!("couldn't secure update staging folder: {e}"))?;
+        let verified_stage = post_exit_dir.join(format!("verified-{pid}.exe"));
+        let _ = fs::remove_file(&verified_stage);
+        xcr_secrets::write_owner_only_file(&verified_stage, bytes)
+            .map_err(|e| format!("couldn't write verified update image: {e}"))?;
+
+        let expected_sha256 = xcr_sdk::hex_encode(&xcr_crypto::sha256(bytes));
+        let verified_esc = verified_stage.to_string_lossy().replace('\'', "''");
         let staged_esc = staged_path.to_string_lossy().replace('\'', "''");
         let target_esc = target_exe.to_string_lossy().replace('\'', "''");
         let old_esc = old_exe.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "Wait-Process -Id {pid} -Timeout 12 -ErrorAction SilentlyContinue\r\n\
-             Start-Sleep -Milliseconds 350\r\n\
-             if (Test-Path -LiteralPath '{target_esc}') {{\r\n\
-                 Move-Item -Force -LiteralPath '{target_esc}' -Destination '{old_esc}' -ErrorAction SilentlyContinue\r\n\
-             }}\r\n\
-             Copy-Item -Force -LiteralPath '{staged_esc}' -Destination '{target_esc}'\r\n\
-             Remove-Item -Force -LiteralPath '{staged_esc}' -ErrorAction SilentlyContinue\r\n\
-             Start-Process -FilePath '{target_esc}'\r\n"
+        let command = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             Wait-Process -Id {pid} -Timeout 12 -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 350; \
+             $h = (Get-FileHash -LiteralPath '{verified_esc}' -Algorithm SHA256).Hash.ToLowerInvariant(); \
+             if ($h -ne '{expected_sha256}') {{ Remove-Item -Force -LiteralPath '{verified_esc}' -ErrorAction SilentlyContinue; exit 1 }}; \
+             if (Test-Path -LiteralPath '{target_esc}') {{ \
+                 Move-Item -Force -LiteralPath '{target_esc}' -Destination '{old_esc}' -ErrorAction SilentlyContinue \
+             }}; \
+             Move-Item -Force -LiteralPath '{verified_esc}' -Destination '{target_esc}'; \
+             Remove-Item -Force -LiteralPath '{staged_esc}' -ErrorAction SilentlyContinue; \
+             $h2 = (Get-FileHash -LiteralPath '{target_esc}' -Algorithm SHA256).Hash.ToLowerInvariant(); \
+             if ($h2 -ne '{expected_sha256}') {{ exit 1 }}; \
+             Start-Process -FilePath '{target_esc}'"
         );
-        fs::write(&helper_ps1, script).map_err(|e| format!("helper script write failed: {e}"))?;
 
-        let mut cmd = Command::new("powershell.exe");
+        let ps_exe = windows_powershell_binary(std::env::var_os("SystemRoot").as_deref())
+            .map_err(|e| format!("couldn't locate System32 PowerShell: {e}"))?;
+        let mut cmd = Command::new(ps_exe);
         cmd.args([
             "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
+            "-NonInteractive",
             "-WindowStyle",
             "Hidden",
-            "-File",
+            "-Command",
+            &command,
         ])
-        .arg(&helper_ps1)
         .creation_flags(CREATE_NO_WINDOW);
 
         cmd.spawn()
@@ -647,5 +695,23 @@ mod tests {
         fs::create_dir_all(dir.join("none")).unwrap();
         assert!(find_unpacked_app(&dir.join("none")).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_powershell_and_macos_requirement_are_strictly_pinned() {
+        assert!(MACOS_DESIGNATED_REQUIREMENT.contains("io.github.xcr-org.credits-desktop"));
+        assert!(MACOS_DESIGNATED_REQUIREMENT.contains("anchor apple generic"));
+        assert!(windows_powershell_binary(None).is_err());
+        assert!(windows_powershell_binary(Some(OsStr::new("relative"))).is_err());
+        let ps = windows_powershell_binary(Some(OsStr::new(r"C:\Windows"))).unwrap();
+        assert!(
+            ps.to_string_lossy()
+                .ends_with(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                || ps
+                    .to_string_lossy()
+                    .ends_with("System32/WindowsPowerShell/v1.0/powershell.exe"),
+            "{}",
+            ps.display()
+        );
     }
 }

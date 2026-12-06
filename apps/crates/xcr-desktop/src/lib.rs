@@ -643,7 +643,7 @@ mod glyph_tests {
         let mut missing: Vec<char> = SOURCES
             .iter()
             .chain(xcr_sdk::SDK_UI_MESSAGE_SOURCES.iter())
-            .chain(xcr_cli::CLI_UI_MESSAGE_SOURCES.iter())
+            .chain(xcr_wallet::CLI_UI_MESSAGE_SOURCES.iter())
             .flat_map(|(_, s)| drawn_lines(s).flat_map(|(_, l)| l.chars()))
             .filter(|c| !c.is_ascii() && *c != '\u{200d}' && *c != '\u{fe0f}')
             .filter(|c| !ctx.fonts(|f| f.has_glyph(&font, *c)))

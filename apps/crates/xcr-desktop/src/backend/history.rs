@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Tax records: the wallet's encrypted history, kept in step with its balance (`xcr_sdk::PocketBook`).
+//! Tax records: the wallet's encrypted history, kept in step with its balance (`xcr_sdk::AccountBook`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -44,7 +44,7 @@ use super::command::UserCommand;
 use super::dispatch::CommandCtx;
 use super::snapshot::{ActiveNetworkMode, SharedUiState, mutate_state, read_state, set_toast};
 
-static POCKET_BOOK: Mutex<Option<xcr_sdk::PocketBook>> = Mutex::new(None);
+static ACCOUNT_BOOK: Mutex<Option<xcr_sdk::AccountBook>> = Mutex::new(None);
 
 /// One history per wallet and network, so practice coins never mix with real ones.
 fn history_file(app_dir: &Path, addr: Address, mode: ActiveNetworkMode) -> PathBuf {
@@ -60,21 +60,21 @@ pub(super) fn with_book<R>(
     app_dir: &Path,
     addr: Address,
     mode: ActiveNetworkMode,
-    f: impl FnOnce(&mut xcr_sdk::PocketBook) -> R,
+    f: impl FnOnce(&mut xcr_sdk::AccountBook) -> R,
 ) -> R {
     let path = history_file(app_dir, addr, mode);
-    let mut guard = POCKET_BOOK.lock().unwrap();
+    let mut guard = ACCOUNT_BOOK.lock().unwrap();
     if guard
         .as_ref()
         .is_none_or(|b| b.history_path() != path.as_path())
     {
         count_the_safety_vault_from_now(&path);
-        *guard = Some(xcr_sdk::PocketBook::open(path));
+        *guard = Some(xcr_sdk::AccountBook::open(path));
     }
     f(guard.as_mut().expect("just opened"))
 }
 
-/// The history's last balance used to be the Pocket alone; it is now Pocket plus Safety Vault.
+/// The history's last balance used to be the Account alone; it is now Account plus Safety Vault.
 /// Once per wallet, the old reading is set aside so the first new one starts the count again,
 /// instead of taking XCR already in the Safety Vault for a payment received.
 pub(super) fn count_the_safety_vault_from_now(history: &Path) {
@@ -96,7 +96,7 @@ pub(crate) fn record_in_book(
     memo: &str,
 ) {
     let snap = read_state(state);
-    with_book(app_dir, snap.pocket_address, snap.active_mode, |b| {
+    with_book(app_dir, snap.account_address, snap.active_mode, |b| {
         b.record(seed, kind, amount, reference, memo);
     });
 }

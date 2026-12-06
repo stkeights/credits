@@ -38,7 +38,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_cli::payments::PaymentsAction;
+use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
@@ -93,7 +93,7 @@ fn pay_local_invoice(
             .desired_width(ui.available_width() - 16.0),
     );
     let link = st.local_link.trim().to_owned();
-    let inv = (!link.is_empty()).then(|| xcr_cli::payments::read_local_invoice(&link));
+    let inv = (!link.is_empty()).then(|| xcr_wallet::payments::read_local_invoice(&link));
     if let Some(Err(e)) = &inv {
         ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
@@ -171,7 +171,7 @@ fn pay_local_invoice(
     }
 }
 
-fn local_invoice_review(snap: &UiSnapshot, q: &xcr_cli::payments::LocalQuote, now: u64) -> Review {
+fn local_invoice_review(snap: &UiSnapshot, q: &xcr_wallet::payments::LocalQuote, now: u64) -> Review {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let mut r = Review::new(
         "You're paying an invoice",
@@ -244,7 +244,7 @@ fn make_local_invoice(
         return;
     };
     let inv = xcr_sdk::checkout::LocalCurrencyInvoice {
-        recipient: xcr_types::Hash32(snap.pocket_address.0).to_hex(),
+        recipient: xcr_types::Hash32(snap.account_address.0).to_hex(),
         currency: INVOICE_CURRENCIES[st.local_make_currency.min(INVOICE_CURRENCIES.len() - 1)]
             .to_owned(),
         fiat_cents: cents,

@@ -43,10 +43,10 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::co_pilot::{self, GuardedSend, ShieldTo, send_with_shield};
-use xcr_cli::community::receipt_result;
-use xcr_cli::{SafeSendError, SafeSendOutcome, cli_resolve_pocket_address};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_wallet::co_pilot::{self, GuardedSend, ShieldTo, send_with_shield};
+use xcr_wallet::community::receipt_result;
+use xcr_wallet::{SafeSendError, SafeSendOutcome, cli_resolve_account_address};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::sign_parallel_lane_pay;
 
 use super::mutate_state as mutate;
@@ -145,7 +145,7 @@ impl Worker<'_> {
             paid_in: paid_in(&history, &book, &seed),
         };
         mutate(self.state(), |s| {
-            if (s.pocket_address, s.active_mode) == here {
+            if (s.account_address, s.active_mode) == here {
                 s.tills = view;
             }
         });
@@ -213,7 +213,7 @@ impl Worker<'_> {
         }
         let ep = self.endpoint();
         let text = plan.to.as_str();
-        let Ok(recipient) = cli_resolve_pocket_address(text, ep) else {
+        let Ok(recipient) = cli_resolve_account_address(text, ep) else {
             self.fail(format!(
                 "Couldn't find {} on the network. A refund on this till's lane goes to a public \
                  address or @handle that is registered.",
@@ -227,7 +227,7 @@ impl Worker<'_> {
             self.fail(e.to_string());
             return false;
         }
-        let me = xcr_sdk::pocket_keypair(seed).address();
+        let me = xcr_sdk::account_keypair(seed).address();
         let lane_seq = match rpc_call(
             ep,
             &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -246,8 +246,15 @@ impl Worker<'_> {
                 return false;
             }
         };
-        let (sender, sender_pubkey, tx_id, sig65) =
-            match sign_parallel_lane_pay(seed, &recipient, lane, lane_seq, plan.amount, fee()) {
+        let (sender, sender_pubkey, tx_id, signature_bytes) = match sign_parallel_lane_pay(
+            &self.chain(),
+            seed,
+            &recipient,
+            lane,
+            lane_seq,
+            plan.amount,
+            fee(),
+        ) {
                 Ok(x) => x,
                 Err(e) => {
                     self.fail(e);
@@ -265,7 +272,7 @@ impl Worker<'_> {
                 lane_seq,
                 amount: plan.amount,
                 fee: fee(),
-                sig65,
+                signature_bytes,
             },
             RPC_TIMEOUT,
         );
@@ -328,7 +335,7 @@ mod tests {
         app.run(UserCommand::Tills(TillsCommand::Save(front.clone())));
         let s = app.snap();
         assert_eq!(s.tills.setup, front);
-        assert_eq!(s.tills.loaded_for, Some((s.pocket_address, s.active_mode)));
+        assert_eq!(s.tills.loaded_for, Some((s.account_address, s.active_mode)));
         app.run(UserCommand::LockWallet);
         let before = files(&app.dir);
         assert!(before.iter().any(|f| f.starts_with("tills-")));

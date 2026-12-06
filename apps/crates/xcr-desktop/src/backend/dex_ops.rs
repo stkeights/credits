@@ -36,11 +36,11 @@
 
 use std::net::SocketAddr;
 
-use xcr_cli::{
+use xcr_wallet::{
     cli_best_price_swap_with_seed, cli_cancel_order_with_seed, cli_issue_token_with_seed,
     cli_place_order_with_seed, cli_pool_liquidity_with_seed,
 };
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
@@ -96,7 +96,7 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
                 return;
             }
         }
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         let salt = random_salt16("XCR.DESKTOP.SWAP.V1");
@@ -180,7 +180,7 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                 return;
             }
         }
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         let salt = random_salt16("XCR.DESKTOP.ORDER.V1");
@@ -236,7 +236,7 @@ pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) 
             return;
         };
         let snap = read_state(state);
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         let res = cli_cancel_order_with_seed(&seed, &order_id.to_hex(), ep);
@@ -314,7 +314,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
             });
             return;
         };
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         let salt = random_salt16("XCR.DESKTOP.POOL_LP.V1");
@@ -391,7 +391,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
             });
             return;
         }
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         let mint_salt = random_salt16("XCR.DESKTOP.TOKEN_ISSUE.V1");
@@ -474,5 +474,5 @@ pub(super) fn handle_refresh_exchange_now(ctx: &CommandCtx<'_>) {
     let snap = read_state(ctx.state);
     let primary = ctx.wallet_rpc_endpoint(snap.active_mode);
     let fallback = fallback_rpc_endpoint(snap.active_mode);
-    refresh_exchange_snapshot(snap.pocket_address, primary, fallback, ctx.state, None);
+    refresh_exchange_snapshot(snap.account_address, primary, fallback, ctx.state, None);
 }

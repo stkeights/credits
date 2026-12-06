@@ -44,8 +44,8 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_cli::cancellable::time_left_label;
-use xcr_cli::estate_seal::EstateStage;
+use xcr_wallet::cancellable::time_left_label;
+use xcr_wallet::estate_seal::EstateStage;
 use xcr_sdk::QrCode;
 use xcr_sdk::estate_seal::MAX_ESTATE_LETTER_BYTES;
 use xcr_ui::{Banner, Button, Icon, TextField, Theme, Tone, space};
@@ -399,6 +399,12 @@ pub(super) fn stage_text(stage: EstateStage) -> (String, bool) {
         EstateStage::NoPlan => (
             String::from(
                 "This account has no Legacy plan, so the cards can't claim anything. The owner may have removed it.",
+            ),
+            false,
+        ),
+        EstateStage::NotFinalized => (
+            String::from(
+                "The owner's plan isn't final yet, or there is none. While the owner may be alive, the network tells nobody else more. If they have died, the network begins the claim once they have been inactive for their plan's full period and makes the plan final after a grace period, when they could still stop it. Check again later.",
             ),
             false,
         ),

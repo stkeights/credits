@@ -84,7 +84,7 @@ fn wallet() -> UiSnapshot {
     exchange.rebuild_derived_caches();
     UiSnapshot {
         initialized: true,
-        pocket_address: Address([0x42; 32]),
+        account_address: Address([0x42; 32]),
         balance: Amount::from_credits(100).unwrap(),
         exchange,
         ..UiSnapshot::default()

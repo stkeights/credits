@@ -174,7 +174,7 @@ pub(super) fn stop_node_if_running(port_slot: &Arc<Mutex<Option<u16>>>) {
     if let Some(port) = maybe_port {
         wallet_route::forget_port(port);
         let local_ep = SocketAddr::from(([127, 0, 0, 1], port));
-        let _ = xcr_cli::cli_shutdown_daemon(local_ep);
+        let _ = xcr_wallet::cli_shutdown_daemon(local_ep);
         *port_slot.lock().unwrap() = None;
     }
 }

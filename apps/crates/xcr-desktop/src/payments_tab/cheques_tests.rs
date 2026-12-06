@@ -40,7 +40,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_sdk::{MeterReading, MeteredCheck, meter_keypair};
+use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
 use xcr_types::{Address, Amount, Hash32};
 
 use crate::backend::cash_links::CashLinkCommand;
@@ -55,7 +55,7 @@ use super::view::{PaymentsUi, now_unix, render_more, take_code_from_send_box};
 const SEED: [u8; 32] = [0x5a; 32];
 
 fn me() -> Address {
-    xcr_sdk::pocket_keypair(&SEED).address()
+    xcr_sdk::account_keypair(&SEED).address()
 }
 
 fn xcr(n: u64) -> Amount {
@@ -65,7 +65,7 @@ fn xcr(n: u64) -> Amount {
 fn wallet() -> UiSnapshot {
     UiSnapshot {
         initialized: true,
-        pocket_address: me(),
+        account_address: me(),
         balance: xcr(100),
         ..UiSnapshot::default()
     }
@@ -229,9 +229,11 @@ fn cancelling_a_cheque_reviews_it_first() {
 }
 
 /// A cheque from a payer to `payee`, and a reading for `total` on it.
-fn cheque_with_reading(payee: Address, total: Amount) -> (MeteredCheck, String, String) {
+fn cheque_with_reading(payee: Address, total: Amount) -> (MeteredCheque, String, String) {
+    let chain = wallet().active_mode.chain_domain();
     let secret = [0x71; 32];
-    let check = MeteredCheck::issue(
+    let check = MeteredCheque::issue(
+        &chain,
         &[0x72; 32],
         payee,
         xcr(30),
@@ -240,7 +242,7 @@ fn cheque_with_reading(payee: Address, total: Amount) -> (MeteredCheck, String, 
         [0x73; 16],
     )
     .unwrap();
-    let reading = MeterReading::sign(&secret, &check, total, None).unwrap();
+    let reading = MeterReading::sign(&chain, &secret, &check, total, None).unwrap();
     let (c, r) = (check.to_uri(), reading.to_uri());
     (check, c, r)
 }
@@ -295,9 +297,12 @@ fn a_cheque_for_someone_else_a_stray_reading_and_a_closed_cheque_cannot_be_cashe
     let (_, other_cheque, _) = cheque_with_reading(Address::from_bytes([0x74; 32]), total);
     let (mine, my_cheque, my_reading) = cheque_with_reading(me(), total);
     // A reading signed by another meter key.
+    let chain = wallet().active_mode.chain_domain();
     let stray = MeterReading::sign(
+        &chain,
         &[0x75; 32],
-        &MeteredCheck::issue(
+        &MeteredCheque::issue(
+            &chain,
             &[0x72; 32],
             me(),
             xcr(30),

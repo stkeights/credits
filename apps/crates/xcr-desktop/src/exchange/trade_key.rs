@@ -40,8 +40,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use xcr_crypto::{Keypair, PublicKey, domain_hash};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_sdk::{KEY_ROLE_TRADE_ONLY, sign_restricted_key_use};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_sdk::{KEY_ROLE_TRADE_ONLY, sign_restricted_key_use_with_fee};
 use xcr_types::{Address, Amount, Hash32};
 
 use super::random_salt16;
@@ -51,13 +51,14 @@ pub fn derive_trade_key_seed(master_seed: &[u8; 32]) -> [u8; 32] {
 }
 
 pub fn trade_key_pubkey(proxy_seed: &[u8; 32]) -> PublicKey {
-    let sk = xcr_sdk::pocket_secret(proxy_seed);
+    let sk = xcr_sdk::account_secret(proxy_seed);
     Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, sk).public_key()
 }
 
 /// Places a limit order strictly via the non-withdrawal `KEY_ROLE_TRADE_ONLY` delegate key.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_proxy_dex_quote(
+    chain: &xcr_types::ChainDomain,
     proxy_seed: &[u8; 32],
     owner: Address,
     asset_id: Hash32,
@@ -68,14 +69,28 @@ pub fn submit_proxy_dex_quote(
 ) -> io::Result<NodeRpcResponse> {
     let salt = random_salt16("XCR.DESKTOP.TRADE_KEY_QUOTE_SALT.V1");
     let side_u8 = u8::from(is_sell);
-    let (actor_pubkey, tx_id, sig65) = sign_restricted_key_use(
+    let fee = Amount::from_bits(super::bot_limits::BOT_FEE_BITS);
+    let delegate = trade_key_pubkey(proxy_seed).to_address();
+    let bind_id = match xcr_wallet::restricted::restricted_key_info(&owner, &delegate, node_addr)? {
+        Some(info) if info.role == KEY_ROLE_TRADE_ONLY => info.bind_id,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "trade key is not bound to owner",
+            ));
+        }
+    };
+    let (actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_use_with_fee(
+        chain,
         proxy_seed,
         &owner,
+        &bind_id,
         KEY_ROLE_TRADE_ONLY,
         &asset_id,
         side_u8,
         units,
         price_bits,
+        fee,
         salt,
     );
     rpc_call(
@@ -91,9 +106,9 @@ pub fn submit_proxy_dex_quote(
             vote_choice_or_side: side_u8,
             units,
             price_bits,
-            fee: Amount::from_bits(super::bot_limits::BOT_FEE_BITS),
+            fee,
             salt,
-            sig65,
+            signature_bytes,
         },
         Duration::from_secs(3),
     )

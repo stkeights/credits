@@ -37,7 +37,7 @@
 //! anywhere. The same report, prices and wording as Credits Mobile's (`xcr-mobile`,
 //! `core/controller/tax.rs`).
 //!
-//! Core has the history (`xcr_sdk::PocketBook`) and a plain CSV of it (`xcr_sdk::tax_csv`), but
+//! Core has the history (`xcr_sdk::AccountBook`) and a plain CSV of it (`xcr_sdk::tax_csv`), but
 //! no prices over time: the network keeps only the latest median of each price feed. So the
 //! poller writes down the reference prices it sees beside each new payment
 //! ([`prices::PriceBook::stamp`]), the person can add or correct a price for any payment, and
@@ -169,7 +169,7 @@ impl Worker<'_> {
         mutate(self.state(), |s| {
             s.tax = TaxView {
                 loaded: true,
-                owner: Some((s.pocket_address, s.active_mode)),
+                owner: Some((s.account_address, s.active_mode)),
                 years,
                 report: Some(built),
                 currency_chosen: book.currency.is_some(),
@@ -283,7 +283,7 @@ pub(super) fn plain_csv(
     year: Option<i64>,
 ) -> String {
     let snap = read_state(state);
-    let mut entries = with_book(dir, snap.pocket_address, snap.active_mode, |b| {
+    let mut entries = with_book(dir, snap.account_address, snap.active_mode, |b| {
         b.entries(seed)
     });
     for e in &mut entries {

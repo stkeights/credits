@@ -36,7 +36,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use xcr_net::LegacyOwnerStatusWire;
+use xcr_net_link::LegacyOwnerStatusWire;
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
 use xcr_types::{Address, Amount, Hash32, VaultState};
 
@@ -48,7 +48,7 @@ use super::{
     read_state,
 };
 use xcr_consensus::{MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX};
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_types::EpochId;
 
 #[test]
@@ -263,7 +263,7 @@ fn switch_network_isolates_vault_legacy_handle_and_spread_bot() {
             .is_empty()
     );
     assert!(bot_seed.lock().unwrap().is_none());
-    let mainnet_addr = after_main.pocket_address;
+    let mainnet_addr = after_main.account_address;
 
     // Switching back to PracticeTestnet restores Practice handle and derives distinct Testnet address:
     switch_network(
@@ -276,7 +276,7 @@ fn switch_network_isolates_vault_legacy_handle_and_spread_bot() {
     let after_test = read_state(&state);
     assert_eq!(after_test.active_mode, ActiveNetworkMode::PracticeTestnet);
     assert_eq!(after_test.claimed_handle, "@testnet.xcr");
-    assert_ne!(after_test.pocket_address, mainnet_addr);
+    assert_ne!(after_test.account_address, mainnet_addr);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -34,7 +34,7 @@
 
 //! Issuing a warranty card (the shop's form) and checking one against its deed.
 
-use xcr_cli::deeds_and_endorsements::DeedView;
+use xcr_wallet::DeedView;
 use xcr_sdk::{Recipient, parse_recipient};
 use xcr_types::{Address, Hash32};
 
@@ -84,7 +84,7 @@ pub fn plan_issue(
         return Err("Enter the customer");
     }
     match parse_recipient(customer).map(|p| p.recipient) {
-        Ok(Recipient::Pocket(_) | Recipient::Handle(_)) => {}
+        Ok(Recipient::Account(_) | Recipient::Handle(_)) => {}
         _ => return Err("Use the customer's @handle or public address"),
     }
     if xcr_sdk::address_check::canonical_address(customer) == me.short_hex() {

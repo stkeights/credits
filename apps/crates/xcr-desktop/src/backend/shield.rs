@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The scam shield and the co-pilot (`xcr_cli::co_pilot`, `xcr_cli::copilot_chain`), on the
+//! The scam shield and the co-pilot (`xcr_wallet::co_pilot`, `xcr_wallet::copilot_chain`), on the
 //! command thread.
 //!
 //! With the shield on, a payment above the owner's amount to someone the wallet has never
@@ -47,9 +47,9 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::cancellable::{CancellableBook, time_left_label, window_label};
-use xcr_cli::co_pilot::{self, ShieldedOutcome};
-use xcr_cli::copilot_chain;
+use xcr_wallet::cancellable::{CancellableBook, time_left_label, window_label};
+use xcr_wallet::co_pilot::{self, ShieldedOutcome};
+use xcr_wallet::copilot_chain;
 use xcr_sdk::cancel_copilot::parse_copilot_key_code;
 use xcr_sdk::co_pilot::{ChangeOutcome, ShieldPolicy, UndoCode};
 use xcr_types::{Address, Amount, Hash32};
@@ -128,7 +128,7 @@ impl Worker<'_> {
     fn shield_book(&self, seed: &[u8; 32]) -> PathBuf {
         shield_book_path(
             &self.data(),
-            &xcr_sdk::pocket_keypair(seed).address(),
+            &xcr_sdk::account_keypair(seed).address(),
             self.mode(),
         )
     }
@@ -139,13 +139,13 @@ impl Worker<'_> {
     pub(super) fn sync_guards(&self) {
         // Core keeps one network per process; network-dependent limits (cancel windows, the SOS
         // kit's file) follow it. Set again here so nothing that changes the network can miss it.
-        xcr_cli::set_cli_network(self.mode().network());
+        xcr_wallet::set_cli_network(self.mode().network());
         match self.seed_quiet() {
             Some(seed) => {
                 co_pilot::register_shield_store(&seed, self.shield_book(&seed));
-                let me = xcr_sdk::pocket_keypair(&seed).address();
+                let me = xcr_sdk::account_keypair(&seed).address();
                 let shown = read(self.state());
-                if shown.pocket_address == me && (!shown.shield.loaded || shown.shield.owner != me)
+                if shown.account_address == me && (!shown.shield.loaded || shown.shield.owner != me)
                 {
                     refresh(self.state(), &self.data(), &seed, None);
                 }
@@ -378,7 +378,7 @@ impl Worker<'_> {
                     None => self.fail(
                         "That isn't a cancel code. The person you look after copies it from their Scam shield card.",
                     ),
-                    Some(c) if !c.verify() => self.fail(
+                    Some(c) if !c.verify(&self.chain()) => self.fail(
                         "That cancel code wasn't signed by the wallet it names. It can't cancel anything.",
                     ),
                     Some(_) => match co_pilot::undo_with_code(code.trim(), ep) {

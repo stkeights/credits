@@ -72,9 +72,9 @@ impl Default for WalletTabUiState {
 }
 
 /// Computes total `XCR` value reserved across open buy orders, active outgoing HTLCs,
-/// and unsettled Seller P2P Fiat Escrows belonging to `snap.pocket_address`.
+/// and unsettled Seller P2P Fiat Escrows belonging to `snap.account_address`.
 pub fn reserved_in_orders_and_escrows(snap: &UiSnapshot) -> Amount {
-    let owner = snap.pocket_address;
+    let owner = snap.account_address;
     let dex_xcr = snap
         .exchange
         .orders
@@ -99,7 +99,7 @@ pub fn reserved_in_orders_and_escrows(snap: &UiSnapshot) -> Amount {
     dex_xcr.saturating_add(htlc_xcr).saturating_add(fiat_xcr)
 }
 
-/// Estimates total portfolio value in `XCR` across Pocket, Vault, Escrows,
+/// Estimates total portfolio value in `XCR` across Account, Vault, Escrows,
 /// and all owned Layer-1 Native Currencies valued at current Exchange mid-prices.
 pub fn estimated_total_portfolio_xcr(snap: &UiSnapshot) -> Amount {
     let base_xcr = if snap.vault_onchain {
@@ -287,7 +287,7 @@ mod tests {
         };
         snap.exchange.rebuild_derived_caches();
         snap.vault.balance = Amount::from_credits(15).unwrap();
-        // 60 XCR pocket + (20 USDX * 2.00 XCR = 40 XCR) = 100.000000 XCR
+        // 60 XCR account + (20 USDX * 2.00 XCR = 40 XCR) = 100.000000 XCR
         assert_eq!(
             estimated_total_portfolio_xcr(&snap),
             Amount::from_credits(100).unwrap()

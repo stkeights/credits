@@ -254,7 +254,7 @@ fn wipe(seed: &mut [u8; 32]) {
 
 fn address_on(seed: &[u8; 32], net: NetworkProfile) -> xcr_types::Address {
     let mut keys = xcr_sdk::network_seed(seed, net);
-    let addr = xcr_sdk::pocket_keypair(&keys).address();
+    let addr = xcr_sdk::account_keypair(&keys).address();
     wipe(&mut keys);
     addr
 }

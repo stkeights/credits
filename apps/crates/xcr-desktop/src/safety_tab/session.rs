@@ -37,12 +37,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use xcr_cli::duress_pin::DecoyScratch;
-use xcr_cli::wallet_safety;
-use xcr_cli::wallet_safety::{SafetyView, notebook_path};
+use xcr_wallet::duress_pin::DecoyScratch;
+use xcr_wallet::wallet_safety;
+use xcr_wallet::wallet_safety::{SafetyView, notebook_path};
 use xcr_sdk::{
     ShamirShare, SlotRole, WalletNotebook, ZeroizingSeed, combine_secret_shamir,
-    encode_mnemonic_24, network_seed, pocket_keypair,
+    encode_mnemonic_24, network_seed, account_keypair,
 };
 use xcr_types::Amount;
 
@@ -135,7 +135,7 @@ pub(crate) fn begin_session(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32]
             },
         });
     }
-    let path = notebook_path(&data_dir(app_dir), st.pocket_address);
+    let path = notebook_path(&data_dir(app_dir), st.account_address);
     st.safety = SafetyView {
         notebook: WalletNotebook::load(&path, seed),
         duress_on: role == SlotRole::Guarded,
@@ -146,7 +146,7 @@ pub(crate) fn begin_session(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32]
 /// After switching network: the notebook of the wallet's address there (keys and addresses are
 /// per network). The rest of the session stays as it is.
 pub(crate) fn reload_notebook(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32]) {
-    let path = notebook_path(&data_dir(app_dir), st.pocket_address);
+    let path = notebook_path(&data_dir(app_dir), st.account_address);
     st.safety.notebook = WalletNotebook::load(&path, seed);
 }
 
@@ -161,7 +161,7 @@ pub(crate) fn end_session(app_dir: &Path, st: &mut UiSnapshot) -> Option<RealVie
 }
 
 pub(super) fn save_notebook(app_dir: &Path, st: &UiSnapshot, seed: &[u8; 32]) {
-    let path = notebook_path(&data_dir(app_dir), st.pocket_address);
+    let path = notebook_path(&data_dir(app_dir), st.account_address);
     let _ = st.safety.notebook.save(&path, seed);
 }
 
@@ -218,6 +218,6 @@ pub(crate) fn reconstruct_from_share_lines(
     let master_seed = combine_secret_shamir(&parsed).map_err(|e| format!("{e}"))?;
     let words = encode_mnemonic_24(master_seed.as_bytes());
     let net_seed = network_seed(master_seed.as_bytes(), mode.network());
-    let short_addr = pocket_keypair(&net_seed).address().short_hex();
+    let short_addr = account_keypair(&net_seed).address().short_hex();
     Ok((short_addr, words))
 }

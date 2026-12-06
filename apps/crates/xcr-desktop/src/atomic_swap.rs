@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! The swap with another coin panel. The swap logic itself (secrets, HTLCs, offers) is shared with
-//! the mobile app in [`xcr_cli::swaps`]; this file draws it, plus the desktop-only Bitcoin
+//! the mobile app in [`xcr_wallet::swaps`]; this file draws it, plus the desktop-only Bitcoin
 //! P2WSH builder and funding check.
 
 use std::process::Command;
@@ -44,7 +44,7 @@ use xcr_crypto::sha256;
 use xcr_sdk::{Bolt11Invoice, build_bitcoin_p2wsh_htlc, hex_decode_array, hex_encode};
 use xcr_types::Hash32;
 
-pub use xcr_cli::swaps::{EXTERNAL_RAILS, HtlcView};
+pub use xcr_wallet::swaps::{EXTERNAL_RAILS, HtlcView};
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::kit;
@@ -115,9 +115,138 @@ const SECP256K1_FIELD_P: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xfc, 0x2f,
 ];
 
+const SECP256K1_P_LIMBS: [u64; 4] = [
+    0xffff_fffe_ffff_fc2f,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+
+/// `(p + 1) / 4` in little-endian 64-bit limbs (`p == 3 mod 4`).
+const SECP256K1_P_PLUS_1_DIV_4: [u64; 4] = [
+    0xffff_ffff_bfff_ff0c,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0x3fff_ffff_ffff_ffff,
+];
+
+/// `2^256 mod p = 2^32 + 977`.
+const SECP256K1_RED_C: u128 = 0x1_0000_03d1;
+
+fn fp_from_be_bytes(bytes: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+        u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+        u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+        u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+    ]
+}
+
+fn fp_gte_p(a: &[u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != SECP256K1_P_LIMBS[i] {
+            return a[i] > SECP256K1_P_LIMBS[i];
+        }
+    }
+    true
+}
+
+fn fp_sub_p(a: &mut [u64; 4]) {
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let lhs = u128::from(a[i]);
+        let rhs = u128::from(SECP256K1_P_LIMBS[i]) + borrow;
+        if lhs >= rhs {
+            a[i] = (lhs - rhs) as u64;
+            borrow = 0;
+        } else {
+            a[i] = ((1u128 << 64) + lhs - rhs) as u64;
+            borrow = 1;
+        }
+    }
+}
+
+fn fp_add_u128(a: &mut [u64; 4], mut add: u128) -> u128 {
+    for limb in a.iter_mut() {
+        if add == 0 {
+            break;
+        }
+        let v = u128::from(*limb) + (add & 0xffff_ffff_ffff_ffff);
+        *limb = v as u64;
+        add = (add >> 64) + (v >> 64);
+    }
+    add
+}
+
+fn fp_mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let v = u128::from(prod[i + j]) + u128::from(a[i]) * u128::from(b[j]) + carry;
+            prod[i + j] = v as u64;
+            carry = v >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+
+    let mut acc = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let v = u128::from(prod[i]) + u128::from(prod[i + 4]) * SECP256K1_RED_C + carry;
+        acc[i] = v as u64;
+        carry = v >> 64;
+    }
+    let c2 = fp_add_u128(&mut acc, carry * SECP256K1_RED_C);
+    if c2 > 0 {
+        let _ = fp_add_u128(&mut acc, c2 * SECP256K1_RED_C);
+    }
+    if fp_gte_p(&acc) {
+        fp_sub_p(&mut acc);
+    }
+    acc
+}
+
+fn fp_add_u64(a: &[u64; 4], b: u64) -> [u64; 4] {
+    let mut acc = *a;
+    let carry = fp_add_u128(&mut acc, u128::from(b));
+    if carry > 0 {
+        let _ = fp_add_u128(&mut acc, carry * SECP256K1_RED_C);
+    }
+    if fp_gte_p(&acc) {
+        fp_sub_p(&mut acc);
+    }
+    acc
+}
+
+/// Verifies that `x` (`0 < x < p`) is the x-coordinate of a valid `secp256k1` curve point, i.e.
+/// `x^3 + 7 mod p` has a non-zero square root `y` in `F_p`.
+fn secp256k1_x_is_on_curve(x_be: &[u8; 32]) -> bool {
+    let x = fp_from_be_bytes(x_be);
+    let x2 = fp_mul(&x, &x);
+    let x3 = fp_mul(&x2, &x);
+    let rhs = fp_add_u64(&x3, 7);
+    if rhs == [0u64; 4] {
+        return false;
+    }
+    let mut y = [1u64, 0, 0, 0];
+    let mut base = rhs;
+    for &limb in &SECP256K1_P_PLUS_1_DIV_4 {
+        let mut bits = limb;
+        for _ in 0..64 {
+            if bits & 1 == 1 {
+                y = fp_mul(&y, &base);
+            }
+            base = fp_mul(&base, &base);
+            bits >>= 1;
+        }
+    }
+    fp_mul(&y, &y) == rhs
+}
+
 /// Validates a 33-byte SEC1 compressed Bitcoin public key (`02`/`03` + 32-byte x-coordinate),
-/// explicitly rejecting empty strings, uncompressed keys, out-of-field coordinates, and the
-/// well-known insecure test points `G` (`privkey = 1`) and `2*G` (`privkey = 2`).
+/// explicitly rejecting empty strings, uncompressed keys, out-of-field or off-curve coordinates,
+/// and the well-known insecure test points `G` (`privkey = 1`) and `2*G` (`privkey = 2`).
 pub fn validate_btc_compressed_pubkey_hex(hex_str: &str) -> Result<[u8; 33], &'static str> {
     let trimmed = hex_str.trim();
     if trimmed.is_empty() {
@@ -130,7 +259,7 @@ pub fn validate_btc_compressed_pubkey_hex(hex_str: &str) -> Result<[u8; 33], &'s
         return Err("A Bitcoin public key starts with 02 or 03");
     }
     let x: [u8; 32] = pk[1..].try_into().expect("32-byte x-coordinate");
-    if x == [0u8; 32] || x >= SECP256K1_FIELD_P {
+    if x == [0u8; 32] || x >= SECP256K1_FIELD_P || !secp256k1_x_is_on_curve(&x) {
         return Err("This isn't a valid Bitcoin public key");
     }
     if x == SECP256K1_G_X || x == SECP256K1_TWO_G_X {
@@ -141,57 +270,98 @@ pub fn validate_btc_compressed_pubkey_hex(hex_str: &str) -> Result<[u8; 33], &'s
     Ok(pk)
 }
 
-/// Stateless HTTPS Esplora UTXO check (`mempool.space`) for a generated Bitcoin `bc1q...` / `tb1q...`
+/// Candidate Esplora UTXO endpoints (`(label, url)`) for a Bitcoin `bc1q…` or practice `tb1q…`
+/// SegWit `P2WSH` address. Practice mode in `xcr-multichain` uses Bitcoin Signet (`tb1q…`), with
+/// Testnet4 and Testnet3 checked as fallbacks if Signet reports no UTXOs.
+pub(crate) fn bitcoin_p2wsh_utxo_urls(address: &str) -> Result<Vec<(&'static str, String)>, String> {
+    let clean = address.trim();
+    if clean.len() < 14
+        || clean.len() > 96
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(String::from(
+            "That isn't a Bitcoin lock address (bc1q… or tb1q…)",
+        ));
+    }
+    if clean.starts_with("tb1q") {
+        Ok(vec![
+            (
+                "Signet",
+                format!("https://mempool.space/signet/api/address/{clean}/utxo"),
+            ),
+            (
+                "Testnet4",
+                format!("https://mempool.space/testnet4/api/address/{clean}/utxo"),
+            ),
+            (
+                "Testnet3",
+                format!("https://mempool.space/testnet/api/address/{clean}/utxo"),
+            ),
+        ])
+    } else if clean.starts_with("bc1q") {
+        Ok(vec![(
+            "Bitcoin",
+            format!("https://mempool.space/api/address/{clean}/utxo"),
+        )])
+    } else {
+        Err(String::from(
+            "That isn't a Bitcoin lock address (bc1q… or tb1q…)",
+        ))
+    }
+}
+
+/// Stateless HTTPS Esplora UTXO check (`mempool.space`) for a generated Bitcoin `bc1q…` / `tb1q…`
 /// SegWit `P2WSH` HTLC address (`CREATE_NO_WINDOW` — zero background daemon bloat).
 pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
     let clean = address.trim();
-    if clean.len() > 96 || !clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(String::from(
-            "That isn't a Bitcoin lock address (bc1q… or tb1q…)",
-        ));
-    }
-    let api_url = if clean.starts_with("tb1q") {
-        format!("https://mempool.space/testnet/api/address/{clean}/utxo")
-    } else if clean.starts_with("bc1q") {
-        format!("https://mempool.space/api/address/{clean}/utxo")
-    } else {
-        return Err(String::from(
-            "That isn't a Bitcoin lock address (bc1q… or tb1q…)",
-        ));
-    };
+    let urls = bitcoin_p2wsh_utxo_urls(clean)?;
+    let curl = crate::updater::system_curl_binary()
+        .map_err(|e| format!("Couldn't locate system curl: {e}"))?;
 
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--tlsv1.2",
-        "--max-time",
-        "8",
-        &api_url,
-    ]);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let mut any_ok = false;
+    for (network_label, api_url) in &urls {
+        let mut cmd = Command::new(&curl);
+        cmd.args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "8",
+            api_url,
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Couldn't run the check: {e}"))?;
+        if !out.status.success() {
+            continue;
+        }
+        any_ok = true;
+        let body = String::from_utf8_lossy(&out.stdout);
+        if body.trim() != "[]" {
+            let count = body.matches("\"txid\"").count();
+            return Ok(if urls.len() > 1 {
+                format!("Bitcoin ({network_label}) has arrived at {clean} ({count} payments).")
+            } else {
+                format!("Bitcoin has arrived at {clean} ({count} payments).")
+            });
+        }
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Couldn't run the check: {e}"))?;
-    if !out.status.success() {
+    if !any_ok {
         return Err(String::from(
             "Couldn't reach mempool.space to check. Try again in a moment.",
         ));
     }
-    let body = String::from_utf8_lossy(&out.stdout);
-    if body.trim() == "[]" {
-        Ok(format!("No bitcoin at {clean} yet."))
-    } else {
-        let count = body.matches("\"txid\"").count();
-        Ok(format!(
-            "Bitcoin has arrived at {clean} ({count} payments)."
-        ))
-    }
+    Ok(format!("No bitcoin at {clean} yet."))
 }
 
 pub fn render_atomic_swap_subtab(ui: &mut egui::Ui, cx: &Cx, sw_ui: &mut AtomicSwapUiState) {
@@ -595,7 +765,7 @@ fn render_atomic_board_card(
                         {
                             ui.ctx().copy_text(off.to_uri());
                         }
-                        if off.maker_address != snap.pocket_address
+                        if off.maker_address != snap.account_address
                             && xcr_ui::Button::secondary("Take this offer")
                                 .compact()
                                 .show(ui, &kit::theme(pal))
@@ -635,7 +805,7 @@ fn render_atomic_board_card(
         let my_htlcs: Vec<&HtlcView> = sw
             .htlcs
             .iter()
-            .filter(|h| h.sender == snap.pocket_address || h.recipient == snap.pocket_address)
+            .filter(|h| h.sender == snap.account_address || h.recipient == snap.account_address)
             .collect();
         if my_htlcs.is_empty() {
             ui.label(
@@ -680,7 +850,7 @@ fn render_atomic_board_card(
                     }
                     if h.status == 0
                         && now_unix >= h.expiry_unix
-                        && h.sender == snap.pocket_address
+                        && h.sender == snap.account_address
                         && ui.button("Take back").clicked()
                     {
                         review::request(
@@ -775,7 +945,7 @@ fn swap_steps(ui: &mut egui::Ui, cx: &Cx) {
             actor: "The network",
         },
     ];
-    let me = cx.snap.pocket_address;
+    let me = cx.snap.account_address;
     let in_progress = cx
         .snap
         .atomic_swaps
@@ -847,6 +1017,48 @@ mod tests {
         )
         .expect("valid compressed pubkey");
         assert_eq!(claim_pk[0], 0x02);
+
+        // Off-curve 33-byte keys (x = 5 has x^3 + 7 = 132, a quadratic non-residue mod p;
+        // x >= p is out of field) must be rejected in both parities:
+        assert!(
+            validate_btc_compressed_pubkey_hex(
+                "020000000000000000000000000000000000000000000000000000000000000005"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_btc_compressed_pubkey_hex(
+                "030000000000000000000000000000000000000000000000000000000000000005"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_btc_compressed_pubkey_hex(
+                "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn practice_bitcoin_utxo_probe_prefers_signet_and_falls_back_to_testnet() {
+        let tb_urls = bitcoin_p2wsh_utxo_urls(
+            "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+        )
+        .expect("valid tb1q address");
+        assert_eq!(tb_urls[0].0, "Signet");
+        assert!(tb_urls[0].1.starts_with("https://mempool.space/signet/api/address/tb1q"));
+        assert!(tb_urls.iter().any(|(_, u)| u.contains("/testnet/api/")));
+
+        let bc_urls = bitcoin_p2wsh_utxo_urls(
+            "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+        )
+        .expect("valid bc1q address");
+        assert_eq!(bc_urls.len(), 1);
+        assert!(bc_urls[0].1.starts_with("https://mempool.space/api/address/bc1q"));
+
+        assert!(bitcoin_p2wsh_utxo_urls("TB1QUPPERCASE").is_err());
+        assert!(bitcoin_p2wsh_utxo_urls("1BoatSLRHtKNngkdXEeobR76b53LETtpyT").is_err());
     }
 
     #[test]

@@ -35,7 +35,7 @@
 //! The person with Lightning, on the command thread: checking a payer's lock on the network
 //! before paying, and claiming the XCR with the invoice's payment proof.
 
-use xcr_cli::swaps;
+use xcr_wallet::swaps;
 use xcr_types::Hash32;
 
 use super::receipt;

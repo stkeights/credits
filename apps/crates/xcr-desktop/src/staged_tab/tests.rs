@@ -41,7 +41,7 @@ use std::time::Instant;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
+use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 use xcr_types::{Address, Amount, Hash32};
 
 use super::stages_form::{StageRow, read_stages, span, stage_line, starting_rows};
@@ -242,8 +242,8 @@ fn harness(snap: UiSnapshot, tx: mpsc::Sender<UserCommand>, st: TogetherUi) -> H
     h
 }
 
-fn loaded() -> xcr_cli::community::CommunitySnapshot {
-    xcr_cli::community::CommunitySnapshot {
+fn loaded() -> xcr_wallet::community::CommunitySnapshot {
+    xcr_wallet::community::CommunitySnapshot {
         loaded: true,
         ..Default::default()
     }

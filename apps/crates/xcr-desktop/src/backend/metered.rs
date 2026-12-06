@@ -44,11 +44,11 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::community::{is_on_chain, receipt_result};
-use xcr_cli::{MeterBook, cli_resolve_pocket_address};
-use xcr_net::{NodeRpcRequest, rpc_call};
+use xcr_wallet::community::{is_on_chain, receipt_result};
+use xcr_wallet::{MeterBook, cli_resolve_account_address};
+use xcr_net_link::{NodeRpcRequest, rpc_call};
 use xcr_sdk::text_parts::{QR_PART_CHARS, split_into_parts};
-use xcr_sdk::{MeterReading, MeteredCheck, sign_metered_cancel, sign_metered_cash};
+use xcr_sdk::{MeterReading, MeteredCheque, sign_metered_cancel, sign_metered_cash};
 use xcr_types::{Address, Amount, Hash32};
 
 use super::snapshot::ActiveNetworkMode as Network;
@@ -229,7 +229,7 @@ impl Worker<'_> {
             .collect();
         mutate(self.state(), |s| {
             // Another wallet or network: nothing shown before belongs to this one.
-            let here = Some((s.pocket_address, s.active_mode));
+            let here = Some((s.account_address, s.active_mode));
             if s.metered.owner != here {
                 s.metered = MeteredView {
                     owner: here,
@@ -251,7 +251,7 @@ impl Worker<'_> {
             }
             MeteredCommand::Look(text) => {
                 // The cheque's signature is checked by the screen; this only asks the network.
-                if let Some(id) = xcr_cli::metered_check_id_of(&text)
+                if let Some(id) = xcr_wallet::metered_check_id_of(&text)
                     && let Ok(closed) = is_on_chain(&id, self.endpoint())
                 {
                     mutate(self.state(), |s| s.metered.looked = Some((id, closed)));
@@ -280,20 +280,21 @@ impl Worker<'_> {
                 if !(MIN_VALID_SECS..=MAX_VALID_SECS).contains(&valid_secs) {
                     return self.fail("Pick how long the cheque is good for.");
                 }
-                let to = match cli_resolve_pocket_address(&payee, ep) {
+                let to = match cli_resolve_account_address(&payee, ep) {
                     Ok(a) => a,
                     Err(e) => return self.fail(sentence(&network_error(&e))),
                 };
-                if to == read(self.state()).pocket_address {
+                if to == read(self.state()).account_address {
                     return self.fail("A cheque to yourself pays nobody. Enter who it's for.");
                 }
                 // The same check core makes before a cheque is written (the shield).
-                let shield = xcr_cli::co_pilot::ShieldTo::both(&payee, to);
-                if let Err(e) = xcr_cli::co_pilot::gate(&seed, &shield, ceiling) {
+                let shield = xcr_wallet::co_pilot::ShieldTo::both(&payee, to);
+                if let Err(e) = xcr_wallet::co_pilot::gate(&seed, &shield, ceiling) {
                     return self.fail(sentence(&e.to_string()));
                 }
                 let expiry = now_secs().saturating_add(valid_secs);
-                match write_cheque(&book, &seed, to, ceiling, expiry) {
+                let chain = self.chain();
+                match write_cheque(&chain, &book, &seed, to, ceiling, expiry) {
                     Ok(check) => {
                         mutate(self.state(), |s| {
                             s.metered.shown =
@@ -322,7 +323,8 @@ impl Worker<'_> {
             },
 
             MeteredCommand::SignReading { check_id, total } => {
-                match sign_reading(&book, &seed, &check_id, total) {
+                let chain = self.chain();
+                match sign_reading(&chain, &book, &seed, &check_id, total) {
                     Ok(reading) => {
                         mutate(self.state(), |s| {
                             s.metered.shown =
@@ -343,7 +345,7 @@ impl Worker<'_> {
                     Ok((_, c)) => c,
                     Err(e) => return self.fail(sentence(&e)),
                 };
-                let (actor_pubkey, actor_sig) = sign_metered_cancel(&seed, &id);
+                let (actor_pubkey, actor_sig) = sign_metered_cancel(&self.chain(), &seed, &id);
                 let res = rpc_call(
                     ep,
                     &NodeRpcRequest::CashOrCancelMeteredCheck {
@@ -380,14 +382,15 @@ impl Worker<'_> {
                 reading,
                 amount,
             } => {
-                let Some(check) = MeteredCheck::from_uri(&cheque) else {
+                let chain = self.chain();
+                let Some(check) = MeteredCheque::from_uri(&chain, &cheque) else {
                     return self.fail("That isn't a metered cheque, or it was changed on the way.");
                 };
                 let Some(read_ing) = MeterReading::from_uri(&reading) else {
                     return self.fail("That isn't a meter reading. Ask the payer for it again.");
                 };
                 let (actor_pubkey, actor_sig) =
-                    match sign_metered_cash(&seed, &check, &read_ing, amount) {
+                    match sign_metered_cash(&chain, &seed, &check, &read_ing, amount) {
                         Ok(x) => x,
                         Err(e) => return self.fail(sentence(&e.to_string())),
                     };
@@ -431,7 +434,9 @@ mod tests {
 
     #[test]
     fn a_long_code_is_cut_into_qr_codes_that_join_back() {
-        let check = MeteredCheck::issue(
+        let chain = xcr_consensus::NetworkProfile::TestnetBeta.chain_domain();
+        let check = MeteredCheque::issue(
+            &chain,
             &[0x45; 32],
             Address::from_bytes([0x46; 32]),
             Amount::from_credits(5).unwrap(),
@@ -454,12 +459,12 @@ mod tests {
 
     #[test]
     fn the_nodes_refusals_of_a_cash_read_plainly() {
-        let no_pocket = cash_refusal(
+        let no_account = cash_refusal(
             "contract rejected: the payee has no Pocket to be paid into (open one, then cash again)",
         );
         assert!(
-            !no_pocket.contains("Pocket") && no_pocket.contains("again"),
-            "{no_pocket}"
+            !no_account.contains("Pocket") && no_account.contains("again"),
+            "{no_account}"
         );
         assert!(
             cash_refusal(

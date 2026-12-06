@@ -39,7 +39,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::{fs, thread};
 
-use xcr_cli::cli_move_to_new_wallet_with_seeds;
+use xcr_wallet::cli_move_to_new_wallet_with_seeds;
 use xcr_crypto::PublicKey;
 use xcr_sdk::{PLAIN_WALLET_MAGIC, ZeroizingSeed, encode_mnemonic_24, open_wallet_bytes};
 use xcr_types::{Address, Amount, Hash32};
@@ -160,7 +160,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             s
         };
         let words = encode_mnemonic_24(&new_seed);
-        let new_short = xcr_sdk::pocket_keypair(&xcr_sdk::network_seed(
+        let new_short = xcr_sdk::account_keypair(&xcr_sdk::network_seed(
             &new_seed,
             snap.active_mode.network(),
         ))

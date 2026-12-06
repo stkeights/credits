@@ -38,7 +38,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::deeds_and_endorsements::DeedView;
+use xcr_wallet::DeedView;
 use xcr_sdk::payment_receipts::{open_for_wallet, seal_for_wallet};
 use xcr_types::{Address, Hash32};
 

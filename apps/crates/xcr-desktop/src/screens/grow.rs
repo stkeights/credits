@@ -226,7 +226,7 @@ fn vault_details(ui: &mut egui::Ui, cx: &Cx, st: &mut GrowUi, amount: Option<Amo
     let snap = cx.snap;
     let guardian = matches!(
         snap.guardian.status,
-        xcr_cli::guardian::GuardianStatus::Ready { .. }
+        xcr_wallet::guardian::GuardianStatus::Ready { .. }
     ) || snap.vault.guardian_threshold > 0;
     let hours = (snap.vault.timelock_ms / 3_600_000).max(1);
     kit::kv(ui, &th, "Waiting time", &format!("{hours} hours"));

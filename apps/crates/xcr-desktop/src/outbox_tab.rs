@@ -52,7 +52,7 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_cli::offline::{OfflineAction, ReceivedStatus};
+use xcr_wallet::offline::{OfflineAction, ReceivedStatus};
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_ui::{Icon, StatusChip, Tone};

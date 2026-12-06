@@ -44,7 +44,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use xcr_cli::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
+use xcr_wallet::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 use xcr_sdk::co_pilot::{DEFAULT_SHIELD_WINDOW_SECS, ShieldDecision, ShieldPolicy};
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
@@ -153,7 +153,7 @@ pub fn blocks(snap: &UiSnapshot, to: &str, amount: Amount) -> Option<String> {
     let parsed = xcr_sdk::parse_recipient(to).ok()?;
     if matches!(
         parsed.recipient,
-        xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_)
+        xcr_sdk::Recipient::Account(_) | xcr_sdk::Recipient::Handle(_)
     ) {
         return None;
     }

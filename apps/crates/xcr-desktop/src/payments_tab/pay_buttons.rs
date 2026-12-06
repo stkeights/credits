@@ -38,7 +38,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_cli::payments::PaymentsAction;
+use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
@@ -52,7 +52,7 @@ use super::view::{PaymentsUi, force_open, network_label, send};
 /// What a pay button pays to when this wallet creates one: its handle, or its full address.
 fn my_pay_target(snap: &UiSnapshot) -> String {
     if snap.claimed_handle.trim().is_empty() {
-        xcr_types::Hash32(snap.pocket_address.0).to_hex()
+        xcr_types::Hash32(snap.account_address.0).to_hex()
     } else {
         snap.claimed_handle.trim().to_owned()
     }
@@ -139,7 +139,7 @@ fn open_pay_button_ui(
         );
     });
     for action in &b.actions {
-        let choice = xcr_cli::payments::read_pay_button_choice(action);
+        let choice = xcr_wallet::payments::read_pay_button_choice(action);
         ui.horizontal(|ui| match &choice {
             Ok(c) => {
                 let amount = c.amount.or_else(|| {
@@ -191,8 +191,8 @@ fn open_pay_button_ui(
 
 fn pay_button_review(
     snap: &UiSnapshot,
-    opened: &xcr_cli::payments::OpenedPayButton,
-    c: &xcr_cli::payments::PayButtonChoice,
+    opened: &xcr_wallet::payments::OpenedPayButton,
+    c: &xcr_wallet::payments::PayButtonChoice,
     amount: Amount,
 ) -> Review {
     let source = if opened.from_host.is_empty() {

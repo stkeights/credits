@@ -36,11 +36,11 @@
 
 use std::path::PathBuf;
 
-use xcr_cli::group_tabs::{
+use xcr_wallet::group_tabs::{
     add_expense, create_group, export_tab, import_codes, join_group, parse_split,
 };
 use xcr_sdk::group_tabs::{Countersignature, Group, Split};
-use xcr_sdk::{parse_decimal_xcr, pocket_keypair};
+use xcr_sdk::{parse_decimal_xcr, account_keypair};
 use xcr_types::{Address, Amount};
 
 use super::view::{ShareCode, build, signed_amount};
@@ -54,7 +54,7 @@ struct Device {
 impl Device {
     fn new(dir: &std::path::Path, n: u8) -> Self {
         let seed = [n; 32];
-        let address = pocket_keypair(&seed).address();
+        let address = account_keypair(&seed).address();
         Self {
             seed,
             book: group_tab_book_path(dir, &address, "testnet"),
@@ -62,11 +62,11 @@ impl Device {
     }
 
     fn address(&self) -> Address {
-        pocket_keypair(&self.seed).address()
+        account_keypair(&self.seed).address()
     }
 
     fn import(&self, text: &str) {
-        let results = import_codes(&self.book, &self.seed, text, false).unwrap();
+        let results = import_codes(&self.book, &self.seed, text, false, None).unwrap();
         assert!(results.iter().all(Result::is_ok), "{results:?}");
     }
 }
@@ -160,7 +160,7 @@ fn each_device_shows_the_same_tab_and_agreeing_signs_one_entry() {
     .unwrap();
     sam.import(&taxi.to_code());
     let pending = build(&sam.book, &sam.seed).tab(&group.id).unwrap().pending[0].id;
-    agree_to(&sam.book, &sam.seed, &group.id, &pending).unwrap();
+    agree_to(&sam.book, &sam.seed, &group.id, &pending, None).unwrap();
 
     // Everyone exchanges everything; all three screens agree.
     let exports: Vec<String> = [&sam, &maya, &jon]

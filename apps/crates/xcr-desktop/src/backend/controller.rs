@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use xcr_cli::swaps::{load_fiat_escrows, load_swap_secrets};
+use xcr_wallet::swaps::{load_fiat_escrows, load_swap_secrets};
 use xcr_node::{register_gpu_zk_prover, set_gpu_zk_boost_enabled, set_ponc_miner_threads};
 use xcr_sdk::{
     ZeroizingSeed, encode_mnemonic_24, format_backup_card_24, is_encrypted_wallet_bytes,
@@ -274,8 +274,10 @@ impl DesktopController {
         &self,
         challenge: &str,
     ) -> Option<Result<String, xcr_sdk::OwnershipError>> {
+        let chain = read_state(&self.state).active_mode.chain_domain();
         let guard = self.unlocked_seed.lock().unwrap();
-        Some(xcr_sdk::prove_pocket_ownership(
+        Some(xcr_sdk::prove_account_ownership(
+            &chain,
             guard.as_ref()?.as_bytes(),
             challenge,
         ))
@@ -327,7 +329,7 @@ fn bootstrap_wallet(
     init_st.atomic_swaps.local_secrets = load_swap_secrets(app_dir);
     init_st.p2p_fiat.escrows = load_fiat_escrows(app_dir);
     // Core keeps one network per process, mainnet unless told: tell it the saved one first.
-    xcr_cli::set_cli_network(init_st.active_mode.network());
+    xcr_wallet::set_cli_network(init_st.active_mode.network());
     set_ponc_miner_threads(init_st.cpu_power_mode.thread_count());
     set_gpu_zk_boost_enabled(init_st.gpu_boost_enabled);
     if wallet_file.exists()

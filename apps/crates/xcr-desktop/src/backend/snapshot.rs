@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use xcr_cli::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
+use xcr_wallet::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::PublicKey;
 use xcr_types::{Address, Amount, Hash32, VaultState};
@@ -64,6 +64,11 @@ impl ActiveNetworkMode {
             Self::PracticeTestnet => NetworkProfile::TestnetBeta,
             Self::MainnetLiveOrStandby => NetworkProfile::Mainnet,
         }
+    }
+
+    /// Domain tag + genesis hash committed by signatures on this network.
+    pub fn chain_domain(self) -> xcr_types::ChainDomain {
+        self.network().chain_domain()
     }
 }
 
@@ -142,8 +147,8 @@ pub struct UiSnapshot {
     pub auto_update_enabled: bool,
     pub update_status: AutoUpdateStatus,
     pub active_mode: ActiveNetworkMode,
-    pub pocket_address: Address,
-    pub pocket_pubkey: Option<PublicKey>,
+    pub account_address: Address,
+    pub account_pubkey: Option<PublicKey>,
     /// The wallet's earning key on the practice network and on mainnet (keys are per network).
     pub practice_pubkey: Option<PublicKey>,
     pub mainnet_pubkey: Option<PublicKey>,
@@ -194,9 +199,9 @@ pub struct UiSnapshot {
     /// What the toast's one action undoes, and the toast (by its time) it belongs to.
     pub undo: Option<(Instant, Undo)>,
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices.
-    pub payments: xcr_cli::payments::PaymentsView,
+    pub payments: xcr_wallet::payments::PaymentsView,
     /// Offline allowances and payments, and relayed payments (`offline_tab`).
-    pub offline: xcr_cli::offline::OfflineView,
+    pub offline: xcr_wallet::offline::OfflineView,
     /// Payments waiting for a connection: this wallet's and codes passed on for others.
     pub outbox: crate::outbox::OutboxView,
     /// Lightning invoices this wallet is paying, or paying for others (`lightning_tab`).
@@ -204,7 +209,7 @@ pub struct UiSnapshot {
     /// Use this computer from your phone: the node's port, its code, and the phone it earns for.
     pub home_node: super::home_node::HomeNodeView,
     /// The Together tab: group pledges, polls, burn receipts and held payments.
-    pub together: xcr_cli::community::CommunitySnapshot,
+    pub together: xcr_wallet::community::CommunitySnapshot,
     /// Together, "Split costs": this wallet's groups, balances and the code to pass on.
     pub group_tabs: group_tabs::GroupTabsView,
     /// The pledges paid in stages this wallet follows on this network.
@@ -219,14 +224,14 @@ pub struct UiSnapshot {
     pub tax: super::tax::TaxView,
     /// Pay, pre-signed sends: dated ones being prepared, signed or sent.
     pub presigned_later: presigned_later::LaterView,
-    /// Family Pockets, as parent and as child (`family_tab`).
-    pub family: xcr_cli::family::FamilyView,
+    /// Family Accounts, as parent and as child (`family_tab`).
+    pub family: xcr_wallet::family::FamilyView,
     /// The vault guardian key (`family_tab`).
-    pub guardian: xcr_cli::guardian::GuardianView,
+    pub guardian: xcr_wallet::guardian::GuardianView,
     /// Alerts, contacts, envelopes and the duress PIN (the Safeguards tab).
-    pub safety: xcr_cli::wallet_safety::SafetyView,
+    pub safety: xcr_wallet::wallet_safety::SafetyView,
     /// Receipts, refunds and reserves checks (`merchant_tab`).
-    pub merchant: xcr_cli::merchant::MerchantView,
+    pub merchant: xcr_wallet::merchant::MerchantView,
     /// Tills: this computer's name and number, and the payments that came in (`tills_tab`).
     pub tills: crate::tills::TillsView,
     /// Warranty cards this wallet holds and issued, and the last one checked (`warranty_tab`).
@@ -262,8 +267,8 @@ impl Default for UiSnapshot {
             auto_update_enabled: true,
             update_status: AutoUpdateStatus::UpToDate,
             active_mode: ActiveNetworkMode::PracticeTestnet,
-            pocket_address: Address::default(),
-            pocket_pubkey: None,
+            account_address: Address::default(),
+            account_pubkey: None,
             practice_pubkey: None,
             mainnet_pubkey: None,
             short_address: String::new(),
@@ -389,7 +394,7 @@ pub(crate) fn pass_for_view(address: Address, mode: ActiveNetworkMode) -> ViewPa
 pub(crate) fn mutate_state<R>(state: &SharedUiState, f: impl FnOnce(&mut UiSnapshot) -> R) -> R {
     let mut guard = state.lock().unwrap();
     if let Some((address, mode)) = PASS_VIEW.get()
-        && (guard.pocket_address != address || guard.active_mode != mode)
+        && (guard.account_address != address || guard.active_mode != mode)
     {
         let mut elsewhere = UiSnapshot::clone(&guard);
         return f(&mut elsewhere);
@@ -440,5 +445,5 @@ pub(crate) fn set_toast(st: &mut UiSnapshot, msg: impl Into<String>, ok: bool) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Tax records: the wallet's encrypted history, kept in step with its balance (xcr_sdk::PocketBook)
+// Tax records: the wallet's encrypted history, kept in step with its balance (xcr_sdk::AccountBook)
 // ---------------------------------------------------------------------------------------------

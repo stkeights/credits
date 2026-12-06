@@ -89,7 +89,7 @@ $PinnedTag = ""
 # The release authority: the keys every Credits Desktop build pins (xcr-core,
 # crates/xcr-release/src/release_authority.rs, set by the key ceremony in its
 # docs/KEY_CEREMONY.md). A test keeps these equal to the keys the app is built with.
-$ReleaseClassicalKey = "5209f3b372912a03d185bfa8c0523bd38dc09d5c7b62a73574ae380fa0f79902"
+$ReleaseClassicalKey = "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
 $ReleaseAuthorityKey = "040000000000000000000000000000000000000000000000000000000000000000"
 # xcr-release-verify.exe: the xcr-core release it is downloaded from and its SHA-256.
 $VerifierTag = ""
@@ -203,7 +203,11 @@ if ($ReleaseTag -ne "") {
         throw "This installer pins the authentication key and the release key but not the xcr-release-verify program, so it can't check an updated version; nothing was installed. Use install-desktop.ps1 from a later tag (https://github.com/$Repo/releases)."
     }
     $BaseUrl = "https://github.com/$Repo/releases/download/$ReleaseTag"
-    $DownloadDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xcr-desktop-install-" + [Guid]::NewGuid().ToString("N"))
+    $SystemCurl = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (-not (Test-Path -LiteralPath $SystemCurl)) {
+        throw "System32\curl.exe was not found under SystemRoot ($env:SystemRoot)"
+    }
+    $DownloadDir = Join-Path $InstallDir (".install-stage-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $DownloadDir | Out-Null
     $BuiltExe = Join-Path $DownloadDir $ExeAsset
     $ManifestPath = Join-Path $DownloadDir "desktop-update.manifest"
@@ -212,7 +216,7 @@ if ($ReleaseTag -ne "") {
     # 1. The verifier, checked against the SHA-256 pinned above.
     Write-Host "Downloading the release verifier (xcr-release-verify, xcr-core $VerifierTag)..." -ForegroundColor Cyan
     $VerifierUrl = "https://github.com/xcr-org/xcr-core/releases/download/$VerifierTag/xcr-release-verify-windows-x86_64.exe"
-    & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 $VerifierUrl -o $Verifier
+    & $SystemCurl --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 $VerifierUrl -o $Verifier
     if ($LASTEXITCODE -ne 0) { throw "Couldn't download xcr-release-verify from $VerifierUrl" }
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Verifier).Hash.ToLowerInvariant() -ne $VerifierSha256) {
         throw "SECURITY ALERT: the downloaded xcr-release-verify.exe doesn't match the SHA-256 pinned in this installer; nothing was installed"
@@ -221,7 +225,7 @@ if ($ReleaseTag -ne "") {
     # 2. The build and the release's signed update manifest.
     Write-Host "Downloading Credits Desktop $ReleaseTag..." -ForegroundColor Cyan
     foreach ($Pair in @(@($ExeAsset, $BuiltExe), @("desktop-update.manifest", $ManifestPath))) {
-        & curl.exe --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 "$BaseUrl/$($Pair[0])" -o $Pair[1]
+        & $SystemCurl --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 "$BaseUrl/$($Pair[0])" -o $Pair[1]
         if ($LASTEXITCODE -ne 0) { throw "Couldn't download $($Pair[0]) for $ReleaseTag from $BaseUrl" }
     }
 

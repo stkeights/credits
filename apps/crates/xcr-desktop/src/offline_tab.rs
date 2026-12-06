@@ -36,7 +36,7 @@
 //! offline from money set aside, sign a payment for someone else to send, and pass on someone
 //! else's (`docs/OFFLINE.md`).
 //!
-//! The wallet logic is shared with Credits Mobile (`xcr_cli::offline`). Anything that signs goes
+//! The wallet logic is shared with Credits Mobile (`xcr_wallet::offline`). Anything that signs goes
 //! through [`review`] first.
 
 use std::net::SocketAddr;
@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_cli::offline::{
+use xcr_wallet::offline::{
     ALLOWANCE_DAY_CHOICES, OFFLINE_RECEIVE_HINT, OfflineAction, OfflineCtx, RELAY_PREFIX,
     ReceivedStatus, RelayStatus, ShowCode, load_on_chain, offline_receive_link,
     parse_offline_recipient, read_relay_code, run,
@@ -234,7 +234,7 @@ pub fn render(
     if !snap.initialized || snap.locked {
         return;
     }
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     if st.loaded_for != Some(here) || st.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_EVERY) {
         st.loaded_for = Some(here);
         st.last_refresh = Some(std::time::Instant::now());
@@ -297,7 +297,7 @@ fn take_payment(
             .small()
             .color(pal.text_muted),
     );
-    let link = offline_receive_link(&snap.pocket_address, None);
+    let link = offline_receive_link(&snap.account_address, None);
     if st.receive_qr.as_ref().is_none_or(|(p, _)| *p != link) {
         st.receive_qr = QrCode::encode_str(&link).ok().map(|q| (link.clone(), q));
     }
@@ -644,9 +644,9 @@ fn send_later(
     for o in &v.outbox {
         let color = match o.status {
             RelayStatus::Settled => pal.success,
-            RelayStatus::Refused(_) => pal.danger,
+            RelayStatus::Refused(_) | RelayStatus::GaveUp => pal.danger,
             RelayStatus::Cancelled => pal.text_muted,
-            RelayStatus::Waiting => pal.warning,
+            RelayStatus::Waiting | RelayStatus::Held => pal.warning,
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
@@ -776,7 +776,7 @@ mod tests {
 
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use xcr_cli::offline::IncomingReview;
+    use xcr_wallet::offline::IncomingReview;
 
     use super::*;
 
@@ -868,7 +868,7 @@ mod tests {
             initialized: true,
             ..UiSnapshot::default()
         };
-        let code = xcr_cli::offline::ShowCode {
+        let code = xcr_wallet::offline::ShowCode {
             id: xcr_types::Hash32([5; 32]),
             to: Address::from_bytes([0x7c; 32]),
             amount: Amount::from_credits(3).unwrap(),

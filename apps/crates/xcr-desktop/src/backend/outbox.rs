@@ -38,7 +38,7 @@
 //! Mobile's outbox.
 //!
 //! A child of `backend`, so it uses the backend's own helpers. This wallet's own payments signed
-//! to send later live in core's offline record (`xcr_cli::offline`) and are sent through it, so
+//! to send later live in core's offline record (`xcr_wallet::offline`) and are sent through it, so
 //! core's record and the outbox never disagree; codes from other people are checked and sent
 //! with core's relay functions. Everything that writes either file runs on the command thread:
 //! the poller only asks for a round ([`tick`]).
@@ -49,7 +49,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use xcr_cli::offline::{
+use xcr_wallet::offline::{
     OfflineAction, OfflineCtx, RelayOutcome, RelayStatus, is_settled, load_on_chain,
     offline_book_path, read_relay_code, run, submit_relay,
 };
@@ -120,7 +120,7 @@ impl Trigger {
         if !st.initialized || st.locked {
             return None;
         }
-        let scope = Some((st.pocket_address, st.active_mode));
+        let scope = Some((st.account_address, st.active_mode));
         if self.scope != scope {
             *self = Self {
                 scope,
@@ -172,7 +172,7 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn path(&self) -> PathBuf {
         let st = read_state(self.state);
-        outbox::outbox_path(self.dir, &st.pocket_address, network_label(st.active_mode))
+        outbox::outbox_path(self.dir, &st.account_address, network_label(st.active_mode))
     }
 
     fn toast(&self, msg: impl Into<String>, ok: bool) {
@@ -213,7 +213,7 @@ impl Ctx<'_> {
     /// does; without, it only reads the record. Nothing happens for a wallet that never used
     /// offline payments.
     fn core_view(&self, refresh: bool) {
-        let me = xcr_sdk::pocket_keypair(&self.seed).address();
+        let me = xcr_sdk::account_keypair(&self.seed).address();
         let network = network_label(read_state(self.state).active_mode);
         if !offline_book_path(self.dir, &me, network).exists() {
             return;
@@ -242,7 +242,7 @@ impl Ctx<'_> {
             return;
         };
         let st = read_state(self.state);
-        if track_own(&mut items, &st.offline.outbox, &st.pocket_address) {
+        if track_own(&mut items, &st.offline.outbox, &st.account_address) {
             let _ = self.store(&items);
         } else {
             mutate_state(self.state, |s| {
@@ -289,12 +289,15 @@ impl Ctx<'_> {
             Some(false) => {}
         }
         match submit_relay(self.node, &r, RPC_TIMEOUT) {
-            RelayOutcome::Accepted { .. } => Outcome::Accepted,
+            RelayOutcome::Accepted { .. } | RelayOutcome::Held { .. } => Outcome::Accepted,
+            RelayOutcome::AlreadySettled { .. } => Outcome::AlreadyThere,
             RelayOutcome::Refused { message, .. } if message.contains("already settled") => {
                 Outcome::AlreadyThere
             }
             RelayOutcome::Refused { message, .. } => Outcome::Refused(message),
-            RelayOutcome::Unreachable { .. } => Outcome::Unreachable,
+            RelayOutcome::Pending { .. }
+            | RelayOutcome::Unreachable { .. }
+            | RelayOutcome::NoAnswer { .. } => Outcome::Unreachable,
         }
     }
 
@@ -344,7 +347,7 @@ impl Ctx<'_> {
         let Ok(mut items) = self.items() else {
             return self.toast(UNREADABLE, false);
         };
-        let me = read_state(self.state).pocket_address;
+        let me = read_state(self.state).account_address;
         let i = match keep(&mut items, code, &me, now_unix()) {
             Err(e) => return self.toast(e, false),
             Ok(Kept::AlreadyHere(i)) => {

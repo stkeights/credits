@@ -133,7 +133,7 @@ refused() { # what reason script release-dir [NAME=value...]
     pass "refused $what"
 }
 
-refused "to install with the placeholder key (as shipped)" "doesn't pin the k-of-n release authority" \
+refused "to install with the placeholder key (as shipped)" "doesn't pin the release key yet" \
     "$ROOT/scripts/install-desktop.sh" "$REL"
 
 run "$WORK/install-pinned.sh" "$REL" || { cat "$WORK/out.txt"; fail "pinned install of a 2-of-3 signed release"; }
@@ -152,7 +152,7 @@ rm "$WORK/no-manifest/desktop-update.manifest"
 refused "a release with no signed manifest" "desktop-update.manifest" "$WORK/install-pinned.sh" "$WORK/no-manifest"
 
 pinned_script "$(cat "$WORK/wallets/signer1.wallet.authority")" "$VERIFIER_SHA" "$WORK/install-single.sh"
-refused "a single release key instead of a k-of-n policy" "doesn't pin the k-of-n release authority" "$WORK/install-single.sh" "$REL"
+refused "a single release key instead of a k-of-n policy" "doesn't pin the release key yet" "$WORK/install-single.sh" "$REL"
 
 pinned_script "$AUTHORITY" "$(printf '%064d' 0)" "$WORK/install-wrong-verifier.sh"
 refused "a verifier that isn't the pinned one" "SHA-256 pinned in this installer" "$WORK/install-wrong-verifier.sh" "$REL"

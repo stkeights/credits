@@ -38,7 +38,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_cli::payments::PaymentsAction;
+use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
@@ -88,7 +88,7 @@ fn pay_covered_link(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st
             .desired_width(ui.available_width() - 16.0),
     );
     let link = st.cover_link.trim().to_owned();
-    let info = (!link.is_empty()).then(|| xcr_cli::payments::read_covered_link(&link));
+    let info = (!link.is_empty()).then(|| xcr_wallet::payments::read_covered_link(&link));
     if let Some(Err(e)) = &info {
         ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
@@ -199,7 +199,7 @@ fn ask_for_cover(
     let to = st.ask_to.trim().to_owned();
     let to_ok = matches!(
         xcr_sdk::parse_recipient(&to).map(|p| p.recipient),
-        Ok(xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_))
+        Ok(xcr_sdk::Recipient::Account(_) | xcr_sdk::Recipient::Handle(_))
     );
     let amount = parse_decimal_xcr(st.ask_amount.trim()).filter(|a| !a.is_zero());
     let (label, can) = if to.is_empty() {
@@ -250,7 +250,7 @@ fn cover_someones_fee(
             .desired_width(ui.available_width() - 16.0),
     );
     let code = st.cover_code.trim().to_owned();
-    let req = (!code.is_empty()).then(|| xcr_cli::payments::read_fee_cover_code(&code, now_unix()));
+    let req = (!code.is_empty()).then(|| xcr_wallet::payments::read_fee_cover_code(&code, now_unix()));
     if let Some(Err(e)) = &req {
         ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }

@@ -258,10 +258,10 @@ pub enum UserCommand {
     ShutdownAll,
     /// Limited keys, covered fees, pre-signed transfers, pay buttons and local-currency invoices
     /// (`payments_tab`). Money-moving actions arrive here only after the review dialog.
-    Payments(xcr_cli::payments::PaymentsAction),
+    Payments(xcr_wallet::payments::PaymentsAction),
     /// Offline and relayed payments (`offline_tab`). Money-moving actions arrive here only
     /// after the review dialog.
-    Offline(xcr_cli::offline::OfflineAction),
+    Offline(xcr_wallet::offline::OfflineAction),
     /// The outbox (`outbox_tab`): keeping someone's code to pass on, sending what waits, Try
     /// again, Remove.
     Outbox(super::outbox::OutboxCommand),
@@ -272,15 +272,15 @@ pub enum UserCommand {
     /// Use this computer from your phone (`phone_link_tab`): the node's port, and rewards to a
     /// phone's wallet after the person agreed on the card.
     HomeNode(super::home_node::HomeNodeCommand),
-    /// Family Pockets (`family_tab`). Actions that sign arrive only after the review dialog.
-    Family(xcr_cli::family::FamilyAction),
+    /// Family Accounts (`family_tab`). Actions that sign arrive only after the review dialog.
+    Family(xcr_wallet::family::FamilyAction),
     /// The vault guardian key (`family_tab`).
-    Guardian(xcr_cli::guardian::GuardianAction),
+    Guardian(xcr_wallet::guardian::GuardianAction),
     /// Alerts, contacts, check words, envelopes and the duress PIN (`safety_tab`).
     Safety(crate::safety_tab::SafetyCommand),
     /// Receipts, travel-rule details, refunds and reserves checks (`merchant_tab`).
     /// Money-moving actions arrive here only after the review dialog.
-    Merchant(xcr_cli::merchant::MerchantAction),
+    Merchant(xcr_wallet::merchant::MerchantAction),
     /// Tills (`tills_tab`): this computer's name and number, and refunds from a till. A
     /// refund arrives here only after the review dialog.
     Tills(TillsCommand),

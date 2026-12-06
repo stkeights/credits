@@ -34,7 +34,7 @@
 
 //! [`SafetyCommand`]: what the Safeguards tab asks the backend to do.
 
-use xcr_cli::wallet_safety::SafetyAction;
+use xcr_wallet::wallet_safety::SafetyAction;
 
 use crate::state::LegacyDraftRow;
 
@@ -62,7 +62,7 @@ pub enum SafetyCommand {
         deeds_recipient_index: u8,
     },
     ClearLegacyPlan,
-    HeartbeatPing,
+    ProofOfLife,
     CancelLegacyClaim,
     ExportExecutorCard,
     DismissExecutorCard,

@@ -37,8 +37,8 @@
 //! The review screens quote everything first (`crate::converting_pay`); by the time a command
 //! arrives here the user has seen and confirmed the exact limits being signed.
 
-use xcr_cli::{cli_converting_payment_with_seed, cli_run_bundle_steps_with_seed};
-use xcr_net::NodeRpcResponse;
+use xcr_wallet::{cli_converting_payment_with_seed, cli_run_bundle_steps_with_seed};
+use xcr_net_link::NodeRpcResponse;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 use super::{
@@ -103,7 +103,7 @@ pub(super) fn handle_pay_converting(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         });
         return;
     }
-    let (addr, mode) = (snap.pocket_address, snap.active_mode);
+    let (addr, mode) = (snap.account_address, snap.active_mode);
     let ep = ctx.wallet_rpc_endpoint(mode);
     let res = cli_converting_payment_with_seed(
         &seed,
@@ -181,7 +181,7 @@ pub(super) fn handle_run_bundle(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         });
         return;
     }
-    let (addr, mode) = (snap.pocket_address, snap.active_mode);
+    let (addr, mode) = (snap.account_address, snap.active_mode);
     let ep = ctx.wallet_rpc_endpoint(mode);
     let n = steps.len();
     let res = cli_run_bundle_steps_with_seed(

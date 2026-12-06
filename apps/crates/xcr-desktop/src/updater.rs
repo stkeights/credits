@@ -392,8 +392,53 @@ pub fn cleanup_old_binary_on_startup() {
     }
 }
 
+/// Resolves the OS `curl` binary without searching CWD or user `PATH` on Windows.
+pub(crate) fn system_curl_binary() -> io::Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_system32_binary(env::var_os("SystemRoot").as_deref(), "curl.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for candidate in ["/usr/bin/curl", "/bin/curl"] {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                return Ok(p.to_path_buf());
+            }
+        }
+        Ok(PathBuf::from("curl"))
+    }
+}
+
+/// Resolves `%SystemRoot%\System32\<exe>` strictly as an absolute path, refusing empty or
+/// relative `SystemRoot` values so Windows `CreateProcessW` never falls back to CWD or `PATH`.
+pub(crate) fn windows_system32_binary(
+    system_root: Option<&std::ffi::OsStr>,
+    exe: &str,
+) -> io::Result<PathBuf> {
+    let root = system_root.filter(|s| !s.is_empty()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "SystemRoot is not set")
+    })?;
+    let root_path = Path::new(root);
+    let is_abs = root_path.is_absolute()
+        || root
+            .to_str()
+            .is_some_and(|s| {
+                let b = s.as_bytes();
+                b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+            });
+    if !is_abs {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SystemRoot must be an absolute path",
+        ));
+    }
+    Ok(root_path.join("System32").join(exe))
+}
+
 fn silent_curl_download(url: &str, dest: &Path, max_secs: u32) -> io::Result<()> {
-    let mut cmd = Command::new("curl");
+    let curl = system_curl_binary()?;
+    let mut cmd = Command::new(curl);
     cmd.args([
         "--proto",
         "=https",
@@ -427,10 +472,24 @@ fn silent_curl_download(url: &str, dest: &Path, max_secs: u32) -> io::Result<()>
     }
 }
 
+/// Owner-only staging folder inside `app_dir`, never `%TEMP%`.
+fn staged_update_dir(app_dir: &Path) -> PathBuf {
+    app_dir.join("updates")
+}
+
+fn ensure_staged_update_dir(app_dir: &Path) -> Result<PathBuf, String> {
+    xcr_secrets::ensure_owner_only_dir(app_dir)
+        .map_err(|e| format!("Couldn't secure the app folder ({e}). Try again."))?;
+    let dir = staged_update_dir(app_dir);
+    xcr_secrets::ensure_owner_only_dir(&dir)
+        .map_err(|e| format!("Couldn't prepare the update folder ({e}). Try again."))?;
+    Ok(dir)
+}
+
 /// The file a verified download for this platform is staged in.
 pub fn staged_update_path(app_dir: &Path) -> Option<PathBuf> {
     UpdatePackage::for_os(env::consts::OS)
-        .map(|p| app_dir.join(p.staged_file_name(env::consts::OS)))
+        .map(|p| staged_update_dir(app_dir).join(p.staged_file_name(env::consts::OS)))
 }
 
 /// Whether a file is staged that passes [`check_update_bytes`] for `manifest`: one downloaded for
@@ -464,7 +523,8 @@ pub fn fetch_verified_newer_manifest(
         return Ok(None);
     }
     let authority = update_release_authority()?;
-    let tmp_manifest = app_dir.join(".update_check.manifest.tmp");
+    let stage_dir = ensure_staged_update_dir(app_dir)?;
+    let tmp_manifest = stage_dir.join(format!(".update_check.{}.manifest.tmp", std::process::id()));
     let mut results = Vec::with_capacity(MANIFEST_CANDIDATE_URLS.len());
 
     for &url in MANIFEST_CANDIDATE_URLS {
@@ -509,10 +569,11 @@ pub fn download_and_verify_staged_binary(
     let Some((download_url, _)) = manifest.artifact_for_os_arch(os, arch) else {
         return Err(UpdateRefusal::NoBuildForPlatform.to_string());
     };
+    let _ = ensure_staged_update_dir(app_dir)?;
     let staged_final =
         staged_update_path(app_dir).ok_or_else(|| UpdateRefusal::NoBuildForPlatform.to_string())?;
     let mut part = staged_final.clone().into_os_string();
-    part.push(".part");
+    part.push(format!(".{}.part", std::process::id()));
     let dl_tmp = PathBuf::from(part);
     let _ = fs::remove_file(&dl_tmp);
 
@@ -522,15 +583,15 @@ pub fn download_and_verify_staged_binary(
 
     let bytes = fs::read(&dl_tmp)
         .map_err(|e| format!("The downloaded update couldn't be read ({e}). Try again."))?;
+    let _ = fs::remove_file(&dl_tmp);
     if let Err(refusal) =
         check_update_bytes(manifest, os, arch, &authority, APP_BUILD_NUMBER, &bytes)
     {
-        let _ = fs::remove_file(&dl_tmp);
         return Err(refusal.to_string());
     }
 
     let _ = fs::remove_file(&staged_final);
-    fs::rename(&dl_tmp, &staged_final)
+    xcr_secrets::write_owner_only_file(&staged_final, &bytes)
         .map_err(|e| format!("The downloaded update couldn't be kept ({e}). Try again."))?;
     Ok(staged_final)
 }
@@ -1073,6 +1134,13 @@ mod tests {
             staged_update_path(Path::new("/x")).is_some(),
             UpdatePackage::for_os(env::consts::OS).is_some()
         );
+        if let Some(p) = staged_update_path(Path::new("/x")) {
+            assert_eq!(p.parent(), Some(Path::new("/x/updates")));
+        }
+        assert!(windows_system32_binary(None, "curl.exe").is_err());
+        assert!(windows_system32_binary(Some(std::ffi::OsStr::new("relative\\win")), "curl.exe").is_err());
+        let win_curl = windows_system32_binary(Some(std::ffi::OsStr::new(r"C:\Windows")), "curl.exe").unwrap();
+        assert!(win_curl.to_string_lossy().ends_with("curl.exe"));
         // A short download is an error page, not a release.
         assert!(!UpdatePackage::Executable.looks_like("linux", b"\x7fELF tiny"));
     }

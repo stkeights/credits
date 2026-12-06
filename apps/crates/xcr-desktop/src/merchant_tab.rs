@@ -38,7 +38,7 @@
 //! reserves.
 //!
 //! The wallet logic is shared with Credits Mobile, `xcr-cli` and `xcr-gateway`
-//! (`xcr_cli::merchant`). Anything that moves money goes through [`review`] first.
+//! (`xcr_wallet::merchant`). Anything that moves money goes through [`review`] first.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_cli::merchant::{MerchantAction, MerchantCtx, ReceiptLink, read_receipt_link, run};
+use xcr_wallet::merchant::{MerchantAction, MerchantCtx, ReceiptLink, read_receipt_link, run};
 use xcr_sdk::payment_receipts::{
     NATIONAL_ID_TYPES, RECEIPT_PREFIX, TravelRuleData, TravelRuleParty,
 };
@@ -190,7 +190,7 @@ pub fn render(
     if !snap.initialized || snap.locked {
         return;
     }
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     if st.loaded_for != Some(here) {
         st.loaded_for = Some(here);
         st.me_loaded = false;
@@ -359,7 +359,7 @@ fn pay_form(
     if let Some(e) = &details_err {
         ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
-    let fee = if info.as_ref().is_some_and(|i| i.public_pocket) {
+    let fee = if info.as_ref().is_some_and(|i| i.public_account) {
         Amount::ZERO
     } else {
         Amount::from_bits(MIN_BASE_FEE_BITS)
@@ -543,7 +543,7 @@ fn travel_rule_form(
 fn travel_rule_data(snap: &UiSnapshot, st: &MerchantUi) -> TravelRuleData {
     let mut originator = st.me.clone();
     originator.legal_person = false;
-    originator.account = snap.pocket_address.short_hex();
+    originator.account = snap.account_address.short_hex();
     let beneficiary = TravelRuleParty {
         primary_name: if st.someone_else {
             st.their_family.clone()
@@ -633,7 +633,7 @@ fn receipt_row(
     snap: &UiSnapshot,
     pal: &ThemePalette,
     st: &mut MerchantUi,
-    r: &xcr_cli::merchant::ReceiptRow,
+    r: &xcr_wallet::merchant::ReceiptRow,
 ) {
     ui.separator();
     ui.label(

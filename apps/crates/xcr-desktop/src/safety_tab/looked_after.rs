@@ -44,8 +44,8 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_cli::cancellable::time_left_label;
-use xcr_cli::co_pilot::{NOTE_CARRIER_BITS, WatchedStatus};
+use xcr_wallet::cancellable::time_left_label;
+use xcr_wallet::co_pilot::{NOTE_CARRIER_BITS, WatchedStatus};
 use xcr_sdk::co_pilot::UndoCode;
 use xcr_types::Amount;
 use xcr_ui::{Banner, Button, Icon, TextField, Theme, Tone, space};
@@ -325,7 +325,7 @@ fn wards_card(
 
 /// Cancelling with the code a person handed over for one payment.
 fn code_card(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, st: &mut SafetyUi) {
-    let _ = snap;
+    let chain = snap.active_mode.chain_domain();
     let f = &mut st.shield;
     kit::card(ui, th, "Cancel with a code", |ui| {
         kit::note(
@@ -342,7 +342,7 @@ fn code_card(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, st: &mut SafetyUi
         let blocked = match &parsed {
             _ if text.is_empty() => Some("Paste the code"),
             None => Some("That isn't a cancel code"),
-            Some(c) if !c.verify() => Some("That code isn't signed by its wallet"),
+            Some(c) if !c.verify(&chain) => Some("That code isn't signed by its wallet"),
             Some(_) => None,
         };
         if act(ui, th, Button::primary("Review"), blocked)

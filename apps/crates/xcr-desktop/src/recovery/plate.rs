@@ -39,7 +39,7 @@
 
 use xcr_sdk::{
     CENTURY_BACKUP_PARITY_GROUPS, CENTURY_BACKUP_TOTAL_GROUPS, CENTURY_BACKUP_URI_PREFIX,
-    CenturyBackupError, ZeroizingSeed, encode_century_bytes, encode_mnemonic_24,
+    CenturyBackupError, ZeroizingSeed, encode_century_rs_codeword, encode_mnemonic_24,
     recover_century_backup,
 };
 
@@ -229,7 +229,7 @@ pub fn rebuild(cells: &[Cell]) -> Result<Rebuilt, PlateProblem> {
         | CenturyBackupError::InvalidGroupToken { .. } => PlateProblem::Unfinished,
         CenturyBackupError::UncorrectableDamage => PlateProblem::DoesNotFit,
     })?;
-    let mut truth = encode_century_bytes(seed.as_bytes());
+    let mut truth = encode_century_rs_codeword(seed.as_bytes());
     let mut filled_in = Vec::new();
     let mut corrected = Vec::new();
     for (i, c) in cells.iter().enumerate() {

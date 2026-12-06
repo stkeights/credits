@@ -38,7 +38,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, PersistentRpcChannel, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, PersistentRpcChannel, rpc_call};
 
 /// Reusable persistent TCP RPC channels for the background poller thread, avoiding per-tick TCP handshakes.
 #[derive(Default)]

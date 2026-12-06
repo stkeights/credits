@@ -77,7 +77,7 @@ pub(super) fn render_orderbook_book_card(
             let my_orders: Vec<&OrderbookRow> = ex
                 .orders
                 .iter()
-                .filter(|o| o.maker == snap.pocket_address && o.remaining_units > 0)
+                .filter(|o| o.maker == snap.account_address && o.remaining_units > 0)
                 .collect();
             if my_orders.is_empty() {
                 ui.label(

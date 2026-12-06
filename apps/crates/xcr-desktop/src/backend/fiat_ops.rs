@@ -34,11 +34,11 @@
 
 //! Peer-to-peer fiat trades: offers, escrows and tickets.
 
-use xcr_cli::swaps::{
+use xcr_wallet::swaps::{
     buyer_sign_fiat_sent, decode_fiat_escrow_ticket, decode_pubkey_hex66, fiat_lock_total,
     lock_fiat_escrow, post_fiat_offer, save_fiat_escrows, seller_bond, seller_release_fiat_escrow,
 };
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::Amount;
 
@@ -92,7 +92,7 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
             });
             return;
         }
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         let res = post_fiat_offer(&seed, xcr_amt, &fiat_rail_code, &fiat_amount_str, ep);
@@ -332,7 +332,7 @@ pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandC
         else {
             return;
         };
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         match seller_release_fiat_escrow(&seed, &esc, &buyer_cosig_hex, ep) {

@@ -45,7 +45,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_sdk::{
     TRADE_KEY_DAY_SECS, TradeKeyBand, TradeKeyOrderError, TradeKeyUsage, ZeroizingSeed,
     format_utc_minute, parse_decimal_xcr,
@@ -226,6 +226,7 @@ enum Placed {
 
 #[allow(clippy::too_many_arguments)]
 fn place(
+    chain: &xcr_types::ChainDomain,
     node_addr: SocketAddr,
     proxy_seed: &ZeroizingSeed,
     owner: xcr_types::Address,
@@ -245,6 +246,7 @@ fn place(
         Err(_) => return Placed::Outside,
     };
     match submit_proxy_dex_quote(
+        chain,
         proxy_seed.as_bytes(),
         owner,
         band.asset_id,
@@ -260,6 +262,7 @@ fn place(
             BotOrderRefused::DayUsed => Placed::DayUsed,
             BotOrderRefused::Other => Placed::Refused(order_refused(&message, ticker)),
         },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Placed::KeyGone,
         // Unreachable this time: the next round tries again.
         _ => Placed::No,
     }
@@ -293,14 +296,15 @@ pub(super) fn run_spread_bot_tick(
     let ticker = asset.map_or_else(|| String::from("the token"), |a| a.ticker.clone());
     let mine = |sell: bool| {
         snap.exchange.orders.iter().any(|o| {
-            o.maker == snap.pocket_address
+            o.maker == snap.account_address
                 && o.asset_id == asset_id
                 && o.is_sell_asset == sell
                 && o.remaining_units > 0
         })
     };
     let (has_bid, has_ask) = (mine(false), mine(true));
-    let owner = snap.pocket_address;
+    let chain = snap.active_mode.chain_domain();
+    let owner = snap.account_address;
     let avail_xcr = snap.available_wallet_balance();
     let half_bps = bot.half_spread_bps;
     let units = bot.units_per_side;
@@ -327,6 +331,7 @@ pub(super) fn run_spread_bot_tick(
         let cost = Amount::from_bits(units.saturating_mul(bid_price).saturating_add(fee.bits()));
         if cost <= avail_xcr && cost <= max_budget {
             outcomes.push(place(
+                &chain,
                 node_addr,
                 &proxy_seed,
                 owner,
@@ -344,6 +349,7 @@ pub(super) fn run_spread_bot_tick(
     }
     if !has_ask && owned_units >= units && avail_xcr >= fee {
         outcomes.push(place(
+            &chain,
             node_addr,
             &proxy_seed,
             owner,

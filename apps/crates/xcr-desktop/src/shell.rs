@@ -228,7 +228,7 @@ pub struct DesktopUi {
     pub security: screens::security::SecurityUi,
     pub settings: screens::settings::SettingsUi,
     pub advanced: screens::advanced::AdvancedUi,
-    /// Family pockets and recovery contacts (Security) and the vault guardian (Grow).
+    /// Family accounts and recovery contacts (Security) and the vault guardian (Grow).
     pub family: crate::family_tab::FamilyUi,
     /// The "A new update is available." dialog: when it may show (see [`UpdatePrompt`]).
     update_prompt: UpdatePrompt,

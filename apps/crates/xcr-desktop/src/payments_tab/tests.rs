@@ -40,8 +40,8 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::payments::IssuedKey;
-use xcr_cli::payments::PaymentsAction;
+use xcr_wallet::payments::IssuedKey;
+use xcr_wallet::payments::PaymentsAction;
 use xcr_types::Hash32;
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
@@ -140,9 +140,13 @@ fn a_locked_wallet_shows_nothing() {
 
 #[test]
 fn covering_a_friends_fee_shows_what_you_pay_before_sending() {
+    let _guards = crate::backend::guards_test_lock();
+    xcr_wallet::set_cli_network(unlocked().active_mode.network());
+    let chain = unlocked().active_mode.chain_domain();
     let (tx, rx) = mpsc::channel();
     let shop = Address::from_bytes([0x77; 32]);
     let req = xcr_sdk::checkout::FeeCoverRequest::build(
+        &chain,
         &[0x61; 32],
         shop,
         Amount::from_credits(3).unwrap(),
@@ -183,9 +187,12 @@ fn covering_a_friends_fee_shows_what_you_pay_before_sending() {
 
 #[test]
 fn sending_a_presigned_transfer_reviews_it_and_offers_cancel_to_its_owner() {
+    let _guards = crate::backend::guards_test_lock();
+    xcr_wallet::set_cli_network(unlocked().active_mode.network());
+    let chain = unlocked().active_mode.chain_domain();
     let (tx, rx) = mpsc::channel();
     let seed = [0x19; 32];
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let t = xcr_sdk::PresignedTransfer {
         sender: me,
         recipient: Address::from_bytes([0x88; 32]),
@@ -194,10 +201,10 @@ fn sending_a_presigned_transfer_reviews_it_and_offers_cancel_to_its_owner() {
         amount: Amount::from_credits(7).unwrap(),
         fee: Amount::from_bits(MIN_BASE_FEE_BITS),
     };
-    let (pk, sig) = t.sign_offline(&seed).unwrap();
+    let (pk, sig) = t.sign_offline(&chain, &seed).unwrap();
     let code = t.signed_code(&pk, &sig);
     let snap = UiSnapshot {
-        pocket_address: me,
+        account_address: me,
         ..unlocked()
     };
     let st = PaymentsUi {
@@ -260,7 +267,7 @@ fn paying_a_pay_button_reviews_the_websites_choice() {
     let button = xcr_sdk::checkout::PayButton::standard("@cafe.xcr", "2.50", "Sticker pack");
     let mut snap = unlocked();
     snap.balance = Amount::from_credits(10).unwrap();
-    snap.payments.pay_button = Some(xcr_cli::payments::OpenedPayButton {
+    snap.payments.pay_button = Some(xcr_wallet::payments::OpenedPayButton {
         button,
         from_host: String::from("shop.example:8080"),
     });
@@ -302,7 +309,7 @@ fn a_dollar_invoice_is_reviewed_with_its_xcr_price_and_limit() {
     let max = Amount::from_bits(6_120_000);
     let mut snap = unlocked();
     snap.balance = Amount::from_credits(20).unwrap();
-    snap.payments.local_quote = Some(xcr_cli::payments::LocalQuote {
+    snap.payments.local_quote = Some(xcr_wallet::payments::LocalQuote {
         invoice,
         link: link.clone(),
         price_micros: 2_500_000,

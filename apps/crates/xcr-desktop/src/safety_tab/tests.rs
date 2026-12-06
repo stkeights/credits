@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_net::LegacyOwnerStatusWire;
+use xcr_net_link::LegacyOwnerStatusWire;
 use xcr_sdk::{SlotRole, encode_mnemonic_24};
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
 use xcr_types::{Address, Amount};
@@ -222,7 +222,7 @@ fn live_veto_banner_renders_and_dispatches_one_tap_cancel() {
     let mut snap = UiSnapshot {
         initialized: true,
         locked: false,
-        pocket_address: me,
+        account_address: me,
         short_address: me.short_hex(),
         ..UiSnapshot::default()
     };

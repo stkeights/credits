@@ -53,7 +53,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_cli::community::{
+use xcr_wallet::community::{
     GroupPledgeView, HeldPaymentView, MAX_TITLE_BYTES, POLL_TOPICS, POLLS_CHANGE_NO_RULE,
     PledgeOutcome, PollChoice, PollView, UPGRADES_DOC_URL, poll_topic_label,
 };
@@ -418,7 +418,7 @@ fn held_row(
     pal: &ThemePalette,
     now: u64,
 ) {
-    use xcr_cli::community::HeldStatus;
+    use xcr_wallet::community::HeldStatus;
     use xcr_ui::{Icon, StatusChip, Tone};
     let th = kit::theme(pal);
     let r = &h.record;
@@ -627,7 +627,7 @@ fn group_pledges_card(
                 ui.add(kit::input(join_amount).desired_width(90.0));
                 ui.label("XCR");
             });
-            let known = xcr_cli::community::parse_id(join_id, "id")
+            let known = xcr_wallet::community::parse_id(join_id, "id")
                 .ok()
                 .and_then(|id| t.pledges.iter().find(|p| p.id == id));
             if let Some(p) = known {
@@ -660,7 +660,7 @@ fn group_pledges_card(
             let amount = xcr_sdk::parse_decimal_xcr(join_amount.trim()).filter(|a| !a.is_zero());
             let open = known.is_none_or(|p| p.outcome == PledgeOutcome::Open)
                 && in_stages.is_none_or(|p| {
-                    p.outcome == xcr_cli::milestone_pledges::MilestoneOutcome::Open
+                    p.outcome == xcr_wallet::milestone_pledges::MilestoneOutcome::Open
                         && now < p.deadline_unix
                 });
             let missing = if join_id.trim().len() != 64 {
@@ -1071,7 +1071,7 @@ fn polls_card(
             };
             let (key, label) = POLL_TOPICS[st.poll_topic.min(POLL_TOPICS.len() - 1)];
             let check =
-                value.map(|v| xcr_sdk::polls_and_deposit_filter::check_poll_parameter(key, v));
+                value.map(|v| xcr_sdk::polls::check_poll_parameter(key, v));
             let missing = if title.is_empty() {
                 Some(String::from("Write a question"))
             } else if title.len() > MAX_TITLE_BYTES {
@@ -1234,7 +1234,7 @@ mod tests {
     use crate::backend::UiSnapshot;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use xcr_cli::community::{CommunitySnapshot, HeldPaymentRecord, HeldStatus};
+    use xcr_wallet::community::{CommunitySnapshot, HeldPaymentRecord, HeldStatus};
 
     #[test]
     fn when_reads_naturally() {

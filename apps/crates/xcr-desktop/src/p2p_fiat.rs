@@ -33,12 +33,12 @@
 // ============================================================================================== //
 
 //! The cash trade panel (peer-to-peer, for a bank transfer). The escrow logic (2-of-3 vaults, tickets, co-signatures, reputation)
-//! is shared with the mobile app in [`xcr_cli::swaps`]; this file only draws it.
+//! is shared with the mobile app in [`xcr_wallet::swaps`]; this file only draws it.
 
 use eframe::egui::{self, RichText};
 use xcr_types::Hash32;
 
-pub use xcr_cli::swaps::{
+pub use xcr_wallet::swaps::{
     FIAT_OFFER_PREFIX, FIAT_RAILS, encode_fiat_escrow_ticket, encode_pubkey_hex66,
 };
 
@@ -80,7 +80,7 @@ pub fn render_p2p_fiat_subtab(ui: &mut egui::Ui, cx: &Cx, f_ui: &mut P2pFiatUiSt
     let (snap, cmd_tx, pal) = (cx.snap, cx.host.cmd_tx, &cx.th.pal);
     cash_steps(ui, cx);
     let my_pk_hex = snap
-        .pocket_pubkey
+        .account_pubkey
         .as_ref()
         .map(encode_pubkey_hex66)
         .unwrap_or_default();
@@ -387,7 +387,7 @@ fn render_p2p_fiat_right_card(
                     });
 
                     if !esc.settled {
-                        if esc.buyer_address == snap.pocket_address {
+                        if esc.buyer_address == snap.account_address {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 if xcr_ui::Button::secondary("I sent the cash: sign the release")
@@ -422,7 +422,7 @@ fn render_p2p_fiat_right_card(
                             });
                         }
 
-                        if esc.seller_address == snap.pocket_address {
+                        if esc.seller_address == snap.account_address {
                             ui.add_space(4.0);
                             ui.add(
                                 kit::input(&mut f_ui.paste_buyer_cosig)
@@ -468,7 +468,7 @@ fn render_p2p_fiat_right_card(
 
 /// How a cash trade goes, step by step, with where the user's open trade stands (§6 Steps).
 fn cash_steps(ui: &mut egui::Ui, cx: &Cx) {
-    use xcr_cli::swaps::FiatStep;
+    use xcr_wallet::swaps::FiatStep;
     use xcr_ui::Step;
     const STEPS: [Step<'static>; 4] = [
         Step {
@@ -492,7 +492,7 @@ fn cash_steps(ui: &mut egui::Ui, cx: &Cx) {
             actor: "The seller",
         },
     ];
-    let me = cx.snap.pocket_address;
+    let me = cx.snap.account_address;
     let current = cx
         .snap
         .p2p_fiat

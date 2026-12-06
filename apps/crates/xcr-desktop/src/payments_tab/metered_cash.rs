@@ -36,7 +36,7 @@
 //! be paid, and cash it once.
 
 use eframe::egui;
-use xcr_sdk::{MeterReading, MeteredCheck, format_utc_minute};
+use xcr_sdk::{MeterReading, MeteredCheque, format_utc_minute};
 use xcr_ui::{Banner, Icon, TextField, Tone, space};
 
 use crate::backend::UserCommand;
@@ -67,19 +67,19 @@ fn sentence(why: &str) -> String {
 pub(super) struct Opened {
     cheque_text: String,
     reading_text: String,
-    cheque: Option<MeteredCheck>,
+    cheque: Option<MeteredCheque>,
     /// The reading, or why it does not go with this cheque.
     reading: Option<Result<MeterReading, String>>,
 }
 
 impl Opened {
-    fn read(cheque_text: &str, reading_text: &str) -> Self {
-        let cheque = MeteredCheck::from_uri(cheque_text);
+    fn read(chain: &xcr_types::ChainDomain, cheque_text: &str, reading_text: &str) -> Self {
+        let cheque = MeteredCheque::from_uri(chain, cheque_text);
         let reading = (!reading_text.is_empty()).then(|| {
             let r = MeterReading::from_uri(reading_text)
                 .ok_or("That isn't a meter reading. Ask the payer for it again.")?;
             if let Some(c) = &cheque {
-                r.verify_for(c).map_err(|e| sentence(&e.to_string()))?;
+                r.verify_for(chain, c).map_err(|e| sentence(&e.to_string()))?;
             }
             Ok(r)
         });
@@ -126,7 +126,11 @@ pub(super) fn get_paid(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState) {
         .as_ref()
         .is_none_or(|o| o.cheque_text != cheque_text || o.reading_text != reading_text)
     {
-        m.opened = Some(Opened::read(cheque_text, reading_text));
+        m.opened = Some(Opened::read(
+            &snap.active_mode.chain_domain(),
+            cheque_text,
+            reading_text,
+        ));
     }
     let Some(opened) = m.opened.as_ref() else {
         return;
@@ -166,7 +170,7 @@ pub(super) fn get_paid(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState) {
     let danger = |ui: &mut egui::Ui, text: &str| {
         kit::status_line(ui, th, Tone::Danger, Icon::Failed, text);
     };
-    let blocked: Option<&'static str> = if cheque.payee != snap.pocket_address {
+    let blocked: Option<&'static str> = if cheque.payee != snap.account_address {
         danger(
             ui,
             "This cheque is made out to another wallet. Only that wallet can cash it.",

@@ -147,7 +147,7 @@ pub(super) fn vault_remaining_words(rem_secs: u64) -> String {
     match rem_secs {
         0 => String::from("Arriving now"),
         1..60 => String::from("Under a minute left"),
-        _ => format!("{} left", xcr_cli::cancellable::time_left_label(rem_secs)),
+        _ => format!("{} left", xcr_wallet::cancellable::time_left_label(rem_secs)),
     }
 }
 

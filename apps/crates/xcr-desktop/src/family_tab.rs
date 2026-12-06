@@ -32,11 +32,11 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Family Pockets (on the Wallet tab) and the vault guardian key (on the Savings Vault tab).
+//! Family Accounts (on the Wallet tab) and the vault guardian key (on the Savings Vault tab).
 //!
-//! The wallet logic is shared with Credits Mobile (`xcr_cli::family`, `xcr_cli::guardian`).
+//! The wallet logic is shared with Credits Mobile (`xcr_wallet::family`, `xcr_wallet::guardian`).
 //! This module draws the cards and runs actions on the backend thread. Setting up, changing or
-//! ending a pocket, paying from one, approving a child's request and registering a guardian key
+//! ending an account, paying from one, approving a child's request and registering a guardian key
 //! all go through [`review`] first.
 
 use std::net::SocketAddr;
@@ -46,10 +46,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_cli::family::{FamilyAction, PocketView};
-use xcr_cli::guardian::{GuardianAction, GuardianStatus};
-use xcr_cli::payments::{KeyStatus, PaymentsCtx};
-use xcr_sdk::family_pockets::{FamilyJoinCode, key_fingerprint};
+use xcr_wallet::family::{FamilyAction, AccountView};
+use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
+use xcr_wallet::payments::{KeyStatus, PaymentsCtx};
+use xcr_sdk::family_accounts::{FamilyJoinCode, key_fingerprint};
 use xcr_sdk::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, GuardianRecord};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
@@ -61,7 +61,7 @@ use crate::kit;
 use crate::review::{self, Review};
 use crate::theme_qr::{ThemePalette, primary_button};
 
-/// How long a Family Pocket lasts.
+/// How long a Family Account lasts.
 const DURATIONS: [(&str, u64); 5] = [
     ("1 day", 86_400),
     ("1 week", 7 * 86_400),
@@ -83,7 +83,7 @@ pub struct FamilyUi {
     change_cap: String,
     change_duration: usize,
     my_name: String,
-    pocket_in: String,
+    account_in: String,
     pay_to: String,
     pay_amount: String,
     ask_to: String,
@@ -104,7 +104,7 @@ impl Default for FamilyUi {
             change_cap: String::new(),
             change_duration: 2,
             my_name: String::new(),
-            pocket_in: String::new(),
+            account_in: String::new(),
             pay_to: String::new(),
             pay_amount: String::new(),
             ask_to: String::new(),
@@ -167,7 +167,7 @@ pub(crate) fn handle(
     let ctx = ctx_for(app_dir, &snap, unlocked_seed, node);
     let quiet = action.is_background();
     let mut view = snap.family.clone();
-    let res = xcr_cli::family::run(action, &ctx, &mut view);
+    let res = xcr_wallet::family::run(action, &ctx, &mut view);
     mutate_state(state, |st| {
         st.family = view;
         match res {
@@ -190,7 +190,7 @@ pub(crate) fn handle_guardian(
     let ctx = ctx_for(app_dir, &snap, unlocked_seed, node);
     let quiet = action.is_background();
     let mut view = snap.guardian.clone();
-    let res = xcr_cli::guardian::run(action, &ctx, &mut view);
+    let res = xcr_wallet::guardian::run(action, &ctx, &mut view);
     mutate_state(state, |st| {
         st.guardian = view;
         match res {
@@ -213,7 +213,7 @@ fn status_color(pal: &ThemePalette, s: KeyStatus) -> egui::Color32 {
     }
 }
 
-fn pocket_summary(snap: &UiSnapshot, p: &PocketView) -> String {
+fn account_summary(snap: &UiSnapshot, p: &AccountView) -> String {
     match p.spent {
         Some(s) => format!(
             "Spent {} of {} · {} left · Ends {}",
@@ -230,7 +230,7 @@ fn pocket_summary(snap: &UiSnapshot, p: &PocketView) -> String {
     }
 }
 
-fn recent_payments(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, p: &PocketView) {
+fn recent_payments(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, p: &AccountView) {
     if p.recent.is_empty() {
         muted(ui, pal, "No payments yet.");
         return;
@@ -250,10 +250,10 @@ fn recent_payments(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, p: 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Family Pockets
+// Family Accounts
 // ---------------------------------------------------------------------------------------------
 
-/// Draws the Family Pockets card.
+/// Draws the Family Accounts card.
 pub fn render(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
@@ -264,7 +264,7 @@ pub fn render(
     if !snap.initialized || snap.locked {
         return;
     }
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     if st.loaded_for != Some(here) {
         st.loaded_for = Some(here);
         send(cmd_tx, FamilyAction::Refresh);
@@ -283,10 +283,10 @@ pub fn render(
              an end date. You see what they spend, approve anything bigger, and can change or \
              end it at any time. Their key stays on their phone.",
             );
-            if let Some(p) = &snap.family.my_pocket {
-                my_pocket(ui, snap, pal, st, cmd_tx, p);
+            if let Some(p) = &snap.family.my_account {
+                my_account(ui, snap, pal, st, cmd_tx, p);
             }
-            new_pocket_notice(ui, snap, pal, cmd_tx);
+            new_account_notice(ui, snap, pal, cmd_tx);
             for p in &snap.family.children {
                 child_row(ui, snap, pal, st, p);
             }
@@ -321,7 +321,7 @@ pub fn render(
                         }
                     });
             }
-            if snap.family.my_pocket.is_none() {
+            if snap.family.my_account.is_none() {
                 egui::CollapsingHeader::new("Join a parent's Family Pocket")
                     .id_salt("family_join")
                     .show(ui, |ui| join_form(ui, snap, pal, st, cmd_tx));
@@ -333,13 +333,13 @@ pub fn render(
     }
 }
 
-fn new_pocket_notice(
+fn new_account_notice(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
     pal: &ThemePalette,
     cmd_tx: &Sender<UserCommand>,
 ) {
-    let Some((name, code)) = &snap.family.new_pocket else {
+    let Some((name, code)) = &snap.family.new_account else {
         return;
     };
     ui.add_space(6.0);
@@ -364,7 +364,7 @@ fn new_pocket_notice(
                 ui.ctx().copy_text(code.clone());
             }
             if ui.button("Done").clicked() {
-                send(cmd_tx, FamilyAction::DismissNewPocket);
+                send(cmd_tx, FamilyAction::DismissNewAccount);
             }
         });
     });
@@ -375,7 +375,7 @@ fn child_row(
     snap: &UiSnapshot,
     pal: &ThemePalette,
     st: &mut FamilyUi,
-    p: &PocketView,
+    p: &AccountView,
 ) {
     let now = now_unix();
     let status = p.status(now);
@@ -401,7 +401,7 @@ fn child_row(
                 });
             }
         });
-        muted(ui, pal, pocket_summary(snap, p));
+        muted(ui, pal, account_summary(snap, p));
         egui::CollapsingHeader::new("Recent spending")
             .id_salt(("family_recent", p.session_id))
             .show(ui, |ui| recent_payments(ui, snap, pal, p));
@@ -413,7 +413,7 @@ fn child_row(
     });
 }
 
-fn end_review(snap: &UiSnapshot, p: &PocketView) -> Review {
+fn end_review(snap: &UiSnapshot, p: &AccountView) -> Review {
     Review::new(
         "You're ending a Family Pocket",
         "End pocket",
@@ -436,7 +436,7 @@ fn change_form(
     snap: &UiSnapshot,
     pal: &ThemePalette,
     st: &mut FamilyUi,
-    p: &PocketView,
+    p: &AccountView,
 ) {
     ui.horizontal(|ui| {
         ui.label("New cap (XCR)");
@@ -700,30 +700,30 @@ fn join_form(
         });
         ui.label("Pocket text from your parent");
         ui.add(
-            kit::input(&mut st.pocket_in)
+            kit::input(&mut st.account_in)
                 .hint_text("xcrlimitkey1_…")
                 .desired_width(ui.available_width() - 16.0),
         );
-        let ok = st.pocket_in.trim().starts_with("xcrlimitkey1_");
+        let ok = st.account_in.trim().starts_with("xcrlimitkey1_");
         if primary_button(ui, pal, "Add pocket", ok).clicked() {
             send(
                 cmd_tx,
-                FamilyAction::ImportPocket {
-                    code: st.pocket_in.trim().to_owned(),
+                FamilyAction::ImportAccount {
+                    code: st.account_in.trim().to_owned(),
                 },
             );
-            st.pocket_in.clear();
+            st.account_in.clear();
         }
     }
 }
 
-fn my_pocket(
+fn my_account(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
     pal: &ThemePalette,
     st: &mut FamilyUi,
     cmd_tx: &Sender<UserCommand>,
-    p: &PocketView,
+    p: &AccountView,
 ) {
     let status = p.status(now_unix());
     ui.add_space(6.0);
@@ -738,7 +738,7 @@ fn my_pocket(
                     .color(status_color(pal, status)),
             );
         });
-        muted(ui, pal, format!("{} · {}", p.name, pocket_summary(snap, p)));
+        muted(ui, pal, format!("{} · {}", p.name, account_summary(snap, p)));
         egui::CollapsingHeader::new("Recent spending")
             .id_salt("family_my_recent")
             .show(ui, |ui| recent_payments(ui, snap, pal, p));
@@ -870,7 +870,7 @@ pub fn render_guardian(
     if !snap.initialized || snap.locked {
         return;
     }
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     if st.guardian_loaded_for != Some(here) {
         st.guardian_loaded_for = Some(here);
         let _ = cmd_tx.send(UserCommand::Guardian(GuardianAction::Refresh));
@@ -999,9 +999,9 @@ mod tests {
 
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use xcr_cli::family::FamilySpend;
-    use xcr_cli::guardian::GuardianView;
-    use xcr_sdk::family_pockets::ChildKey;
+    use xcr_wallet::family::FamilySpend;
+    use xcr_wallet::guardian::GuardianView;
+    use xcr_sdk::family_accounts::ChildKey;
     use xcr_types::Hash32;
 
     use super::*;
@@ -1050,8 +1050,8 @@ mod tests {
         Amount::from_credits(n).unwrap()
     }
 
-    fn child(revoked: bool) -> PocketView {
-        PocketView {
+    fn child(revoked: bool) -> AccountView {
+        AccountView {
             session_id: Hash32([0x42; 32]),
             name: String::from("Maya"),
             other: Address::from_bytes([1; 32]),
@@ -1071,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_up_a_pocket_shows_the_fingerprint_and_waits_for_the_review() {
+    fn setting_up_an_account_shows_the_fingerprint_and_waits_for_the_review() {
         let (tx, rx) = mpsc::channel();
         let key = ChildKey::create();
         let child_pk = key.public_key(&[0x12; 32]);
@@ -1115,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn ending_a_pocket_goes_through_the_review_and_shows_spending() {
+    fn ending_an_account_goes_through_the_review_and_shows_spending() {
         let (tx, rx) = mpsc::channel();
         let mut snap = unlocked();
         snap.family.children.push(child(false));

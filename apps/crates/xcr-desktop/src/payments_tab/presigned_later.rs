@@ -115,13 +115,16 @@ pub(super) fn read_unsigned(code: &str) -> Result<PresignedTransferV2, String> {
 }
 
 /// Reads a signed dated transfer and checks its signature, for the send step.
-pub(super) fn read_signed(code: &str) -> Result<SignedPresignedTransferV2, String> {
+pub(super) fn read_signed(
+    chain: &xcr_types::ChainDomain,
+    code: &str,
+) -> Result<SignedPresignedTransferV2, String> {
     if !code.contains(':') {
         return Err(
             "This transfer isn't signed yet. Sign it on the wallet it's from first.".into(),
         );
     }
-    SignedPresignedTransferV2::parse(code).ok_or_else(|| {
+    SignedPresignedTransferV2::parse(chain, code).ok_or_else(|| {
         String::from("That isn't a signed transfer, or its signature doesn't match.")
     })
 }
@@ -149,7 +152,7 @@ fn sign_review(snap: &UiSnapshot, code: String, t: &PresignedTransferV2) -> Revi
 /// The signing step for a transfer with a date.
 pub(super) fn sign_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: String) {
     let t = read_unsigned(&code);
-    let mine = matches!(&t, Ok(t) if t.sender == snap.pocket_address);
+    let mine = matches!(&t, Ok(t) if t.sender == snap.account_address);
     match &t {
         Err(e) => {
             kit::status_line(ui, th, Tone::Danger, Icon::Failed, e);
@@ -185,7 +188,7 @@ pub(super) fn sign_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: 
 
 /// The send step for a dated transfer: what it says, and Send once its time has come.
 pub(super) fn send_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: String) {
-    let s = match read_signed(&code) {
+    let s = match read_signed(&snap.active_mode.chain_domain(), &code) {
         Ok(s) => s,
         Err(e) => {
             kit::status_line(ui, th, Tone::Danger, Icon::Failed, &e);
@@ -207,7 +210,7 @@ pub(super) fn send_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: 
     };
     ui.add_space(space::XS);
     let go = primary_button(ui, &th.pal, &label, !early).clicked();
-    if t.sender == snap.pocket_address
+    if t.sender == snap.account_address
         && kit::secondary(ui, th, Icon::Close, "Cancel this transfer").clicked()
     {
         review::request(

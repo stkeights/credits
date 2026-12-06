@@ -42,8 +42,8 @@ use std::sync::mpsc;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::offline::{RelayStatus, RelayView, relay_code};
-use xcr_net::NodeRpcRequest;
+use xcr_wallet::offline::{RelayStatus, RelayView, relay_code};
+use xcr_net_link::NodeRpcRequest;
 use xcr_types::{Address, Amount, Hash32};
 
 use super::outbox::{OutboxCommand, Trigger};
@@ -59,8 +59,9 @@ fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
     let to = Address::from_bytes([0x5a; 32]);
     let amount = Amount::from_credits(credits).unwrap();
     let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, tx_id, sig65) =
-        xcr_sdk::sign_parallel_lane_pay(&seed, &to, lane, 0, amount, fee).unwrap();
+    let chain = xcr_consensus::NetworkProfile::TestnetBeta.chain_domain();
+    let (sender, sender_pubkey, tx_id, signature_bytes) =
+        xcr_sdk::sign_parallel_lane_pay(&chain, &seed, &to, lane, 0, amount, fee).unwrap();
     let req = NodeRpcRequest::ParallelLanePay {
         tx_id,
         sender,
@@ -70,7 +71,7 @@ fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
         lane_seq: 0,
         amount,
         fee,
-        sig65,
+        signature_bytes,
     };
     (relay_code(&req), tx_id)
 }
@@ -132,6 +133,8 @@ fn the_outbox_file_round_trips_and_only_opens_for_its_wallet() {
 
 #[test]
 fn a_code_is_kept_once_by_its_transaction_id_and_says_whose_it_is() {
+    let _guards = guards_test_lock();
+    xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
     let their_seed = [0x11; 32];
     let (code, tx) = signed_code(their_seed, 7, 3);
     let me = Address::from_bytes([0x77; 32]);
@@ -147,7 +150,7 @@ fn a_code_is_kept_once_by_its_transaction_id_and_says_whose_it_is() {
     let changed = format!("{}{flip}{}", &code[..mid], &code[mid + 1..]);
     assert!(keep(&mut items, &changed, &me, 700).is_err());
     assert_eq!(items.len(), 1);
-    let mine = xcr_sdk::pocket_keypair(&their_seed).address();
+    let mine = xcr_sdk::account_keypair(&their_seed).address();
     let mut own = Vec::new();
     keep(&mut own, &code, &mine, 500).unwrap();
     assert_eq!(own[0].whose, Whose::Mine);
@@ -203,11 +206,16 @@ fn remove_forgets_their_code_and_hides_my_own_payment() {
     let mut items = vec![waiting(1)];
     let own = vec![RelayView {
         tx_id: Hash32([9; 32]),
+        from: me,
         to: Address::from_bytes([3; 32]),
         amount: Amount::from_bits(5),
+        mine: true,
+        offline_payment: false,
         made_unix: 900,
         via: String::new(),
         status: RelayStatus::Waiting,
+        tries: 0,
+        next_try_unix: 900,
     }];
     assert!(track_own(&mut items, &own, &me));
     assert!(!track_own(&mut items, &own, &me));
@@ -228,7 +236,7 @@ fn the_poller_loads_each_wallet_and_sends_once_on_coming_back_online() {
         initialized: true,
         locked: false,
         node_online: online,
-        pocket_address: Address::from_bytes([addr; 32]),
+        account_address: Address::from_bytes([addr; 32]),
         ..UiSnapshot::default()
     };
     let mut t = Trigger::default();

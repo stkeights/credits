@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Together: pledges paid in stages (`xcr_cli::milestone_pledges`). The ones this wallet
+//! Together: pledges paid in stages (`xcr_wallet::milestone_pledges`). The ones this wallet
 //! follows, with each stage paid or due and how close its backers are to stopping the rest;
 //! looking one up by ID; vetoing, or withdrawing a veto, through the review dialog; and the
 //! review for backing one. Starting one is the "In stages" choice of Group pledges
@@ -44,8 +44,8 @@
 use std::time::Instant;
 
 use eframe::egui;
-use xcr_cli::community::parse_id;
-use xcr_cli::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
+use xcr_wallet::community::parse_id;
+use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 use xcr_sdk::history::utc_date_string;
 use xcr_types::{Amount, Hash32};
 use xcr_ui::{Icon, TextField, TextRole, Tone, space};
@@ -246,7 +246,7 @@ fn pledge(ui: &mut egui::Ui, cx: &Cx, p: &MilestonePledgeView, join_id: &mut Str
     let pal = &cx.th.pal;
     ui.horizontal_wrapped(|ui| {
         ui.label(TextRole::Body.text(&p.title).strong().color(pal.text));
-        if p.creator == snap.pocket_address {
+        if p.creator == snap.account_address {
             ui.label(TextRole::Caption.text("yours").color(pal.primary));
         }
         if !p.my_pledge.is_zero() {

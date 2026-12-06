@@ -229,7 +229,7 @@ fn list(ui: &mut egui::Ui, cx: &mut Cx, st: &mut LightningUi) {
     };
     let items: Vec<LnItem> = snap
         .lightning
-        .items_for(snap.pocket_address, snap.active_mode)
+        .items_for(snap.account_address, snap.active_mode)
         .iter()
         .filter(|i| i.role == role)
         .cloned()

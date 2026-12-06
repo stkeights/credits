@@ -37,7 +37,7 @@
 //! work, and each wallet's list in its own folder, so the duress PIN's decoy never sees the
 //! real one and never writes to the app's folder.
 
-use xcr_cli::swaps::HtlcView;
+use xcr_wallet::swaps::HtlcView;
 use xcr_types::{Address, Amount, Hash32};
 
 use super::lightning::{LightningCommand, Trigger};
@@ -92,7 +92,7 @@ fn the_poller_loads_each_wallet_and_takes_back_what_ran_out_once() {
             initialized: true,
             locked: false,
             node_online: online,
-            pocket_address: addr,
+            account_address: addr,
             active_mode: NET,
             lightning: LightningView {
                 scope: Some((me, NET)),
@@ -140,11 +140,11 @@ fn a_lock_is_refused_before_anything_is_signed_when_it_cant_work() {
         recovery_words: None,
     });
     let _ = app.toast();
-    let me = app.snap().pocket_address;
+    let me = app.snap().account_address;
     let maker = Address::from_bytes([0x4c; 32]);
     // A real-Bitcoin invoice on the practice network.
     let (_, _, real) =
-        xcr_cli::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, 1_765_000_000, [3; 32])
+        xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, 1_765_000_000, [3; 32])
             .unwrap();
     let lock = |invoice: &str, maker: Address| LightningCommand::Lock {
         invoice: invoice.into(),
@@ -185,14 +185,14 @@ fn each_wallets_list_lives_in_its_own_folder_and_the_decoy_never_sees_the_real_o
     assert!(!in_decoy(&app));
     let _ = run(&app, LightningCommand::Load);
     let real = app.snap();
-    assert_eq!(real.lightning.scope, Some((real.pocket_address, NET)));
+    assert_eq!(real.lightning.scope, Some((real.account_address, NET)));
     // Writing the list (here: taking off a payment it doesn't have) keeps it in the wallet's
     // folder, under its own address and network.
     assert!(
         run(&app, LightningCommand::Forget(Hash32([5; 32])))
             .starts_with("Removed from this computer's list")
     );
-    let real_book = book_path(&app.dir, &real.pocket_address, NET);
+    let real_book = book_path(&app.dir, &real.account_address, NET);
     assert!(real_book.exists());
     let before = std::fs::read(&real_book).unwrap();
     app.run(UserCommand::LockWallet);
@@ -208,8 +208,8 @@ fn each_wallets_list_lives_in_its_own_folder_and_the_decoy_never_sees_the_real_o
     assert!(in_decoy(&app));
     let _ = run(&app, LightningCommand::Load);
     let decoy = app.snap();
-    assert_ne!(decoy.pocket_address, real.pocket_address);
-    assert_eq!(decoy.lightning.scope, Some((decoy.pocket_address, NET)));
+    assert_ne!(decoy.account_address, real.account_address);
+    assert_eq!(decoy.lightning.scope, Some((decoy.account_address, NET)));
     assert!(decoy.lightning.items.is_empty() && !decoy.lightning.unreadable);
     assert!(
         run(&app, LightningCommand::Forget(Hash32([6; 32])))

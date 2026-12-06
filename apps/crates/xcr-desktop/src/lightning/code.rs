@@ -35,7 +35,7 @@
 //! The code a payer sends to the person with Lightning, and that person's check of the
 //! lock it names before they pay.
 
-use xcr_cli::swaps::HtlcView;
+use xcr_wallet::swaps::HtlcView;
 use xcr_sdk::{hex_decode_array, verify_htlc_preimage};
 use xcr_types::{Address, Amount, Hash32};
 

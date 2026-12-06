@@ -242,7 +242,7 @@ pub fn render_send_option(
 
     let recipient_ok = matches!(
         xcr_sdk::parse_recipient(to).map(|p| p.recipient),
-        Ok(xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_))
+        Ok(xcr_sdk::Recipient::Account(_) | xcr_sdk::Recipient::Handle(_))
     );
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let (label, can) = if to.trim().is_empty() {

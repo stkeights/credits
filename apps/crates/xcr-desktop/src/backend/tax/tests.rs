@@ -416,7 +416,7 @@ fn a_decoys_tax_report_is_its_own_and_leaves_no_trace() {
         password: PASSWORD.into(),
     });
     assert!(!in_decoy(&app));
-    let real = app.snap().pocket_address;
+    let real = app.snap().account_address;
     app.run(UserCommand::Tax(TaxCommand::Load { year }));
     assert_eq!(method(&app), ("USD".into(), Method::Fifo, false));
     assert_eq!(app.snap().tax.years, vec![year]);
@@ -453,8 +453,8 @@ fn a_decoys_tax_report_is_its_own_and_leaves_no_trace() {
     assert!(in_decoy(&app));
     app.run(UserCommand::Tax(TaxCommand::Load { year }));
     let s = app.snap();
-    assert_ne!(s.pocket_address, real);
-    assert_eq!(s.tax.owner, Some((s.pocket_address, s.active_mode)));
+    assert_ne!(s.account_address, real);
+    assert_eq!(s.tax.owner, Some((s.account_address, s.active_mode)));
     assert_eq!(method(&app), ("USD".into(), Method::Fifo, false));
     app.run(UserCommand::Tax(TaxCommand::Choose {
         year,
@@ -517,7 +517,7 @@ fn the_poller_prices_a_new_payment_in_its_own_wallets_book() {
 
     let dir = temp_dir("poller");
     let seed = [0x61; 32];
-    let me = xcr_sdk::pocket_keypair(&seed).address();
+    let me = xcr_sdk::account_keypair(&seed).address();
     let mode = ActiveNetworkMode::MainnetLiveOrStandby;
     with_book(&dir, me, mode, |b| {
         b.record(&seed, xcr_sdk::KIND_SENT, xcr(2), "@jon", "lunch");

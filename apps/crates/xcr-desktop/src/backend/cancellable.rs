@@ -36,12 +36,12 @@
 //! pending payments in both directions, and the new-recipient threshold.
 //!
 //! A child of `backend`, so it uses the backend's own helpers. The wallet-side logic, and the
-//! view the app shows, are shared with Credits Mobile and `xcr-cli` in `xcr_cli::cancellable`.
+//! view the app shows, are shared with Credits Mobile and `xcr-cli` in `xcr_wallet::cancellable`.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::cancellable::{
+use xcr_wallet::cancellable::{
     CancellableBook, cancel_send_with_seed, cancellable_book_path, cancellable_recipient, fee,
     receipt_message, recipient_key, send_cancellable_with_seed, window_label,
 };
@@ -53,7 +53,7 @@ use super::{
     set_toast,
 };
 
-pub use xcr_cli::cancellable::CancellableView;
+pub use xcr_wallet::cancellable::CancellableView;
 
 pub enum CancellableCommand {
     /// Sends with a cancel window (only after the review dialog).
@@ -82,7 +82,7 @@ pub(super) fn book_path(app_dir: &Path, me: &Address, mode: ActiveNetworkMode) -
 /// Remembers that this wallet has paid `recipient`, after any successful payment.
 pub(super) fn remember_paid(app_dir: &Path, state: &SharedUiState, seed: &[u8; 32], to: &str) {
     let snap = read_state(state);
-    let path = book_path(app_dir, &snap.pocket_address, snap.active_mode);
+    let path = book_path(app_dir, &snap.account_address, snap.active_mode);
     drop(snap);
     CancellableBook::remember_paid(&path, seed, to);
     let key = recipient_key(to);
@@ -102,7 +102,7 @@ pub(super) fn poll(
     node: SocketAddr,
 ) {
     let snap = read_state(state);
-    let me = snap.pocket_address;
+    let me = snap.account_address;
     let book = book_path(app_dir, &me, snap.active_mode);
     let before = snap.cancellable.clone();
     drop(snap);
@@ -131,7 +131,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
     };
     let snap = read_state(state);
     let mode = snap.active_mode;
-    let me = snap.pocket_address;
+    let me = snap.account_address;
     let spendable = snap.available_wallet_balance();
     drop(snap);
     let ep = ctx.wallet_rpc_endpoint(mode);
@@ -156,7 +156,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
             }
             // With the scam shield on, a payment it wants cancellable goes through it: the
             // window is never shorter than the shield's, and the co-pilot is told.
-            match xcr_cli::co_pilot::shield_route_with_window(&seed, &to, amount, window_secs, ep) {
+            match xcr_wallet::co_pilot::shield_route_with_window(&seed, &to, amount, window_secs, ep) {
                 Ok(Some(o)) => {
                     super::worker::Worker::new(ctx).shield_sent(&seed, &to, &o);
                     return poll(&ctx.data_dir(), state, Some(seed), ep);
@@ -178,9 +178,9 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                     CancellableBook::remember_made(&book, &seed, &signed);
                     remember_paid(&ctx.data_dir(), state, &seed, &to);
                     // The scam shield knows them from now on, as after any payment.
-                    xcr_cli::co_pilot::remember_paid(
+                    xcr_wallet::co_pilot::remember_paid(
                         &seed,
-                        &xcr_cli::co_pilot::ShieldTo::both(&to, recipient),
+                        &xcr_wallet::co_pilot::ShieldTo::both(&to, recipient),
                     );
                     record_in_book(
                         &ctx.data_dir(),

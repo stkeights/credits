@@ -38,7 +38,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_cli::payments::{KeyStatus, PaymentsAction};
+use xcr_wallet::payments::{KeyStatus, PaymentsAction};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
@@ -204,7 +204,7 @@ fn issue_key_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
     let recipient_ok = recipient.is_empty()
         || matches!(
             xcr_sdk::parse_recipient(recipient).map(|p| p.recipient),
-            Ok(xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_))
+            Ok(xcr_sdk::Recipient::Account(_) | xcr_sdk::Recipient::Handle(_))
         );
     let (label, can) = if limit.is_none() {
         ("Enter a spending limit", false)
@@ -259,7 +259,7 @@ fn issue_key_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
     }
 }
 
-fn revoke_review(snap: &UiSnapshot, k: &xcr_cli::payments::IssuedKey) -> Review {
+fn revoke_review(snap: &UiSnapshot, k: &xcr_wallet::payments::IssuedKey) -> Review {
     Review::new(
         "You're revoking a limited key",
         "Revoke key",

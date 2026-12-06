@@ -38,7 +38,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_cli::wallet_safety::{SafetyAction, envelope_rows, unassigned_spends};
+use xcr_wallet::wallet_safety::{SafetyAction, envelope_rows, unassigned_spends};
 use xcr_sdk::{LimitStatus, check_words, check_words_match, parse_decimal_xcr, utc_date_string};
 
 use crate::backend::{UiSnapshot, UserCommand};

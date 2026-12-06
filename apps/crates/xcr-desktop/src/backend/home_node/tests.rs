@@ -53,7 +53,7 @@ fn temp(tag: &str) -> PathBuf {
 }
 
 fn key(b: u8) -> PublicKey {
-    xcr_sdk::pocket_keypair(&[b; 32]).public_key()
+    xcr_sdk::account_keypair(&[b; 32]).public_key()
 }
 
 #[test]

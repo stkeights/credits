@@ -38,7 +38,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_cli::wallet_safety::SafetyAction;
+use xcr_wallet::wallet_safety::SafetyAction;
 use xcr_sdk::MIN_DURESS_PIN_LEN;
 
 use crate::backend::{UiSnapshot, UserCommand};

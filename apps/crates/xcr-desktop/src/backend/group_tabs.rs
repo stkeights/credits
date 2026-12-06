@@ -35,15 +35,15 @@
 //! Splitting shared costs with friends on the command thread: groups, expenses, the codes
 //! members pass each other, and settling up.
 //!
-//! The rules and the sealed book are core's (`xcr_cli::group_tabs`, `xcr_sdk::group_tabs`).
+//! The rules and the sealed book are core's (`xcr_wallet::group_tabs`, `xcr_sdk::group_tabs`).
 //! Nothing reaches the network until someone settles. Settling pays what this wallet owes in
 //! one all-or-nothing payment; every other member settles their own share from their own
 //! device, because one payment can only ever spend from one wallet.
 
 use std::path::PathBuf;
 
-use xcr_cli::community::is_on_chain;
-use xcr_cli::group_tabs::{
+use xcr_wallet::community::is_on_chain;
+use xcr_wallet::group_tabs::{
     add_expense, create_group, export_tab, import_codes, invite_code, join_group,
 };
 use xcr_sdk::group_tabs::GroupTabBook;
@@ -75,7 +75,7 @@ pub enum SplitChoice {
 }
 
 impl SplitChoice {
-    /// The split as core reads it (`xcr_cli::group_tabs::parse_split`), naming every member by
+    /// The split as core reads it (`xcr_wallet::group_tabs::parse_split`), naming every member by
     /// full address so two members with one name can't be mixed up.
     pub fn spec(&self) -> String {
         let full = |a: &Address| hex_encode(a.as_bytes());
@@ -258,7 +258,7 @@ impl Worker<'_> {
             }
 
             GroupTabCommand::Import(text) => {
-                match import_codes(&book, &seed, &text, false) {
+                match import_codes(&book, &seed, &text, false, None) {
                     Ok(results) => {
                         let after = GroupTabBook::load(&book, &seed).unwrap_or_default();
                         let lines: Vec<ImportLine> =
@@ -295,7 +295,7 @@ impl Worker<'_> {
                         Err(e) => return self.fail(network_error(&e)),
                     }
                 }
-                match agree_to(&book, &seed, &group, &entry) {
+                match agree_to(&book, &seed, &group, &entry, Some(self.endpoint())) {
                     Ok(share) => {
                         self.share(Some(share));
                         self.ok("Signed. Send the code back so everyone's device knows.");

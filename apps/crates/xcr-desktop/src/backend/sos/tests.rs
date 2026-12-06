@@ -40,7 +40,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::silent_sos::SOS_SETUP_REFUSED;
+use xcr_wallet::silent_sos::SOS_SETUP_REFUSED;
 use xcr_consensus::NetworkProfile;
 use xcr_sdk::encode_mnemonic_24;
 use xcr_types::Amount;
@@ -73,7 +73,7 @@ fn covers(wallet: &Path) -> Vec<(PathBuf, u64)> {
     NETWORKS
         .iter()
         .map(|n| {
-            let p = xcr_cli::sidecar_path_for_network(wallet, *n, "sos");
+            let p = xcr_wallet::sidecar_path_for_network(wallet, *n, "sos");
             let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             (p, len)
         })
@@ -92,7 +92,7 @@ fn a_decoy_session_looks_like_a_wallet_without_sos_and_leaves_the_app_folder_alo
         password: PASSWORD.into(),
     });
     assert!(!in_decoy(&app));
-    let expected = xcr_cli::cli_keys_seed(&decoy);
+    let expected = xcr_wallet::cli_keys_seed(&decoy);
     assert_eq!(
         app.worker(|w| w.decoy_seed(PASSWORD, PIN)),
         Ok(expected),
@@ -119,7 +119,7 @@ fn a_decoy_session_looks_like_a_wallet_without_sos_and_leaves_the_app_folder_alo
     assert!(in_decoy(&app));
     let scratch = crate::safety_tab::data_dir(&app.dir);
     assert_ne!(scratch, app.dir);
-    let me = app.snap().pocket_address;
+    let me = app.snap().account_address;
     assert_eq!(
         super::ARMED.lock().unwrap().as_ref().map(|(a, _)| *a),
         Some(me),
@@ -148,7 +148,7 @@ fn a_decoy_session_looks_like_a_wallet_without_sos_and_leaves_the_app_folder_alo
     assert_eq!(app.toast(), "Duress PIN is on.");
     assert_eq!(
         app.worker(|w| w.session_decoy_seed(PIN, "731905")),
-        Ok(xcr_cli::cli_keys_seed(&session_decoy))
+        Ok(xcr_wallet::cli_keys_seed(&session_decoy))
     );
     for (password, pin) in [(PASSWORD, "731905"), (PIN, PIN), (PASSWORD, PIN)] {
         assert_eq!(
@@ -257,14 +257,14 @@ fn core_is_told_the_network_whenever_the_app_chooses_one() {
     app.run(UserCommand::UnlockWallet {
         password: PASSWORD.into(),
     });
-    assert_eq!(xcr_cli::cli_network(), net(&app));
+    assert_eq!(xcr_wallet::cli_network(), net(&app));
     for mode in [
         ActiveNetworkMode::MainnetLiveOrStandby,
         ActiveNetworkMode::PracticeTestnet,
     ] {
         super::super::session::switch_network(&app.dir, &app.state, &app.unlocked, &app.bot, mode);
         assert_eq!(app.snap().active_mode, mode);
-        assert_eq!(xcr_cli::cli_network(), mode.network());
+        assert_eq!(xcr_wallet::cli_network(), mode.network());
     }
     app.run(UserCommand::LockWallet);
 
@@ -281,10 +281,10 @@ fn core_is_told_the_network_whenever_the_app_chooses_one() {
         &app.bot,
         ActiveNetworkMode::MainnetLiveOrStandby,
     );
-    assert_eq!(xcr_cli::cli_network(), NetworkProfile::Mainnet);
+    assert_eq!(xcr_wallet::cli_network(), NetworkProfile::Mainnet);
     app.run(UserCommand::LockWallet);
     assert!(!in_decoy(&app));
-    assert_eq!(xcr_cli::cli_network(), net(&app));
+    assert_eq!(xcr_wallet::cli_network(), net(&app));
     assert_eq!(net(&app), NetworkProfile::TestnetBeta);
 }
 
@@ -309,7 +309,7 @@ fn a_command_context_follows_the_session_its_own_command_opens_and_closes() {
         assert_eq!(Worker::new(ctx).data(), scratch);
         // What the same command does next goes there, not to the app's folder.
         Worker::new(ctx).sync_guards();
-        let me = app.snap().pocket_address;
+        let me = app.snap().account_address;
         let mode = app.snap().active_mode;
         assert!(
             !super::super::shield::shield_book_path(&app.dir, &me, mode).exists()
@@ -402,7 +402,7 @@ fn after_a_decoy_the_real_wallet_is_back_on_its_own_network_and_settings() {
         );
         app.run(UserCommand::SetDarkMode(true));
         assert!(app.snap().dark_mode);
-        assert_eq!(xcr_cli::cli_network(), NetworkProfile::Mainnet);
+        assert_eq!(xcr_wallet::cli_network(), NetworkProfile::Mainnet);
 
         app.run(UserCommand::LockWallet);
         let snap = app.snap();
@@ -411,7 +411,7 @@ fn after_a_decoy_the_real_wallet_is_back_on_its_own_network_and_settings() {
             "settings saved: {settings_saved}"
         );
         assert!(!snap.dark_mode, "settings saved: {settings_saved}");
-        assert_eq!(xcr_cli::cli_network(), practice.network());
+        assert_eq!(xcr_wallet::cli_network(), practice.network());
     }
 }
 

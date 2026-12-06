@@ -20,12 +20,14 @@ Everything in this repository is free and open-source software, licensed under t
 
 ## Third-party code
 
-This core repository builds with zero external Rust crates (`Cargo.lock` contains only the 14
-workspace crates). Reference files and test vectors copied from other projects keep their own
-licences, as noted beside them (for example the
-[RPO reference files](crates/xcr-stark/tests/vectors/rpo/README.md)). Third-party UI and platform
-libraries used by Credits Desktop and Credits Mobile are documented in
-[`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop),
-[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios),
+Unlike the zero-dependency rules and node repositories (`xcr-immutable` and `xcr-core`), Credits
+Desktop links permissively licensed Rust UI, windowing, GPU, and TLS crates (including
+`eframe`/`egui`, `wgpu`, `winit`, `rustls`, `arboard`, and `uds_windows`) alongside
+[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable),
+[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), and
+[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui). Exact crate versions and hashes are pinned
+in `Cargo.lock` and checked by `cargo deny` (`deny.toml`), which bans OpenSSL and non-permissive
+licences. Third-party notices for the shared UI and mobile crates are maintained in
+[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) (`crates/xcr-mobile/assets/licences.txt`),
 [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android), and
-[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui).
+[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios).

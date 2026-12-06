@@ -85,7 +85,7 @@ PINNED_TAG=""
 # The release authority: the keys every Credits Desktop build pins (xcr-core,
 # crates/xcr-release/src/release_authority.rs, set by the key ceremony in its
 # docs/KEY_CEREMONY.md). A test keeps these equal to the keys the app is built with.
-RELEASE_CLASSICAL_KEY="5209f3b372912a03d185bfa8c0523bd38dc09d5c7b62a73574ae380fa0f79902"
+RELEASE_CLASSICAL_KEY="595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
 RELEASE_AUTHORITY_KEY="040000000000000000000000000000000000000000000000000000000000000000"
 # xcr-release-verify for Linux x86-64: the xcr-core release it is downloaded from and its SHA-256.
 VERIFIER_TAG=""
@@ -210,7 +210,7 @@ if [ "${OS}" = Darwin ]; then
   trap 'rm -rf "${TMP_DIR}" "${STAGE}"' EXIT
   ditto -x -k "${TMP_DIR}/${ARTIFACT}" "${STAGE}"
   [ -x "${STAGE}/Credits.app/Contents/MacOS/xcr-desktop" ] || fail "${ARTIFACT} holds no Credits.app"
-  codesign --verify --deep --strict "${STAGE}/Credits.app" \
+  /usr/bin/codesign --verify --deep --strict -R '=identifier "io.github.xcr-org.credits-desktop" and anchor apple generic' "${STAGE}/Credits.app" \
     || fail "SECURITY ALERT: Credits.app's code signature doesn't verify; nothing was installed"
   APP="${APP_DIR}/Credits.app"
   if [ -e "${APP}" ]; then

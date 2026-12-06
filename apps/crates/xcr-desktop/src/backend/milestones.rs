@@ -34,7 +34,7 @@
 
 //! Staged pledges on the command thread: a group pledge paid to its receiver in stages, which
 //! backers holding more than half of the money pledged can stop
-//! (`xcr_cli::milestone_pledges`, rules in `xcr_sdk::milestone_pledges`).
+//! (`xcr_wallet::milestone_pledges`, rules in `xcr_sdk::milestone_pledges`).
 //!
 //! The network has no list of staged pledges and the wallet's Together book doesn't keep
 //! them, so this module remembers the IDs of the ones this wallet started, backed or looked
@@ -43,8 +43,8 @@
 
 use std::path::{Path, PathBuf};
 
-use xcr_cli::community::{group_pledge_join_with_seed, parse_id, receipt_result};
-use xcr_cli::milestone_pledges::{
+use xcr_wallet::community::{group_pledge_join_with_seed, parse_id, receipt_result};
+use xcr_wallet::milestone_pledges::{
     MilestonePledgeView, milestone_pledge_create_with_seed, milestone_pledge_status,
     milestone_pledge_veto_with_seed, parse_tranche,
 };
@@ -292,7 +292,7 @@ impl Worker<'_> {
         };
         for id in remembered(&self.milestone_book(), seed) {
             let answer = if fresh.error.is_none() {
-                milestone_pledge_status(&id, Some(st.pocket_address), ep)
+                milestone_pledge_status(&id, Some(st.account_address), ep)
             } else {
                 Err(std::io::Error::other("skipped"))
             };

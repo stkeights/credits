@@ -37,7 +37,7 @@
 //! The person paying (here "you") scans a shop's Lightning invoice, agrees an XCR amount with
 //! someone who has a Lightning wallet ("the person with Lightning"), and locks that XCR on the
 //! Credits chain to the invoice's payment hash, payable to that person
-//! (`xcr_cli::cli_htlc_lock_with_seed`, the lock behind core's `cli_lock_xcr_to_bolt11`). The
+//! (`xcr_wallet::cli_htlc_lock_with_seed`, the lock behind core's `cli_lock_xcr_to_bolt11`). The
 //! person with Lightning pays the invoice from their own Lightning wallet, which gives them the
 //! payment proof (the preimage); with it they claim the XCR. If they don't claim it before the
 //! time limit, the XCR goes back to you. The lock's time limit always ends before the invoice
@@ -49,7 +49,7 @@
 //! before they pay ([`check_lock`]).
 //!
 //! The lock is public on chain and carries the invoice's payment hash, which links the
-//! Lightning payment to the paying pocket. The screens say so.
+//! Lightning payment to the paying account. The screens say so.
 //!
 //! What this wallet keeps (the locks it made or checked) is one encrypted file per wallet and
 //! network in the open wallet's data folder, so the wallet the duress PIN opens has its own.
@@ -82,8 +82,8 @@ pub const MAX_CODE_LEN: usize = 2_120;
 /// `cli_lock_xcr_to_bolt11`).
 pub const INVOICE_MARGIN_SECS: u64 = 60;
 /// The shortest time limit a payer locks for: with less, nobody has time to pay the invoice
-/// and claim (core's shortest swap lock, `xcr_cli::swaps::MIN_TIMELOCK_SECS`).
-pub const MIN_LOCK_SECS: u64 = xcr_cli::swaps::MIN_TIMELOCK_SECS;
+/// and claim (core's shortest swap lock, `xcr_wallet::swaps::MIN_TIMELOCK_SECS`).
+pub const MIN_LOCK_SECS: u64 = xcr_wallet::swaps::MIN_TIMELOCK_SECS;
 /// The longest: an invoice that lasts a week would otherwise hold the XCR for a week when
 /// nobody pays it.
 pub const MAX_LOCK_SECS: u64 = 86_400;
@@ -97,7 +97,7 @@ pub const DESCRIPTION_CHARS: usize = 120;
 /// A rate further than this from the network's reference price is called far off.
 pub const FAR_OFF_PERCENT: u64 = 15;
 
-/// A Lightning invoice as read by core (`xcr_cli::cli_decode_bolt11`).
+/// A Lightning invoice as read by core (`xcr_wallet::cli_decode_bolt11`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invoice {
     /// The invoice in lower case, without `lightning:`.
@@ -181,7 +181,7 @@ pub fn decode_invoice(text: &str, network: Network) -> Result<Invoice, InvoiceEr
     if real != (network == Network::MainnetLiveOrStandby) {
         return Err(InvoiceError::WrongNetwork);
     }
-    let parsed = xcr_cli::cli_decode_bolt11(&lower).map_err(|_| InvoiceError::Damaged)?;
+    let parsed = xcr_wallet::cli_decode_bolt11(&lower).map_err(|_| InvoiceError::Damaged)?;
     let msat = match parsed.amount_msat {
         Some(m) if m > 0 => m,
         _ => return Err(InvoiceError::NoAmount),
@@ -256,7 +256,7 @@ pub fn reference_centisats(feeds: &[(String, u64, u32, u64)], now: u64) -> Optio
         .find(|(id, micros, _, updated)| {
             id == "BTC/XCR"
                 && *micros > 0
-                && now.saturating_sub(*updated) <= xcr_cli::payments::STALE_PRICE_SECS
+                && now.saturating_sub(*updated) <= xcr_wallet::payments::STALE_PRICE_SECS
         })
         // A micro-bitcoin is 100 sats.
         .map(|(_, micros, _, _)| u128::from(*micros) * 100 * 100)

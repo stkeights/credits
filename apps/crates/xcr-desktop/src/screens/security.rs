@@ -41,7 +41,7 @@
 //!   budgets.
 //! - **Savings and heirs**: the Legacy plan, estate cards, backup shares and the vault's quick
 //!   controls.
-//! - **Family and emergencies**: the people this wallet looks after, family pockets, the duress
+//! - **Family and emergencies**: the people this wallet looks after, family accounts, the duress
 //!   PIN and Silent SOS.
 //!
 //! Twelve cards on one long page asked people to scroll and scan them all (Hick's law); four

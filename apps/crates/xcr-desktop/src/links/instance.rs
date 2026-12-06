@@ -183,8 +183,9 @@ fn socket_dir(data_dir: &Path) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .map(|p| p.join("Credits"))
         .unwrap_or_else(|| data_dir.to_path_buf());
+    xcr_secrets::ensure_owner_only_dir(&base).ok()?;
     let run = base.join("run");
-    std::fs::create_dir_all(&run).ok()?;
+    xcr_secrets::ensure_owner_only_dir(&run).ok()?;
     Some(run)
 }
 

@@ -37,11 +37,11 @@
 
 use std::net::SocketAddr;
 
-use xcr_cli::family::FamilyAction;
-use xcr_cli::guardian::GuardianAction;
-use xcr_cli::merchant::MerchantAction;
-use xcr_cli::offline::OfflineAction;
-use xcr_cli::payments::PaymentsAction;
+use xcr_wallet::family::FamilyAction;
+use xcr_wallet::guardian::GuardianAction;
+use xcr_wallet::merchant::MerchantAction;
+use xcr_wallet::offline::OfflineAction;
+use xcr_wallet::payments::PaymentsAction;
 
 use crate::safety_tab::SafetyCommand;
 

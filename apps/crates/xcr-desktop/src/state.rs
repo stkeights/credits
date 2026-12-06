@@ -35,11 +35,11 @@
 //! Shared Desktop state models for Credits 4.0 On-Chain Safety Vaults, Heartbeat Legacy Split
 //! Plans, and Shamir `k`-of-`n` Guardian Share Backups.
 
-use xcr_cli::vault_and_legacy_cli::{
+use xcr_wallet::legacy_cli::{
     DiscoveredFinalizedLegacy, LegacyRecipientSpec, parse_legacy_recipient_specs,
     parse_percent_to_bps,
 };
-use xcr_net::{LegacyOwnerStatusWire, VaultInfoWire};
+use xcr_net_link::{LegacyOwnerStatusWire, VaultInfoWire};
 use xcr_sdk::MAX_LEGACY_NOTE_TEXT_BYTES;
 use xcr_types::{
     Address, Hash32, LEGACY_BPS_TOTAL, MAX_LEGACY_RECIPIENTS, PendingWithdrawal, VaultState,

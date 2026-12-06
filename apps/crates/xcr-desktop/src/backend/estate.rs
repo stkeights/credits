@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The estate seal (`xcr_cli::estate_seal`): the owner's inheritance kit split into `K`-of-`N`
+//! The estate seal (`xcr_wallet::estate_seal`): the owner's inheritance kit split into `K`-of-`N`
 //! cards for the people they trust, and the heirs' side, who bring `K` cards together after the
 //! owner's inactivity period and claim through the owner's Legacy Split plan.
 //!
@@ -44,12 +44,11 @@
 
 use std::fmt;
 
-use xcr_cli::estate_seal::{
+use xcr_wallet::estate_seal::{
     EstateStage, claim_estate_seal, fetch_estate_stage, open_estate_seal,
     split_estate_seal_with_seed,
 };
 use xcr_crypto::{domain_hash, os_random_32};
-use xcr_net::NodeRpcResponse;
 use xcr_sdk::estate_seal::{EstateCard, EstateSealError, read_estate_cards};
 use xcr_types::Address;
 
@@ -191,13 +190,6 @@ pub fn card_error(e: &EstateSealError) -> String {
 /// How long `epochs` of the network's one-minute epochs is, in seconds.
 pub fn epochs_secs(epochs: u64) -> u64 {
     epochs.saturating_mul(EPOCH_SECS)
-}
-
-fn accepted(r: &Option<NodeRpcResponse>) -> bool {
-    matches!(
-        r,
-        Some(NodeRpcResponse::ContractReceipt { accepted: true, .. })
-    )
 }
 
 impl Worker<'_> {
@@ -354,16 +346,14 @@ impl Worker<'_> {
                         "{} was paid out from the estate's private funds to the people in the owner's plan.",
                         self.show(swept)
                     )
-                } else if accepted(&r.finalize) {
+                } else if matches!(r.stage_after, EstateStage::Finalized { .. }) {
                     String::from(
-                        "The plan is final: its public balance was paid out to the people in it. No private funds were left to pay out.",
-                    )
-                } else if accepted(&r.begin_claim) {
-                    String::from(
-                        "The claim has begun. The owner can still stop it during their grace period; come back when it has passed.",
+                        "The plan is final and the network has paid out its public balance. No private funds were left to pay out.",
                     )
                 } else {
-                    String::from("Nothing could be done today. See where the estate stands.")
+                    String::from(
+                        "Nothing was paid out: the owner's plan isn't final yet. The network makes it final by itself; check again later.",
+                    )
                 };
                 mutate_state(self.state(), |st| {
                     st.estate.stage = Some(r.stage_after);

@@ -37,7 +37,7 @@
 //! checked and is paying. Each has its lock in the network's list, so the card shows every
 //! state. The same as Credits Mobile's demo.
 
-use xcr_cli::swaps::HtlcView;
+use xcr_wallet::swaps::HtlcView;
 use xcr_types::{Address, Amount, Hash32};
 
 use crate::backend::ActiveNetworkMode;
@@ -53,7 +53,7 @@ pub fn invoice(
     expiry: u64,
 ) -> (String, [u8; 32], Hash32) {
     let now = crate::kit::now_unix();
-    let (pre, hash, text) = xcr_cli::cli_generate_bolt11_swap_invoice(
+    let (pre, hash, text) = xcr_wallet::cli_generate_bolt11_swap_invoice(
         "lntb",
         sats,
         description,

@@ -56,13 +56,13 @@ const SEED: [u8; 32] = [0x5a; 32];
 const SUN: Hash32 = Hash32([0x31; 32]);
 
 fn me() -> Address {
-    xcr_sdk::pocket_keypair(&SEED).address()
+    xcr_sdk::account_keypair(&SEED).address()
 }
 
 fn wallet() -> UiSnapshot {
     UiSnapshot {
         initialized: true,
-        pocket_address: me(),
+        account_address: me(),
         balance: Amount::from_credits(100).unwrap(),
         exchange: ExchangeSnapshot {
             assets: vec![MarketAssetInfo {
@@ -105,7 +105,7 @@ fn signed(rx: &Receiver<UserCommand>) -> Vec<UserCommand> {
         .filter(|c| {
             !matches!(
                 c,
-                UserCommand::Payments(xcr_cli::payments::PaymentsAction::RefreshLimitedKeys)
+                UserCommand::Payments(xcr_wallet::payments::PaymentsAction::RefreshLimitedKeys)
                     | UserCommand::CashLinks(_)
                     | UserCommand::Metered(_)
                     | UserCommand::TradeKeys(TradeKeyCommand::Refresh)
@@ -135,7 +135,8 @@ fn dated(not_before_unix: u64) -> (PresignedTransferV2, String, String) {
         fee: fee(),
         not_before_unix,
     };
-    let (pk, sig) = t.sign_offline(&SEED).unwrap();
+    let chain = wallet().active_mode.chain_domain();
+    let (pk, sig) = t.sign_offline(&chain, &SEED).unwrap();
     let (unsigned, signed) = (t.to_uri(), t.signed_code(&pk, &sig));
     (t, unsigned, signed)
 }
@@ -257,6 +258,9 @@ fn a_dated_transfer_whose_time_has_come_is_sent_through_a_review() {
 
 #[test]
 fn an_undated_transfer_is_cancelled_by_moving_its_lane() {
+    let _guards = crate::backend::guards_test_lock();
+    xcr_wallet::set_cli_network(wallet().active_mode.network());
+    let chain = wallet().active_mode.chain_domain();
     let t = xcr_sdk::PresignedTransfer {
         sender: me(),
         recipient: Address::from_bytes([0x94; 32]),
@@ -265,7 +269,7 @@ fn an_undated_transfer_is_cancelled_by_moving_its_lane() {
         amount: Amount::from_credits(2).unwrap(),
         fee: fee(),
     };
-    let (pk, sig) = t.sign_offline(&SEED).unwrap();
+    let (pk, sig) = t.sign_offline(&chain, &SEED).unwrap();
     let code = t.signed_code(&pk, &sig);
     let (tx, rx) = mpsc::channel();
     let mut h = harness(wallet(), tx, at_step(&code));

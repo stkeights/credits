@@ -41,7 +41,7 @@
 //! as dangerous as no band, up to the daily caps.
 
 use eframe::egui;
-use xcr_cli::swaps::decode_pubkey_hex66;
+use xcr_wallet::swaps::decode_pubkey_hex66;
 use xcr_sdk::{TradeKeyBand, TradeKeyBandError, format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_ui::{Icon, TextField, TextRole, Theme, Tone, space};

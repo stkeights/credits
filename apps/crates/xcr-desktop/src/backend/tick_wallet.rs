@@ -68,11 +68,11 @@ impl TickWallet {
         let (mode, addr, dir) = {
             let st = state.lock().unwrap();
             let dir = crate::safety_tab::data_dir(real_app_dir);
-            (st.active_mode, st.pocket_address, dir)
+            (st.active_mode, st.account_address, dir)
         };
         // A seed of another wallet or network than the view (one opening, locking or
         // switching) is not this tick's.
-        let seed = seed.filter(|s| xcr_sdk::pocket_keypair(s).address() == addr);
+        let seed = seed.filter(|s| xcr_sdk::account_keypair(s).address() == addr);
         Self {
             mode,
             addr,

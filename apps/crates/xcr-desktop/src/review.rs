@@ -70,7 +70,7 @@ pub struct Review {
     cancel_window: Option<CancelWindow>,
 }
 
-/// A cancel window the sender may put on this payment (`xcr_cli::cancellable`): the money
+/// A cancel window the sender may put on this payment (`xcr_wallet::cancellable`): the money
 /// leaves now, but only the sender can cancel it until the window ends, and it is final after.
 #[derive(Clone)]
 struct CancelWindow {
@@ -128,7 +128,7 @@ impl Review {
     ) -> Self {
         self.cancel_window = Some(CancelWindow {
             enabled: on,
-            window_secs: xcr_cli::cancellable::DEFAULT_WINDOW_SECS,
+            window_secs: xcr_wallet::cancellable::DEFAULT_WINDOW_SECS,
             why_on,
             make: Arc::new(make),
             shield_min: None,
@@ -409,7 +409,7 @@ fn show_cancel_window(ui: &mut egui::Ui, th: &Theme, w: &mut CancelWindow) {
         }
         if w.enabled {
             let min = w.shield_min.unwrap_or(0);
-            let mut choices: Vec<u64> = xcr_cli::cancellable::WINDOW_CHOICES_SECS
+            let mut choices: Vec<u64> = xcr_wallet::cancellable::WINDOW_CHOICES_SECS
                 .into_iter()
                 .chain(w.shield_min)
                 .filter(|s| *s >= min)
@@ -419,13 +419,13 @@ fn show_cancel_window(ui: &mut egui::Ui, th: &Theme, w: &mut CancelWindow) {
             ui.horizontal(|ui| {
                 ui.label(TextRole::Subhead.text("Cancel window").color(pal.text_muted));
                 egui::ComboBox::from_id_salt("cancel_window_secs")
-                    .selected_text(xcr_cli::cancellable::window_label(w.window_secs))
+                    .selected_text(xcr_wallet::cancellable::window_label(w.window_secs))
                     .show_ui(ui, |ui| {
                         for secs in choices {
                             ui.selectable_value(
                                 &mut w.window_secs,
                                 secs,
-                                xcr_cli::cancellable::window_label(secs),
+                                xcr_wallet::cancellable::window_label(secs),
                             );
                         }
                     });
@@ -435,7 +435,7 @@ fn show_cancel_window(ui: &mut egui::Ui, th: &Theme, w: &mut CancelWindow) {
                 th,
                 &format!(
                     "The money leaves your wallet now, but it isn't the recipient's yet. Only you can cancel it, for {}; after that it is final. Same fee as any payment; unlike a private payment, the network sees who it goes to.",
-                    xcr_cli::cancellable::window_label(w.window_secs)
+                    xcr_wallet::cancellable::window_label(w.window_secs)
                 ),
             );
         } else {
@@ -534,7 +534,7 @@ mod tests {
         match rx.try_recv() {
             Ok(UserCommand::Cancellable(
                 crate::backend::cancellable::CancellableCommand::Send { window_secs, .. },
-            )) => assert_eq!(window_secs, xcr_cli::cancellable::DEFAULT_WINDOW_SECS),
+            )) => assert_eq!(window_secs, xcr_wallet::cancellable::DEFAULT_WINDOW_SECS),
             _ => panic!("expected a cancellable send"),
         }
         assert!(rx.try_recv().is_err(), "sent more than once");
@@ -581,7 +581,7 @@ mod tests {
             .build(move |ctx| show(ctx, &pal, &tx));
         crate::theme_qr::install_fonts(&h.ctx);
         crate::theme_qr::apply_credits_theme(&h.ctx, false);
-        let longer = xcr_cli::cancellable::DEFAULT_WINDOW_SECS * 2;
+        let longer = xcr_wallet::cancellable::DEFAULT_WINDOW_SECS * 2;
         let r = sample()
             .cancel_window(false, None, |window_secs| {
                 UserCommand::Cancellable(crate::backend::cancellable::CancellableCommand::Send {

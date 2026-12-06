@@ -265,8 +265,6 @@ $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     & cargo build --release --locked --manifest-path (Join-Path $SiblingCore "Cargo.toml") -p xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-cli in sibling core repo failed" }
     Join-Path $SiblingCore "target\release\xcr-cli.exe"
-} elseif (Get-Command xcr-cli.exe -ErrorAction SilentlyContinue) {
-    (Get-Command xcr-cli.exe).Source
 } else {
     $ToolsDir = Join-Path $RepoRoot "target\release\core-cli"
     & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git --branch main xcr-cli

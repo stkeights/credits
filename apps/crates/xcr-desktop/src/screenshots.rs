@@ -52,7 +52,7 @@ use std::time::Instant;
 use eframe::egui::{self, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_cli::community::{
+use xcr_wallet::community::{
     CommunitySnapshot, GroupPledgeView, HeldPaymentRecord, HeldPaymentView, HeldStatus,
     PledgeOutcome,
 };
@@ -171,12 +171,12 @@ pub fn sample(dark: bool) -> UiSnapshot {
         gpu_device_name: String::from("NVIDIA GeForce RTX 4070"),
         gpu_evals_per_sec: 1_250,
         active_mode: ActiveNetworkMode::PracticeTestnet,
-        pocket_address: me,
+        account_address: me,
         tax: crate::backend::tax::demo::demo_tax(me, ActiveNetworkMode::PracticeTestnet),
         tills: crate::tills::demo_tills(me, ActiveNetworkMode::PracticeTestnet),
         warranty: crate::warranty::demo::demo_warranties(me, ActiveNetworkMode::PracticeTestnet),
         lightning,
-        atomic_swaps: xcr_cli::swaps::AtomicSwapSnapshot {
+        atomic_swaps: xcr_wallet::swaps::AtomicSwapSnapshot {
             htlcs,
             ..Default::default()
         },
@@ -1022,7 +1022,7 @@ fn needs_you_update_row_opens_the_update_dialog() {
 fn a_toast_offers_undo_through_the_review() {
     use crate::backend::Undo;
     use crate::shell::toast_duration;
-    use xcr_cli::cancellable::PendingSend;
+    use xcr_wallet::cancellable::PendingSend;
     let mut h = harness(
         Target::screen(Screen::Home),
         Vec2::new(1440.0, 900.0),
@@ -1039,7 +1039,7 @@ fn a_toast_offers_undo_through_the_review() {
     snap.undo = Some((at, Undo::CancelSend(id)));
     snap.cancellable.pending = vec![PendingSend {
         send_id: id,
-        sender: snap.pocket_address,
+        sender: snap.account_address,
         recipient: Address::from_bytes([8; 32]),
         amount: xcr(25.0),
         cancel_until_unix: crate::kit::now_unix() + 3_600,
@@ -1086,7 +1086,7 @@ fn a_toast_offers_undo_through_the_review() {
 #[test]
 fn rewards_go_to_a_phone_only_after_the_person_agrees() {
     use crate::backend::home_node::{HomeNodeCommand, ending, watch_key_hex};
-    let phone = xcr_sdk::pocket_keypair(&[0x77; 32]).public_key();
+    let phone = xcr_sdk::account_keypair(&[0x77; 32]).public_key();
     let key = watch_key_hex(&phone);
     let mut h = harness(
         Target::screen(Screen::Node),

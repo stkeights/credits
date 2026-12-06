@@ -34,7 +34,7 @@
 
 //! What the "Split" section draws: each group's members, balances, the payments that would
 //! settle them and the entries still waiting for someone, read from the wallet's sealed book
-//! of group tabs (`xcr_cli::group_tabs`).
+//! of group tabs (`xcr_wallet::group_tabs`).
 //!
 //! Every name and memo here was written by someone else and arrived in a code, so each is
 //! passed through [`crate::core::untrusted::shown`] before it reaches the snapshot.
@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use xcr_cli::group_tabs::{TabView, view_tab};
+use xcr_wallet::group_tabs::{TabView, view_tab};
 use xcr_sdk::group_tabs::{
     ExpenseKind, Group, GroupTabBook, SettlementMethod, SignedExpense, Split, code_parts,
 };
@@ -277,8 +277,8 @@ fn card(view: &TabView, history: Vec<String>) -> TabCard {
         .iter()
         .map(|p| {
             let e = &p.entry.expense;
-            let payment = match e.kind {
-                ExpenseKind::Settlement { bundle_id } => Some(bundle_id),
+            let payment = match &e.kind {
+                ExpenseKind::Settlement { bundle_id, .. } => Some(*bundle_id),
                 ExpenseKind::Expense => None,
             };
             PendingRow {
@@ -388,7 +388,7 @@ pub fn build(book_path: &Path, seed: &[u8; 32]) -> GroupTabsView {
             };
         }
     };
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     let tabs = book
         .tabs
         .iter()

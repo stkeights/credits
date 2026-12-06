@@ -38,7 +38,7 @@
 //! Two kinds of item:
 //!
 //! - **This wallet's own** payments signed to send later (core's relayed payments,
-//!   `xcr_cli::offline`). Core keeps their codes in the wallet's offline record; the outbox
+//!   `xcr_wallet::offline`). Core keeps their codes in the wallet's offline record; the outbox
 //!   keeps how often this app tried to send each one, and whether the person removed it here.
 //! - **Someone else's** signed code (`xcrrelay1_…` or `xcroffline1_…`) this computer was given to
 //!   pass on. The code is kept here, in full, until the network has it.
@@ -56,8 +56,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::offline::{RelayStatus, RelayView, read_relay_code};
-use xcr_net::NodeRpcRequest;
+use xcr_wallet::offline::{RelayStatus, RelayView, read_relay_code};
+use xcr_net_link::NodeRpcRequest;
 use xcr_sdk::payment_receipts::{open_for_wallet, seal_for_wallet};
 use xcr_sdk::{hex_decode_array, hex_encode};
 use xcr_types::{Address, Amount, Hash32};
@@ -375,7 +375,7 @@ pub fn keep(
     Ok(Kept::New(0))
 }
 
-/// Brings this wallet's own relayed payments (core's record, `xcr_cli::offline`) into the
+/// Brings this wallet's own relayed payments (core's record, `xcr_wallet::offline`) into the
 /// outbox: new ones are listed as waiting, and what core learned (settled, refused, cancelled)
 /// is copied over. Returns whether anything changed.
 pub fn track_own(items: &mut Vec<OutboxItem>, own: &[RelayView], me: &Address) -> bool {
@@ -384,9 +384,10 @@ pub fn track_own(items: &mut Vec<OutboxItem>, own: &[RelayView], me: &Address) -
     for r in own.iter().rev() {
         let from_core = match &r.status {
             RelayStatus::Waiting => None,
-            RelayStatus::Settled => Some(ItemState::Accepted { already: false }),
+            RelayStatus::Settled | RelayStatus::Held => Some(ItemState::Accepted { already: false }),
             RelayStatus::Refused(m) => Some(ItemState::Refused(plain_reason(m))),
             RelayStatus::Cancelled => Some(ItemState::Cancelled),
+            RelayStatus::GaveUp => Some(ItemState::GaveUp),
         };
         match items.iter_mut().find(|i| i.tx_id == r.tx_id) {
             Some(i) => {

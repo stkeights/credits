@@ -219,7 +219,7 @@ fn an_invoice_that_runs_out_too_soon_or_for_another_network_is_refused() {
     assert!(has(&h, "less than 16 minutes"));
     assert!(!has(&h, "Their Credits address"));
     let (_, _, real) =
-        xcr_cli::cli_generate_bolt11_swap_invoice("lnbc", 1_000, "x", 3_600, 1, [1; 32]).unwrap();
+        xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 1_000, "x", 3_600, 1, [1; 32]).unwrap();
     let h = harness(sample(), false, |l| l.open_invoice(&real));
     assert!(has(&h, "another network"));
 }

@@ -55,7 +55,7 @@ fn a_tick_never_pairs_a_seed_with_another_wallets_view_or_folder() {
     let tick = read();
     let scratch = crate::safety_tab::data_dir(&app.dir);
     assert_eq!(tick.dir, scratch);
-    assert_eq!(tick.addr, app.snap().pocket_address);
+    assert_eq!(tick.addr, app.snap().account_address);
     assert!(tick.seed(&app.dir, &app.unlocked).is_some());
 
     // The decoy locks and the real wallet opens while it runs: it gets no seed.
@@ -72,7 +72,7 @@ fn a_tick_never_pairs_a_seed_with_another_wallets_view_or_folder() {
     // A seed that isn't the view's (one wallet's seed set, another's view still shown) is not
     // taken, as while a wallet opens, locks or switches network.
     mutate_state(&app.state, |st| {
-        st.pocket_address = xcr_sdk::pocket_keypair(&[7; 32]).address();
+        st.account_address = xcr_sdk::account_keypair(&[7; 32]).address();
     });
     assert!(read().seed(&app.dir, &app.unlocked).is_none());
     app.run(UserCommand::LockWallet);
@@ -89,7 +89,7 @@ fn what_a_tick_finds_never_shows_on_another_wallets_screen() {
     // The decoy locks; the real wallet's locked view is back.
     app.run(UserCommand::LockWallet);
     let real_view = app.snap();
-    assert_ne!(real_view.pocket_address, tick.addr);
+    assert_ne!(real_view.account_address, tick.addr);
 
     // What the decoy's tick finds afterwards is not shown.
     std::thread::scope(|s| {
@@ -107,7 +107,7 @@ fn what_a_tick_finds_never_shows_on_another_wallets_screen() {
 
     // A tick for the view on screen is shown, and once it ends this thread writes as usual.
     {
-        let _view = pass_for_view(after.pocket_address, after.active_mode);
+        let _view = pass_for_view(after.account_address, after.active_mode);
         mutate_state(&app.state, |st| {
             st.balance = Amount::from_credits(5).unwrap()
         });

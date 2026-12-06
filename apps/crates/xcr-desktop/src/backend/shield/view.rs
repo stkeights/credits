@@ -41,8 +41,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use xcr_cli::co_pilot::{self, WatchedStatus};
-use xcr_cli::copilot_chain;
+use xcr_wallet::co_pilot::{self, WatchedStatus};
+use xcr_wallet::copilot_chain;
 use xcr_sdk::EncryptedActivityLog;
 use xcr_sdk::cancel_copilot::copilot_key_code;
 use xcr_sdk::co_pilot::{
@@ -219,7 +219,7 @@ pub(in crate::backend) fn notes_stub(
 
 /// The log beside [`notes_stub`].
 pub(in crate::backend) fn notes_log(stub: &Path) -> PathBuf {
-    xcr_cli::cli_sidecar_path(stub, "history")
+    xcr_wallet::cli_sidecar_path(stub, "history")
 }
 
 /// True for the note of a payment that is a co-pilot's or a guardian's message, not money
@@ -315,8 +315,8 @@ pub(in crate::backend) fn refresh(
     node: Option<SocketAddr>,
 ) {
     let st = read_state(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
-    if st.pocket_address != me {
+    let me = xcr_sdk::account_keypair(seed).address();
+    if st.account_address != me {
         return;
     }
     let path = shield_book_path(dir, &me, st.active_mode);
@@ -374,7 +374,7 @@ pub(in crate::backend) fn refresh(
         }
     }
     mutate_state(state, |s| {
-        if s.pocket_address == me {
+        if s.account_address == me {
             s.shield = view;
         }
     });
@@ -390,8 +390,8 @@ pub(in crate::backend) fn poll(
     node: SocketAddr,
 ) {
     let st = read_state(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
-    if st.pocket_address != me {
+    let me = xcr_sdk::account_keypair(seed).address();
+    if st.account_address != me {
         return;
     }
     let path = shield_book_path(dir, &me, st.active_mode);
@@ -414,7 +414,7 @@ pub(in crate::backend) fn poll(
     let report = co_pilot::sync(&path, seed, Some(&stub), node).unwrap_or_default();
     refresh(state, dir, seed, Some(node));
     mutate_state(state, |s| {
-        if s.pocket_address != me {
+        if s.account_address != me {
             return;
         }
         if report.new_undo_requests > 0 {

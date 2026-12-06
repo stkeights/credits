@@ -35,7 +35,7 @@
 //! The card's layout, word for word, and what is refused. Credits Mobile's `core::warranty`
 //! tests pin the same strings and fingerprint, so both apps read each other's cards.
 
-use xcr_cli::deeds_and_endorsements::DeedView;
+use xcr_wallet::DeedView;
 use xcr_crypto::domain_hash;
 use xcr_types::{Address, Hash32};
 

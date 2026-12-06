@@ -56,13 +56,13 @@ const SEED: [u8; 32] = [0x5a; 32];
 const SUN: Hash32 = Hash32([0x31; 32]);
 
 fn me() -> Address {
-    xcr_sdk::pocket_keypair(&SEED).address()
+    xcr_sdk::account_keypair(&SEED).address()
 }
 
 fn wallet() -> UiSnapshot {
     UiSnapshot {
         initialized: true,
-        pocket_address: me(),
+        account_address: me(),
         balance: Amount::from_credits(100).unwrap(),
         exchange: ExchangeSnapshot {
             assets: vec![MarketAssetInfo {
@@ -105,7 +105,7 @@ fn signed(rx: &Receiver<UserCommand>) -> Vec<UserCommand> {
         .filter(|c| {
             !matches!(
                 c,
-                UserCommand::Payments(xcr_cli::payments::PaymentsAction::RefreshLimitedKeys)
+                UserCommand::Payments(xcr_wallet::payments::PaymentsAction::RefreshLimitedKeys)
                     | UserCommand::CashLinks(_)
                     | UserCommand::Metered(_)
                     | UserCommand::TradeKeys(TradeKeyCommand::Refresh)
@@ -126,7 +126,7 @@ fn confirm(h: &mut Harness<'_>, label: &str) {
 
 /// Another app's key code, as it would paste it.
 fn key_code(b: u8) -> String {
-    let pk = xcr_sdk::pocket_keypair(&[b; 32]).public_key();
+    let pk = xcr_sdk::account_keypair(&[b; 32]).public_key();
     let mut raw = [0u8; 33];
     raw[0] = pk.scheme as u8;
     raw[1..].copy_from_slice(pk.merkle_root.as_bytes());
@@ -183,7 +183,7 @@ fn a_trading_key_band_is_checked_before_its_review() {
 }
 
 fn bound(b: u8, name: &str, revoked: bool) -> BoundTradeKey {
-    let pk = xcr_sdk::pocket_keypair(&[b; 32]).public_key();
+    let pk = xcr_sdk::account_keypair(&[b; 32]).public_key();
     BoundTradeKey {
         name: name.into(),
         delegate: key_code(b),

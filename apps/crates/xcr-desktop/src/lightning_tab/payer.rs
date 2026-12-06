@@ -116,7 +116,7 @@ fn form(ui: &mut egui::Ui, cx: &Cx, st: &mut LightningUi, inv: &ln::Invoice, exp
         None => Some(
             "That isn't a full Credits address. Ask them for their public address: address: and 64 letters and digits.",
         ),
-        Some(a) if a == snap.pocket_address => Some(
+        Some(a) if a == snap.account_address => Some(
             "That's this wallet's own address. Enter the address of the person with Lightning.",
         ),
         Some(_) => None,
@@ -140,7 +140,7 @@ fn form(ui: &mut egui::Ui, cx: &Cx, st: &mut LightningUi, inv: &ln::Invoice, exp
     ui.add_space(6.0);
 
     let total = xcr.map(|x| x.saturating_add(fee()));
-    let missing = if maker.is_none_or(|a| a == snap.pocket_address) {
+    let missing = if maker.is_none_or(|a| a == snap.account_address) {
         Some(if st.maker.trim().is_empty() {
             "Enter their address"
         } else {

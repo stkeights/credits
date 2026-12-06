@@ -117,7 +117,7 @@ pub fn render(ui: &mut egui::Ui, cx: &Cx, st: &mut TillsUi) {
     if !snap.initialized || snap.locked {
         return;
     }
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     // Read again when the wallet changes, and when the balance does: a payment may have come
     // in, and the list should show it without a refresh button.
     if st.loaded_for != Some(here) || st.seen_balance != Some(snap.balance) {

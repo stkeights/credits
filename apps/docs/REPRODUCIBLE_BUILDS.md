@@ -1,6 +1,6 @@
 # Reproducible builds of Credits Desktop
 
-**Last updated:** 4 December 2026
+**Last updated:** 6 December 2026
 
 Credits Desktop is built the way xcr-core is: in a locked environment that gives the same bytes
 on any machine, checked by independent builders before the release keys sign anything. The
@@ -42,12 +42,12 @@ go on the `build-attestations` branch of this repository, as `<tag>/<builder>/SH
 
 ## How a release depends on it
 
-- `.github/workflows/reproducible.yml` builds the app twice on separate runners with different
-  paths, users and job counts, fails on any byte that differs, starts both apps, and checks that
-  removing a real Authenticode signature gives back the built Windows app.
-- `.github/workflows/release.yml` builds the tag in the locked environment, checks that each app
-  installs the `xcr-cli` it carries, signs the Windows app, and checks that the signed file is the
-  reproduced build plus a signature.
+- `contrib/repro/build.sh` and `contrib/repro/build-inside.sh` build the Linux and Windows apps
+  and their bundled `xcr-cli` binaries deterministically in the locked container environment, and
+  `contrib/repro/strip-authenticode.py` strips a Windows Authenticode signature back to the
+  reproduced binary bytes. (Dedicated `.github/workflows/reproducible.yml` and
+  `.github/workflows/release.yml` CI jobs are added before the first post-launch `desktop-X.Y.N`
+  release is cut; today `.github/workflows/ci.yml` verifies the workspace and installer checks.)
 - `scripts/publish-desktop-release.ps1` runs `Assert-ReproducedRelease`
   (`contrib/repro/Check-Builds.ps1`) before it signs the update manifest: at least three listed
   builders must have signed the same `SHA256SUMS`, and both apps must match it. `-MinBuilders`

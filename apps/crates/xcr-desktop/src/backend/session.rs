@@ -39,7 +39,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use xcr_cli::swaps::{load_fiat_escrows, load_swap_secrets};
+use xcr_wallet::swaps::{load_fiat_escrows, load_swap_secrets};
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_sdk::{ZeroizingSeed, hex_decode_array};
 use xcr_types::{Address, Amount, Hash32, VaultState};
@@ -51,8 +51,8 @@ use super::persist::{apply_settings_text, load_vault_state_for_mode};
 use super::snapshot::{ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state};
 
 pub(super) struct DerivedIdentity {
-    pub(super) pocket_address: Address,
-    pub(super) pocket_pubkey: PublicKey,
+    pub(super) account_address: Address,
+    pub(super) account_pubkey: PublicKey,
     /// The earning keys on each network, whichever is in use.
     pub(super) practice_pubkey: PublicKey,
     pub(super) mainnet_pubkey: PublicKey,
@@ -70,14 +70,14 @@ pub(super) fn derive_identity_from_seed(
     mode: ActiveNetworkMode,
 ) -> DerivedIdentity {
     let keys_seed = ZeroizingSeed::new(xcr_sdk::network_seed(master, mode.network()));
-    let kp = xcr_sdk::pocket_keypair(keys_seed.as_bytes());
+    let kp = xcr_sdk::account_keypair(keys_seed.as_bytes());
     let pk = kp.public_key();
     let addr = kp.address();
     let stealth_uri = xcr_sdk::stealth_keypair(keys_seed.as_bytes())
         .meta_address()
         .to_uri();
     let earning_key = |m: ActiveNetworkMode| {
-        xcr_sdk::pocket_keypair(&xcr_sdk::network_seed(master, m.network())).public_key()
+        xcr_sdk::account_keypair(&xcr_sdk::network_seed(master, m.network())).public_key()
     };
     let practice_pubkey = earning_key(ActiveNetworkMode::PracticeTestnet);
     let mainnet_pubkey = earning_key(ActiveNetworkMode::MainnetLiveOrStandby);
@@ -87,8 +87,8 @@ pub(super) fn derive_identity_from_seed(
         pubkey_hex66(&mainnet_pubkey)
     );
     DerivedIdentity {
-        pocket_address: addr,
-        pocket_pubkey: pk,
+        account_address: addr,
+        account_pubkey: pk,
         practice_pubkey,
         mainnet_pubkey,
         short_address: addr.short_hex(),
@@ -125,8 +125,8 @@ pub(super) fn apply_cached_identity(st: &mut UiSnapshot, practice: PublicKey, ma
         ActiveNetworkMode::MainnetLiveOrStandby => mainnet,
     };
     let addr = pk.to_address();
-    st.pocket_address = addr;
-    st.pocket_pubkey = Some(pk);
+    st.account_address = addr;
+    st.account_pubkey = Some(pk);
     st.short_address = addr.short_hex();
     st.full_address_hex = Hash32(addr.0).to_hex();
     st.stealth_uri.clear();
@@ -146,7 +146,7 @@ pub(crate) fn switch_network(
     *bot_proxy_seed.lock().unwrap() = None;
     // Core keeps one network per process: tell it before anything runs on the new one, so
     // network-dependent limits (cancel windows, the SOS kit's file) are the new network's.
-    xcr_cli::set_cli_network(mode.network());
+    xcr_wallet::set_cli_network(mode.network());
 
     // The seed's lock is released before the UI state's is taken.
     let derived = unlocked_seed.lock().unwrap().as_mut().map(|seed| {
@@ -228,8 +228,8 @@ pub(crate) fn switch_network(
 pub(super) fn apply_derived_identity(st: &mut UiSnapshot, id: DerivedIdentity) {
     st.practice_pubkey = Some(id.practice_pubkey);
     st.mainnet_pubkey = Some(id.mainnet_pubkey);
-    st.pocket_address = id.pocket_address;
-    st.pocket_pubkey = Some(id.pocket_pubkey);
+    st.account_address = id.account_address;
+    st.account_pubkey = Some(id.account_pubkey);
     st.short_address = id.short_address;
     st.full_address_hex = id.full_address_hex;
     st.stealth_uri = id.stealth_uri;
@@ -299,7 +299,7 @@ pub(super) fn restore_real_wallet_view(
     st.active_mode = real.mode;
     apply_settings_text(&real.settings, st);
     // The real wallet's network is back: core follows it.
-    xcr_cli::set_cli_network(st.active_mode.network());
+    xcr_wallet::set_cli_network(st.active_mode.network());
     load_vault_state_for_mode(app_dir, st.active_mode, &mut st.vault);
     st.atomic_swaps.local_secrets = load_swap_secrets(app_dir);
     st.p2p_fiat.escrows = load_fiat_escrows(app_dir);

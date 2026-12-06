@@ -129,8 +129,12 @@ impl<'a> Worker<'a> {
         read_state(self.ctx.state).active_mode
     }
 
+    pub(super) fn chain(&self) -> xcr_types::ChainDomain {
+        self.mode().chain_domain()
+    }
+
     pub(super) fn address(&self) -> Address {
-        read_state(self.ctx.state).pocket_address
+        read_state(self.ctx.state).account_address
     }
 
     /// "practice" or "mainnet", as the wallet's other files are named.

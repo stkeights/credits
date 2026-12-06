@@ -36,7 +36,7 @@
 //! price band and daily caps the owner sets, and that can never move the owner's money.
 //!
 //! A child of `backend`, so it runs on the command thread with the [`Worker`]'s helpers. Core
-//! binds such a key from a wallet file (`xcr_cli::cli_bind_trade_key`), which reads the file's
+//! binds such a key from a wallet file (`xcr_wallet::cli_bind_trade_key`), which reads the file's
 //! password from the environment, so this signs with the unlocked seed
 //! (`xcr_sdk::sign_trade_key_bind`) and sends the same request. The network has no way to list
 //! the keys bound to a wallet, so the ones bound from this computer are kept in an encrypted
@@ -44,10 +44,10 @@
 
 use std::path::{Path, PathBuf};
 
-use xcr_cli::community::receipt_result;
-use xcr_cli::swaps::decode_pubkey_hex66;
+use xcr_wallet::community::receipt_result;
+use xcr_wallet::swaps::decode_pubkey_hex66;
 use xcr_crypto::PublicKey;
-use xcr_net::{NodeRpcRequest, rpc_call};
+use xcr_net_link::{NodeRpcRequest, rpc_call};
 use xcr_sdk::hex::{hex_decode, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{KEY_ROLE_REVOKE, TradeKeyBand, sign_restricted_key_bind, sign_trade_key_bind};
@@ -171,7 +171,7 @@ impl Worker<'_> {
         mutate(self.state(), |s| {
             s.trade_keys = TradeKeysView {
                 loaded: true,
-                owner: Some((s.pocket_address, s.active_mode)),
+                owner: Some((s.account_address, s.active_mode)),
                 keys,
             };
         });
@@ -228,7 +228,7 @@ impl Worker<'_> {
         if !self.spendable_check(fee()) {
             return Err(KeyFailed::Toasted);
         }
-        let req = bind_request(seed, pk, band, xcr_crypto::os_random_16())?;
+        let req = bind_request(&self.chain(), seed, pk, band, xcr_crypto::os_random_16())?;
         self.send_key_request(&req)?;
         let reference = format!("{}:{}", key_code(pk), hex_encode(&band.encode()));
         append(&self.trade_key_book(), seed, KIND_BOUND, reference, name);
@@ -246,7 +246,7 @@ impl Worker<'_> {
         if !self.spendable_check(fee()) {
             return Err(KeyFailed::Toasted);
         }
-        let req = revoke_request(seed, pk, xcr_crypto::os_random_16())?;
+        let req = revoke_request(&self.chain(), seed, pk, xcr_crypto::os_random_16())?;
         self.send_key_request(&req)?;
         append(&self.trade_key_book(), seed, KIND_REVOKED, key_code(pk), "");
         self.refresh_trade_keys(seed);
@@ -294,17 +294,19 @@ impl KeyFailed {
 }
 
 /// The signed request binding `pk` as a trading key under `band` (core's
-/// `NodeRpcRequest::BindTradeKey`, as `xcr_cli::cli_bind_trade_key` builds it). A band core
+/// `NodeRpcRequest::BindTradeKey`, as `xcr_wallet::cli_bind_trade_key` builds it). A band core
 /// refuses, or the wallet's own key, is said in plain words and nothing is signed for the
 /// network.
 pub(super) fn bind_request(
+    chain: &xcr_types::ChainDomain,
     seed: &[u8; 32],
     pk: &PublicKey,
     band: &TradeKeyBand,
     salt: [u8; 16],
 ) -> Result<NodeRpcRequest, KeyFailed> {
-    let (owner, owner_pubkey, tx_id, sig65) = sign_trade_key_bind(seed, pk, band, fee(), salt)
-        .map_err(|e| KeyFailed::Said(sentence(&e.to_string())))?;
+    let (owner, owner_pubkey, tx_id, signature_bytes) =
+        sign_trade_key_bind(chain, seed, pk, band, fee(), salt)
+            .map_err(|e| KeyFailed::Said(sentence(&e.to_string())))?;
     if pk.to_address() == owner {
         return Err(KeyFailed::Said(String::from(
             "That is this wallet's own key. Use the trading app's key.",
@@ -318,7 +320,7 @@ pub(super) fn bind_request(
         band_bytes: band.encode().to_vec(),
         fee: fee(),
         salt,
-        sig65,
+        signature_bytes,
     })
 }
 
@@ -326,12 +328,13 @@ pub(super) fn bind_request(
 /// (`KEY_ROLE_REVOKE` through `NodeRpcRequest::BindOrUseRestrictedKey`), which ends its limits
 /// too.
 pub(super) fn revoke_request(
+    chain: &xcr_types::ChainDomain,
     seed: &[u8; 32],
     pk: &PublicKey,
     salt: [u8; 16],
 ) -> Result<NodeRpcRequest, KeyFailed> {
-    let (owner, actor_pubkey, tx_id, sig65) =
-        sign_restricted_key_bind(seed, pk, KEY_ROLE_REVOKE, salt)
+    let (owner, actor_pubkey, tx_id, signature_bytes) =
+        sign_restricted_key_bind(chain, seed, pk, KEY_ROLE_REVOKE, salt)
             .map_err(|e| KeyFailed::Said(sentence(e)))?;
     Ok(NodeRpcRequest::BindOrUseRestrictedKey {
         is_execute: false,
@@ -346,7 +349,7 @@ pub(super) fn revoke_request(
         price_bits: 0,
         fee: fee(),
         salt,
-        sig65,
+        signature_bytes,
     })
 }
 
@@ -373,8 +376,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let book = trade_key_book_file(&dir, &Address::from_bytes([1; 32]), "practice");
         let seed = [0x51; 32];
-        let a = key_code(&xcr_sdk::pocket_keypair(&[0x52; 32]).public_key());
-        let b = key_code(&xcr_sdk::pocket_keypair(&[0x53; 32]).public_key());
+        let a = key_code(&xcr_sdk::account_keypair(&[0x52; 32]).public_key());
+        let b = key_code(&xcr_sdk::account_keypair(&[0x53; 32]).public_key());
         let row =
             |code: &str, band: &TradeKeyBand| format!("{code}:{}", hex_encode(&band.encode()));
         append(&book, &seed, KIND_BOUND, row(&a, &band(1)), "Bot");
@@ -393,7 +396,7 @@ mod tests {
         assert!(keys[1].revoked);
         assert_eq!(
             keys[0].delegate_address,
-            xcr_sdk::pocket_keypair(&[0x52; 32]).address()
+            xcr_sdk::account_keypair(&[0x52; 32]).address()
         );
         // Another wallet's seed opens nothing.
         assert!(load_keys(&book, &[0x54; 32]).is_empty());
@@ -402,7 +405,7 @@ mod tests {
 
     #[test]
     fn a_key_code_reads_back_as_the_same_key() {
-        let pk = xcr_sdk::pocket_keypair(&[0x55; 32]).public_key();
+        let pk = xcr_sdk::account_keypair(&[0x55; 32]).public_key();
         assert_eq!(decode_pubkey_hex66(&key_code(&pk)), Some(pk));
     }
 
@@ -418,6 +421,7 @@ mod tests {
             max_buy_price_bits: 2_000,
             ..band(7)
         };
+        let chain = xcr_consensus::NetworkProfile::TestnetBeta.chain_domain();
         let salt = [0x0f; 16];
         let Ok(NodeRpcRequest::BindTradeKey {
             tx_id,
@@ -427,17 +431,18 @@ mod tests {
             band_bytes,
             fee: paid,
             salt: sent_salt,
-            sig65,
-        }) = bind_request(&seed, &bot, &band, salt)
+            signature_bytes,
+        }) = bind_request(&chain, &seed, &bot, &band, salt)
         else {
             panic!("a bind with limits");
         };
-        assert_eq!(owner, xcr_sdk::pocket_keypair(&seed).address());
+        assert_eq!(owner, xcr_sdk::account_keypair(&seed).address());
         assert_eq!(proxy_pubkey, bot);
         assert_eq!(TradeKeyBand::decode(&band_bytes), Some(band));
         assert_eq!((paid, sent_salt), (fee(), salt));
         assert_eq!(
             xcr_sdk::verify_trade_key_bind(
+                &chain,
                 &owner,
                 &owner_pubkey,
                 &proxy_pubkey,
@@ -445,7 +450,7 @@ mod tests {
                 paid,
                 &salt,
                 &tx_id,
-                &sig65
+                &signature_bytes
             ),
             Ok(())
         );
@@ -456,13 +461,13 @@ mod tests {
             ..band
         };
         assert_eq!(
-            bind_request(&seed, &bot, &bad, salt),
+            bind_request(&chain, &seed, &bot, &bad, salt),
             Err(KeyFailed::Said(String::from(
                 "The highest buy price can't be above the lowest sell price."
             )))
         );
         // So is the wallet's own key.
-        let own = xcr_sdk::pocket_keypair(&seed).public_key();
+        let own = xcr_sdk::account_keypair(&seed).public_key();
         assert!(matches!(
             bind_request(&seed, &own, &band, salt),
             Err(KeyFailed::Said(_))
@@ -481,6 +486,6 @@ mod tests {
         assert!(!is_execute);
         assert_eq!(role, KEY_ROLE_REVOKE);
         assert_eq!(proxy_pubkey, bot);
-        assert_eq!(owner, xcr_sdk::pocket_keypair(&seed).address());
+        assert_eq!(owner, xcr_sdk::account_keypair(&seed).address());
     }
 }

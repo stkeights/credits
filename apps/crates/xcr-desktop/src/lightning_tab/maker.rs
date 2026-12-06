@@ -80,13 +80,13 @@ pub(super) fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut LightningUi) {
             &code,
             &inv,
             &snap.atomic_swaps.htlcs,
-            &snap.pocket_address,
+            &snap.account_address,
             kit::now_unix(),
         );
         check_words(ui, cx, &check);
         let kept = snap
             .lightning
-            .items_for(snap.pocket_address, snap.active_mode)
+            .items_for(snap.account_address, snap.active_mode)
             .iter()
             .any(|i| i.escrow_id == code.escrow_id);
         let label = if kept {
@@ -193,7 +193,7 @@ pub(super) fn item(
         &code,
         &inv,
         &snap.atomic_swaps.htlcs,
-        &snap.pocket_address,
+        &snap.account_address,
         kit::now_unix(),
     );
     check_words(ui, cx, &check);

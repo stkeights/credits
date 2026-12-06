@@ -37,7 +37,7 @@
 use std::fs;
 use std::time::Duration;
 
-use xcr_net::{NodeRpcRequest, rpc_call};
+use xcr_net_link::{NodeRpcRequest, rpc_call};
 use xcr_sdk::{PLAIN_WALLET_MAGIC, ZeroizingSeed, decode_mnemonic_24};
 use xcr_types::Amount;
 
@@ -171,7 +171,7 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
             return;
         }
         // Opens whichever wallet the password opens; an older one-slot file becomes two-slot.
-        match xcr_cli::duress_pin::unlock_and_pair(wallet_file, &password) {
+        match xcr_wallet::duress_pin::unlock_and_pair(wallet_file, &password) {
             Ok(opened) => {
                 let (seed, role) = (opened.seed, opened.role);
                 let mode = read_state(state).active_mode;
@@ -245,18 +245,34 @@ pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>)
         });
         write_settings_body(app_dir, &settings_body);
         if let Some((practice, mainnet)) = pk_opt {
-            // Register Pocket on Testnet so new users immediately get starter practice coins!
-            let addr = practice.to_address();
-            let _ = rpc_call(
-                ctx.wallet_rpc_endpoint(ActiveNetworkMode::PracticeTestnet),
-                &NodeRpcRequest::RegisterPocket {
-                    address: addr,
-                    public_key: practice,
-                    grant_from_miner: Amount::from_credits(25).unwrap(),
-                    daily_limit: Amount::from_credits(250).unwrap(),
-                },
-                Duration::from_secs(3),
-            );
+            // Register Account on Testnet so new users immediately get starter practice coins!
+            let practice_seed = ctx.unlocked_seed.lock().unwrap().as_ref().map(|z| {
+                ZeroizingSeed::new(xcr_sdk::network_seed(
+                    z.master(),
+                    ActiveNetworkMode::PracticeTestnet.network(),
+                ))
+            });
+            if let Some(pseed) = practice_seed {
+                let grant_from_miner = Amount::from_credits(25).unwrap();
+                let daily_limit = Amount::from_credits(250).unwrap();
+                let (address, public_key, signature) = xcr_sdk::sign_account_registration(
+                    &ActiveNetworkMode::PracticeTestnet.chain_domain(),
+                    pseed.as_bytes(),
+                    daily_limit,
+                    grant_from_miner,
+                );
+                let _ = rpc_call(
+                    ctx.wallet_rpc_endpoint(ActiveNetworkMode::PracticeTestnet),
+                    &NodeRpcRequest::RegisterAccount {
+                        address,
+                        public_key,
+                        grant_from_miner,
+                        daily_limit,
+                        signature,
+                    },
+                    Duration::from_secs(3),
+                );
+            }
             if enable_earning {
                 ensure_node_running(app_dir, false, practice, t_port);
                 if arm_mainnet {

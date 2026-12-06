@@ -35,7 +35,7 @@
 //! What other members send and this wallet sends back: the report on each pasted code,
 //! agreeing to one entry, and core's refusals in the app's words.
 
-use xcr_cli::group_tabs::{Imported, import_codes};
+use xcr_wallet::group_tabs::{Imported, import_codes};
 use xcr_sdk::group_tabs::{ExpenseKind, GroupTabBook, Recorded, TabError};
 use xcr_types::Hash32;
 
@@ -136,8 +136,8 @@ pub(super) fn payment_of(
     entry: &Hash32,
 ) -> Option<Hash32> {
     let loaded = GroupTabBook::load(book, seed).ok()?;
-    match loaded.tab(group)?.entry(entry)?.expense.kind {
-        ExpenseKind::Settlement { bundle_id } => Some(bundle_id),
+    match &loaded.tab(group)?.entry(entry)?.expense.kind {
+        ExpenseKind::Settlement { bundle_id, .. } => Some(*bundle_id),
         ExpenseKind::Expense => None,
     }
 }
@@ -148,6 +148,7 @@ pub fn agree_to(
     seed: &[u8; 32],
     group: &Hash32,
     entry: &Hash32,
+    node: Option<std::net::SocketAddr>,
 ) -> Result<ShareCode, String> {
     let io = |e: std::io::Error| plain_refusal(&e);
     let loaded = GroupTabBook::load(book, seed).map_err(io)?;
@@ -157,7 +158,7 @@ pub fn agree_to(
     let found = tab
         .entry(entry)
         .ok_or("That entry isn't on this computer.")?;
-    let me = xcr_sdk::pocket_keypair(seed).address();
+    let me = xcr_sdk::account_keypair(seed).address();
     if !found.missing_signers().is_ok_and(|m| m.contains(&me)) {
         return Err(String::from("That entry isn't waiting for you."));
     }
@@ -166,14 +167,27 @@ pub fn agree_to(
         .cloned()
         .unwrap_or_else(|| found.expense.payer.short_hex());
     // Core signs every entry in the text that waits for this wallet: this text holds one.
-    let results = import_codes(book, seed, &found.to_code(), true).map_err(io)?;
+    let results = import_codes(book, seed, &found.to_code(), true, node).map_err(io)?;
+    let mut awaiting_payment = false;
     let signed = results.into_iter().find_map(|r| match r {
         Ok(Imported::Entry {
             countersignature: Some(c),
             ..
         }) => Some(c),
+        Ok(Imported::Entry {
+            awaiting_payment: true,
+            ..
+        }) => {
+            awaiting_payment = true;
+            None
+        }
         _ => None,
     });
+    if awaiting_payment {
+        return Err(String::from(
+            "That payment hasn't reached the network yet, so there's nothing to confirm. Try again later.",
+        ));
+    }
     let c = signed.ok_or("This computer couldn't sign that entry.")?;
     Ok(ShareCode::new(
         format!("Send this back to {payer}"),

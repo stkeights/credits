@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use xcr_cli::wallet_safety::{self, SafetyAction};
+use xcr_wallet::wallet_safety::{self, SafetyAction};
 use xcr_types::Address;
 
 use crate::backend::{
@@ -115,6 +115,7 @@ impl SafetyCtx<'_> {
             &wallet.data_dir,
             mode,
             owner,
+            &wallet.seed,
             self.primary,
             self.fallback,
             self.state,
@@ -161,7 +162,7 @@ pub(crate) fn handle(
         } => vault_ops::queue_withdraw_to(&destination, &amount_str, ctx),
         cmd @ C::SaveLegacyPlan { .. } => legacy_ops::save_plan(cmd, ctx),
         C::ClearLegacyPlan => legacy_ops::clear_plan(ctx),
-        C::HeartbeatPing => legacy_ops::heartbeat_ping(ctx),
+        C::ProofOfLife => legacy_ops::heartbeat_ping(ctx),
         C::CancelLegacyClaim => legacy_ops::cancel_claim(ctx),
         C::ExportExecutorCard => legacy_ops::show_executor_card(ctx),
         C::ScanFinalizedLegacies => legacy_ops::scan_finalized(ctx),

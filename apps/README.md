@@ -2,7 +2,7 @@
 
 # Credits Desktop (`xcr-desktop`)
 
-Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the launch release. At launch, Credits publishes the node and a small command-line wallet for Linux and Windows. This app follows that, Linux first and then Windows, with a gap after the command-line launch and another gap before Windows. Android follows those, and Mac, iPhone and iPad are last. Each step waits until the one before it has been out long enough to see how people use it. It includes:
+Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the launch release. At launch, Credits publishes the headless node (`xcr-headless-node`), the command-line wallet (`xcr-cli`), and the source-built text apps (`xcr-tui-wallet` and `xcr-tui-node`) for Linux and Windows. This app follows that, Linux first and then Windows, with a gap after launch and another gap before Windows. Android follows those, and Mac, iPhone and iPad are last. Each step waits until the one before it has been out long enough to see how people use it. It includes:
 
 - the wallet: send, receive and request XCR and tokens, with a review step before anything is signed;
 - payment links: `xcr:` links (the **Open in Credits** button on the website's pay page, links in emails and chats) open Credits on Pay, Send, filled in for you to check and review; see [Payment links](#payment-links);
@@ -26,7 +26,7 @@ Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the la
 - a calm security checkup (Security and recovery, Checkup): what is in place and what is left, including a check of your written recovery phrase by picking 3 words from a few choices, with every safeguard one click away and every feature findable from the command palette (Ctrl+K);
 - after each action, a message that says what happened and what happens next, with Undo (through the review) for a cancellable send or a metered cheque just written;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
-- Other assets, an optional Bitcoin wallet that is off until you turn it on. Other coins are not available yet;
+- Other assets, an optional Bitcoin and Litecoin wallet that is off until you turn it on. Other coins stay in `xcr-chain-review` and are not available until reviewed;
 - an updater that asks before it installs anything, and installs a release only when the pinned authentication key and the release key both approve it (an app whose release key is not a `k`-of-`n` record of keyholders checks and installs no update);
 - the command line tool `xcr-cli` (wallets, payments, cheques, cold signing, release checks and more), built from the same xcr-core as the app and kept up to date with it. See [Command line tool](#command-line-tool).
 
@@ -34,13 +34,13 @@ The application forbids `unsafe` code. Build it from this source. There is no ex
 
 ## Install
 
-Build from source with Rust 1.88 or later. This checkout needs `xcr-core` the way `Cargo.toml` names it.
+Build from source with Rust 1.88 or later. This checkout pins `xcr-immutable`, `xcr-core` and `xcr-ui` by commit hash in `crates/xcr-desktop/Cargo.toml`.
 
 ```bash
 cargo run --release -p xcr-desktop
 ```
 
-Credits for macOS is not released. `.github/workflows/macos-build.yml` keeps its packaging working. No executable is published for any system.
+Credits for macOS is not released. `.github/workflows/ci.yml` compiles and tests the workspace on Linux, Windows and macOS. No executable is published for any system yet.
 
 What the installers check before they install anything:
 
@@ -140,7 +140,7 @@ cargo deny check advisories bans sources
 
 `.github/workflows/ci.yml` runs these checks on Linux, Windows and macOS.
 
-- **Dependency pins:** `crates/xcr-desktop/Cargo.toml` pins [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) by a `core-X.Y.Z` tag and [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) by a `ui-X.Y.Z` tag. After you change a tag, run `cargo fetch` so that `Cargo.lock` follows.
+- **Dependency pins:** `crates/xcr-desktop/Cargo.toml` pins [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) and [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) by commit `rev`. After you change a pin, run `cargo fetch` so that `Cargo.lock` follows.
 - **Build number:** `BUILD_NUMBER` is the sequential desktop build. It is compiled into the version that the app shows, and the updater compares it with the build number of a release.
 
 ## Updates and security
@@ -151,14 +151,14 @@ cargo deny check advisories bans sources
 - **Independent updates:** a desktop release does not reset your data and does not need network-wide coordination. A manifest can name the network epoch by which the release must be installed; the app turns it into time (the network closes an epoch every 60 seconds) and shows "Required within 3 days", or a date when it is further off, beside the update, with the exact moment in its tooltip.
 - **Secrets in memory:** seeds and recovery-phrase buffers are held in `ZeroizingSeed` and wiped when dropped.
 - **Embedded node:** the app stops its background node with the node's authenticated local shutdown request (`xcr_cli::cli_shutdown_daemon`).
-- **Network transport:** downloads made through the system `curl` (updates, and the Bitcoin checks for atomic swaps) are restricted to HTTPS with TLS 1.2 or later. Other assets uses `rustls`. `deny.toml` bans OpenSSL from the dependency tree.
+- **Network transport:** downloads made through the system `curl` (updates, and the Bitcoin and Litecoin checks for atomic swaps) are restricted to HTTPS with TLS 1.2 or later. Other assets uses `rustls`. `deny.toml` bans OpenSSL from the dependency tree.
 
 ## Release
 
-Release binaries are built by CI, never on a developer machine. The signing keys are never in CI.
+Release binaries are built in the locked reproducible environment (`contrib/repro/`), never ad-hoc on a developer machine, and the signing keys are never in CI. Today `.github/workflows/ci.yml` runs workspace verification, `cargo-deny`, and `scripts/test-install-desktop.sh`; dedicated `.github/workflows/release.yml` and `.github/workflows/reproducible.yml` pipelines will be enabled before the first post-launch `desktop-X.Y.N` release is cut.
 
 1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
-2. The tag starts `.github/workflows/release.yml`. The workflow checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It then builds the Windows and Linux binaries and `xcr-cli` from the tagged commit in the locked environment of `contrib/repro/`, so anyone can rebuild the same bytes ([docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)), puts `xcr-cli` inside each executable (and checks that each one installs it), checks that signing added nothing but a signature, signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (xcr-core [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.
+2. The release build checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It builds the Windows and Linux binaries and `xcr-cli` from the tagged commit in the locked environment of `contrib/repro/`, so anyone can rebuild the same bytes ([docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)), puts `xcr-cli` inside each executable (and checks that each one installs it), checks that signing added nothing but a signature, signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (xcr-core [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.
 3. The holder of the pinned authentication key runs `scripts\publish-desktop-release.ps1 -ReleaseTag <tag> -Policy <xcrmsig1_...>`. Three keyholders each approve the manifest on their own offline machine and send one line back. The same script, with `-AuthorisationKeys` those three lines, publishes it. The steps are in xcr-core [KEY_CEREMONY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/KEY_CEREMONY.md) §7. The script:
    1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations, and then that at least three independent builders reproduced them (their signed `SHA256SUMS` on the `build-attestations` branch must agree with both apps, the Windows one compared without its Authenticode signature). It signs nothing otherwise;
    2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows and Linux (`xcr-cli release-sign --policy --artifact`, from xcr-core `main`), and, once the keyholders have signed it, verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
@@ -182,12 +182,15 @@ xcr-cli release-verify desktop-update.manifest <file>
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Core protocol, node (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`) and protocol specifications |
-| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, practice-network explorer feed and the EVM atomic-swap contract |
-| [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and multi-chain wallet library (`xcr-multichain`) |
-| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) (this repository) | Credits Desktop (`xcr-desktop`) for Windows and Linux (macOS coming soon), and its signed update manifests |
-| [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`) |
-| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`) |
+| [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
+| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node (`xcr-node`, `xcr-headless-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
+| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, explorer snapshotter and the EVM atomic-swap contract |
+| [`xcr-org/xcr-tui`](https://github.com/xcr-org/xcr-tui) | Shared text-app engine for `xcr-tui-wallet` and `xcr-tui-node` (packaged in `xcr-tui-linux` and `xcr-tui-windows`) |
+| [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) | Phrase-stretched launch and keyholder ceremony tool (`xcr-keys`) |
+| [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and Bitcoin/Litecoin library (`xcr-multichain`) |
+| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) (this repository) | Credits Desktop (`xcr-desktop`) for Linux and Windows (post-launch; macOS later), and its signed update manifests |
+| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) | Credits for Android (`xcr-android`), post-launch |
+| [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Credits for iPhone and iPad (`xcr-ios`), post-launch |
 | [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
 
 ## Contributing

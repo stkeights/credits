@@ -36,7 +36,7 @@
 
 use std::net::SocketAddr;
 
-use xcr_net::{
+use xcr_net_link::{
     AssetWireRecord, LiquidityPoolWireRecord, NodeRpcRequest, NodeRpcResponse, OrderWireRecord,
     PriceFeedWireRecord,
 };

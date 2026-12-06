@@ -42,7 +42,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use xcr_cli::silent_sos::{self, add_ward, guardian_book, remove_ward};
+use xcr_wallet::silent_sos::{self, add_ward, guardian_book, remove_ward};
 use xcr_sdk::silent_sos::{AlertState, SosAlert, SosReason};
 use xcr_types::{Address, Amount};
 
@@ -192,7 +192,7 @@ fn plain_wait(why: &str) -> String {
     match secs {
         Some(s) => format!(
             "cancelling in {}, as you asked",
-            xcr_cli::cancellable::time_left_label(s)
+            xcr_wallet::cancellable::time_left_label(s)
         ),
         None => why.to_owned(),
     }
@@ -233,8 +233,8 @@ fn refresh_with(
     waiting: &[(Address, u64, String)],
 ) {
     let st = read_state(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
-    if st.pocket_address != me {
+    let me = xcr_sdk::account_keypair(seed).address();
+    if st.account_address != me {
         return;
     }
     let book = guardian_book(&book_path(dir, &me, st.active_mode), seed).unwrap_or_default();
@@ -271,7 +271,7 @@ fn refresh_with(
         .collect();
     let delay = load_delay(&delay_path(dir, &me, st.active_mode));
     mutate_state(state, |s| {
-        if s.pocket_address == me {
+        if s.account_address == me {
             s.sos.loaded = true;
             s.sos.wards = wards;
             s.sos.alerts = alerts;
@@ -289,8 +289,8 @@ pub(in crate::backend) fn poll(
     node: SocketAddr,
 ) {
     let st = read_state(state);
-    let me = xcr_sdk::pocket_keypair(seed).address();
-    if st.pocket_address != me {
+    let me = xcr_sdk::account_keypair(seed).address();
+    if st.account_address != me {
         return;
     }
     let path = book_path(dir, &me, st.active_mode);

@@ -39,7 +39,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_cli::payments::PaymentsAction;
+use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::parse_decimal_xcr;
 
 use crate::backend::presigned_later::LaterCommand;
@@ -164,7 +164,7 @@ fn presigned_prepare(
     });
     let to_ok = matches!(
         xcr_sdk::parse_recipient(st.pre_to.trim()).map(|p| p.recipient),
-        Ok(xcr_sdk::Recipient::Pocket(_) | xcr_sdk::Recipient::Handle(_))
+        Ok(xcr_sdk::Recipient::Account(_) | xcr_sdk::Recipient::Handle(_))
     );
     let amount = parse_decimal_xcr(st.pre_amount.trim()).filter(|a| !a.is_zero());
     ui.add_space(4.0);
@@ -185,7 +185,7 @@ fn presigned_prepare(
         && let Some(amount) = amount
     {
         let from = if st.pre_from.trim().is_empty() {
-            xcr_types::Hash32(snap.pocket_address.0).to_hex()
+            xcr_types::Hash32(snap.account_address.0).to_hex()
         } else {
             st.pre_from.trim().to_owned()
         };
@@ -266,8 +266,8 @@ fn presigned_sign(
     if code.starts_with(xcr_sdk::PresignedTransferV2::PREFIX) {
         return later::sign_step(ui, &kit::theme(pal), snap, code);
     }
-    let t = (!code.is_empty()).then(|| xcr_cli::payments::read_presigned_unsigned(&code));
-    let mine = matches!(&t, Some(Ok(t)) if t.sender == snap.pocket_address);
+    let t = (!code.is_empty()).then(|| xcr_wallet::payments::read_presigned_unsigned(&code));
+    let mine = matches!(&t, Some(Ok(t)) if t.sender == snap.account_address);
     match &t {
         Some(Err(e)) => {
             ui.label(RichText::new(e.to_string()).small().color(pal.danger));
@@ -320,7 +320,7 @@ fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
     if code.starts_with(xcr_sdk::PresignedTransferV2::PREFIX) {
         return later::send_step(ui, &kit::theme(pal), snap, code);
     }
-    let s = (!code.is_empty()).then(|| xcr_cli::payments::read_presigned_signed(&code));
+    let s = (!code.is_empty()).then(|| xcr_wallet::payments::read_presigned_signed(&code));
     if let Some(Err(e)) = &s {
         ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }
@@ -329,7 +329,7 @@ fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
         Some(Err(_)) => ("Check the transfer", false),
         Some(Ok(_)) => ("Review", true),
     };
-    let mine = matches!(&s, Some(Ok(s)) if s.transfer.sender == snap.pocket_address);
+    let mine = matches!(&s, Some(Ok(s)) if s.transfer.sender == snap.account_address);
     ui.horizontal(|ui| {
         let w = if mine {
             (ui.available_width() - 8.0) / 2.0

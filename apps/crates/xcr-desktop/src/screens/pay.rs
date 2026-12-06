@@ -195,7 +195,7 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             let parsed = xcr_sdk::parse_recipient(&st.send_to);
             let kind = match &parsed {
                 Ok(p) => Some(match p.recipient {
-                    xcr_sdk::Recipient::Pocket(_) => "Public address",
+                    xcr_sdk::Recipient::Account(_) => "Public address",
                     xcr_sdk::Recipient::Handle(_) => "Handle",
                     _ => "Private address",
                 }),
@@ -320,7 +320,7 @@ fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amo
     let first = !snap
         .cancellable
         .known_recipients
-        .contains(&xcr_cli::cancellable::recipient_key(&named));
+        .contains(&xcr_wallet::cancellable::recipient_key(&named));
     let mut r = Review::new(
         "You're sending",
         format!("Send {shown}"),

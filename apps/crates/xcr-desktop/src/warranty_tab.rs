@@ -42,7 +42,7 @@
 //! form on the left, where the eye starts, and the cards already issued on the right.
 
 use eframe::egui;
-use xcr_cli::deeds_and_endorsements::deed_fee;
+use xcr_wallet::deed_fee;
 use xcr_types::{Address, Hash32};
 use xcr_ui::{Banner, Button, Icon, TextField, TextRole, Tone, space};
 
@@ -106,7 +106,7 @@ pub(crate) fn follow_wallet(
     loaded_for: &mut Option<(Address, ActiveNetworkMode)>,
 ) -> bool {
     let snap = cx.snap;
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     if *loaded_for == Some(here) {
         return false;
     }
@@ -118,7 +118,7 @@ pub(crate) fn follow_wallet(
 
 /// The view, only when it was read for the wallet and network open now.
 pub(crate) fn view_of(snap: &UiSnapshot) -> Option<&WarrantyView> {
-    (snap.warranty.loaded_for == Some((snap.pocket_address, snap.active_mode)))
+    (snap.warranty.loaded_for == Some((snap.account_address, snap.active_mode)))
         .then_some(&snap.warranty)
 }
 
@@ -225,7 +225,7 @@ fn form(ui: &mut egui::Ui, cx: &Cx, st: &mut IssueUi) {
     let planned = if st.length.is_none() {
         Err("Pick how long it's covered")
     } else {
-        plan_issue(&st.draft, &handle, &snap.pocket_address, today())
+        plan_issue(&st.draft, &handle, &snap.account_address, today())
     };
     // The exact text the customer gets and the deed's fingerprint is of, before anything is
     // signed: nothing on the card is a surprise later.
@@ -594,7 +594,7 @@ pub(crate) fn check_box(ui: &mut egui::Ui, cx: &Cx, text: &mut String) {
 
 fn checked(ui: &mut egui::Ui, cx: &Cx, c: &Checked) {
     let th = cx.th;
-    let me = cx.snap.pocket_address;
+    let me = cx.snap.account_address;
     ui.add_space(space::SM);
     th.pal.well().show(ui, |ui| {
         ui.set_width(ui.available_width());

@@ -107,9 +107,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut TaxUi) {
     let this_year = xcr_sdk::current_utc_year();
     let year = st.year.unwrap_or(this_year);
     let view = &snap.tax;
-    let current = view.owner == Some((snap.pocket_address, snap.active_mode))
+    let current = view.owner == Some((snap.account_address, snap.active_mode))
         && view.report.as_ref().is_some_and(|r| r.year == year);
-    let ask = (snap.pocket_address, snap.active_mode, year);
+    let ask = (snap.account_address, snap.active_mode, year);
     if !current && st.requested != Some(ask) {
         st.requested = Some(ask);
         cx.send(UserCommand::Tax(TaxCommand::Load { year }));

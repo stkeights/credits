@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use xcr_cli::payments::{PaymentsAction, PaymentsCtx, run};
+use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, run};
 use xcr_types::Address;
 
 use crate::backend::cash_links::CashLinkCommand;
@@ -269,7 +269,7 @@ pub fn render_more(ui: &mut egui::Ui, cx: &Cx, st: &mut PaymentsUi) {
     if !snap.initialized || snap.locked {
         return;
     }
-    let here = (snap.pocket_address, snap.active_mode);
+    let here = (snap.account_address, snap.active_mode);
     if st.loaded_for != Some(here) {
         st.loaded_for = Some(here);
         send(cmd_tx, PaymentsAction::RefreshLimitedKeys);
@@ -339,7 +339,7 @@ pub fn take_code_from_send_box(st: &mut PaymentsUi, send_to: &mut String) -> Opt
     } else if is_cash_link(t) {
         st.cash.open_claim();
         (&mut st.cash.link_in, "cash_links")
-    } else if t.starts_with(xcr_sdk::MeteredCheck::PREFIX) {
+    } else if t.starts_with(xcr_sdk::MeteredCheque::PREFIX) {
         st.meter.open_get_paid();
         (&mut st.meter.cheque_in, "metered")
     } else if t.starts_with(xcr_sdk::MeterReading::PREFIX) {

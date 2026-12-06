@@ -39,11 +39,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread;
 
-use xcr_cli::cli_htlc_claim;
-use xcr_cli::swaps::{
+use xcr_wallet::cli_htlc_claim;
+use xcr_wallet::swaps::{
     SwapBoard, claim_htlc, claimable_htlcs, lock_htlc, post_cross_chain_offer, refund_htlc,
 };
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
@@ -98,7 +98,7 @@ pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'
         );
         let addr = mutate_state(state, |st| {
             st.atomic_swaps.local_secrets.push(secret);
-            st.pocket_address
+            st.account_address
         });
         match res {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
@@ -166,7 +166,7 @@ pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_
             });
             return;
         }
-        let addr = snap.pocket_address;
+        let addr = snap.account_address;
         let mode = snap.active_mode;
         let ep = ctx.wallet_rpc_endpoint(mode);
         let res = lock_htlc(&seed, &recipient, xcr_amt, hashlock, timelock_secs, ep);
@@ -226,7 +226,7 @@ fn show_htlc_receipt<E: Display>(
         Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
             mutate_state(state, |st| set_toast(st, done, true));
             refresh_swaps_and_fiat_snapshot(
-                snap.pocket_address,
+                snap.account_address,
                 ep,
                 fallback_rpc_endpoint(snap.active_mode),
                 state,

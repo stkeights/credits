@@ -36,7 +36,7 @@
 //! covered fees, pre-signed transfers (with a date if wanted), pay buttons, local-currency
 //! invoices, cash links and metered cheques.
 //!
-//! The wallet logic is shared with Credits Mobile (`xcr_cli::payments`). This module draws the
+//! The wallet logic is shared with Credits Mobile (`xcr_wallet::payments`). This module draws the
 //! cards and runs actions on the backend thread. Anything that moves money or hands out
 //! spending power goes through [`review`](crate::review) first.
 

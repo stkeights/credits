@@ -36,12 +36,12 @@
 //!
 //! A child of `backend`, so it uses the backend's own helpers (the unlocked seed, toasts, the
 //! wallet's history) without widening what the rest of the app can see. The wallet-side logic
-//! is shared with Credits Mobile in `xcr_cli::community`.
+//! is shared with Credits Mobile in `xcr_wallet::community`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_cli::cli_held_payment_claim_with_seed;
-use xcr_cli::community::{
+use xcr_wallet::cli_held_payment_claim_with_seed;
+use xcr_wallet::community::{
     CommunityBook, PollChoice, burn_with_seed, check_burn, community_book_path, group_pledge_close,
     group_pledge_create_with_seed, group_pledge_join_with_seed, held_payment_create_with_seed,
     held_payment_recipient, parse_id, poll_create_with_seed, poll_delegate_with_seed,
@@ -165,7 +165,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
     let snap = read_state(state);
     let mode = snap.active_mode;
     let ep = ctx.wallet_rpc_endpoint(mode);
-    let book = community_book_path(&ctx.data_dir(), &snap.pocket_address, net_code(mode));
+    let book = community_book_path(&ctx.data_dir(), &snap.account_address, net_code(mode));
     let spendable = snap.available_wallet_balance();
     drop(snap);
 

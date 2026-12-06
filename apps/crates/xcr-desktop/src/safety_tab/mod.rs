@@ -37,8 +37,8 @@
 //! Vault (`VaultState` + WOTS+ Guardian emergency cancel), multi-recipient Heartbeat Legacy Split
 //! plans ("Never Inform While Alive"), and Shamir `k`-of-`n` Guardian Share backups.
 //!
-//! The wallet logic is shared with Credits CLI and Credits Mobile (`xcr_cli::wallet_safety`,
-//! `xcr_cli::duress_pin`, `xcr_cli::vault_and_legacy_cli`, `xcr_sdk::shamir`). While the duress
+//! The wallet logic is shared with Credits CLI and Credits Mobile (`xcr_wallet::wallet_safety`,
+//! `xcr_wallet::duress_pin`, `xcr_wallet::legacy_cli`, `xcr_sdk::shamir`). While the duress
 //! PIN's decoy wallet is open, everything the app would write to its data folder goes to a
 //! throwaway folder instead ([`data_dir`]), so the folder never shows a second wallet.
 
