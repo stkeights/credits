@@ -12,11 +12,11 @@ use crate::share::{
     compute_share_id, share_worker,
 };
 use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_with_buf};
-use crate::weights::{
+use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
+use crate::{
     canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
     execute_zk_fold_from_context, execute_zk_fold_vm, zk_fold_context_hash,
 };
-use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 
 /// The crate's pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {

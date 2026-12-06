@@ -9,8 +9,8 @@ use crate::bulletproof::{BulletproofRange64, InnerProductProof};
 use crate::light_client::{
     AuthenticatedStateTree, EpochStateHeader, StateInclusionProof, StateLeaf, SuccinctEpochProof,
 };
-use crate::range_proof::{ConfidentialTransferProof, PedersenCommitment, RangeProof64};
 use crate::{BlindedCommitment, EncryptedIso20022Receipt, Iso20022Memo};
+use crate::{ConfidentialTransferProof, PedersenCommitment, RangeProof64};
 
 /// The crate's pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {

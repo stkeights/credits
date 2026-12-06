@@ -366,12 +366,12 @@ fn a_pool_transaction_is_bound_to_its_network_and_genesis() {
 /// Proves CLAIM-SAFE-17.
 #[test]
 fn the_same_commitment_at_the_same_index_in_two_eras_is_two_notes() {
-    use xcr_stark::clean_origin::{CLEAN_LEAF_DOMAIN, clean_leaf, clean_leaf_in_era};
+    use xcr_stark::association_set_air::{CLEAN_LEAF_DOMAIN, clean_leaf, clean_leaf_in_era};
+    use xcr_stark::association_set_proof::{CleanSet, prove_pool_innocence, verify_pool_innocence};
     use xcr_stark::pool::{
         MAX_NOTE_ERA, MultiEraNoteForest, NF_DOMAIN, global_position, nullifier, nullifier_domain,
         nullifier_in_era,
     };
-    use xcr_stark::pool_innocence::{CleanSet, prove_pool_innocence, verify_pool_innocence};
     use xcr_stark::{Fp, field::P, rpo};
 
     let alice = SpendingKey::from_seed(&[0x31; 32]);

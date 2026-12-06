@@ -32,102 +32,16 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **In-Protocol BFT Median-Time-Past (`ConsensusClock`) & Anti-Grinding Sequential Delay Seed (`VdfSeedProof`)**
-//! (`docs/LONG_TERM_SUSTAINABILITY.md` #10 & #18).
-//!
-//! 1. **[`ConsensusClock`] (#10):** Derives deterministic consensus Unix time from the
-//!    compute-weighted median of `>= 2/3` quorum validator time samples, clamped strictly
-//!    monotonically (`prev + 1 <= next <= prev + MAX_CLOCK_STEP_PER_EPOCH_SECS`). Honest nodes
-//!    never split contract timelocks (`HTLC`, `PayChan`, `GroupPledge`, `CancellableSend`) even if
-//!    NTP/GNSS infrastructure fails, UTC leap-second rules change, or `< 1/3` of committee clocks
-//!    report extreme future/past values.
-//! 2. **[`VdfSeedProof`] (#18):** Binds the outgoing `QuorumCertificate` digest and canonical
-//!    sorted Share-DAG commitment (never arrival-ordered `tip_ids`) through an iterated sequential
-//!    `SHA-256` delay chain (`h_{i+1} = H(epoch || i || h_i)`) with segment checkpoints so a
-//!    coalition holding $m$ shares in the final 150 ms of an epoch cannot grind $2^m$ subsets to
-//!    bias the next committee lottery.
-
-use std::collections::BTreeSet;
+//! Sequential iterated-SHA-256 epoch-seed anti-grinding delay (`VdfSeedProof`).
 
 use xcr_crypto::domain_hash;
-use xcr_types::{Address, EpochId, Hash32};
+use xcr_types::{EpochId, Hash32};
 
-/// Maximum forward consensus-clock step allowed in a single 60s epoch (`180` seconds).
-pub const MAX_CLOCK_STEP_PER_EPOCH_SECS: u64 = 180;
-
-/// Default sequential SHA-256 delay iterations per epoch seed (`4,096` steps, segmented every `512`).
 pub const DEFAULT_SEED_VDF_ITERATIONS: u32 = 4_096;
 pub const SEED_VDF_CHECKPOINT_STRIDE: u32 = 512;
 
 /// Timestamp observation signed by an active validator during epoch sealing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ValidatorTimeSample {
-    pub validator: Address,
-    pub weight: u64,
-    pub reported_unix: u64,
-}
 
-/// Monotonic Byzantine-resilient Median-Time-Past (`MTP`) consensus clock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConsensusClock {
-    pub current_mtp_unix: u64,
-    pub last_epoch: EpochId,
-}
-
-impl ConsensusClock {
-    pub const fn new(genesis_unix: u64) -> Self {
-        Self {
-            current_mtp_unix: genesis_unix,
-            last_epoch: EpochId(0),
-        }
-    }
-
-    /// Advances `current_mtp_unix` from deduplicated validator samples reaching `quorum_threshold`.
-    pub fn advance_from_quorum(
-        &mut self,
-        epoch: EpochId,
-        samples: &[ValidatorTimeSample],
-        quorum_threshold: u64,
-    ) -> Option<u64> {
-        if quorum_threshold == 0 || samples.is_empty() {
-            return None;
-        }
-        let mut seen = BTreeSet::new();
-        let mut deduped: Vec<(u64, u64)> = Vec::with_capacity(samples.len());
-        let mut valid_weight: u64 = 0;
-        for s in samples {
-            if s.weight > 0 && seen.insert(s.validator) {
-                deduped.push((s.reported_unix, s.weight));
-                valid_weight = valid_weight.saturating_add(s.weight);
-            }
-        }
-        if valid_weight < quorum_threshold {
-            return None;
-        }
-        deduped.sort_unstable_by_key(|&(ts, _)| ts);
-
-        let mid = valid_weight / 2;
-        let mut acc = 0u64;
-        let mut raw_median = deduped[0].0;
-        for &(ts, w) in &deduped {
-            acc = acc.saturating_add(w);
-            if acc > mid {
-                raw_median = ts;
-                break;
-            }
-        }
-
-        let floor = self.current_mtp_unix.saturating_add(1);
-        let ceiling = self
-            .current_mtp_unix
-            .saturating_add(MAX_CLOCK_STEP_PER_EPOCH_SECS);
-        self.current_mtp_unix = raw_median.clamp(floor, ceiling);
-        self.last_epoch = epoch;
-        Some(self.current_mtp_unix)
-    }
-}
-
-/// Checkpointed sequential-delay epoch seed proof (`docs/LONG_TERM_SUSTAINABILITY.md` #18).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VdfSeedProof {
     pub epoch: EpochId,
@@ -225,43 +139,9 @@ pub fn verify_ungrindable_epoch_seed(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bft_consensus_clock_ignores_skewed_byzantine_clocks_and_stays_monotonic() {
-        let mut clk = ConsensusClock::new(1_800_000_000);
-        let samples = [
-            ValidatorTimeSample {
-                validator: Address::from_bytes([1; 32]),
-                weight: 300,
-                reported_unix: 0, // Byzantine clock reporting 1970!
-            },
-            ValidatorTimeSample {
-                validator: Address::from_bytes([2; 32]),
-                weight: 400,
-                reported_unix: 1_800_000_060, // Honest +60s
-            },
-            ValidatorTimeSample {
-                validator: Address::from_bytes([3; 32]),
-                weight: 300,
-                reported_unix: u64::MAX, // Byzantine clock reporting year 584B!
-            },
-        ];
-        let mtp = clk.advance_from_quorum(EpochId(1), &samples, 667).unwrap();
-        assert_eq!(mtp, 1_800_000_060);
-
-        // Even if all clocks lag behind `current_mtp_unix`, MTP advances monotonically by +1s:
-        let lagging = [ValidatorTimeSample {
-            validator: Address::from_bytes([2; 32]),
-            weight: 700,
-            reported_unix: 1_800_000_055,
-        }];
-        assert_eq!(
-            clk.advance_from_quorum(EpochId(2), &lagging, 667),
-            Some(1_800_000_061)
-        );
-    }
 
     #[test]
     fn ungrindable_vdf_epoch_seed_verifies_checkpoints_and_rejects_tampering() {

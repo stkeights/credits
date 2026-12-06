@@ -32,51 +32,14 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Elliptic-Curve **Homomorphic Pedersen Commitments**, **64-Bit Borromean/AOS Zero-Knowledge
-//! Range Proofs**, and **Confidential Transfer Balance Conservation Proofs** over Curve25519.
-//!
-//! Guarantees two cryptographic properties simultaneously without revealing wallet amounts:
-//! 1. **No Negative / Overflow Minting:** Every confidential output proves `v in [0, 2^64)` via
-//!    bit commitments `C_i = b_i*B + r_i*H` (`sum 2^i * C_i == C`) and AOS 2-ring Schnorr proofs.
-//! 2. **Exact Bit-Level Conservation:** Validators homomorphically compute
-//!    `P_excess = sum(C_in) - sum(C_out) - fee * B` and verify a Schnorr signature on generator `H`,
-//!    proving `sum(inputs) == sum(outputs) + fee` to the exact `10^-6 XCR` bit.
+//! Borromean 2-ring bit-decomposition non-interactive zero-knowledge range proofs (`BitOrProof`,
+//! `RangeProof64`).
 
-use xcr_crypto::{EdwardsPoint, Scalar, domain_hash};
+use xcr_crypto::{EdwardsPoint, Scalar};
 use xcr_types::Amount;
 
-/// Homomorphic Curve25519 Pedersen Commitment `C = v*B + r*H`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PedersenCommitment(pub EdwardsPoint);
+use crate::pedersen::PedersenCommitment;
 
-impl PedersenCommitment {
-    #[inline]
-    pub fn commit(amount: Amount, blinding: Scalar) -> Self {
-        Self(EdwardsPoint::commit_pedersen_ct(amount.bits(), &blinding))
-    }
-
-    #[inline]
-    pub fn to_bytes(&self) -> [u8; 32] {
-        self.0.to_bytes()
-    }
-
-    /// Decodes a commitment, accepting only the canonical encoding of a point in the
-    /// prime-order subgroup (XCR-20). A torsion component `T` would let `C + T` hash to a
-    /// different leaf/output digest while cancelling under homomorphic sums.
-    #[inline]
-    pub fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
-        EdwardsPoint::from_bytes_torsion_free(bytes).map(Self)
-    }
-
-    /// `true` iff the in-memory point lies in the prime-order subgroup. Verifiers call it on
-    /// commitments they did not decode themselves (the field is public).
-    #[inline]
-    pub fn is_torsion_free(&self) -> bool {
-        self.0.is_torsion_free()
-    }
-}
-
-/// Compact AOS 2-ring zero-knowledge bit proof attesting `C_i in {r_i*H, B + r_i*H}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitOrProof {
     pub bit_commitment: [u8; 32],
@@ -305,177 +268,10 @@ impl RangeProof64 {
     }
 }
 
-/// Homomorphic Confidential Transaction bundle proving `sum(inputs) == sum(outputs) + fee`
-/// and non-negativity of every output without revealing input or output balances.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfidentialTransferProof {
-    pub inputs: Vec<PedersenCommitment>,
-    pub outputs: Vec<(PedersenCommitment, RangeProof64)>,
-    pub public_fee: Amount,
-    pub excess_nonce_point: [u8; 32],
-    pub excess_response: Scalar,
-}
-
-/// Hashes all confidential transfer input commitments, output commitments, and AOS range-proof
-/// components into a collision-resistant Fiat-Shamir transcript digest.
-fn ct_io_transcript_digest(
-    inputs: &[PedersenCommitment],
-    outputs: &[(PedersenCommitment, RangeProof64)],
-) -> [u8; 32] {
-    let mut pts = Vec::with_capacity(inputs.len() + outputs.len());
-    pts.extend(inputs.iter().map(|c| c.0));
-    pts.extend(outputs.iter().map(|(c, _)| c.0));
-    let compressed = EdwardsPoint::batch_to_bytes(&pts);
-    let (in_bytes, out_bytes) = compressed.split_at(inputs.len());
-
-    let mut buf = Vec::with_capacity(8 + compressed.len() * 32 + outputs.len() * 133);
-    buf.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
-    for b in in_bytes {
-        buf.extend_from_slice(b);
-    }
-    buf.extend_from_slice(&(outputs.len() as u32).to_le_bytes());
-    for (c_bytes, (_, rp)) in out_bytes.iter().zip(outputs.iter()) {
-        buf.extend_from_slice(c_bytes);
-        buf.push(rp.bit_width);
-        buf.extend_from_slice(&(rp.bits.len() as u32).to_le_bytes());
-        for bp in &rp.bits {
-            buf.extend_from_slice(&bp.bit_commitment);
-            buf.extend_from_slice(&bp.e0.0);
-            buf.extend_from_slice(&bp.s0.0);
-            buf.extend_from_slice(&bp.s1.0);
-        }
-    }
-    domain_hash("XCR.ZK.CT_IO_TRANSCRIPT.V1", &[&buf]).0
-}
-
-impl ConfidentialTransferProof {
-    /// Constructs a full confidential transfer proof from secret input `(amount, blinding)` notes
-    /// and desired `(output_amount, bit_width)` targets plus `public_fee`.
-    pub fn create(
-        inputs: &[(Amount, Scalar)],
-        outputs: &[(Amount, u8)],
-        public_fee: Amount,
-        entropy_seed: &[u8; 32],
-    ) -> Option<Self> {
-        if inputs.is_empty() || outputs.is_empty() {
-            return None;
-        }
-        let mut in_sum: u128 = 0;
-        let mut in_blind_sum = Scalar::ZERO;
-        let mut input_commits = Vec::with_capacity(inputs.len());
-        for &(amt, blind) in inputs {
-            in_sum += amt.bits() as u128;
-            in_blind_sum = in_blind_sum + blind;
-            input_commits.push(PedersenCommitment::commit(amt, blind));
-        }
-
-        let mut out_sum: u128 = public_fee.bits() as u128;
-        let mut out_blind_sum = Scalar::ZERO;
-        let mut output_bundles = Vec::with_capacity(outputs.len());
-        for (idx, &(amt, bit_width)) in outputs.iter().enumerate() {
-            out_sum += amt.bits() as u128;
-            let idx_bytes = (idx as u32).to_le_bytes();
-            let out_blind =
-                Scalar::hash_from_parts("XCR.ZK.CT_OUT_BLIND.V1", &[entropy_seed, &idx_bytes]);
-            out_blind_sum = out_blind_sum + out_blind;
-            let sub_seed =
-                Scalar::hash_from_parts("XCR.ZK.CT_RANGE_SEED.V1", &[entropy_seed, &idx_bytes]).0;
-            let (commit, range_proof) = RangeProof64::prove(amt, out_blind, bit_width, &sub_seed)?;
-            output_bundles.push((commit, range_proof));
-        }
-
-        // Exact conservation check:
-        if in_sum != out_sum {
-            return None;
-        }
-
-        // Excess blinding `r_excess = sum(r_in) - sum(r_out)` satisfies `P_excess == r_excess * H`.
-        let r_excess = in_blind_sum - out_blind_sum;
-        let excess_pt = EdwardsPoint::mul_pedersen_h_ct(&r_excess);
-
-        let k = Scalar::hash_from_parts("XCR.ZK.CT_EXCESS_NONCE.V1", &[entropy_seed]);
-        let r_pt = EdwardsPoint::mul_pedersen_h_ct(&k);
-        let packed = EdwardsPoint::batch_to_bytes(&[excess_pt, r_pt]);
-        let excess_bytes = packed[0];
-        let r_bytes = packed[1];
-
-        let io_digest = ct_io_transcript_digest(&input_commits, &output_bundles);
-        let e = Scalar::hash_from_parts(
-            "XCR.ZK.CT_EXCESS_CHAL.V1",
-            &[
-                &excess_bytes,
-                &r_bytes,
-                &public_fee.bits().to_le_bytes(),
-                &io_digest,
-            ],
-        );
-        let s = k + (e * r_excess);
-
-        Some(Self {
-            inputs: input_commits,
-            outputs: output_bundles,
-            public_fee,
-            excess_nonce_point: r_bytes,
-            excess_response: s,
-        })
-    }
-
-    /// Public validator verification: checks every output's zero-knowledge range proof AND
-    /// verifies homomorphic balance conservation `sum(C_in) - sum(C_out) - fee*B == r_excess*H`.
-    pub fn verify(&self) -> bool {
-        if self.inputs.is_empty() || self.outputs.is_empty() {
-            return false;
-        }
-        // Inputs are not range-proved here; refuse any carrying a torsion component (XCR-20).
-        // Outputs are checked inside `RangeProof64::verify`.
-        if !self.inputs.iter().all(PedersenCommitment::is_torsion_free) {
-            return false;
-        }
-        for (commit, range_proof) in &self.outputs {
-            if !range_proof.verify(commit) {
-                return false;
-            }
-        }
-
-        let mut sum_in = EdwardsPoint::identity();
-        for c in &self.inputs {
-            sum_in = sum_in + c.0;
-        }
-        let mut sum_out = EdwardsPoint::identity();
-        for (c, _) in &self.outputs {
-            sum_out = sum_out + c.0;
-        }
-
-        let fee_pt = EdwardsPoint::mul_basepoint_ct(&Scalar::from_u64(self.public_fee.bits()));
-        let excess_pt = sum_in - sum_out - fee_pt;
-
-        let Some(excess_s) = Scalar::from_canonical_bytes(&self.excess_response.0) else {
-            return false;
-        };
-        let Some(r_pt) = EdwardsPoint::from_bytes_torsion_free(&self.excess_nonce_point) else {
-            return false;
-        };
-        let io_digest = ct_io_transcript_digest(&self.inputs, &self.outputs);
-        let e = Scalar::hash_from_parts(
-            "XCR.ZK.CT_EXCESS_CHAL.V1",
-            &[
-                &excess_pt.to_bytes(),
-                &self.excess_nonce_point,
-                &self.public_fee.bits().to_le_bytes(),
-                &io_digest,
-            ],
-        );
-
-        EdwardsPoint::vartime_multiscalar_mul_with_tables(
-            &[(excess_s, EdwardsPoint::pedersen_h_table())],
-            &[(-e, excess_pt)],
-        ) == r_pt
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::confidential_balance::ConfidentialTransferProof;
 
     fn legacy_range_prove(
         amount: Amount,
@@ -666,47 +462,5 @@ mod tests {
             forged.excess_nonce_point = bad;
             assert!(!forged.verify());
         }
-    }
-
-    #[test]
-    fn confidential_transfer_binds_inputs_outputs_and_rejects_non_canonical_scalars() {
-        let b1 = Scalar::hash_from_parts("TEST.CT.BIND", &[b"in1"]);
-        let b2 = Scalar::hash_from_parts("TEST.CT.BIND", &[b"in2"]);
-        let ct = ConfidentialTransferProof::create(
-            &[(Amount::from_bits(120), b1), (Amount::from_bits(80), b2)],
-            &[(Amount::from_bits(110), 8), (Amount::from_bits(80), 8)],
-            Amount::from_bits(10),
-            &[0x5a; 32],
-        )
-        .unwrap();
-        assert!(ct.verify());
-
-        // Reordering inputs preserves `sum(C_in)` and `excess_pt`, but MUST fail verification:
-        let mut swapped_in = ct.clone();
-        swapped_in.inputs.swap(0, 1);
-        assert!(!swapped_in.verify());
-
-        // Reordering outputs preserves `sum(C_out)` and `excess_pt`, but MUST fail verification:
-        let mut swapped_out = ct.clone();
-        swapped_out.outputs.swap(0, 1);
-        assert!(!swapped_out.verify());
-
-        // Injecting a matched `(C*, rp*)` into BOTH inputs and outputs (`C* - C* == O`) MUST fail:
-        let b_star = Scalar::hash_from_parts("TEST.CT.BIND", &[b"star"]);
-        let (c_star, rp_star) =
-            RangeProof64::prove(Amount::from_bits(42), b_star, 8, &[0x99; 32]).unwrap();
-        let mut injected = ct.clone();
-        injected.inputs.push(c_star);
-        injected.outputs.push((c_star, rp_star));
-        assert!(!injected.verify());
-
-        // Non-canonical `Scalar([0xff; 32])` (`>= l`) in excess_response or range proof MUST fail:
-        let mut non_canon_excess = ct.clone();
-        non_canon_excess.excess_response = Scalar([0xff; 32]);
-        assert!(!non_canon_excess.verify());
-
-        let mut non_canon_bit_s0 = ct.clone();
-        non_canon_bit_s0.outputs[0].1.bits[0].s0 = Scalar([0xff; 32]);
-        assert!(!non_canon_bit_s0.verify());
     }
 }

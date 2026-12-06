@@ -63,7 +63,8 @@
 #![forbid(unsafe_code)]
 
 pub mod air;
-pub mod clean_origin;
+pub mod association_set_air;
+pub mod association_set_proof;
 pub mod field;
 pub mod fri;
 pub mod holder_signal;
@@ -72,7 +73,6 @@ pub mod par;
 pub mod poly;
 pub mod pool;
 pub mod pool_air;
-pub mod pool_innocence;
 pub mod pool_tx;
 pub mod pq_reserves;
 pub mod proof;
@@ -87,7 +87,7 @@ mod release_probe;
 pub use release_probe::release_probe;
 
 pub use air::{Air, BoundaryConstraint};
-pub use clean_origin::{
+pub use association_set_air::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, compute_exclusion_nullifier,
     prove_clean_origin, verify_clean_origin,
 };
@@ -384,3 +384,15 @@ impl Layout {
 #[allow(deprecated)]
 pub use air::Boundary;
 // xcr-rename: keep-end
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `association_set_air`")]
+pub mod clean_origin {
+    pub use super::association_set_air::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `association_set_proof`")]
+pub mod pool_innocence {
+    pub use super::association_set_proof::*;
+}

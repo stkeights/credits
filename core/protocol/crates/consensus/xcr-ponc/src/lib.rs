@@ -46,16 +46,25 @@
 pub mod difficulty;
 pub mod epoch_dag;
 pub mod share;
+pub mod share_weight;
 pub mod vm;
-pub mod weights;
+pub mod zk_fold_vm;
 
 use xcr_types::BITS_PER_CREDIT;
 
 pub use difficulty::*;
 pub use epoch_dag::*;
 pub use share::*;
+pub use share_weight::*;
 pub use vm::*;
-pub use weights::*;
+pub use zk_fold_vm::*;
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "split into `zk_fold_vm` and `share_weight`")]
+pub mod weights {
+    pub use super::share_weight::*;
+    pub use super::zk_fold_vm::*;
+}
 
 /// Initial Epoch 0 bootstrap issuance (`100.000000 XCR` per epoch across all Share-DAG workers).
 pub const INITIAL_EPOCH_EMISSION_BITS: u64 = 100 * BITS_PER_CREDIT;

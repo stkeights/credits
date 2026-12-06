@@ -418,12 +418,12 @@ pub fn seal_outcome_with_context(
     // through the sequential delay function (`DEFAULT_SEED_VDF_ITERATIONS` = 4,096 steps) before
     // deriving `next_epoch_seed`, keeping `LocalDevnet` fast and unchanged.
     let seed_entropy = if r_sealing.supply_line {
-        xcr_consensus::consensus_clock::prove_ungrindable_epoch_seed(
+        xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
             epoch_seed,
             next_epoch,
             &seal_digest,
             &seal_digest,
-            xcr_consensus::consensus_clock::DEFAULT_SEED_VDF_ITERATIONS,
+            xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS,
         )
         .output_seed
     } else {
@@ -1393,12 +1393,12 @@ mod tests {
                 &[&step.to_le_bytes(), seal_digest.as_bytes()],
             );
         }
-        let vdf = xcr_consensus::consensus_clock::prove_ungrindable_epoch_seed(
+        let vdf = xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
             &seed,
             EpochId(2),
             &seal_digest,
             &seal_digest,
-            xcr_consensus::consensus_clock::DEFAULT_SEED_VDF_ITERATIONS,
+            xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS,
         );
         let expected_seed = derive_epoch_seed(supply_rules.network(), EpochId(2), &vdf.output_seed);
         let undelayed_seed = derive_epoch_seed(supply_rules.network(), EpochId(2), &seal_digest);

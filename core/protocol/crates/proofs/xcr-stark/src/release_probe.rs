@@ -3,9 +3,13 @@
 
 use xcr_types::{Address, ChainDomain, Hash32};
 
-use crate::clean_origin::{
+use crate::association_set_air::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, clean_leaf, clean_leaf_in_era,
     compute_exclusion_nullifier, prove_clean_origin, tx_binding_elements, verify_clean_origin,
+};
+use crate::association_set_proof::{
+    CarryError, CleanSet, InnocenceError, PoolInnocence, prove_pool_innocence,
+    verify_pool_innocence,
 };
 use crate::field::{FieldElement, Fp, Fp3, P, batch_inverse};
 use crate::fri::{coset_values, fold_coset, fold_layer};
@@ -24,10 +28,6 @@ use crate::pool::{
 use crate::pool_air::{
     LegacySweepStatement, SpendStatement, prove_spend, spend_trace, verify_legacy_sweep,
     verify_spend,
-};
-use crate::pool_innocence::{
-    CarryError, CleanSet, InnocenceError, PoolInnocence, prove_pool_innocence,
-    verify_pool_innocence,
 };
 use crate::pool_tx::{
     LegacyPoolSweep, PoolTx, address_from_uri, address_to_uri, build_legacy_sweep_pool_tx,

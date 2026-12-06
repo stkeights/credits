@@ -39,7 +39,7 @@ use xcr_crypto::{Sha256, domain_hash};
 use xcr_types::{Address, EpochId, Hash32};
 
 use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_core};
-use crate::weights::{
+use crate::{
     canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
     execute_zk_fold_from_context, execute_zk_fold_vm, zk_fold_context_hash,
 };

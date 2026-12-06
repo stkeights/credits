@@ -67,7 +67,7 @@ use std::collections::BTreeMap;
 use xcr_crypto::domain_hash;
 use xcr_types::ChainDomain;
 
-use crate::clean_origin::{
+use crate::association_set_air::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, clean_leaf_in_era,
     prove_clean_origin, verify_clean_origin,
 };

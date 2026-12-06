@@ -37,13 +37,13 @@
 //! path, leaf or note commitment.
 
 use xcr_stark::Fp;
-use xcr_stark::clean_origin::clean_leaf;
-use xcr_stark::pool::{NoteTree, SpendingKey, create_note, digest_bytes};
-use xcr_stark::pool_air::SpendInput;
-use xcr_stark::pool_innocence::{
+use xcr_stark::association_set_air::clean_leaf;
+use xcr_stark::association_set_proof::{
     CarryError, CleanLeaf, CleanSet, InnocenceError, PoolInnocence, prove_pool_innocence,
     verify_pool_innocence,
 };
+use xcr_stark::pool::{NoteTree, SpendingKey, create_note, digest_bytes};
+use xcr_stark::pool_air::SpendInput;
 use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx, build_pool_tx_in_era};
 use xcr_types::{ChainDomain, Hash32};
 
@@ -176,7 +176,7 @@ fn a_payment_that_spends_no_note_has_no_proof_of_innocence() {
 #[test]
 fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_forward() {
     use xcr_crypto::{Keypair, SignatureScheme};
-    use xcr_stark::clean_origin::{CleanOriginWitness, prove_clean_origin};
+    use xcr_stark::association_set_air::{CleanOriginWitness, prove_clean_origin};
     use xcr_stark::pool::{MAX_NOTE_ERA, global_position};
 
     let alice = SpendingKey::from_seed(&[0xc1; 32]);

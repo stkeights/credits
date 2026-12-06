@@ -18,20 +18,12 @@ use crate::btc_genesis::{
     verify_bitcoin_header_pow, verify_mainnet_genesis_chain,
 };
 use crate::committee::{QuorumCommittee, QuorumMember};
-use crate::consensus_clock::{
-    ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample,
-    prove_ungrindable_epoch_seed, verify_ungrindable_epoch_seed,
-};
 use crate::fast_path::{ConsensusError, FastPathEngine};
 use crate::governance::{
     ProposalState, SUPERMAJORITY_COMPUTE_BPS, UpgradeGovernanceEngine, effective_governance_weight,
 };
 use crate::holder_consent::{
     HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS, HolderTally, holder_snapshot_epoch, holders_refuse,
-};
-use crate::lifecycle::{
-    EpochLifecycleEngine, GenesisStandbyStatus, MAINNET_GENESIS_UNIX, NetworkProfile,
-    VerifiableGenesisBeacon,
 };
 use crate::rules::{
     LEGACY_SUPPLY_FLOOR_BPS, PRACTICE_RULES_V2_EPOCH, RuleSchedule, signalled_protocol_version,
@@ -48,6 +40,14 @@ use crate::sharding::{
 use crate::signing_digest::tx_signing_digest;
 use crate::vote_batch::{InclusionProof, MAX_VOTE_BATCH, QuorumCertificate, VoteBatch};
 use crate::work_credit::{MICRO_SCALE, WorkPerCreditEma};
+use crate::{
+    ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample,
+    prove_ungrindable_epoch_seed, verify_ungrindable_epoch_seed,
+};
+use crate::{
+    EpochLifecycleEngine, GenesisStandbyStatus, MAINNET_GENESIS_UNIX, NetworkProfile,
+    VerifiableGenesisBeacon,
+};
 
 const CHAIN: ChainDomain = ChainDomain::new("xcr-consensus-probe", Hash32([0x11; 32]));
 

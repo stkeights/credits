@@ -37,7 +37,7 @@
 //! knowledge.
 //!
 //! The snapshot set is a Merkle tree of the shielded pool's notes at the snapshot epoch, each
-//! leaf naming a note at its pool position ([`crate::clean_origin::clean_leaf_in_era`]). A
+//! leaf naming a note at its pool position ([`crate::association_set_air::clean_leaf_in_era`]). A
 //! signal proves, without revealing the note, its owner or either position, that the signer
 //! knows the spending key of a note in that set, and states:
 //!
@@ -61,11 +61,11 @@
 //! later spend, it came from. Coins that entered the pool after the snapshot are not in the
 //! set, so coins bought, borrowed or lent after it carry no weight.
 //!
-//! The proof is the clean-origin AIR ([`crate::clean_origin`]) with the spend nullifier kept
+//! The proof is the clean-origin AIR ([`crate::association_set_air`]) with the spend nullifier kept
 //! private, the gap check added and the value boundary-constrained to the statement, in the
 //! domains below.
 
-use crate::clean_origin::{
+use crate::association_set_air::{
     CleanOriginAir, CleanOriginProof, CleanOriginStatement, CleanOriginWitness, GapWitness,
     MAX_CLEAN_ASSOC_DEPTH, Variant, bound_nullifier, build_trace, clean_leaf_in_era,
 };
@@ -361,7 +361,7 @@ pub fn verify_holder_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clean_origin::{clean_leaf, compute_exclusion_nullifier};
+    use crate::association_set_air::{clean_leaf, compute_exclusion_nullifier};
     use crate::pool::{SpendingKey, create_note, nullifier};
 
     /// Holder signals of every snapshot-tree depth have at least 100 bits of proven soundness.

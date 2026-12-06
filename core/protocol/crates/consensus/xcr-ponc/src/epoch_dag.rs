@@ -44,10 +44,8 @@ use crate::share::{
     MIN_ZK_ZERO_BITS, ShareError, WorkProof, compute_share_id, share_worker,
 };
 use crate::vm::{PoncVmConfig, execute_ponc_vm};
-use crate::weights::{
-    canonical_cpu_share_weight_at_q8, canonical_zk_share_weight, execute_zk_fold_vm,
-};
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
+use crate::{canonical_cpu_share_weight_at_q8, canonical_zk_share_weight, execute_zk_fold_vm};
 
 /// Deterministic epoch payout summary produced directly at Layer 1 without mining pools.
 #[derive(Clone, Debug, PartialEq, Eq)]

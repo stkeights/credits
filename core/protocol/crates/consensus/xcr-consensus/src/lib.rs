@@ -38,13 +38,15 @@
 //! **3-Round Uncertified Pipelined BFT DAG (~450 ms)**, and the sealed **work-per-credit
 //! rate** (`WorkPerCreditEma`).
 
+pub mod bft_median_clock;
 pub mod btc_genesis;
-pub mod consensus_clock;
+pub mod epoch_state_machine;
+pub mod genesis_beacon;
 pub mod governance;
 pub mod holder_consent;
-pub mod lifecycle;
 pub mod rules;
 pub mod seal_bft;
+pub mod sequential_seed_delay;
 pub mod sharding;
 pub mod vote_batch;
 pub mod work_credit;
@@ -73,20 +75,17 @@ pub use seal_bft::{
     seal_handover_message, seal_proposal_message, seal_vote_message,
 };
 
-pub use consensus_clock::{
-    ConsensusClock, DEFAULT_SEED_VDF_ITERATIONS, MAX_CLOCK_STEP_PER_EPOCH_SECS,
-    ValidatorTimeSample, VdfSeedProof, prove_ungrindable_epoch_seed, verify_ungrindable_epoch_seed,
+pub use bft_median_clock::{ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample};
+pub use epoch_state_machine::{EpochLifecycleEngine, EpochTransitionReport};
+pub use genesis_beacon::{
+    BOOTSTRAP_INTRODUCER_HINTS_MAINNET, BOOTSTRAP_INTRODUCER_HINTS_TESTNET, GenesisStandbyStatus,
+    MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX, MAINNET_SEED_NODES, NetworkProfile,
+    PRACTICE_NETWORK_RUN, SEED_NODE_REGIONS, TESTNET_SEED_NODES, VerifiableGenesisBeacon,
 };
 pub use governance::{
     DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS, DEFAULT_ZOMBIE_VERSION_LAG,
     ProposalState, SUPERMAJORITY_COMPUTE_BPS, UpgradeGovernanceEngine, UpgradeProposal,
     effective_governance_weight,
-};
-pub use lifecycle::{
-    BOOTSTRAP_INTRODUCER_HINTS_MAINNET, BOOTSTRAP_INTRODUCER_HINTS_TESTNET, EpochLifecycleEngine,
-    EpochTransitionReport, GenesisStandbyStatus, MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX,
-    MAINNET_SEED_NODES, NetworkProfile, PRACTICE_NETWORK_RUN, SEED_NODE_REGIONS,
-    TESTNET_SEED_NODES, VerifiableGenesisBeacon,
 };
 pub use rules::{
     Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, HEIR_CLAIM_WINDOW_EPOCHS,
@@ -94,6 +93,10 @@ pub use rules::{
     PRACTICE_RULES_V2_EPOCH, ProtocolRules, RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED,
     SIGNAL_VERSION_SHIFT, SignalTallyRow, SignalledDeploymentStatus, StateHygieneRules,
     signalled_protocol_version,
+};
+pub use sequential_seed_delay::{
+    DEFAULT_SEED_VDF_ITERATIONS, SEED_VDF_CHECKPOINT_STRIDE, VdfSeedProof,
+    prove_ungrindable_epoch_seed, verify_ungrindable_epoch_seed,
 };
 pub use sharding::{
     MIN_SAFE_VALIDATORS_PER_SHARD, ShardConfig, ShardSettlementRoot, ShardedFastPathCluster,
@@ -125,6 +128,26 @@ pub use signing_digest::*;
 
 mod release_probe;
 pub use release_probe::release_probe;
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `bft_median_clock` and `sequential_seed_delay`"
+)]
+pub mod consensus_clock {
+    pub use super::bft_median_clock::*;
+    pub use super::sequential_seed_delay::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `genesis_beacon` and `epoch_state_machine`"
+)]
+pub mod lifecycle {
+    pub use super::epoch_state_machine::*;
+    pub use super::genesis_beacon::*;
+}
 
 #[cfg(test)]
 mod robustness_tests;
