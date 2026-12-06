@@ -129,7 +129,7 @@ fn the_preview_and_the_demo_wallet_are_compiled_out_of_phone_builds() {
     );
     // The demo wallet's data, the switch that selects it and the controller that shows it.
     for (file, item) in [
-        ("core/mod.rs", "pubmoddemo;"),
+        ("core.rs", "pubmoddemo;"),
         ("runner.rs", "fndemo(&self)->bool{"),
         (
             "runner.rs",
@@ -156,7 +156,7 @@ fn the_preview_and_the_demo_wallet_are_compiled_out_of_phone_builds() {
                 "runner.rs" => {
                     line.contains("self.platform.demo()") || line.contains("demo_snapshot(")
                 }
-                "core/mod.rs" => line == "pub mod demo;",
+                "core.rs" => line == "pub mod demo;",
                 _ => test_file || in_tests,
             };
             let mentions = line.contains("demo_snapshot")

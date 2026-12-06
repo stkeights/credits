@@ -93,7 +93,7 @@ fn a_scanned_invoice_opens_the_form_with_its_text_made_safe() {
 #[test]
 fn the_button_says_whats_missing_then_the_review_says_what_happens() {
     let (text, _, _) = invoice(0x52, 42_000, "Coffee", 60, 3_600);
-    let maker = format!("{}", "4c".repeat(32));
+    let maker = "4c".repeat(32);
     let mut h = harness(demo(), |a| {
         a.open_lightning_invoice(&text);
         a.lightning.maker = String::from("address:short");
@@ -127,7 +127,7 @@ fn a_rate_far_from_the_reference_price_is_warned_about() {
     let (text, _, _) = invoice(0x53, 42_000, "Coffee", 60, 3_600);
     let h = harness(snap, |a| {
         a.open_lightning_invoice(&text);
-        a.lightning.maker = format!("{}", "4c".repeat(32));
+        a.lightning.maker = "4c".repeat(32);
         // 1,000 XCR for 42,000 sats: 42 sats per XCR.
         a.lightning.xcr = String::from("1000");
     });

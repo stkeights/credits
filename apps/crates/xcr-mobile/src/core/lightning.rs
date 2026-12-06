@@ -315,7 +315,7 @@ pub fn parse_address(text: &str) -> Option<Address> {
 
 /// `address:` and the address's 64 hex characters.
 pub fn full_address(a: &Address) -> String {
-    format!("{}", hex_encode(a.as_bytes()))
+    hex_encode(a.as_bytes())
 }
 
 // ------------------------------------------------------------------------------------------
