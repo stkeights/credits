@@ -42,12 +42,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use xcr_wallet::group_tabs::{TabView, view_tab};
 use xcr_sdk::group_tabs::{
     ExpenseKind, Group, GroupTabBook, SettlementMethod, SignedExpense, Split, code_parts,
 };
 use xcr_sdk::text_parts::QR_PART_CHARS;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::group_tabs::{TabView, view_tab};
 
 use crate::untrusted::shown_or;
 

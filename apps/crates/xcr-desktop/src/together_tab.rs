@@ -53,11 +53,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
+use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::community::{
     GroupPledgeView, HeldPaymentView, MAX_TITLE_BYTES, POLL_TOPICS, POLLS_CHANGE_NO_RULE,
     PledgeOutcome, PollChoice, PollView, UPGRADES_DOC_URL, poll_topic_label,
 };
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::backend::milestones::MilestoneCommand;
 use crate::backend::together::{MAX_DAYS, TogetherCommand};
@@ -418,8 +418,8 @@ fn held_row(
     pal: &ThemePalette,
     now: u64,
 ) {
-    use xcr_wallet::community::HeldStatus;
     use xcr_ui::{Icon, StatusChip, Tone};
+    use xcr_wallet::community::HeldStatus;
     let th = kit::theme(pal);
     let r = &h.record;
     let chip = match h.status {
@@ -1070,8 +1070,7 @@ fn polls_card(
                 st.poll_value.trim().parse::<u64>().ok()
             };
             let (key, label) = POLL_TOPICS[st.poll_topic.min(POLL_TOPICS.len() - 1)];
-            let check =
-                value.map(|v| xcr_sdk::polls::check_poll_parameter(key, v));
+            let check = value.map(|v| xcr_sdk::polls::check_poll_parameter(key, v));
             let missing = if title.is_empty() {
                 Some(String::from("Write a question"))
             } else if title.len() > MAX_TITLE_BYTES {

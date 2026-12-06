@@ -39,10 +39,10 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_wallet::cancellable::{time_left_label, window_label};
 use xcr_sdk::cancel_copilot::parse_copilot_key_code;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_ui::{Banner, Button, Icon, TextField, Theme, Tone};
+use xcr_wallet::cancellable::{time_left_label, window_label};
 
 use crate::backend::cancellable::CancellableCommand;
 use crate::backend::shield::{Registered, ShieldCommand};

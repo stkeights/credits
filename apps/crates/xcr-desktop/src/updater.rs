@@ -416,17 +416,18 @@ pub(crate) fn windows_system32_binary(
     system_root: Option<&std::ffi::OsStr>,
     exe: &str,
 ) -> io::Result<PathBuf> {
-    let root = system_root.filter(|s| !s.is_empty()).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "SystemRoot is not set")
-    })?;
+    let root = system_root
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SystemRoot is not set"))?;
     let root_path = Path::new(root);
     let is_abs = root_path.is_absolute()
-        || root
-            .to_str()
-            .is_some_and(|s| {
-                let b = s.as_bytes();
-                b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
-            });
+        || root.to_str().is_some_and(|s| {
+            let b = s.as_bytes();
+            b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+        });
     if !is_abs {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1138,8 +1139,12 @@ mod tests {
             assert_eq!(p.parent(), Some(Path::new("/x/updates")));
         }
         assert!(windows_system32_binary(None, "curl.exe").is_err());
-        assert!(windows_system32_binary(Some(std::ffi::OsStr::new("relative\\win")), "curl.exe").is_err());
-        let win_curl = windows_system32_binary(Some(std::ffi::OsStr::new(r"C:\Windows")), "curl.exe").unwrap();
+        assert!(
+            windows_system32_binary(Some(std::ffi::OsStr::new("relative\\win")), "curl.exe")
+                .is_err()
+        );
+        let win_curl =
+            windows_system32_binary(Some(std::ffi::OsStr::new(r"C:\Windows")), "curl.exe").unwrap();
         assert!(win_curl.to_string_lossy().ends_with("curl.exe"));
         // A short download is an error page, not a release.
         assert!(!UpdatePackage::Executable.looks_like("linux", b"\x7fELF tiny"));

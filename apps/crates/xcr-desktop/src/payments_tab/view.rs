@@ -41,8 +41,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, run};
 use xcr_types::Address;
+use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, run};
 
 use crate::backend::cash_links::CashLinkCommand;
 use crate::backend::metered::MeteredCommand;

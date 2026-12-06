@@ -38,9 +38,9 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_wallet::wallet_safety::{SafetyAction, review_notes};
 use xcr_sdk::{RecipientCheck, check_recipient};
 use xcr_types::Amount;
+use xcr_wallet::wallet_safety::{SafetyAction, review_notes};
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;

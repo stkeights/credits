@@ -458,14 +458,13 @@ pub(crate) fn submit_vault_queue_withdraw(
         None => owner,
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let res = xcr_wallet::vault_cli::vault_queue_withdrawal_with_seed(
-        &seed, dest, amt, fee, primary,
-    )
-    .or_else(|_| {
-        xcr_wallet::vault_cli::vault_queue_withdrawal_with_seed(
-            &seed, dest, amt, fee, fallback,
-        )
-    });
+    let res =
+        xcr_wallet::vault_cli::vault_queue_withdrawal_with_seed(&seed, dest, amt, fee, primary)
+            .or_else(|_| {
+                xcr_wallet::vault_cli::vault_queue_withdrawal_with_seed(
+                    &seed, dest, amt, fee, fallback,
+                )
+            });
     match res {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted: true,
@@ -575,22 +574,17 @@ pub(super) fn handle_vault_emergency_undo(id: u64, ctx: &CommandCtx<'_>) {
                 used_wots = true;
                 Ok(resp)
             }
-            _ => xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(
-                &seed, id, None, primary,
-            )
-            .or_else(|_| {
-                xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(
-                    &seed, id, None, fallback,
-                )
-            }),
+            _ => xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(&seed, id, None, primary)
+                .or_else(|_| {
+                    xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(
+                        &seed, id, None, fallback,
+                    )
+                }),
         }
     } else {
-        xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(&seed, id, None, primary)
-            .or_else(|_| {
-                xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(
-                    &seed, id, None, fallback,
-                )
-            })
+        xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(&seed, id, None, primary).or_else(
+            |_| xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(&seed, id, None, fallback),
+        )
     };
 
     if used_wots {
@@ -642,7 +636,7 @@ pub(super) fn handle_vault_emergency_undo(id: u64, ctx: &CommandCtx<'_>) {
 #[cfg(test)]
 mod tests {
     use xcr_net_link::VaultInfoWire;
-    use xcr_sdk::{KIND_RECEIVED, AccountBook};
+    use xcr_sdk::{AccountBook, KIND_RECEIVED};
     use xcr_types::{Address, Amount, PendingWithdrawal};
 
     use super::{SeenPending, observe_in, record_vault_fee, returned_home};

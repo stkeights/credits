@@ -273,7 +273,9 @@ pub fn validate_btc_compressed_pubkey_hex(hex_str: &str) -> Result<[u8; 33], &'s
 /// Candidate Esplora UTXO endpoints (`(label, url)`) for a Bitcoin `bc1q…` or practice `tb1q…`
 /// SegWit `P2WSH` address. Practice mode in `xcr-multichain` uses Bitcoin Signet (`tb1q…`), with
 /// Testnet4 and Testnet3 checked as fallbacks if Signet reports no UTXOs.
-pub(crate) fn bitcoin_p2wsh_utxo_urls(address: &str) -> Result<Vec<(&'static str, String)>, String> {
+pub(crate) fn bitcoin_p2wsh_utxo_urls(
+    address: &str,
+) -> Result<Vec<(&'static str, String)>, String> {
     let clean = address.trim();
     if clean.len() < 14
         || clean.len() > 96
@@ -1047,7 +1049,11 @@ mod tests {
         )
         .expect("valid tb1q address");
         assert_eq!(tb_urls[0].0, "Signet");
-        assert!(tb_urls[0].1.starts_with("https://mempool.space/signet/api/address/tb1q"));
+        assert!(
+            tb_urls[0]
+                .1
+                .starts_with("https://mempool.space/signet/api/address/tb1q")
+        );
         assert!(tb_urls.iter().any(|(_, u)| u.contains("/testnet/api/")));
 
         let bc_urls = bitcoin_p2wsh_utxo_urls(
@@ -1055,7 +1061,11 @@ mod tests {
         )
         .expect("valid bc1q address");
         assert_eq!(bc_urls.len(), 1);
-        assert!(bc_urls[0].1.starts_with("https://mempool.space/api/address/bc1q"));
+        assert!(
+            bc_urls[0]
+                .1
+                .starts_with("https://mempool.space/api/address/bc1q")
+        );
 
         assert!(bitcoin_p2wsh_utxo_urls("TB1QUPPERCASE").is_err());
         assert!(bitcoin_p2wsh_utxo_urls("1BoatSLRHtKNngkdXEeobR76b53LETtpyT").is_err());

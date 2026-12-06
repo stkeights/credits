@@ -41,12 +41,12 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use xcr_sdk::parse_decimal_xcr;
+use xcr_types::{Address, Hash32};
 use xcr_wallet::cancellable::{
     CancellableBook, cancel_send_with_seed, cancellable_book_path, cancellable_recipient, fee,
     receipt_message, recipient_key, send_cancellable_with_seed, window_label,
 };
-use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Hash32};
 
 use super::{
     ActiveNetworkMode, CommandCtx, SharedUiState, mutate_state, read_state, record_in_book,
@@ -156,7 +156,13 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
             }
             // With the scam shield on, a payment it wants cancellable goes through it: the
             // window is never shorter than the shield's, and the co-pilot is told.
-            match xcr_wallet::co_pilot::shield_route_with_window(&seed, &to, amount, window_secs, ep) {
+            match xcr_wallet::co_pilot::shield_route_with_window(
+                &seed,
+                &to,
+                amount,
+                window_secs,
+                ep,
+            ) {
                 Ok(Some(o)) => {
                     super::worker::Worker::new(ctx).shield_sent(&seed, &to, &o);
                     return poll(&ctx.data_dir(), state, Some(seed), ep);

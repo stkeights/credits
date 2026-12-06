@@ -42,14 +42,14 @@
 //! `cli_lane_advance`), which reads the file's password from the environment, so this does the
 //! same with the unlocked seed and the rules in `xcr_sdk`.
 
-use xcr_wallet::community::receipt_result;
-use xcr_wallet::{cli_resolve_account_address, payments::read_presigned_any};
 use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
     MAX_LANE_ID, PresignedTransferV2, SignedPresignedTransferV2, format_utc_minute,
     sign_lane_advance,
 };
 use xcr_types::{Address, Amount};
+use xcr_wallet::community::receipt_result;
+use xcr_wallet::{cli_resolve_account_address, payments::read_presigned_any};
 
 use super::mutate_state as mutate;
 use super::worker::{Worker, fee, network_error, now_secs};
@@ -267,9 +267,9 @@ impl Worker<'_> {
                 }
                 let (me, pk, tx_id, signature_bytes) =
                     match sign_lane_advance(&self.chain(), &seed, lane_id, new_seq, fee()) {
-                    Ok(x) => x,
-                    Err(e) => return self.fail(plain(e, None)),
-                };
+                        Ok(x) => x,
+                        Err(e) => return self.fail(plain(e, None)),
+                    };
                 let res = rpc_call(
                     ep,
                     &NodeRpcRequest::LaneAdvance {

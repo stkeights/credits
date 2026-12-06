@@ -36,10 +36,10 @@
 //! you, and review.
 
 use eframe::egui;
-use xcr_wallet::cash_links::{CashLinkState, read_cash_link};
 use xcr_sdk::cash_links::normalize_cash_link_pin;
 use xcr_sdk::format_utc_minute;
 use xcr_ui::{Banner, Icon, TextField, Tone, space};
+use xcr_wallet::cash_links::{CashLinkState, read_cash_link};
 
 use crate::backend::UserCommand;
 use crate::backend::cash_links::CashLinkCommand;

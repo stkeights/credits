@@ -79,7 +79,8 @@ impl Opened {
             let r = MeterReading::from_uri(reading_text)
                 .ok_or("That isn't a meter reading. Ask the payer for it again.")?;
             if let Some(c) = &cheque {
-                r.verify_for(chain, c).map_err(|e| sentence(&e.to_string()))?;
+                r.verify_for(chain, c)
+                    .map_err(|e| sentence(&e.to_string()))?;
             }
             Ok(r)
         });

@@ -34,13 +34,13 @@
 
 //! Peer-to-peer fiat trades: offers, escrows and tickets.
 
+use xcr_net_link::NodeRpcResponse;
+use xcr_sdk::parse_decimal_xcr;
+use xcr_types::Amount;
 use xcr_wallet::swaps::{
     buyer_sign_fiat_sent, decode_fiat_escrow_ticket, decode_pubkey_hex66, fiat_lock_total,
     lock_fiat_escrow, post_fiat_offer, save_fiat_escrows, seller_bond, seller_release_fiat_escrow,
 };
-use xcr_net_link::NodeRpcResponse;
-use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;

@@ -38,9 +38,9 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;
@@ -171,7 +171,11 @@ fn pay_local_invoice(
     }
 }
 
-fn local_invoice_review(snap: &UiSnapshot, q: &xcr_wallet::payments::LocalQuote, now: u64) -> Review {
+fn local_invoice_review(
+    snap: &UiSnapshot,
+    q: &xcr_wallet::payments::LocalQuote,
+    now: u64,
+) -> Review {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let mut r = Review::new(
         "You're paying an invoice",

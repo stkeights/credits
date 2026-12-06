@@ -39,13 +39,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread;
 
+use xcr_net_link::NodeRpcResponse;
+use xcr_sdk::parse_decimal_xcr;
+use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::cli_htlc_claim;
 use xcr_wallet::swaps::{
     SwapBoard, claim_htlc, claimable_htlcs, lock_htlc, post_cross_chain_offer, refund_htlc,
 };
-use xcr_net_link::NodeRpcResponse;
-use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::atomic_swap::probe_bitcoin_p2wsh_utxo;
 

@@ -38,12 +38,12 @@
 //! previews and passers-by, not someone who has the link and tries every PIN.
 
 use eframe::egui;
-use xcr_wallet::cash_links::cash_link_needs_take_back;
-use xcr_wallet::community::{HeldPaymentView, HeldStatus};
 use xcr_sdk::cash_links::normalize_cash_link_pin;
 use xcr_sdk::{QrCode, format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Amount, Hash32};
 use xcr_ui::{Avatar, Banner, Icon, ListRow, StatusChip, TextField, Tone, space};
+use xcr_wallet::cash_links::cash_link_needs_take_back;
+use xcr_wallet::community::{HeldPaymentView, HeldStatus};
 
 use crate::backend::cash_links::{CashLinkCommand, MAX_DAYS, PIN_DIGITS, PinChoice};
 use crate::backend::{UiSnapshot, UserCommand};

@@ -38,9 +38,9 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;
@@ -250,7 +250,8 @@ fn cover_someones_fee(
             .desired_width(ui.available_width() - 16.0),
     );
     let code = st.cover_code.trim().to_owned();
-    let req = (!code.is_empty()).then(|| xcr_wallet::payments::read_fee_cover_code(&code, now_unix()));
+    let req =
+        (!code.is_empty()).then(|| xcr_wallet::payments::read_fee_cover_code(&code, now_unix()));
     if let Some(Err(e)) = &req {
         ui.label(RichText::new(e.to_string()).small().color(pal.danger));
     }

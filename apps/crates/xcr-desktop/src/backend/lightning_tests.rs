@@ -37,8 +37,8 @@
 //! work, and each wallet's list in its own folder, so the duress PIN's decoy never sees the
 //! real one and never writes to the app's folder.
 
-use xcr_wallet::swaps::HtlcView;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::swaps::HtlcView;
 
 use super::lightning::{LightningCommand, Trigger};
 use super::test_app::{App, PASSWORD, PIN, in_decoy};
@@ -143,9 +143,15 @@ fn a_lock_is_refused_before_anything_is_signed_when_it_cant_work() {
     let me = app.snap().account_address;
     let maker = Address::from_bytes([0x4c; 32]);
     // A real-Bitcoin invoice on the practice network.
-    let (_, _, real) =
-        xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, 1_765_000_000, [3; 32])
-            .unwrap();
+    let (_, _, real) = xcr_wallet::cli_generate_bolt11_swap_invoice(
+        "lnbc",
+        500,
+        "x",
+        3_600,
+        1_765_000_000,
+        [3; 32],
+    )
+    .unwrap();
     let lock = |invoice: &str, maker: Address| LightningCommand::Lock {
         invoice: invoice.into(),
         maker,

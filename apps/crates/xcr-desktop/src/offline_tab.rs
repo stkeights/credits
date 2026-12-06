@@ -46,16 +46,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_wallet::offline::{
-    ALLOWANCE_DAY_CHOICES, OFFLINE_RECEIVE_HINT, OfflineAction, OfflineCtx, RELAY_PREFIX,
-    ReceivedStatus, RelayStatus, ShowCode, load_on_chain, offline_receive_link,
-    parse_offline_recipient, read_relay_code, run,
-};
 use xcr_sdk::offline_allowance::{
     OFFLINE_CLAIM_WINDOW_SECS, OFFLINE_CLOSE_DELAY_SECS, OFFLINE_PAYMENT_PREFIX,
 };
 use xcr_sdk::{QrCode, format_utc_minute, hex_encode, parse_decimal_xcr};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::offline::{
+    ALLOWANCE_DAY_CHOICES, OFFLINE_RECEIVE_HINT, OfflineAction, OfflineCtx, RELAY_PREFIX,
+    ReceivedStatus, RelayStatus, ShowCode, load_on_chain, offline_receive_link,
+    parse_offline_recipient, read_relay_code, run,
+};
 
 use crate::backend::{
     ActiveNetworkMode, SharedUiState, UiSnapshot, UserCommand, mutate_state, read_state, set_toast,

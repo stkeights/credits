@@ -44,11 +44,11 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_wallet::cancellable::time_left_label;
-use xcr_wallet::estate_seal::EstateStage;
 use xcr_sdk::QrCode;
 use xcr_sdk::estate_seal::MAX_ESTATE_LETTER_BYTES;
 use xcr_ui::{Banner, Button, Icon, TextField, Theme, Tone, space};
+use xcr_wallet::cancellable::time_left_label;
+use xcr_wallet::estate_seal::EstateStage;
 
 use crate::backend::estate::{EstateCommand, EstateView, MadeCard, epochs_secs};
 use crate::backend::{UiSnapshot, UserCommand};

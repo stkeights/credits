@@ -468,8 +468,8 @@ fn render_p2p_fiat_right_card(
 
 /// How a cash trade goes, step by step, with where the user's open trade stands (§6 Steps).
 fn cash_steps(ui: &mut egui::Ui, cx: &Cx) {
-    use xcr_wallet::swaps::FiatStep;
     use xcr_ui::Step;
+    use xcr_wallet::swaps::FiatStep;
     const STEPS: [Step<'static>; 4] = [
         Step {
             title: "Agree a trade",

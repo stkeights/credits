@@ -308,15 +308,14 @@ fn split_parent(path: &Path) -> io::Result<(&Path, &OsStr)> {
 
 /// Designated macOS code-signing requirement pinned by the self-updater: bundle identifier
 /// `io.github.xcr-org.credits-desktop` anchored under Apple's root CA (`anchor apple generic`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MACOS_DESIGNATED_REQUIREMENT: &str =
     "=identifier \"io.github.xcr-org.credits-desktop\" and anchor apple generic";
 
 /// Resolves `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` without falling back
 /// to CWD or `PATH`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn windows_powershell_binary(
-    system_root: Option<&OsStr>,
-) -> io::Result<PathBuf> {
+pub(crate) fn windows_powershell_binary(system_root: Option<&OsStr>) -> io::Result<PathBuf> {
     let sys32 = crate::updater::windows_system32_binary(system_root, "WindowsPowerShell")?;
     Ok(sys32.join("v1.0").join("powershell.exe"))
 }

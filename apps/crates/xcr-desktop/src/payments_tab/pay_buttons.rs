@@ -38,9 +38,9 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;

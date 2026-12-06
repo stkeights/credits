@@ -37,8 +37,8 @@
 //! checked and is paying. Each has its lock in the network's list, so the card shows every
 //! state. The same as Credits Mobile's demo.
 
-use xcr_wallet::swaps::HtlcView;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::swaps::HtlcView;
 
 use crate::backend::ActiveNetworkMode;
 use crate::lightning::{LightningView, LnItem, Role};

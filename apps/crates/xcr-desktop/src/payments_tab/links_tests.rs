@@ -40,9 +40,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_wallet::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
 use xcr_sdk::CashLink;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
 
 use crate::backend::cash_links::{CashLinkCommand, NewCashLink, PinChoice};
 use crate::backend::metered::MeteredCommand;

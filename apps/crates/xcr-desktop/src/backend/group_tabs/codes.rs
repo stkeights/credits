@@ -35,9 +35,9 @@
 //! What other members send and this wallet sends back: the report on each pasted code,
 //! agreeing to one entry, and core's refusals in the app's words.
 
-use xcr_wallet::group_tabs::{Imported, import_codes};
 use xcr_sdk::group_tabs::{ExpenseKind, GroupTabBook, Recorded, TabError};
 use xcr_types::Hash32;
+use xcr_wallet::group_tabs::{Imported, import_codes};
 
 use super::super::worker::network_error;
 use super::view::{ImportLine, ShareCode, describe, group_name, member_names};

@@ -37,9 +37,9 @@
 //! The review screens quote everything first (`crate::converting_pay`); by the time a command
 //! arrives here the user has seen and confirmed the exact limits being signed.
 
-use xcr_wallet::{cli_converting_payment_with_seed, cli_run_bundle_steps_with_seed};
 use xcr_net_link::NodeRpcResponse;
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::{cli_converting_payment_with_seed, cli_run_bundle_steps_with_seed};
 
 use super::{
     CommandCtx, UserCommand, fallback_rpc_endpoint, mutate_state, read_state,

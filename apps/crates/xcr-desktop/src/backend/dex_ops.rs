@@ -36,13 +36,13 @@
 
 use std::net::SocketAddr;
 
+use xcr_net_link::NodeRpcResponse;
+use xcr_sdk::parse_decimal_xcr;
+use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::{
     cli_best_price_swap_with_seed, cli_cancel_order_with_seed, cli_issue_token_with_seed,
     cli_place_order_with_seed, cli_pool_liquidity_with_seed,
 };
-use xcr_net_link::NodeRpcResponse;
-use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::exchange::{fetch_exchange_network_data_pooled, random_salt16};
 

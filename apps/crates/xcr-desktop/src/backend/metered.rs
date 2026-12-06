@@ -44,12 +44,12 @@
 
 use std::path::PathBuf;
 
-use xcr_wallet::community::{is_on_chain, receipt_result};
-use xcr_wallet::{MeterBook, cli_resolve_account_address};
 use xcr_net_link::{NodeRpcRequest, rpc_call};
 use xcr_sdk::text_parts::{QR_PART_CHARS, split_into_parts};
 use xcr_sdk::{MeterReading, MeteredCheque, sign_metered_cancel, sign_metered_cash};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::community::{is_on_chain, receipt_result};
+use xcr_wallet::{MeterBook, cli_resolve_account_address};
 
 use super::snapshot::ActiveNetworkMode as Network;
 use super::worker::{Worker, network_error, now_secs, sentence};

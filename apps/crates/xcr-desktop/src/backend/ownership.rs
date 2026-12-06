@@ -38,9 +38,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_types::Address;
 use xcr_wallet::ownership_panel::{self, OwnershipCtx};
 pub use xcr_wallet::ownership_panel::{LookupResult, OwnershipCommand};
-use xcr_types::Address;
 
 use super::{ActiveNetworkMode, CommandCtx, mutate_state, read_state, set_toast};
 

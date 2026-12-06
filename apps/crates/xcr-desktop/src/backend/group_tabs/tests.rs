@@ -36,12 +36,12 @@
 
 use std::path::PathBuf;
 
+use xcr_sdk::group_tabs::{Countersignature, Group, Split};
+use xcr_sdk::{account_keypair, parse_decimal_xcr};
+use xcr_types::{Address, Amount};
 use xcr_wallet::group_tabs::{
     add_expense, create_group, export_tab, import_codes, join_group, parse_split,
 };
-use xcr_sdk::group_tabs::{Countersignature, Group, Split};
-use xcr_sdk::{parse_decimal_xcr, account_keypair};
-use xcr_types::{Address, Amount};
 
 use super::view::{ShareCode, build, signed_amount};
 use super::{SplitChoice, agree_to, group_tab_book_path, plain_refusal};
@@ -134,15 +134,15 @@ fn each_device_shows_the_same_tab_and_agreeing_signs_one_entry() {
     );
 
     // Agreeing signs that entry only, and gives the short code to send back.
-    let from_sam = agree_to(&sam.book, &sam.seed, &group.id, &waiting.id).unwrap();
+    let from_sam = agree_to(&sam.book, &sam.seed, &group.id, &waiting.id, None).unwrap();
     assert_eq!(from_sam.title, "Send this back to Maya");
     assert!(Countersignature::from_code(&from_sam.text).is_ok());
     assert!(!from_sam.qr_parts.is_empty());
     assert_eq!(
-        agree_to(&sam.book, &sam.seed, &group.id, &waiting.id).unwrap_err(),
+        agree_to(&sam.book, &sam.seed, &group.id, &waiting.id, None).unwrap_err(),
         "That entry isn't waiting for you."
     );
-    let from_jon = agree_to(&jon.book, &jon.seed, &group.id, &waiting.id).unwrap();
+    let from_jon = agree_to(&jon.book, &jon.seed, &group.id, &waiting.id, None).unwrap();
     for device in [&sam, &maya, &jon] {
         device.import(&format!("{}\n{}", from_sam.text, from_jon.text));
     }

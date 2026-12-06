@@ -47,12 +47,12 @@
 
 use std::path::PathBuf;
 
-use xcr_wallet::cancellable::{CancellableBook, time_left_label, window_label};
-use xcr_wallet::co_pilot::{self, ShieldedOutcome};
-use xcr_wallet::copilot_chain;
 use xcr_sdk::cancel_copilot::parse_copilot_key_code;
 use xcr_sdk::co_pilot::{ChangeOutcome, ShieldPolicy, UndoCode};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::cancellable::{CancellableBook, time_left_label, window_label};
+use xcr_wallet::co_pilot::{self, ShieldedOutcome};
+use xcr_wallet::copilot_chain;
 
 use super::snapshot::{mutate_state as mutate, read_state as read};
 use super::worker::{Worker, fee, network_error, now_secs};

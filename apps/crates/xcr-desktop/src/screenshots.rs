@@ -52,11 +52,11 @@ use std::time::Instant;
 use eframe::egui::{self, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use xcr_wallet::community::{
     CommunitySnapshot, GroupPledgeView, HeldPaymentRecord, HeldPaymentView, HeldStatus,
     PledgeOutcome,
 };
-use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 
 use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};
 use crate::exchange::{ExchangeSnapshot, LiquidityPoolView, MarketAssetInfo, OrderbookRow};
@@ -238,7 +238,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
 /// The send review a user sees after pressing "Review payment".
 fn send_review() -> Review {
     // A whole address, 64 hex characters, as the review shows it.
-    let to = format!("{}", "9f3a7c2e".repeat(8));
+    let to = "9f3a7c2e".repeat(8);
     Review::new(
         "You're sending",
         "Send 25.00 XCR",

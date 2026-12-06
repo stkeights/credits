@@ -39,11 +39,11 @@
 
 use std::path::{Path, PathBuf};
 
-use xcr_wallet::{MeterBook, WrittenMeteredCheck};
 use xcr_sdk::hex::hex_encode;
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::{MeterBook, WrittenMeteredCheck};
 
 /// The book's entry kinds. The first two are core's (`xcr_wallet::metered_checks`), so its
 /// `MeterBook` reads what is written here; the third is this app's note that the wallet
@@ -142,8 +142,14 @@ pub fn sign_reading(
     total: Amount,
 ) -> Result<MeterReading, String> {
     let (found, check) = written(book, seed, check_id)?;
-    let reading = MeterReading::sign(chain, &found.meter_secret, &check, total, found.last_reading)
-        .map_err(|e| e.to_string())?;
+    let reading = MeterReading::sign(
+        chain,
+        &found.meter_secret,
+        &check,
+        total,
+        found.last_reading,
+    )
+    .map_err(|e| e.to_string())?;
     if found.last_reading != Some(total) {
         append(book, seed, KIND_READING, total, check_id.to_hex())?;
     }

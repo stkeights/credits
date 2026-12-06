@@ -49,11 +49,11 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use xcr_types::{Address, Hash32};
 use xcr_wallet::offline::{
     OfflineAction, OfflineCtx, RelayOutcome, RelayStatus, is_settled, load_on_chain,
     offline_book_path, read_relay_code, run, submit_relay,
 };
-use xcr_types::{Address, Hash32};
 
 use super::{
     ActiveNetworkMode, SharedUiState, UiSnapshot, UnlockedSeed, UserCommand, mutate_state,

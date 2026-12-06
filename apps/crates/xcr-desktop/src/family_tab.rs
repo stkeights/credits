@@ -46,13 +46,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_wallet::family::{FamilyAction, AccountView};
-use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
-use xcr_wallet::payments::{KeyStatus, PaymentsCtx};
 use xcr_sdk::family_accounts::{FamilyJoinCode, key_fingerprint};
 use xcr_sdk::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, GuardianRecord};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::family::{AccountView, FamilyAction};
+use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
+use xcr_wallet::payments::{KeyStatus, PaymentsCtx};
 
 use crate::backend::{
     ActiveNetworkMode, SharedUiState, UiSnapshot, UserCommand, mutate_state, read_state, set_toast,
@@ -738,7 +738,11 @@ fn my_account(
                     .color(status_color(pal, status)),
             );
         });
-        muted(ui, pal, format!("{} · {}", p.name, account_summary(snap, p)));
+        muted(
+            ui,
+            pal,
+            format!("{} · {}", p.name, account_summary(snap, p)),
+        );
         egui::CollapsingHeader::new("Recent spending")
             .id_salt("family_my_recent")
             .show(ui, |ui| recent_payments(ui, snap, pal, p));
@@ -999,10 +1003,10 @@ mod tests {
 
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use xcr_wallet::family::FamilySpend;
-    use xcr_wallet::guardian::GuardianView;
     use xcr_sdk::family_accounts::ChildKey;
     use xcr_types::Hash32;
+    use xcr_wallet::family::FamilySpend;
+    use xcr_wallet::guardian::GuardianView;
 
     use super::*;
 

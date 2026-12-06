@@ -38,9 +38,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcr_wallet::DeedView;
 use xcr_sdk::payment_receipts::{open_for_wallet, seal_for_wallet};
 use xcr_types::{Address, Hash32};
+use xcr_wallet::DeedView;
 
 use super::{Here, MAX_TEXT_BYTES, Verdict, WarrantyCard, read_card};
 use crate::untrusted;

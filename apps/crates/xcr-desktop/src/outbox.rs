@@ -56,11 +56,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcr_wallet::offline::{RelayStatus, RelayView, read_relay_code};
 use xcr_net_link::NodeRpcRequest;
 use xcr_sdk::payment_receipts::{open_for_wallet, seal_for_wallet};
 use xcr_sdk::{hex_decode_array, hex_encode};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::offline::{RelayStatus, RelayView, read_relay_code};
 
 use crate::untrusted;
 
@@ -384,7 +384,9 @@ pub fn track_own(items: &mut Vec<OutboxItem>, own: &[RelayView], me: &Address) -
     for r in own.iter().rev() {
         let from_core = match &r.status {
             RelayStatus::Waiting => None,
-            RelayStatus::Settled | RelayStatus::Held => Some(ItemState::Accepted { already: false }),
+            RelayStatus::Settled | RelayStatus::Held => {
+                Some(ItemState::Accepted { already: false })
+            }
             RelayStatus::Refused(m) => Some(ItemState::Refused(plain_reason(m))),
             RelayStatus::Cancelled => Some(ItemState::Cancelled),
             RelayStatus::GaveUp => Some(ItemState::GaveUp),

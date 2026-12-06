@@ -57,12 +57,12 @@
 //! throwaway folder), so it shows nothing there that an ordinary new wallet would not.
 
 use eframe::egui;
-use xcr_wallet::cancellable::time_left_label;
-use xcr_wallet::co_pilot::WatchedStatus;
-use xcr_wallet::milestone_pledges::MilestoneOutcome;
 use xcr_sdk::format_utc_minute;
 use xcr_types::{Address, Amount};
 use xcr_ui::{Avatar, Banner, Icon, ListRow, StatusChip, Tone, space};
+use xcr_wallet::cancellable::time_left_label;
+use xcr_wallet::co_pilot::WatchedStatus;
+use xcr_wallet::milestone_pledges::MilestoneOutcome;
 
 use crate::backend::metered::{ChequeState, MeteredCommand};
 use crate::backend::sos::alert_text;

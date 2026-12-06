@@ -39,8 +39,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use xcr_wallet::wallet_safety::{self, SafetyAction};
 use xcr_types::Address;
+use xcr_wallet::wallet_safety::{self, SafetyAction};
 
 use crate::backend::{
     ActiveNetworkMode, SharedUiState, UnlockedSeed, mutate_state, read_state,

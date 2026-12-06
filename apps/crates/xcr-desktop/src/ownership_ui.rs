@@ -39,10 +39,10 @@ use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
+use xcr_types::Address;
 use xcr_wallet::{
     DeedView, EndorsementView, check_deed_fields, check_endorsement_fields, deed_fee,
 };
-use xcr_types::Address;
 
 use crate::backend::ownership::{LookupResult, OwnershipCommand};
 use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};
@@ -900,8 +900,8 @@ mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use xcr_wallet::EndorsementView;
     use xcr_types::{Amount, Hash32};
+    use xcr_wallet::EndorsementView;
 
     fn me() -> Address {
         Address::from_bytes([0x11; 32])

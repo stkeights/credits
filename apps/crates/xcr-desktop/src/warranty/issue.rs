@@ -34,9 +34,9 @@
 
 //! Issuing a warranty card (the shop's form) and checking one against its deed.
 
-use xcr_wallet::DeedView;
 use xcr_sdk::{Recipient, parse_recipient};
 use xcr_types::{Address, Hash32};
+use xcr_wallet::DeedView;
 
 use super::{
     COLLECTION, HANDLE_CHARS, ITEM_BYTES, MAX_YEARS, REFERENCE_CHARS, TERMS_CHARS, WarrantyCard,

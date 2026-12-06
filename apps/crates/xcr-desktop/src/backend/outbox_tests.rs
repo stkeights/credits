@@ -42,9 +42,9 @@ use std::sync::mpsc;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_wallet::offline::{RelayStatus, RelayView, relay_code};
 use xcr_net_link::NodeRpcRequest;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::offline::{RelayStatus, RelayView, relay_code};
 
 use super::outbox::{OutboxCommand, Trigger};
 use super::test_app::{App, PASSWORD, PIN, in_decoy};

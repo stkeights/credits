@@ -53,10 +53,10 @@ use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use xcr_wallet::swaps::{self, HtlcView, map_wire_htlcs};
 use xcr_net_link::NodeRpcResponse;
 use xcr_sdk::{htlc_lock_signing_digest, random_salt16};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::swaps::{self, HtlcView, map_wire_htlcs};
 
 use super::snapshot::ActiveNetworkMode;
 use super::worker::{Worker, fee, network_error, now_secs};
@@ -124,8 +124,8 @@ impl Trigger {
             return Some(LightningCommand::Load);
         }
         let items = st.lightning.items_for(st.account_address, st.active_mode);
-        let due =
-            !lightning::due_back(items, &st.atomic_swaps.htlcs, &st.account_address, now).is_empty();
+        let due = !lightning::due_back(items, &st.atomic_swaps.htlcs, &st.account_address, now)
+            .is_empty();
         let quiet = self.last.is_none_or(|t| t.elapsed() >= MIN_GAP);
         if st.node_online && due && quiet {
             self.last = Some(Instant::now());

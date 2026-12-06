@@ -40,10 +40,10 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_wallet::payments::IssuedKey;
-use xcr_wallet::payments::PaymentsAction;
 use xcr_types::Hash32;
 use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::IssuedKey;
+use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review;

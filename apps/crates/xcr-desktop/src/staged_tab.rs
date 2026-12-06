@@ -44,11 +44,11 @@
 use std::time::Instant;
 
 use eframe::egui;
-use xcr_wallet::community::parse_id;
-use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 use xcr_sdk::history::utc_date_string;
 use xcr_types::{Amount, Hash32};
 use xcr_ui::{Icon, TextField, TextRole, Tone, space};
+use xcr_wallet::community::parse_id;
+use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 
 use crate::backend::milestones::{MilestoneCommand, percent};
 use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};

@@ -41,13 +41,13 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use xcr_sdk::{CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS};
+use xcr_types::{Address, Amount, Hash32};
 use xcr_wallet::cash_links::{
     CashLinkState, CashLinkTerms, cash_link_claim_with_seed, cash_link_create_with_seed,
     cash_link_state, cash_link_take_back_with_seed, read_cash_link,
 };
 use xcr_wallet::community::{CommunityBook, HeldPaymentView, held_payment_status};
-use xcr_sdk::{CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS};
-use xcr_types::{Address, Amount, Hash32};
 
 use super::mutate_state as mutate;
 use super::snapshot::ActiveNetworkMode as Network;

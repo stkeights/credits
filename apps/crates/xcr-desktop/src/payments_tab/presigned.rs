@@ -39,8 +39,8 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
-use xcr_wallet::payments::PaymentsAction;
 use xcr_sdk::parse_decimal_xcr;
+use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::presigned_later::LaterCommand;
 use crate::backend::{UiSnapshot, UserCommand};

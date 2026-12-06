@@ -38,8 +38,8 @@
 //! payment proof, where a lock stands, the rate against the reference price, and the
 //! encrypted list per wallet and network. The commands are tested in `lightning_tab::tests`.
 
-use xcr_wallet::swaps::HtlcView;
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::swaps::HtlcView;
 
 use super::*;
 use crate::backend::ActiveNetworkMode as Network;
@@ -113,7 +113,8 @@ fn bad_invoices_are_refused_with_a_reason() {
         Err(InvoiceError::NoAmount)
     );
     let (_, _, real) =
-        xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, MADE, [3; 32]).unwrap();
+        xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 500, "x", 3_600, MADE, [3; 32])
+            .unwrap();
     assert!(decode_invoice(&real, Network::MainnetLiveOrStandby).is_ok());
     assert_eq!(
         decode_invoice(&real, Network::PracticeTestnet),

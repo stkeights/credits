@@ -42,9 +42,9 @@
 //! form on the left, where the eye starts, and the cards already issued on the right.
 
 use eframe::egui;
-use xcr_wallet::deed_fee;
 use xcr_types::{Address, Hash32};
 use xcr_ui::{Banner, Button, Icon, TextField, TextRole, Tone, space};
+use xcr_wallet::deed_fee;
 
 use crate::backend::warranty::WarrantyCommand;
 use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};

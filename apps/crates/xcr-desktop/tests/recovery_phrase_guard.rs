@@ -90,7 +90,8 @@ fn recovery_words_are_never_put_on_the_clipboard() {
 fn the_word_grid_cannot_be_selected_and_copied() {
     let onboarding =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/screens/onboarding.rs"))
-            .unwrap();
+            .unwrap()
+            .replace("\r\n", "\n");
     let grid = &onboarding[onboarding.find("pub fn word_grid").expect("word_grid")..];
     let grid = &grid[..grid.find("\n}\n").expect("end of word_grid")];
     assert!(grid.contains("interaction.selectable_labels = false"));

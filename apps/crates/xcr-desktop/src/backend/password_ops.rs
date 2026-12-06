@@ -50,11 +50,11 @@
 
 use std::fs;
 
-use xcr_wallet::duress_pin::write_wallet_file;
 use xcr_sdk::{
     PLAIN_WALLET_MAGIC, is_encrypted_wallet_bytes, is_paired_wallet_bytes, open_and_pair,
     open_paired_wallet, reseal_slot, seal_paired_wallet,
 };
+use xcr_wallet::duress_pin::write_wallet_file;
 
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;

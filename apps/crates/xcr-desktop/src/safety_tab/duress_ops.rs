@@ -37,11 +37,11 @@
 
 use std::path::Path;
 
-use xcr_wallet::duress_pin::{remove_duress_pin, set_duress_pin};
 use xcr_sdk::{
     DuressError, MIN_DURESS_PIN_LEN, OpenedWallet, SlotRole, ZeroizingSeed, decode_mnemonic_24,
     open_paired_wallet, reseal_slot,
 };
+use xcr_wallet::duress_pin::{remove_duress_pin, set_duress_pin};
 
 use crate::backend::{mutate_state, set_toast};
 

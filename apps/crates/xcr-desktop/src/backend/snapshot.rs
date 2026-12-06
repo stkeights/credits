@@ -39,10 +39,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use xcr_wallet::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::PublicKey;
 use xcr_types::{Address, Amount, Hash32, VaultState};
+use xcr_wallet::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
 
 use crate::exchange::ExchangeSnapshot;
 use crate::updater::AutoUpdateStatus;

@@ -40,6 +40,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_consensus::NetworkProfile;
+use xcr_sdk::{parse_decimal_xcr, random_salt16};
+use xcr_types::{Amount, Hash32};
 use xcr_wallet::cli_held_payment_claim_with_seed;
 use xcr_wallet::community::{
     CommunityBook, PollChoice, burn_with_seed, check_burn, community_book_path, group_pledge_close,
@@ -47,9 +50,6 @@ use xcr_wallet::community::{
     held_payment_recipient, parse_id, poll_create_with_seed, poll_delegate_with_seed,
     poll_vote_with_seed, polls_allowed, receipt_result, refresh_community,
 };
-use xcr_consensus::NetworkProfile;
-use xcr_sdk::{parse_decimal_xcr, random_salt16};
-use xcr_types::{Amount, Hash32};
 
 use super::{ActiveNetworkMode, CommandCtx, mutate_state, read_state, record_in_book, set_toast};
 

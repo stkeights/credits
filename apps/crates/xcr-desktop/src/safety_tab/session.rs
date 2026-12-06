@@ -37,14 +37,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use xcr_sdk::{
+    ShamirShare, SlotRole, WalletNotebook, ZeroizingSeed, account_keypair, combine_secret_shamir,
+    encode_mnemonic_24, network_seed,
+};
+use xcr_types::Amount;
 use xcr_wallet::duress_pin::DecoyScratch;
 use xcr_wallet::wallet_safety;
 use xcr_wallet::wallet_safety::{SafetyView, notebook_path};
-use xcr_sdk::{
-    ShamirShare, SlotRole, WalletNotebook, ZeroizingSeed, combine_secret_shamir,
-    encode_mnemonic_24, network_seed, account_keypair,
-};
-use xcr_types::Amount;
 
 use crate::backend::{ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, set_toast};
 

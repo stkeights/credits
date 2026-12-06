@@ -43,13 +43,13 @@
 
 use std::path::PathBuf;
 
+use xcr_net_link::NodeRpcResponse;
+use xcr_types::Hash32;
+use xcr_wallet::ownership_panel::journal_file_name;
 use xcr_wallet::{
     DeedView, deed_fee, issue_deed_with_seed, list_deeds_and_endorsements,
     lookup_deed_or_endorsement,
 };
-use xcr_wallet::ownership_panel::journal_file_name;
-use xcr_net_link::NodeRpcResponse;
-use xcr_types::Hash32;
 
 use super::mutate_state as mutate;
 use super::worker::{Worker, network_error, now_secs};

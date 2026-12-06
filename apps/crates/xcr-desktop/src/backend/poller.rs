@@ -39,7 +39,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use xcr_wallet::cli_scan_and_claim_stealth_v2_with_seed;
 use xcr_consensus::{
     GenesisStandbyStatus, MAINNET_BTC_GENESIS_CHECKPOINT, VerifiableGenesisBeacon,
 };
@@ -50,6 +49,7 @@ use xcr_node::{
 };
 use xcr_sdk::ZeroizingSeed;
 use xcr_types::{Address, Amount};
+use xcr_wallet::cli_scan_and_claim_stealth_v2_with_seed;
 
 use super::dex_ops::refresh_exchange_snapshot;
 use super::display::{now_unix_ms, now_unix_secs, seconds_to_official_mainnet};

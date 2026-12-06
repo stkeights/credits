@@ -43,11 +43,11 @@
 
 use std::path::PathBuf;
 
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_sdk::sign_parallel_lane_pay;
 use xcr_wallet::co_pilot::{self, GuardedSend, ShieldTo, send_with_shield};
 use xcr_wallet::community::receipt_result;
 use xcr_wallet::{SafeSendError, SafeSendOutcome, cli_resolve_account_address};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_sdk::sign_parallel_lane_pay;
 
 use super::mutate_state as mutate;
 use super::worker::{Worker, fee, network_error, now_secs};
@@ -255,12 +255,12 @@ impl Worker<'_> {
             plan.amount,
             fee(),
         ) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.fail(e);
-                    return false;
-                }
-            };
+            Ok(x) => x,
+            Err(e) => {
+                self.fail(e);
+                return false;
+            }
+        };
         let res = rpc_call(
             ep,
             &NodeRpcRequest::ParallelLanePay {

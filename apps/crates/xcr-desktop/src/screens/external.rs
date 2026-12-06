@@ -150,7 +150,8 @@ impl ExternalUi {
         self.message = None;
         if !request.offered_at_launch() {
             self.message = Some(
-                "This wallet offers Bitcoin and Litecoin. Other coins are not available yet.".to_owned(),
+                "This wallet offers Bitcoin and Litecoin. Other coins are not available yet."
+                    .to_owned(),
             );
             return;
         }

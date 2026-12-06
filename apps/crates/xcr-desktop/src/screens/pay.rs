@@ -468,7 +468,7 @@ pub fn full_address(snap: &crate::backend::UiSnapshot) -> String {
     if snap.full_address_hex.is_empty() {
         snap.short_address.clone()
     } else {
-        format!("{}", snap.full_address_hex)
+        snap.full_address_hex.clone()
     }
 }
 

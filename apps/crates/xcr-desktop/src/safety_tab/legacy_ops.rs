@@ -37,13 +37,13 @@
 
 use std::fmt::Display;
 
+use xcr_net_link::NodeRpcResponse;
+use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::legacy_cli::{
     build_legacy_policy_from_specs, cancel_legacy_claim_with_seed, export_executor_card,
     heartbeat_ping_with_seed, scan_and_optionally_claim_finalized_legacies_with_seed,
     set_legacy_policy_with_seed,
 };
-use xcr_net_link::NodeRpcResponse;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 use crate::backend::{
     ActiveNetworkMode, UiSnapshot, mutate_state, probe_device_wots_guardian, read_state,

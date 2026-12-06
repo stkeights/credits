@@ -40,10 +40,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use xcr_wallet::silent_sos::SOS_SETUP_REFUSED;
 use xcr_consensus::NetworkProfile;
 use xcr_sdk::encode_mnemonic_24;
 use xcr_types::Amount;
+use xcr_wallet::silent_sos::SOS_SETUP_REFUSED;
 
 use super::super::shield::ShieldCommand;
 use super::super::test_app::{App, PASSWORD, PIN, in_decoy};

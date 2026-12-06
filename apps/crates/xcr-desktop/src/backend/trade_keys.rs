@@ -44,14 +44,14 @@
 
 use std::path::{Path, PathBuf};
 
-use xcr_wallet::community::receipt_result;
-use xcr_wallet::swaps::decode_pubkey_hex66;
 use xcr_crypto::PublicKey;
 use xcr_net_link::{NodeRpcRequest, rpc_call};
 use xcr_sdk::hex::{hex_decode, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{KEY_ROLE_REVOKE, TradeKeyBand, sign_restricted_key_bind, sign_trade_key_bind};
 use xcr_types::{Address, Amount};
+use xcr_wallet::community::receipt_result;
+use xcr_wallet::swaps::decode_pubkey_hex66;
 
 use super::mutate_state as mutate;
 use super::snapshot::ActiveNetworkMode as Network;
@@ -469,7 +469,7 @@ mod tests {
         // So is the wallet's own key.
         let own = xcr_sdk::account_keypair(&seed).public_key();
         assert!(matches!(
-            bind_request(&seed, &own, &band, salt),
+            bind_request(&chain, &seed, &own, &band, salt),
             Err(KeyFailed::Said(_))
         ));
 
@@ -479,7 +479,7 @@ mod tests {
             proxy_pubkey,
             owner,
             ..
-        }) = revoke_request(&seed, &bot, salt)
+        }) = revoke_request(&chain, &seed, &bot, salt)
         else {
             panic!("a revoke");
         };

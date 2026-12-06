@@ -39,10 +39,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::{fs, thread};
 
-use xcr_wallet::cli_move_to_new_wallet_with_seeds;
 use xcr_crypto::PublicKey;
 use xcr_sdk::{PLAIN_WALLET_MAGIC, ZeroizingSeed, encode_mnemonic_24, open_wallet_bytes};
 use xcr_types::{Address, Amount, Hash32};
+use xcr_wallet::cli_move_to_new_wallet_with_seeds;
 
 use super::UnlockedSeed;
 use super::command::UserCommand;
