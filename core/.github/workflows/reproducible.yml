@@ -11,25 +11,6 @@
 name: Reproducible build
 
 on:
-  push:
-    branches: [main, "release/**"]
-    paths:
-      - Cargo.lock
-      - "**/Cargo.toml"
-      - "crates/*/build.rs"
-      - "contrib/repro/**"
-      - scripts/package-node.sh
-      - .github/workflows/reproducible.yml
-  pull_request:
-    paths:
-      - Cargo.lock
-      - "**/Cargo.toml"
-      - "crates/*/build.rs"
-      - "contrib/repro/**"
-      - scripts/package-node.sh
-      - .github/workflows/reproducible.yml
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:

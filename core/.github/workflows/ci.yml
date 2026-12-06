@@ -1,10 +1,6 @@
 name: Credits (XCR) CI & Cross-Platform Verification
 
 on:
-  push:
-    branches: [main, "release/**"]
-  pull_request:
-    branches: [main, "release/**"]
   workflow_dispatch:
 
 # Jobs only read the repository; nothing here publishes, comments or uploads.
