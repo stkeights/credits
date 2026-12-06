@@ -74,13 +74,13 @@ Two names avoid existing items: `verify_pocket_sig` → `verify_address_sig` and
 | Old repository | Canonical repository | Scope and structural changes |
 | :--- | :--- | :--- |
 | `xcr-immutable` | **`xcr-protocol`** (`https://github.com/xcr-org/xcr-protocol`) | 14 pure deterministic protocol, consensus, cryptography, proof, state and wire crates; zero external dependencies and zero network sockets (`unsafe` forbidden in 13 of 14, isolated solely to `xcr-csprng`). |
-| `xcr-core` | **`xcr-core`** | 18 zero-dependency core runtime, storage, P2P mesh, node, self-updater, wallet, CLI and verification crates (`unsafe` forbidden in 15 of 18). |
+| `xcr-core` | **`xcr-core`** | 17 zero-dependency core runtime, storage, P2P mesh, node library, self-updater, wallet, CLI and verification crates (`unsafe` forbidden in 14 of 17). |
 | `xcr-gateway` *(monolith)* | **`xcr-gateway`** | 5 headless HTTP/POS/HTTP-402/MCP/relay workspace crates (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`). |
 | *(extracted from `xcr-gateway`)* | **`xcr-web-wallet`** | Loopback-only browser wallet UI and standalone sandbox. |
 | *(extracted from `xcr-gateway`)* | **`xcr-explorer`** | Keyless read-only public network status and validator snapshotter. |
 | *(extracted from `xcr-gateway`)* | **`xcr-evm-swaps`** | Immutable Solidity EVM atomic-swap contract (`CreditAtomicSwap.sol`) and Hardhat test suite. |
 | `xcr-ui` (+ retired `xcr-chain-review`) | **`xcr-client-shared`** | Shared `egui` design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and unified feature-gated `xcr-multichain` (`xcr-chain-review` retired). |
-| `xcr-tui`, `xcr-tui-linux`, `xcr-tui-windows` | **`xcr-tui`** | Unified cross-platform terminal workspace (`xcr-tui`, `xcr-tui-node`, `xcr-tui-wallet`, `packaging/{linux,windows}/`; separate OS repos retired). |
+| `xcr-tui`, `xcr-tui-linux`, `xcr-tui-windows`, `xcr-headless-node` | **`xcr-console`** (`https://github.com/xcr-org/xcr-console`) | Unified zero-third-party-dependency 60-FPS terminal workspace (`xcr-console`, `xcr-console-sys`, `xcr-console-render`, `xcr-console-node`, `xcr-console-wallet`, `xcr-console-ui`) and `install.sh` / `install.ps1` installers; replaces the retired `xcr-tui*` repositories and `xcr-headless-node` binary crate. |
 | `xcr-keys` | **`xcr-operator-keys`** | Air-gapped custodian key-ceremony utility (`crates/xcr-operator-keys`). |
 | `xcr-desktop`, `xcr-ios`, `xcr-android` | **`xcr-desktop`**, **`xcr-ios`**, **`xcr-android`** | Windowed desktop and native mobile platform applications. |
 | `xcr-websites` | **`xcr-web`** | Public websites (`xcr-credits.{com,org,dev,net}`), brand assets and source-generated developer reference (`scripts/dev-site.rs`). |
@@ -107,7 +107,7 @@ Two names avoid existing items: `verify_pocket_sig` → `verify_address_sig` and
 
 ---
 
-## Core crate and source-file architecture (`xcr-core`, 18 crates)
+## Core crate and source-file architecture (`xcr-core`, 17 crates)
 
 | Old crate | Canonical crate | Canonical source modules & role |
 | :--- | :--- | :--- |
@@ -118,7 +118,7 @@ Two names avoid existing items: `verify_pocket_sig` → `verify_address_sig` and
 | `xcr-release` | **`xcr-release`** | Threshold release manifests, succession chains and `xcr-release-verify` |
 | `xcr-secrets` | **`xcr-secrets`** | Master seed, per-network seed, key-file headers and owner-only `admin.cookie` (`owner_only::windows_acl`) |
 | `xcr-gpu-sys` | **`xcr-gpu-sys`** | Isolated out-of-process OpenCL worker bridge on Linux |
-| `xcr-node` *(lib + bin)* | **`xcr-node`** *(pure library)* + **`xcr-headless-node`** *(thin binary)* | `xcr-node`: `fast_path_coordinator.rs`, `vote_batch_signer.rs`, `share_gossip.rs`, `fast_path_gossip.rs`, `dandelion_relay.rs`, `snapshot_server.rs`, `state_sync_client.rs`, `supply_line_tests.rs`; `xcr-headless-node`: CLI entrypoint |
+| `xcr-node` *(lib + bin)* | **`xcr-node`** *(pure library)* | `xcr-node`: `fast_path_coordinator.rs`, `vote_batch_signer.rs`, `share_gossip.rs`, `fast_path_gossip.rs`, `dandelion_relay.rs`, `snapshot_server.rs`, `state_sync_client.rs`, `supply_line_tests.rs`; server & TUI binary consolidated into `xcr-org/xcr-console` (`xcr-console`) |
 | `xcr-node-ledger` | **`xcr-ledger-executor`** | Node seal-time contract, pool, vault, handle and inheritance execution |
 | `xcr-node-update-daemon` | **`xcr-self-update`** | P2P Merkle-swarm release staging, shadow replay, rollout waves and rollback |
 | `xcr-sdk` | **`xcr-sdk`** | `reed_solomon_backup.rs`, `keystore_v6.rs`, `keystore_legacy.rs`, `duress_policy.rs`, `recipient_shield.rs`, `presigned_transfers.rs`, `subscription_schedules.rs`, `merchant_checkout.rs`, `http_client.rs`, `multipart_qr.rs` |

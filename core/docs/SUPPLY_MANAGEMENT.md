@@ -17,7 +17,7 @@ The guard that came before was a fixed floor: no burning while supply was below 
 ## 2. The rule
 
 A seal settles the fees `U` of its epoch. Every node that applies it agrees on three values:
-- `S`, the live supply the seal finds before its own operations run: circulating supply (everything issued less everything burned, with the pool and the unsettled fees included) minus unreplenished archived dormant balances (`SupplyBeforeSeal` in `xcr-net-operator` and `unreplenished_archived_bits`, [SELF_REGULATION.md](SELF_REGULATION.md) §3.1 `SR-07`);
+- `S`, the live supply the seal finds before its own operations run: circulating supply (everything issued less everything burned, with the pool and the unsettled fees included) minus unreplenished archived dormant balances (`SupplyBeforeSeal` in `xcr-epoch-kernel` and `unreplenished_archived_bits`, [SELF_REGULATION.md](SELF_REGULATION.md) §3.1 `SR-07`);
 - `M`, the seal's own issuance;
 - `A`, the fee year, which the ledger keeps.
 
@@ -29,7 +29,7 @@ The rule uses only these values.
 
    Under steady fees `f` an epoch, `A` settles at `f · Y`, the fees the network pays in a year. The line is `L = A` as the seal finds it, before its own update. A new network starts with `A = 0`.
 
-2. **The burn tapers as supply nears the line** (`FeeSplit::compute_with_supply_line`, `crates/money/xcr-types/src/fees.rs` in `xcr-immutable`). The seal splits `U` by `FeeSplit::compute`: workers `U_w`, the pool `U_p`, and the burn share `B = U − U_w − U_p`. Workers always keep `U_w` (70%) and the pool always keeps `U_p` (15%). Of the burn share `B`:
+2. **The burn tapers as supply nears the line** (`FeeSplit::compute_with_supply_line`, `crates/primitives/xcr-primitives/src/fees.rs` in `xcr-protocol`). The seal splits `U` by `FeeSplit::compute`: workers `U_w`, the pool `U_p`, and the burn share `B = U − U_w − U_p`. Workers always keep `U_w` (70%) and the pool always keeps `U_p` (15%). Of the burn share `B`:
    - the part that offsets this epoch's issuance, `O = min(B, M)`, **always burns** when `unreplenished_archived_bits == 0` (including every spam scenario), and is relieved up to `min(O, unreplenished_archived_bits, floor(O · (L − S) / L))` into the Security Endurance Pool when `S < L` and archived dormant coins await replenishment ([SELF_REGULATION.md](SELF_REGULATION.md) §3.1);
    - above the line (`S > L`), the part beyond `O` burns in proportion to how far live supply stands above the line:
 
@@ -42,7 +42,7 @@ The rule uses only these values.
 
 4. **Agreed at the seal.** The seal of epoch `E` commits to the fee year after it, `A'`. Its body digest appends `A'` as 16 little-endian bytes (`XCR.MESH.SEAL_BODY.V2`), so the seal's id and certificate commit to it. Every validator derives `A'` again from the `A` the seal before left and the fees this seal settles, and votes only for a seal that names the same value. A node applying the seal records `A'` in its ledger (`SetTrailingFeeEms`, WAL tag 58). A node that syncs a snapshot receives `A` with the contract state and checks it against the body of the seal the snapshot follows.
 
-5. **Where fees burn.** As with the floor before it, on a network with the line, fees burn at the seal, never when they are charged. Every handler and sealed operation charges a fee whole (`charge_split`, `crates/xcr-request-handlers/src/lib.rs`), and the seal splits the epoch's fees with the line. So supply changes only at seals, and every node that has applied the same seals compares the same `S` with the same `L`.
+5. **Where fees burn.** As with the floor before it, on a network with the line, fees burn at the seal, never when they are charged. Every handler and sealed operation charges a fee whole (`charge_split`, `crates/contracts/xcr-state-transition/src/lib.rs`), and the seal splits the epoch's fees with the line. So supply changes only at seals, and every node that has applied the same seals compares the same `S` with the same `L`.
 
 6. **Where it applies.** Mainnet from Epoch 0. The practice network from epoch 1,000,000 (`PRACTICE_RULES_V2_EPOCH`, its rule version 2); every practice node must run a release that knows it before then. The local development network burns the full 15% when fees are charged, as the whitepaper states. The rule table holds a flag for it (`supply_line: bool`) with no value to tune.
 

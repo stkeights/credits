@@ -102,7 +102,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 - status: 🟢 active
 - launch: 🔶 required
 - proof: 🟦 wiring
-- doc: docs/ZK_COMPLIANCE.md | "**Zero-knowledge proof** (`xcr_stark::CleanOriginProof`)" | "active"
+- doc: docs/ZK_COMPLIANCE.md | "**Zero-knowledge proof** (`xcr_stark_circuits::CleanOriginProof`)" | "active"
 - test: crates/xcr-ledger-executor/src/pq_pool_innocence_attack_tests.rs::a_proof_about_clean_note_a_cannot_vouch_for_a_spend_of_note_b
 - test: crates/xcr-ledger-executor/src/pq_pool_innocence_attack_tests.rs::a_proof_of_innocence_cannot_be_replayed_or_reused
 - test: crates/xcr-wallet/src/pq_wallet.rs::the_wallet_attaches_the_clean_origin_proof_and_the_recipient_verifies_it
@@ -130,7 +130,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 - test: crates/xcr-consensus/src/rules.rs::shielded_pool_deposits_are_closed_on_mainnet_until_a_later_entry_opens_them
 - test: crates/xcr-cli/src/commands/shielded_pool.rs::pool_shield_says_deposits_open_after_the_audit_on_mainnet
 - test: crates/xcr-ledger-executor/src/pq_pool_turnstile_attack_tests.rs::a_deposit_before_the_pool_opens_is_refused_but_spends_and_withdrawals_are_not
-- note: Governed by `ProtocolRules::shielded_pool_deposits` (`false` in Mainnet genesis rules; `true` on testnet and local devnets). Enforced across every node inside `xcr_request_handlers::pq_pool::transact_decoded` (covering both epoch-sealed contract execution and the fast path, which independently rejects deposits via `crates/xcr-node/src/mesh_node/pool_spend_attack_tests.rs::a_deposit_cannot_enter_the_pool_through_the_fast_path`), while `xcr-cli pool-shield` aborts pre-proof on Mainnet. Spends, withdrawals, and day-one stealth addresses are never gated. Activation uses a signalled deployment (UPGRADES.md §§3, 9) persisted in ledger state across restarts and snapshot syncs.
+- note: Governed by `ProtocolRules::shielded_pool_deposits` (`false` in Mainnet genesis rules; `true` on testnet and local devnets). Enforced across every node inside `xcr_state_transition::pq_pool::transact_decoded` (covering both epoch-sealed contract execution and the fast path, which independently rejects deposits via `crates/xcr-node/src/mesh_node/pool_spend_attack_tests.rs::a_deposit_cannot_enter_the_pool_through_the_fast_path`), while `xcr-cli pool-shield` aborts pre-proof on Mainnet. Spends, withdrawals, and day-one stealth addresses are never gated. Activation uses a signalled deployment (UPGRADES.md §§3, 9) persisted in ledger state across restarts and snapshot syncs.
 
 ## CLAIM-PRIV-05: The shielded-pool turnstile invariant holds on every node: aggregate pool balance is tracked in the state root, uncovered withdrawals are rejected regardless of proof validity, and value is conserved to the bit across restarts
 
@@ -140,7 +140,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 - doc: docs/ZK_COMPLIANCE.md | "**Turnstile.** The pool's public balance limits every withdrawal"
 - test: crates/xcr-ledger-executor/src/pq_pool_turnstile_attack_tests.rs::a_withdrawal_the_pool_cannot_cover_is_refused_by_every_node
 - test: crates/xcr-ledger-executor/src/pq_pool_turnstile_attack_tests.rs::pool_operations_conserve_money_and_the_pool_total_survives_restart
-- note: State validation (`xcr-state/src/pq_pool_check.rs`, error E18) rejects value-inflating pool records on both live append and WAL replay (`crates/xcr-storage/src/tests.rs::shielded_pool_records_that_create_money_are_refused_on_append_and_replay`). Catching-up nodes accept pool totals exclusively inside certified state roots.
+- note: State validation (`crates/ledger/xcr-state/src/pq_pool_check.rs`, error E18) rejects value-inflating pool records on both live append and WAL replay (`crates/xcr-wal-store/src/tests.rs::shielded_pool_records_that_create_money_are_refused_on_append_and_replay`). Catching-up nodes accept pool totals exclusively inside certified state roots.
 
 ## CLAIM-PRIV-10: Shielded-pool spends reach finality in one round trip once the committee certifies their nullifiers, and the subsequent epoch seal applies every certified spend even if omitted by the seal proposer
 
@@ -184,7 +184,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 
 # Network
 
-Verified across multi-process local networks of live `xcr-headless-node` instances (`crates/xcr-testnet`, [TESTING.md](TESTING.md) §3).
+Verified across multi-process local networks of live node instances (`crates/xcr-testnet`, [TESTING.md](TESTING.md) §3).
 
 ## CLAIM-NET-01: Valid fast-path payments reach unanimous finality across all peers, while underfunded transfers are rejected network-wide
 
@@ -246,11 +246,11 @@ Verified across multi-process local networks of live `xcr-headless-node` instanc
 - proof: 🟩 network
 - doc: docs/SECURITY.md | "twenty nodes on one machine stop sealing after a few epochs" | "known weakness"
 - test: crates/xcr-testnet/tests/network.rs::open_weakness_twenty_nodes_keep_sealing
-- note: Identified during December 2026 localnet stress testing: 20 co-located debug-mode `xcr-headless-node` processes (3 founders + 17 joiners) on a 4-core host stall after ~10 epochs. Nodes validate proposals and possess complete committee key bundles, yet fail to accumulate quorum votes before round expiry—under investigation to isolate CPU scheduling saturation (post-quantum vote verification under debug builds) from potential gossip fan-out bottlenecks.
+- note: Identified during December 2026 localnet stress testing: 20 co-located debug-mode node processes (3 founders + 17 joiners) on a 4-core host stall after ~10 epochs. Nodes validate proposals and possess complete committee key bundles, yet fail to accumulate quorum votes before round expiry—under investigation to isolate CPU scheduling saturation (post-quantum vote verification under debug builds) from potential gossip fan-out bottlenecks.
 
 # Attacks
 
-Adversarial exploit regressions executed against live `xcr-headless-node` processes ([TESTING.md](TESTING.md) §4), covering all findings from the December 2026 security review and localnet harness testing.
+Adversarial exploit regressions executed against live node processes ([TESTING.md](TESTING.md) §4), covering all findings from the December 2026 security review and localnet harness testing.
 
 ## CLAIM-ATK-01: Catch-up synchronisation rejects uncertified state snapshots outright, preventing malicious peers from injecting forged ledgers
 
@@ -408,7 +408,7 @@ Adversarial exploit regressions executed against live `xcr-headless-node` proces
 - test: crates/xcr-wallet/tests/frozen_seed_derivation.rs::mainnet_keys_and_addresses_are_frozen
 - test: crates/xcr-wallet/tests/frozen_seed_derivation.rs::practice_network_keys_and_addresses_are_frozen
 - test: crates/xcr-wallet/tests/frozen_seed_derivation.rs::derivation_domain_strings_are_frozen
-- note: Any future key scheme must introduce a distinct versioned domain-separation string rather than mutating existing paths. Companion multi-chain derivation vectors across seven external networks are similarly frozen in `xcr-ui` (`crates/xcr-multichain/tests/frozen_seed_derivation.rs`).
+- note: Any future key scheme must introduce a distinct versioned domain-separation string rather than mutating existing paths. Companion multi-chain derivation vectors across seven external networks are similarly frozen in `xcr-client-shared` (`crates/xcr-multichain/tests/frozen_seed_derivation.rs`).
 
 ## CLAIM-REL-08: Release binaries build reproducibly byte-for-byte, and release signing scripts refuse to sign unless ≥3 listed independent builders attest matching hashes (normalising Windows Authenticode headers)
 
@@ -443,7 +443,7 @@ Adversarial exploit regressions executed against live `xcr-headless-node` proces
 - doc: docs/UPGRADES.md | "### 2. Shadow run before switching"
 - test: crates/xcr-self-update/src/shadow.rs::a_shadow_passes_on_agreeing_seals_and_is_rejected_on_one_difference
 - test: crates/xcr-cli/tests/p2p_self_update_swarm.rs::p2p_merkle_swarm_distributes_multi_chunk_release_and_executes_live_binary_swap_with_zero_cdn
-- note: Specified in UPGRADES.md §12. The candidate binary tails the live write-ahead log read-only via `xcr_storage::WalFollower` and verifies state checkpoints ahead of each epoch seal before the P2P swarm updater commits the binary swap.
+- note: Specified in UPGRADES.md §12. The candidate binary tails the live write-ahead log read-only via `xcr_wal_store::WalFollower` and verifies state checkpoints ahead of each epoch seal before the P2P swarm updater commits the binary swap.
 
 ## CLAIM-UPG-03: Coin holders exercise private veto consent via zero-knowledge proofs over pre-snapshot unspent balances—able to block contentious rule changes without the power to initiate upgrades
 
@@ -566,7 +566,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 - launch: 🔶 required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **7** | Networking |" | "library only"
-- note: `TransportLocator` and `LocalityBridgeCommit` exist at the library layer; hardware/OS link drivers for LoRa, BLE, and DTN bundle protocols are not yet wired into `xcr-headless-node`.
+- note: `TransportLocator` and `LocalityBridgeCommit` exist at the library layer; hardware/OS link drivers for LoRa, BLE, and DTN bundle protocols are not yet wired into `xcr-node` / `xcr-console`.
 
 ## CLAIM-SAFE-08: Custodial proof-of-reserves attestations use curve-free, post-quantum STARKs binding individual customer balances to total liabilities
 
@@ -574,7 +574,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 - launch: 🔶 required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **8** | Proof of reserves |"
-- note: Upgraded in `xcr-immutable` (`crates/proofs/xcr-stark/src/pq_reserves.rs`) to a domain-separated `RPO-256` Merkle-sum tree (`PqCustomerTree`, `merge_customer_sum_nodes`) and two-cycle deterministic `PqSolvencyAir` that algebraically binds `customer_tree_root` and `liability_commitment` to `left_sum + right_sum` with 3×60-bit boolean range proofs. Remains `planned` until `xcr-sdk::reserves` / `xcr-cli` switch the user-facing `xcrreserves1_` report format over to `PqSolvencyProof`.
+- note: Upgraded in `xcr-protocol` (`crates/proofs/xcr-stark-circuits/src/pq_reserves.rs`) to a domain-separated `RPO-256` Merkle-sum tree (`PqCustomerTree`, `merge_customer_sum_nodes`) and two-cycle deterministic `PqSolvencyAir` that algebraically binds `customer_tree_root` and `liability_commitment` to `left_sum + right_sum` with 3×60-bit boolean range proofs. Remains `planned` until `xcr-sdk::reserves` / `xcr-cli` switch the user-facing `xcrreserves1_` report format over to `PqSolvencyProof`.
 
 ## CLAIM-SAFE-09a: Nodes prune spent stealth announcements and encrypted memos automatically on startup
 
@@ -743,7 +743,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 - launch: 🔹 not required
 - proof: ⬜ unit
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **24** | Work-rate spike |"
-- note: The nine-pillar basket and the reserve vault are withdrawn. The rate is a measure in the lifecycle library (`crates/xcr-consensus/src/work_credit.rs::a_work_spike_moves_the_rate_by_at_most_one_percent`). The node ledger does not store it yet. People do not lend credits to each other.
+- note: The nine-pillar basket and the reserve vault are withdrawn. The rate is a measure in the lifecycle library (`crates/consensus/xcr-consensus/src/work_credit.rs::a_work_spike_moves_the_rate_by_at_most_one_percent`). The node ledger does not store it yet. People do not lend credits to each other.
 
 ## CLAIM-SAFE-25: Stale Account daily spending limits never trap funds—owners can always sweep full balances into their own Safety Vault
 

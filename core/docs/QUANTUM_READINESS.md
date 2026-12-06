@@ -2,7 +2,7 @@
 
 # Quantum readiness
 
-**Status:** items 1–16 are done in code (`xcr-crypto`, `xcr-zk`, `xcr-stark` and `xcr-contracts` live in `xcr-immutable`; `xcr-release`, `xcr-node`, `xcr-node-ledger`, `xcr-node-update-daemon`, `xcr-sdk` and `xcr-wallet` live in `xcr-core`). Desktop and node update manifests (`DesktopUpdateManifest` V3, `NodeReleaseManifest`) require a hybrid Schnorr + ML-DSA-65 signature (or `k`-of-`n` `HybridMultisig` policy) alongside the pinned classical key; the 3-of-5 release authority is not yet pinned (item 15). The quantum-safe pool (item 14) and the `clean_origin` STARK proofs are live in the code and pass cheating-prover tests; on Mainnet the pool takes deposits only after an external audit (`shielded_pool_deposits`); `xcr-stark` has not had an external audit. · **Last updated:** 6 December 2026 · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
+**Status:** items 1–16 are done in code (`xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-stark-circuits` and `xcr-contracts` live in `xcr-protocol`; `xcr-release`, `xcr-node`, `xcr-ledger-executor`, `xcr-self-update`, `xcr-sdk` and `xcr-wallet` live in `xcr-core`). Desktop and node update manifests (`DesktopUpdateManifest` V3, `NodeReleaseManifest`) require a hybrid Schnorr + ML-DSA-65 signature (or `k`-of-`n` `HybridMultisig` policy) alongside the pinned classical key; the 3-of-5 release authority is not yet pinned (item 15). The quantum-safe pool (item 14) and the `association_set_air` STARK proofs (`CleanOriginProof`) are live in the code and pass cheating-prover tests; on Mainnet the pool takes deposits only after an external audit (`shielded_pool_deposits`); `xcr-stark` and `xcr-stark-circuits` have not had an external audit. · **Last updated:** 6 December 2026 · **Mainnet launch:** 1 January 2027, 00:00 UTC, or earlier if the network is ready
 
 This document records how quantum computing affects Credits (`XCR`), what we found when we
 checked the claims against the code, and the decisions we made, including *why* each one was
@@ -43,19 +43,19 @@ which transaction.
 | Component | Location | Primitive | Quantum status |
 |---|---|---|---|
 | Account signatures | `xcr-crypto/src/hybrid.rs` | Hybrid Schnorr + ML-DSA-65 (`HybridSchnorr25519MlDsa65`, enforcing `EdwardsPoint::is_prime_order()` on key bundles); mainnet accepts only hybrid and hybrid-multisig accounts | Quantum-resistant (item 6). The classical `AccountSchnorr25519` and `Ed25519` schemes remain for legacy testnet keys only |
-| Vault guardian keys (`WotsPlusMerkle`) | `xcr-crypto`, `xcr-contracts`, `xcr-sdk`, `xcr-node` (`xcr-node-ledger`) | WOTS+ / Merkle (hash-based), 1,024 signatures per key; registered on the network by the hybrid account key; stateless hybrid guardian keys also supported (`CLAIM-SAFE-20`) | Quantum-resistant. Key reuse **fixed** (§3.1); fresh keys for restored wallets (item 12) |
-| P2P transport handshake | `xcr-crypto/src/aead.rs` | 4x X25519 plus ML-KEM-768; both peers prove a hybrid (Schnorr + ML-DSA-65) identity over the whole transcript (handshake version 2, §6.4) | Quantum-resistant (item 8) |
-| Session encryption | `xcr-crypto/src/chacha20poly1305.rs` | ChaCha20-Poly1305 (RFC 8439) with 256-bit keys | Safe (Grover only: 128-bit post-quantum security) |
+| Vault guardian keys (`WotsPlusMerkle`) | `xcr-crypto`, `xcr-contracts`, `xcr-sdk`, `xcr-node` (`xcr-ledger-executor`) | WOTS+ / Merkle (hash-based), 1,024 signatures per key; registered on the network by the hybrid account key; stateless hybrid guardian keys also supported (`CLAIM-SAFE-20`) | Quantum-resistant. Key reuse **fixed** (§3.1); fresh keys for restored wallets (item 12) |
+| P2P transport handshake | `xcr-crypto/src/hybrid_handshake.rs` | 4x X25519 plus ML-KEM-768; both peers prove a hybrid (Schnorr + ML-DSA-65) identity over the whole transcript (handshake version 2, §6.4) | Quantum-resistant (item 8) |
+| Session encryption | `xcr-crypto/src/chacha20poly1305.rs`, `xcr-crypto/src/session_cipher.rs` | ChaCha20-Poly1305 (RFC 8439) with 256-bit keys | Safe (Grover only: 128-bit post-quantum security) |
 | Stealth addresses | `xcr-crypto` | X25519 plus ML-KEM-768, hybrid claim signature (`address/private:`) | Quantum-resistant (item 9). Outputs become linkable once claimed |
 | Threshold custody | `xcr-crypto/src/multisig.rs`, `xcr-sdk/src/multisig.rs` | k-of-n multisig of hybrid signatures (FROST removed) | Quantum-resistant (item 10, §6.6) |
 | Backup shares | `xcr-sdk/src/shamir.rs` | GF(256) Shamir | Safe (secure against unlimited computing power) |
-| Confidential amounts | `xcr-zk` | Pedersen + Bulletproofs | Hiding is safe; **binding and soundness are not** (see §4) |
-| Shielded pool & clean-origin proofs | `xcr-stark` (`pool`, `pool_air`, `pool_tx`, `clean_origin`), `xcr-request-handlers/src/pq_pool.rs` | Zero-knowledge STARK over Goldilocks, RPO and SHA-256 commitments, ML-KEM-768 notes, and `clean_origin` non-flagged lineage STARKs | Quantum-resistant by design (item 14). **Not yet externally audited** |
+| Confidential amounts | `xcr-bulletproofs` | Pedersen + Bulletproofs | Hiding is safe; **binding and soundness are not** (see §4) |
+| Shielded pool & clean-origin proofs | `xcr-stark` and `xcr-stark-circuits` (`pool`, `pool_air`, `pool_tx`, `association_set_air`, `association_set_proof`), `xcr-state-transition/src/pq_pool.rs` | Zero-knowledge STARK over Goldilocks, RPO and SHA-256 commitments, ML-KEM-768 notes, and association-set (`CleanOriginProof`) non-flagged lineage STARKs | Quantum-resistant by design (item 14). **Not yet externally audited** |
 | Hashing, Merkle trees, addresses | everywhere | SHA-256 | Safe |
 | SHA-3 / SHAKE (building block for ML-DSA and ML-KEM) | `xcr-crypto/src/keccak.rs` | FIPS 202 Keccak-f[1600] | Safe (Grover only). Passes every NIST CAVP vector (§9, item 4) |
 | ML-DSA-65 signatures (for hybrid accounts) | `xcr-crypto/src/ml_dsa.rs` | FIPS 204 module lattices | Quantum-safe. Passes every applicable NIST ACVP vector (§9, item 5). Used by every hybrid account, validator vote and multisig member |
 | ML-KEM-768 key exchange | `xcr-crypto/src/ml_kem.rs` | FIPS 203 module lattices | Quantum-safe. Passes every NIST ACVP vector (item 8). Used by the transport, stealth addresses, pool notes and Heartbeat Legacy Split personal notes |
-| Desktop & P2P node release signing (`XCR_UPDATE_V1` V3 & `XCR_NODE_RELEASE_V1`) | `xcr-release`, `xcr-node-update-daemon`, `xcr-node/src/self_update/`, `xcr-desktop/src/updater.rs` | V3 Hybrid Schnorr + ML-DSA-65 (and `k`-of-`n` `HybridMultisig`) alongside Curve25519 Schnorr + `32 KiB` chunk Merkle trees | Implemented across `xcr-release`, `xcr-node` (`xcr-headless-node`) and `xcr-desktop` (item 15); the 3-of-5 release authority (`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`) is not yet pinned |
+| Desktop & P2P node release signing (`XCR_UPDATE_V1` V3 & `XCR_NODE_RELEASE_V1`) | `xcr-release`, `xcr-self-update`, `xcr-node/src/self_update/`, `crates/xcr-desktop/src/updater.rs` | V3 Hybrid Schnorr + ML-DSA-65 (and `k`-of-`n` `HybridMultisig`) alongside Curve25519 Schnorr + `32 KiB` chunk Merkle trees | Implemented across `xcr-release`, `xcr-node` (`xcr-console`) and `xcr-desktop` (item 15); the 3-of-5 release authority (`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`) is not yet pinned |
 
 ---
 
@@ -139,11 +139,11 @@ cryptographic randomness.** Secrets are derived from the current time instead, f
 
 | Where | What | Derived from |
 |---|---|---|
-| `xcr-desktop/src/backend.rs` (new wallet) | **Wallet master seed** | `SHA-256(time in nanoseconds ‖ process ID)` |
+| `crates/xcr-desktop/src/backend.rs` (new wallet) | **Wallet master seed** | `SHA-256(time in nanoseconds ‖ process ID)` |
 | `xcr-cli/src/main.rs` (`init-wallet`) | **Wallet master seed** | `SHA-256(time in nanoseconds ‖ wallet file path)` |
-| `xcr-desktop/src/exchange.rs` (`random_salt16`) | Salts used by the exchange and P2P escrows | time + process ID |
-| `xcr-desktop/src/backend.rs` | Drop secrets, shielding entropy | time |
-| `xcr-desktop/src/atomic_swap.rs` | HTLC swap preimages | seed material + time |
+| `crates/xcr-desktop/src/exchange.rs` (`random_salt16`) | Salts used by the exchange and P2P escrows | time + process ID |
+| `crates/xcr-desktop/src/backend.rs` | Drop secrets, shielding entropy | time |
+| `crates/xcr-desktop/src/atomic_swap.rs` | HTLC swap preimages | seed material + time |
 
 **Why it matters:**
 - The creation time of an on-chain account is roughly public, so an attacker only has to try
@@ -159,9 +159,9 @@ cryptographic randomness.** Secrets are derived from the current time instead, f
 This was a classical (non-quantum) vulnerability and the most urgent item on this list.
 
 **Fix (item 13, commit `a8e508e`):**
-- New zero-dependency platform crate `xcr-os-rng` reads the operating system's cryptographic
-  generator (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix). Its one `unsafe` FFI call
-  is isolated there, the same way `xcr-gpu-sys` isolates its driver calls, so every other
+- New zero-dependency platform crate `xcr-csprng` reads the operating system's cryptographic
+  generator (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix). Its `unsafe` OS calls
+  are isolated there, the same way `xcr-gpu-sys` and `xcr-net-socket` isolate their driver and socket calls, so every other
   crate stays `#![forbid(unsafe_code)]`. There is no weaker fallback: if the OS generator
   fails, key generation stops.
 - `xcr-crypto` exposes `os_random_fill`, `os_random_32` and `os_random_16`. Every former
@@ -424,7 +424,7 @@ advance, and still favours those doing more work. Rewards stay with every miner.
     result, and still can't finish a handshake as another node (no ML-DSA signature) or read
     a session (no ML-KEM secret).
   - **A session only after proof.** The responder keeps a new handshake in a small table
-    (`xcr-net-link/src/handshake.rs`: one per source address, 8 per IP address, 1,024 in all,
+    (`xcr-p2p/src/handshake.rs`: one per source address, 8 per IP address, 1,024 in all,
     3 seconds each) and gives the peer a session, and a place among authenticated peers,
     only once flight 3 has verified. Flight 3 is accepted once.
   - **Cheap until then.** Flight 1 costs the responder one ML-KEM encapsulation and two X25519
@@ -512,7 +512,7 @@ advance, and still favours those doing more work. Rewards stay with every miner.
   - **Supply turnstile** (as in Zcash): the pool's public balance bounds every withdrawal, so
     even a forged proof can't take out more than went in, and a break can't inflate supply.
 - **Stages:**
-  1. **STARK proof system (2026-11-30):** `crates/xcr-stark`, see item 14 below.
+  1. **STARK proof system (2026-11-30):** `crates/proofs/xcr-stark` (and application circuits in `crates/proofs/xcr-stark-circuits`), see item 14 below.
   2. **Smaller proofs (2026-11-30):** batched Merkle openings and FRI folding by 8. A
      2,048-row proof went from about 122 KB to 54 KB.
   3. **Rescue-Prime hash (2026-11-30):** RPO over Goldilocks and its STARK circuit, checked
@@ -608,8 +608,8 @@ advance, and still favours those doing more work. Rewards stay with every miner.
 
 **Item 4 (done 2026-11-29):** `xcr-crypto/src/keccak.rs` implements Keccak-f[1600], SHA3-224/256/384/512
 and SHAKE128/256 with streaming absorb and squeeze, in safe Rust with no dependencies.
-- **Checked against NIST:** `tests/fips202_nist_vectors.rs` runs every official NIST CAVP
-  byte-oriented vector, stored unmodified with checksums in `tests/vectors/fips202/`:
+- **Checked against NIST:** `xcr-crypto/tests/fips202_nist_vectors.rs` runs every official NIST CAVP
+  byte-oriented vector, stored unmodified with checksums in `xcr-crypto/tests/vectors/fips202/`:
   - 860 SHA-3 and 810 SHAKE ShortMsg/LongMsg vectors
   - 2,372 SHAKE VariableOut vectors
   - all 600 Monte Carlo checkpoints (600,000 chained operations)
@@ -625,8 +625,8 @@ all three parameter sets. Credits uses ML-DSA-65; the other two share every code
 add test coverage at no extra risk.
 - **Interfaces:** pure ML-DSA with a context string (Algorithms 2/3, what applications use),
   plus the internal (`M'`) and external-`μ` forms.
-- **Checked against NIST:** `tests/fips204_nist_vectors.rs` runs the official NIST ACVP vectors,
-  stored unmodified with provenance and checksums in `tests/vectors/fips204/`:
+- **Checked against NIST:** `xcr-crypto/tests/fips204_nist_vectors.rs` runs the official NIST ACVP vectors,
+  stored unmodified with provenance and checksums in `xcr-crypto/tests/vectors/fips204/`:
   - **75/75** key generation cases (exact key bytes)
   - **270/270** signing cases (exact signature bytes, deterministic and hedged, all three
     interfaces)
@@ -661,7 +661,7 @@ add test coverage at no extra risk.
   seed for the network in use, which comes from the 32-byte master seed (`network_seed`), so
   the 24-word backup restores the hybrid account on every network, with different keys on
   each. ML-DSA signing is hedged with fresh OS randomness.
-- **Tests:** `tests/hybrid_signatures.rs` (11 tests) covers sizes, determinism, first-spend and
+- **Tests:** `xcr-crypto/tests/hybrid_signatures.rs` (11 tests) covers sizes, determinism, first-spend and
   later-spend verification, tampering with either half, mixing halves, wrong or lying
   bundles, scheme downgrade, malformed encodings, and that the ML-DSA half verifies as plain
   FIPS 204.
@@ -685,7 +685,7 @@ add test coverage at no extra risk.
      from the 33-byte public key alone; transfers use `sign_fast_transfer`, which publishes the
      bundle only on the first spend (nonce 0). **This changes the contract RPC wire format:**
      testnet nodes and wallets must upgrade together.
-  3. **Transport and sync (done 2026-11-29):** `UdpQuicEndpoint` splits any encoded packet
+  3. **Transport and sync (done 2026-11-29):** `DatagramEndpoint` splits any encoded packet
      larger than 1,200 bytes into `XQF1` fragment datagrams (since 2026-12-04 `XQF2`, which carry a
      return-routability cookie: SECURITY.md §2) and reassembles them before
      decoding, so 3.4–5.4 KB hybrid transactions (and anything up to 64 KB at the time; 128 KiB
@@ -752,8 +752,8 @@ add test coverage at no extra risk.
 
 **Item 8 (done 2026-11-29):** `xcr-crypto/src/ml_kem.rs` implements FIPS 203 ML-KEM in safe Rust
 with no dependencies, for all three parameter sets (Credits uses ML-KEM-768).
-- **Checked against NIST:** `tests/fips203_nist_vectors.rs` runs the official ACVP vectors,
-  stored unmodified with provenance and checksums in `tests/vectors/fips203/`: **75/75** key
+- **Checked against NIST:** `xcr-crypto/tests/fips203_nist_vectors.rs` runs the official ACVP vectors,
+  stored unmodified with provenance and checksums in `xcr-crypto/tests/vectors/fips203/`: **75/75** key
   generations, **75/75** encapsulations (each also round-tripped through decapsulation),
   **30/30** decapsulations including implicit rejection of modified ciphertexts, and **60/60**
   FIPS 203 §7.2/§7.3 key checks. No case is skipped.
@@ -907,7 +907,7 @@ as run 3.
   (§8, item 7). The original seed-derived guardian key of `CreditWallet` (`XCR.WALLET.PQ_GUARDIAN.V1`)
   was never registered on the network; registered keys are the ones that count from now on.
 
-**Item 14 (stages 1-5 done 2026-11-30):** `crates/xcr-stark` is a zero-dependency STARK prover and
+**Item 14 (stages 1-5 done 2026-11-30):** `crates/proofs/xcr-stark` (with application circuits in `crates/proofs/xcr-stark-circuits`) is a zero-dependency STARK prover and
 verifier, the base of the quantum-safe shielded pool (§6.7).
 - **Construction:** Goldilocks field (`p = 2^64 - 2^32 + 1`) for the trace, its cubic extension
   (192 bits) for every challenge, SHA-256 Merkle commitments, a SHA-256 Fiat-Shamir transcript,
@@ -919,7 +919,7 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
   formally proven or audited for this code**.
 - **Security (proven, XCR-21, 2026-12-04):** the consensus parameters are blowup 32, 36
   queries, 20 grinding bits, FRI folding by 2 then 8, remainder degree 16. They are chosen by
-  **proven** soundness, not the conjecture: `src/soundness.rs` computes the DEEP-ALI + FRI
+  **proven** soundness, not the conjecture: `xcr-stark/src/soundness.rs` computes the DEEP-ALI + FRI
   error in the Johnson (list-decoding) regime, following the ethSTARK documentation (v1.2,
   §5.10, Theorem 2) and the BCIKS20 proximity-gap theorem. With `|F| = p^3 ~ 2^192`,
   `rho = 1/blowup`, padded trace length `n`, domain `|D| = n * blowup`, constraint degree `D`,
@@ -983,15 +983,15 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
   About 0.3 s of each proving time is the 20-bit proof of work. Every size fits one 128 KiB
   packet. (Measured with the stage-2 parameters, blowup 16 and 27 queries; see the proven
   parameters above for today's pool sizes.)
-- **Stage 3, the RPO hash (2026-11-30):** `src/rpo.rs` is Rescue-Prime Optimized exactly as
+- **Stage 3, the RPO hash (2026-11-30):** `xcr-stark/src/rpo.rs` is Rescue-Prime Optimized exactly as
   specified and used by Polygon Miden: a 12-element state (rate 8, capacity 4), 7 rounds,
   S-box `x^7` and its inverse, a circulant MDS matrix and the published round constants. It is
   a plain hash with no number-theoretic structure, so a quantum computer only gets Grover-type
   speedups. **Checked against upstream:** the miden-crypto sources and their independent
-  Python reference are stored byte for byte in `tests/vectors/rpo/` with checksums. Our
+  Python reference are stored byte for byte in `xcr-stark/tests/vectors/rpo/` with checksums. Our
   constants and MDS matrix equal both, and all 19 published digests match. Changing one
   constant makes those tests fail.
-- **RPO circuit:** `src/rpo_air.rs` checks one round per trace row (8 rows per permutation) as
+- **RPO circuit:** `xcr-stark/src/rpo_air.rs` checks one round per trace row (8 rows per permutation) as
   `MDS(sbox(MDS(s) + ARK1)) + ARK2 = next^7`, so the inverse S-box never appears. The first
   statement built on it proves knowledge of a secret hash chain: a secret block, then
   `merge(previous digest, secret sibling)` repeatedly, ending at a public digest. That is the
@@ -1000,8 +1000,8 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
   the proof bytes, and that a wrong digest, a broken round or a non-zero capacity can't be
   proven. A 32-step chain (the depth of a tree of 2^32 notes) gives a 43 KB proof, proves in
   about 1 s and verifies in 0.7 ms (release build).
-- **Stage 4, the pool (2026-11-30):** `src/pool/` (keys, notes, tree, encryption, viewing
-  keys) and `src/pool_air/` (the spend circuit).
+- **Stage 4, the pool (2026-11-30):** `xcr-stark-circuits/src/pool.rs` (and `pool/`: keys, notes, tree, encryption, viewing
+  keys) and `xcr-stark-circuits/src/pool_air.rs` (and `pool_air/`: the spend circuit).
   - **Keys from one seed:** the spend secret `ask`, the nullifier key `nk` and an ML-KEM-768
     key pair. Address = `owner = H(H(ask), H(nk))` plus the ML-KEM encapsulation key. Every
     RPO use has its own domain tag.
@@ -1043,7 +1043,7 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
     verifies in 1.4 ms. Proving is now about three times faster on 16 cores (see the
     performance entry below), and proofs are byte-for-byte unchanged.
 - **Stage 5, ledger, node and wallets (2026-11-30):**
-  - **Transaction** (`xcr-stark/src/pool_tx.rs`): one format covers shielding, private
+  - **Transaction** (`xcr-stark-circuits/src/pool_tx.rs`): one format covers shielding, private
     transfers and unshielding. It carries the statement, each output's encrypted note, a fee,
     an optional public deposit from an Account (signed by its hybrid key over the transaction
     id) and an optional withdrawal to an Account. `withdrawal + fee - deposit` must equal the
@@ -1058,14 +1058,14 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
     Account key used on two networks could be replayed on the second. `build_pool_tx`,
     `build_legacy_sweep_pool_tx`, `PoolTx::{binding, statement, legacy_statement, tx_id,
     verify_proof}` take the network; the node passes its own, the wallet `cli_chain()`.
-  - **Ledger** (`xcr-storage`): a new `UpsertPqPool` WAL record (tag 24) holds the new notes,
+  - **Ledger** (`xcr-wal-store`): a new `UpsertPqPool` WAL record (tag 24) holds the new notes,
     nullifiers, the new root and the tree frontier, the pool balance, Account updates and the
     burned fee. Nullifiers live in the ledger's existing spent set under their own domain key.
     Every past root is kept as a valid anchor. The frontier makes each append `O(depth)`. The
     pool's notes and balance are part of the state root and the locked-supply total. Replay
     and compaction rebuild the pool exactly; the compaction test fails if the pool's
     compaction block is switched off.
-  - **Node** (the rules in `xcr-request-handlers/src/pq_pool.rs`, run by `xcr-node-ledger/src/pq_pool.rs`): it checks the fee, the anchor, the nullifiers (new
+  - **Node** (the rules in `xcr-state-transition/src/pq_pool.rs`, run by `xcr-ledger-executor/src/pq_pool.rs`): it checks the fee, the anchor, the nullifiers (new
     and distinct), the deposit signature and balance, that the withdrawal Account exists, and
     the turnstile. Then it verifies the proof and writes the record.
   - **Pool conservation in every build (E18, 2026-12-04):** the node's check that the new pool

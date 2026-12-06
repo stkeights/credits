@@ -148,7 +148,7 @@ keeps reading until it has them all, in any order.
 
 ### Bluetooth and NFC
 
-Not in this release. The shared phone layer (`xcr-mobile`, in the `xcr-ui` repository) has the
+Not in this release. The shared phone layer (`xcr-mobile`, in the `xcr-client-shared` repository) has the
 camera and the secure keystore, but no Bluetooth or NFC access yet. Adding them safely means new Android and
 iOS permission prompts, pairing that can't be spoofed by a nearby attacker, and testing on real
 devices; none of that is done. Nothing in the payment format depends on QR codes: the same
@@ -248,13 +248,13 @@ payments need no consensus change: they are ordinary lane payments.
 
 ### Tests
 
-- `xcr-request-handlers` (in `xcr-immutable`), `offline_allowance_tests` (the rules as pure functions): honest payments settle in
+- `xcr-state-transition` (in `xcr-protocol`), `offline_allowance_tests` (the rules as pure functions): honest payments settle in
   any order; replaying the records gives the same state root; nobody can close early; late
   payments are refused; **a double spend never pays out more than the allowance** (held, then
   shared in proportion at close, nothing back to the cheat); a partial reuse is made whole from
   what's left; bad opens and tampered payments are refused; a claim counts only if its seal is
   dated inside the claim window.
-- `xcr-storage`: the record round-trips, and compaction and replay keep open allowances and
+- `xcr-wal-store`: the record round-trips, and compaction and replay keep open allowances and
   the state root.
 - `xcr-cli/tests/offline_daemon.rs` (real daemon): payments made and accepted with no network
   settle later; a recipient with no account gets one; **a double-spend attempt** against the

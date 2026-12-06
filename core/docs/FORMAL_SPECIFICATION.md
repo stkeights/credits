@@ -136,7 +136,7 @@ $$\text{Root}(S) = \text{domain\_hash}\big(\texttt{"XCR.SMT.BRANCH.V1"},\; [[b],
 
 $$\text{domain\_hash}\big(\texttt{"XCR.STATE.POCKET\_LEAF.V4"},\; [a,\; \text{LE}_{64}(\beta),\; \text{LE}_{64}(n),\; \text{LE}_{64}(L),\; \text{LE}_{64}(\sigma),\; \text{LE}_{64}(d),\; x]\big)$$
 
-   Every field a ledger rule reads is in the leaf, so two nodes that disagree on what an Account may still spend today ($\max(L - \sigma, 0)$ on day $d$) have different roots. The public key is not in the leaf: $a$ is the key's hash, so the address pins the key until accounts can rotate keys ($x$ is reserved for that). The light-client tree (`xcr_zk::StateLeaf`, `XCR.LIGHT.ACCOUNT_LEAF.V2`) commits to $(a, \beta, n, L, \sigma, d)$ the same way.
+   Every field a ledger rule reads is in the leaf, so two nodes that disagree on what an Account may still spend today ($\max(L - \sigma, 0)$ on day $d$) have different roots. The public key is not in the leaf: $a$ is the key's hash, so the address pins the key until accounts can rotate keys ($x$ is reserved for that). The light-client tree (`xcr_state::StateLeaf`, `XCR.LIGHT.ACCOUNT_LEAF.V2`) commits to $(a, \beta, n, L, \sigma, d)$ the same way.
 
 ---
 
@@ -184,9 +184,9 @@ $$\text{id}_{\text{V2}} = \text{chain\_domain\_hash}(\texttt{"XCR.LANE.PAY.V4"},
 
 **Subscriptions.** `xcr_sdk::presign_subscription_schedule` signs $N \le 120$ V2 payments to one recipient on one lane used for nothing else, with sequence numbers $s, s+1, \dots, s+N-1$ and earliest times $t, t+\Delta, \dots, t+(N-1)\Delta$. The recipient holds the signed codes and sends each when its time has come. Because a lane takes its payments strictly in order and each waits for its time, the recipient can never take a payment early, out of order, twice, or more than $N$ of them. A payment the recipient did not send when it fell due does not expire: it can be sent later, followed at once by every later payment whose time has also come. A payer who wants an end date signs fewer payments.
 
-**In the node.** `ParallelLanePayV2` (request tag 194) carries a V2 payment and `LaneAdvance` (request tag 195) moves a lane forward. Both are contract operations and are handled in `crates/xcr-request-handlers/src/lanes/`. A lane's next sequence number is stored by `WalRecord::UpsertLaneOrBundle` (`crates/xcr-state/src/ledger_apply/lanes.rs`).
+**In the node.** `ParallelLanePayV2` (request tag 194) carries a V2 payment and `LaneAdvance` (request tag 195) moves a lane forward. Both are contract operations and are handled in `crates/contracts/xcr-state-transition/src/lanes.rs` (and `lanes/`). A lane's next sequence number is stored by `WalRecord::UpsertLaneOrBundle` (`crates/ledger/xcr-state/src/ledger_apply/lanes.rs`).
 
-**Why a payment alone cannot cancel a schedule.** The lane payment operation (`xcr_request_handlers::lanes::lane_pay`) stores `expected_seq + 1` after a payment and moves the lane in no other way:
+**Why a payment alone cannot cancel a schedule.** The lane payment operation (`xcr_state_transition::lanes::lane_pay`) stores `expected_seq + 1` after a payment and moves the lane in no other way:
 
 - The payer can void the *next* scheduled payment by making any other payment at its sequence number (for example 1 bit to themselves, plus the fee). That number is then used, and the signed payment is refused from then on.
 - The lane then expects the following number, which is the number of the following scheduled payment. That payment stays valid. To cancel a schedule with $k$ payments left this way, the payer must make $k$ payments, one for each remaining number, each with its own fee.
@@ -224,7 +224,7 @@ $$U \cdot \max(p - S,\; B - p,\; 0) + F$$
 where $U$ is `max_units_per_day` and $F$ is `max_fee_bits_per_day`, and never more than the Account holds. Days are cut at 00:00 UTC, so up to $2U$ units can be placed within a few minutes around midnight.
 - **What the band does not do.** It does not know $p$. If the market leaves the band ($p$ well above $S$, or well below $B$), every unit the caps allow can be traded at the stale edge, by a thief or by anyone who fills the key's own honest orders. The caps are then the only limit; the owner must move the band or revoke the key. A thief can also tie up the owner's money in orders that never fill (up to $U$ units a day on the sell side, $U \cdot B$ bits a day on the buy side) until the owner cancels them, and spend $F$ a day in fees.
 
-**In the node.** `BindTradeKey` (request tag 196) binds a trade-only key with its band (`crates/xcr-request-handlers/src/restricted_keys.rs`). The node refuses a first-form bind for the trade-only role, and a trade-only key with no band on record can place no order. Otherwise the limits could be sidestepped with the owner's signature on an older, unlimited bind for the same key that was never sent.
+**In the node.** `BindTradeKey` (request tag 196) binds a trade-only key with its band (`crates/contracts/xcr-state-transition/src/restricted_keys.rs`). The node refuses a first-form bind for the trade-only role, and a trade-only key with no band on record can place no order. Otherwise the limits could be sidestepped with the owner's signature on an older, unlimited bind for the same key that was never sent.
 
 **Every use commits to the bind in force.** A bind stores, with the key, the bind's own id (`bind_id`, its bind generation); it is part of the key's state leaf (`XCR.STATE.RESTRICTED_KEY.V2`, and `XCR.STATE.TRADE_KEY.V2` for the band). A poll vote or an order signed by the key is
 
@@ -240,7 +240,7 @@ $$\text{tick} = \text{chain\_domain\_hash}(\texttt{"XCR.PAYCHAN.TICK.V2"}, \text
 
 The domains differ and so do the lengths of the amount part (8 and 16 bytes), and `domain_hash` frames both (§2.1), so the two digests differ for every channel and every pair of amounts. A signature over a sub-bit total of 5,000,000 pico-XCR (5 bits) can therefore never be presented as a whole-bit voucher for 5,000,000 bits (5 XCR), nor the reverse. Both digests are pinned.
 
-**The rule for either kind** is `ChannelCloseProof::{WholeBit, SubBit}` with one function, `settle_amount_bits(channel_id, payer_pubkey, deposit, already_settled)`, which returns the channel's new settled total in bits. Both closes, `ClosePayChannel` (request tag 20, whole-bit) and `ClosePayChannelSubBit` (tag 201), run it and then pay out alike (`crates/xcr-request-handlers/src/paychan.rs`):
+**The rule for either kind** is `ChannelCloseProof::{WholeBit, SubBit}` with one function, `settle_amount_bits(channel_id, payer_pubkey, deposit, already_settled)`, which returns the channel's new settled total in bits. Both closes, `ClosePayChannel` (request tag 20, whole-bit) and `ClosePayChannelSubBit` (tag 201), run it and then pay out alike (`crates/contracts/xcr-state-transition/src/paychan.rs`):
 
 1. The voucher names this channel, or it is refused.
 2. $C = \text{deposit} + \text{already\_settled}$ is everything the channel ever held (refused if it does not fit 64 bits).
@@ -254,7 +254,7 @@ The node pays the payee the result minus `already_settled`, and closes the chann
 
 Both kinds state the same running total. A payer who signs both must count them as one total, and a payee may close with whichever voucher is worth more.
 
-### 8.4 A co-pilot who may cancel, and never spend (`xcr_contracts::cancel_copilot`)
+### 8.4 A co-pilot who may cancel, and never spend (`xcr_contracts::cosigner_cancel`)
 
 **In the node.** A node runs these rules: `RegisterCopilot` (request tag 202) stores the record under WAL tag 51 with a leaf in the state root, a cancellable send stores `copilot_at_creation` when it is created, and `CopilotCancelSend` (request tag 203) cancels through the same refund code as the sender's own cancel. `change_delay` is the network's longest cancel window.
 
@@ -280,13 +280,13 @@ $$\text{id}_{\text{cc}} = \text{chain\_domain\_hash}(\texttt{"XCR.CANCELLABLE\_S
 
 and `check_copilot_cancel` accepts iff the presented key equals the send's `copilot_at_creation`; the signature is that key's over $\text{id}_{\text{cc}}$; the send is still pending; and the seal is dated before `cancel_until_unix` (the same deadline as for the sender). It returns the one Account the amount may be paid to, the sender's, and the id to record the cancel under. Like the sender's cancel it carries no fee.
 
-**The co-pilot key is good for nothing else.** Its signature covers a digest under a domain no other operation hashes (`crates/xcr-contracts/tests/new_domains.rs` fails if a second use appears anywhere in the workspace), and that digest names the send, its sender and the co-pilot. It is not the sender's cancel id (`XCR.CANCELLABLE_SEND.CANCEL.V2`) for any send. Every other operation on the owner's Account requires a key that is the owner's own. The same key may of course be the co-pilot's ordinary account key for their own Account.
+**The co-pilot key is good for nothing else.** Its signature covers a digest under a domain no other operation hashes (`crates/contracts/xcr-contracts/tests/new_domains.rs` fails if a second use appears anywhere in the workspace), and that digest names the send, its sender and the co-pilot. It is not the sender's cancel id (`XCR.CANCELLABLE_SEND.CANCEL.V2`) for any send. Every other operation on the owner's Account requires a key that is the owner's own. The same key may of course be the co-pilot's ordinary account key for their own Account.
 
 **What a co-pilot can do against the owner's wishes** is cancel sends the owner meant. The owner can always pay without a cancel window, which no co-pilot can touch, and remove the co-pilot. A recipient is not worse off than today: a cancellable send was never theirs until its window ended.
 
 ### 8.5 Changing an account's key (`xcr_contracts::key_rotation`)
 
-**Status: built, dormant until a signalled upgrade; not available on any network until then.** Every node carries the rule below, the ledger record it writes and the requests that run it, and every handler asks the ledger who may act for an account. All of it is switched off by `ProtocolRules::key_rotation` (`KeyRotationRules::OFF` in every network's rule table), and a node refuses both requests with `xcr_request_handlers::key_rotation::NOT_ACTIVE` until a signalled upgrade ([UPGRADES.md](UPGRADES.md) §3) adds a rule-table entry that switches it on. Until then no account has a key record, so the ledger, its state root and every message are byte for byte what they were before the feature was built: `aux_commitment` is zero on every Account. [KEY_ROTATION_PLAN.md](KEY_ROTATION_PLAN.md) gives the switch, the inventory and the questions still open.
+**Status: built, dormant until a signalled upgrade; not available on any network until then.** Every node carries the rule below, the ledger record it writes and the requests that run it, and every handler asks the ledger who may act for an account. All of it is switched off by `ProtocolRules::key_rotation` (`KeyRotationRules::OFF` in every network's rule table), and a node refuses both requests with `xcr_state_transition::key_rotation::NOT_ACTIVE` until a signalled upgrade ([UPGRADES.md](UPGRADES.md) §3) adds a rule-table entry that switches it on. Until then no account has a key record, so the ledger, its state root and every message are byte for byte what they were before the feature was built: `aux_commitment` is zero on every Account. [KEY_ROTATION_PLAN.md](KEY_ROTATION_PLAN.md) gives the switch, the inventory and the questions still open.
 
 An address is the hash of the key the account was opened with (`XCR.ACCOUNT.ADDR.V1`). A rotation keeps the address and changes the key, so "this key hashes to this address" stops being the test of who may act. Under the rule the ledger keeps, for an account that has rotated or registered an escape root,
 
@@ -330,7 +330,7 @@ where escape is the byte $0$ and 32 zero bytes for no root, or the byte $1$ and 
 
 [KEY_ROTATION_PLAN.md](KEY_ROTATION_PLAN.md) gives the activation switch, the inventory of places that decide who may act, and the questions to settle before activation.
 
-### 8.6 Metered cheques (`xcr_contracts::metered_checks`)
+### 8.6 Metered cheques (`xcr_contracts::metered_cheques`)
 
 A plain cheque (`xcrcheck1_`, `XCR.CHECK.ID.V2`) lets its payee take any amount up to its ceiling, once, before it expires. A metered cheque (`xcrmeter1_`) adds a second key, the **meter key**, made by the payer's device for this one cheque. The payee can take at most the latest running total that key has signed.
 
@@ -358,7 +358,7 @@ The total is cumulative: everything owed so far. The payee keeps the latest read
 
 A reading above the ceiling does not raise the ceiling. **Cancelling**: the drawer signs $\text{chain\_domain\_hash}(\texttt{"XCR.CHECK.METERED\_CANCEL.V2"}, \text{chain}, [\text{id}_{\text{m}}])$; `check_metered_cancel` requires the cheque to verify and the drawer's key and signature. A cancel is allowed at any time.
 
-**Never a plain cheque, nor the reverse.** The two ids are hashed under different domains over a different number of parts, so the drawer's signature on one kind never verifies for the other, whatever the fields. The cash and cancel digests have their own domains too, so a payee's or drawer's signature for one kind is worthless for the other. Each of the four domains above, and `XCR.CHECK.METER_KEY.V1` (which derives the meter key from the device's secret), is hashed in exactly one place (`crates/xcr-contracts/tests/new_domains.rs`).
+**Never a plain cheque, nor the reverse.** The two ids are hashed under different domains over a different number of parts, so the drawer's signature on one kind never verifies for the other, whatever the fields. The cash and cancel digests have their own domains too, so a payee's or drawer's signature for one kind is worthless for the other. Each of the four domains above, and `XCR.CHECK.METER_KEY.V1` (which derives the meter key from the device's secret), is hashed in exactly one place (`crates/contracts/xcr-contracts/tests/new_domains.rs`).
 
 **In the node.** `CashOrCancelMeteredCheck` (request tag 205) decodes the cheque, runs the rule at the seal's time, and then does what the plain cheque's handler does: the drawer pays the amount and the network's minimum fee on top, a cancel costs the drawer the minimum fee (as a plain cheque's cancel does), and one `SettleCheck` record (WAL tag unchanged) applies the balances and puts $\text{id}_{\text{m}}$ among the spent ids, so a cheque is cashed or cancelled once. On the wire the reading travels as its total and signature; the node reads them as a reading for the cheque being cashed, so one signed for another cheque fails step 6. Two things differ from the plain cheque's handler. A payee with no Account is refused (the plain handler opens one in the same record), so a cash is always one record whose first entry debits the drawer, the Account its seal reserved (`CONSENSUS_PONC.md` §4.2.2). And where `hybrid_accounts_only` holds, the meter key must be a quantum-safe key.
 
@@ -443,6 +443,6 @@ Creating a plain pledge (`CreateGroupPledge`, request tag 31) or a milestone ple
 
 `ListMilestonePledges` (request tag 75) answers `MilestonePledgeList` (response tag 125): every milestone pledge the node holds in which the address is the creator (relation bit 1), the beneficiary (bit 2) or a backer (bit 4), as `(id, title, status, relation)`, open pledges first, then funded, then ended ones, at most 64 with `truncated` set if more were left out. It reads the state and changes nothing; `xcr-cli milestone-pledge-list` prints it.
 
-### 8.11 A cheque's fate on chain (`xcr_contracts::checks`)
+### 8.11 A cheque's fate on chain (`xcr_contracts::cheques`)
 
 Cashing or cancelling a plain or metered cheque puts its id among the spent ids. A cancel, which costs the drawer the network's minimum fee, also records $\text{domain\_hash}(\texttt{"XCR.CHECK.CANCELLED.V1"}, [\text{id}])$ (`cheque_cancelled_marker`) in the same operation, so the state tells the two apart: `GetCheckStatus` (request tag 73) answers `CheckStatus` (response tag 123) with 0 when the id is not spent, 2 when the marker is, and 1 otherwise (`cheque_status`).

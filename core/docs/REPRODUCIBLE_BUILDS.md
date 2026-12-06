@@ -2,7 +2,7 @@
 
 # Reproducible builds
 
-**Applies to:** `xcr-core` (with `xcr-immutable` pinned via `contrib/repro/xcr-immutable.rev`) from December 2026 (and Credits Desktop, `xcr-desktop`, once published) · **Last updated:** 6 December 2026
+**Applies to:** `xcr-core` (with `xcr-protocol` pinned via `contrib/repro/xcr-protocol.rev`) from December 2026 (and Credits Desktop, `xcr-desktop`, once published) · **Last updated:** 6 December 2026
 
 A release is reproducible when anyone who builds its tag gets the same bytes as the release. Then
 nobody has to trust the machine that built it: several people build it on their own machines,
@@ -21,11 +21,10 @@ For a release tag `vX.Y.Z`, `contrib/repro/build-inside.sh` produces:
 
 | File | What it is |
 |---|---|
-| `linux-x86_64/xcr-headless-node`, `xcr-cli`, `xcr-release-verify` | Linux x86-64 binaries |
-| `linux-aarch64/xcr-headless-node`, `xcr-cli`, `xcr-release-verify` | Linux ARM64 binaries |
-| `windows-x86_64/xcr-headless-node.exe`, `xcr-cli.exe`, `xcr-release-verify.exe` | Windows x86-64 binaries, before their Authenticode signature |
-| `xcr-headless-node-linux-x86_64.tar.gz`, `xcr-headless-node-linux-aarch64.tar.gz` | the node-only downloads |
-| `credits-vX.Y.Z-linux-x86_64.tar.gz` | the full Linux download (node, CLI, docs) |
+| `linux-x86_64/xcr-cli`, `xcr-release-verify` | Linux x86-64 binaries |
+| `linux-aarch64/xcr-cli`, `xcr-release-verify` | Linux ARM64 binaries |
+| `windows-x86_64/xcr-cli.exe`, `xcr-release-verify.exe` | Windows x86-64 binaries, before their Authenticode signature |
+| `credits-vX.Y.Z-linux-x86_64.tar.gz` | the Linux download (CLI and docs) |
 | `SHA256SUMS` | the SHA-256 of every file above, in `sha256sum` form |
 
 `SHA256SUMS` is what builders sign. The Linux archives are published exactly as built, so their
@@ -140,7 +139,7 @@ the keyholders signed it only after the builders agreed (§6). To check the buil
 
 ```sh
 git clone https://github.com/xcr-org/xcr-core && cd xcr-core
-gh release download v0.5.6 --repo xcr-org/xcr-core --dir rel --pattern 'credits-*' --pattern 'xcr-headless-node-linux-*'
+gh release download v0.5.6 --repo xcr-org/xcr-core --dir rel --pattern 'credits-*'
 contrib/repro/check-builds.sh v0.5.6 --min 3 --release-files rel
 ```
 
@@ -148,7 +147,7 @@ contrib/repro/check-builds.sh v0.5.6 --min 3 --release-files rel
 `ssh-keygen` against `allowed_signers`, requires that at least `--min` of them signed the same
 `SHA256SUMS`, and then checks the release's files against it: the Linux archives byte for byte,
 and the Windows executables inside the Windows archive after removing their signatures. For a
-single file, `python3 contrib/repro/strip-authenticode.py xcr-headless-node.exe` gives the line to look for
+single file, `python3 contrib/repro/strip-authenticode.py xcr-cli.exe` gives the line to look for
 in `SHA256SUMS`. Best of all, build it yourself (§3).
 
 ## 6. How releases depend on it

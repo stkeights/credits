@@ -110,12 +110,12 @@ The launch key stays the founder's. A key custodian makes their own authenticati
 
 1. The founder runs this once, from the phrase that made the launch key, and sends the line it prints.
    ```
-   xcr-keys enroll-key
+   xcr-operator-keys enroll-key
    ```
    The line is `Public key :` followed by 66 hex characters starting `04`.
 2. The key custodian turns the network off and runs:
    ```
-   xcr-keys authentication-key --public-key <those 66 hex characters> --wallet <their wallet file>
+   xcr-operator-keys authentication-key --public-key <those 66 hex characters> --wallet <their wallet file>
    ```
    Pasting the launch key stops the command. It prints `Authentication key :` followed by 66 hex characters starting `04`. They send that line back. That line is their authentication key in the release key (`release-policy --members`).
 3. They keep the wallet offline, the same way §5.3 keeps a key stick. A key custodian who is in the room for §5.3 uses `release-keygen` there instead.

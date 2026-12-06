@@ -2,7 +2,7 @@
 
 # Credits (`XCR`) code efficiency and quality review
 
-**Version:** 0.5.8 (December 2026) · **Scope:** the Credits ecosystem (`xcr-immutable`, `xcr-core`, `xcr-tui*`, `xcr-gateway`, `xcr-ui`, `xcr-desktop`, `xcr-ios`, `xcr-android`, `xcr-websites`)
+**Version:** 0.5.8 (December 2026) · **Scope:** the Credits ecosystem (`xcr-protocol`, `xcr-core`, `xcr-console`, `xcr-operator-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`, `xcr-client-shared`, `xcr-desktop`, `xcr-ios`, `xcr-android`, `xcr-web`)
 
 This review covers how fast the code runs, where it slows down as the network grows, and how easy it is to change safely. All measurements come from release builds on one 16-core Windows machine, including a three-node mesh on that machine. A real network over the internet will see longer round trips, so the network figures here are a best case.
 
@@ -77,9 +77,9 @@ These are the figures at the time of the review. Under load, each mesh node used
 ## 3. Bugs
 
 ### 3.1 The daemon could create money (fixed in `dddc0d1`)
-`RegisterAccount` in `xcr-node/src/daemon.rs` (since removed, §5.3) gave a new account whatever starting balance the wallet requested. `xcr-cli attack-audit` registered an account holding about 9.2 trillion XCR. The mesh node already capped the grant, but the daemon didn't.
+`RegisterAccount` in the standalone `daemon.rs` module (since removed, §5.3) gave a new account whatever starting balance the wallet requested. `xcr-cli attack-audit` registered an account holding about 9.2 trillion XCR. The mesh node already capped the grant, but the daemon didn't.
 
-**Fix:** one shared rule, `capped_starting_grant`, now used by every registration path (`xcr-request-handlers/src/account_ops.rs`). Mainnet accounts start empty, and test networks are capped at 25 XCR. The attack audit passes all five checks.
+**Fix:** one shared rule, `capped_starting_grant`, now used by every registration path (`xcr-state-transition/src/account_ops.rs`). Mainnet accounts start empty, and test networks are capped at 25 XCR. The attack audit passes all five checks.
 
 **Still to consider:** the requested daily spending limit is accepted as sent. It can't create money, but a sensible upper bound would be tidier.
 
@@ -112,7 +112,7 @@ Only Bulletproof checks ran on worker threads. Payment signature checks ran on t
 
 **Fixes:**
 - Signature checks run in the worker pool alongside the Bulletproof. The verified cache records the exact signature bytes, so a repeated request never needs a second check.
-- A receive thread drains the socket into a queue as datagrams arrive (`UdpQuicEndpoint::spawn_receive_thread`). No payment has stalled since.
+- A receive thread drains the socket into a queue as datagrams arrive (`DatagramEndpoint::spawn_receive_thread`). No payment has stalled since.
 - The session cipher is now **ChaCha20-Poly1305** (RFC 8439), written in safe Rust and checked against the RFC test vectors. It runs at about 307 MB/s, four times faster, and stays quantum-safe with 256-bit keys. Nodes from before and after the change can't talk to each other, so every node needs the new build.
 - Duplicate commits are skipped before their certificate is checked, and the epoch-state file is written on a background thread.
 
@@ -216,10 +216,10 @@ Each message has a separate encoder, decoder and length function, and several ea
 CI runs the tests in debug mode, so it runs these checks too. The whole suite passed with the checks on, so no drift exists today.
 
 ### 5.3 Two node implementations (fixed)
-`daemon.rs` and `mesh_node.rs` (now `mesh_node.rs` and the `mesh_node/` folder) each handled the RPC requests in their own way, and had already diverged (§3.1). `xcr-headless-node daemon` now runs a mesh node with no seed peers and a quorum of one, and `daemon.rs` (about 600 lines) is gone. It passes the attack audit and the daemon tests, and reports measured finality times.
+`daemon.rs` and `mesh_node.rs` (now `mesh_node.rs` and the `mesh_node/` folder) each handled the RPC requests in their own way, and had already diverged (§3.1). `run_node_daemon` (`xcr-console daemon`) now runs a mesh node with no seed peers and a quorum of one, and `daemon.rs` (about 600 lines) is gone. It passes the attack audit and the daemon tests, and reports measured finality times.
 
 ### 5.4 Thin unit tests where the risk is highest (improved)
-At the review, `xcr-headless-node` had 13 unit tests and `xcr-storage` 7. The fixes above came with their own: `xcr-headless-node` then had 25 (paged sync, snapshot pinning, gossip retries and duplicates, epoch-state files, tally imports, stealth paging, mining defaults, the starting-grant cap), and `xcr-storage` had 8 (catch-up import keeping every nullifier across a restart). Both have grown since: at `core-0.5.5` there are 138 `#[test]` functions under `crates/xcr-node/src` and 67 under `crates/xcr-storage/src`. `xcr-stark` gained tests for the parallel helpers, the incremental note tree and the fast RPO round. The debug codec checks (§5.2) also act as a round-trip test for every message the suite sends. Contract handlers are still mostly covered by their end-to-end tests.
+At the review, `xcr-node` had 13 unit tests and `xcr-wal-store` 7. The fixes above came with their own: `xcr-node` then had 25 (paged sync, snapshot pinning, gossip retries and duplicates, epoch-state files, tally imports, stealth paging, mining defaults, the starting-grant cap), and `xcr-wal-store` had 8 (catch-up import keeping every nullifier across a restart). Both have grown since: at `core-0.5.5` there are 138 `#[test]` functions under `crates/xcr-node/src` and 67 under `crates/xcr-wal-store/src`. `xcr-stark` and `xcr-stark-circuits` gained tests for the parallel helpers, the incremental note tree and the fast RPO round. The debug codec checks (§5.2) also act as a round-trip test for every message the suite sends. Contract handlers are still mostly covered by their end-to-end tests.
 
 ### 5.5 An unreliable test, which was finding two real bugs (fixed)
 `quantum_safe_pool_across_a_mesh` (`xcr-cli/tests/pq_pool_mesh.rs`) timed out at different steps, and eventually in every run. The test was right: it was catching two real faults.
@@ -231,7 +231,7 @@ The test now passes 8 runs out of 8, where before the fixes it failed 5 out of 5
 
 ### 5.6 Smaller points
 - **Misleading metric (fixed).** Receipts from the standalone daemon reported the committee's configured round-trip estimate as `finality_latency_ms`, a constant 180 ms. Every node is now a mesh node, which measures the real time from request to quorum (3 ms median on one machine). The consensus certificate's estimate is renamed `estimated_latency_ms` so it can't be mistaken for a measurement.
-- **Module names (fixed).** `wave9_contracts` and `wave11_contracts` were renamed to `exchange_and_polls` (later split into `exchange/` and `polls_and_filter.rs` in `xcr-node-ledger`) and `pools_and_onboarding`, named for what they do.
+- **Module names (fixed).** `wave9_contracts` and `wave11_contracts` were renamed to `exchange_and_polls` (later split into `exchange/`, `polls.rs` and `deposit_filter.rs` in `xcr-ledger-executor`) and `pools_and_onboarding`, named for what they do.
 - **Errors as strings (fixed for payments).** Payment validation, where callers most need to tell reasons apart, now returns a `PaymentRejection` enum (duplicate, fee too low, equivocation lock, unknown sender, bad signature, missing key bundle, account error, bad Bulletproof and so on). Its `Display` gives exactly the text clients have always seen in receipts, and a test pins those texts. Contract handlers still describe rejections in their receipt text, which is what clients read.
 - **`unwrap` and `expect` (fixed where it matters).** The ten lock calls in the node now recover a poisoned lock (`lock_or_recover`) rather than spreading one thread's panic to the whole node. In the contract handlers, every arithmetic `unwrap` on amounts from network requests now rejects the request instead. The checks before them already made each one unreachable, so this is defence in depth, not a fix for a live crash. The `unwrap`s left are on constants and on values just checked.
 
@@ -244,7 +244,7 @@ The test now passes 8 runs out of 8, where before the fixes it failed 5 out of 5
 - Bulletproofs are checked in batches across threads on the mesh.
 - Both apps cache their QR codes.
 - Every node in every mesh run finished with an identical state root.
-- Both `xcr-immutable` and `xcr-core` forbid `unsafe` code (`unsafe_code = "forbid"` in the root `Cargo.toml`) outside two small platform crates, `xcr-os-rng` (in `xcr-immutable`) and `xcr-gpu-sys` (in `xcr-core`), and one Windows module in `xcr-secrets` (`owner_only::windows_acl`, under `unsafe_code = "deny"`). The iOS and Android shells allow it only in scoped blocks at the operating-system boundary.
+- Both `xcr-protocol` and `xcr-core` forbid `unsafe` code (`unsafe_code = "forbid"` in the root `Cargo.toml`) outside `xcr-csprng` (in `xcr-protocol`), `xcr-gpu-sys` (in `xcr-core`), scoped dual-stack UDP socket modules in `xcr-net-socket` (`unsafe_code = "deny"`), and one Windows module in `xcr-secrets` (`owner_only::windows_acl`, under `unsafe_code = "deny"`). The iOS and Android shells allow it only in scoped blocks at the operating-system boundary.
 
 ---
 
@@ -252,4 +252,4 @@ The test now passes 8 runs out of 8, where before the fixes it failed 5 out of 5
 
 1. SIMD for ChaCha20 and RPO, if `unsafe` code or a nightly compiler becomes acceptable in those crates (§4.1, §4.7).
 2. Spread vote signing and commit relays off the main loop, if throughput needs to grow beyond about 850 payments a second on three local nodes (§4.1).
-3. Replace the Polygon Miden RPO reference files in `xcr-immutable/crates/proofs/xcr-stark/tests/vectors/rpo/` with our own. Our RPO implementation (`crates/proofs/xcr-stark/src/rpo.rs`) is already written from scratch. What's copied is the upstream source the tests check it against: its round constants, MDS matrix and expected digests (MIT or Apache-2.0). Derive the constants and MDS matrix independently from the RPO paper's specification, produce our own test vectors, and drop the copied files. Until then they need Miden's copyright and licence text alongside them.
+3. Replace the Polygon Miden RPO reference files in `xcr-protocol/crates/proofs/xcr-stark/tests/vectors/rpo/` with our own. Our RPO implementation (`xcr-protocol/crates/proofs/xcr-stark/src/rpo.rs`) is already written from scratch. What's copied is the upstream source the tests check it against: its round constants, MDS matrix and expected digests (MIT or Apache-2.0). Derive the constants and MDS matrix independently from the RPO paper's specification, produce our own test vectors, and drop the copied files. Until then they need Miden's copyright and licence text alongside them.

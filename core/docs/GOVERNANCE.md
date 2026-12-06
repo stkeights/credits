@@ -79,7 +79,7 @@ first place.
 | **Outside reviewer** | Someone with no commit access, chosen per release | Reviews rules-layer changes before a release that contains them ships (§7). |
 | **Builder** | At least three people on separate machines | Rebuild each node and desktop release from source and publish the hashes they get (§7). |
 | **Contributor** | Anyone | Opens issues, proposals and pull requests from their own fork. |
-| **Node operator** | Anyone running `xcr-headless-node` | Decides whether to run an updated version, and signals for or against a rule change with compute. |
+| **Node operator** | Anyone running `xcr-console` | Decides whether to run an updated version, and signals for or against a rule change with compute. |
 
 The founder, the core maintainers, and the trusted community representatives steer the project together. No one has all the answers. Every contribution counts, however small.
 
@@ -95,7 +95,7 @@ A node release, and an add, remove, or update of a core maintainer, each need au
 
 | Change | Proposal? |
 | :--- | :--- |
-| Anything that is **Tier 3** in [UPGRADES.md](UPGRADES.md) §10: state root, share validity, what a contract operation does, a ZK or STARK verifier, the meaning of a log record, or a changed line in a `tests/vectors/` file | **Required** |
+| Anything that is **Tier 3** in [UPGRADES.md](UPGRADES.md) §10: state root, share validity, what a contract operation does, a ZK or STARK verifier, the meaning of a log record, or a changed line in a `crates/*/tests/vectors/` (or `xcr-protocol/crates/*/*/tests/vectors/`) file | **Required** |
 | A new message, RPC tag or log record that other implementations must understand | **Required** |
 | A change to a parameter, to the release rule or to this document | **Required** |
 | A screen change, Tier 1 in [UPGRADES.md](UPGRADES.md) §10: a button, a website, a phone screen, the gateway, the desktop app, the CLI, or the SDK | Not needed. An issue or the pull request itself is enough. No release keys. |
@@ -145,7 +145,7 @@ also reach a released version is merged to `main` first and then copied to the r
    warnings in [RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) are warnings, not failures.
 3. **Two approvals** from maintainers, neither of them the author. A new push after an approval
    needs a fresh approval.
-4. **Code-owner approval** for the paths listed in `.github/CODEOWNERS`. Across `xcr-immutable` and `xcr-core` these are
+4. **Code-owner approval** for the paths listed in `.github/CODEOWNERS`. Across `xcr-protocol` and `xcr-core` these are
    the rules-layer crates, the vector files that pin every wire and storage format, the Tier 3
    parts of the node layer (the state root and how a node applies a seal), release signing, this
    process and the workflows.
@@ -159,10 +159,10 @@ The pull request template in `.github/` asks for each of these.
 
 ### Extra rules for the rules layer
 
-A change to a rules-layer crate in `xcr-immutable` (`xcr-types`, `xcr-codec`, `xcr-crypto`, `xcr-os-rng`,
-`xcr-ponc`, `xcr-zk`, `xcr-stark`, `xcr-consensus`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`,
-`xcr-state`, `xcr-request-handlers`), to a vector file, or to how a node applies a seal in `xcr-core`
-(`xcr-node` / `xcr-headless-node`) also needs:
+A change to a rules-layer crate in `xcr-protocol` (`xcr-primitives`, `xcr-codec`, `xcr-csprng`, `xcr-crypto`,
+`xcr-ponc`, `xcr-bulletproofs`, `xcr-stark`, `xcr-stark-circuits`, `xcr-consensus`, `xcr-epoch-kernel`,
+`xcr-state`, `xcr-wire-protocol`, `xcr-contracts`, `xcr-state-transition`), to a vector file, or to how a node applies a seal in `xcr-core`
+(`xcr-node` / `xcr-console`) also needs:
 
 - an accepted proposal, if it changes what nodes compute (§3);
 - a new `RuleSchedule` entry rather than an edit to an existing rule ([UPGRADES.md](UPGRADES.md)
@@ -182,9 +182,9 @@ file unchanged.
 | Branch | Repositories | What it holds | Who writes to it |
 | :--- | :--- | :--- | :--- |
 | `main` | Every repository | The next release. Every change lands here first. | Pull requests (today: the maintainer directly) |
-| `release/X.Y` | `xcr-immutable`, `xcr-core`, `xcr-gateway`, `xcr-ui`, `xcr-desktop`, `xcr-ios`, `xcr-android` | One release series (`0.5`, `0.6`, …): its release candidates, its point releases and fixes copied from `main`. Never merged back. | Maintainers, by copying commits from `main` |
+| `release/X.Y` | `xcr-protocol`, `xcr-core`, `xcr-gateway`, `xcr-client-shared`, `xcr-desktop`, `xcr-ios`, `xcr-android` | One release series (`0.5`, `0.6`, …): its release candidates, its point releases and fixes copied from `main`. Never merged back. | Maintainers, by copying commits from `main` |
 
-`xcr-websites` has no release branch: the websites publish from `main` (Tier 1), and their reference
+`xcr-web` has no release branch: the websites publish from `main` (Tier 1), and their reference
 pages follow the newest `xcr-core` release.
 
 Branches outside this table are short-lived work branches and are deleted once their work
@@ -196,8 +196,8 @@ release without the rest of `main`.
 
 ### Tags
 
-Tags are unchanged ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) §1): `immutable-X.Y.Z`, `core-X.Y.Z`,
-`ui-X.Y.Z`, `desktop-X.Y.N`, and `v*` for published node binaries. A release candidate adds
+Tags are unchanged ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) §1): `protocol-X.Y.Z`, `core-X.Y.Z`,
+`client-shared-X.Y.Z`, `desktop-X.Y.N`, and `v*` for published node binaries. A release candidate adds
 `-rc.N`, for example `core-0.6.0-rc.1`. Tags are always made on a `release/X.Y` branch once that
 series has one.
 
@@ -222,8 +222,8 @@ series has one.
 
 | What | Typical rhythm | Release candidate |
 | :--- | :--- | :--- |
-| Websites (`xcr-websites`) | Whenever ready | None; CI checks the reference pages |
-| Apps (`xcr-ui`, `xcr-desktop`, `xcr-ios`, `xcr-android`) and the gateway | About monthly | At least 1 week with testers, against the practice network |
+| Websites (`xcr-web`) | Whenever ready | None; CI checks the reference pages |
+| Apps (`xcr-client-shared`, `xcr-desktop`, `xcr-ios`, `xcr-android`) and the gateway | About monthly | At least 1 week with testers, against the practice network |
 | Node, Tier 2 (`xcr-core` outside consensus) | About every two months | At least 2 weeks on practice-network nodes |
 | Node, Tier 3 (rule changes) | Not more than twice a year, each change tied to a proposal | At least 4 weeks on the practice network with the deployment active there, before the Mainnet start epoch |
 | Security fixes | As needed (§9) | As short as the risk allows |
@@ -337,7 +337,7 @@ four websites names the same channel in `/.well-known/security.txt` (RFC 9116), 
 maintainer pushes straight to `main` in every repository, there is no code freeze, and CI
 reports problems after a push instead of blocking it. These settings are switched on when the
 project starts taking outside pull requests, for each of the six versioned repositories (for
-`xcr-websites`, use only `main`). Names are those used by GitHub in December 2026.
+`xcr-web`, use only `main`). Names are those used by GitHub in December 2026.
 
 **Organisation (`github.com/xcr-org` → Settings).**
 1. Authentication security: require two-factor authentication for everyone.
