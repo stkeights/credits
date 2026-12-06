@@ -20,7 +20,7 @@ Credits is split across dedicated repositories. The rules layer, the node and th
 
 ```text
 xcr-org/xcr-immutable  (tag: immutable-X.Y.Z; 13 rules crates, no external crates in Cargo.lock)
- └──► xcr-org/xcr-core  (tag: core-X.Y.Z; 16 crates, no external third-party crates in Cargo.lock)
+ └──► xcr-org/xcr-core  (tag: core-X.Y.Z; 18 crates, no external third-party crates in Cargo.lock)
        ├──► xcr-org/xcr-tui          (shared terminal wallet & node logic)
        │     ├──► xcr-org/xcr-tui-linux    (source-built Linux xcr-tui-wallet & xcr-tui-node)
        │     └──► xcr-org/xcr-tui-windows  (source-built Windows xcr-tui-wallet & xcr-tui-node)

@@ -78,13 +78,24 @@ name = "xcr-gpu-sys"
 version = "0.5.7"
 
 [[package]]
+name = "xcr-headless-node"
+version = "0.5.7"
+dependencies = [
+ "xcr-consensus",
+ "xcr-gpu-sys",
+ "xcr-node",
+ "xcr-storage",
+ "xcr-types",
+]
+
+[[package]]
 name = "xcr-net-link"
 version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-durable-fs",
  "xcr-net-protocol",
- "xcr-os-rng",
+ "xcr-net-socket",
  "xcr-types",
 ]
 
@@ -112,6 +123,10 @@ dependencies = [
  "xcr-ponc",
  "xcr-types",
 ]
+
+[[package]]
+name = "xcr-net-socket"
+version = "0.5.7"
 
 [[package]]
 name = "xcr-node"

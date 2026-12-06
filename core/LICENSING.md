@@ -20,7 +20,7 @@ Everything in this repository is free and open-source software, licensed under t
 
 ## Third-party code
 
-This core repository builds with zero external Rust crates (`Cargo.lock` contains only the 16
+This core repository builds with zero external Rust crates (`Cargo.lock` contains only the 18
 workspace crates and the 13 rules crates from [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable)).
 Reference files and test vectors copied from other projects keep their own licences, as noted
 beside them (for example the [RPO reference files](https://github.com/xcr-org/xcr-immutable/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).

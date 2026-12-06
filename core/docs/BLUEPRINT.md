@@ -89,7 +89,7 @@ flowchart TD
 Credits is organised across [`github.com/xcr-org`](https://github.com/xcr-org) (see [Release and operations](RELEASE_AND_OPERATIONS.md) for the release order and update tiers):
 
 - **`xcr-immutable`**: 13 deterministic protocol-rules crates (`xcr-types`, `xcr-codec`, `xcr-os-rng`, `xcr-crypto`, `xcr-ponc`, `xcr-zk`, `xcr-stark`, `xcr-consensus`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`, `xcr-state`, `xcr-request-handlers`) with **zero external dependencies**.
-- **`xcr-core`** *(this repository)*: 16 Rust crates with **zero external dependencies**, protocol documentation, and node and CLI installers.
+- **`xcr-core`** *(this repository)*: 18 Rust crates with **zero external dependencies**, protocol documentation, and node and CLI installers.
 - **`xcr-tui`**, **`xcr-tui-linux`**, **`xcr-tui-windows`**: Shared terminal interface (`xcr-tui`) and source-built Linux and Windows packages for the launch text wallet (`xcr-tui-wallet`) and text node (`xcr-tui-node`).
 - **`xcr-keys`**: Air-gapped key-ceremony utility for custodian release keys and Shamir backups.
 - **`xcr-gateway`**: Zero-dependency HTTP/JSON-RPC merchant POS, live browser wallet, explorer snapshotter, HTTP 402 / MCP agent payments, and `swaps/CreditAtomicSwap.sol`.

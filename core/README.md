@@ -8,7 +8,7 @@
 
 ## Overview
 
-Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **16 crates in this core repository** and the 13 rules crates in [`xcr-immutable`](https://github.com/xcr-org/xcr-immutable) (protocol rules, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
+Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **18 crates in this core repository** and the 13 rules crates in [`xcr-immutable`](https://github.com/xcr-org/xcr-immutable) (protocol rules, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
 
 | | |
 | :--- | :--- |
@@ -19,7 +19,7 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 | **Settlement** | About 150–250 ms for ordinary payments, and for private payments through the shielded pool once the wallet has made its proof (private by default from pool activation, decided by Sam on 2026-12-04). Contract operations, new accounts and claims confirm when the 60-second epoch is sealed. |
 | **Fees** | A fraction of a cent, after 3 free transfers a day. 70% goes to network workers, 15% to a long-term security pool and 15% is burned. |
 | **Quantum security** | Accounts, validator votes, multisig, network encryption and stealth addresses all combine classical and post-quantum cryptography (ML-DSA-65, ML-KEM-768). |
-| **Safety and licence** | `unsafe` code is forbidden in 14 of the 16 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
+| **Safety and licence** | `unsafe` code is forbidden in 15 of the 18 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
 
 ### Ecosystem repositories
 
@@ -100,7 +100,7 @@ The rules every node must compute identically live in [xcr-immutable](https://gi
 | `crates/xcr-sim` | Deterministic long-horizon simulations of the economic and permanent rules over 1,000 years and more (testing layer 5) |
 | `crates/xcr-testnet` | Network and attack tests: a private network of real `xcr-headless-node` processes on one machine, behind a relay that adds latency and packet loss and splits the network (testing layers 3 and 4) |
 
-`xcr-os-rng` (in `xcr-immutable`) and `xcr-gpu-sys` (in `xcr-core`) contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, set dual-stack UDP socket options, and load OpenCL on Linux. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. The workspace lint `unsafe_code = "forbid"` applies to the other 26 crates across the two repositories (14 of 16 in `xcr-core` and 12 of 13 in `xcr-immutable`).
+`xcr-os-rng` (in `xcr-immutable`), `xcr-net-socket` (in `xcr-core`), and `xcr-gpu-sys` (in `xcr-core`) contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, set dual-stack UDP socket options, and load OpenCL on Linux. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. The workspace lint `unsafe_code = "forbid"` applies to the other 27 crates across the two repositories (15 of 18 in `xcr-core` and 12 of 13 in `xcr-immutable`).
 
 ---
 

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/xcr-net-socket",
     "crates/xcr-net-link",
     "crates/xcr-storage",
     "crates/xcr-release",
@@ -9,6 +10,7 @@ members = [
     "crates/xcr-sdk",
     "crates/xcr-gpu-sys",
     "crates/xcr-node",
+    "crates/xcr-headless-node",
     "crates/xcr-node-ledger",
     "crates/xcr-node-update-daemon",
     "crates/xcr-wallet",
@@ -19,6 +21,7 @@ members = [
     "crates/xcr-testnet",
 ]
 default-members = [
+    "crates/xcr-net-socket",
     "crates/xcr-net-link",
     "crates/xcr-storage",
     "crates/xcr-release",
@@ -27,6 +30,7 @@ default-members = [
     "crates/xcr-sdk",
     "crates/xcr-gpu-sys",
     "crates/xcr-node",
+    "crates/xcr-headless-node",
     "crates/xcr-node-ledger",
     "crates/xcr-node-update-daemon",
     "crates/xcr-wallet",

@@ -173,34 +173,37 @@ fn only_the_two_operating_system_crates_may_use_unsafe_code() {
         }
     }
     allowed.sort();
+    denied.sort();
     assert_eq!(allowed, ["xcr-gpu-sys"]);
-    assert_eq!(denied, ["xcr-secrets"]);
-    // In `xcr-secrets` exactly one item allows it: the Windows module of `owner_only`. The
-    // volatile wipe every crate uses is `xcr-os-rng`'s.
+    assert_eq!(denied, ["xcr-net-socket", "xcr-secrets"]);
+    // In `xcr-secrets` exactly one item allows it (`owner_only::windows_acl`), and in
+    // `xcr-net-socket` only the Windows, Unix, and test dual-stack UDP FFI modules allow it (3 items).
     let owner_only = read_text(root().join("crates/xcr-secrets/src/owner_only.rs"));
     assert!(owner_only.contains("#[cfg(windows)]\n#[allow(unsafe_code)]\nmod windows_acl;"));
-    let mut dirs = vec![root().join("crates/xcr-secrets/src")];
-    let mut allows = 0;
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                let text = fs::read_to_string(&path).unwrap();
-                allows += text.matches("#[allow(unsafe_code)]").count();
-                assert!(
-                    !text.contains("#![allow(unsafe_code)]"),
-                    "{}",
-                    path.display()
-                );
+    for (crate_name, expected_allows) in [("xcr-secrets", 1usize), ("xcr-net-socket", 3usize)] {
+        let mut dirs = vec![root().join("crates").join(crate_name).join("src")];
+        let mut allows = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let text = fs::read_to_string(&path).unwrap();
+                    allows += text.matches("#[allow(unsafe_code)]").count();
+                    assert!(
+                        !text.contains("#![allow(unsafe_code)]"),
+                        "{}",
+                        path.display()
+                    );
+                }
             }
         }
+        assert_eq!(
+            allows, expected_allows,
+            "{crate_name} must allow unsafe code on {expected_allows} scoped module(s) only"
+        );
     }
-    assert_eq!(
-        allows, 1,
-        "xcr-secrets allows unsafe code on one module only, owner_only::windows_acl"
-    );
     let allowed = [allowed, denied].concat();
     let n = members().len();
     let readme = fs::read_to_string(root().join("README.md")).unwrap();
