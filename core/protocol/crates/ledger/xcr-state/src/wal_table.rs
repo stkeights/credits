@@ -47,16 +47,16 @@ use xcr_contracts::wire::{Addr, Amt, Bundle, Epoch, Hash, Opt, Pubkey, U8, U16, 
 
 use crate::archival::TAG_ARCHIVE;
 use crate::archival::wire::ArchivePayload;
-use crate::cancel_copilots::{Copilot, TAG_UPSERT_COPILOT};
 use crate::cancellable_sends::CancellableSend;
+use crate::cosigner_cancel::{Copilot, TAG_UPSERT_COPILOT};
 use crate::family::{
     KeyLimits, KeySpend, TAG_LIMITED_KEY_SPEND_NOTE, TAG_UPSERT_LIMITED_KEY_LIMITS,
 };
 use crate::guardian::{GuardianKey, TAG_UPSERT_GUARDIAN_KEY};
-use crate::key_records::{KeyRec, TAG_SET_KEY_RECORD};
-use crate::legacy_splits::{
+use crate::inheritance::{
     EstateEscrow, LegacyState, TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE,
 };
+use crate::key_records::{KeyRec, TAG_SET_KEY_RECORD};
 use crate::milestone_pledges::{MilestonePledge, TAG_UPSERT_MILESTONE_PLEDGE};
 use crate::offline_allowances::{Allowance, TAG_UPSERT_OFFLINE_ALLOWANCE};
 use crate::release_handover::{

@@ -39,7 +39,7 @@
 use xcr_crypto::domain_hash;
 
 use crate::archival::TAG_ARCHIVE;
-use crate::legacy_splits::TAG_UPSERT_LEGACY_STATE;
+use crate::inheritance::TAG_UPSERT_LEGACY_STATE;
 use crate::offline_allowances;
 use crate::wal_record::{
     TAG_KEEP_STEALTH_REMAINDER, TAG_RECORD_SPENT_NULLIFIERS, TAG_RETIRED_SHIELDED_POOL,
@@ -122,11 +122,11 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == TAG_KEEP_STEALTH_REMAINDER
         || tag == TAG_UPSERT_TRADE_KEY
         || tag == TAG_ARCHIVE
-        || tag == crate::cancel_copilots::TAG_UPSERT_COPILOT
+        || tag == crate::cosigner_cancel::TAG_UPSERT_COPILOT
         || tag == crate::milestone_pledges::TAG_UPSERT_MILESTONE_PLEDGE
         || tag == crate::wal_record::TAG_OPEN_SEAL
         || tag == crate::wal_record::TAG_RELEASE_HANDLE
-        || tag == crate::legacy_splits::TAG_UPSERT_ESTATE_ESCROW
+        || tag == crate::inheritance::TAG_UPSERT_ESTATE_ESCROW
         || tag == crate::key_records::TAG_SET_KEY_RECORD
         || tag == crate::wal_record::TAG_SET_TRAILING_FEE_EMS
         || tag == crate::release_handover::TAG_RECORD_SEAL_COMPUTE

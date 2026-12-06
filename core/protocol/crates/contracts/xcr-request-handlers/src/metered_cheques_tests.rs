@@ -32,16 +32,16 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The check operations as pure functions: a cash pays a payee with no Account by opening one,
-//! and a cancel writes the spent check and then its cancelled marker; both split the minimum
-//! fee by the supply rule.
+//! The metered cheque operation as a pure function: a cash writes one record that debits the
+//! drawer amount plus fee and credits the payee, and, unlike a plain cheque, never opens a
+//! Account for a payee who has none.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::checks::{
-    DigitalCheque, cheque_cancelled_marker, sign_check_cancel, sign_check_cash,
-};
 use xcr_contracts::keys::account_keypair;
-use xcr_net_protocol::rpc::NodeRpcRequest;
+use xcr_contracts::metered_cheques::{
+    MeterReading, MeteredCheque, meter_keypair, sign_metered_cash,
+};
+use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Amount, EpochId};
 
@@ -50,21 +50,25 @@ use crate::{Ctx, Outcome};
 const NOW: u64 = 1_800_000_000;
 const DRAWER: [u8; 32] = [1; 32];
 const PAYEE: [u8; 32] = [2; 32];
+const METER: [u8; 32] = [3; 32];
 
-fn with_drawer() -> LedgerState {
+fn xcr(n: u64) -> Amount {
+    Amount::from_credits(n).unwrap()
+}
+
+fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
     let mut state = LedgerState::new();
-    let kp = account_keypair(&DRAWER);
-    state.apply_in_memory(
-        WalRecord::UpsertAccount {
-            address: kp.address(),
-            public_key: kp.public_key(),
-            state: AccountState::new(
-                Amount::from_credits(50).unwrap(),
-                Amount::from_credits(50).unwrap(),
-            ),
-        },
-        true,
-    );
+    for seed in seeds {
+        let kp = account_keypair(seed);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(xcr(50), xcr(50)),
+            },
+            true,
+        );
+    }
     state
 }
 
@@ -72,39 +76,44 @@ fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
         legacy_supply_floor_bps,
+        hybrid_accounts_only: false,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn check() -> DigitalCheque {
-    DigitalCheque::issue(
-        &NetworkProfile::LocalDevnet.chain_domain(),
+fn cash_request() -> NodeRpcRequest {
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let chk = MeteredCheque::issue(
+        &chain,
         &DRAWER,
         account_keypair(&PAYEE).address(),
-        Amount::from_credits(10).unwrap(),
+        xcr(10),
         NOW + 3_600,
-        [3; 16],
+        meter_keypair(&METER).public_key(),
+        [4; 16],
     )
-    .unwrap()
-}
-
-/// Cashing for a payee with no Account writes one record that takes amount and fee from the
-/// drawer and opens the payee's Account holding the amount.
-#[test]
-fn a_cash_opens_the_payees_account_and_splits_the_fee() {
-    let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_drawer();
-    let chk = check();
-    let amount = Amount::from_credits(4).unwrap();
-    let (payee_pk, sig) = sign_check_cash(&chain, &PAYEE, &chk, amount).unwrap();
-    let req = NodeRpcRequest::CashOrCancelCheck {
+    .unwrap();
+    let reading = MeterReading::sign(&chain, &METER, &chk, xcr(4), None).unwrap();
+    let (payee_pk, sig) = sign_metered_cash(&chain, &PAYEE, &chk, &reading, xcr(3)).unwrap();
+    NodeRpcRequest::CashOrCancelMeteredCheck {
         is_cancel: false,
         check_bytes: chk.to_bytes(),
         check_id: chk.check_id,
         actor_pubkey: payee_pk,
-        actual_amount: amount,
-        actor_signature_bytes: sig,
-    };
+        actual_amount: xcr(3),
+        reading_amount: reading.cumulative_amount,
+        reading_sig: reading.meter_sig,
+        actor_sig: sig,
+    }
+}
+
+/// A cash debits the drawer first, then credits the payee, in one record whose fee splits by
+/// the supply rule.
+#[test]
+fn a_cash_pays_the_payee_in_one_record() {
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let state = with_accounts(&[DRAWER, PAYEE]);
+    let req = cash_request();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
         let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
@@ -116,56 +125,42 @@ fn a_cash_opens_the_payees_account_and_splits_the_fee() {
             WalRecord::SettleCheck {
                 account_updates,
                 fee_burned,
-                auto_onboard_account: Some((payee, _, opened)),
+                auto_onboard_account: None,
                 ..
             },
         ] = change.records.as_slice()
         else {
-            panic!("one check record that opens the payee's Pocket");
+            panic!("one check record");
         };
         assert_eq!(*fee_burned, split.burned);
-        assert_eq!(*payee, account_keypair(&PAYEE).address());
-        assert_eq!(opened.balance, amount);
         assert_eq!(
             account_updates,
-            &vec![(
-                account_keypair(&DRAWER).address(),
-                Amount::from_credits(46)
-                    .unwrap()
-                    .checked_sub(ctx.min_fee)
-                    .unwrap()
-            )]
+            &vec![
+                (
+                    account_keypair(&DRAWER).address(),
+                    xcr(47).checked_sub(ctx.min_fee).unwrap()
+                ),
+                (account_keypair(&PAYEE).address(), xcr(53)),
+            ]
         );
     }
 }
 
-/// A cancel writes the spent check, then its cancelled marker.
+/// A payee with no Account is refused rather than given one.
 #[test]
-fn a_cancel_writes_the_check_then_its_marker() {
+fn a_payee_without_an_account_is_refused() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_drawer();
-    let chk = check();
-    let (_, drawer_pk, sig) = sign_check_cancel(&chain, &DRAWER, &chk.check_id);
-    let req = NodeRpcRequest::CashOrCancelCheck {
-        is_cancel: true,
-        check_bytes: chk.to_bytes(),
-        check_id: chk.check_id,
-        actor_pubkey: drawer_pk,
-        actual_amount: Amount::ZERO,
-        actor_signature_bytes: sig,
-    };
-    let ctx = ctx(5_000);
-    let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
-        panic!("a valid cancel writes");
-    };
-    assert_eq!(change.fees, vec![crate::charge_split(5_000, ctx.min_fee)]);
-    let [
-        WalRecord::SettleCheck { check_id, .. },
-        WalRecord::RecordSpentNullifiers { nullifiers },
-    ] = change.records.as_slice()
+    let state = with_accounts(&[DRAWER]);
+    let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {
+        accepted: false,
+        message,
+        ..
+    })) = crate::execute(&chain, &cash_request(), &state, &ctx(0))
     else {
-        panic!("the check, then its marker");
+        panic!("refused");
     };
-    assert_eq!(*check_id, chk.check_id);
-    assert_eq!(nullifiers, &vec![cheque_cancelled_marker(&chk.check_id)]);
+    assert_eq!(
+        message,
+        "rejected: the payee has no Pocket to be paid into (open one, then cash again)"
+    );
 }

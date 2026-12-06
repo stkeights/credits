@@ -53,7 +53,7 @@
 //! the send's own id stays spent after pruning, so the send cannot be made again either.
 
 use xcr_consensus::ProtocolRules;
-use xcr_contracts::cancel_copilot::{
+use xcr_contracts::cosigner_cancel::{
     CopilotCancelSend, CopilotChange, SendState, check_copilot_cancel, check_copilot_registration,
     copilot_cancel_digest, copilot_register_digest, effective_copilot,
 };

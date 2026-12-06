@@ -32,17 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Limited keys (`xcrlimitkey1_`) and covered fees.**
-//!
-//! 1. **Limited keys:** give an app, a script or an agent its own signing key (`session_pubkey`)
-//!    with a spending cap, one allowed recipient and an expiry, all enforced by consensus
-//!    (`max_spend`, `allowed_recipient`, `expiry_unix`). Your Account key never reaches the app,
-//!    and you can revoke the limited key in one round trip. Unless someone covers it, each
-//!    payment's network fee counts toward the cap too, so the key can never cost the owner
-//!    more than `max_spend`.
-//! 2. **Covered fees:** a merchant or onboarding helper co-signs and pays the `0.0005 XCR`
-//!    network fee, so a new user can pay without holding XCR for fees. Wallets use this through
-//!    `checkout::FeeCoverRequest`.
+//! Scoped session spending keys (`LimitedKeyGrant`, `LimitedKeyAdjustment`).
 
 use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
@@ -371,28 +361,7 @@ pub fn limited_key_revoke_digest(chain: &ChainDomain, session_id: &Hash32) -> Ha
     chain_domain_hash("XCR.LIMITED_KEY.REVOKE.V2", chain, &[session_id.as_bytes()])
 }
 
-/// Digest signed by whoever covers the `fee` for `spend_id`.
-pub fn covered_fee_digest(chain: &ChainDomain, spend_id: &Hash32, fee: Amount) -> Hash32 {
-    chain_domain_hash(
-        "XCR.COVERED_FEE.V2",
-        chain,
-        &[spend_id.as_bytes(), &fee.bits().to_le_bytes()],
-    )
-}
-
-pub fn sign_covered_fee(
-    chain: &ChainDomain,
-    sponsor_master_seed: &[u8; 32],
-    spend_id: &Hash32,
-    fee: Amount,
-) -> (Address, PublicKey, Vec<u8>) {
-    let mut kp = crate::keys::account_keypair(sponsor_master_seed);
-    let msg = covered_fee_digest(chain, spend_id, fee);
-    let sig_vec = crate::keys::sign_self_contained(&mut kp, msg.as_bytes());
-    let signature_bytes = sig_vec;
-    (kp.address(), kp.public_key(), signature_bytes)
-}
-
+/// Signs a session-key revocation digest with the owner's account seed.
 pub fn sign_limited_key_revoke(
     chain: &ChainDomain,
     owner_master_seed: &[u8; 32],
@@ -487,6 +456,7 @@ pub fn verify_limited_key_adjust_sig_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fee_sponsorship::{covered_fee_digest, sign_covered_fee};
 
     #[test]
     fn scoped_limited_key_enforces_recipient_and_supports_covered_fees() {

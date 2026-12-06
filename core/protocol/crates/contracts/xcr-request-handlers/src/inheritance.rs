@@ -46,14 +46,14 @@
 //! the Safety Vault's ([`crate::vault`]), through [`execute_at_epoch`] rather than
 //! [`crate::execute`].
 
-use xcr_contracts::legacy::{
+use xcr_contracts::inheritance::{
     LEGACY_STATUS_QUERY_EPOCH_SLACK, heartbeat_ping_digest, legacy_cancel_claim_digest,
     legacy_set_policy_digest, legacy_status_query_digest,
 };
 use xcr_contracts::vault::verify_owner_sig_in;
 use xcr_crypto::domain_hash;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_net_protocol::rpc_legacy::{
+use xcr_net_protocol::rpc_inheritance::{
     FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
     LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, MAX_FINALIZED_LEGACY_PAGE_BYTES,
     ProofOfLifeWire,

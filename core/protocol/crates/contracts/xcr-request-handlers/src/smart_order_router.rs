@@ -39,8 +39,9 @@
 
 use std::collections::BTreeMap;
 
-use xcr_contracts::liquidity_pools::{best_price_swap_digest, pool_swap_out, verify_pool_sig_in};
+use xcr_contracts::amm_pools::{pool_swap_out, verify_pool_sig_in};
 use xcr_contracts::order_book::LimitOrder;
+use xcr_contracts::smart_order_router::best_price_swap_digest;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, StoredOrder, WalRecord};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};

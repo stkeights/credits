@@ -106,7 +106,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
 }
 
 fn cancel_copilot(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::cancel_copilot::*;
+    use crate::cosigner_cancel::*;
     let m = "cancel_copilot";
     let set_bob = CopilotChange::Set(w.bob_pk);
     let encoded = set_bob.encode();
@@ -253,7 +253,7 @@ fn cancellable_sends(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn checks(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::checks::*;
+    use crate::cheques::*;
     let m = "checks";
     DigitalCheque::issue(c, &ALICE, w.bob, Amount::ZERO, NOW + 60, SALT)
         .err()
@@ -761,7 +761,8 @@ fn held_and_drops(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn htlc(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::htlc_offers::*;
+    use crate::atomic_swap_offers::*;
+    use crate::htlc::*;
     let m = "htlc_offers";
     let (preimage, hashlock) = generate_htlc_secret(&[0x19; 32]);
     ensure(
@@ -1086,7 +1087,7 @@ fn lanes(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn legacy(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::legacy::*;
+    use crate::inheritance::*;
     use crate::vault::*;
     let m = "legacy";
     ensure(
@@ -1182,7 +1183,7 @@ fn legacy(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn limited_keys(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::limited_keys::*;
+    use crate::session_keys::*;
     let m = "limited_keys";
     LimitedKeyGrant::issue(c, &ALICE, Amount::ZERO, None, NOW + 60, [0x11; 32])
         .err()
@@ -1252,7 +1253,8 @@ fn limited_keys(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn liquidity(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::liquidity_pools::*;
+    use crate::amm_pools::*;
+    use crate::smart_order_router::*;
     let m = "liquidity_pools";
     let _ = w;
     ensure(m, "swap_refuse", pool_swap_out(0, 1_000, 1).is_none())?;
@@ -1340,7 +1342,7 @@ fn liquidity(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn metered(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::metered_checks::*;
+    use crate::metered_cheques::*;
     let m = "metered_checks";
     let meter_secret = [0x4d; 32];
     let meter_pk = meter_keypair(&meter_secret).public_key();
@@ -1591,7 +1593,7 @@ fn offline(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn onchain_names(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::onchain_names::*;
+    use crate::handles::*;
     let m = "onchain_names";
     ensure(
         m,
@@ -1967,7 +1969,8 @@ fn polls(c: &ChainDomain, w: &Who) -> Result<String, String> {
 }
 
 fn prices(c: &ChainDomain, w: &Who) -> Result<String, String> {
-    use crate::price_feeds::*;
+    use crate::fiat_indexed_pay::*;
+    use crate::oracle_feeds::*;
     let m = "price_feeds";
     ensure(m, "feed_accept", is_valid_feed_id("USD/XCR"))?;
     ensure(

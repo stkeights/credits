@@ -35,9 +35,10 @@
 //! Applying a log record to the in-memory state.
 
 mod accounts;
-mod cancel_copilot;
+mod amm_pools;
 mod cancellable_sends;
-mod checks;
+mod cheques;
+mod cosigner_cancel;
 mod deeds;
 mod deposit_filters;
 mod drops;
@@ -47,11 +48,9 @@ mod group_pledges;
 mod handles;
 mod held_payments;
 mod htlc;
+mod inheritance;
 mod keys;
 mod lanes;
-mod legacy;
-mod limited_keys;
-mod liquidity_pools;
 mod milestone_pledges;
 mod offline_allowance;
 mod orders;
@@ -61,6 +60,7 @@ mod pq_pool;
 mod prices;
 mod script_vaults;
 mod seal;
+mod session_keys;
 mod tokens;
 mod vault;
 

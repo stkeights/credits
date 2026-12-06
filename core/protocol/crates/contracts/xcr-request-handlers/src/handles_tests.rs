@@ -37,8 +37,8 @@
 //! table.
 
 use xcr_consensus::{HandleExpiryRules, NetworkProfile, RuleSchedule};
+use xcr_contracts::handles::{sign_handle_register, sign_handle_release};
 use xcr_contracts::keys::account_keypair;
-use xcr_contracts::onchain_names::{sign_handle_register, sign_handle_release};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Amount, EpochId, FeeSplit};

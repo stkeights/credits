@@ -48,9 +48,9 @@ use super::wire::{
     MAX_PQ_POOL_TX_BYTES,
 };
 use xcr_codec::wire_table;
-use xcr_contracts::checks::DigitalCheque;
-use xcr_contracts::htlc_offers::AtomicSwapOffer;
-use xcr_contracts::metered_checks::MeteredCheque;
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+use xcr_contracts::cheques::DigitalCheque;
+use xcr_contracts::metered_cheques::MeteredCheque;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
     Addr, Amt, Bytes, Epoch, ExactBytes, Flag, Hash, Kem, List8, NonEmptyBytes, Opt, Pubkey, Raw,
@@ -58,9 +58,10 @@ use xcr_contracts::wire::{
 };
 
 use crate::p2p::BtcHeaders;
-use crate::rpc_family_guardian::{GuardianRegistration, LimitedKeyAdjust};
+use crate::rpc_family::LimitedKeyAdjust;
+use crate::rpc_guardian::GuardianRegistration;
+use crate::rpc_inheritance::{CancelClaim, Heartbeat, SetPolicy, StatusQuery};
 use crate::rpc_key_rotation::{EscapeRegistration, KeyRotation};
-use crate::rpc_legacy::{CancelClaim, Heartbeat, SetPolicy, StatusQuery};
 use crate::rpc_node_update::SeedChunk;
 use crate::rpc_vault::{Deposit, EmergencyCancel, QueueWithdrawal};
 

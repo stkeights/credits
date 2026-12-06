@@ -37,8 +37,8 @@
 //! and two sends to one recipient that fall due at one seal credit it both amounts.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::cancel_copilot::{CopilotChange, sign_copilot_cancel, sign_copilot_register};
 use xcr_contracts::cancellable_sends::sign_cancellable_send;
+use xcr_contracts::cosigner_cancel::{CopilotChange, sign_copilot_cancel, sign_copilot_register};
 use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{CANCELLABLE_CANCELLED, CANCELLABLE_SETTLED, LedgerState, WalRecord};

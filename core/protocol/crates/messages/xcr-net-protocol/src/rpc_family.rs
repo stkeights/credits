@@ -32,9 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The records carried by the Family Accounts and guardian key messages (`NodeRpcRequest` tags
-//! 120-123, `NodeRpcResponse` tags 75-76) and the layout of each. The messages themselves are
-//! lines of `rpc/request_table.rs` and `rpc/response_table.rs`.
+//! Wire encodings for scoped session/family key adjustments and spending records
+//! (`LimitedKeyAdjustWire`, `FamilyAccountWire`).
 
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Bytes, Flag01, Hash, List8, Opt, Pubkey, Sig, U32, U64};
@@ -45,19 +44,6 @@ use crate::rpc::MAX_LIMITED_KEY_GRANT_BYTES;
 
 /// Most recent spends a [`FamilyAccountWire`] reply carries.
 pub const MAX_FAMILY_ACCOUNT_SPENDS: usize = 32;
-
-/// Registers a fresh vault guardian key for `owner`, signed by the account's hybrid key
-/// (`xcr_sdk::guardian_keys`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GuardianRegistrationWire {
-    pub tx_id: Hash32,
-    pub owner: Address,
-    pub owner_pubkey: PublicKey,
-    pub generation: u32,
-    pub new_root: Hash32,
-    pub active_from_unix: u64,
-    pub sig: Vec<u8>,
-}
 
 /// Changes an existing limited key's spending cap and end date, signed by the key's owner.
 /// `version` must be higher than any earlier change, so an old change can't be replayed.
@@ -72,17 +58,6 @@ pub struct LimitedKeyAdjustWire {
     pub expiry_unix: u64,
     pub owner_pubkey: PublicKey,
     pub sig: Vec<u8>,
-}
-
-/// An account's guardian key record. `registered` is false (and the rest zero) when it has none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GuardianKeyWire {
-    pub owner: Address,
-    pub registered: bool,
-    pub generation: u32,
-    pub root: Hash32,
-    pub active_from_unix: u64,
-    pub previous_root: Hash32,
 }
 
 /// One payment made with a limited key: `(spend_id, recipient, amount, fee, unix)`.
@@ -101,26 +76,10 @@ pub struct FamilyAccountWire {
 }
 
 struct_codec! {
-    /// A guardian key registration.
-    pub(crate) GuardianRegistration for GuardianRegistrationWire {
-        tx_id: Hash, owner: Addr, owner_pubkey: Pubkey, generation: U32, new_root: Hash,
-        active_from_unix: U64, sig: Sig,
-    }
-}
-
-struct_codec! {
     /// A change to a limited key's cap and end date.
     pub(crate) LimitedKeyAdjust for LimitedKeyAdjustWire {
         tx_id: Hash, grant_bytes: Bytes(MAX_LIMITED_KEY_GRANT_BYTES), version: U32, max_spend: Amt,
         expiry_unix: U64, owner_pubkey: Pubkey, sig: Sig,
-    }
-}
-
-struct_codec! {
-    /// An account's guardian key record.
-    pub(crate) GuardianKey for GuardianKeyWire {
-        owner: Addr, registered: Flag01, generation: U32, root: Hash, active_from_unix: U64,
-        previous_root: Hash,
     }
 }
 
@@ -151,6 +110,7 @@ pub type FamilyPocketWire = FamilyAccountWire;
 mod tests {
     use super::*;
     use crate::rpc::{NodeRpcRequest, NodeRpcResponse};
+    use crate::rpc_guardian::{GuardianKeyWire, GuardianRegistrationWire};
     use xcr_crypto::SignatureScheme;
 
     fn pk(b: u8) -> PublicKey {

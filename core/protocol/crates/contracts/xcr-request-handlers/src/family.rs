@@ -35,11 +35,11 @@
 //! Family Accounts: a limited key's cap and end date, and the record of what it spent
 //! (RPC tags 122-123).
 
-use xcr_contracts::limited_keys::{
+use xcr_contracts::session_keys::{
     LimitedKeyGrant, limited_key_adjust_digest, verify_limited_key_adjust_sig_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_net_protocol::rpc_family_guardian::{
+use xcr_net_protocol::rpc_family::{
     FamilyAccountWire, LimitedKeyAdjustWire, MAX_FAMILY_ACCOUNT_SPENDS,
 };
 use xcr_state::{LedgerState, StoredLimitedKeyLimits, WalRecord};

@@ -32,135 +32,131 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The metered cheque operation as a pure function: a cash writes one record that debits the
-//! drawer amount plus fee and credits the payee, and, unlike a plain cheque, never opens a
-//! Account for a payee who has none.
+//! The co-pilot registration as a pure function: one record that takes the fee, split by the
+//! supply rule, and a replacement that waits for the longest cancel window from the seal's
+//! time.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
+use xcr_contracts::cosigner_cancel::{CopilotChange, sign_copilot_register};
 use xcr_contracts::keys::account_keypair;
-use xcr_contracts::metered_checks::{
-    MeterReading, MeteredCheque, meter_keypair, sign_metered_cash,
-};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_types::{AccountState, Amount, EpochId};
+use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 
-use crate::{Ctx, Outcome};
+use crate::{Change, Ctx, Outcome};
 
-const NOW: u64 = 1_800_000_000;
-const DRAWER: [u8; 32] = [1; 32];
-const PAYEE: [u8; 32] = [2; 32];
-const METER: [u8; 32] = [3; 32];
+const NOW: u64 = 1_900_000_000;
+const OWNER: [u8; 32] = [0xA1; 32];
 
-fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
-}
-
-fn with_accounts(seeds: &[[u8; 32]]) -> LedgerState {
+fn with_owner() -> LedgerState {
     let mut state = LedgerState::new();
-    for seed in seeds {
-        let kp = account_keypair(seed);
-        state.apply_in_memory(
-            WalRecord::UpsertAccount {
-                address: kp.address(),
-                public_key: kp.public_key(),
-                state: AccountState::new(xcr(50), xcr(50)),
-            },
-            true,
-        );
-    }
+    let kp = account_keypair(&OWNER);
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            state: AccountState::new(
+                Amount::from_credits(50).unwrap(),
+                Amount::from_credits(50).unwrap(),
+            ),
+        },
+        true,
+    );
     state
 }
 
 fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
-    let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     Ctx {
         legacy_supply_floor_bps,
-        hybrid_accounts_only: false,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
 
-fn cash_request() -> NodeRpcRequest {
-    let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let chk = MeteredCheque::issue(
-        &chain,
-        &DRAWER,
-        account_keypair(&PAYEE).address(),
-        xcr(10),
-        NOW + 3_600,
-        meter_keypair(&METER).public_key(),
-        [4; 16],
-    )
-    .unwrap();
-    let reading = MeterReading::sign(&chain, &METER, &chk, xcr(4), None).unwrap();
-    let (payee_pk, sig) = sign_metered_cash(&chain, &PAYEE, &chk, &reading, xcr(3)).unwrap();
-    NodeRpcRequest::CashOrCancelMeteredCheck {
-        is_cancel: false,
-        check_bytes: chk.to_bytes(),
-        check_id: chk.check_id,
-        actor_pubkey: payee_pk,
-        actual_amount: xcr(3),
-        reading_amount: reading.cumulative_amount,
-        reading_sig: reading.meter_sig,
-        actor_sig: sig,
+fn set_copilot(chain: &ChainDomain, seed: [u8; 32], fee: Amount, salt: u8) -> NodeRpcRequest {
+    let change = CopilotChange::Set(account_keypair(&seed).public_key());
+    let s = sign_copilot_register(chain, &OWNER, change, 0, fee, [salt; 16]).unwrap();
+    NodeRpcRequest::RegisterCopilot {
+        tx_id: s.tx_id,
+        owner: s.owner,
+        owner_pubkey: s.owner_pubkey,
+        copilot: s.change.target(),
+        effective_from_unix: s.effective_from_unix,
+        fee: s.fee,
+        salt: s.salt,
+        sig: s.sig,
     }
 }
 
-/// A cash debits the drawer first, then credits the payee, in one record whose fee splits by
-/// the supply rule.
+fn write(chain: &ChainDomain, req: &NodeRpcRequest, state: &mut LedgerState, ctx: &Ctx) -> Change {
+    let Some(Outcome::Write(change)) = crate::execute(chain, req, state, ctx) else {
+        panic!("a valid registration writes");
+    };
+    for record in change.records.clone() {
+        state.apply_in_memory(record, true);
+    }
+    change
+}
+
+fn receipt_message(change: Change) -> String {
+    match change.reply.into_response(Hash32::ZERO) {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        } => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The first co-pilot is in force at once, in one record that takes the fee from the owner;
+/// a replacement waits for the longest cancel window.
 #[test]
-fn a_cash_pays_the_payee_in_one_record() {
-    let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_accounts(&[DRAWER, PAYEE]);
-    let req = cash_request();
+fn a_registration_takes_its_fee_and_a_replacement_waits() {
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
-            panic!("a valid cash writes");
-        };
-        let split = crate::charge_split(floor, ctx.min_fee);
+        let fee = ctx.min_fee;
+        let mut state = with_owner();
+        let change = write(
+            &chain,
+            &set_copilot(&chain, [0xC4; 32], fee, 1),
+            &mut state,
+            &ctx,
+        );
+        let split = crate::charge_split(floor, fee);
         assert_eq!(change.fees, vec![split]);
         let [
-            WalRecord::SettleCheck {
+            WalRecord::UpsertCopilot {
                 account_updates,
                 fee_burned,
-                auto_onboard_account: None,
                 ..
             },
         ] = change.records.as_slice()
         else {
-            panic!("one check record");
+            panic!("one co-pilot record");
         };
         assert_eq!(*fee_burned, split.burned);
         assert_eq!(
-            account_updates,
-            &vec![
-                (
-                    account_keypair(&DRAWER).address(),
-                    xcr(47).checked_sub(ctx.min_fee).unwrap()
-                ),
-                (account_keypair(&PAYEE).address(), xcr(53)),
-            ]
+            account_updates[0].1,
+            Amount::from_credits(50).unwrap().checked_sub(fee).unwrap()
+        );
+        let message = receipt_message(change);
+        assert_eq!(message, "your co-pilot is set and in force now");
+
+        let change = write(
+            &chain,
+            &set_copilot(&chain, [0xD5; 32], fee, 2),
+            &mut state,
+            &ctx,
+        );
+        let message = receipt_message(change);
+        assert_eq!(
+            message,
+            format!(
+                "recorded: the change takes effect in {} s; until then your co-pilot stays as it is",
+                ctx.cancel_window.max_secs
+            )
         );
     }
-}
-
-/// A payee with no Account is refused rather than given one.
-#[test]
-fn a_payee_without_an_account_is_refused() {
-    let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let state = with_accounts(&[DRAWER]);
-    let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {
-        accepted: false,
-        message,
-        ..
-    })) = crate::execute(&chain, &cash_request(), &state, &ctx(0))
-    else {
-        panic!("refused");
-    };
-    assert_eq!(
-        message,
-        "rejected: the payee has no Pocket to be paid into (open one, then cash again)"
-    );
 }

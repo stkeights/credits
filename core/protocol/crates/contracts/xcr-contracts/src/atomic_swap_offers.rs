@@ -32,95 +32,12 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **HTLC Conditional Escrows & Peer-to-Peer Atomic Swap Order Intents** (`xcroffer1_`).
-//!
-//! Enables trustless cross-chain atomic swaps (`XCR <-> BTC / Lightning`) and conditional
-//! commercial escrows with **zero custodial `TrustLines`, zero bridges, and zero freeze keys**:
-//! 1. Maker generates `(preimage, hashlock = SHA256(preimage))` via [`generate_htlc_secret`] and
-//!    publishes a signed [`AtomicSwapOffer`] (`xcroffer1_...`).
-//! 2. Both legs lock funds under the identical `hashlock` (with maker's timelock longer than taker's).
-//! 3. Revealing `preimage` to claim one leg automatically exposes `preimage` on-chain so the
-//!    counterparty claims the second leg; if abandoned, both sides refund 100% after `expiry_unix`.
-
-use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash, sha256};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+//! P2P cross-chain atomic swap offer intents (`AtomicSwapOffer`) and counter-asset launch gates.
 
 use xcr_codec::hex::{hex_decode, hex_encode};
+use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
+use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
-/// Generates a fresh `(preimage, sha256_hashlock)` pair for a cross-chain HTLC atomic swap.
-pub fn generate_htlc_secret(entropy: &[u8; 32]) -> ([u8; 32], Hash32) {
-    let preimage = domain_hash("XCR.HTLC.PREIMAGE.V1", &[entropy]).0;
-    let hashlock = Hash32(sha256(&preimage));
-    (preimage, hashlock)
-}
-
-/// Verifies `SHA-256(preimage) == hashlock` (compatible with Bitcoin `OP_SHA256` & Lightning HTLCs).
-#[inline]
-pub fn verify_htlc_preimage(preimage: &[u8; 32], hashlock: &Hash32) -> bool {
-    Hash32(sha256(preimage)) == *hashlock
-}
-
-/// Computes the canonical `escrow_id` and signing digest for locking an on-chain HTLC.
-#[allow(clippy::too_many_arguments)]
-pub fn htlc_lock_signing_digest(
-    chain: &ChainDomain,
-    sender: &Address,
-    recipient: &Address,
-    amount: Amount,
-    fee: Amount,
-    hashlock: &Hash32,
-    expiry_unix: u64,
-    salt: &[u8; 16],
-) -> Hash32 {
-    chain_domain_hash(
-        "XCR.HTLC.LOCK_MSG.V2",
-        chain,
-        &[
-            sender.as_bytes(),
-            recipient.as_bytes(),
-            &amount.bits().to_le_bytes(),
-            &fee.bits().to_le_bytes(),
-            hashlock.as_bytes(),
-            &expiry_unix.to_le_bytes(),
-            salt,
-        ],
-    )
-}
-
-/// Signs an `HtlcLock` request with the sender's `Spending Account` keypair.
-#[allow(clippy::too_many_arguments)]
-pub fn sign_htlc_lock(
-    chain: &ChainDomain,
-    master_seed: &[u8; 32],
-    recipient: &Address,
-    amount: Amount,
-    fee: Amount,
-    hashlock: &Hash32,
-    expiry_unix: u64,
-    salt: [u8; 16],
-) -> (Address, PublicKey, Hash32, Vec<u8>) {
-    let mut kp = crate::keys::account_keypair(master_seed);
-    let sender = kp.address();
-    let pk = kp.public_key();
-    let escrow_id = htlc_lock_signing_digest(
-        chain,
-        &sender,
-        recipient,
-        amount,
-        fee,
-        hashlock,
-        expiry_unix,
-        &salt,
-    );
-    let sig_vec = crate::keys::sign_self_contained(&mut kp, escrow_id.as_bytes());
-    let signature_bytes = sig_vec;
-    (sender, pk, escrow_id, signature_bytes)
-}
-
-/// Whether `CreditAtomicSwap.sol` (the EVM swap contract in the `xcr-gateway` repository) has
-/// had its independent audit. It has not, so the project deploys it nowhere. Setting this does
-/// not open a coin: [`swap_offer_open_on_mainnet`] lists Bitcoin, Litecoin and Lightning
-/// (`docs/BITCOIN_ETHEREUM_XRP.md` §5).
 pub const EVM_SWAP_CONTRACT_AUDITED: bool = false;
 
 /// Whether a swap against `counter_asset` settles with a script HTLC that needs no contract of
@@ -413,15 +330,14 @@ impl AtomicSwapOffer {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::htlc::generate_htlc_secret;
 
     #[test]
-    fn htlc_preimage_and_signed_swap_offer_roundtrip() {
-        let (preimage, hashlock) = generate_htlc_secret(&[0x71; 32]);
-        assert!(verify_htlc_preimage(&preimage, &hashlock));
-        assert!(!verify_htlc_preimage(&[0u8; 32], &hashlock));
-
+    fn signed_swap_offer_uri_roundtrip() {
+        let (_preimage, hashlock) = generate_htlc_secret(&[0x71; 32]);
         let offer = AtomicSwapOffer::sign_new(
             &crate::TEST_CHAIN,
             &[0x33; 32],
@@ -439,7 +355,6 @@ mod tests {
             AtomicSwapOffer::from_uri(&crate::TEST_CHAIN, &uri).expect("valid swap offer URI");
         assert_eq!(parsed, offer);
     }
-
     /// Launch lists Bitcoin, Litecoin and Lightning. Ethereum and the other coins stay closed.
     #[test]
     fn mainnet_lists_bitcoin_litecoin_and_lightning() {

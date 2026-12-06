@@ -356,7 +356,7 @@ pub enum NodeRpcRequest {
         name: String,
     },
     /// The owner gives `@name.xcr` back to the open namespace
-    /// (`xcr_contracts::onchain_names::handle_release_digest`).
+    /// (`xcr_contracts::handles::handle_release_digest`).
     ReleaseHandle {
         tx_id: Hash32,
         normalized_name: String,
@@ -666,7 +666,7 @@ pub enum NodeRpcRequest {
     },
     /// Registers a fresh vault guardian key, signed by the account's hybrid key (tag 120,
     /// `docs/QUANTUM_READINESS.md` item 12).
-    RegisterGuardianKey(crate::rpc_family_guardian::GuardianRegistrationWire),
+    RegisterGuardianKey(crate::rpc_guardian::GuardianRegistrationWire),
     /// Reads an account's guardian key record (read-only, tag 121). Answered with
     /// [`NodeRpcResponse::GuardianKeyRecord`].
     GetGuardianKey {
@@ -674,7 +674,7 @@ pub enum NodeRpcRequest {
     },
     /// Changes a limited key's spending cap and end date, signed by its owner (tag 122). Family
     /// Accounts use it to raise or lower a child's cap without a new key.
-    AdjustLimitedKey(crate::rpc_family_guardian::LimitedKeyAdjustWire),
+    AdjustLimitedKey(crate::rpc_family::LimitedKeyAdjustWire),
     /// What the network knows about one limited key, with its latest payments (read-only, tag
     /// 123). Answered with [`NodeRpcResponse::FamilyAccountRecord`].
     GetFamilyAccount {
@@ -750,13 +750,13 @@ pub enum NodeRpcRequest {
         owner: Address,
     },
     /// Sets, updates, or clears an account's multi-recipient `LegacySplitPolicy` (`tag 184`).
-    SetLegacySplitPolicy(crate::rpc_legacy::LegacySetPolicyWire),
+    SetLegacySplitPolicy(crate::rpc_inheritance::LegacySetPolicyWire),
     /// Zero-fee signed check-in resetting `last_active_epoch` (`tag 185`).
-    ProofOfLife(crate::rpc_legacy::ProofOfLifeWire),
+    ProofOfLife(crate::rpc_inheritance::ProofOfLifeWire),
     /// Owner or WOTS+ Guardian 1-tap veto cancelling an active legacy claim (`tag 187`).
     /// (Beginning a claim and finalizing a distribution, tags 186 and 188, are retired: every
     /// node does both at the epoch seal.)
-    CancelLegacyClaim(crate::rpc_legacy::LegacyCancelClaimWire),
+    CancelLegacyClaim(crate::rpc_inheritance::LegacyCancelClaimWire),
     /// A page of **strictly finalized** legacy distributions from `start_index`, so wallets
     /// never scan living plans (`tag 209`).
     GetFinalizedLegacies {
@@ -765,7 +765,7 @@ pub enum NodeRpcRequest {
     /// The status of the sender's own Legacy Split plan, signed by the owner over
     /// `(network, epoch, owner)` (`tag 210`). It replaces tag 189, which answered anyone who
     /// named an address.
-    GetOwnLegacyStatus(crate::rpc_legacy::LegacyStatusQueryWire),
+    GetOwnLegacyStatus(crate::rpc_inheritance::LegacyStatusQueryWire),
     /// Unlocks Mainnet Epoch 0 with a Bitcoin header chain (`tag 190`): the consecutive 80-byte
     /// headers from the block after the release's pinned checkpoint up to at least the sixth
     /// confirmation of the first block of 2027 (`xcr_consensus::btc_genesis`). On the wire: a
@@ -1193,9 +1193,9 @@ pub enum NodeRpcResponse {
         states: Vec<OfflineAllowanceWire>,
     },
     /// An account's guardian key record (tag 75).
-    GuardianKeyRecord(crate::rpc_family_guardian::GuardianKeyWire),
+    GuardianKeyRecord(crate::rpc_guardian::GuardianKeyWire),
     /// One limited key's state, owner changes and latest payments (tag 76).
-    FamilyAccountRecord(crate::rpc_family_guardian::FamilyAccountWire),
+    FamilyAccountRecord(crate::rpc_family::FamilyAccountWire),
     /// Pending cancellable sends from or to the queried address, at most
     /// [`MAX_CANCELLABLE_SENDS_REPLY`], with the node's clock and the grace after each deadline
     /// before the send settles, so a wallet can show "cancellable for 12 min".
@@ -1222,12 +1222,12 @@ pub enum NodeRpcResponse {
     /// On-chain `VaultState` snapshot (`tag 110`).
     VaultInfo(crate::rpc_vault::VaultInfoWire),
     /// Metadata-only Heartbeat Legacy Split status for the account owner (`tag 111`).
-    LegacyOwnerStatus(crate::rpc_legacy::LegacyOwnerStatusWire),
+    LegacyOwnerStatus(crate::rpc_inheritance::LegacyOwnerStatusWire),
     /// Page of **strictly finalized** legacy distributions (`tag 112`).
     FinalizedLegacyPage {
         total_finalized: u32,
         start_index: u32,
-        entries: Vec<crate::rpc_legacy::FinalizedLegacyEntryWire>,
+        entries: Vec<crate::rpc_inheritance::FinalizedLegacyEntryWire>,
     },
     /// Live P2P self-update, canary wave, and Phase B signalling status (`tag 113`).
     NodeUpdateStatus(crate::rpc_node_update::NodeUpdateStatusWire),
@@ -1268,7 +1268,7 @@ pub enum NodeRpcResponse {
         truncated: bool,
     },
     /// What happened to a cheque (`tag 123`): `status` is 0 neither cashed nor cancelled,
-    /// 1 cashed, 2 cancelled by its drawer (`xcr_contracts::checks::CHECK_STATUS_*`).
+    /// 1 cashed, 2 cancelled by its drawer (`xcr_contracts::cheques::CHECK_STATUS_*`).
     CheckStatus {
         check_id: Hash32,
         status: u8,

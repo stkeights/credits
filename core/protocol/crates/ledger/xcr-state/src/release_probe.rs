@@ -7,7 +7,7 @@ use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
 use crate::radix_merkle::RadixMerkleSet;
-use crate::wal_codec::{decode_var_count, is_known_wal_tag, is_retired_wal_tag};
+use crate::wal_header::{decode_var_count, is_known_wal_tag, is_retired_wal_tag};
 use crate::{
     DailyLimitExceeded, FreeTransferOffSealDay, LedgerState, MAX_NULLIFIERS_PER_RECORD, SealClock,
     TAG_KEEP_STEALTH_REMAINDER, TAG_RECORD_SPENT_NULLIFIERS, TAG_RELEASE_HANDLE,

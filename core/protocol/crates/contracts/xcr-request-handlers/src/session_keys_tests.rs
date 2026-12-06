@@ -36,8 +36,9 @@
 //! then the owner's note, and its fee counts against the key's cap unless someone covers it.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
+use xcr_contracts::fee_sponsorship::sign_covered_fee;
 use xcr_contracts::keys::account_keypair;
-use xcr_contracts::limited_keys::{LimitedKeyGrant, sign_covered_fee};
+use xcr_contracts::session_keys::LimitedKeyGrant;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Address, Amount, ChainDomain, EpochId};
@@ -185,7 +186,7 @@ fn an_uncovered_fee_above_the_multiple_is_refused() {
         LimitedKeyGrant::issue(&chain, &OWNER, xcr(10), None, NOW + 3_600, [4; 32]).unwrap();
     let shop = account_keypair(&SHOP).address();
     let too_much = Amount::from_bits(
-        ctx.min_fee.bits() * crate::limited_keys::LIMITED_KEY_MAX_FEE_MULTIPLE + 1,
+        ctx.min_fee.bits() * crate::session_keys::LIMITED_KEY_MAX_FEE_MULTIPLE + 1,
     );
     let req = spend(&chain, &grant, shop, xcr(1), too_much, None);
     let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {

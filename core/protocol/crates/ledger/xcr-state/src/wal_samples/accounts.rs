@@ -44,11 +44,11 @@ use xcr_types::{
 
 use super::Maker;
 use crate::archival::{ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, MAX_ARCHIVE_BATCH};
-use crate::cancel_copilots::StoredCopilot;
 use crate::cancellable_sends::StoredCancellableSend;
+use crate::cosigner_cancel::StoredCopilot;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
 use crate::guardian::StoredGuardianKey;
-use crate::legacy_splits::StoredLegacyState;
+use crate::inheritance::StoredLegacyState;
 use crate::offline_allowances::{
     MAX_STORED_OFFLINE_CLAIMS, StoredOfflineAllowance, StoredOfflineClaim,
 };
@@ -350,7 +350,7 @@ pub(super) fn estate_escrow(m: &mut Maker) -> WalRecord {
     let mut shares = vec![each; count];
     shares[count - 1] = 10_000 - each * (count as u16 - 1);
     let mut escrow =
-        crate::legacy_splits::CascadingEstateEscrow::new(m.u64(), m.u64().max(1), shares)
+        crate::inheritance::CascadingEstateEscrow::new(m.u64(), m.u64().max(1), shares)
             .expect("shares add up");
     for i in 0..count {
         escrow.claimed[i] = m.flag();

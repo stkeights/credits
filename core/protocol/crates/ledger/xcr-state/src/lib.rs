@@ -49,16 +49,16 @@
 
 pub mod account_spending;
 pub mod archival;
-pub mod cancel_copilots;
 pub mod cancellable_sends;
+pub mod cosigner_cancel;
 pub mod family;
 pub mod guardian;
 pub mod handle_expiry;
+pub mod inheritance;
 pub mod key_records;
 pub mod ledger_apply;
 pub mod ledger_queries;
 pub mod ledger_state;
-pub mod legacy_splits;
 pub mod milestone_pledges;
 pub mod offline_allowances;
 pub mod pq_pool_check;
@@ -68,8 +68,8 @@ pub mod release_handover;
 pub mod state_leaves;
 pub mod state_root;
 pub mod trade_keys;
-pub mod wal_codec;
 mod wal_fields;
+pub mod wal_header;
 pub mod wal_record;
 mod wal_structs;
 mod wal_table;
@@ -84,18 +84,18 @@ pub use archival::{
     DEFAULT_DORMANT_THRESHOLD_EPOCHS, DormantArchiveTree, EpochNullifierArchive, MAX_ARCHIVE_BATCH,
     MAX_RECENT_FAST_TX_IDS, RevivalError, TAG_ARCHIVE,
 };
-pub use cancel_copilots::StoredCopilot;
 pub use cancellable_sends::{
     CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, StoredCancellableSend,
 };
+pub use cosigner_cancel::StoredCopilot;
 pub use family::{MAX_SPENDS_KEPT_PER_KEY, StoredLimitedKeyLimits, StoredLimitedKeySpend};
 pub use guardian::StoredGuardianKey;
-pub use key_records::TAG_SET_KEY_RECORD;
-pub use ledger_state::LedgerState;
-pub use legacy_splits::{
+pub use inheritance::{
     CascadingEstateEscrow, DEFAULT_HEIR_CLAIM_WINDOW_EPOCHS, StoredLegacyState,
     TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash, legacy_leaf_hash,
 };
+pub use key_records::TAG_SET_KEY_RECORD;
+pub use ledger_state::LedgerState;
 pub use milestone_pledges::{
     MILESTONE_COMPLETED, MILESTONE_FUNDED, MILESTONE_OPEN, MILESTONE_REFUNDED, MILESTONE_VETOED,
     StoredMilestonePledge,
@@ -112,6 +112,24 @@ pub use trade_keys::StoredTradeKey;
 pub use wal_record::*;
 
 mod release_probe;
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `cosigner_cancel`")]
+pub mod cancel_copilots {
+    pub use super::cosigner_cancel::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
+pub mod legacy_splits {
+    pub use super::inheritance::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `wal_header`")]
+pub mod wal_codec {
+    pub use super::wal_header::*;
+}
+
 #[cfg(test)]
 mod wal_table_tests;
 #[cfg(any(test, feature = "release-suite"))]

@@ -34,7 +34,7 @@
 
 //! Hash time-locked contracts: lock, claim with the preimage, refund after expiry.
 
-use xcr_contracts::htlc_offers::{htlc_lock_signing_digest, verify_htlc_preimage};
+use xcr_contracts::htlc::{htlc_lock_signing_digest, verify_htlc_preimage};
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
@@ -254,7 +254,7 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
 mod state_02_tests {
     use super::*;
     use xcr_consensus::{NetworkProfile, RuleSchedule};
-    use xcr_contracts::htlc_offers::sign_htlc_lock;
+    use xcr_contracts::htlc::sign_htlc_lock;
     use xcr_contracts::keys::account_keypair;
     use xcr_types::{AccountState, EpochId, Hash32};
 

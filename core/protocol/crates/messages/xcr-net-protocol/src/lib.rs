@@ -54,9 +54,10 @@ mod release_probe;
 #[cfg(any(test, feature = "release-suite"))]
 mod release_suite;
 pub mod rpc;
-pub mod rpc_family_guardian;
+pub mod rpc_family;
+pub mod rpc_guardian;
+pub mod rpc_inheritance;
 pub mod rpc_key_rotation;
-pub mod rpc_legacy;
 pub mod rpc_node_update;
 pub mod rpc_vault;
 #[doc(hidden)]
@@ -75,3 +76,16 @@ pub use frame::{ChannelTag, RelayReceipt, WIRE_MAGIC, WIRE_VERSION, WireFrame};
 /// are checked against it, so it is part of the wire format; the transport in `xcr-net-link` enforces
 /// it.
 pub const MAX_FRAGMENTED_PACKET_BYTES: usize = 128 * 1024;
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "split into `rpc_family` and `rpc_guardian`")]
+pub mod rpc_family_guardian {
+    pub use super::rpc_family::*;
+    pub use super::rpc_guardian::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `rpc_inheritance`")]
+pub mod rpc_legacy {
+    pub use super::rpc_inheritance::*;
+}

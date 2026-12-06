@@ -40,10 +40,11 @@
 //! reference price, up to the payer's limit. [`NodeRpcRequest::GetPoolsAndPrices`] lists the
 //! liquidity pools and the feeds' reference prices.
 
+use xcr_contracts::fiat_indexed_pay::local_currency_pay_digest;
 use xcr_contracts::free_transfers::FREE_TRANSFER_MIN_BALANCE_BITS;
-use xcr_contracts::price_feeds::{
-    compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, local_currency_pay_digest,
-    price_report_digest, verify_price_sig_in,
+use xcr_contracts::oracle_feeds::{
+    compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, price_report_digest,
+    verify_price_sig_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};

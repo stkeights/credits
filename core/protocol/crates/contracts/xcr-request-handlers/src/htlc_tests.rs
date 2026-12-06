@@ -36,7 +36,7 @@
 //! supply rule.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::htlc_offers::{generate_htlc_secret, sign_htlc_lock};
+use xcr_contracts::htlc::{generate_htlc_secret, sign_htlc_lock};
 use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};

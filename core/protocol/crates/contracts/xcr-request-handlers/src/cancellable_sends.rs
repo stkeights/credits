@@ -43,7 +43,7 @@
 //!    the recipient's.
 //! 2. **Cancel** only before the deadline, and only with the sender's own signature
 //!    ([`cancel`]) or that of the co-pilot the sender had when the send was made
-//!    (`crate::cancel_copilot::cancel`). Either way the sender gets the amount back, and nobody
+//!    (`crate::cosigner_cancel::cancel`). Either way the sender gets the amount back, and nobody
 //!    else gets anything.
 //! 3. **Settle** once the deadline and the grace after it have passed ([`settle_due`]); the
 //!    recipient gets the amount and it is final. This is not a transaction and nobody signs
@@ -67,10 +67,10 @@
 use std::collections::BTreeMap;
 
 use xcr_consensus::ProtocolRules;
-use xcr_contracts::cancel_copilot::effective_copilot;
 use xcr_contracts::cancellable_sends::{
     cancellable_send_cancel_id, cancellable_send_id, cancellable_send_settle_id,
 };
+use xcr_contracts::cosigner_cancel::effective_copilot;
 use xcr_contracts::held_payments::verify_gift_or_burn_sig_in;
 use xcr_net_protocol::rpc::{MAX_CANCELLABLE_SENDS_REPLY, NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{

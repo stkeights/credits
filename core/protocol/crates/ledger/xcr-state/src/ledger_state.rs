@@ -41,11 +41,11 @@ use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_types::{Address, Amount, EpochId, Hash32, VaultState};
 
 use crate::archival::ArchivedAccountStub;
-use crate::cancel_copilots::StoredCopilot;
 use crate::cancellable_sends::StoredCancellableSend;
+use crate::cosigner_cancel::StoredCopilot;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
 use crate::guardian::StoredGuardianKey;
-use crate::legacy_splits::StoredLegacyState;
+use crate::inheritance::StoredLegacyState;
 use crate::offline_allowances::StoredOfflineAllowance;
 use crate::radix_merkle::RadixMerkleSet;
 use crate::records::{
@@ -139,7 +139,7 @@ pub struct LedgerState {
     pub finalized_legacy_owners: BTreeSet<Address>,
     /// Heirs' claim windows of distributed estates, keyed by the deceased owner
     /// (`legacy_splits::CascadingEstateEscrow`).
-    pub estate_escrows: BTreeMap<Address, crate::legacy_splits::CascadingEstateEscrow>,
+    pub estate_escrows: BTreeMap<Address, crate::inheritance::CascadingEstateEscrow>,
     /// Addresses with archived accounts not yet revived, each with its nonce floor (`archival`).
     pub archived_stubs: BTreeMap<Address, ArchivedAccountStub>,
     /// Archive roots that still have accounts to revive, with how many.

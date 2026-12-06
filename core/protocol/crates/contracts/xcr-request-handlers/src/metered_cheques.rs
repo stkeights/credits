@@ -61,8 +61,8 @@
 //! stays uncashed (it may be tried again before it expires). If the drawer cancelled first,
 //! the cheque is dead.
 
-use xcr_contracts::checks::cheque_cancelled_marker;
-use xcr_contracts::metered_checks::{
+use xcr_contracts::cheques::cheque_cancelled_marker;
+use xcr_contracts::metered_cheques::{
     MeterReading, MeteredCash, MeteredCheque, check_metered_cancel_in, check_metered_cash_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};

@@ -47,7 +47,7 @@ use xcr_net_protocol::rpc_vault::{VaultCancelWire, VaultDepositWire, VaultQueueW
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Amount, ChainDomain, EpochId};
 
-use crate::legacy_policy::execute_at_epoch;
+use crate::inheritance::execute_at_epoch;
 use crate::vault::settle_matured;
 use crate::{Ctx, Outcome, charge_split};
 

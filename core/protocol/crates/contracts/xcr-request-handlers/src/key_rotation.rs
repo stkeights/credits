@@ -62,7 +62,7 @@ use xcr_net_protocol::rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationW
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{Amount, ChainDomain, EpochId, Hash32};
 
-use crate::legacy_policy::touch_owner_liveness;
+use crate::inheritance::touch_owner_liveness;
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
 
 /// What a node answers to a key change or escape key registration before key rotation is

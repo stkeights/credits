@@ -37,8 +37,9 @@
 //! coins the amount is worth at that price.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
+use xcr_contracts::fiat_indexed_pay::sign_local_currency_payment;
 use xcr_contracts::keys::account_keypair;
-use xcr_contracts::price_feeds::{sign_local_currency_payment, sign_price_report};
+use xcr_contracts::oracle_feeds::sign_price_report;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Amount, ChainDomain, EpochId};

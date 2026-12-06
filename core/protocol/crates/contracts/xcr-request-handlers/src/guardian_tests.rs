@@ -40,7 +40,7 @@ use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, sign_guardian_registration};
 use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_net_protocol::rpc_family_guardian::GuardianRegistrationWire;
+use xcr_net_protocol::rpc_guardian::GuardianRegistrationWire;
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32};
 

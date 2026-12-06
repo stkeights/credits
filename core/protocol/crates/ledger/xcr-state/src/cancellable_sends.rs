@@ -73,7 +73,7 @@ pub struct StoredCancellableSend {
     /// [`CANCELLABLE_PENDING`], [`CANCELLABLE_SETTLED`] or [`CANCELLABLE_CANCELLED`].
     pub status: u8,
     /// The sender's co-pilot in force at the seal that created the send
-    /// (`xcr_contracts::cancel_copilot`). Only this key, besides the sender, may cancel the
+    /// (`xcr_contracts::cosigner_cancel`). Only this key, besides the sender, may cancel the
     /// send, whatever the sender registers later. It never changes once the send is made.
     pub copilot_at_creation: Option<PublicKey>,
 }

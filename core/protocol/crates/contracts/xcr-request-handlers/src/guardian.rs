@@ -45,7 +45,7 @@ use xcr_contracts::guardian_keys::{
     GuardianRecord, guardian_register_digest, verify_guardian_registration_sig_in,
 };
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_net_protocol::rpc_family_guardian::{GuardianKeyWire, GuardianRegistrationWire};
+use xcr_net_protocol::rpc_guardian::{GuardianKeyWire, GuardianRegistrationWire};
 use xcr_state::{LedgerState, StoredGuardianKey, WalRecord};
 use xcr_types::{Address, Amount, ChainDomain};
 

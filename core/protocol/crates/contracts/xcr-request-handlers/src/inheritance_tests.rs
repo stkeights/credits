@@ -37,17 +37,17 @@
 //! countdown only once the plan's inactivity window has passed.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::keys::account_keypair;
-use xcr_contracts::legacy::{
+use xcr_contracts::inheritance::{
     build_direct_legacy_allocation, heartbeat_ping_digest, legacy_set_policy_digest,
     sign_legacy_owner,
 };
+use xcr_contracts::keys::account_keypair;
 use xcr_net_protocol::rpc::NodeRpcRequest;
-use xcr_net_protocol::rpc_legacy::{LegacySetPolicyWire, ProofOfLifeWire};
+use xcr_net_protocol::rpc_inheritance::{LegacySetPolicyWire, ProofOfLifeWire};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy};
 
-use crate::legacy_policy::{begin_claim, execute_at_epoch};
+use crate::inheritance::{begin_claim, execute_at_epoch};
 use crate::{Ctx, Outcome, charge_split};
 
 const ALICE: [u8; 32] = [0xA1; 32];

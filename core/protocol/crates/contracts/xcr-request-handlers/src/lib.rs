@@ -51,12 +51,12 @@
 #![forbid(unsafe_code)]
 
 pub mod account_ops;
-pub mod best_price_swap;
+pub mod amm_pools;
 pub mod bundles;
 pub mod burns;
-pub mod cancel_copilot;
 pub mod cancellable_sends;
-pub mod checks;
+pub mod cheques;
+pub mod cosigner_cancel;
 pub mod deeds;
 pub mod deposit_filter;
 pub mod drops;
@@ -68,12 +68,10 @@ pub mod guardian;
 pub mod handles;
 pub mod held_payments;
 pub mod htlc;
+pub mod inheritance;
 pub mod key_rotation;
 pub mod lanes;
-pub mod legacy_policy;
-pub mod limited_keys;
-pub mod liquidity_pools;
-pub mod metered_checks;
+pub mod metered_cheques;
 pub mod milestone_pledges;
 pub mod offline_allowance;
 pub mod orders;
@@ -83,6 +81,8 @@ pub mod pq_pool;
 pub mod prices;
 pub mod restricted_keys;
 pub mod script_vaults;
+pub mod session_keys;
+pub mod smart_order_router;
 mod staged_ledger;
 pub mod summary;
 pub mod token_payments;
@@ -401,9 +401,7 @@ pub fn execute(
         NodeRpcRequest::FreeDailyTransfer { .. } => {
             free_transfers::transfer(chain, req, state, ctx)
         }
-        NodeRpcRequest::PoolLiquidity { .. } => {
-            liquidity_pools::pool_liquidity(chain, req, state, ctx)
-        }
+        NodeRpcRequest::PoolLiquidity { .. } => amm_pools::pool_liquidity(chain, req, state, ctx),
         NodeRpcRequest::CreateHeldPayment { .. } => held_payments::create(chain, req, state, ctx),
         NodeRpcRequest::ClaimOrReclaimHeldPayment { .. } => {
             held_payments::claim_or_reclaim(chain, req, state, ctx)
@@ -416,7 +414,7 @@ pub fn execute(
         NodeRpcRequest::LocalCurrencyPayment { .. } => {
             prices::local_currency_payment(chain, req, state, ctx)
         }
-        NodeRpcRequest::BestPriceSwap { .. } => best_price_swap::swap(chain, req, state, ctx),
+        NodeRpcRequest::BestPriceSwap { .. } => smart_order_router::swap(chain, req, state, ctx),
         NodeRpcRequest::BindOrUseRestrictedKey { .. } => {
             restricted_keys::bind_or_use(chain, req, state, ctx)
         }
@@ -427,15 +425,15 @@ pub fn execute(
             restricted_keys::key_info(state, owner, delegate, ctx.now_unix),
         ),
         NodeRpcRequest::BurnWithReceipt { .. } => burns::burn_with_receipt(chain, req, state, ctx),
-        NodeRpcRequest::RegisterCopilot { .. } => cancel_copilot::register(chain, req, state, ctx),
-        NodeRpcRequest::CopilotCancelSend { .. } => cancel_copilot::cancel(chain, req, state, ctx),
+        NodeRpcRequest::RegisterCopilot { .. } => cosigner_cancel::register(chain, req, state, ctx),
+        NodeRpcRequest::CopilotCancelSend { .. } => cosigner_cancel::cancel(chain, req, state, ctx),
         NodeRpcRequest::CreateCancellableSend { .. } => {
             cancellable_sends::create(chain, req, state, ctx)
         }
         NodeRpcRequest::CancelCancellableSend { .. } => {
             cancellable_sends::cancel(chain, req, state, ctx)
         }
-        NodeRpcRequest::ExecuteLimitedKey { .. } => limited_keys::execute(chain, req, state, ctx),
+        NodeRpcRequest::ExecuteLimitedKey { .. } => session_keys::execute(chain, req, state, ctx),
         NodeRpcRequest::OpenPayChannel { .. } => paychan::open(chain, req, state, ctx),
         NodeRpcRequest::ClosePayChannel { .. } => paychan::close(chain, req, state, ctx),
         NodeRpcRequest::ClosePayChannelSubBit { .. } => {
@@ -467,11 +465,11 @@ pub fn execute(
         NodeRpcRequest::VetoGroupPledge { .. } => milestone_pledges::veto(chain, req, state, ctx),
         NodeRpcRequest::GetMilestonePledge { .. } => milestone_pledges::status(req, state),
         NodeRpcRequest::ListMilestonePledges { .. } => milestone_pledges::list(req, state),
-        NodeRpcRequest::CashOrCancelCheck { .. } => checks::cash_or_cancel(chain, req, state, ctx),
+        NodeRpcRequest::CashOrCancelCheck { .. } => cheques::cash_or_cancel(chain, req, state, ctx),
         NodeRpcRequest::CashOrCancelMeteredCheck { .. } => {
-            metered_checks::cash_or_cancel(chain, req, state, ctx)
+            metered_cheques::cash_or_cancel(chain, req, state, ctx)
         }
-        NodeRpcRequest::GetCheckStatus { .. } => checks::status(req, state),
+        NodeRpcRequest::GetCheckStatus { .. } => cheques::status(req, state),
         NodeRpcRequest::GetSupplyAndContractsSummary => summary::supply_and_contracts(state),
         NodeRpcRequest::OpenOfflineAllowance { .. } => {
             offline_allowance::open(chain, req, state, ctx)
@@ -518,20 +516,62 @@ pub fn execute(
     })
 }
 
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `smart_order_router`")]
+pub mod best_price_swap {
+    pub use super::smart_order_router::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `cosigner_cancel`")]
+pub mod cancel_copilot {
+    pub use super::cosigner_cancel::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `cheques`")]
+pub mod checks {
+    pub use super::cheques::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
+pub mod legacy_policy {
+    pub use super::inheritance::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `session_keys`")]
+pub mod limited_keys {
+    pub use super::session_keys::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `amm_pools`")]
+pub mod liquidity_pools {
+    pub use super::amm_pools::*;
+}
+
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(since = "0.5.8", note = "renamed to `metered_cheques`")]
+pub mod metered_checks {
+    pub use super::metered_cheques::*;
+}
+
 #[cfg(test)]
 mod account_ops_tests;
 #[cfg(test)]
-mod best_price_swap_tests;
+mod amm_pools_tests;
 #[cfg(test)]
 mod bundles_tests;
 #[cfg(test)]
 mod burns_tests;
 #[cfg(test)]
-mod cancel_copilot_tests;
-#[cfg(test)]
 mod cancellable_sends_tests;
 #[cfg(test)]
-mod checks_tests;
+mod cheques_tests;
+#[cfg(test)]
+mod cosigner_cancel_tests;
 #[cfg(test)]
 mod deeds_tests;
 #[cfg(test)]
@@ -553,15 +593,11 @@ mod held_payments_tests;
 #[cfg(test)]
 mod htlc_tests;
 #[cfg(test)]
+mod inheritance_tests;
+#[cfg(test)]
 mod lanes_tests;
 #[cfg(test)]
-mod legacy_policy_tests;
-#[cfg(test)]
-mod limited_keys_tests;
-#[cfg(test)]
-mod liquidity_pools_tests;
-#[cfg(test)]
-mod metered_checks_tests;
+mod metered_cheques_tests;
 #[cfg(test)]
 mod milestone_pledges_tests;
 #[cfg(test)]
@@ -580,6 +616,10 @@ mod prices_tests;
 mod restricted_keys_tests;
 #[cfg(test)]
 mod script_vaults_tests;
+#[cfg(test)]
+mod session_keys_tests;
+#[cfg(test)]
+mod smart_order_router_tests;
 #[cfg(test)]
 mod tokens_tests;
 #[cfg(test)]

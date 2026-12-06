@@ -36,7 +36,7 @@
 //! fee in the token.
 
 use xcr_contracts::lanes::verify_lane_sig_in;
-use xcr_contracts::order_book::{converting_payment_digest, token_fee_transfer_digest};
+use xcr_contracts::token_payments::{converting_payment_digest, token_fee_transfer_digest};
 use xcr_net_protocol::rpc::NodeRpcRequest;
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{Amount, ChainDomain};

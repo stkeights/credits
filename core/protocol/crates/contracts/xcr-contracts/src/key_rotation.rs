@@ -1267,14 +1267,14 @@ mod tests {
             &digest,
             &new_sig
         ));
-        assert!(!crate::onchain_names::verify_handle_sig_in(
+        assert!(!crate::handles::verify_handle_sig_in(
             &rotated,
             &pk(&S0),
             &a,
             &digest,
             &old_sig
         ));
-        assert!(crate::onchain_names::verify_handle_sig_in(
+        assert!(crate::handles::verify_handle_sig_in(
             &rotated,
             &pk(&S1),
             &a,

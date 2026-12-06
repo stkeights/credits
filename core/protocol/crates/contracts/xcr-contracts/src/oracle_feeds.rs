@@ -32,11 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Reference prices and local-currency invoices.**
-//!
-//! Reference prices (`USD/XCR`, `BTC/USD`, `EUR/XCR`, `CPI-BASKET`) are the trimmed median of
-//! signed reports, so a few outliers can't move them. No separate token is needed. Each feed stores
-//! only a compact 32-byte median slot per feed (`0` historical ledger bloat).
+//! Trimmed-median oracle price feeds (`compute_trimmed_median_micros`, `price_report_digest`).
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
@@ -121,66 +117,6 @@ pub fn sign_price_report(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn local_currency_pay_digest(
-    chain: &ChainDomain,
-    payer: &Address,
-    recipient: &Address,
-    feed_id: &str,
-    fiat_cents: u64,
-    max_xcr_spend: Amount,
-    fee: Amount,
-    salt: &[u8; 16],
-) -> Hash32 {
-    chain_domain_hash(
-        "XCR.PRICE.LOCAL_CURRENCY_PAY.V2",
-        chain,
-        &[
-            payer.as_bytes(),
-            recipient.as_bytes(),
-            feed_id.as_bytes(),
-            &fiat_cents.to_le_bytes(),
-            &max_xcr_spend.bits().to_le_bytes(),
-            &fee.bits().to_le_bytes(),
-            salt,
-        ],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn sign_local_currency_payment(
-    chain: &ChainDomain,
-    master_seed: &[u8; 32],
-    recipient: &Address,
-    feed_id: &str,
-    fiat_cents: u64,
-    max_xcr_spend: Amount,
-    fee: Amount,
-    salt: [u8; 16],
-) -> Result<(Address, PublicKey, Hash32, Vec<u8>), &'static str> {
-    if !is_valid_feed_id(feed_id) || fiat_cents == 0 || max_xcr_spend.is_zero() {
-        return Err("invalid local-currency payment parameters");
-    }
-    let mut kp = crate::keys::account_keypair(master_seed);
-    let payer = kp.address();
-    let tx_id = local_currency_pay_digest(
-        chain,
-        &payer,
-        recipient,
-        feed_id,
-        fiat_cents,
-        max_xcr_spend,
-        fee,
-        &salt,
-    );
-    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((payer, kp.public_key(), tx_id, signature_bytes))
-}
-
-/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
-/// signed it.
-///
-/// Stateless: valid if the account has not rotated its key. A node checks through the
-/// ledger with [`verify_price_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
 pub fn verify_price_sig(
     pubkey: &PublicKey,
     actor: &Address,

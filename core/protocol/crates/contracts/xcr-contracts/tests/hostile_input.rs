@@ -40,19 +40,19 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::bundles::{BundleOp, decode_bundle_ops, encode_bundle_ops};
-use xcr_contracts::cancel_copilot::{CopilotChange, parse_copilot_key_code};
-use xcr_contracts::checks::DigitalCheque;
+use xcr_contracts::cheques::DigitalCheque;
+use xcr_contracts::cosigner_cancel::{CopilotChange, parse_copilot_key_code};
 use xcr_contracts::credscript::{
     CredOp, CredScript, CredWitnessItem, decode_witness_stack, encode_witness_stack,
 };
 use xcr_contracts::drops::decode_drop_uri;
 use xcr_contracts::endorsements::EndorsementProof;
-use xcr_contracts::htlc_offers::AtomicSwapOffer;
-use xcr_contracts::limited_keys::LimitedKeyGrant;
-use xcr_contracts::metered_checks::{MeterReading, MeteredCheque};
+use xcr_contracts::metered_cheques::{MeterReading, MeteredCheque};
 use xcr_contracts::offline_allowance::{OfflineAllowanceTerms, OfflinePayment};
 use xcr_contracts::restricted_keys::TradeKeyBand;
+use xcr_contracts::session_keys::LimitedKeyGrant;
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_types::{Address, Amount, Hash32};
 

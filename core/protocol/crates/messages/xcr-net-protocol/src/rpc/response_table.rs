@@ -47,16 +47,17 @@ use super::wire::{
     MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, PQ_POOL_NOTES_PER_PAGE,
 };
 use xcr_codec::wire_table;
-use xcr_contracts::htlc_offers::AtomicSwapOffer;
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
     Addr, Amt, Bytes, Bytes16, Epoch, Flag, Flag01, Hash, Kem, List8, List16, List32, Opt, Pubkey,
     Raw, Str, U8, U16, U32, U64,
 };
 
-use crate::rpc_family_guardian::{FamilyAccount, GuardianKey};
+use crate::rpc_family::FamilyAccount;
+use crate::rpc_guardian::GuardianKey;
+use crate::rpc_inheritance::{FinalizedEntry, MAX_FINALIZED_LEGACY_PAGE, OwnerStatus};
 use crate::rpc_key_rotation::KeyRec;
-use crate::rpc_legacy::{FinalizedEntry, MAX_FINALIZED_LEGACY_PAGE, OwnerStatus};
 use crate::rpc_node_update::UpdateStatus;
 use crate::rpc_vault::Vault;
 

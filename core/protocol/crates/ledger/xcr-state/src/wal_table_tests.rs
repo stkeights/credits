@@ -40,7 +40,7 @@
 //! file ran both side by side on the same samples and on 1,001,990 corrupted payloads and
 //! required identical bytes, sizes and decisions.
 
-use crate::wal_codec::is_known_wal_tag;
+use crate::wal_header::is_known_wal_tag;
 use crate::wal_record::WalRecord;
 use crate::wal_samples::{self, MODES};
 use crate::wal_table;

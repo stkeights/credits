@@ -35,7 +35,7 @@
 //! **Metered cheques** (`xcrmeter1_`): a ceiling the payee can only cash up to what a second
 //! key has signed.
 //!
-//! A plain cheque ([`crate::checks`]) lets its payee take any amount up to the ceiling. That
+//! A plain cheque ([`crate::cheques`]) lets its payee take any amount up to the ceiling. That
 //! suits a fuel pump, a car charger or a hotel only if the payer trusts the payee not to take
 //! the whole ceiling. A metered cheque adds a second key, the **meter key**: a fresh key that
 //! lives on the payer's own device for this one cheque. While the service runs, the payer's
@@ -743,7 +743,7 @@ pub type MeteredCheck = MeteredCheque;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::{DigitalCheque, check_cancel_digest, check_cash_digest, sign_check_cash};
+    use crate::cheques::{DigitalCheque, check_cancel_digest, check_cash_digest, sign_check_cash};
 
     const ALICE: [u8; 32] = [0x12; 32];
     const BOB: [u8; 32] = [0x34; 32];

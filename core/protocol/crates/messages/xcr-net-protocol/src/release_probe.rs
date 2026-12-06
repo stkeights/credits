@@ -305,7 +305,7 @@ fn rpc_decisions() -> Result<(), String> {
         "accepted an empty offer",
         NodeRpcRequest::decode(&empty_offer.encode()).is_none(),
     )?;
-    let max_offer_len = xcr_contracts::htlc_offers::AtomicSwapOffer::MAX_RAW_LEN;
+    let max_offer_len = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::MAX_RAW_LEN;
     let at_offer = NodeRpcRequest::PostSwapOffer {
         offer_bytes: vec![1; max_offer_len],
     };

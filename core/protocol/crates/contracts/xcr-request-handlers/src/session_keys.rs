@@ -36,9 +36,10 @@
 
 use std::collections::BTreeMap;
 
+use xcr_contracts::fee_sponsorship::covered_fee_digest;
 use xcr_contracts::key_rotation::may_act;
-use xcr_contracts::limited_keys::{
-    LimitedKeyGrant, covered_fee_digest, limited_key_revoke_digest, limited_key_spend_digest,
+use xcr_contracts::session_keys::{
+    LimitedKeyGrant, limited_key_revoke_digest, limited_key_spend_digest,
 };
 use xcr_crypto::Signature;
 use xcr_net_protocol::rpc::{MAX_LIMITED_KEY_QUERY, NodeRpcRequest, NodeRpcResponse};

@@ -9,39 +9,41 @@ use std::collections::BTreeMap;
 
 use xcr_consensus::{KeyRotationRules, NetworkProfile, RuleSchedule};
 use xcr_contracts::account_registration::sign_account_registration;
+use xcr_contracts::amm_pools::sign_pool_liquidity;
 use xcr_contracts::bundles::{BundleOp, sign_bundle};
 use xcr_contracts::burn_receipts::sign_burn_receipt_with_fee;
-use xcr_contracts::cancel_copilot::{CopilotChange, sign_copilot_register};
 use xcr_contracts::cancellable_sends::sign_cancellable_send;
-use xcr_contracts::checks::{DigitalCheque, sign_check_cash};
+use xcr_contracts::cheques::{DigitalCheque, sign_check_cash};
+use xcr_contracts::cosigner_cancel::{CopilotChange, sign_copilot_register};
 use xcr_contracts::credscript::{CredOp, CredScript, encode_witness_stack, sign_script_vault_lock};
 use xcr_contracts::deeds::sign_deed_issue;
 use xcr_contracts::deposit_filter::sign_deposit_filter;
 use xcr_contracts::drops::sign_drop_create;
+use xcr_contracts::fiat_indexed_pay::sign_local_currency_payment;
 use xcr_contracts::free_transfers::sign_free_transfer;
 use xcr_contracts::group_pledges::sign_group_pledge_create;
 use xcr_contracts::guardian_keys::sign_guardian_registration;
+use xcr_contracts::handles::sign_handle_register;
 use xcr_contracts::held_payments::sign_held_payment_create;
-use xcr_contracts::htlc_offers::{generate_htlc_secret, sign_htlc_lock};
+use xcr_contracts::htlc::{generate_htlc_secret, sign_htlc_lock};
+use xcr_contracts::inheritance::{
+    build_direct_legacy_allocation, heartbeat_ping_digest, legacy_set_policy_digest,
+};
 use xcr_contracts::key_rotation::{escape_keypair, sign_escape_root_register, sign_key_rotation};
 use xcr_contracts::keys::account_keypair;
 use xcr_contracts::lanes::sign_parallel_lane_pay;
-use xcr_contracts::legacy::{
-    build_direct_legacy_allocation, heartbeat_ping_digest, legacy_set_policy_digest,
-};
-use xcr_contracts::limited_keys::LimitedKeyGrant;
-use xcr_contracts::liquidity_pools::{sign_best_price_swap, sign_pool_liquidity};
-use xcr_contracts::metered_checks::{MeteredCheque, sign_metered_cancel};
+use xcr_contracts::metered_cheques::{MeteredCheque, sign_metered_cancel};
 use xcr_contracts::milestone_pledges::{
     Tranche, UNLOCKS_WHEN_FUNDED, sign_milestone_pledge_create,
 };
 use xcr_contracts::offline_allowance::sign_allowance_open;
-use xcr_contracts::onchain_names::sign_handle_register;
+use xcr_contracts::oracle_feeds::sign_price_report;
 use xcr_contracts::order_book::{LimitOrder, sign_converting_payment, sign_token_fee_transfer};
 use xcr_contracts::paychan::sign_paychan_open;
 use xcr_contracts::polls::sign_poll_create;
-use xcr_contracts::price_feeds::{sign_local_currency_payment, sign_price_report};
 use xcr_contracts::restricted_keys::{TradeKeyBand, sign_trade_key_bind};
+use xcr_contracts::session_keys::LimitedKeyGrant;
+use xcr_contracts::smart_order_router::sign_best_price_swap;
 use xcr_contracts::tokens::{TokenIssue, sign_token_send};
 use xcr_contracts::vault::{
     sign_vault_owner, vault_deposit_digest, vault_emergency_cancel_digest,
@@ -50,21 +52,21 @@ use xcr_contracts::vault::{
 use xcr_crypto::stealth::{StealthKeypair, one_time_address_for};
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_net_protocol::rpc_family_guardian::GuardianRegistrationWire;
+use xcr_net_protocol::rpc_guardian::GuardianRegistrationWire;
+use xcr_net_protocol::rpc_inheritance::{LegacySetPolicyWire, ProofOfLifeWire};
 use xcr_net_protocol::rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
-use xcr_net_protocol::rpc_legacy::{LegacySetPolicyWire, ProofOfLifeWire};
 use xcr_net_protocol::rpc_vault::{VaultCancelWire, VaultDepositWire, VaultQueueWire};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Address, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy};
 
 use crate::staged_ledger::StagedLedger;
 use crate::{
-    Ctx, Outcome, Reply, account_ops, best_price_swap, bundles, burns, cancel_copilot,
-    cancellable_sends, charge_split, checks, deeds, deposit_filter, drops, execute, free_transfers,
-    group_pledges, guardian, handles, held_payments, htlc, key_rotation, lanes, legacy_policy,
-    limited_keys, liquidity_pools, metered_checks, milestone_pledges, offline_allowance,
-    opened_marker, orders, paychan, polls, pq_pool, prices, reject, restricted_keys, script_vaults,
-    summary, token_payments, tokens, unchanged, vault,
+    Ctx, Outcome, Reply, account_ops, amm_pools, bundles, burns, cancellable_sends, charge_split,
+    cheques, cosigner_cancel, deeds, deposit_filter, drops, execute, free_transfers, group_pledges,
+    guardian, handles, held_payments, htlc, inheritance, key_rotation, lanes, metered_cheques,
+    milestone_pledges, offline_allowance, opened_marker, orders, paychan, polls, pq_pool, prices,
+    reject, restricted_keys, script_vaults, session_keys, smart_order_router, summary,
+    token_payments, tokens, unchanged, vault,
 };
 
 const ALICE: [u8; 32] = [0xA1; 32];
@@ -650,7 +652,7 @@ fn pool_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "add_refuse",
-        &liquidity_pools::pool_liquidity(&w.chain, &zero, &w.state, &w.ctx),
+        &amm_pools::pool_liquidity(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
     let (provider, provider_pubkey, tx_id, signature_bytes) =
@@ -668,7 +670,7 @@ fn pool_ops(w: &mut World) -> Result<String, String> {
         salt: SALT,
         signature_bytes,
     };
-    let out = liquidity_pools::pool_liquidity(&w.chain, &req, &w.state, &w.ctx);
+    let out = amm_pools::pool_liquidity(&w.chain, &req, &w.state, &w.ctx);
     check(m, "add_accept", &out, true)?;
     keep(&mut w.state, out);
     Ok(format!("ops.{m} pool_liquidity=add_accept+zero_refuse"))
@@ -691,7 +693,7 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "swap_refuse",
-        &best_price_swap::swap(&w.chain, &zero, &w.state, &w.ctx),
+        &smart_order_router::swap(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
     let (trader, trader_pubkey, tx_id, signature_bytes) =
@@ -709,7 +711,7 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
         salt: SALT,
         signature_bytes,
     };
-    let out = best_price_swap::swap(&w.chain, &req, &w.state, &w.ctx);
+    let out = smart_order_router::swap(&w.chain, &req, &w.state, &w.ctx);
     check(m, "swap_accept", &out, true)?;
     keep(&mut w.state, out);
     Ok(format!("ops.{m} swap=buy_accept+zero_in_refuse"))
@@ -923,7 +925,7 @@ fn copilot_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "register_refuse",
-        &cancel_copilot::register(&w.chain, &zero, &w.state, &w.ctx),
+        &cosigner_cancel::register(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
     let signed = sign_copilot_register(
@@ -949,7 +951,7 @@ fn copilot_ops(w: &mut World) -> Result<String, String> {
         salt: signed.salt,
         sig: signed.sig,
     };
-    let out = cancel_copilot::register(&w.chain, &req, &w.state, &w.ctx);
+    let out = cosigner_cancel::register(&w.chain, &req, &w.state, &w.ctx);
     check(m, "register_accept", &out, true)?;
     keep(&mut w.state, out);
     let cancel = NodeRpcRequest::CopilotCancelSend {
@@ -961,7 +963,7 @@ fn copilot_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "cancel_refuse",
-        &cancel_copilot::cancel(&w.chain, &cancel, &w.state, &w.ctx),
+        &cosigner_cancel::cancel(&w.chain, &cancel, &w.state, &w.ctx),
         false,
     )?;
     Ok(format!(
@@ -1035,7 +1037,7 @@ fn check_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "cash_refuse",
-        &checks::cash_or_cancel(&w.chain, &zero, &w.state, &w.ctx),
+        &cheques::cash_or_cancel(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
     let cheque = DigitalCheque::issue(&w.chain, &ALICE, w.bob, chip(), NOW + 86_400, SALT)
@@ -1050,7 +1052,7 @@ fn check_ops(w: &mut World) -> Result<String, String> {
         actual_amount: chip(),
         actor_signature_bytes,
     };
-    let out = checks::cash_or_cancel(&w.chain, &req, &w.state, &w.ctx);
+    let out = cheques::cash_or_cancel(&w.chain, &req, &w.state, &w.ctx);
     check(m, "cash_accept", &out, true)?;
     keep(&mut w.state, out);
     Ok(format!(
@@ -1582,7 +1584,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "policy_refuse",
-        &legacy_policy::set_policy(&w.chain, &zero, &w.state, &w.ctx, epoch),
+        &inheritance::set_policy(&w.chain, &zero, &w.state, &w.ctx, epoch),
         false,
     )?;
     let alloc = build_direct_legacy_allocation(w.bob, 10_000)
@@ -1606,7 +1608,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
         salt: SALT,
         sig: owner_sig(&digest),
     };
-    let out = legacy_policy::set_policy(&w.chain, &set, &w.state, &w.ctx, epoch);
+    let out = inheritance::set_policy(&w.chain, &set, &w.state, &w.ctx, epoch);
     check(m, "policy_accept", &out, true)?;
     keep(&mut w.state, out);
 
@@ -1621,7 +1623,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "heartbeat_refuse",
-        &legacy_policy::heartbeat(&w.chain, &ping_zero, &w.state, epoch),
+        &inheritance::heartbeat(&w.chain, &ping_zero, &w.state, epoch),
         false,
     )?;
     let digest = heartbeat_ping_digest(&w.chain, &w.alice, epoch, &SALT);
@@ -1633,13 +1635,13 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
         salt: SALT,
         sig: owner_sig(&digest),
     };
-    let out = legacy_policy::heartbeat(&w.chain, &ping, &w.state, epoch);
+    let out = inheritance::heartbeat(&w.chain, &ping, &w.state, epoch);
     check(m, "heartbeat_accept", &out, true)?;
     keep(&mut w.state, out);
     check(
         m,
         "begin_claim_refuse",
-        &legacy_policy::begin_claim(&w.bob, &w.state, epoch),
+        &inheritance::begin_claim(&w.bob, &w.state, epoch),
         false,
     )?;
     Ok(format!(
@@ -1665,7 +1667,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "execute_refuse",
-        &limited_keys::execute(&w.chain, &zero, &w.state, &w.ctx),
+        &session_keys::execute(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
     let grant = LimitedKeyGrant::issue(
@@ -1693,7 +1695,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
         actor_signature_bytes,
         sponsor: None,
     };
-    let out = limited_keys::execute(&w.chain, &req, &w.state, &w.ctx);
+    let out = session_keys::execute(&w.chain, &req, &w.state, &w.ctx);
     check(m, "execute_accept", &out, true)?;
     keep(&mut w.state, out);
     Ok(format!("ops.{m} execute=spend_accept+empty_grant_refuse"))
@@ -1714,7 +1716,7 @@ fn meter_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "cancel_refuse",
-        &metered_checks::cash_or_cancel(&w.chain, &zero, &w.state, &w.ctx),
+        &metered_cheques::cash_or_cancel(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
     let meter = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x4d; 32]).public_key();
@@ -1731,7 +1733,7 @@ fn meter_ops(w: &mut World) -> Result<String, String> {
         reading_sig: Vec::new(),
         actor_sig,
     };
-    let out = metered_checks::cash_or_cancel(&w.chain, &req, &w.state, &w.ctx);
+    let out = metered_cheques::cash_or_cancel(&w.chain, &req, &w.state, &w.ctx);
     check(m, "cancel_accept", &out, true)?;
     keep(&mut w.state, out);
     Ok(format!(

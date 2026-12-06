@@ -37,7 +37,7 @@
 //! Handle fees are split by [`charge_split`], so on a network with a supply floor they burn
 //! nothing when charged and the seal takes the burn (`docs/CLAIMS.md`, CLAIM-SAFE-16).
 
-use xcr_contracts::onchain_names::{
+use xcr_contracts::handles::{
     format_xcr_handle, handle_register_digest, handle_release_digest, handle_transfer_digest,
     normalize_xcr_handle, registration_fee_for_handle_at_epoch, verify_handle_sig_in,
 };

@@ -43,7 +43,7 @@ use std::ops::RangeInclusive;
 
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, SampleMode, Sampler, U8, U16, U32, U64};
 
-use crate::wal_codec::{decode_var_count, encode_var_count, encoded_var_count_len};
+use crate::wal_header::{decode_var_count, encode_var_count, encoded_var_count_len};
 use crate::wal_record::MAX_WAL_COLLECTION_ITEMS;
 
 /// No limit of its own: the field's width is the limit.

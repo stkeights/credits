@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Registered co-pilots** for cancellable sends (`xcr_contracts::cancel_copilot`, WAL tag 51).
+//! **Registered co-pilots** for cancellable sends (`xcr_contracts::cosigner_cancel`, WAL tag 51).
 //!
 //! An owner may register one other key as their co-pilot: a key that may cancel the owner's
 //! cancellable sends while their window is open, and do nothing else. The ledger keeps one
@@ -45,7 +45,7 @@
 //! answer from the same record.
 
 use xcr_codec::struct_codec;
-use xcr_contracts::cancel_copilot::{CopilotChange, CopilotRecord};
+use xcr_contracts::cosigner_cancel::{CopilotChange, CopilotRecord};
 use xcr_contracts::wire::{Addr, Opt, Pubkey, U64};
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_types::{Address, Amount, Hash32};

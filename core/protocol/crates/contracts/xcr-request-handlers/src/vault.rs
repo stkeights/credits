@@ -42,7 +42,7 @@
 //! alive for their inheritance plan ([`crate::legacy_policy`]).
 //!
 //! The operations take the seal's epoch, which is not in [`Ctx`], so the node calls them
-//! through [`crate::legacy_policy::execute_at_epoch`] rather than [`crate::execute`].
+//! through [`crate::inheritance::execute_at_epoch`] rather than [`crate::execute`].
 
 use std::collections::BTreeMap;
 
@@ -59,7 +59,7 @@ use xcr_net_protocol::rpc_vault::{
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32, VaultState};
 
-use crate::legacy_policy::{receipt, touch_owner_liveness};
+use crate::inheritance::{receipt, touch_owner_liveness};
 use crate::{Change, Ctx, Outcome, charge_split};
 
 /// Minimum Safety Vault timelock on public networks (`10 minutes` = `600,000 ms`).

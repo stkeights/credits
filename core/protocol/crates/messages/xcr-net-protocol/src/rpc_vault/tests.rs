@@ -38,7 +38,7 @@
 
 use super::*;
 use crate::rpc::{NodeRpcRequest, NodeRpcResponse};
-use crate::rpc_legacy::*;
+use crate::rpc_inheritance::*;
 use xcr_crypto::SignatureScheme;
 use xcr_types::{
     EpochId, LEGACY_KEM_CT_BYTES, LEGACY_NOTE_SEALED_BYTES, LegacyAllocation, LegacySplitPolicy,

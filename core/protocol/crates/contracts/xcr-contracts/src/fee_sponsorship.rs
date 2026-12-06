@@ -32,25 +32,28 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! UpsertCopilot.
+//! Third-party transaction fee sponsorship (`covered_fee_digest`, `sign_covered_fee`).
 
-use xcr_types::{Address, Amount, Hash32};
+use xcr_crypto::{PublicKey, chain_domain_hash};
+use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
-use crate::cancel_copilots::StoredCopilot;
-use crate::ledger_state::LedgerState;
+pub fn covered_fee_digest(chain: &ChainDomain, spend_id: &Hash32, fee: Amount) -> Hash32 {
+    chain_domain_hash(
+        "XCR.COVERED_FEE.V2",
+        chain,
+        &[spend_id.as_bytes(), &fee.bits().to_le_bytes()],
+    )
+}
 
-impl LedgerState {
-    pub(super) fn apply_upsert_copilot(
-        &mut self,
-        tx_id: Hash32,
-        copilot: StoredCopilot,
-        account_updates: Vec<(Address, Amount)>,
-        fee_burned: Amount,
-        update_acc: bool,
-    ) {
-        self.apply_copilot_mem(copilot, update_acc);
-        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
-        self.insert_nullifier_mem(tx_id, update_acc);
-        self.finalized_txs.insert(tx_id);
-    }
+pub fn sign_covered_fee(
+    chain: &ChainDomain,
+    sponsor_master_seed: &[u8; 32],
+    spend_id: &Hash32,
+    fee: Amount,
+) -> (Address, PublicKey, Vec<u8>) {
+    let mut kp = crate::keys::account_keypair(sponsor_master_seed);
+    let msg = covered_fee_digest(chain, spend_id, fee);
+    let sig_vec = crate::keys::sign_self_contained(&mut kp, msg.as_bytes());
+    let signature_bytes = sig_vec;
+    (kp.address(), kp.public_key(), signature_bytes)
 }

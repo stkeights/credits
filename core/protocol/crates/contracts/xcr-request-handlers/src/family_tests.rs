@@ -37,9 +37,9 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::keys::account_keypair;
-use xcr_contracts::limited_keys::{LimitedKeyGrant, sign_limited_key_adjust};
+use xcr_contracts::session_keys::{LimitedKeyGrant, sign_limited_key_adjust};
 use xcr_net_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_net_protocol::rpc_family_guardian::LimitedKeyAdjustWire;
+use xcr_net_protocol::rpc_family::LimitedKeyAdjustWire;
 use xcr_state::{LedgerState, WalRecord};
 use xcr_types::{AccountState, Amount, EpochId};
 

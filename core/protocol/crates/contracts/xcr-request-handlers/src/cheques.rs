@@ -35,7 +35,7 @@
 //! Signed digital checks: the payee cashes one for up to its maximum, or the drawer cancels
 //! it. Either way its id is spent, so it can be used once.
 
-use xcr_contracts::checks::{
+use xcr_contracts::cheques::{
     DigitalCheque, check_cancel_digest, check_cash_digest, cheque_cancelled_marker,
 };
 use xcr_contracts::key_rotation::may_act;
@@ -222,7 +222,7 @@ pub fn status(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     };
     Outcome::Answer(NodeRpcResponse::CheckStatus {
         check_id: *check_id,
-        status: xcr_contracts::checks::cheque_status(
+        status: xcr_contracts::cheques::cheque_status(
             |id| state.spent_nullifiers.contains(id),
             check_id,
         ),

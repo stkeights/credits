@@ -39,11 +39,11 @@ use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
 use crate::archival::ArchiveRecord;
-use crate::cancel_copilots::StoredCopilot;
 use crate::cancellable_sends::StoredCancellableSend;
+use crate::cosigner_cancel::StoredCopilot;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
 use crate::guardian::StoredGuardianKey;
-use crate::legacy_splits::StoredLegacyState;
+use crate::inheritance::StoredLegacyState;
 use crate::milestone_pledges::StoredMilestonePledge;
 use crate::offline_allowances::StoredOfflineAllowance;
 use crate::records::{
@@ -434,7 +434,7 @@ pub enum WalRecord {
     /// #19).
     UpsertEstateEscrow {
         owner: Address,
-        escrow: crate::legacy_splits::CascadingEstateEscrow,
+        escrow: crate::inheritance::CascadingEstateEscrow,
     },
     /// An account's key record: set by a key change or an escape-key registration, and by
     /// compaction and catch-up sync (no `tx_id`). Applying it also gives the account's Account
