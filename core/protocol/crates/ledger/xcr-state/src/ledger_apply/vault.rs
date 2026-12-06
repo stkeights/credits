@@ -34,7 +34,7 @@
 
 //! UpsertVault and UpsertVaultState.
 
-use xcr_types::{Address, Amount, Hash32, VaultState};
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
 
 use crate::ledger_state::LedgerState;
 use crate::state_leaves::{vault_leaf_hash, vault_locked_bits};

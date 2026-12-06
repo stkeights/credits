@@ -59,6 +59,7 @@ pub mod key_records;
 pub mod ledger_apply;
 pub mod ledger_queries;
 pub mod ledger_state;
+pub mod light_client;
 pub mod milestone_pledges;
 pub mod offline_allowances;
 pub mod pq_pool_check;
@@ -96,6 +97,7 @@ pub use inheritance::{
 };
 pub use key_records::TAG_SET_KEY_RECORD;
 pub use ledger_state::LedgerState;
+pub use light_client::*;
 pub use milestone_pledges::{
     MILESTONE_COMPLETED, MILESTONE_FUNDED, MILESTONE_OPEN, MILESTONE_REFUNDED, MILESTONE_VETOED,
     StoredMilestonePledge,
@@ -130,6 +132,8 @@ pub mod wal_codec {
     pub use super::wal_header::*;
 }
 
+#[cfg(test)]
+pub(crate) mod torsion_vectors;
 #[cfg(test)]
 mod wal_table_tests;
 #[cfg(any(test, feature = "release-suite"))]

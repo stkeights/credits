@@ -66,7 +66,7 @@ use std::collections::BTreeMap;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Opt, U64};
 use xcr_crypto::domain_hash;
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::wal_fields::Many;

@@ -53,7 +53,7 @@
 //! move an Account's balance or burn anything.
 
 use std::collections::BTreeMap;
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 
 use crate::ledger_state::LedgerState;
 use crate::wal_record::WalRecord;

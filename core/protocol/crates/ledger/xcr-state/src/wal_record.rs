@@ -36,7 +36,7 @@
 //! and its frame.
 
 use xcr_crypto::{HybridKeyBundle, PublicKey};
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
 use crate::archival::ArchiveRecord;
 use crate::cancellable_sends::StoredCancellableSend;

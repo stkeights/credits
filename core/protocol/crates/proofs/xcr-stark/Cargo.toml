@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Hash-based zero-knowledge STARK proofs (Goldilocks field, FRI, SHA-256 commitments) for the quantum-safe shielded pool."
 
 [dependencies]
-xcr-types = { path = "../../money/xcr-types" }
+xcr-primitives = { path = "../../primitives/xcr-primitives" }
 xcr-crypto = { path = "../../crypto/xcr-crypto" }
 
 [lints]

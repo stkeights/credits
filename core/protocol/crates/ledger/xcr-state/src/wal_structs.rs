@@ -41,7 +41,7 @@
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Flag, Hash, Opt, Pubkey, Raw, U8, U16, U64, ZeroIsUnset};
 use xcr_crypto::STEALTH_URI_MAX_LEN;
-use xcr_types::{AccountState, PendingWithdrawal, VaultState};
+use xcr_primitives::{AccountState, PendingWithdrawal, VaultState};
 
 use crate::records::{
     MAX_POLL_VOTERS, StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement,

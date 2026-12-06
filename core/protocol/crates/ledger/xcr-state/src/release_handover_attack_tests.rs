@@ -35,7 +35,7 @@
 //! The release handover measurement (CLAIM-REL-02), and the attacks on it.
 
 use super::*;
-use xcr_types::{Amount, EpochId};
+use xcr_primitives::{Amount, EpochId};
 
 /// Small thresholds with the shape of the real ones: four authors, four-epoch days, a
 /// three-day window.

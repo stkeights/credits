@@ -8,10 +8,11 @@ repository.workspace = true
 description = "The Credits (XCR) ledger state and the records that change it: every account and contract, how a record applies, and the state root."
 
 [dependencies]
-xcr-types = { path = "../../money/xcr-types" }
+xcr-primitives = { path = "../../primitives/xcr-primitives" }
 xcr-crypto = { path = "../../crypto/xcr-crypto" }
 xcr-codec = { path = "../../messages/xcr-codec" }
 xcr-contracts = { path = "../../contracts/xcr-contracts" }
+xcr-bulletproofs = { path = "../../proofs/xcr-bulletproofs" }
 
 [features]
 # Sample records of every kind, for other crates' tests.

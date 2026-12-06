@@ -57,7 +57,7 @@
 use xcr_codec::struct_codec;
 use xcr_contracts::key_rotation::{AccountKeys, KeyRecord, key_record_commitment};
 use xcr_contracts::wire::{Flag, Hash, Opt, Pubkey, U32};
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::state_leaves::{handle_leaf_hash, key_record_leaf_hash};
 use crate::{LedgerState, WalRecord};
@@ -139,7 +139,7 @@ impl LedgerState {
                     tx_id: None,
                     address,
                     record,
-                    fee_burned: xcr_types::Amount::ZERO,
+                    fee_burned: xcr_primitives::Amount::ZERO,
                     account_updates: Vec::new(),
                 }),
         );

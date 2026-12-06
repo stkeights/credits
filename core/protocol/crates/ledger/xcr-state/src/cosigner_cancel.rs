@@ -48,7 +48,7 @@ use xcr_codec::struct_codec;
 use xcr_contracts::cosigner_cancel::{CopilotChange, CopilotRecord};
 use xcr_contracts::wire::{Addr, Opt, Pubkey, U64};
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::{LedgerState, WalRecord};

@@ -35,7 +35,7 @@
 //! Canonical leaf hashes of the state tree. Every node must compute these identically.
 
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_types::{Address, Amount, Hash32, VaultState};
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
 
 use crate::records::{
     StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement, StoredGroupPledge,
@@ -404,7 +404,7 @@ pub fn paychan_leaf_hash(ch: &StoredPayChannel) -> Hash32 {
 /// The Account's public key is not in the leaf: the address is the hash of the key, so the
 /// address pins the key. Until accounts can rotate keys (the spare commitment is reserved for
 /// that), a leaf for an address is a leaf for exactly one key.
-pub fn account_leaf_hash(addr: &Address, state: &xcr_types::AccountState) -> Hash32 {
+pub fn account_leaf_hash(addr: &Address, state: &xcr_primitives::AccountState) -> Hash32 {
     domain_hash(
         "XCR.STATE.POCKET_LEAF.V4",
         &[
@@ -520,7 +520,7 @@ pub fn htlc_opened_marker(escrow_id: &[u8; 32]) -> Hash32 {
     note = "renamed to `account_leaf_hash` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
-pub fn pocket_leaf_hash(addr: &Address, state: &xcr_types::AccountState) -> Hash32 {
+pub fn pocket_leaf_hash(addr: &Address, state: &xcr_primitives::AccountState) -> Hash32 {
     account_leaf_hash(addr, state)
 }
 // xcr-rename: keep-end

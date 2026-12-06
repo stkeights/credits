@@ -34,7 +34,7 @@
 
 //! SetPqPoolFastState, RecordSpentNullifiers, and UpsertPqPool.
 
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::state_leaves::{

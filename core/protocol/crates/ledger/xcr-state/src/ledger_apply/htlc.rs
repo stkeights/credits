@@ -34,7 +34,7 @@
 
 //! UpsertHtlc.
 
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredHtlc;

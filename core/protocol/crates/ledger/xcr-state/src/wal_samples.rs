@@ -39,7 +39,7 @@
 
 use xcr_contracts::wire::{SampleMode, Sampler};
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{AccountState, Address, Amount, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, Hash32};
 
 use crate::records::*;
 use crate::wal_record::WalRecord;

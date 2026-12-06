@@ -52,7 +52,7 @@ use xcr_contracts::milestone_pledges::{
 };
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, U8, U16, U64};
 use xcr_crypto::domain_hash;
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::wal_fields::{AtMost, Counted8, Counted16, Text8};

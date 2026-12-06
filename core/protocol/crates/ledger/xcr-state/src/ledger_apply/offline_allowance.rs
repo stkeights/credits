@@ -35,7 +35,7 @@
 //! UpsertOfflineAllowance.
 
 use xcr_crypto::PublicKey;
-use xcr_types::{AccountState, Address, Amount, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::offline_allowances::StoredOfflineAllowance;

@@ -34,7 +34,7 @@
 
 //! OpenSeal, RecordSealCompute, RestoreReleaseHandover, RecordFastFinality, RecordEpochSettlement, and SetSignalTally.
 
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::release_handover::HandoverSummary;

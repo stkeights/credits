@@ -34,7 +34,7 @@
 
 //! UpsertLegacyState and UpsertEstateEscrow.
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::inheritance::{CascadingEstateEscrow, StoredLegacyState};
 use crate::ledger_state::LedgerState;

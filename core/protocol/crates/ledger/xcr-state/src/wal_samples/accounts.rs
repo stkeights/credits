@@ -37,7 +37,7 @@
 //! vaults and the archive.
 
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
-use xcr_types::{
+use xcr_primitives::{
     EpochId, LEGACY_KEM_CT_BYTES, LEGACY_NOTE_SEALED_BYTES, LegacyAllocation, LegacySplitPolicy,
     MAX_LEGACY_RECIPIENTS, PendingWithdrawal, VaultState,
 };
@@ -271,7 +271,7 @@ pub(super) fn cancellable_send(m: &mut Maker) -> WalRecord {
     // samples built after this one are the ones they were before sends carried a co-pilot.
     let copilot_at_creation = m.opt(|_| PublicKey {
         scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
-        merkle_root: xcr_types::Hash32::from_bytes(tx_id.as_bytes().map(|b| !b)),
+        merkle_root: xcr_primitives::Hash32::from_bytes(tx_id.as_bytes().map(|b| !b)),
     });
     WalRecord::UpsertCancellableSend {
         tx_id,
@@ -407,7 +407,7 @@ pub(super) fn archive_revive(m: &mut Maker) -> WalRecord {
             nonce: m.u64(),
             daily_limit: m.amt(),
             archived_at_epoch: EpochId(m.u64()),
-            aux_commitment: xcr_types::Hash32::ZERO,
+            aux_commitment: xcr_primitives::Hash32::ZERO,
         },
     })
 }

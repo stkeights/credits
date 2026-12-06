@@ -46,7 +46,7 @@
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Codec, Flag01, Hash, Opt, Raw, SampleMode, Sampler, U8, U16, U64};
 use xcr_crypto::domain_hash;
-use xcr_types::{
+use xcr_primitives::{
     Address, Hash32, LEGACY_BPS_TOTAL, LEGACY_KEM_CT_BYTES, LegacyAllocation, LegacySplitPolicy,
     MAX_LEGACY_RECIPIENTS,
 };
@@ -476,7 +476,10 @@ impl CascadingEstateEscrow {
     /// Splits `amount` between the heirs who claimed, pro rata to their shares, with any
     /// rounding remainder to the first of them; every other heir gets zero. `None` if nobody
     /// claimed.
-    pub fn survivor_split(&self, amount: xcr_types::Amount) -> Option<Vec<xcr_types::Amount>> {
+    pub fn survivor_split(
+        &self,
+        amount: xcr_primitives::Amount,
+    ) -> Option<Vec<xcr_primitives::Amount>> {
         let weight: u128 = self
             .shares_bps
             .iter()
@@ -487,7 +490,7 @@ impl CascadingEstateEscrow {
         if weight == 0 {
             return None;
         }
-        let mut split: Vec<xcr_types::Amount> = self
+        let mut split: Vec<xcr_primitives::Amount> = self
             .shares_bps
             .iter()
             .zip(&self.claimed)
@@ -497,13 +500,13 @@ impl CascadingEstateEscrow {
                 } else {
                     0
                 };
-                xcr_types::Amount::from_bits(bits)
+                xcr_primitives::Amount::from_bits(bits)
             })
             .collect();
         let allocated: u64 = split.iter().map(|a| a.bits()).sum();
         let rem = amount.bits().saturating_sub(allocated);
         if let Some(first) = self.claimed.iter().position(|&c| c) {
-            split[first] = split[first].saturating_add(xcr_types::Amount::from_bits(rem));
+            split[first] = split[first].saturating_add(xcr_primitives::Amount::from_bits(rem));
         }
         Some(split)
     }
@@ -511,15 +514,15 @@ impl CascadingEstateEscrow {
     pub fn claim_initial_share(
         &mut self,
         recipient_index: usize,
-        total_estate: xcr_types::Amount,
-    ) -> Option<xcr_types::Amount> {
+        total_estate: xcr_primitives::Amount,
+    ) -> Option<xcr_primitives::Amount> {
         if self.cascaded || *self.claimed.get(recipient_index)? {
             return None;
         }
         self.claimed[recipient_index] = true;
         let bps = self.shares_bps[recipient_index] as u128;
         let bits = ((total_estate.bits() as u128) * bps / (LEGACY_BPS_TOTAL as u128)) as u64;
-        Some(xcr_types::Amount::from_bits(bits))
+        Some(xcr_primitives::Amount::from_bits(bits))
     }
 
     /// After `finalized_epoch + claim_window_epochs`, distributes 100% of remaining unclaimed
@@ -527,8 +530,8 @@ impl CascadingEstateEscrow {
     pub fn cascade_unclaimed_to_survivors(
         &mut self,
         current_epoch: u64,
-        total_estate: xcr_types::Amount,
-    ) -> Option<Vec<(usize, xcr_types::Amount)>> {
+        total_estate: xcr_primitives::Amount,
+    ) -> Option<Vec<(usize, xcr_primitives::Amount)>> {
         if !self.is_due(current_epoch) {
             return None;
         }
@@ -541,8 +544,9 @@ impl CascadingEstateEscrow {
                 ((total_estate.bits() as u128) * (bps as u128) / (LEGACY_BPS_TOTAL as u128)) as u64
             })
             .sum();
-        let remaining =
-            xcr_types::Amount::from_bits(total_estate.bits().saturating_sub(already_paid_bits));
+        let remaining = xcr_primitives::Amount::from_bits(
+            total_estate.bits().saturating_sub(already_paid_bits),
+        );
         let split = self.survivor_split(remaining)?;
         self.cascaded = true;
         if remaining.is_zero() {

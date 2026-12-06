@@ -34,7 +34,7 @@
 
 //! UpsertCopilot.
 
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::cosigner_cancel::StoredCopilot;
 use crate::ledger_state::LedgerState;

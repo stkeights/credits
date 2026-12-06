@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
 
 use xcr_crypto::{HybridKeyBundle, PublicKey};
-use xcr_types::{Address, Amount, EpochId, Hash32, VaultState};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, VaultState};
 
 use crate::archival::ArchivedAccountStub;
 use crate::cancellable_sends::StoredCancellableSend;
@@ -102,7 +102,7 @@ pub struct LedgerState {
     pub pq_pool_roots: BTreeSet<Hash32>,
     /// Total value held by the quantum-safe pool (the turnstile).
     pub pq_pool_balance: Amount,
-    /// The note tree's current frontier (encoded `xcr_stark::pool::NoteFrontier`).
+    /// The note tree's current frontier (encoded `xcr_stark_circuits::pool::NoteFrontier`).
     pub pq_pool_frontier: Vec<u8>,
     /// The pool fast path's anchors and frozen nullifiers (`docs/CONSENSUS_PONC.md` §4.3.1).
     pub pq_pool_fast: crate::PqPoolFastState,

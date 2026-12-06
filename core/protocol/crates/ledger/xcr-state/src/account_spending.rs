@@ -54,7 +54,7 @@
 //! Instant payments are not contract records: each carries its own new daily spend, day and
 //! certified epoch ([`WalRecord::RecordFastFinality`]).
 
-use xcr_types::{AccountError, AccountState, Address, Amount, EpochId, Hash32};
+use xcr_primitives::{AccountError, AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredAccount;

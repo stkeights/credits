@@ -48,7 +48,7 @@ use xcr_codec::struct_codec;
 use xcr_contracts::restricted_keys::{KEY_ROLE_TRADE_ONLY, TradeKeyBand, TradeKeyUsage};
 use xcr_contracts::wire::{Addr, Hash, Opt, Pubkey, U64};
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::records::StoredOrder;

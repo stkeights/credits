@@ -36,7 +36,7 @@
 
 use std::collections::BTreeMap;
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::ledger_state::LedgerState;
 use crate::state_leaves::price_feed_leaf_hash;

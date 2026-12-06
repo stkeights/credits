@@ -66,7 +66,7 @@ impl Codec<ArchivedAccountLeaf> for Leaf {
             daily_limit: Amt.sample(s),
             archived_at_epoch: Epoch.sample(s),
             aux_commitment: match s.mode {
-                xcr_contracts::wire::SampleMode::Smallest => xcr_types::Hash32::ZERO,
+                xcr_contracts::wire::SampleMode::Smallest => xcr_primitives::Hash32::ZERO,
                 _ => Hash.sample(s),
             },
         }

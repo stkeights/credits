@@ -3,9 +3,12 @@
 //!
 //! It does not hash the record table. Those bytes are already pinned.
 
-use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
+use xcr_crypto::{Keypair, PublicKey, Scalar, SignatureScheme};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
+use crate::light_client::{
+    AuthenticatedStateTree, EpochStateHeader, StateInclusionProof, StateLeaf, SuccinctEpochProof,
+};
 use crate::radix_merkle::RadixMerkleSet;
 use crate::wal_header::{decode_var_count, is_known_wal_tag, is_retired_wal_tag};
 use crate::{
@@ -30,11 +33,15 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     leaf_decisions()?;
     spend_decisions()?;
     merkle_decisions()?;
-    Ok(vec![format!(
-        "component xcr-state empty_refused bad_tag_refused truncated_refused \
+    let light = light_line()?;
+    Ok(vec![
+        format!(
+            "component xcr-state empty_refused bad_tag_refused truncated_refused \
          length_overclaim_refused noncanonical_count_refused {SAMPLE_TOKEN} leaf_stable \
          limit_boundary vault_exempt free_transfer_day merkle_proof"
-    )])
+        ),
+        light,
+    ])
 }
 
 fn fail<T>(decision: &str) -> Result<T, String> {
@@ -563,6 +570,240 @@ fn merkle_decisions() -> Result<(), String> {
         forward.root() == smt_leaf_hash(&other) && forward.prove(&other).is_some(),
     )?;
     Ok(())
+}
+
+fn light_line() -> Result<String, String> {
+    let empty = AuthenticatedStateTree::build(vec![]);
+    let addr = Address::from_bytes([0x10; 32]);
+    if empty.prove(&addr).is_some() {
+        return Err("zk.light an empty tree proved an address".into());
+    }
+    let account = AccountState::new(Amount::from_bits(20), Amount::from_bits(100));
+    let leaf = StateLeaf::of_account(addr, &account);
+    if leaf.balance != account.balance || leaf.nonce != 0 {
+        return Err("zk.light a pocket leaf did not copy the pocket".into());
+    }
+    let other = Address::from_bytes([0x20; 32]);
+    let second = StateLeaf {
+        address: other,
+        balance: Amount::from_bits(1),
+        nonce: 1,
+        daily_limit: Amount::ZERO,
+        daily_spent: Amount::ZERO,
+        current_day: 0,
+    };
+    let kept_balance = Amount::from_bits(99);
+    let dup = StateLeaf {
+        balance: kept_balance,
+        ..leaf
+    };
+    let tree = AuthenticatedStateTree::build(vec![second, dup, leaf]);
+    if tree.root() == empty.root() {
+        return Err("zk.light adding leaves left the empty root unchanged".into());
+    }
+    let (proved, proof) = tree
+        .prove(&addr)
+        .ok_or_else(|| "zk.light a present address had no proof".to_owned())?;
+    if proved.balance != kept_balance || !proof.verify(&proved, &tree.root()) {
+        return Err(
+            "zk.light a duplicate address was not collapsed, or its proof was refused".into(),
+        );
+    }
+    let (proved_b, proof_b) = tree
+        .prove(&other)
+        .ok_or_else(|| "zk.light the second address had no proof".to_owned())?;
+    if !proof_b.verify(&proved_b, &tree.root()) {
+        return Err("zk.light the second leaf's proof was refused".into());
+    }
+    if proof.leaf_index == proof_b.leaf_index {
+        return Err("zk.light two addresses shared a leaf index".into());
+    }
+    if tree.prove(&Address::from_bytes([0x30; 32])).is_some() {
+        return Err("zk.light a missing address was proved".into());
+    }
+    if proof.verify(&proved, &empty.root()) || proof.verify(&proved_b, &tree.root()) {
+        return Err("zk.light a proof verified under the wrong root or the wrong leaf".into());
+    }
+    let mut bad_sib = proof.clone();
+    if let Some(sib) = bad_sib.siblings.first_mut() {
+        sib.0[0] ^= 1;
+    }
+    if bad_sib.verify(&proved, &tree.root()) {
+        return Err("zk.light a proof with a flipped sibling was accepted".into());
+    }
+    let wire = proof.to_bytes();
+    if StateInclusionProof::from_bytes(&wire).as_ref() != Some(&proof) {
+        return Err("zk.light an inclusion proof did not round-trip".into());
+    }
+    if StateInclusionProof::from_bytes(&[]).is_some()
+        || StateInclusionProof::from_bytes(&wire[..wire.len() - 1]).is_some()
+    {
+        return Err("zk.light a short inclusion proof was accepted".into());
+    }
+    let mut deep = vec![0u8; 8 + 33 * 32];
+    deep[4..8].copy_from_slice(&33u32.to_le_bytes());
+    if StateInclusionProof::from_bytes(&deep).is_some() {
+        return Err("zk.light an inclusion proof deeper than 32 was accepted".into());
+    }
+    let bare = StateInclusionProof {
+        leaf_index: 0,
+        siblings: vec![],
+    };
+    if !bare.verify(&proved, &proved.hash()) || bare.verify(&proved, &tree.root()) {
+        return Err("zk.light an empty proof did not match the leaf hash alone".into());
+    }
+
+    let header = sample_header(tree.root(), Amount::from_bits(103));
+    let header_bytes = header.to_bytes();
+    if EpochStateHeader::from_bytes(&header_bytes) != Some(header.clone()) {
+        return Err("zk.light a header did not round-trip".into());
+    }
+    if EpochStateHeader::from_bytes(&header_bytes[..header_bytes.len() - 1]).is_some()
+        || EpochStateHeader::from_bytes(&[]).is_some()
+    {
+        return Err("zk.light a short header was accepted".into());
+    }
+    let mut other_header = header.clone();
+    other_header.epoch = EpochId(1);
+    if other_header.header_hash() == header.header_hash() {
+        return Err("zk.light two headers hashed the same".into());
+    }
+
+    let signer = Keypair::from_seed(SignatureScheme::Ed25519, [0x91; 32]);
+    let prev_supply = Amount::from_bits(100);
+    let minted = Amount::from_bits(5);
+    let burned = Amount::from_bits(2);
+    let prev_seal = Hash32([0x77; 32]);
+    if SuccinctEpochProof::prove_epoch_transition(
+        &prev_seal,
+        Amount::from_bits(u64::MAX),
+        Scalar::from_u64(1),
+        Amount::from_bits(1),
+        Amount::ZERO,
+        Scalar::from_u64(2),
+        &header,
+        &mut [(signer.address(), signer.clone())],
+    )
+    .is_some()
+    {
+        return Err("zk.light a transition that overflows the supply was produced".into());
+    }
+    if SuccinctEpochProof::prove_epoch_transition(
+        &prev_seal,
+        Amount::from_bits(1),
+        Scalar::from_u64(1),
+        Amount::ZERO,
+        Amount::from_bits(2),
+        Scalar::from_u64(2),
+        &header,
+        &mut [(signer.address(), signer.clone())],
+    )
+    .is_some()
+    {
+        return Err("zk.light a transition that burns more than the supply was produced".into());
+    }
+    let mut mismatch = header.clone();
+    mismatch.circulating_supply = Amount::from_bits(1);
+    if SuccinctEpochProof::prove_epoch_transition(
+        &prev_seal,
+        prev_supply,
+        Scalar::from_u64(1),
+        minted,
+        burned,
+        Scalar::from_u64(2),
+        &mismatch,
+        &mut [(signer.address(), signer.clone())],
+    )
+    .is_some()
+    {
+        return Err("zk.light a transition whose header supply disagrees was produced".into());
+    }
+    let proof = SuccinctEpochProof::prove_epoch_transition(
+        &prev_seal,
+        prev_supply,
+        Scalar::from_u64(1),
+        minted,
+        burned,
+        Scalar::from_u64(2),
+        &header,
+        &mut [(signer.address(), signer.clone())],
+    )
+    .ok_or_else(|| "zk.light a matching transition was not produced".to_owned())?;
+    let directory = [(signer.address(), signer.public_key(), 5u64)];
+    if !proof.verify_transition(&prev_seal, prev_supply, &header, &directory, 5) {
+        return Err("zk.light a matching transition was refused".into());
+    }
+    if proof.verify_transition(&prev_seal, prev_supply, &header, &directory, 6) {
+        return Err("zk.light a transition met a quorum heavier than its signer".into());
+    }
+    if proof.verify_transition(&prev_seal, prev_supply, &header, &directory, 0) {
+        return Err("zk.light a threshold of zero was accepted".into());
+    }
+    if proof.verify_transition(&prev_seal, prev_supply, &header, &[], 1) {
+        return Err("zk.light an empty committee met a threshold of one".into());
+    }
+    if proof.verify_transition(&Hash32([0x78; 32]), prev_supply, &header, &directory, 5) {
+        return Err("zk.light a transition verified under a different previous seal".into());
+    }
+    if proof.verify_transition(&prev_seal, prev_supply, &mismatch, &directory, 5) {
+        return Err("zk.light a transition verified under a disagreeing header".into());
+    }
+    let stranger = Keypair::from_seed(SignatureScheme::Ed25519, [0x92; 32]);
+    let wrong_key = [(signer.address(), stranger.public_key(), 5u64)];
+    if proof.verify_transition(&prev_seal, prev_supply, &header, &wrong_key, 1) {
+        return Err("zk.light a transition verified under someone else's key".into());
+    }
+    let mut doubled = proof.clone();
+    doubled
+        .quorum_signatures
+        .push(proof.quorum_signatures[0].clone());
+    if doubled.verify_transition(&prev_seal, prev_supply, &header, &directory, 10) {
+        return Err("zk.light a repeated signer was counted twice".into());
+    }
+    if !doubled.verify_transition(&prev_seal, prev_supply, &header, &directory, 5) {
+        return Err("zk.light a repeated signer made a valid quorum fail".into());
+    }
+    let proof_bytes = proof.to_bytes();
+    if SuccinctEpochProof::from_bytes(&proof_bytes).as_ref() != Some(&proof) {
+        return Err("zk.light a transition proof did not round-trip".into());
+    }
+    if SuccinctEpochProof::from_bytes(&[]).is_some()
+        || SuccinctEpochProof::from_bytes(&proof_bytes[..proof_bytes.len() - 1]).is_some()
+    {
+        return Err("zk.light a short transition proof was accepted".into());
+    }
+    let mut too_many = proof_bytes[..180].to_vec();
+    too_many[176..180].copy_from_slice(&1025u32.to_le_bytes());
+    if SuccinctEpochProof::from_bytes(&too_many).is_some() {
+        return Err("zk.light a transition with more than 1024 signers was accepted".into());
+    }
+    let mut bad_s = proof_bytes.clone();
+    for b in &mut bad_s[144..176] {
+        *b = 0xff;
+    }
+    if SuccinctEpochProof::from_bytes(&bad_s).is_some() {
+        return Err("zk.light a transition with a non-canonical response was accepted".into());
+    }
+    let mut bad_point = proof.clone();
+    bad_point.schnorr_nonce_pt = [0xff; 32];
+    if bad_point.verify_transition(&prev_seal, prev_supply, &header, &directory, 5) {
+        return Err("zk.light a transition with a non-point nonce was accepted".into());
+    }
+    Ok("zk.light tree=accept missing=none epoch=accept quorum=gated".into())
+}
+
+fn sample_header(root: Hash32, supply: Amount) -> EpochStateHeader {
+    EpochStateHeader {
+        epoch: EpochId(0),
+        prev_header_hash: Hash32([0x01; 32]),
+        prev_state_root: Hash32([0x02; 32]),
+        new_state_root: root,
+        shard_roots_merkle: Hash32([0x03; 32]),
+        circulating_supply: supply,
+        total_burned: Amount::from_bits(2),
+        verified_tx_count: 1,
+        next_committee_root: Hash32([0x04; 32]),
+    }
 }
 
 #[cfg(test)]

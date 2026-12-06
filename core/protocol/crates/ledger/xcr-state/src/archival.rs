@@ -61,7 +61,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use xcr_crypto::{HybridKeyBundle, PublicKey, SignatureScheme, domain_hash};
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::{LedgerState, StoredAccount, WalRecord};
@@ -952,7 +952,7 @@ impl LedgerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_types::VaultState;
+    use xcr_primitives::VaultState;
 
     fn test_pubkey(tag: u8) -> (Address, PublicKey) {
         let pk = PublicKey {

@@ -35,7 +35,7 @@
 //! The records the ledger keeps for each kind of contract and account object.
 
 use xcr_crypto::PublicKey;
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::WalRecord;
 

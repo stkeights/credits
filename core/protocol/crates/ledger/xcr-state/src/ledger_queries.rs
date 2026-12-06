@@ -35,7 +35,7 @@
 //! Read-only questions about ledger state: supply, counts and admission checks.
 
 use xcr_crypto::{HybridKeyBundle, PublicKey, SignatureScheme};
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 
 use crate::ledger_state::LedgerState;
 use crate::records::SupplyCheckReport;
@@ -64,10 +64,10 @@ impl LedgerState {
             return Ok(());
         }
         if sh.strict_allowlist_only {
-            return Err(xcr_types::DEPOSIT_FILTER_NOT_APPROVED);
+            return Err(xcr_primitives::DEPOSIT_FILTER_NOT_APPROVED);
         }
         if amount < sh.min_deposit {
-            return Err(xcr_types::DEPOSIT_FILTER_BELOW_MINIMUM);
+            return Err(xcr_primitives::DEPOSIT_FILTER_BELOW_MINIMUM);
         }
         Ok(())
     }

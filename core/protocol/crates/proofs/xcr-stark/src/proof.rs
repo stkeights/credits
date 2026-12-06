@@ -34,7 +34,7 @@
 
 //! The proof object and its byte encoding.
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::field::{FieldElement, Fp, Fp3};
 

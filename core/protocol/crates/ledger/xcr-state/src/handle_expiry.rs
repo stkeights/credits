@@ -53,7 +53,7 @@
 //! on its own. A payment that empties the wallet is itself activity, certified at a known epoch,
 //! so nodes that have applied it and nodes that have not yet both keep the handle.
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::LedgerState;
 
@@ -189,7 +189,7 @@ mod state_10_tests {
     use crate::archival::ArchivedAccountStub;
     use crate::records::StoredOnchainHandle;
     use xcr_crypto::{PublicKey, SignatureScheme};
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     #[test]
     fn archived_account_with_balance_retains_handle_state_10() {

@@ -38,7 +38,7 @@
 //! 85-bit collision resistance against a quantum attacker.
 
 use xcr_crypto::domain_hash;
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 const LEAF_TAG: &str = "XCR.STARK.MERKLE.LEAF.V1";
 const NODE_TAG: &str = "XCR.STARK.MERKLE.NODE.V1";

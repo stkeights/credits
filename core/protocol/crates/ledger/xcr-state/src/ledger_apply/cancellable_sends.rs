@@ -34,7 +34,7 @@
 
 //! UpsertCancellableSend.
 
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::cancellable_sends::StoredCancellableSend;
 use crate::ledger_state::LedgerState;

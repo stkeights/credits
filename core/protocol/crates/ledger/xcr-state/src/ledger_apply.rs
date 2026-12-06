@@ -64,7 +64,7 @@ mod session_keys;
 mod tokens;
 mod vault;
 
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredOrder;

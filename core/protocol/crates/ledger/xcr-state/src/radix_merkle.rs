@@ -49,7 +49,7 @@
 //! arbitrary insertion/removal permutations.
 
 use xcr_crypto::domain_hash;
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 const NONE: u32 = u32::MAX;
 

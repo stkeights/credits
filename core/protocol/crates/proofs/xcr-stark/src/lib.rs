@@ -33,9 +33,11 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Hash-based zero-knowledge STARKs** for the quantum-safe shielded pool
-//! (`docs/QUANTUM_READINESS.md` §6.7, stages 1-4), with the RPO hash and its circuit ([`rpo`],
-//! [`rpo_air`]) and the shielded pool itself ([`pool`], [`pool_air`]).
+//! **Hash-based zero-knowledge STARK engine** (`docs/QUANTUM_READINESS.md` §6.7, stages 1-3),
+//! with the Goldilocks field, SHA-256 Merkle commitments, DEEP-ALI + FRI prover and verifier,
+//! and the RPO algebraic hash and permutation circuit ([`rpo`], [`rpo_air`]). Application circuits
+//! (shielded pool, proofs of innocence, holder signals, and proof of reserves) live in
+//! `xcr-stark-circuits`.
 //!
 //! Everything here rests on hash functions and finite-field arithmetic, with no elliptic curves
 //! or pairings, so a quantum computer only gets generic (Grover-type) speedups:
@@ -63,18 +65,11 @@
 #![forbid(unsafe_code)]
 
 pub mod air;
-pub mod association_set_air;
-pub mod association_set_proof;
 pub mod field;
 pub mod fri;
-pub mod holder_signal;
 pub mod merkle;
 pub mod par;
 pub mod poly;
-pub mod pool;
-pub mod pool_air;
-pub mod pool_tx;
-pub mod pq_reserves;
 pub mod proof;
 pub mod prover;
 pub mod rpo;
@@ -87,18 +82,7 @@ mod release_probe;
 pub use release_probe::release_probe;
 
 pub use air::{Air, BoundaryConstraint};
-pub use association_set_air::{
-    CleanOriginProof, CleanOriginStatement, CleanOriginWitness, compute_exclusion_nullifier,
-    prove_clean_origin, verify_clean_origin,
-};
 pub use field::{FieldElement, Fp, Fp3};
-pub use pq_reserves::{
-    PQ_SOLVENCY_STATEMENT_BYTES, PqCustomerReserveEntry, PqCustomerSumSibling, PqCustomerTree,
-    PqSolvencyProof, PqSolvencyStatement, build_pq_customer_tree, customer_leaf_commitment,
-    merge_customer_nodes, merge_customer_sum_nodes, prove_pq_solvency,
-    prove_pq_solvency_with_os_rng, rpo_merge_sum, solvency_liability_commitment,
-    verify_pq_solvency,
-};
 pub use proof::StarkProof;
 pub use prover::prove;
 pub use verifier::{VerifyError, verify};
@@ -122,9 +106,9 @@ pub struct StarkParams {
 impl StarkParams {
     /// The consensus parameter set: every pool, clean-origin and solvency proof is made and
     /// checked with it. Chosen for at least 100 bits of proven soundness on every statement shape
-    /// (tests in `pool_air`, `clean_origin`, `pq_reserves`), with the largest pool transaction
+    /// (tests in `xcr-stark-circuits`), with the largest pool transaction
     /// (two inputs, two outputs with full memos, a hybrid-signed deposit and a withdrawal) at
-    /// about 81 KB, inside `pool_tx::MAX_POOL_TX_BYTES` (100 KiB).
+    /// about 81 KB, inside `MAX_POOL_TX_BYTES` (100 KiB).
     pub const DEFAULT: Self = Self {
         blowup: 32,
         queries: 36,
@@ -183,7 +167,7 @@ impl core::fmt::Display for StarkError {
 
 /// Sizes derived from the AIR and the parameters, shared by prover and verifier.
 #[derive(Clone, Debug)]
-pub(crate) struct Layout {
+pub struct Layout {
     pub rows: usize,
     pub width: usize,
     /// Padded trace length (power of two).
@@ -384,15 +368,3 @@ impl Layout {
 #[allow(deprecated)]
 pub use air::Boundary;
 // xcr-rename: keep-end
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `association_set_air`")]
-pub mod clean_origin {
-    pub use super::association_set_air::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `association_set_proof`")]
-pub mod pool_innocence {
-    pub use super::association_set_proof::*;
-}

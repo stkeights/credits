@@ -34,7 +34,7 @@
 
 //! The poll and delegate updates of UpsertGovOrShield.
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredPoll;

@@ -35,7 +35,7 @@
 //! The state commitment: when it is recomputed and how the tree is rebuilt.
 
 use xcr_crypto::domain_hash;
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::cancellable_sends;
 use crate::ledger_state::LedgerState;
@@ -307,7 +307,7 @@ mod state_completeness_tests {
     use crate::wal_record::WalRecord;
     use xcr_contracts::key_rotation::KeyRecord;
     use xcr_crypto::{PublicKey, SignatureScheme};
-    use xcr_types::{Address, Amount, EpochId};
+    use xcr_primitives::{Address, Amount, EpochId};
 
     #[test]
     fn state_merkle_root_commits_key_records_miner_balances_free_slots_and_order_seq() {

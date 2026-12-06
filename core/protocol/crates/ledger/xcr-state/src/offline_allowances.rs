@@ -43,7 +43,7 @@
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, Pubkey, SampleMode, Sampler, U32, U64};
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_types::{AccountState, Address, Amount, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::wal_fields::{AtMost, Counted16};
