@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! The client <-> daemon RPC: the message formats from `xcr_net_protocol::rpc`, and the client that
-//! sends them over `UdpQuicEndpoint` (`XQ01` + `XCR1` framing).
+//! sends them over `DatagramEndpoint` (`XQ02` + `XCR1` framing).
 
 mod client;
 

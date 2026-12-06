@@ -10,7 +10,7 @@ use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::ledger::{PreflightStop, group_pending_path};
-use crate::wal_codec::{WalFrame, record_checksum_16};
+use crate::wal_frame_io::{WalFrame, record_checksum_16};
 use crate::{
     DailyLimitExceeded, FreeTransferOffSealDay, PersistentLedger, SCRUB_SECTOR_BYTES, WAL_MAGIC,
     WalRecord, cut_wal_at_damage, free_transfer_off_seal_day, is_preflight_stop, over_daily_limit,

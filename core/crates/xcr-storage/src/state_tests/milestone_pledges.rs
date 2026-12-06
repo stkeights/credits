@@ -119,7 +119,7 @@ fn record_round_trips_under_tag_53() {
     assert_eq!(tag, 53);
     assert_eq!(out.len(), rec.payload_size_hint());
     assert_eq!(WalRecord::decode(tag, &out), Some(rec));
-    assert!(crate::wal_codec::is_known_wal_tag(53));
+    assert!(crate::wal_frame_io::is_known_wal_tag(53));
 }
 
 #[test]

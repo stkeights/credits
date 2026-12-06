@@ -257,7 +257,7 @@ fn handshake_source_bucket(addr: SocketAddr) -> [u8; 9] {
 mod tests {
     use super::*;
     use crate::transport::MAX_DATAGRAM_BYTES;
-    use crate::{ChannelTag, P2pHandshakePacket, QuicPacket, UdpQuicEndpoint, WireFrame};
+    use crate::{ChannelTag, DatagramEndpoint, P2pHandshakePacket, WireFrame, Xq02Header};
     use std::net::{IpAddr, Ipv4Addr};
     use xcr_crypto::{InitiatorHandshake, handshake_network_id};
 
@@ -271,7 +271,7 @@ mod tests {
 
     /// Bytes on the wire for one handshake packet sent as a 1-RTT datagram.
     fn wire_len(packet: &P2pHandshakePacket) -> usize {
-        QuicPacket {
+        Xq02Header {
             connection_id: 1,
             packet_number: 1,
             frame: WireFrame {
@@ -490,14 +490,14 @@ mod tests {
 
     /// Receives until the endpoint has been quiet for its read timeout, handling the cookie
     /// requests and replies that never surface as packets.
-    fn pump(at: &mut UdpQuicEndpoint) {
+    fn pump(at: &mut DatagramEndpoint) {
         while at.recv_packet().is_ok() {}
     }
 
     /// Flight 1 from `src` as the node handles it: dropped unless it echoes the cookie the
     /// endpoint hands `src`, and only then answered.
     fn responder_on_flight1(
-        endpoint: &UdpQuicEndpoint,
+        endpoint: &DatagramEndpoint,
         inbound: &mut InboundHandshakes,
         local: &PeerIdentity,
         src: SocketAddr,
@@ -516,18 +516,18 @@ mod tests {
     #[test]
     fn the_four_flights_cross_real_udp_with_fragmentation() {
         let timeout = Duration::from_millis(300);
-        let mut a = UdpQuicEndpoint::bind_loopback(0xa11c, timeout).unwrap();
-        let mut b = UdpQuicEndpoint::bind_loopback(0xb0b0, timeout).unwrap();
+        let mut a = DatagramEndpoint::bind_loopback(0xa11c, timeout).unwrap();
+        let mut b = DatagramEndpoint::bind_loopback(0xb0b0, timeout).unwrap();
         let (addr_a, addr_b) = (a.local_addr(), b.local_addr());
         let alice = PeerIdentity::from_seed([0xa4; 32]);
         let bob = PeerIdentity::from_seed([0xb4; 32]);
         let mut inbound = InboundHandshakes::new(net());
 
-        let send = |from: &mut UdpQuicEndpoint, to: SocketAddr, packet: &P2pHandshakePacket| {
+        let send = |from: &mut DatagramEndpoint, to: SocketAddr, packet: &P2pHandshakePacket| {
             from.send_1rtt_raw(to, ChannelTag::P2pHandshake, &packet.encode())
                 .unwrap();
         };
-        let recv = |at: &mut UdpQuicEndpoint, from: SocketAddr| {
+        let recv = |at: &mut DatagramEndpoint, from: SocketAddr| {
             let (src, pkt) = at.recv_packet().unwrap();
             assert_eq!(src, from);
             let frame = pkt.frame;
@@ -611,8 +611,8 @@ mod tests {
     #[test]
     fn a_real_handshake_completes_while_thousands_of_forged_flight_ones_arrive() {
         let timeout = Duration::from_millis(300);
-        let mut a = UdpQuicEndpoint::bind_loopback(0xa15c, timeout).unwrap();
-        let mut b = UdpQuicEndpoint::bind_loopback(0xb15c, timeout).unwrap();
+        let mut a = DatagramEndpoint::bind_loopback(0xa15c, timeout).unwrap();
+        let mut b = DatagramEndpoint::bind_loopback(0xb15c, timeout).unwrap();
         let (addr_a, addr_b) = (a.local_addr(), b.local_addr());
         let alice = PeerIdentity::from_seed([0xa5; 32]);
         let bob = PeerIdentity::from_seed([0xb5; 32]);
@@ -624,7 +624,7 @@ mod tests {
         let mut forged_fragments = Vec::new();
         for i in 0..8u8 {
             let (_, init) = InitiatorHandshake::start(&mallory, &net(), &[i; 32]);
-            let packet = QuicPacket {
+            let packet = Xq02Header {
                 connection_id: 0x4e,
                 packet_number: 1,
                 frame: WireFrame {
@@ -644,7 +644,7 @@ mod tests {
             forged_fragments
                 .extend(crate::transport::fragment_packet(u64::from(i), cookies, &packet).unwrap());
         }
-        let flood = |b: &mut UdpQuicEndpoint, round: u32| {
+        let flood = |b: &mut DatagramEndpoint, round: u32| {
             for n in 0..1_000u32 {
                 let src = addr(0x10_0000 + round * 1_000 + n, 4000 + (n % 50) as u16);
                 let f = &forged_fragments[n as usize % forged_fragments.len()];

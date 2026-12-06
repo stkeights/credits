@@ -32,8 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Kademlia 256-Bit XOR Routing Table**, **STUN-Style External NAT Topology Detector**,
-//! and **UDP Hole-Punching Rendezvous Coordinator** (`Stage 1` Open-Internet P2P Layer).
+//! **Kademlia 256-Bit XOR Routing Table** and subnet-diverse peer sampling.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -178,235 +177,6 @@ impl KademliaRoutingTable {
 
     pub fn peer_count(&self) -> usize {
         self.buckets.iter().map(Vec::len).sum()
-    }
-}
-
-/// Detected home/cloud router NAT mapping behavior learned from remote STUN-style peer reflections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NatTopology {
-    Unknown,
-    /// Local bind address matches externally observed IP:port (direct public server).
-    PublicDirect(SocketAddr),
-    /// Multiple peers observe the same consistent mapped IP:port -> supports direct UDP Hole-Punching!
-    EndpointIndependentCone {
-        local_bind: SocketAddr,
-        external_mapped: SocketAddr,
-    },
-    /// Different peers observe different outbound ports -> requires `EdgeRelay` forwarding.
-    SymmetricNatRelayRequired {
-        latest_observed: SocketAddr,
-    },
-}
-
-/// Maximum distinct reporter peer observations retained by [`NatDetector`].
-pub const MAX_NAT_OBSERVATIONS: usize = 64;
-
-/// Tracks STUN-style `observed_addr` reflections returned in `Pong` frames from distinct peers.
-#[derive(Clone, Debug)]
-pub struct NatDetector {
-    local_bind: SocketAddr,
-    observations: BTreeMap<SocketAddr, SocketAddr>,
-    order: Vec<SocketAddr>,
-}
-
-impl NatDetector {
-    pub const MAX_OBSERVATIONS: usize = MAX_NAT_OBSERVATIONS;
-
-    pub const fn new(local_bind: SocketAddr) -> Self {
-        Self {
-            local_bind,
-            observations: BTreeMap::new(),
-            order: Vec::new(),
-        }
-    }
-
-    #[inline]
-    pub fn observation_count(&self) -> usize {
-        self.observations.len()
-    }
-
-    pub fn record_observation(
-        &mut self,
-        reporter_peer: SocketAddr,
-        observed_external: SocketAddr,
-    ) -> NatTopology {
-        if let Some(pos) = self.order.iter().position(|&r| r == reporter_peer) {
-            self.order.remove(pos);
-        } else if self.observations.len() >= Self::MAX_OBSERVATIONS {
-            let oldest = self.order.remove(0);
-            self.observations.remove(&oldest);
-        }
-        self.observations.insert(reporter_peer, observed_external);
-        self.order.push(reporter_peer);
-        self.classify()
-    }
-
-    pub fn classify(&self) -> NatTopology {
-        let Some(&first) = self.observations.values().next() else {
-            return NatTopology::Unknown;
-        };
-        if self
-            .observations
-            .values()
-            .all(|&obs| obs == self.local_bind)
-        {
-            return NatTopology::PublicDirect(self.local_bind);
-        }
-        if self.observations.values().all(|&obs| obs == first) {
-            NatTopology::EndpointIndependentCone {
-                local_bind: self.local_bind,
-                external_mapped: first,
-            }
-        } else {
-            let latest = self
-                .order
-                .last()
-                .and_then(|r| self.observations.get(r))
-                .copied()
-                .unwrap_or(first);
-            NatTopology::SymmetricNatRelayRequired {
-                latest_observed: latest,
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kademlia_xor_ordering_and_nat_cone_vs_symmetric_detection() {
-        let local = Address::from_bytes([0x00; 32]);
-        let mut dht = KademliaRoutingTable::new(local);
-
-        let p_near = PeerDescriptor {
-            address: Address::from_bytes([0x01; 32]),
-            static_x25519: [1; 32],
-            socket_addr: "127.0.0.1:9001".parse().unwrap(),
-        };
-        let p_far = PeerDescriptor {
-            address: Address::from_bytes([0xff; 32]),
-            static_x25519: [2; 32],
-            socket_addr: "127.0.0.1:9002".parse().unwrap(),
-        };
-        assert!(dht.upsert_peer(p_far));
-        assert!(dht.upsert_peer(p_near));
-
-        let closest = dht.closest_peers(&local, 2);
-        assert_eq!(closest[0].address, p_near.address);
-        assert_eq!(closest[1].address, p_far.address);
-
-        // NAT classification:
-        let bind: SocketAddr = "192.168.1.25:9400".parse().unwrap();
-        let mut nat = NatDetector::new(bind);
-        let ext1: SocketAddr = "203.0.113.9:51200".parse().unwrap();
-        let r1: SocketAddr = "198.51.100.1:9400".parse().unwrap();
-        let r2: SocketAddr = "198.51.100.2:9400".parse().unwrap();
-
-        assert_eq!(
-            nat.record_observation(r1, ext1),
-            NatTopology::EndpointIndependentCone {
-                local_bind: bind,
-                external_mapped: ext1
-            }
-        );
-        assert_eq!(
-            nat.record_observation(r2, ext1),
-            NatTopology::EndpointIndependentCone {
-                local_bind: bind,
-                external_mapped: ext1
-            }
-        );
-
-        // A third reporter sees a different NAT port -> Symmetric NAT!
-        let ext_sym: SocketAddr = "203.0.113.9:51999".parse().unwrap();
-        let r3: SocketAddr = "198.51.100.3:9400".parse().unwrap();
-        assert_eq!(
-            nat.record_observation(r3, ext_sym),
-            NatTopology::SymmetricNatRelayRequired {
-                latest_observed: ext_sym
-            }
-        );
-    }
-
-    #[test]
-    fn sybil_public_subnet_flood_capped_per_bucket_while_loopback_mesh_stays_unlimited() {
-        let local = Address::from_bytes([0x00; 32]);
-        let mut public_dht = KademliaRoutingTable::new(local);
-
-        // All addresses with `byte[0] >= 0x80` map to Kademlia bucket 255 (`leading_zeros == 0`).
-        // Attempt to flood bucket 255 with 20 Sybil peers inside `203.0.0.0/16`:
-        let mut accepted_in_same_slash16 = 0usize;
-        for i in 0..20u8 {
-            let mut id = [0u8; 32];
-            id[0] = 0x80;
-            id[31] = i;
-            let peer = PeerDescriptor {
-                address: Address::from_bytes(id),
-                static_x25519: [i; 32],
-                socket_addr: SocketAddr::from(([203, 0, i, 10 + i], 9501)),
-            };
-            if public_dht.upsert_peer(peer) {
-                accepted_in_same_slash16 += 1;
-            }
-        }
-        assert_eq!(
-            accepted_in_same_slash16,
-            MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET
-        );
-        assert_eq!(public_dht.peer_count(), 2);
-
-        // Also enforce `<= 2` per IPv6 `/32` (`2001:4860::/32`) in the same bucket:
-        let mut accepted_v6 = 0usize;
-        for i in 0..8u8 {
-            let mut id = [0u8; 32];
-            id[0] = 0xc0;
-            id[31] = i;
-            let addr: SocketAddr = format!("[2001:4860:{i}::1]:9501").parse().unwrap();
-            let peer = PeerDescriptor {
-                address: Address::from_bytes(id),
-                static_x25519: [0x50 + i; 32],
-                socket_addr: addr,
-            };
-            if public_dht.upsert_peer(peer) {
-                accepted_v6 += 1;
-            }
-        }
-        assert_eq!(accepted_v6, MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET);
-        assert_eq!(public_dht.peer_count(), 4);
-
-        // Distinct `/16` public subnets can still populate the rest of bucket 255 cleanly:
-        let mut diverse_peer_id = [0u8; 32];
-        diverse_peer_id[0] = 0x90;
-        let diverse_peer = PeerDescriptor {
-            address: Address::from_bytes(diverse_peer_id),
-            static_x25519: [0xaa; 32],
-            socket_addr: "149.112.112.7:9501".parse().unwrap(),
-        };
-        assert!(public_dht.upsert_peer(diverse_peer));
-        // Updating `diverse_peer`'s socket into an already-saturated `/16` (`203.0.x.x`) is refused:
-        let mut hijacked = diverse_peer;
-        hijacked.socket_addr = "203.0.99.99:9501".parse().unwrap();
-        assert!(!public_dht.upsert_peer(hijacked));
-        // IPv4-mapped IPv6 inside the same saturated `/16` (`::ffff:203.0.88.88`) is also refused:
-        hijacked.socket_addr = "[::ffff:203.0.88.88]:9501".parse().unwrap();
-        assert!(!public_dht.upsert_peer(hijacked));
-
-        // Meanwhile, `127.0.0.1` local mesh tests can fill an entire `K_BUCKET_SIZE = 16` bucket freely!
-        let mut loopback_dht = KademliaRoutingTable::new(local);
-        for i in 0..(K_BUCKET_SIZE as u8) {
-            let mut id = [0u8; 32];
-            id[0] = 0x80;
-            id[31] = i;
-            let peer = PeerDescriptor {
-                address: Address::from_bytes(id),
-                static_x25519: [i; 32],
-                socket_addr: SocketAddr::from(([127, 0, 0, 1], 19_000 + i as u16)),
-            };
-            assert!(loopback_dht.upsert_peer(peer));
-        }
-        assert_eq!(loopback_dht.peer_count(), K_BUCKET_SIZE);
     }
 }
 
@@ -568,13 +338,106 @@ pub fn varied_sample(
 }
 
 #[cfg(test)]
-mod sample_tests {
+mod tests {
     use super::*;
 
     #[test]
+    fn kademlia_xor_ordering() {
+        let local = Address::from_bytes([0x00; 32]);
+        let mut dht = KademliaRoutingTable::new(local);
+
+        let p_near = PeerDescriptor {
+            address: Address::from_bytes([0x01; 32]),
+            static_x25519: [1; 32],
+            socket_addr: "127.0.0.1:9001".parse().unwrap(),
+        };
+        let p_far = PeerDescriptor {
+            address: Address::from_bytes([0xff; 32]),
+            static_x25519: [2; 32],
+            socket_addr: "127.0.0.1:9002".parse().unwrap(),
+        };
+        assert!(dht.upsert_peer(p_far));
+        assert!(dht.upsert_peer(p_near));
+
+        let closest = dht.closest_peers(&local, 2);
+        assert_eq!(closest[0].address, p_near.address);
+        assert_eq!(closest[1].address, p_far.address);
+    }
+
+    #[test]
+    fn sybil_public_subnet_flood_capped_per_bucket_while_loopback_mesh_stays_unlimited() {
+        let local = Address::from_bytes([0x00; 32]);
+        let mut public_dht = KademliaRoutingTable::new(local);
+
+        let mut accepted_in_same_slash16 = 0usize;
+        for i in 0..20u8 {
+            let mut id = [0u8; 32];
+            id[0] = 0x80;
+            id[31] = i;
+            let peer = PeerDescriptor {
+                address: Address::from_bytes(id),
+                static_x25519: [i; 32],
+                socket_addr: SocketAddr::from(([203, 0, i, 10 + i], 9501)),
+            };
+            if public_dht.upsert_peer(peer) {
+                accepted_in_same_slash16 += 1;
+            }
+        }
+        assert_eq!(
+            accepted_in_same_slash16,
+            MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET
+        );
+        assert_eq!(public_dht.peer_count(), 2);
+
+        let mut accepted_v6 = 0usize;
+        for i in 0..8u8 {
+            let mut id = [0u8; 32];
+            id[0] = 0xc0;
+            id[31] = i;
+            let addr: SocketAddr = format!("[2001:4860:{i}::1]:9501").parse().unwrap();
+            let peer = PeerDescriptor {
+                address: Address::from_bytes(id),
+                static_x25519: [0x50 + i; 32],
+                socket_addr: addr,
+            };
+            if public_dht.upsert_peer(peer) {
+                accepted_v6 += 1;
+            }
+        }
+        assert_eq!(accepted_v6, MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET);
+        assert_eq!(public_dht.peer_count(), 4);
+
+        let mut diverse_peer_id = [0u8; 32];
+        diverse_peer_id[0] = 0x90;
+        let diverse_peer = PeerDescriptor {
+            address: Address::from_bytes(diverse_peer_id),
+            static_x25519: [0xaa; 32],
+            socket_addr: "149.112.112.7:9501".parse().unwrap(),
+        };
+        assert!(public_dht.upsert_peer(diverse_peer));
+        let mut hijacked = diverse_peer;
+        hijacked.socket_addr = "203.0.99.99:9501".parse().unwrap();
+        assert!(!public_dht.upsert_peer(hijacked));
+        hijacked.socket_addr = "[::ffff:203.0.88.88]:9501".parse().unwrap();
+        assert!(!public_dht.upsert_peer(hijacked));
+
+        let mut loopback_dht = KademliaRoutingTable::new(local);
+        for i in 0..(K_BUCKET_SIZE as u8) {
+            let mut id = [0u8; 32];
+            id[0] = 0x80;
+            id[31] = i;
+            let peer = PeerDescriptor {
+                address: Address::from_bytes(id),
+                static_x25519: [i; 32],
+                socket_addr: SocketAddr::from(([127, 0, 0, 1], 19_000 + i as u16)),
+            };
+            assert!(loopback_dht.upsert_peer(peer));
+        }
+        assert_eq!(loopback_dht.peer_count(), K_BUCKET_SIZE);
+    }
+
+    #[test]
     fn a_sample_takes_only_a_few_peers_from_any_one_range() {
-        // Twenty peers in one /16 and three elsewhere: the sample holds two from the crowded
-        // range, and every peer from the others.
         let mut peers: Vec<SocketAddr> = (0..20)
             .map(|i| SocketAddr::from(([203, 0, 113, i as u8], 9501)))
             .collect();
@@ -588,10 +451,8 @@ mod sample_tests {
             .filter(|p| p.to_string().starts_with("203.0."))
             .count();
         assert_eq!(crowded, 2);
-        // The order depends on the entropy, the members don't (here every range fits).
         let t = varied_sample(&peers, 32, Some(2), &[2; 32]);
         assert_eq!(t.len(), 5);
-        // No cap: everything, without duplicates.
         let mut doubled = peers.clone();
         doubled.extend(peers.iter().copied());
         assert_eq!(
@@ -646,7 +507,6 @@ mod sample_tests {
             assert!(is_public_ip(&public.parse().unwrap()), "{public}");
         }
 
-        // IPv4-mapped IPv6 addresses share the exact `/16` `network_range` of their IPv4 form.
         assert_eq!(
             network_range(&"::ffff:8.8.8.8".parse().unwrap()),
             network_range(&"8.8.8.8".parse().unwrap())
@@ -654,26 +514,6 @@ mod sample_tests {
         assert_eq!(
             network_range(&"::ffff:127.0.0.1".parse().unwrap()),
             [4, 127, 0, 0, 0]
-        );
-    }
-
-    #[test]
-    fn nat_detector_caps_observations_at_64() {
-        let bind: SocketAddr = "192.168.1.10:9400".parse().unwrap();
-        let mut det = NatDetector::new(bind);
-        let mapped: SocketAddr = "8.8.4.4:51000".parse().unwrap();
-        for i in 0..100u16 {
-            let reporter = SocketAddr::from(([1, 1, (i >> 8) as u8, (i & 0xff) as u8], 9501 + i));
-            let _ = det.record_observation(reporter, mapped);
-            assert!(det.observation_count() <= NatDetector::MAX_OBSERVATIONS);
-        }
-        assert_eq!(det.observation_count(), 64);
-        assert_eq!(
-            det.classify(),
-            NatTopology::EndpointIndependentCone {
-                local_bind: bind,
-                external_mapped: mapped,
-            }
         );
     }
 }

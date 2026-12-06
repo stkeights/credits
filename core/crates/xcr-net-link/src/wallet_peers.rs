@@ -53,9 +53,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::dht::{is_public_ip, network_range};
+use crate::kademlia_table::{is_public_ip, network_range, varied_sample};
 use crate::rpc::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use crate::{ChannelTag, UdpQuicEndpoint};
+use crate::{ChannelTag, DatagramEndpoint};
 
 /// Where a wallet heard of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,7 +266,7 @@ impl PeerBook {
             return Some(c);
         }
         let candidates: Vec<SocketAddr> = self.usable().map(|p| p.addr).collect();
-        let pick = crate::dht::varied_sample(&candidates, 1, None, entropy)
+        let pick = varied_sample(&candidates, 1, None, entropy)
             .first()
             .copied()
             .or_else(|| self.built_in.first().copied());
@@ -297,9 +297,7 @@ impl PeerBook {
         } else {
             best
         };
-        crate::dht::varied_sample(&pool, 1, None, entropy)
-            .first()
-            .copied()
+        varied_sample(&pool, 1, None, entropy).first().copied()
     }
 
     /// `addr` answered.
@@ -369,7 +367,7 @@ impl PeerBook {
 /// without the multicast entitlement); then this finds nothing, and introductions come from
 /// elsewhere.
 pub fn find_nearby_nodes(ports: &[u16], wait: Duration) -> Vec<SocketAddr> {
-    let Ok(mut ep) = UdpQuicEndpoint::bind(
+    let Ok(mut ep) = DatagramEndpoint::bind(
         SocketAddr::from(([0, 0, 0, 0], 0)),
         0xc11e_0002,
         Duration::from_millis(200),

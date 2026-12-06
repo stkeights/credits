@@ -46,16 +46,18 @@
 
 use std::time::Duration;
 
-mod endpoint;
+mod datagram_endpoint;
 mod fragments;
-mod packet;
 mod retry_cookie;
 mod session;
+mod xq02_header;
 
-pub use endpoint::*;
+#[allow(deprecated)]
+pub use datagram_endpoint::*;
 pub use fragments::*;
-pub use packet::*;
 pub use retry_cookie::*;
+#[allow(deprecated)]
+pub use xq02_header::*;
 
 /// 4-byte transport header magic (`"XQ02"`). `"XQ01"`, the header with acknowledgement fields,
 /// is retired.
@@ -66,7 +68,7 @@ const FLAG_DATAGRAM_1RTT: u8 = 0x01;
 
 const HEADER_LEN: usize = 21; // 4 magic + 1 packet type + 8 conn_id + 8 pkt_num
 
-/// Maximum peer sessions tracked concurrently by [`UdpQuicEndpoint`] before the oldest idle one
+/// Maximum peer sessions tracked concurrently by [`DatagramEndpoint`] before the oldest idle one
 /// is evicted (an unauthenticated one first).
 pub const MAX_TRACKED_PEERS: usize = 4_096;
 

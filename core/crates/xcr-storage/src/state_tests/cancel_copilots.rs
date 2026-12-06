@@ -34,10 +34,10 @@
 
 //! `cancel_copilots` through the ledger store.
 
+use crate::cosigner_cancel::*;
 use xcr_contracts::cancel_copilot::{CopilotChange, CopilotRecord};
 use xcr_crypto::PublicKey;
 use xcr_state::WalRecord;
-use xcr_state::cancel_copilots::*;
 use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;

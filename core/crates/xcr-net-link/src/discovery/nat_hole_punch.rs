@@ -53,7 +53,8 @@ pub struct HolePunchPlan {
 #[inline]
 pub(super) fn is_valid_hole_punch_target(addr: &SocketAddr) -> bool {
     addr.port() != 0
-        && (crate::dht::is_public_ip(&addr.ip()) || (cfg!(test) && addr.ip().is_loopback()))
+        && (crate::kademlia_table::is_public_ip(&addr.ip())
+            || (cfg!(test) && addr.ip().is_loopback()))
 }
 
 impl HolePunchPlan {
@@ -68,7 +69,7 @@ impl HolePunchPlan {
         out.extend_from_slice(&self.session_nonce.to_le_bytes());
         out.extend_from_slice(self.target_peer.as_bytes());
         out.extend_from_slice(&self.target_static_x25519);
-        crate::dht::encode_socket_addr(&self.target_external_addr, &mut out);
+        crate::kademlia_table::encode_socket_addr(&self.target_external_addr, &mut out);
         out.push(self.probe_packets);
         out.extend_from_slice(&self.retry_spacing_ms.to_le_bytes());
         out
@@ -83,7 +84,7 @@ impl HolePunchPlan {
         let target_peer = Address::from_bytes(bytes[12..44].try_into().ok()?);
         let target_static_x25519: [u8; 32] = bytes[44..76].try_into().ok()?;
         let mut pos = 76usize;
-        let target_external_addr = crate::dht::decode_socket_addr(bytes, &mut pos)?;
+        let target_external_addr = crate::kademlia_table::decode_socket_addr(bytes, &mut pos)?;
         if !is_valid_hole_punch_target(&target_external_addr) {
             return None;
         }
@@ -153,7 +154,7 @@ impl HolePunchPlan {
     /// Executes the UDP punch burst (`2..=8` packets) over `endpoint` (`ChannelTag::P2pHandshake`).
     pub fn execute_punch(
         &self,
-        endpoint: &mut UdpQuicEndpoint,
+        endpoint: &mut DatagramEndpoint,
         local_address: &Address,
     ) -> io::Result<usize> {
         if !is_valid_hole_punch_target(&self.target_external_addr) {

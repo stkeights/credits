@@ -49,11 +49,11 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::wal_codec::{
+use crate::wal_frame_io::{
     MAX_WAL_PAYLOAD_LEN, is_known_wal_tag, read_exact_or_torn, record_checksum_16,
 };
+use crate::wal_raid6_ecc;
 use crate::wal_record::WAL_MAGIC;
-use crate::wal_scrub;
 
 /// Sequence number (8 bytes), payload length (4) and tag (1).
 const FRAME_HEADER_BYTES: usize = 13;
@@ -378,7 +378,7 @@ fn find_intact_frame(
 /// Repairs a log damaged in the middle, for an operator who has chosen to lose the records
 /// after the damage (a node catches up on them from its peers).
 ///
-/// First lets the parity sidecar heal what it can ([`wal_scrub::verify_and_heal_wal_file`]).
+/// First lets the parity sidecar heal what it can ([`wal_raid6_ecc::verify_and_heal_wal_file`]).
 /// If the log is still damaged in the middle, copies the whole file to
 /// `<wal_path>.damaged-<unix seconds>` and syncs the copy, and only then cuts the log at the
 /// damage. Returns `None`, changing nothing, when the log has no damage in the middle; a torn
@@ -388,7 +388,7 @@ fn find_intact_frame(
 ///
 /// I/O errors, and [`io::ErrorKind::InvalidData`] for a file that is not a WAL.
 pub fn cut_wal_at_damage(wal_path: &Path) -> io::Result<Option<WalDamageCut>> {
-    let _ = wal_scrub::verify_and_heal_wal_file(wal_path);
+    let _ = wal_raid6_ecc::verify_and_heal_wal_file(wal_path);
     let file = OpenOptions::new().read(true).write(true).open(wal_path)?;
     let file_len = file.metadata()?.len();
     let walk = walk_wal(&file, file_len, |_| Ok(()))?;
@@ -422,7 +422,7 @@ pub fn cut_wal_at_damage(wal_path: &Path) -> io::Result<Option<WalDamageCut>> {
     file.set_len(damage.offset)?;
     file.sync_data()?;
     // Remove stale `.parity` and `.pending` sidecars from the pre-cut WAL (`NODE-05`).
-    let _ = fs::remove_file(wal_scrub::parity_sidecar_path(wal_path));
+    let _ = fs::remove_file(wal_raid6_ecc::parity_sidecar_path(wal_path));
     let _ = fs::remove_file(crate::ledger::group_pending_path(wal_path));
     Ok(Some(WalDamageCut {
         bytes_cut: file_len - damage.offset,

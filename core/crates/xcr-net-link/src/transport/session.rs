@@ -40,13 +40,13 @@ pub(crate) struct PeerSession {
     pub(super) next_1rtt_seq: u64,
     pub(super) established: bool,
     /// Never evicted to make room for another peer: a long-standing peer the node keeps as an
-    /// anchor ([`super::UdpQuicEndpoint::set_peer_protected`]).
+    /// anchor ([`super::DatagramEndpoint::set_peer_protected`]).
     pub(super) protected: bool,
     pub(super) last_active: Instant,
     /// Per-session fragment authentication key derived from `SessionCipher::session_id` (`NODE-04`).
     pub(super) frag_auth_key: Option<[u8; 32]>,
     /// The return-routability cookie this peer handed us, and when: echoed in every fragment we
-    /// send it, and readable through [`super::UdpQuicEndpoint::peer_cookie`].
+    /// send it, and readable through [`super::DatagramEndpoint::peer_cookie`].
     pub(super) send_cookie: Option<([u8; 8], Instant)>,
     /// When we last asked this peer for a cookie, so a dialler can't flood it with requests.
     pub(super) cookie_requested: Option<Instant>,

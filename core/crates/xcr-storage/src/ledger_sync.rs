@@ -47,9 +47,9 @@ use xcr_types::{Address, Amount, EpochId, Hash32};
 use crate::ledger::PersistentLedger;
 use crate::ledger_queries::key_bundle_matches;
 use crate::records::{StoredAccount, StoredOrder};
-use crate::wal_codec::write_buffered_frame;
+use crate::wal_frame_io::write_buffered_frame;
+use crate::wal_raid6_ecc;
 use crate::wal_record::{MAX_NULLIFIERS_PER_RECORD, WAL_MAGIC, WalRecord};
-use crate::wal_scrub;
 
 impl PersistentLedger {
     /// Atomically imports a verified catch-up snapshot streamed via `<1,200B` WAN sync chunks and
@@ -183,7 +183,7 @@ impl PersistentLedger {
         }
         // Remove stale `.parity` and `.pending` sidecars from the replaced WAL BEFORE reopening
         // (`NODE-05`), then generate fresh RAID-6 parity syndromes for the newly imported WAL.
-        let _ = std::fs::remove_file(wal_scrub::parity_sidecar_path(&self.wal_path));
+        let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         if let Err(e) = xcr_durable_fs::rename_durably(&tmp_path, &self.wal_path) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -191,7 +191,7 @@ impl PersistentLedger {
         }
         let wal_path = self.wal_path.clone();
         *self = Self::open(&wal_path)?;
-        let _ = wal_scrub::write_wal_parity_sidecar(&wal_path);
+        let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
         debug_assert_eq!(self.latest_epoch, latest_epoch);
         debug_assert_eq!(self.circulating_supply, circulating_supply);
         Ok(())
@@ -206,12 +206,12 @@ impl PersistentLedger {
             .open(staged_path)?
             .sync_all()?;
         // Remove stale `.parity` and `.pending` sidecars belonging to the replaced WAL (`NODE-05`).
-        let _ = std::fs::remove_file(wal_scrub::parity_sidecar_path(&self.wal_path));
+        let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         xcr_durable_fs::rename_durably(staged_path, &self.wal_path)?;
         let wal_path = self.wal_path.clone();
         *self = Self::open(&wal_path)?;
-        let _ = wal_scrub::write_wal_parity_sidecar(&wal_path);
+        let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
         Ok(())
     }
 
@@ -765,7 +765,7 @@ impl PersistentLedger {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
-        let _ = wal_scrub::write_wal_parity_sidecar(&self.wal_path);
+        let _ = wal_raid6_ecc::write_wal_parity_sidecar(&self.wal_path);
         self.wal_file = OpenOptions::new()
             .read(true)
             .write(true)

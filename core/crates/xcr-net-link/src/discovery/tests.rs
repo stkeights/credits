@@ -235,8 +235,8 @@ fn lan_rendezvous_beacon_discovers_peers_and_isolates_chain_id_and_self_echoes()
 #[test]
 fn two_packet_udp_hole_punch_coordinator_connects_cone_nat_peers_and_refuses_symmetric() {
     let timeout = Duration::from_millis(250);
-    let mut ep_home_a = UdpQuicEndpoint::bind_loopback(0x1111, timeout).unwrap();
-    let mut ep_home_b = UdpQuicEndpoint::bind_loopback(0x2222, timeout).unwrap();
+    let mut ep_home_a = DatagramEndpoint::bind_loopback(0x1111, timeout).unwrap();
+    let mut ep_home_b = DatagramEndpoint::bind_loopback(0x2222, timeout).unwrap();
 
     let peer_a = PeerDescriptor {
         address: Address::from_bytes([0x0a; 32]),
@@ -346,7 +346,7 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
     assert!(HolePunchPlan::decode(&zero_probes.encode()).is_none());
 
     // `execute_punch` also clamps in-memory `probe_packets` at `<= 8` and rejects non-public targets:
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x7001, Duration::from_millis(50)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x7001, Duration::from_millis(50)).unwrap();
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut burst_plan = base_plan;
     burst_plan.target_external_addr = sink.local_addr().unwrap();
@@ -470,7 +470,7 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
 /// `None` or a value, never a panic.
 #[test]
 fn hostile_discovery_packets_never_panic() {
-    use crate::multi_transport::{MultiTransportPeerRecord, TransportLocator};
+    use crate::peer_locator::{MultiTransportPeerRecord, TransportLocator};
     use crate::wire_test_kit::{XorShift, assert_never_panics, hostile_variants, length_bombs};
 
     let mut rng = XorShift::new(0x4b52_5043_0006);
@@ -679,7 +679,7 @@ fn lan_beacon_and_krpc_reject_public_wan_and_special_ip_ranges_node_07_15() {
         "::ffff:192.168.0.5",
     ] {
         assert!(
-            super::lan::is_lan_or_loopback_ip(lan_ok.parse().unwrap()),
+            super::lan_multicast::is_lan_or_loopback_ip(lan_ok.parse().unwrap()),
             "expected LAN/loopback allowed: {lan_ok}"
         );
     }
@@ -694,7 +694,7 @@ fn lan_beacon_and_krpc_reject_public_wan_and_special_ip_ranges_node_07_15() {
         "::ffff:8.8.8.8",
     ] {
         assert!(
-            !super::lan::is_lan_or_loopback_ip(wan_bad.parse().unwrap()),
+            !super::lan_multicast::is_lan_or_loopback_ip(wan_bad.parse().unwrap()),
             "expected WAN/special rejected on LAN beacon: {wan_bad}"
         );
     }
@@ -725,7 +725,7 @@ fn lan_beacon_and_krpc_reject_public_wan_and_special_ip_ranges_node_07_15() {
         "ff02::1",
     ] {
         assert!(
-            !crate::dht::is_public_ip(&special.parse().unwrap()),
+            !crate::kademlia_table::is_public_ip(&special.parse().unwrap()),
             "special IP classified as public: {special}"
         );
     }

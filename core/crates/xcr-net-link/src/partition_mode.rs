@@ -32,45 +32,76 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The `XQ02` packet header and its encoding.
+//! **Continental Partition Settlement Mode Controller** (`docs/LONG_TERM_SUSTAINABILITY.md` #26).
 
-use crate::WireFrame;
-use crate::transport::{FLAG_DATAGRAM_1RTT, HEADER_LEN, QUIC_UDP_MAGIC};
-
-#[inline]
-pub(crate) fn write_quic_header(out: &mut Vec<u8>, connection_id: u64, packet_number: u64) {
-    out.extend_from_slice(&QUIC_UDP_MAGIC);
-    out.push(FLAG_DATAGRAM_1RTT);
-    out.extend_from_slice(&connection_id.to_le_bytes());
-    out.extend_from_slice(&packet_number.to_le_bytes());
+/// Settlement regime selected automatically according to reachable global committee weight (#26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettlementConnectivityMode {
+    /// `> 2/3` (`>= 6_667 bps`) of global committee weight reachable: normal 1-RTT L1 finality.
+    GlobalFastQuorum,
+    /// `< 2/3` reachable for `>= partition_grace_epochs`: restrict new local commerce to pre-escrowed
+    /// `StoredOfflineAllowance` claims so partitioned continents merge with zero chain reorgs on heal.
+    PartitionOfflineAllowance,
 }
 
-/// Decoded UDP transport packet: one frame behind the `XQ02` header.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuicPacket {
-    pub connection_id: u64,
-    pub packet_number: u64,
-    pub frame: WireFrame,
+/// Tracks reachable quorum weight and switches deterministically into `PartitionOfflineAllowance`
+/// mode during multi-epoch submarine cable cuts or geomagnetic storms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartitionModeController {
+    pub degraded_epochs: u32,
+    pub partition_grace_epochs: u32,
+    pub mode: SettlementConnectivityMode,
 }
 
-impl QuicPacket {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN + 18 + self.frame.payload.len());
-        write_quic_header(&mut out, self.connection_id, self.packet_number);
-        WireFrame::encode_raw_into(self.frame.channel, &self.frame.payload, &mut out);
-        out
+impl PartitionModeController {
+    pub const fn new(partition_grace_epochs: u32) -> Self {
+        Self {
+            degraded_epochs: 0,
+            partition_grace_epochs: if partition_grace_epochs == 0 {
+                3
+            } else {
+                partition_grace_epochs
+            },
+            mode: SettlementConnectivityMode::GlobalFastQuorum,
+        }
     }
 
-    /// Parses one packet. Any packet type but the 1-RTT datagram (the retired reliable,
-    /// acknowledgement-only and selective-ACK types among them) is refused.
-    pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < HEADER_LEN || raw[0..4] != QUIC_UDP_MAGIC || raw[4] != FLAG_DATAGRAM_1RTT {
-            return None;
+    pub fn observe_reachable_quorum_bps(
+        &mut self,
+        reachable_bps: u32,
+    ) -> SettlementConnectivityMode {
+        if reachable_bps >= 6_667 {
+            self.degraded_epochs = 0;
+            self.mode = SettlementConnectivityMode::GlobalFastQuorum;
+        } else {
+            self.degraded_epochs = self.degraded_epochs.saturating_add(1);
+            if self.degraded_epochs >= self.partition_grace_epochs {
+                self.mode = SettlementConnectivityMode::PartitionOfflineAllowance;
+            }
         }
-        Some(Self {
-            connection_id: u64::from_le_bytes(raw[5..13].try_into().ok()?),
-            packet_number: u64::from_le_bytes(raw[13..21].try_into().ok()?),
-            frame: WireFrame::decode(&raw[HEADER_LEN..])?,
-        })
+        self.mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_controller_transitions_after_grace_epochs() {
+        let mut ctrl = PartitionModeController::new(3);
+        assert_eq!(
+            ctrl.observe_reachable_quorum_bps(4_500),
+            SettlementConnectivityMode::GlobalFastQuorum
+        );
+        let _ = ctrl.observe_reachable_quorum_bps(4_500);
+        assert_eq!(
+            ctrl.observe_reachable_quorum_bps(4_500),
+            SettlementConnectivityMode::PartitionOfflineAllowance
+        );
+        assert_eq!(
+            ctrl.observe_reachable_quorum_bps(8_000),
+            SettlementConnectivityMode::GlobalFastQuorum
+        );
     }
 }

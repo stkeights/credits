@@ -47,8 +47,8 @@ use xcr_crypto::{
     InitiatorHandshake, PeerIdentity, SessionCipher, handshake_network_id, os_random_32,
 };
 use xcr_net_link::{
-    ChannelTag, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, SealReserves,
-    SyncItem, UdpQuicEndpoint, hello_chain_id_hash, rpc_call,
+    ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage,
+    SealReserves, SyncItem, hello_chain_id_hash, rpc_call,
 };
 use xcr_testnet::{Account, Config, NETWORK, Testnet, wait_for};
 use xcr_types::{AccountState, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
@@ -69,7 +69,7 @@ fn now_unix() -> u64 {
 
 /// A stranger speaking the peer protocol to one node, packet by packet.
 struct Stranger {
-    endpoint: UdpQuicEndpoint,
+    endpoint: DatagramEndpoint,
     identity: PeerIdentity,
     node: SocketAddr,
 }
@@ -77,7 +77,7 @@ struct Stranger {
 impl Stranger {
     fn new(node: SocketAddr) -> Self {
         Self {
-            endpoint: UdpQuicEndpoint::bind_loopback(0x5a77, Duration::from_millis(50)).unwrap(),
+            endpoint: DatagramEndpoint::bind_loopback(0x5a77, Duration::from_millis(50)).unwrap(),
             identity: PeerIdentity::from_seed(os_random_32()),
             node,
         }

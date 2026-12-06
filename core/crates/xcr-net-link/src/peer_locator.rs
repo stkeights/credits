@@ -32,24 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Transport-Agnostic Multi-Locator Descriptors, Off-World Locality Bridges & Partition Mode**
-//! (`docs/LONG_TERM_SUSTAINABILITY.md` #7 & #26).
-//!
-//! Ensures Credits (`XCR`) survives IPv4 retirement, BGP/ICANN fragmentation, subsea cable cuts,
-//! local disaster radio meshes, and high-latency lunar/interplanetary links (`2.6s` Moon RTT,
-//! `6–44 min` Mars RTT):
-//! 1. **[`TransportLocator`]:** Encodes IPv4, IPv6, cryptographic overlay public-key routes,
-//!    sub-GHz LoRa radio slots, Bluetooth LE proximity relays, and RFC 9171 Delay-Tolerant
-//!    Networking (`DTN`) bundle endpoints in one compact extensible wire format.
-//! 2. **[`LocalityBridgeCommit`]:** Enforces exact supply conservation (`outbound_burned == inbound_minted`)
-//!    across asynchronous STARK-bridged locality zones when speed-of-light RTT exceeds terrestrial
-//!    `250 ms` 1-RTT quorum bounds.
-//! 3. **[`PartitionModeController`]:** Automatically switches nodes from global 1-RTT quorum mode
-//!    into bounded commutative `StoredOfflineAllowance` settlement when `< 2/3` of global committee
-//!    weight is reachable across a continental split.
+//! **Transport-Agnostic Multi-Locator Peer Descriptors** (`docs/LONG_TERM_SUSTAINABILITY.md` #7).
 
-use xcr_crypto::domain_hash;
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_types::Address;
 
 pub const MAX_DTN_ENDPOINT_LEN: usize = 128;
 pub const MAX_LOCATORS_PER_PEER: usize = 8;
@@ -225,95 +210,12 @@ impl MultiTransportPeerRecord {
     }
 }
 
-/// Asynchronous conservation-checked locality bridge bundle between two latency-isolated meshes
-/// (e.g. Earth <-> Lunar / Mars habitats or severed continents, `docs/LONG_TERM_SUSTAINABILITY.md` #7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalityBridgeCommit {
-    pub source_zone_id: u32,
-    pub target_zone_id: u32,
-    pub source_epoch: EpochId,
-    pub burned_on_source: Amount,
-    pub claimable_on_target: Amount,
-    pub stark_state_root: Hash32,
-}
-
-impl LocalityBridgeCommit {
-    pub fn is_conservation_valid(&self) -> bool {
-        self.source_zone_id != self.target_zone_id
-            && !self.burned_on_source.is_zero()
-            && self.burned_on_source == self.claimable_on_target
-            && self.stark_state_root != Hash32::ZERO
-    }
-
-    pub fn bridge_nullifier(&self) -> Hash32 {
-        domain_hash(
-            "XCR.NET.LOCALITY_BRIDGE_NULLIFIER.V1",
-            &[
-                &self.source_zone_id.to_le_bytes(),
-                &self.target_zone_id.to_le_bytes(),
-                &self.source_epoch.0.to_le_bytes(),
-                &self.burned_on_source.bits().to_le_bytes(),
-                self.stark_state_root.as_bytes(),
-            ],
-        )
-    }
-}
-
-/// Settlement regime selected automatically according to reachable global committee weight (#26).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettlementConnectivityMode {
-    /// `> 2/3` (`>= 6_667 bps`) of global committee weight reachable: normal 1-RTT L1 finality.
-    GlobalFastQuorum,
-    /// `< 2/3` reachable for `>= partition_grace_epochs`: restrict new local commerce to pre-escrowed
-    /// `StoredOfflineAllowance` claims so partitioned continents merge with zero chain reorgs on heal.
-    PartitionOfflineAllowance,
-}
-
-/// Tracks reachable quorum weight and switches deterministically into `PartitionOfflineAllowance`
-/// mode during multi-epoch submarine cable cuts or geomagnetic storms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PartitionModeController {
-    pub degraded_epochs: u32,
-    pub partition_grace_epochs: u32,
-    pub mode: SettlementConnectivityMode,
-}
-
-impl PartitionModeController {
-    pub const fn new(partition_grace_epochs: u32) -> Self {
-        Self {
-            degraded_epochs: 0,
-            partition_grace_epochs: if partition_grace_epochs == 0 {
-                3
-            } else {
-                partition_grace_epochs
-            },
-            mode: SettlementConnectivityMode::GlobalFastQuorum,
-        }
-    }
-
-    pub fn observe_reachable_quorum_bps(
-        &mut self,
-        reachable_bps: u32,
-    ) -> SettlementConnectivityMode {
-        if reachable_bps >= 6_667 {
-            self.degraded_epochs = 0;
-            self.mode = SettlementConnectivityMode::GlobalFastQuorum;
-        } else {
-            self.degraded_epochs = self.degraded_epochs.saturating_add(1);
-            if self.degraded_epochs >= self.partition_grace_epochs {
-                self.mode = SettlementConnectivityMode::PartitionOfflineAllowance;
-            }
-        }
-        self.mode
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn multi_transport_locators_locality_bridge_and_partition_controller_work() {
+    fn multi_transport_locators_round_trip() {
         let rec = MultiTransportPeerRecord {
             node_address: Address::from_bytes([0x55; 32]),
             locators: vec![
@@ -335,30 +237,5 @@ mod tests {
         };
         let wire = rec.to_bytes().unwrap();
         assert_eq!(MultiTransportPeerRecord::from_bytes(&wire), Some(rec));
-
-        let bridge = LocalityBridgeCommit {
-            source_zone_id: 1, // Earth
-            target_zone_id: 2, // Lunar / Mars habitat
-            source_epoch: EpochId(1_000),
-            burned_on_source: Amount::from_credits(250).unwrap(),
-            claimable_on_target: Amount::from_credits(250).unwrap(),
-            stark_state_root: Hash32::from_bytes([0x99; 32]),
-        };
-        assert!(bridge.is_conservation_valid());
-
-        let mut ctrl = PartitionModeController::new(3);
-        assert_eq!(
-            ctrl.observe_reachable_quorum_bps(4_500),
-            SettlementConnectivityMode::GlobalFastQuorum
-        );
-        let _ = ctrl.observe_reachable_quorum_bps(4_500);
-        assert_eq!(
-            ctrl.observe_reachable_quorum_bps(4_500),
-            SettlementConnectivityMode::PartitionOfflineAllowance
-        );
-        assert_eq!(
-            ctrl.observe_reachable_quorum_bps(8_000),
-            SettlementConnectivityMode::GlobalFastQuorum
-        );
     }
 }

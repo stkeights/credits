@@ -120,7 +120,7 @@ fn record_round_trips_under_tag_49() {
     assert_eq!(tag, 49);
     assert_eq!(out.len(), rec.payload_size_hint());
     assert_eq!(WalRecord::decode(tag, &out), Some(rec));
-    assert!(crate::wal_codec::is_known_wal_tag(49));
+    assert!(crate::wal_frame_io::is_known_wal_tag(49));
 }
 
 /// The band and the usage are in the state root, and reopening the log (replay) and

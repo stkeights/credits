@@ -55,8 +55,9 @@ use std::time::{Duration, Instant};
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
 use xcr_types::Address;
 
-use crate::dht::{NatDetector, NatTopology, PeerDescriptor};
-use crate::{ChannelTag, UdpQuicEndpoint};
+use crate::kademlia_table::PeerDescriptor;
+use crate::nat_detector::{NatDetector, NatTopology};
+use crate::{ChannelTag, DatagramEndpoint};
 
 /// Seconds per UTC day (`86,400`), rotating the global Mainline DHT rendezvous topic every 24 hours.
 pub const SECONDS_PER_UTC_DAY: u64 = 86_400;
@@ -113,17 +114,17 @@ pub fn active_rendezvous_info_hashes(
     ]
 }
 
-mod dht_lookup;
-mod hole_punch;
 mod krpc_decode;
 mod krpc_encode;
-mod lan;
+mod lan_multicast;
+mod mainline_dht;
+mod nat_hole_punch;
 
-pub use dht_lookup::*;
-pub use hole_punch::*;
 pub use krpc_decode::*;
 pub use krpc_encode::*;
-pub use lan::*;
+pub use lan_multicast::*;
+pub use mainline_dht::*;
+pub use nat_hole_punch::*;
 
 #[cfg(test)]
 mod tests;

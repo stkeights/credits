@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Self-Healing `GF(256)` RAID-6 (`P + Q`) WAL Bit-Rot Parity Scrub** (`wal_scrub`,
+//! **Self-Healing `GF(256)` RAID-6 (`P + Q`) WAL Bit-Rot Parity Scrub** (`wal_raid6_ecc`,
 //! `docs/LONG_TERM_SUSTAINABILITY.md` #22).
 //!
 //! Protects multi-decade node storage against silent SSD/NVMe/magnetic cosmic-ray bit flips
@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 use xcr_crypto::{domain_hash, sha256};
 
-use crate::wal_codec::{MAX_WAL_PAYLOAD_LEN, record_checksum_16};
+use crate::wal_frame_io::{MAX_WAL_PAYLOAD_LEN, record_checksum_16};
 use crate::wal_record::{WAL_MAGIC, WalRecord};
 
 pub const SCRUB_MAGIC: [u8; 8] = *b"XCRSCRB1";

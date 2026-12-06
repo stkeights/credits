@@ -46,17 +46,17 @@ use crate::transport::fragments::{
     REASSEMBLY_TIMEOUT, Reassembler, canonical_peer_addr, send_packet, send_packet_authenticated,
     send_to_peer, verify_authenticated_fragment,
 };
-use crate::transport::packet::{QuicPacket, write_quic_header};
 use crate::transport::retry_cookie::{
     StatelessCookieGuard, decode_cookie_reply, decode_cookie_request, encode_cookie_reply,
     encode_cookie_request,
 };
 use crate::transport::session::PeerSession;
+use crate::transport::xq02_header::{Xq02Header, write_quic_header};
 use crate::transport::{COOKIE_ROTATION_WINDOW, HEADER_LEN, MAX_TRACKED_PEERS};
 use crate::{ChannelTag, WireFrame};
 
 /// UDP endpoint sending and receiving 1-RTT datagrams, fragmented when they don't fit one.
-pub struct UdpQuicEndpoint {
+pub struct DatagramEndpoint {
     pub(super) socket: UdpSocket,
     local_addr: SocketAddr,
     connection_id: u64,
@@ -93,7 +93,7 @@ pub(crate) const RECEIVE_QUEUE_DATAGRAMS: usize = 16_384;
 
 /// A thread that drains the socket into a queue as fast as datagrams arrive, so bursts
 /// aren't lost in the operating system's small socket buffer (64 KB by default on Windows)
-/// while the caller is busy. See [`UdpQuicEndpoint::spawn_receive_thread`].
+/// while the caller is busy. See [`DatagramEndpoint::spawn_receive_thread`].
 pub(crate) struct ReceiveThread {
     pub(super) rx: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     pub(super) queued: Arc<AtomicUsize>,
@@ -112,10 +112,10 @@ impl Drop for ReceiveThread {
 /// an IPv4 peer that way so a node bound to `[::]` can reach it. The flag has to be cleared
 /// before the bind.
 fn bind_udp(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
-    xcr_os_rng::bind_dual_stack_udp(bind_addr)
+    xcr_net_socket::bind_dual_stack_udp(bind_addr)
 }
 
-impl UdpQuicEndpoint {
+impl DatagramEndpoint {
     /// Starts a thread that reads every datagram from the socket into a queue, which
     /// [`Self::recv_packet`] then reads from. Without it, a burst that arrives while the caller
     /// is busy overflows the operating system's socket buffer, and the lost packets cost a
@@ -582,7 +582,7 @@ impl UdpQuicEndpoint {
 
     /// Receives the next packet, reassembling fragments; malformed datagrams are dropped.
     /// Cookie requests and replies are answered and taken in on the way.
-    pub fn recv_packet(&mut self) -> io::Result<(SocketAddr, QuicPacket)> {
+    pub fn recv_packet(&mut self) -> io::Result<(SocketAddr, Xq02Header)> {
         loop {
             let (src, pkt, now) = if let Some(r) = &self.receiver {
                 match r.rx.recv_timeout(r.read_timeout) {
@@ -645,7 +645,7 @@ impl UdpQuicEndpoint {
         src: SocketAddr,
         datagram: &[u8],
         now: Instant,
-    ) -> Option<QuicPacket> {
+    ) -> Option<Xq02Header> {
         if let Some(requester_cookie) = decode_cookie_request(datagram) {
             let reply =
                 encode_cookie_reply(requester_cookie, self.cookie_guard.cookie_for_at(src, now));
@@ -662,7 +662,7 @@ impl UdpQuicEndpoint {
                 return None;
             }
             let packet = self.reassembler.absorb(src, true, datagram, now)?;
-            return QuicPacket::decode(&packet);
+            return Xq02Header::decode(&packet);
         }
         if datagram.starts_with(&FRAG_MAGIC) {
             let header = FragmentHeader::parse(datagram)?;
@@ -690,7 +690,7 @@ impl UdpQuicEndpoint {
                 }
                 self.store_send_cookie(src, header.cookies.ret, now);
                 let packet = self.reassembler.absorb(src, false, datagram, now)?;
-                return QuicPacket::decode(&packet);
+                return Xq02Header::decode(&packet);
             }
             let known = self.is_known_peer(&src);
             let stored = self
@@ -718,12 +718,12 @@ impl UdpQuicEndpoint {
                 }
             }
             let packet = self.reassembler.absorb(src, known, datagram, now)?;
-            return QuicPacket::decode(&packet);
+            return Xq02Header::decode(&packet);
         }
         if datagram.len() > MAX_DATAGRAM_BYTES {
             return None;
         }
-        QuicPacket::decode(datagram)
+        Xq02Header::decode(datagram)
     }
 
     /// A cookie from `src`, valid only if it echoes the cookie we hand `src`: proof that it
@@ -750,3 +750,10 @@ impl UdpQuicEndpoint {
         }
     }
 }
+
+#[allow(dead_code)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `DatagramEndpoint` (docs/NAMING_MIGRATION.md)"
+)]
+pub type UdpQuicEndpoint = DatagramEndpoint;

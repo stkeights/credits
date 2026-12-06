@@ -40,11 +40,11 @@ use xcr_crypto::HybridKeyBundle;
 use xcr_state::SealClock;
 use xcr_types::{Address, EpochId, Hash32};
 
+use crate::inheritance::StoredLegacyState;
 use crate::ledger::PersistentLedger;
 use xcr_state::archival::{
     ArchiveInclusionProof, ArchivedAccountLeaf, ArchivedBatch, RevivalError,
 };
-use xcr_state::legacy_splits::StoredLegacyState;
 use xcr_state::wal_record::WalRecord;
 
 impl PersistentLedger {

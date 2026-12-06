@@ -9,26 +9,26 @@ use std::time::{Duration, Instant};
 use xcr_crypto::{InitiatorHandshake, PeerIdentity, handshake_network_id};
 use xcr_types::{Address, Amount, EpochId, Hash32};
 
-use crate::dht::{
-    K_BUCKET_SIZE, KademliaRoutingTable, MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET, NatDetector,
-    NatTopology, PeerDescriptor, is_public_ip, network_range, varied_sample, xor_distance,
-};
-use crate::handshake::{
-    INBOUND_HANDSHAKE_TTL, InboundHandshakes, MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP,
-};
-use crate::multi_transport::{
-    LocalityBridgeCommit, MultiTransportPeerRecord, PartitionModeController,
-    SettlementConnectivityMode, TransportLocator,
-};
-use crate::serverless_bootstrap::{
+use crate::delay_tolerant_bridge::LocalityBridgeCommit;
+use crate::discovery::{
     HolePunchPlan, HolePunchRelay, LAN_RENDEZVOUS_MAGIC, LanRendezvousFrame, MainlineDhtNode,
     MainlineDhtNode6, SECONDS_PER_UTC_DAY, active_rendezvous_info_hashes,
     decode_krpc_peers_and_nodes, encode_announce_peer, encode_find_node, encode_get_peers,
     encode_get_peers_response, encode_get_peers_response_v6, rendezvous_info_hash,
 };
+use crate::handshake::{
+    INBOUND_HANDSHAKE_TTL, InboundHandshakes, MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP,
+};
+use crate::kademlia_table::{
+    K_BUCKET_SIZE, KademliaRoutingTable, MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET, PeerDescriptor,
+    is_public_ip, network_range, varied_sample, xor_distance,
+};
+use crate::nat_detector::{NatDetector, NatTopology};
+use crate::partition_mode::{PartitionModeController, SettlementConnectivityMode};
+use crate::peer_locator::{MultiTransportPeerRecord, TransportLocator};
 
 use crate::transport::{
-    FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES, MAX_FRAGMENTED_PACKET_BYTES, QuicPacket,
+    FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES, MAX_FRAGMENTED_PACKET_BYTES, Xq02Header,
     canonical_peer_addr, compute_addr_cookie, decode_cookie_reply, decode_cookie_request,
     encode_cookie_reply, encode_cookie_request, fragment_packet, wire_peer_addr,
 };
@@ -165,15 +165,15 @@ fn addresses() -> Result<(), String> {
     far.0[0] = 0x80;
     decision(
         "xcr-net-link.bucket_index equal addresses were given a bucket, or the top bit was not bucket 255",
-        crate::dht::bucket_index(&a, &a).is_none()
-            && crate::dht::bucket_index(&a, &far) == Some(255),
+        crate::kademlia_table::bucket_index(&a, &a).is_none()
+            && crate::kademlia_table::bucket_index(&a, &far) == Some(255),
     )?;
     let zero = Address::from_bytes([0; 32]);
     let mut lsb = zero;
     lsb.0[31] = 0x01;
     decision(
         "xcr-net-link.bucket_index the low bit was not bucket 0",
-        crate::dht::bucket_index(&zero, &lsb) == Some(0),
+        crate::kademlia_table::bucket_index(&zero, &lsb) == Some(0),
     )?;
     Ok(())
 }
@@ -824,7 +824,7 @@ fn packets_and_fragments() -> Result<(), String> {
         channel: ChannelTag::ClientRpcRequest,
         payload: b"ping".to_vec(),
     };
-    let packet = QuicPacket {
+    let packet = Xq02Header {
         connection_id: 7,
         packet_number: 8,
         frame: frame.clone(),
@@ -832,11 +832,11 @@ fn packets_and_fragments() -> Result<(), String> {
     let bytes = packet.encode();
     decision(
         "xcr-net-link.quic one packet did not round-trip",
-        QuicPacket::decode(&bytes) == Some(packet),
+        Xq02Header::decode(&bytes) == Some(packet),
     )?;
     decision(
         "xcr-net-link.quic an empty packet decoded",
-        QuicPacket::decode(&[]).is_none(),
+        Xq02Header::decode(&[]).is_none(),
     )?;
     let mut bad_magic = bytes.clone();
     bad_magic[0] ^= 0xff;
@@ -844,12 +844,12 @@ fn packets_and_fragments() -> Result<(), String> {
     bad_flag[4] = 0;
     decision(
         "xcr-net-link.quic a bad magic or a retired packet type decoded",
-        QuicPacket::decode(&bad_magic).is_none() && QuicPacket::decode(&bad_flag).is_none(),
+        Xq02Header::decode(&bad_magic).is_none() && Xq02Header::decode(&bad_flag).is_none(),
     )?;
     decision(
         "xcr-net-link.quic a truncated packet decoded",
-        QuicPacket::decode(&bytes[..21]).is_none()
-            && QuicPacket::decode(&bytes[..bytes.len() - 1]).is_none(),
+        Xq02Header::decode(&bytes[..21]).is_none()
+            && Xq02Header::decode(&bytes[..bytes.len() - 1]).is_none(),
     )?;
 
     let echo = [1u8; 8];

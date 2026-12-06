@@ -49,8 +49,8 @@ fn addr(port: u16) -> SocketAddr {
 #[test]
 fn hybrid_sized_frames_cross_real_udp_as_fragments() {
     let timeout = Duration::from_millis(500);
-    let mut a = UdpQuicEndpoint::bind_loopback(0x1001, timeout).unwrap();
-    let mut b = UdpQuicEndpoint::bind_loopback(0x2002, timeout).unwrap();
+    let mut a = DatagramEndpoint::bind_loopback(0x1001, timeout).unwrap();
+    let mut b = DatagramEndpoint::bind_loopback(0x2002, timeout).unwrap();
     let (addr_a, addr_b) = (a.local_addr(), b.local_addr());
     b.mark_peer_authenticated(addr_a);
 
@@ -183,8 +183,8 @@ fn incomplete_reassemblies_are_bounded_and_expire() {
 #[test]
 fn real_udp_1rtt_datagrams_number_their_packets() {
     let timeout = Duration::from_millis(500);
-    let mut node_a = UdpQuicEndpoint::bind_loopback(0x1001, timeout).unwrap();
-    let mut node_b = UdpQuicEndpoint::bind_loopback(0x2002, timeout).unwrap();
+    let mut node_a = DatagramEndpoint::bind_loopback(0x1001, timeout).unwrap();
+    let mut node_b = DatagramEndpoint::bind_loopback(0x2002, timeout).unwrap();
     let (addr_a, addr_b) = (node_a.local_addr(), node_b.local_addr());
     let vote = WireFrame {
         channel: ChannelTag::FastPathVote,
@@ -211,35 +211,35 @@ fn retired_reliable_and_ack_packets_do_not_parse() {
         channel: ChannelTag::BftDagVertex,
         payload: b"vertex".to_vec(),
     };
-    let good = QuicPacket {
+    let good = Xq02Header {
         connection_id: 7,
         packet_number: 1,
         frame: frame.clone(),
     }
     .encode();
     assert_eq!(&good[..4], b"XQ02");
-    assert_eq!(QuicPacket::decode(&good).unwrap().frame, frame);
+    assert_eq!(Xq02Header::decode(&good).unwrap().frame, frame);
     // Old packet types: reliable (0x02), ACK-only (0x04), SACK (0x08) and their mixes.
     for flags in [0x00u8, 0x02, 0x03, 0x04, 0x08, 0x09, 0x0a, 0xff] {
         let mut p = good.clone();
         p[4] = flags;
-        assert!(QuicPacket::decode(&p).is_none(), "type {flags:#x} parsed");
+        assert!(Xq02Header::decode(&p).is_none(), "type {flags:#x} parsed");
     }
     // The old header, with acknowledgement fields: `XQ01`, type, cid, number, ack, frame.
     let mut old = b"XQ01".to_vec();
     old.push(0x01);
     old.extend_from_slice(&[0u8; 24]);
     old.extend_from_slice(&frame.encode());
-    assert!(QuicPacket::decode(&old).is_none());
+    assert!(Xq02Header::decode(&old).is_none());
     let mut renamed = old.clone();
     renamed[..4].copy_from_slice(b"XQ02");
-    assert!(QuicPacket::decode(&renamed).is_none_or(|p| p.frame != frame));
+    assert!(Xq02Header::decode(&renamed).is_none_or(|p| p.frame != frame));
 }
 
 #[test]
 fn spoofed_xqf1_flood_from_200_random_ips_cannot_evict_established_peer_40kb_packet() {
-    let mut peer_a = UdpQuicEndpoint::bind_loopback(0x3001, Duration::from_millis(60)).unwrap();
-    let mut peer_b = UdpQuicEndpoint::bind_loopback(0x4002, Duration::from_millis(60)).unwrap();
+    let mut peer_a = DatagramEndpoint::bind_loopback(0x3001, Duration::from_millis(60)).unwrap();
+    let mut peer_b = DatagramEndpoint::bind_loopback(0x4002, Duration::from_millis(60)).unwrap();
     let (addr_a, addr_b) = (peer_a.local_addr(), peer_b.local_addr());
 
     // 1. Establish `peer_a` as an authenticated peer in `peer_b.peers`:
@@ -261,7 +261,7 @@ fn spoofed_xqf1_flood_from_200_random_ips_cannot_evict_established_peer_40kb_pac
         channel: ChannelTag::FinalityCertificate,
         payload: (0..40_000usize).map(|i| ((i * 13) % 251) as u8).collect(),
     };
-    let raw_quic = QuicPacket {
+    let raw_quic = Xq02Header {
         connection_id: 0x3001,
         packet_number: 1,
         frame: big_frame.clone(),
@@ -334,7 +334,7 @@ fn stateless_cookie_guard_rotates_and_peer_table_is_capped() {
     assert!(guard.verify_cookie_at(client_a, &c1, t2));
 
     // The peer table is capped at `MAX_TRACKED_PEERS`, evicting the oldest idle entry.
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x9999, Duration::from_millis(50)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x9999, Duration::from_millis(50)).unwrap();
     for i in 0..(MAX_TRACKED_PEERS + 32) {
         let ip_c = ((i >> 8) & 0xff) as u8;
         let ip_d = (i & 0xff) as u8;
@@ -353,7 +353,7 @@ fn stateless_cookie_guard_rotates_and_peer_table_is_capped() {
 #[test]
 fn unauthenticated_peers_evict_first() {
     let timeout = Duration::from_millis(50);
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x5001, timeout).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x5001, timeout).unwrap();
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let dead_peer = sink.local_addr().unwrap();
 
@@ -395,7 +395,7 @@ fn hostile_datagrams_never_panic() {
         channel: ChannelTag::P2pEncryptedMesh,
         payload: rng.bytes(700),
     };
-    let packets = [QuicPacket {
+    let packets = [Xq02Header {
         connection_id: 0x1122_3344_5566_7788,
         packet_number: 9,
         frame: frame.clone(),
@@ -405,7 +405,7 @@ fn hostile_datagrams_never_panic() {
         let inputs: Vec<_> = hostile_variants(&mut rng, valid, 3_000)
             .chain(length_bombs(valid))
             .collect();
-        tried += assert_never_panics("QUIC packet", inputs.clone(), QuicPacket::decode);
+        tried += assert_never_panics("QUIC packet", inputs.clone(), Xq02Header::decode);
         tried += assert_never_panics("wire frame", inputs, WireFrame::decode);
     }
     let random: Vec<_> = (0..30_000usize)
@@ -417,7 +417,7 @@ fn hostile_datagrams_never_panic() {
             m
         })
         .collect();
-    tried += assert_never_panics("random datagram", random.clone(), QuicPacket::decode);
+    tried += assert_never_panics("random datagram", random.clone(), Xq02Header::decode);
     tried += assert_never_panics("random frame", random, WireFrame::decode);
 
     // Fragments: real ones, changed ones and forged ones from a handful of senders, all fed
@@ -464,7 +464,7 @@ fn hostile_datagrams_never_panic() {
 #[test]
 fn protected_peers_are_never_evicted_for_newcomers() {
     let t0 = Instant::now();
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x4a4c, Duration::from_millis(50)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x4a4c, Duration::from_millis(50)).unwrap();
     let anchor = SocketAddr::from(([198, 51, 100, 7], 9000));
     let mut session = PeerSession::new(t0);
     session.established = true;
@@ -497,8 +497,8 @@ fn protected_peers_are_never_evicted_for_newcomers() {
     assert!(!ep.peers.contains_key(&anchor));
 }
 
-fn fragments_from(ep: &UdpQuicEndpoint, src: SocketAddr, id: u64, now: Instant) -> Vec<Vec<u8>> {
-    let packet = QuicPacket {
+fn fragments_from(ep: &DatagramEndpoint, src: SocketAddr, id: u64, now: Instant) -> Vec<Vec<u8>> {
+    let packet = Xq02Header {
         connection_id: 0x77,
         packet_number: 1,
         frame: WireFrame {
@@ -518,7 +518,7 @@ fn fragments_from(ep: &UdpQuicEndpoint, src: SocketAddr, id: u64, now: Instant) 
 /// cookie, whatever else they carry, leave no reassembly state and no peer entry behind.
 #[test]
 fn spoofed_fragments_without_a_cookie_leave_the_reassembly_pool_empty() {
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x6001, Duration::from_millis(50)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x6001, Duration::from_millis(50)).unwrap();
     let now = Instant::now();
     let packet = vec![0x5au8; 8_000];
     for i in 0..3_000u32 {
@@ -534,7 +534,7 @@ fn spoofed_fragments_without_a_cookie_leave_the_reassembly_pool_empty() {
     assert_eq!(ep.reassembler.pending_count(), 0);
     assert!(ep.peers.is_empty());
     // A whole packet over one datagram that isn't fragmented is dropped too.
-    let oversized = QuicPacket {
+    let oversized = Xq02Header {
         connection_id: 1,
         packet_number: 1,
         frame: WireFrame {
@@ -550,7 +550,7 @@ fn spoofed_fragments_without_a_cookie_leave_the_reassembly_pool_empty() {
 /// differing only in its port, it opens nothing.
 #[test]
 fn a_cookie_from_another_address_is_refused() {
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x6002, Duration::from_millis(50)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x6002, Duration::from_millis(50)).unwrap();
     let now = Instant::now();
     let owner = SocketAddr::from(([203, 0, 113, 5], 40_000));
     let frags = fragments_from(&ep, owner, 1, now);
@@ -579,7 +579,7 @@ fn a_cookie_from_another_address_is_refused() {
 /// opens reassembly for between 60 and 120 seconds, never longer.
 #[test]
 fn a_cookie_survives_secret_rotation_within_its_window() {
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x6003, Duration::from_millis(50)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x6003, Duration::from_millis(50)).unwrap();
     let src = SocketAddr::from(([203, 0, 113, 9], 41_000));
     let t0 = Instant::now();
     let frags = fragments_from(&ep, src, 1, t0);
@@ -607,7 +607,7 @@ fn a_cookie_survives_secret_rotation_within_its_window() {
 /// bytes: a sender with a forged address gets back a sixtieth of what it sent.
 #[test]
 fn cookie_requests_are_padded_and_answered_small() {
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x6004, Duration::from_millis(100)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x6004, Duration::from_millis(100)).unwrap();
     let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
     asker
         .set_read_timeout(Some(Duration::from_millis(300)))
@@ -646,8 +646,8 @@ fn cookie_requests_are_padded_and_answered_small() {
 #[test]
 fn a_fragmented_packet_without_a_cookie_is_sent_again_with_one() {
     let timeout = Duration::from_millis(200);
-    let mut a = UdpQuicEndpoint::bind_loopback(0x7001, timeout).unwrap();
-    let mut b = UdpQuicEndpoint::bind_loopback(0x7002, timeout).unwrap();
+    let mut a = DatagramEndpoint::bind_loopback(0x7001, timeout).unwrap();
+    let mut b = DatagramEndpoint::bind_loopback(0x7002, timeout).unwrap();
     let (addr_a, addr_b) = (a.local_addr(), b.local_addr());
     let request = WireFrame {
         channel: ChannelTag::ClientRpcRequest,
@@ -697,7 +697,7 @@ fn ipv4_mapped_peers_have_one_address() {
 /// one is dropped first, so a sender with no cookie cannot fill the queue with 64 KB copies.
 #[test]
 fn the_receive_thread_drops_an_oversized_datagram_before_queueing_it() {
-    let mut ep = UdpQuicEndpoint::bind_loopback(0x6101, Duration::from_millis(50)).unwrap();
+    let mut ep = DatagramEndpoint::bind_loopback(0x6101, Duration::from_millis(50)).unwrap();
     ep.spawn_receive_thread().unwrap();
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
     sender
@@ -727,7 +727,7 @@ fn the_receive_thread_drops_an_oversized_datagram_before_queueing_it() {
 #[test]
 fn an_ipv6_endpoint_reaches_an_ipv4_peer() {
     let ep =
-        UdpQuicEndpoint::bind("[::]:0".parse().unwrap(), 1, Duration::from_millis(20)).unwrap();
+        DatagramEndpoint::bind("[::]:0".parse().unwrap(), 1, Duration::from_millis(20)).unwrap();
     let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
     send_to_peer(&ep.socket, true, &[1u8], v4.local_addr().unwrap()).unwrap();
 }
@@ -736,7 +736,7 @@ fn an_ipv6_endpoint_reaches_an_ipv4_peer() {
 /// address it has no route to, nor a multicast, broadcast or unspecified one, nor port 0.
 #[test]
 fn an_endpoint_dials_only_unicast_addresses_of_its_family() {
-    let ep = UdpQuicEndpoint::bind_loopback(1, Duration::from_millis(5)).unwrap();
+    let ep = DatagramEndpoint::bind_loopback(1, Duration::from_millis(5)).unwrap();
     for ok in [
         "127.0.0.1:9400",
         "203.0.113.7:9400",
@@ -757,15 +757,15 @@ fn an_endpoint_dials_only_unicast_addresses_of_its_family() {
 }
 
 /// Regression test (`NODE-04`): once an active `SessionCipher` secret is bound via
-/// [`UdpQuicEndpoint::set_peer_session_key`], multi-fragment consensus messages (`SealProposal`)
+/// [`DatagramEndpoint::set_peer_session_key`], multi-fragment consensus messages (`SealProposal`)
 /// use per-fragment authenticated `XQF3` MACs, and blind off-path spoofed `XQF2` or forged-MAC
 /// `XQF3` datagrams claiming `src == validator_addr` cannot evict in-flight `known_pending` slots.
 #[test]
 fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal_node_04() {
     let mut validator_a =
-        UdpQuicEndpoint::bind_loopback(0x8101, Duration::from_millis(60)).unwrap();
+        DatagramEndpoint::bind_loopback(0x8101, Duration::from_millis(60)).unwrap();
     let mut validator_b =
-        UdpQuicEndpoint::bind_loopback(0x8202, Duration::from_millis(60)).unwrap();
+        DatagramEndpoint::bind_loopback(0x8202, Duration::from_millis(60)).unwrap();
     let (addr_a, addr_b) = (validator_a.local_addr(), validator_b.local_addr());
 
     let shared_session_secret = [0x5au8; 32];
@@ -776,7 +776,7 @@ fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal
         channel: ChannelTag::P2pEncryptedMesh,
         payload: (0..28_000usize).map(|i| ((i * 29) % 251) as u8).collect(),
     };
-    let raw_quic = QuicPacket {
+    let raw_quic = Xq02Header {
         connection_id: 0x8101,
         packet_number: 1,
         frame: seal_proposal_frame.clone(),

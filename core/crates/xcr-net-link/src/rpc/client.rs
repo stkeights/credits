@@ -39,7 +39,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use crate::{ChannelTag, UdpQuicEndpoint};
+use crate::{ChannelTag, DatagramEndpoint};
 
 use xcr_net_protocol::rpc::{
     NodeRpcRequest, NodeRpcResponse, STEALTH_OUTPUTS_PER_PAGE, StealthOutputRecordV2,
@@ -49,7 +49,7 @@ use xcr_net_protocol::rpc::{
 /// Persistent reusable UDP RPC channel avoiding per-request kernel socket `bind`/`close` syscalls
 /// and matching transaction receipts by `tx.id` so late retry datagrams never cross streams.
 pub struct PersistentRpcChannel {
-    ep: UdpQuicEndpoint,
+    ep: DatagramEndpoint,
     node_addr: SocketAddr,
     payload_buf: Vec<u8>,
 }
@@ -67,7 +67,7 @@ impl PersistentRpcChannel {
         } else {
             Duration::from_millis(1_800)
         };
-        let ep = UdpQuicEndpoint::bind(local_bind, 0xc11e_0002, attempt_timeout)?;
+        let ep = DatagramEndpoint::bind(local_bind, 0xc11e_0002, attempt_timeout)?;
         Ok(Self {
             ep,
             node_addr,
@@ -278,7 +278,8 @@ pub fn fetch_all_stealth_outputs(
         }
         // Honest nodes never split a single `Address`'s `<= 4` candidates across pages, so a page
         // may have `STEALTH_OUTPUTS_PER_PAGE - 3 ..= STEALTH_OUTPUTS_PER_PAGE` items when full.
-        let min_full_page = STEALTH_OUTPUTS_PER_PAGE.saturating_sub(MAX_CANDIDATES_PER_STEALTH_ADDRESS - 1);
+        let min_full_page =
+            STEALTH_OUTPUTS_PER_PAGE.saturating_sub(MAX_CANDIDATES_PER_STEALTH_ADDRESS - 1);
         let may_have_more = page_len >= min_full_page && page_max != prev_cursor;
         match page_max.filter(|_| may_have_more) {
             Some(after) => {
@@ -308,7 +309,7 @@ pub fn rpc_call(
     } else {
         timeout.min(Duration::from_millis(1_800))
     };
-    let mut ep = UdpQuicEndpoint::bind(local_bind, 0xc11e_0001, attempt_timeout)?;
+    let mut ep = DatagramEndpoint::bind(local_bind, 0xc11e_0001, attempt_timeout)?;
     let mut active_req = unwrap_cookie_request(request).clone();
     let mut payload = request.encode();
     let op_id = contract_op_id(&active_req.encode());
@@ -395,7 +396,7 @@ mod tests {
     #[test]
     fn stealth_pagination_rejects_stagnant_cursor_and_retries_cookie_node_16() {
         let mut server =
-            UdpQuicEndpoint::bind_loopback(0x9901, Duration::from_millis(150)).unwrap();
+            DatagramEndpoint::bind_loopback(0x9901, Duration::from_millis(150)).unwrap();
         let server_addr = server.local_addr();
 
         let handle = thread::spawn(move || {

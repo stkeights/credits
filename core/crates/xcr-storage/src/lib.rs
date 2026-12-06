@@ -49,20 +49,26 @@
 pub mod ledger;
 mod ledger_ops;
 pub mod ledger_sync;
-pub mod wal_codec;
 pub mod wal_damage;
 pub mod wal_follow;
-pub mod wal_scrub;
+pub mod wal_frame_io;
+pub mod wal_raid6_ecc;
 
 pub use xcr_state::{
-    LedgerState, account_spending, archival, cancel_copilots, cancellable_sends, ledger_apply,
-    ledger_queries, legacy_splits, milestone_pledges, offline_allowances, pq_pool_check,
-    radix_merkle, records, state_leaves, state_root, trade_keys, wal_record,
+    LedgerState, account_spending, archival, cancel_copilots as cosigner_cancel, cancellable_sends,
+    ledger_apply, ledger_queries, legacy_splits as inheritance, milestone_pledges,
+    offline_allowances, pq_pool_check, radix_merkle, records, state_leaves, state_root, trade_keys,
+    wal_record,
 };
 
+pub use cosigner_cancel::StoredCopilot;
+pub use inheritance::{
+    CascadingEstateEscrow, DEFAULT_HEIR_CLAIM_WINDOW_EPOCHS, StoredLegacyState,
+    TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash, legacy_leaf_hash,
+};
 pub use wal_damage::{WalDamage, WalDamageCut, cut_wal_at_damage};
 pub use wal_follow::{FollowPoll, WalFollower};
-pub use wal_scrub::{
+pub use wal_raid6_ecc::{
     SCRUB_SECTOR_BYTES, SCRUB_STRIPE_SECTORS, parity_sidecar_path, verify_and_heal_wal_file,
     write_wal_parity_sidecar,
 };
@@ -72,7 +78,6 @@ pub use xcr_state::archival::{
     DEFAULT_DORMANT_THRESHOLD_EPOCHS, DormantArchiveTree, EpochNullifierArchive, MAX_ARCHIVE_BATCH,
     RevivalError, TAG_ARCHIVE,
 };
-pub use xcr_state::cancel_copilots::StoredCopilot;
 pub use xcr_state::cancellable_sends::{
     CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, StoredCancellableSend,
 };
@@ -80,10 +85,6 @@ pub use xcr_state::family::{
     MAX_SPENDS_KEPT_PER_KEY, StoredLimitedKeyLimits, StoredLimitedKeySpend,
 };
 pub use xcr_state::guardian::StoredGuardianKey;
-pub use xcr_state::legacy_splits::{
-    CascadingEstateEscrow, DEFAULT_HEIR_CLAIM_WINDOW_EPOCHS, StoredLegacyState,
-    TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash, legacy_leaf_hash,
-};
 pub use xcr_state::milestone_pledges::{
     MILESTONE_COMPLETED, MILESTONE_FUNDED, MILESTONE_OPEN, MILESTONE_REFUNDED, MILESTONE_VETOED,
     StoredMilestonePledge,
@@ -103,7 +104,7 @@ mod release_probe;
 
 pub use ledger::*;
 pub use release_probe::release_probe;
-pub use wal_codec::*;
+pub use wal_frame_io::*;
 
 #[cfg(test)]
 mod state_tests;
@@ -115,6 +116,38 @@ mod wal_damage_tests;
 mod wal_writer_tests;
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `wal_frame_io` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod wal_codec {
+    pub use super::wal_frame_io::*;
+}
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `wal_raid6_ecc` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod wal_scrub {
+    pub use super::wal_raid6_ecc::*;
+}
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `cosigner_cancel` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod cancel_copilots {
+    pub use super::cosigner_cancel::*;
+}
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `inheritance` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod legacy_splits {
+    pub use super::inheritance::*;
+}
 #[allow(deprecated)]
 pub use xcr_state::archival::ArchivedPocketLeaf;
 #[allow(deprecated)]

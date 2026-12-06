@@ -46,7 +46,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::wal_codec::{MAX_WAL_PAYLOAD_LEN, read_exact_or_torn, record_checksum_16};
+use crate::wal_frame_io::{MAX_WAL_PAYLOAD_LEN, read_exact_or_torn, record_checksum_16};
 use crate::wal_record::{WAL_MAGIC, WalRecord};
 use xcr_state::ledger_state::LedgerState;
 

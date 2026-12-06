@@ -51,9 +51,9 @@
 //! When a test fails, the network's folder (data folders and one log per node) is kept and its
 //! path printed; when it passes, the folder is removed.
 
-pub mod relay;
+pub mod network_impairment;
 
-pub use relay::{LinkConditions, Relay, RelayCounts};
+pub use network_impairment::{LinkConditions, Relay, RelayCounts};
 
 mod release_probe;
 pub use release_probe::release_probe;
@@ -762,6 +762,14 @@ impl Drop for Testnet {
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `network_impairment` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod relay {
+    pub use super::network_impairment::*;
+}
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
     since = "0.5.8",

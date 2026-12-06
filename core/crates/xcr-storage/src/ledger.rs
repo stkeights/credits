@@ -42,9 +42,9 @@ use std::{fs, io};
 
 use xcr_types::Address;
 
-use crate::wal_codec::{WalFrame, undecodable_wal_frame};
+use crate::wal_frame_io::{WalFrame, undecodable_wal_frame};
 use crate::wal_record::{WAL_MAGIC, WalRecord};
-use crate::{wal_damage, wal_scrub};
+use crate::{wal_damage, wal_raid6_ecc};
 use xcr_state::LedgerState;
 use xcr_state::account_spending::{DailyLimitExceeded, FreeTransferOffSealDay};
 
@@ -222,7 +222,7 @@ impl PersistentLedger {
         }
 
         if wal_path.exists() {
-            let _ = wal_scrub::verify_and_heal_wal_file(&wal_path);
+            let _ = wal_raid6_ecc::verify_and_heal_wal_file(&wal_path);
         }
 
         let mut file = OpenOptions::new()

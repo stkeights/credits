@@ -42,11 +42,14 @@
 //! here under their old paths, so `xcr_net_link::p2p::P2pMessage` and `xcr_net_link::NodeRpcRequest` still
 //! work.
 
-pub mod dht;
+pub mod delay_tolerant_bridge;
+pub mod discovery;
 pub mod handshake;
-pub mod multi_transport;
+pub mod kademlia_table;
+pub mod nat_detector;
+pub mod partition_mode;
+pub mod peer_locator;
 pub mod rpc;
-pub mod serverless_bootstrap;
 pub mod transport;
 pub mod wallet_peers;
 
@@ -61,23 +64,31 @@ pub use xcr_net_protocol::{
     rpc_key_rotation, rpc_legacy, rpc_node_update, rpc_vault,
 };
 
-pub use dht::{
-    KademliaRoutingTable, NatDetector, NatTopology, PeerDescriptor, is_public_ip, network_range,
-    varied_sample, xor_distance,
+pub use delay_tolerant_bridge::LocalityBridgeCommit;
+pub use discovery::{
+    HolePunchPlan, HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC,
+    LAN_RENDEZVOUS_MULTICAST_IPV4, LAN_RENDEZVOUS_PORT, LanRendezvousBeacon, LanRendezvousFrame,
+    MainlineDhtNode, MainlineDhtNode6, PUBLIC_MAINLINE_DHT_ROUTERS, SECONDS_PER_UTC_DAY,
+    active_rendezvous_info_hashes, decode_krpc_peers_and_nodes, discover_via_public_mainline_dht,
+    encode_announce_peer, encode_find_node, encode_get_peers, encode_get_peers_response,
+    encode_get_peers_response_v6, is_lan_or_loopback_ip, query_mainline_dht_endpoints,
+    rendezvous_info_hash,
 };
 pub use handshake::{
     INBOUND_HANDSHAKE_TTL, InboundHandshakes, MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP,
 };
-pub use multi_transport::{
-    LocalityBridgeCommit, MultiTransportPeerRecord, PartitionModeController,
-    SettlementConnectivityMode, TransportLocator,
+pub use kademlia_table::{
+    KademliaRoutingTable, PeerDescriptor, is_public_ip, network_range, varied_sample, xor_distance,
 };
+pub use nat_detector::{NatDetector, NatTopology};
 pub use p2p::{
     MAX_EPOCH_SEAL_SHARES, MAX_REQUESTED_POOL_SPENDS, MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS,
     MAX_SEAL_SHARES_WIRE_BYTES, MAX_SYNC_PAGE_BYTES, MAX_SYNC_PAGE_ITEMS, P2pHandshakePacket,
     P2pMessage, SealPoolListRef, SealPoolSpendList, SealReserves, SyncItem, hello_chain_id_hash,
     paginate_sync_items, seal_shares_wire_bytes,
 };
+pub use partition_mode::{PartitionModeController, SettlementConnectivityMode};
+pub use peer_locator::{MultiTransportPeerRecord, TransportLocator};
 pub use rpc::{
     AssetWireRecord, CancellableSendWireRecord, DeedWireRecord, EndorsementWireRecord,
     GroupPledgeWireRecord, HtlcWireRecord, LiquidityPoolWireRecord, NodeRpcRequest,
@@ -114,25 +125,45 @@ pub use rpc_vault::{
     MAX_VAULT_OR_LEGACY_SIG_BYTES, MAX_VAULT_PENDING_WIRE, VaultCancelWire, VaultDepositWire,
     VaultInfoWire, VaultQueueWire,
 };
-pub use serverless_bootstrap::{
-    HolePunchPlan, HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC,
-    LAN_RENDEZVOUS_MULTICAST_IPV4, LAN_RENDEZVOUS_PORT, LanRendezvousBeacon, LanRendezvousFrame,
-    MainlineDhtNode, MainlineDhtNode6, PUBLIC_MAINLINE_DHT_ROUTERS, SECONDS_PER_UTC_DAY,
-    active_rendezvous_info_hashes, decode_krpc_peers_and_nodes, discover_via_public_mainline_dht,
-    encode_announce_peer, encode_find_node, encode_get_peers, encode_get_peers_response,
-    encode_get_peers_response_v6, is_lan_or_loopback_ip, query_mainline_dht_endpoints,
-    rendezvous_info_hash,
-};
 pub use transport::{
-    QUIC_UDP_MAGIC, QuicPacket, UdpQuicEndpoint, canonical_peer_addr, wire_peer_addr,
+    DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{PeerBook, PeerSource, find_nearby_nodes};
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `kademlia_table` and `nat_detector` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod dht {
+    pub use super::kademlia_table::*;
+    pub use super::nat_detector::*;
+}
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "split into `peer_locator`, `delay_tolerant_bridge`, and `partition_mode` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod multi_transport {
+    pub use super::delay_tolerant_bridge::*;
+    pub use super::partition_mode::*;
+    pub use super::peer_locator::*;
+}
+#[allow(dead_code, deprecated, unused_imports)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `discovery` (docs/NAMING_MIGRATION.md)"
+)]
+pub mod serverless_bootstrap {
+    pub use super::discovery::*;
+}
 #[allow(deprecated)]
 pub use rpc_family_guardian::FamilyPocketWire;
 #[allow(deprecated)]
 pub use rpc_family_guardian::MAX_FAMILY_POCKET_SPENDS;
 #[allow(deprecated)]
 pub use rpc_legacy::HeartbeatPingWire;
+#[allow(deprecated)]
+pub use transport::{QuicPacket, UdpQuicEndpoint};
 // xcr-rename: keep-end
