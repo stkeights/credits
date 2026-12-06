@@ -57,16 +57,16 @@ contracts.cancel_copilot register=accept sig_flip=refuse window=expired no_copil
 contracts.cancellable_sends amount=accept zero=refuse window=boundary sig_flip=refuse
 contracts.checks issue=accept zero=refuse sig_flip=refuse status=open,cashed,cancelled
 contracts.credscript script=accept empty=refuse preimage=accept,refuse window=open,expired witness=accept,refuse
-contracts.deeds_and_endorsements issue=accept empty=refuse sig_flip=refuse proof=valid,mismatch,revoked,expired
+contracts.deeds issue=accept empty=refuse sig_flip=refuse proof=valid,mismatch,revoked,expired
 contracts.free_transfers transfer=accept zero=refuse slot=refuse sig_flip=refuse
 contracts.group_pledges deadline=accept,refuse total=accept overflow=refuse create=accept empty=refuse
 contracts.guardian_keys start=accept,refuse record=accept empty=refuse sig_flip=refuse auth=accept,early
-contracts.held_payments_and_drops held=accept zero=refuse drop=accept,refuse burn=accept zero=refuse uri=accept,empty
+contracts.held_payments held=accept zero=refuse drop=accept,refuse burn=accept zero=refuse uri=accept,empty
 contracts.htlc_offers preimage=accept,refuse btc=open eth=closed offer=accept zero=refuse lock_sig_flip=refuse
 contracts.key_rotation may_act=accept,refuse rotate=accept same_key=refuse expired=refuse escape=accept empty_sig=refuse
 contracts.keys verify=accept sig_flip=refuse empty=refuse wrong_key=refuse legacy=accept
-contracts.lanes_and_bundles window=open,early seq=accept,overflow advance=accept,refuse bundle=accept empty=refuse sig_flip=refuse
-contracts.legacy_and_vault note=accept,damaged share=accept,zero scan=accept,direct owner_sig_flip=refuse guardian=accept,not_wots
+contracts.lanes window=open,early seq=accept,overflow advance=accept,refuse bundle=accept empty=refuse sig_flip=refuse
+contracts.legacy note=accept,damaged share=accept,zero scan=accept,direct owner_sig_flip=refuse guardian=accept,not_wots
 contracts.limited_keys grant=accept zero=refuse sig_flip=refuse spend=accept wrong_recipient=refuse adjust_flip=refuse
 contracts.liquidity_pools swap=accept,zero quote=accept,zero pool_sig=accept,flip
 contracts.metered_checks issue=accept zero=refuse cash=accept expired=refuse cancel=accept empty_sig=refuse
@@ -76,7 +76,7 @@ contracts.onchain_names normalize=alice short=refuse reserved=refuse register=ac
 contracts.order_book quote=accept,overflow order=accept zero=refuse sig_flip=refuse fee_transfer=accept,overflow
 contracts.paychan tick=accept over_deposit=refuse settle=accept,wrong_channel subbit=accept,stale reclaim_flip=refuse
 contracts.pocket_registration register=accept sig_flip=refuse empty=refuse other_limit=refuse
-contracts.polls_and_deposit_filter param=accept,low,unconstitutional poll=accept empty=refuse vote=accept,bad_choice filter=accept,too_long sig_flip=refuse
+contracts.polls param=accept,low,unconstitutional poll=accept empty=refuse vote=accept,bad_choice filter=accept,too_long sig_flip=refuse
 contracts.price_feeds feed=accept,refuse median=accept,empty fiat=accept,zero,overflow report=accept sig_flip=refuse local=accept,zero
 contracts.restricted_keys band=accept,no_floor bind=accept,flip order=accept empty=refuse overflow=refuse fee_cap=refuse
 contracts.tokens ticker=accept,refuse issue=accept zero_supply=refuse decimals=refuse sig_flip=refuse
@@ -99,7 +99,7 @@ stark.pool_air shape=refuse empty_proof=malformed stark.pool_innocence count=ref
 component xcr-gpu-sys zero_batch_refused batch_clamped kernel_present protocol_round_trip malformed_refused no_device_without_probe
 component xcr-net-operator money_epochs=1051201 seal_chain_cases=11
 kernel.money cap_matches_emission empty_and_issued zero_mint_ok exact_ok over_emission_refused twice_refused mainnet_schedule_refused other_networks_ok restated_ok
-kernel.epoch seed_fixed_then_follows reward_four_ways share_refused_then_taken difficulty_floor=768 difficulty_raised=33152
+kernel.epoch seed_fixed_then_follows reward_four_ways share_refused_then_taken difficulty_floor=768 difficulty_raised=65472
 kernel.shares order_by_work_then_address caps_leave_the_rest_out orphan_dropped keys_required
 kernel.seal time_bounded shares_checked verdicts_both_ways both_fee_splits signals_once body_and_id_change
 kernel.seal_chain checkpoints unreachable_refused empty_ok cases=11
