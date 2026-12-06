@@ -144,6 +144,7 @@ pub(crate) fn admit(
     raw_http: &str,
     peer_ip: std::net::IpAddr,
 ) -> Result<Endpoint, (&'static str, &'static str)> {
+    let peer_ip = peer_ip.to_canonical();
     let kind = endpoint(method, path);
     match (surface, kind) {
         (Surface::Public, Endpoint::Shop { .. }) => Ok(kind),
@@ -172,8 +173,11 @@ pub(crate) fn response_headers(surface: Surface, endpoint: Endpoint) -> &'static
         (Surface::Public, Endpoint::Shop { cors: true }) => {
             "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         }
-        (_, Endpoint::Shop { .. } | Endpoint::Wallet) => {
+        (_, Endpoint::Shop { .. }) => {
             "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        }
+        (_, Endpoint::Wallet) => {
+            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self' mediastream: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n"
         }
         // No page may frame the micropass window (a framed Pay button can be clicked through),
         // it loads nothing from anywhere, talks only to this gateway, and sends no referrer.
@@ -213,12 +217,32 @@ pub(crate) fn cross_site(raw_http: &str) -> bool {
     let Some(host) = header(raw_http, "host") else {
         return true;
     };
+    let canon_host = canonicalize_authority(host);
     let own = |scheme: &str| {
-        origin.len() == scheme.len() + host.len()
-            && origin[..scheme.len()].eq_ignore_ascii_case(scheme)
-            && origin[scheme.len()..].eq_ignore_ascii_case(host)
+        let Some(rest) = origin
+            .get(..scheme.len())
+            .filter(|p| p.eq_ignore_ascii_case(scheme))
+            .and_then(|_| origin.get(scheme.len()..))
+        else {
+            return false;
+        };
+        rest.eq_ignore_ascii_case(host)
+            || canonicalize_authority(rest).eq_ignore_ascii_case(&canon_host)
     };
     !(own("http://") || own("https://"))
+}
+
+fn canonicalize_authority(authority: &str) -> String {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some((v6_str, tail)) = rest.split_once(']')
+        && let Ok(v6) = v6_str.parse::<std::net::Ipv6Addr>()
+    {
+        return match v6.to_canonical() {
+            std::net::IpAddr::V4(v4) => format!("{v4}{tail}"),
+            std::net::IpAddr::V6(v6_c) => format!("[{v6_c}]{tail}"),
+        };
+    }
+    authority.to_owned()
 }
 
 /// True if the `Host` header is present and names this computer strictly via loopback
@@ -436,7 +460,11 @@ mod tests {
             let popup = response_headers(surface, Endpoint::Popup);
             assert!(!popup.contains("Access-Control"));
             assert!(popup.contains("frame-ancestors 'none'"));
-            assert!(!response_headers(surface, Endpoint::Wallet).contains("Access-Control"));
+            let wallet_hdrs = response_headers(surface, Endpoint::Wallet);
+            assert!(!wallet_hdrs.contains("Access-Control"));
+            assert!(wallet_hdrs.contains("X-Frame-Options: DENY"));
+            assert!(wallet_hdrs.contains("Content-Security-Policy:"));
+            assert!(wallet_hdrs.contains("frame-ancestors 'none'"));
             assert!(
                 !response_headers(surface, Endpoint::Shop { cors: false })
                     .contains("Access-Control")

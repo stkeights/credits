@@ -38,7 +38,7 @@
 use std::path::PathBuf;
 
 use xcr_crypto::StealthMetaAddress;
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{EncryptedActivityLog, LocalHandleBook};
 use xcr_types::{Amount, EpochId, Hash32};
 use xcr_zk::{StateInclusionProof, StateLeaf};
@@ -61,24 +61,21 @@ impl LiveWalletGateway {
                 _ => (EpochId(0), Amount::ZERO, Amount::ZERO, Hash32::ZERO),
             };
 
-        let (balance, nonce, daily_limit) = if locked {
-            (Amount::ZERO, 0, Amount::ZERO)
-        } else {
-            match rpc_call(
+        let (balance, nonce, daily_limit) = match (locked, self.account_addr) {
+            (false, Some(address)) => match rpc_call(
                 self.node_addr,
-                &NodeRpcRequest::GetPocket {
-                    address: self.pocket_addr,
-                },
+                &NodeRpcRequest::GetAccount { address },
                 LIVE_RPC_TIMEOUT,
             ) {
-                Ok(NodeRpcResponse::PocketInfo {
+                Ok(NodeRpcResponse::AccountInfo {
                     found: true,
                     balance,
                     nonce,
                     daily_limit,
                 }) => (balance, nonce, daily_limit),
                 _ => (Amount::ZERO, 0, Amount::from_credits(250).unwrap()),
-            }
+            },
+            _ => (Amount::ZERO, 0, Amount::ZERO),
         };
 
         let mut pending_items = String::new();
@@ -102,15 +99,13 @@ impl LiveWalletGateway {
             supply.format_symbolic(),
             burned.format_symbolic(),
             root,
-            if locked {
-                String::from("locked")
-            } else {
-                self.pocket_addr.to_string()
+            match self.account_addr {
+                Some(addr) if !locked => addr.to_string(),
+                _ => String::from("locked"),
             },
-            if locked {
-                String::from("unlock-wallet-to-view")
-            } else {
-                self.stealth_meta.to_uri()
+            match &self.stealth_meta {
+                Some(meta) if !locked => meta.to_uri(),
+                _ => String::from("unlock-wallet-to-view"),
             },
             balance.format_symbolic(),
             Amount::ZERO.format_symbolic(),
@@ -122,7 +117,7 @@ impl LiveWalletGateway {
     }
 
     pub(super) fn sidecar_path(&self, ext: &str) -> PathBuf {
-        xcr_cli::sidecar_path_for_network(&self.wallet_path, self.network, ext)
+        xcr_wallet::sidecar_path_for_network(&self.wallet_path, self.network, ext)
     }
 
     pub(super) fn history_json(&self) -> String {
@@ -190,13 +185,13 @@ impl LiveWalletGateway {
     }
 
     pub(super) fn handle_light_verify(&self) -> String {
-        if self.unlocked_seed.is_none() {
+        let Some(account_addr) = self.account_addr.filter(|_| self.unlocked_seed.is_some()) else {
             return r#"{"verified":false,"proof_bytes":0,"root":"locked"}"#.to_owned();
-        }
+        };
         match rpc_call(
             self.node_addr,
             &NodeRpcRequest::GetLightAccountProof {
-                address: self.pocket_addr,
+                address: account_addr,
             },
             LIVE_RPC_TIMEOUT,
         ) {
@@ -214,7 +209,7 @@ impl LiveWalletGateway {
                     StateInclusionProof::from_bytes(&inclusion_proof_bytes).is_some_and(|branch| {
                         branch.verify(
                             &StateLeaf {
-                                address: self.pocket_addr,
+                                address: account_addr,
                                 balance,
                                 nonce,
                                 daily_limit,

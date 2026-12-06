@@ -75,12 +75,12 @@
           <input type="text" id="newAlias" placeholder="Save recipient as @name" style="max-width:165px;" />
           <button class="sec" onclick="saveContact()">Save Contact</button>
         </div>
-        <label>Encrypted Stealth Memo (`<= 64B` X25519)
+        <label>Encrypted Stealth Memo (`<= 64B` X25519 + ML-KEM-768)
           <input type="text" id="payInvoice" value="POS-ZRH-COFFEE-0108" />
         </label>
-        <button onclick="tapPay()">Tap to Pay (672B Bulletproof + 65B Schnorr)</button>
+        <button onclick="tapPay()">Tap to Pay (672B Bulletproof + Hybrid Schnorr / ML-DSA-65)</button>
         <div id="posResult" class="receipt">
-          <span style="color:var(--muted)">Ready for 1-RTT payment (0.0005 XCR micro-fee).</span>
+          <span style="color:var(--muted)">Ready for 1-RTT payment (0.000010 XCR minimum fee).</span>
         </div>
       </div>
 
@@ -193,8 +193,8 @@
           <input type="text" id="coldIn" placeholder="Paste xcrunsigned2_... (or its QR parts) to offline-sign" class="mono" />
           <button class="sec" onclick="coldSignUi()">Cold-Sign</button>
         </div>
-        <label>3-Line Merchant Website Embed (`0%` Card Fees)
-          <input type="text" readonly onclick="this.select()" class="mono" value='&lt;script src="/embed/xcr-checkout.js"&gt;&lt;/script&gt;&lt;div class="xcr-pay-button" data-amount="4.95" data-memo="Order"&gt;&lt;/div&gt;' />
+        <label>Signed Merchant Website Embed (`0%` Card Fees)
+          <input type="text" readonly onclick="this.select()" class="mono" value='&lt;script src="/embed/xcr-checkout.js"&gt;&lt;/script&gt;&lt;div class="xcr-pay-button" data-invoice="ORDER-1042" data-amount-bits="4950000" data-expires="1767225600" data-sig="…64-hex…" data-memo="Order"&gt;&lt;/div&gt;' />
         </label>
       </div>
 
@@ -210,6 +210,7 @@
       <!-- 11. HTLC Atomic Swaps & Streaming PayChan -->
       <div class="card">
         <h2>11. HTLC Atomic Swaps &amp; PayChan Streaming</h2>
+        <input type="text" id="htlcTo" placeholder="Counterparty pocket/handle (@bob.xcr or 64-hex)" class="mono" />
         <div style="display:flex;gap:6px;">
           <input type="text" id="htlcAmt" value="5.00" placeholder="XCR" style="max-width:85px;" />
           <input type="text" id="htlcAsset" value="BTC-LN" style="max-width:85px;" />

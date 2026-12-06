@@ -32,12 +32,12 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Finding stealth payments sent to this wallet and sweeping them into its pocket.
+//! Finding stealth payments sent to this wallet and sweeping them into its account.
 
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{StealthOutput, open_stealth_memo};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
 use xcr_types::Amount;
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
@@ -65,10 +65,10 @@ impl LiveWalletGateway {
 
         let master_seed = *seed_guard.as_bytes();
         let chain = seed_guard.chain_domain();
-        let pocket_kp = xcr_sdk::pocket_keypair(&master_seed);
+        let account_kp = xcr_sdk::account_keypair(&master_seed);
         let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
 
-        let outputs: Vec<StealthOutputRecordV2> = match xcr_net::fetch_all_stealth_outputs(
+        let outputs: Vec<StealthOutputRecordV2> = match xcr_net_link::fetch_all_stealth_outputs(
             self.node_addr,
             Duration::from_millis(2_500),
         ) {
@@ -121,11 +121,12 @@ impl LiveWalletGateway {
         let opened = stealth_kp.scan_and_open_many_with_memo_key(&fresh);
         for ((cand, (paid, enc_memo)), opened_keys) in fresh.iter().zip(memos).zip(opened) {
             let one_time_address = cand.one_time_address;
-            if let Some((kdf, memo_key)) = opened_keys {
-                // Sealed under the output's memo key, never under `kdf`, which the claim
+            if let Some((stealth_tweak, memo_key)) = opened_keys {
+                // Sealed under the output's memo key, never under `stealth_tweak`, which the claim
                 // below publishes.
                 let dec_memo = open_stealth_memo(&memo_key, &enc_memo);
-                let sig64 = stealth_kp.sign_claim(&chain, &one_time_address, &self.pocket_addr);
+                let account_addr = self.account_addr.unwrap_or_else(|| account_kp.address());
+                let sig64 = stealth_kp.sign_claim(&chain, &one_time_address, &account_addr);
                 if let Ok(NodeRpcResponse::StealthClaimReceipt {
                     accepted: true,
                     claimed_amount,
@@ -134,10 +135,10 @@ impl LiveWalletGateway {
                     self.node_addr,
                     &NodeRpcRequest::ClaimStealthUtxo {
                         one_time_address,
-                        claimant_pocket: self.pocket_addr,
-                        claimant_pubkey: pocket_kp.public_key(),
+                        claimant_account: account_addr,
+                        claimant_pubkey: account_kp.public_key(),
                         spend_pub: stealth_kp.meta_address().spend_pub,
-                        kdf,
+                        stealth_tweak,
                         claim_signature: sig64,
                     },
                     LIVE_RPC_TIMEOUT,

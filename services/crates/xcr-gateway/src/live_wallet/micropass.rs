@@ -163,6 +163,11 @@ impl LiveWalletGateway {
         let Some((_, req)) = pending.remove(at) else {
             return refused("That request is no longer waiting. Ask the site again.");
         };
+        if let Some(confirmed_origin) = json_string_field(body, "origin").filter(|s| !s.is_empty())
+            && normalize_origin(&confirmed_origin).as_deref() != Some(req.origin.as_str())
+        {
+            return refused("Opener origin changed before confirmation.");
+        }
         let now = now_unix();
         if let Err(why) = self.micropass_check(&req, now) {
             return refused(&why);

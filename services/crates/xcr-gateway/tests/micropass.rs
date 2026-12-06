@@ -53,13 +53,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::GatewayListeners;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{json_escape, json_string_field};
 use xcr_types::Amount;
+use xcr_wallet::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 
 const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
 const NEWS: &str = "https://news.example";
@@ -753,14 +753,14 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
-    xcr_cli::set_cli_network(DEVNET);
+    xcr_wallet::set_cli_network(DEVNET);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -774,7 +774,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     let shop_wallet = dir.join("shop.wallet");
     let visitor_wallet = dir.join("visitor.wallet");
     cli_init_wallet(&WalletFile::new(&shop_wallet), [0xC1; 32], node).unwrap();
-    let (visitor_pocket, _) =
+    let (visitor_account, _) =
         cli_init_wallet(&WalletFile::new(&visitor_wallet), [0xC2; 32], node).unwrap();
     let shop = start_shop_gateway(&shop_wallet, node);
     let wallet = start_gateway(&visitor_wallet, node);
@@ -818,7 +818,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     assert_eq!(cred.resource, "/articles/1");
     assert_eq!(cred.mac_hex, json_string_field(&ch1, "mac").unwrap());
     assert_eq!(cred.paid_bits, 10_000);
-    let visitor_hex = xcr_types::Hash32(visitor_pocket.0).to_hex();
+    let visitor_hex = xcr_types::Hash32(visitor_account.0).to_hex();
     let state = send(wallet, "GET", "/api/state", &same_origin(wallet), "").body;
     let visitor_stealth = json_string_field(&state, "stealth_uri").unwrap();
     for secret in [

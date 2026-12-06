@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! The paying side of a metered stream: an agent with a
-//! [`ScopedAgentPocket`] that opens a channel, reads the stream and pays for what it has
+//! [`ScopedAgentAccount`] that opens a channel, reads the stream and pays for what it has
 //! received, in arrears, every `voucher_interval_units` units.
 //!
 //! [`run_paid_stream`] is the whole flow in one call; the functions it is made of are public for
@@ -48,7 +48,7 @@ use xcr_sdk::hex_decode_array;
 use xcr_types::{Address, Amount, Hash32};
 
 use super::{StreamChallenge, StreamOpenRequest, StreamUnit, UnitFramer, now_unix};
-use crate::agent_pay::{ScopedAgentPocket, extract_json_u64};
+use crate::agent_pay::{ScopedAgentAccount, extract_json_u64};
 use crate::http::{HttpResponseStream, http_exchange};
 
 /// Most bytes of a stream [`run_paid_stream`] keeps.
@@ -71,7 +71,7 @@ pub struct PaidStream {
     pub channel_id: Hash32,
     /// The seller's last `GET /api/402/stream/status` answer.
     pub status: String,
-    /// Why paying stopped before the stream did, if it did: the pocket refused a voucher (the
+    /// Why paying stopped before the stream did, if it did: the account refused a voucher (the
     /// deposit is used up, the policy is paused) or the seller refused one.
     pub stopped: Option<String>,
 }
@@ -162,20 +162,20 @@ pub fn wait_until_ended(gateway: SocketAddr, session: &str, timeout: Duration) -
     }
 }
 
-/// Buys the stream `resource` from `gateway` with `pocket`: opens a channel of `deposit`, reads
+/// Buys the stream `resource` from `gateway` with `account`: opens a channel of `deposit`, reads
 /// the stream, and after every `voucher_interval_units` units received signs a voucher for
 /// exactly the units received so far. At the end it pays for the last units and closes.
 ///
 /// `request` is an optional `(content type, body)` passed to the seller's upstream as a `POST`.
 /// `stop_after_units` ends the stream early once that many units have arrived.
 ///
-/// The pocket never signs for a unit that has not arrived, so the most this can cost is
+/// The account never signs for a unit that has not arrived, so the most this can cost is
 /// `cost(units_received)`, and never more than `deposit` plus the channel's opening fee.
 ///
 /// `Err` means no stream was received. Once one has begun the answer is `Ok`, with
 /// [`PaidStream::stopped`] saying why paying stopped early, if it did.
 pub fn run_paid_stream(
-    pocket: &mut ScopedAgentPocket,
+    account: &mut ScopedAgentAccount,
     gateway: SocketAddr,
     resource: &str,
     deposit: Amount,
@@ -184,11 +184,11 @@ pub fn run_paid_stream(
 ) -> Result<PaidStream, String> {
     let challenge = fetch_challenge(gateway, resource)?;
     let terms = challenge.terms;
-    let open = pocket.open_stream_channel(&challenge, deposit, now_unix())?;
+    let open = account.open_stream_channel(&challenge, deposit, now_unix())?;
     let payee = hex_decode_array::<32>(&challenge.payee)
         .map(Address::from_bytes)
         .ok_or("challenge payee is not a pocket address")?;
-    let channel_id = open.channel_id(&pocket.network.chain_domain(), &payee);
+    let channel_id = open.channel_id(&account.network.chain_domain(), &payee);
     let session = open_session(gateway, &open)?;
 
     let target = format!("/api/402/stream?session={session}");
@@ -231,11 +231,11 @@ pub fn run_paid_stream(
     let mut buf = [0u8; 4096];
     let mut failure = None;
     // Signs and posts a voucher for everything received, if that costs more than is signed.
-    let pay = |pocket: &mut ScopedAgentPocket, out: &mut PaidStream| -> Result<(), String> {
+    let pay = |account: &mut ScopedAgentAccount, out: &mut PaidStream| -> Result<(), String> {
         if terms.cost_bits(out.units_received) <= out.signed_bits {
             return Ok(());
         }
-        let v = pocket.sign_stream_voucher(&channel_id, out.units_received, now_unix())?;
+        let v = account.sign_stream_voucher(&channel_id, out.units_received, now_unix())?;
         out.signed_bits = v.cumulative_amount.bits();
         post_voucher(gateway, &session, &v.to_uri())?;
         out.vouchers_sent += 1;
@@ -258,7 +258,7 @@ pub fn run_paid_stream(
                 out.body.extend_from_slice(&buf[..n]);
                 out.units_received += framer.count(&buf[..n]);
                 if out.units_received - paid_units >= terms.voucher_interval_units {
-                    if let Err(e) = pay(pocket, &mut out) {
+                    if let Err(e) = pay(account, &mut out) {
                         failure = Some(e);
                         break;
                     }
@@ -275,7 +275,7 @@ pub fn run_paid_stream(
     // Pay for the units since the last voucher (with the connection still open, so a seller
     // that is mid-stream does not take the hang-up for the end), then ask the seller to settle.
     if failure.is_none()
-        && let Err(e) = pay(pocket, &mut out)
+        && let Err(e) = pay(account, &mut out)
     {
         // A session the seller has already ended can take no more vouchers.
         if !e.contains("unknown or finished") {

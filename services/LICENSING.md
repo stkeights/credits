@@ -20,11 +20,14 @@ Everything in this repository is free and open-source software, licensed under t
 
 ## Third-party code
 
-This core repository builds with zero external Rust crates (`Cargo.lock` contains only the 14
-workspace crates). Reference files and test vectors copied from other projects keep their own
-licences, as noted beside them (for example the
-[RPO reference files](crates/xcr-stark/tests/vectors/rpo/README.md)). Third-party UI and platform
-libraries used by Credits Desktop and Credits Mobile are documented in
+This repository builds `xcr-gateway` with zero external crates.io dependencies (`Cargo.lock`
+contains only `xcr-gateway` and the pinned workspace crates of
+[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and
+[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)). The Node.js packages under `swaps/`
+(`solc` and the in-process EVM test runner, pinned in `swaps/package-lock.json`) are used only to
+compile and test `swaps/CreditAtomicSwap.sol` during development and CI; nothing shipped in
+`xcr-gateway` links against or distributes them. Third-party UI and platform libraries used by
+Credits Desktop and Credits Mobile are documented in
 [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop),
 [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios),
 [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android), and

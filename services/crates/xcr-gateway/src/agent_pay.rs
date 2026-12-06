@@ -43,7 +43,7 @@
 //!      binding `(challenge_id, resource, amount_bits, recipient, network, expires_unix)`.
 //!    - Verifies `Authorization: XCR-402 ...` (or `X-XCR-Payment`) receipts in `O(1)` with strict
 //!      `paid_bits >= expected_bits` enforcement and single-use anti-replay tracking.
-//! 2. **AI Agent Side ([`ScopedAgentPocket`] + `POST /mcp` JSON-RPC 2.0):**
+//! 2. **AI Agent Side ([`ScopedAgentAccount`] + `POST /mcp` JSON-RPC 2.0):**
 //!    - Enforces hard local + on-chain spending guardrails (`max_bits_per_call`, `max_bits_per_day`,
 //!      optional recipient allowlist, and instant pause/revoke).
 //!    - Exposes a zero-dependency **Model Context Protocol (`MCP` `2025-03-26`)** JSON-RPC 2.0
@@ -57,12 +57,12 @@
 //!      spending, so a restart does not reset the budget.
 //!    - An MCP client signs in with the **agent token** (`crate::operator`), which opens `/mcp`
 //!      and nothing else on the wallet listener: not sending, not the recovery words, not this
-//!      policy. The agent spends from its own Pocket (derived from the wallet's seed), never
+//!      policy. The agent spends from its own Account (derived from the wallet's seed), never
 //!      from the owner's.
 //! 3. **Streams ([`crate::agent_stream`]):** a resource paid for while it streams, over one
-//!    payment channel. The agent's side is [`ScopedAgentPocket::open_stream_channel`],
-//!    [`ScopedAgentPocket::sign_stream_voucher`] and, once a channel has expired and the seller's
-//!    grace period has passed, [`ScopedAgentPocket::reclaim_stream_deposits`]; the MCP tools are
+//!    payment channel. The agent's side is [`ScopedAgentAccount::open_stream_channel`],
+//!    [`ScopedAgentAccount::sign_stream_voucher`] and, once a channel has expired and the seller's
+//!    grace period has passed, [`ScopedAgentAccount::reclaim_stream_deposits`]; the MCP tools are
 //!    `xcr_stream_parse_challenge`, `xcr_stream_open`, `xcr_stream_voucher`, `xcr_stream_reclaim`
 //!    and `xcr_issue_stream_challenge`.
 
@@ -73,21 +73,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_16, os_random_32};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
     PayChanVoucher, ZeroizingSeed, hex_decode_array, paychan_reclaim_opens_at, sign_paychan_open,
     sign_paychan_reclaim,
 };
 use xcr_types::{Address, Amount, Hash32};
 
-use crate::agent_stream::{StreamChallenge, StreamHub, StreamOpenRequest, StreamTerms};
+use crate::agent_stream::{StreamChallenge, StreamHub, StreamOpenRequest, StreamTerms, StreamUnit};
 
 /// Maximum redeemed challenge / tx IDs kept in the anti-replay window before FIFO eviction.
 const MAX_REDEEMED_CHALLENGES: usize = 8_192;
 /// Most streaming channels a scoped agent keeps track of at once.
 pub const MAX_AGENT_STREAM_CHANNELS: usize = 16;
 /// How much longer than the seller's minimum an agent's channel runs, unless
-/// [`ScopedAgentPocket::stream_channel_extra_secs`] says otherwise.
+/// [`ScopedAgentAccount::stream_channel_extra_secs`] says otherwise.
 pub const AGENT_CHANNEL_EXTRA_SECS: u64 = 300;
 /// Default validity window (`300s` = 5 minutes) for an `HTTP 402` payment challenge.
 pub const DEFAULT_402_TTL_SECS: u64 = 300;
@@ -214,10 +214,12 @@ pub struct Http402Gate {
     secret: [u8; 32],
     recipient: String,
     network: String,
+    resource_prices: BTreeMap<String, Amount>,
     issued_amounts: BTreeMap<String, (String, u64, u64)>,
+    issued_order: VecDeque<String>,
     redeemed_challenges: BTreeSet<String>,
     redeemed_txs: BTreeSet<String>,
-    redeemed_order: VecDeque<(String, String)>,
+    redeemed_order: VecDeque<(String, String, u64)>,
 }
 
 impl Http402Gate {
@@ -230,11 +232,29 @@ impl Http402Gate {
             secret,
             recipient,
             network: network.into(),
+            resource_prices: BTreeMap::new(),
             issued_amounts: BTreeMap::new(),
+            issued_order: VecDeque::new(),
             redeemed_challenges: BTreeSet::new(),
             redeemed_txs: BTreeSet::new(),
             redeemed_order: VecDeque::new(),
         }
+    }
+
+    /// Configures a server-enforced minimum price for `resource` on `GET /api/402/challenge`
+    /// and `GET /api/402/verify`. Caller `?amount=` overrides below this price are rejected.
+    pub fn set_resource_price(&mut self, resource: impl Into<String>, min_price: Amount) {
+        self.resource_prices.insert(resource.into(), min_price);
+    }
+
+    /// Configured minimum price for `resource`, if one was set.
+    pub fn resource_price(&self, resource: &str) -> Option<Amount> {
+        self.resource_prices.get(resource).copied()
+    }
+
+    /// Current number of cached issued challenges (bounded by `MAX_REDEEMED_CHALLENGES`).
+    pub fn issued_count(&self) -> usize {
+        self.issued_amounts.len()
     }
 
     fn compute_mac(
@@ -276,12 +296,32 @@ impl Http402Gate {
         let mac_hex = self.compute_mac(&id, resource, amount.bits(), expires_unix);
 
         if self.issued_amounts.len() >= MAX_REDEEMED_CHALLENGES {
-            self.issued_amounts.retain(|_, (_, _, exp)| *exp > now_unix);
+            while let Some(front) = self.issued_order.front() {
+                let expired = self
+                    .issued_amounts
+                    .get(front)
+                    .is_none_or(|(_, _, exp)| *exp <= now_unix);
+                if expired {
+                    if let Some(old_id) = self.issued_order.pop_front() {
+                        self.issued_amounts.remove(&old_id);
+                    }
+                } else {
+                    break;
+                }
+            }
+            while self.issued_amounts.len() >= MAX_REDEEMED_CHALLENGES {
+                let Some(old_id) = self.issued_order.pop_front() else {
+                    self.issued_amounts.clear();
+                    break;
+                };
+                self.issued_amounts.remove(&old_id);
+            }
         }
         self.issued_amounts.insert(
             id.clone(),
             (resource.to_owned(), amount.bits(), expires_unix),
         );
+        self.issued_order.push_back(id.clone());
 
         Http402Challenge {
             challenge_id: id,
@@ -294,16 +334,15 @@ impl Http402Gate {
         }
     }
 
-    /// Verifies a client's `Http402Credential` together with the settled amount (`settled_bits`)
-    /// observed on the gateway's ledger / stealth activity log for `challenge_id` or `tx_id`.
-    pub fn verify_and_redeem(
-        &mut self,
+    /// Pre-checks credential freshness, replay state, resource floor, and HMAC before performing
+    /// any node stealth sweep. Returns the required amount in bits on success.
+    pub fn check_credential_mac(
+        &self,
         cred: &Http402Credential,
         expected_resource: &str,
         expected_min_amount: Amount,
-        settled_bits: u64,
         now_unix: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<u64, &'static str> {
         if cred.expires_unix <= now_unix {
             return Err("402 challenge has expired");
         }
@@ -318,46 +357,82 @@ impl Http402Gate {
         {
             return Err("402 payment credential already redeemed (replay rejected)");
         }
+        let configured_bits = self
+            .resource_prices
+            .get(expected_resource)
+            .map_or(0, |a| a.bits());
+        let min_floor_bits = expected_min_amount.bits().max(configured_bits).max(1);
 
-        let required_bits =
+        let minted_bits =
             if let Some((res, bits, exp)) = self.issued_amounts.get(&cred.challenge_id) {
                 if res != expected_resource || *exp != cred.expires_unix {
                     return Err("402 challenge metadata mismatch");
                 }
-                (*bits).max(expected_min_amount.bits())
+                *bits
             } else {
-                expected_min_amount.bits()
+                cred.paid_bits
             };
 
         let expected_mac = self.compute_mac(
             &cred.challenge_id,
             &cred.resource,
-            required_bits,
+            minted_bits,
             cred.expires_unix,
         );
         if !ct_eq_slice(cred.mac_hex.as_bytes(), expected_mac.as_bytes()) {
             return Err("invalid 402 challenge MAC");
         }
-        if cred.paid_bits < required_bits || settled_bits < required_bits {
+        let required_bits = minted_bits.max(min_floor_bits);
+        if cred.paid_bits < required_bits {
+            return Err("settled payment amount is below required 402 resource price");
+        }
+        Ok(required_bits)
+    }
+
+    /// Verifies a client's `Http402Credential` together with the settled amount (`settled_bits`)
+    /// observed on the gateway's ledger / stealth activity log for `challenge_id` or `tx_id`.
+    pub fn verify_and_redeem(
+        &mut self,
+        cred: &Http402Credential,
+        expected_resource: &str,
+        expected_min_amount: Amount,
+        settled_bits: u64,
+        now_unix: u64,
+    ) -> Result<(), &'static str> {
+        let required_bits =
+            self.check_credential_mac(cred, expected_resource, expected_min_amount, now_unix)?;
+        if settled_bits < required_bits {
             return Err("settled payment amount is below required 402 resource price");
         }
 
-        self.issued_amounts.remove(&cred.challenge_id);
-        if self.redeemed_order.len() >= MAX_REDEEMED_CHALLENGES
-            && let Some((old_c, old_tx)) = self.redeemed_order.pop_front()
-        {
-            self.redeemed_challenges.remove(&old_c);
-            self.redeemed_txs.remove(&old_tx);
+        if self.redeemed_order.len() >= MAX_REDEEMED_CHALLENGES {
+            let mut retained = VecDeque::with_capacity(self.redeemed_order.len());
+            while let Some((old_c, old_tx, exp)) = self.redeemed_order.pop_front() {
+                if exp <= now_unix {
+                    self.redeemed_challenges.remove(&old_c);
+                    self.redeemed_txs.remove(&old_tx);
+                } else {
+                    retained.push_back((old_c, old_tx, exp));
+                }
+            }
+            self.redeemed_order = retained;
+            if self.redeemed_order.len() >= MAX_REDEEMED_CHALLENGES {
+                return Err("too many active 402 redemptions in replay window; try again shortly");
+            }
         }
+        self.issued_amounts.remove(&cred.challenge_id);
         self.redeemed_challenges.insert(cred.challenge_id.clone());
         self.redeemed_txs.insert(cred.tx_id.clone());
-        self.redeemed_order
-            .push_back((cred.challenge_id.clone(), cred.tx_id.clone()));
+        self.redeemed_order.push_back((
+            cred.challenge_id.clone(),
+            cred.tx_id.clone(),
+            cred.expires_unix,
+        ));
         Ok(())
     }
 }
 
-/// Hard spending guardrails for an autonomous AI agent's scoped Pocket/delegate key.
+/// Hard spending guardrails for an autonomous AI agent's scoped Account/delegate key.
 ///
 /// The owner sets them (`POST /api/agent/policy` on the wallet listener); the agent cannot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -371,7 +446,7 @@ pub struct ScopedAgentPolicy {
     pub confirm_above: Amount,
     /// Most payments and channel openings the agent may make in any 60 seconds.
     pub max_paid_calls_per_minute: u32,
-    /// Optional recipient allowlist (empty = any valid `XCR` stealth/pocket recipient).
+    /// Optional recipient allowlist (empty = any valid `XCR` stealth/account recipient).
     pub allowed_recipients: BTreeSet<String>,
     /// Emergency kill-switch pausing all autonomous payments instantly.
     pub paused: bool,
@@ -435,7 +510,7 @@ pub struct PendingApproval {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentStreamChannel {
     pub channel_id: Hash32,
-    /// The seller's pocket address (64 hex digits).
+    /// The seller's account address (64 hex digits).
     pub payee: String,
     pub deposit: Amount,
     /// When the agent signed the channel's opening: the day whose budget the deposit counts in.
@@ -450,7 +525,7 @@ pub struct AgentStreamChannel {
 /// Scoped AI-Agent wallet engine exposed to local MCP clients (`POST /mcp`).
 ///
 /// Holds only a dedicated agent seed (or limited delegate key), never the user's primary vault seed.
-pub struct ScopedAgentPocket {
+pub struct ScopedAgentAccount {
     agent_seed: Option<ZeroizingSeed>,
     pub policy: ScopedAgentPolicy,
     pub current_utc_day: u64,
@@ -462,6 +537,8 @@ pub struct ScopedAgentPocket {
     /// to reach the seller before the channel is too short for it.
     pub stream_channel_extra_secs: u64,
     stream_channels: Vec<AgentStreamChannel>,
+    /// Highest signed voucher URI per open stream channel, persisted across restarts.
+    stream_vouchers: BTreeMap<Hash32, String>,
     /// When the recent payments were made, for [`ScopedAgentPolicy::max_paid_calls_per_minute`].
     recent_payments: VecDeque<u64>,
     /// Payments waiting for, or answered by, the owner.
@@ -470,7 +547,7 @@ pub struct ScopedAgentPocket {
     state_file: Option<PathBuf>,
 }
 
-impl ScopedAgentPocket {
+impl ScopedAgentAccount {
     pub fn new(
         agent_seed: Option<ZeroizingSeed>,
         policy: ScopedAgentPolicy,
@@ -487,6 +564,7 @@ impl ScopedAgentPocket {
             node_addr,
             stream_channel_extra_secs: AGENT_CHANNEL_EXTRA_SECS,
             stream_channels: Vec::new(),
+            stream_vouchers: BTreeMap::new(),
             recent_payments: VecDeque::new(),
             approvals: VecDeque::new(),
             state_file: None,
@@ -506,6 +584,8 @@ impl ScopedAgentPocket {
 
     fn load_state(&mut self, text: &str) {
         let mut allowed = BTreeSet::new();
+        let mut channels = Vec::new();
+        let mut vouchers = BTreeMap::new();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -551,10 +631,20 @@ impl ScopedAgentPocket {
                         self.calls_paid_today = n;
                     }
                 }
+                "stream_channel" if channels.len() < MAX_AGENT_STREAM_CHANNELS => {
+                    if let Some((ch, voucher_opt)) = parse_persisted_stream_channel(v) {
+                        if let Some(v_uri) = voucher_opt {
+                            vouchers.insert(ch.channel_id, v_uri);
+                        }
+                        channels.push(ch);
+                    }
+                }
                 _ => {}
             }
         }
         self.policy.allowed_recipients = allowed;
+        self.stream_channels = channels;
+        self.stream_vouchers = vouchers;
     }
 
     fn state_text(&self) -> String {
@@ -571,6 +661,28 @@ impl ScopedAgentPocket {
         );
         for r in &self.policy.allowed_recipients {
             out.push_str(&format!("allowed_recipient={r}\n"));
+        }
+        for ch in &self.stream_channels {
+            let voucher = self
+                .stream_vouchers
+                .get(&ch.channel_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            out.push_str(&format!(
+                "stream_channel={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                ch.channel_id.to_hex(),
+                ch.payee,
+                ch.deposit.bits(),
+                ch.opened_unix,
+                ch.expiry_unix,
+                ch.terms.unit.as_str(),
+                ch.terms.price_pico_per_unit,
+                ch.terms.voucher_interval_units,
+                ch.terms.credit_units,
+                ch.terms.max_units,
+                ch.signed_bits,
+                voucher,
+            ));
         }
         out
     }
@@ -783,12 +895,12 @@ impl ScopedAgentPocket {
         let Some(ref seed) = self.agent_seed else {
             return Err("no scoped agent key loaded".to_owned());
         };
-        xcr_cli::set_cli_network(self.network);
+        xcr_wallet::set_cli_network(self.network);
         let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS.max(100));
         let parsed_recipient = xcr_sdk::parse_recipient(&challenge.recipient)
             .map_err(|e| e.to_string())?
             .recipient;
-        let outcome = xcr_cli::cli_send_to_recipient_with_seed(
+        let outcome = xcr_wallet::cli_send_to_recipient_with_seed(
             seed.as_bytes(),
             &parsed_recipient,
             challenge.amount,
@@ -799,8 +911,8 @@ impl ScopedAgentPocket {
         )
         .map_err(|e| format!("1-RTT payment failed: {e}"))?;
         let receipt = match outcome {
-            xcr_cli::SafeSendOutcome::Private { latency_ms } => format!("private:{latency_ms}"),
-            xcr_cli::SafeSendOutcome::FreeTransfer { message } => message,
+            xcr_wallet::SafeSendOutcome::Private { latency_ms } => format!("private:{latency_ms}"),
+            xcr_wallet::SafeSendOutcome::FreeTransfer { message } => message,
         };
 
         self.spent_today = self.spent_today.saturating_add(challenge.amount);
@@ -829,12 +941,12 @@ impl ScopedAgentPocket {
     }
 }
 
-impl ScopedAgentPocket {
-    /// The agent's own pocket address, if a key is loaded: where its channels are paid from.
-    pub fn pocket_address(&self) -> Option<Address> {
+impl ScopedAgentAccount {
+    /// The agent's own account address, if a key is loaded: where its channels are paid from.
+    pub fn account_address(&self) -> Option<Address> {
         self.agent_seed
             .as_ref()
-            .map(|s| xcr_sdk::pocket_keypair(s.as_bytes()).address())
+            .map(|s| xcr_sdk::account_keypair(s.as_bytes()).address())
     }
 
     /// The fee an agent pays the network to open a channel.
@@ -942,7 +1054,7 @@ impl ScopedAgentPocket {
         let payee = hex_decode_array::<32>(&challenge.payee)
             .map(Address::from_bytes)
             .ok_or("stream challenge payee is not a 64-hex pocket address")?;
-        if xcr_sdk::pocket_keypair(seed.as_bytes()).address() == payee {
+        if xcr_sdk::account_keypair(seed.as_bytes()).address() == payee {
             return Err("refusing to open a channel to the agent's own pocket".to_owned());
         }
         // A channel is kept while it runs, and after that for as long as its refund could
@@ -973,7 +1085,6 @@ impl ScopedAgentPocket {
         self.spent_today = self.spent_today.saturating_add(deposit).saturating_add(fee);
         self.calls_paid_today = self.calls_paid_today.saturating_add(1);
         self.recent_payments.push_back(now);
-        let _ = self.save_state();
         self.stream_channels.push(AgentStreamChannel {
             channel_id,
             payee: challenge.payee.clone(),
@@ -983,6 +1094,7 @@ impl ScopedAgentPocket {
             terms: challenge.terms,
             signed_bits: 0,
         });
+        let _ = self.save_state();
         Ok(StreamOpenRequest {
             challenge_header: challenge.to_www_authenticate_header(),
             payer_pubkey,
@@ -994,6 +1106,12 @@ impl ScopedAgentPocket {
         })
     }
 
+    /// The highest signed voucher for `channel_id`, if any was signed (survives restarts).
+    pub fn latest_stream_voucher(&self, channel_id: &Hash32) -> Option<PayChanVoucher> {
+        self.stream_vouchers
+            .get(channel_id)
+            .and_then(|uri| PayChanVoucher::from_uri(uri))
+    }
     /// The agent's record of a channel it opened.
     pub fn stream_channel(&self, channel_id: &Hash32) -> Option<&AgentStreamChannel> {
         self.stream_channels
@@ -1041,12 +1159,15 @@ impl ScopedAgentPocket {
             ));
         }
         ch.signed_bits = cumulative;
-        Ok(PayChanVoucher::sign_tick(
+        let voucher = PayChanVoucher::sign_tick(
             &self.network.chain_domain(),
             seed.as_bytes(),
             *channel_id,
             Amount::from_bits(cumulative),
-        ))
+        );
+        self.stream_vouchers.insert(*channel_id, voucher.to_uri());
+        let _ = self.save_state();
+        Ok(voucher)
     }
 
     /// Takes back what the expired channel `channel_id` still holds (`ReclaimPayChannel`, signed
@@ -1059,13 +1180,14 @@ impl ScopedAgentPocket {
             .agent_seed
             .as_ref()
             .ok_or_else(|| "no scoped agent key loaded".to_owned())?;
-        let sig65 = sign_paychan_reclaim(&self.network.chain_domain(), seed.as_bytes(), channel_id);
+        let signature_bytes =
+            sign_paychan_reclaim(&self.network.chain_domain(), seed.as_bytes(), channel_id);
         for _ in 0..2 {
             let resp = rpc_call(
                 self.node_addr,
                 &NodeRpcRequest::ReclaimPayChannel {
                     channel_id: *channel_id,
-                    sig65: sig65.clone(),
+                    signature_bytes: signature_bytes.clone(),
                 },
                 Duration::from_secs(8),
             );
@@ -1101,7 +1223,7 @@ impl ScopedAgentPocket {
     /// [`xcr_sdk::PAYCHAN_RECLAIM_GRACE_SECS`] after the channel's expiry, so a channel is
     /// reclaimed only from then on ([`xcr_sdk::paychan_reclaim_opens_at`]); earlier ones are kept
     /// for a later call. For each, the agent signs a reclaim; the node answers what the channel
-    /// paid the seller, and the deposit less that is back in the agent's pocket. It is taken off
+    /// paid the seller, and the deposit less that is back in the agent's account. It is taken off
     /// `spent_today` if the channel was opened today; a deposit from an earlier day is no longer
     /// in today's figure. The opening fee is spent either way.
     ///
@@ -1120,6 +1242,7 @@ impl ScopedAgentPocket {
             }
             match self.reclaim_channel(&ch.channel_id) {
                 Ok(Some(settled)) => {
+                    self.stream_vouchers.remove(&ch.channel_id);
                     let unspent =
                         Amount::from_bits(ch.deposit.bits().saturating_sub(settled.bits()));
                     returned = returned.saturating_add(unspent);
@@ -1133,6 +1256,7 @@ impl ScopedAgentPocket {
             }
         }
         self.stream_channels = kept;
+        let _ = self.save_state();
         returned
     }
 }
@@ -1140,7 +1264,7 @@ impl ScopedAgentPocket {
 /// Handles a **Model Context Protocol (`MCP` JSON-RPC 2.0)** request on `POST /mcp`.
 pub fn handle_mcp_jsonrpc(
     raw_json: &str,
-    agent: &mut ScopedAgentPocket,
+    agent: &mut ScopedAgentAccount,
     gate: &mut Http402Gate,
 ) -> String {
     handle_mcp_jsonrpc_with_streams(raw_json, agent, gate, None)
@@ -1150,8 +1274,17 @@ pub fn handle_mcp_jsonrpc(
 /// of `xcr_issue_stream_challenge`.
 pub fn handle_mcp_jsonrpc_with_streams(
     raw_json: &str,
-    agent: &mut ScopedAgentPocket,
+    agent: &mut ScopedAgentAccount,
     gate: &mut Http402Gate,
+    streams: Option<&StreamHub>,
+) -> String {
+    handle_mcp_jsonrpc_opt_gate(raw_json, agent, Some(gate), streams)
+}
+
+pub(crate) fn handle_mcp_jsonrpc_opt_gate(
+    raw_json: &str,
+    agent: &mut ScopedAgentAccount,
+    gate: Option<&mut Http402Gate>,
     streams: Option<&StreamHub>,
 ) -> String {
     let id_raw = extract_json_id(raw_json).unwrap_or_else(|| "null".to_owned());
@@ -1254,6 +1387,9 @@ pub fn handle_mcp_jsonrpc_with_streams(
                     }
                 }
                 "xcr_issue_402_challenge" => {
+                    let Some(gate) = gate else {
+                        return mcp_tool_err(&id_raw, "wallet is locked");
+                    };
                     let resource = extract_json_str(raw_json, "resource")
                         .unwrap_or_else(|| "/api/paid".into());
                     let amt_str =
@@ -1307,7 +1443,7 @@ pub fn handle_mcp_jsonrpc_with_streams(
                             .units_covered(deposit.bits())
                             .min(ch.terms.max_units),
                         deposit
-                            .saturating_add(ScopedAgentPocket::stream_open_fee())
+                            .saturating_add(ScopedAgentAccount::stream_open_fee())
                             .format_symbolic(),
                     );
                     if tool_name == "xcr_stream_parse_challenge" {
@@ -1422,12 +1558,12 @@ fn mcp_err(id_raw: &str, code: i32, msg: &str) -> String {
     )
 }
 
-/// The owner's view of the agent (`GET /api/agent`): its Pocket, policy, today's spending and
+/// The owner's view of the agent (`GET /api/agent`): its Account, policy, today's spending and
 /// the payments waiting for approval.
-pub fn agent_overview_json(agent: &mut ScopedAgentPocket, now: u64) -> String {
+pub fn agent_overview_json(agent: &mut ScopedAgentAccount, now: u64) -> String {
     let remaining = agent.remaining_today(now);
-    let pocket = agent
-        .pocket_address()
+    let account = agent
+        .account_address()
         .map_or_else(|| String::from("null"), |a| format!("\"{}\"", Hash32(a.0)));
     let allowed: Vec<String> = agent
         .policy
@@ -1453,7 +1589,7 @@ pub fn agent_overview_json(agent: &mut ScopedAgentPocket, now: u64) -> String {
         .collect();
     let p = &agent.policy;
     format!(
-        r#"{{"pocket":{pocket},"paused":{},"max_per_call":"{}","max_per_day":"{}","confirm_above":"{}","max_paid_calls_per_minute":{},"allowed_recipients":[{}],"spent_today":"{}","remaining_today":"{}","calls_paid_today":{},"approvals":[{}]}}"#,
+        r#"{{"pocket":{account},"paused":{},"max_per_call":"{}","max_per_day":"{}","confirm_above":"{}","max_paid_calls_per_minute":{},"allowed_recipients":[{}],"spent_today":"{}","remaining_today":"{}","calls_paid_today":{},"approvals":[{}]}}"#,
         p.paused,
         p.max_per_call.format_symbolic(),
         p.max_per_day.format_symbolic(),
@@ -1574,18 +1710,18 @@ pub(crate) fn parse_kv_attributes(s: &str) -> BTreeMap<String, String> {
         }
         if i < bytes.len() && bytes[i] == b'"' {
             i += 1;
-            let mut val = String::new();
+            let mut raw_val = Vec::new();
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 1;
                 }
-                val.push(bytes[i] as char);
+                raw_val.push(bytes[i]);
                 i += 1;
             }
             if i < bytes.len() && bytes[i] == b'"' {
                 i += 1;
             }
-            out.insert(key, val);
+            out.insert(key, String::from_utf8_lossy(&raw_val).into_owned());
         } else {
             let v_start = i;
             while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
@@ -1677,6 +1813,47 @@ pub(crate) fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     None
 }
 
+fn parse_persisted_stream_channel(line: &str) -> Option<(AgentStreamChannel, Option<String>)> {
+    let mut parts = line.splitn(12, '|');
+    let channel_id = Hash32::from_bytes(hex_decode_array::<32>(parts.next()?)?);
+    let payee = parts.next()?.to_owned();
+    if payee.len() != 64 || !payee.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let deposit = Amount::from_bits(parts.next()?.parse().ok()?);
+    let opened_unix = parts.next()?.parse().ok()?;
+    let expiry_unix = parts.next()?.parse().ok()?;
+    let unit = StreamUnit::parse(parts.next()?)?;
+    let price_pico_per_unit = parts.next()?.parse().ok()?;
+    let voucher_interval_units = parts.next()?.parse().ok()?;
+    let credit_units = parts.next()?.parse().ok()?;
+    let max_units = parts.next()?.parse().ok()?;
+    let signed_bits = parts.next()?.parse().ok()?;
+    let voucher_uri = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((
+        AgentStreamChannel {
+            channel_id,
+            payee,
+            deposit,
+            opened_unix,
+            expiry_unix,
+            terms: StreamTerms {
+                unit,
+                price_pico_per_unit,
+                voucher_interval_units,
+                credit_units,
+                max_units,
+            },
+            signed_bits,
+        },
+        voucher_uri,
+    ))
+}
+
 fn extract_json_id(json: &str) -> Option<String> {
     let needle = "\"id\"";
     let idx = json.find(needle)?;
@@ -1684,14 +1861,40 @@ fn extract_json_id(json: &str) -> Option<String> {
         .trim_start()
         .strip_prefix(':')?
         .trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        return Some(format!("\"{}\"", &stripped[..end]));
+    if rest.starts_with('"') {
+        let parsed = extract_json_str(json, "id")?;
+        return Some(format!("\"{}\"", json_escape(&parsed)));
     }
-    let end = rest.find([',', '}', ' ', '\r', '\n']).unwrap_or(rest.len());
+    let end = rest
+        .find([',', '}', ']', ' ', '\t', '\r', '\n'])
+        .unwrap_or(rest.len());
     let token = &rest[..end];
-    (!token.is_empty()).then(|| token.to_owned())
+    if token == "null" || token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok() {
+        Some(token.to_owned())
+    } else {
+        Some("null".to_owned())
+    }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
+#[allow(dead_code, clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.5.8",
+    note = "renamed to `ScopedAgentAccount` (docs/NAMING_MIGRATION.md)"
+)]
+pub type ScopedAgentPocket = ScopedAgentAccount;
+#[allow(dead_code, clippy::too_many_arguments)]
+impl ScopedAgentAccount {
+    #[deprecated(
+        since = "0.5.8",
+        note = "renamed to `account_address` (docs/NAMING_MIGRATION.md)"
+    )]
+    #[inline]
+    pub fn pocket_address(&self) -> Option<Address> {
+        Self::account_address(self)
+    }
+}
+// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -1754,7 +1957,7 @@ mod tests {
             paused: false,
             ..ScopedAgentPolicy::default()
         };
-        let mut agent = ScopedAgentPocket::new(
+        let mut agent = ScopedAgentAccount::new(
             None,
             policy,
             NetworkProfile::Mainnet,
@@ -1790,7 +1993,7 @@ mod tests {
     #[test]
     fn large_agent_payments_wait_for_the_owner() {
         let mut gate = Http402Gate::with_secret([0x55; 32], "address/private:shop".to_owned(), "x");
-        let mut agent = ScopedAgentPocket::new(
+        let mut agent = ScopedAgentAccount::new(
             Some(ZeroizingSeed::new([0x42; 32])),
             ScopedAgentPolicy::default(),
             NetworkProfile::LocalDevnet,
@@ -1843,7 +2046,7 @@ mod tests {
                 .0,
             )
         };
-        let ask = |agent: &mut ScopedAgentPocket, c: &Http402Challenge| {
+        let ask = |agent: &mut ScopedAgentAccount, c: &Http402Challenge| {
             agent.owner_approval(
                 key(c),
                 "402 payment",
@@ -1872,7 +2075,7 @@ mod tests {
 
     #[test]
     fn agent_payments_are_rate_limited() {
-        let mut agent = ScopedAgentPocket::new(
+        let mut agent = ScopedAgentAccount::new(
             None,
             ScopedAgentPolicy {
                 max_paid_calls_per_minute: 2,
@@ -1894,7 +2097,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("xcr-agent-policy-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let node: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        let mut a = ScopedAgentPocket::new(
+        let mut a = ScopedAgentAccount::new(
             None,
             ScopedAgentPolicy::default(),
             NetworkProfile::LocalDevnet,
@@ -1909,7 +2112,7 @@ mod tests {
         a.set_policy(p.clone()).unwrap();
         a.spent_today = Amount::from_chips(7).unwrap();
         a.save_state().unwrap();
-        let b = ScopedAgentPocket::new(
+        let b = ScopedAgentAccount::new(
             None,
             ScopedAgentPolicy::default(),
             NetworkProfile::LocalDevnet,
@@ -1928,6 +2131,104 @@ mod tests {
         assert!(policy_from_query(&p, "max_per_call=2&max_per_day=1").is_err());
         assert!(policy_from_query(&p, "paused=maybe").is_err());
         assert!(policy_from_query(&p, "allowed_recipients=not-a-recipient").is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn http402_gate_caps_issued_amounts_and_enforces_configured_resource_prices() {
+        let mut gate = Http402Gate::with_secret(
+            [0x66; 32],
+            "address/private:shop".to_owned(),
+            "xcr-mainnet-2027",
+        );
+        let configured = Amount::from_chips(50).unwrap(); // 0.50 XCR
+        gate.set_resource_price("/v1/pro", configured);
+        let now = 1_800_000_000;
+
+        // Issuing > MAX_REDEEMED_CHALLENGES challenges never grows issued_amounts past 8,192.
+        for _ in 0..(MAX_REDEEMED_CHALLENGES + 500) {
+            let _ = gate.issue_challenge("/v1/pro", configured, now);
+        }
+        assert!(gate.issued_count() <= MAX_REDEEMED_CHALLENGES);
+
+        // A challenge minted at a lower amount cannot verify against a higher configured resource price.
+        let underpriced = gate.issue_challenge("/v1/pro", Amount::from_chips(1).unwrap(), now);
+        let cred = Http402Credential {
+            challenge_id: underpriced.challenge_id,
+            tx_id: "bb".repeat(32),
+            paid_bits: Amount::from_chips(1).unwrap().bits(),
+            resource: "/v1/pro".to_owned(),
+            expires_unix: underpriced.expires_unix,
+            mac_hex: underpriced.mac_hex,
+        };
+        assert!(
+            gate.verify_and_redeem(&cred, "/v1/pro", Amount::from_bits(1), 500_000, now + 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn scoped_agent_stream_channels_and_vouchers_persist_across_restarts() {
+        let path = std::env::temp_dir().join(format!(
+            "xcr-agent-stream-persist-{}-{}",
+            std::process::id(),
+            &Hash32(os_random_32()).to_hex()[..8]
+        ));
+        let _ = std::fs::remove_file(&path);
+        let node: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let seed = [0x44; 32];
+        let mut a = ScopedAgentAccount::new(
+            Some(ZeroizingSeed::new(seed)),
+            ScopedAgentPolicy::default(),
+            NetworkProfile::LocalDevnet,
+            node,
+        )
+        .with_state_file(path.clone());
+
+        let now = 1_800_000_000;
+        let challenge = StreamChallenge {
+            challenge_id: "STRM-1".to_owned(),
+            resource: "v1/lines".to_owned(),
+            payee: "aa".repeat(32),
+            network: NetworkProfile::LocalDevnet.chain_id().to_owned(),
+            terms: StreamTerms {
+                unit: StreamUnit::Line,
+                price_pico_per_unit: 2_500_000,
+                voucher_interval_units: 4,
+                credit_units: 6,
+                max_units: 1_000,
+            },
+            min_deposit_bits: 100,
+            min_channel_ttl_secs: 600,
+            max_unpaid_bits: 15,
+            expires_unix: now + 300,
+            mac_hex: "cc".repeat(32),
+        };
+        let open_req = a
+            .open_stream_channel(&challenge, Amount::from_bits(1_000), now)
+            .unwrap();
+        let payee_addr = Address::from_bytes([0xaa; 32]);
+        let cid = open_req.channel_id(&NetworkProfile::LocalDevnet.chain_domain(), &payee_addr);
+        let voucher = a.sign_stream_voucher(&cid, 12, now + 5).unwrap();
+        assert_eq!(voucher.cumulative_amount.bits(), 30);
+
+        // Reload ScopedAgentAccount from disk and verify channel + voucher survived!
+        let mut b = ScopedAgentAccount::new(
+            Some(ZeroizingSeed::new(seed)),
+            ScopedAgentPolicy::default(),
+            NetworkProfile::LocalDevnet,
+            node,
+        )
+        .with_state_file(path.clone());
+        let restored = b.stream_channel(&cid).expect("stream channel persisted");
+        assert_eq!(restored.deposit.bits(), 1_000);
+        assert_eq!(restored.signed_bits, 30);
+        assert_eq!(b.latest_stream_voucher(&cid), Some(voucher));
+        // Monotonicity holds across restart: signing <= 12 units is refused, > 12 succeeds.
+        assert!(b.sign_stream_voucher(&cid, 12, now + 6).is_err());
+        let v2 = b.sign_stream_voucher(&cid, 20, now + 6).unwrap();
+        assert_eq!(v2.cumulative_amount.bits(), 50);
+
         let _ = std::fs::remove_file(&path);
     }
 }

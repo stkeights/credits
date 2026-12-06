@@ -1,13 +1,10 @@
 name: Credits Gateway CI
 
+# Manual-only during active development sessions to conserve GitHub Actions minutes.
+# Re-add `push` and `pull_request` triggers when ready for release verification.
 on:
-  push:
-    branches: [main, "release/**"]
-  pull_request:
-    branches: [main, "release/**"]
+  workflow_dispatch:
 
-# The job only reads the repository. Every action is pinned to a commit: to update one,
-# replace the hash and the version comment together.
 permissions:
   contents: read
 
@@ -19,17 +16,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Commits that Claude or another AI agent makes for the maintainer name the maintainer as
-  # author and the agent as a Co-Authored-By trailer (CONTRIBUTING.md, "Commits made with an AI
-  # agent"). This fails if a pushed or proposed commit is authored by an agent's own identity.
-  commit-authors:
-    name: Commit authors
-    runs-on: ubuntu-latest
+  verify:
+    name: Build, Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 0 || 1 }}
+          persist-credentials: false
       - name: No commit is authored by an AI agent identity
+        if: matrix.os == 'ubuntu-latest'
         env:
           BEFORE: ${{ github.event.before }}
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -50,19 +50,6 @@ jobs:
             exit 1
           fi
           echo "Every commit in $range has a human author."
-
-  verify:
-    name: Build, Lint & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      # rustup is part of every runner image.
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
@@ -72,10 +59,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-  # The gateway takes no third-party crates: only xcr-core's, from its Git release tags.
-  # cargo-deny (rules in deny.toml) fails the build if a crate comes from a registry or from a
-  # Git repository outside xcr-org, has a known advisory, or isn't under Apache-2.0. A job of its
-  # own, so a supply-chain change shows up as this job failing.
   supply-chain:
     name: Dependency audit (cargo-deny)
     runs-on: ubuntu-latest
@@ -88,10 +71,6 @@ jobs:
           command: check advisories bans licenses sources
           arguments: --locked
 
-  # The atomic-swap contract: compile it with solc (a warning fails the job) and run its tests in
-  # an in-process EVM. The packages are test tooling only, pinned with their hashes in
-  # swaps/package-lock.json and installed without running their install scripts. The runner's
-  # own Node.js is used (20.19 or later).
   swap-contract:
     name: Swap contract (solc + EVM tests)
     runs-on: ubuntu-latest

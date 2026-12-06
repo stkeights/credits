@@ -55,17 +55,20 @@ fn refusal(status: &'static str, why: &str) -> (&'static str, String) {
 
 impl LiveWalletGateway {
     /// The hub of this gateway's stream sessions: made the first time it is needed, once the
-    /// wallet is unlocked (the payee is the wallet's pocket). `None` if no stream is configured
+    /// wallet is unlocked (the payee is the wallet's account). `None` if no stream is configured
     /// and no earlier run left channels or vouchers to see to.
     pub(super) fn stream_hub(&mut self) -> Option<Arc<StreamHub>> {
-        if self.stream_hub.is_none() && self.unlocked_seed.is_some() {
+        if self.stream_hub.is_none()
+            && self.unlocked_seed.is_some()
+            && let Some(account_addr) = self.account_addr
+        {
             let store = self.sidecar_path("stream-vouchers");
             if self.stream_resources.is_empty() && !store.is_dir() {
                 return None;
             }
             let hub = StreamHub::new(
                 self.stream_resources.clone(),
-                self.pocket_addr,
+                account_addr,
                 self.network.chain_domain(),
                 self.node_addr,
                 Some(store),

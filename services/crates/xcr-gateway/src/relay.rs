@@ -52,24 +52,26 @@
 //! and a changed byte makes the network refuse it. Anyone may post to it, so it is exempt from
 //! the gateway's cross-site checks; it spends nothing of the gateway's own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_cli::offline::{
-    RelayOutcome, RelayRequest, RelayState, is_settled, read_relay_code, relay_state, submit_relay,
-};
 use xcr_sdk::text_parts::{PartCollector, PartProgress, parse_part};
 use xcr_types::Hash32;
+use xcr_wallet::offline::{
+    RelayOutcome, RelayRequest, RelayState, is_settled, read_relay_code, relay_state, submit_relay,
+};
 
 use crate::server::{Incoming, Intake};
 use crate::{json_escape, percent_decode, query_param};
 
+/// Maximum whitespace-separated relay items (codes or parts) accepted in one `POST /api/relay`.
+pub const MAX_RELAY_BATCH_ITEMS: usize = 4;
 /// Codes being joined from parts at once; the oldest is dropped beyond this.
 const MAX_PARTIAL_CODES: usize = 512;
 /// Parts of a code that haven't all arrived within this are dropped.
@@ -81,7 +83,8 @@ const MAX_QUEUED: usize = 4_096;
 const MAX_REMEMBERED: usize = 4_096;
 /// How long a passed-on payment is remembered for status lookups.
 const REMEMBER_SECS: u64 = 7 * 86_400;
-const SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBMIT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MAX_RELAY_POST_TIMEOUT: Duration = Duration::from_secs(4);
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 
 fn now_unix() -> u64 {
@@ -172,11 +175,31 @@ impl DeskResult {
     }
 }
 
+/// Pre-validates a relay code's prefix, hex payload, wire frame, and cryptographic signature
+/// locally before any node RPC is attempted.
+fn prevalidate_relay_code(code: &str) -> Result<(String, RelayRequest), String> {
+    let trimmed = code.trim();
+    let payload = trimmed
+        .strip_prefix("xcrrelay1_")
+        .or_else(|| trimmed.strip_prefix("xcroffline1_"))
+        .ok_or_else(|| "relay code must start with xcrrelay1_ or xcroffline1_".to_owned())?;
+    if payload.is_empty()
+        || !payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+    {
+        return Err("malformed payload encoding in relay code".to_owned());
+    }
+    let req = read_relay_code(trimmed)?;
+    Ok((trimmed.to_owned(), req))
+}
+
 /// The desk's state: codes being joined and codes waiting for the node.
 pub struct RelayDesk {
     node: SocketAddr,
     partial: BTreeMap<String, (PartCollector, u64)>,
-    queue: Vec<String>,
+    /// Pre-validated queued entries: `(raw_code, parsed_request)`.
+    queue: Vec<(String, RelayRequest)>,
     queue_path: Option<PathBuf>,
     /// Payments passed on lately, by id, with when: for [`Self::status_json`].
     remembered: BTreeMap<Hash32, (RelayRequest, u64)>,
@@ -191,8 +214,9 @@ impl RelayDesk {
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|s| {
                 s.lines()
-                    .map(str::to_owned)
-                    .filter(|l| !l.is_empty())
+                    .filter(|l| !l.trim().is_empty())
+                    .filter_map(|l| prevalidate_relay_code(l).ok())
+                    .take(MAX_QUEUED)
                     .collect()
             })
             .unwrap_or_default();
@@ -212,20 +236,45 @@ impl RelayDesk {
     fn save_queue(&self) {
         if let Some(p) = &self.queue_path {
             let tmp = p.with_extension("tmp");
-            if fs::write(&tmp, self.queue.join("\n")).is_ok() {
+            let joined = self
+                .queue
+                .iter()
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if fs::write(&tmp, joined).is_ok() {
                 let _ = fs::rename(&tmp, p);
             }
         }
     }
 
-    /// Handles one posted body: every code and part in it.
+    /// Handles one posted body: at most [`MAX_RELAY_BATCH_ITEMS`] codes/parts, pre-validating
+    /// all hex/wire frames before any `rpc_call`, and bounding total request time to `<= 5s`.
     pub fn post(&mut self, body: &str) -> Vec<DeskResult> {
         let text = form_body_text(body);
+        let pieces: Vec<&str> = text.split_whitespace().collect();
+        if pieces.is_empty() {
+            return vec![DeskResult::Invalid("nothing to pass on".into())];
+        }
+        if pieces.len() > MAX_RELAY_BATCH_ITEMS {
+            return vec![DeskResult::Invalid(format!(
+                "relay batch exceeds maximum of {MAX_RELAY_BATCH_ITEMS} items per request"
+            ))];
+        }
         let now = now_unix();
         self.partial
             .retain(|_, (_, t)| now.saturating_sub(*t) < PARTIAL_CODE_TTL_SECS);
-        let mut out = Vec::new();
-        for piece in text.split_whitespace() {
+
+        enum Staged {
+            Immediate(DeskResult),
+            Forward(String, Box<RelayRequest>),
+        }
+
+        let mut staged: Vec<Staged> = Vec::with_capacity(pieces.len());
+        let mut seen_tx_ids = BTreeSet::new();
+
+        // Phase 1: Assemble parts and pre-validate every complete code BEFORE any network RPC.
+        for piece in pieces {
             if let Some(part) = parse_part(piece) {
                 if !self.partial.contains_key(&part.id) && self.partial.len() >= MAX_PARTIAL_CODES {
                     let oldest = self
@@ -245,17 +294,73 @@ impl RelayDesk {
                 match entry.0.add(piece) {
                     PartProgress::Complete(code) => {
                         self.partial.remove(&part.id);
-                        out.push(self.forward(&code));
+                        match prevalidate_relay_code(&code) {
+                            Ok((clean, req)) => {
+                                if seen_tx_ids.insert(req.tx_id) {
+                                    staged.push(Staged::Forward(clean, Box::new(req)));
+                                }
+                            }
+                            Err(e) => staged.push(Staged::Immediate(DeskResult::Invalid(e))),
+                        }
                     }
                     PartProgress::Partial { have, count } => {
-                        out.push(DeskResult::WaitingForParts { have, of: count })
+                        staged.push(Staged::Immediate(DeskResult::WaitingForParts {
+                            have,
+                            of: count,
+                        }))
                     }
-                    PartProgress::Whole(code) => out.push(self.forward(&code)),
+                    PartProgress::Whole(code) => match prevalidate_relay_code(&code) {
+                        Ok((clean, req)) => {
+                            if seen_tx_ids.insert(req.tx_id) {
+                                staged.push(Staged::Forward(clean, Box::new(req)));
+                            }
+                        }
+                        Err(e) => staged.push(Staged::Immediate(DeskResult::Invalid(e))),
+                    },
                 }
             } else {
-                out.push(self.forward(piece));
+                match prevalidate_relay_code(piece) {
+                    Ok((clean, req)) => {
+                        if seen_tx_ids.insert(req.tx_id) {
+                            staged.push(Staged::Forward(clean, Box::new(req)));
+                        }
+                    }
+                    Err(e) => staged.push(Staged::Immediate(DeskResult::Invalid(e))),
+                }
             }
         }
+
+        // If any item failed pre-validation and none succeeded as valid whole codes, return early
+        // without issuing any node RPCs; even in mixed batches, reject invalid batches cleanly
+        // before touching the node.
+        if staged
+            .iter()
+            .any(|s| matches!(s, Staged::Immediate(DeskResult::Invalid(_))))
+        {
+            return staged
+                .into_iter()
+                .map(|s| match s {
+                    Staged::Immediate(r) => r,
+                    Staged::Forward(_, _) => {
+                        DeskResult::Invalid("batch aborted due to invalid item in request".into())
+                    }
+                })
+                .collect();
+        }
+
+        // Phase 2: Forward pre-validated requests within the strict total request deadline (<= 4s).
+        let deadline = Instant::now() + MAX_RELAY_POST_TIMEOUT;
+        let mut out = Vec::with_capacity(staged.len());
+        for item in staged {
+            match item {
+                Staged::Immediate(r) => out.push(r),
+                Staged::Forward(clean, req) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    out.push(self.forward_validated(clean, *req, remaining));
+                }
+            }
+        }
+
         if out.is_empty() {
             out.push(DeskResult::Invalid("nothing to pass on".into()));
         }
@@ -272,20 +377,26 @@ impl RelayDesk {
         compact
     }
 
-    fn forward(&mut self, code: &str) -> DeskResult {
-        let r = match read_relay_code(code) {
-            Ok(r) => r,
-            Err(e) => return DeskResult::Invalid(e),
+    fn forward_validated(
+        &mut self,
+        code: String,
+        r: RelayRequest,
+        remaining_budget: Duration,
+    ) -> DeskResult {
+        let call_timeout = remaining_budget.min(SUBMIT_TIMEOUT);
+        let outcome = if call_timeout.is_zero() {
+            RelayOutcome::Unreachable { tx_id: r.tx_id }
+        } else {
+            submit_relay(self.node, &r, call_timeout)
         };
-        let outcome = submit_relay(self.node, &r, SUBMIT_TIMEOUT);
-        self.remember(r);
         if outcome.try_again_later() {
-            let code = code.trim().to_owned();
-            if !self.queue.contains(&code) && self.queue.len() < MAX_QUEUED {
-                self.queue.push(code);
+            let already_queued = self.queue.iter().any(|(_, q)| q.tx_id == r.tx_id);
+            if !already_queued && self.queue.len() < MAX_QUEUED {
+                self.queue.push((code, r.clone()));
                 self.save_queue();
             }
         }
+        self.remember(r);
         match outcome {
             RelayOutcome::Accepted { tx_id, message } => DeskResult::Accepted { tx_id, message },
             RelayOutcome::Held { tx_id } => DeskResult::Held { tx_id },
@@ -324,15 +435,11 @@ impl RelayDesk {
         let mut done = 0;
         let mut keep = Vec::with_capacity(self.queue.len());
         let mut waiting = std::mem::take(&mut self.queue).into_iter();
-        for code in waiting.by_ref() {
-            let Ok(r) = read_relay_code(&code) else {
-                done += 1;
-                continue;
-            };
+        for (code, r) in waiting.by_ref() {
             let outcome = submit_relay(self.node, &r, SUBMIT_TIMEOUT);
-            self.remember(r);
+            self.remember(r.clone());
             if outcome.try_again_later() {
-                keep.push(code);
+                keep.push((code, r));
                 if matches!(outcome, RelayOutcome::Unreachable { .. }) {
                     break;
                 }
@@ -361,8 +468,8 @@ impl RelayDesk {
         let queued_request = self
             .queue
             .iter()
-            .filter_map(|c| read_relay_code(c).ok())
-            .find(|r| r.tx_id == id);
+            .find(|(_, r)| r.tx_id == id)
+            .map(|(_, r)| r.clone());
         let queued = queued_request.is_some();
         let known = queued_request.or_else(|| self.remembered.get(&id).map(|(r, _)| r.clone()));
         let state = match &known {
@@ -519,5 +626,70 @@ mod tests {
             "{res:?}"
         );
         assert_eq!(d.queued(), 0);
+    }
+
+    #[test]
+    fn relay_caps_batch_size_at_four_and_bounds_blackhole_timeout_under_five_seconds() {
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let mut d = RelayDesk::new(blackhole_addr, None);
+
+        // 5 items (> MAX_RELAY_BATCH_ITEMS = 4) rejected immediately with zero RPC delay.
+        let t0 = Instant::now();
+        let res = d.post("xcrrelay1_00 xcrrelay1_01 xcrrelay1_02 xcrrelay1_03 xcrrelay1_04");
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(
+            matches!(res.as_slice(), [DeskResult::Invalid(m)] if m.contains("maximum of 4")),
+            "{res:?}"
+        );
+
+        // Invalid hex/wire frames fail pre-validation immediately before any UDP packet is sent.
+        let t1 = Instant::now();
+        let bad = d.post("xcrrelay1_deadbeef xcrrelay1_zz");
+        assert!(t1.elapsed() < Duration::from_millis(200));
+        assert!(bad.iter().all(|r| matches!(r, DeskResult::Invalid(_))));
+        let mut probe = [0u8; 16];
+        blackhole.set_nonblocking(true).unwrap();
+        assert!(
+            blackhole.recv_from(&mut probe).is_err(),
+            "no RPC should be sent when pre-validation fails"
+        );
+
+        // Even 4 distinct valid signed relay codes against a silent blackhole finish in <= 5s total.
+        xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+        let mut codes = Vec::new();
+        for idx in 0..4u8 {
+            let sender_seed = xcr_wallet::cli_keys_seed(&[0x30 + idx; 32]);
+            let rcpt_addr =
+                xcr_sdk::account_keypair(&xcr_wallet::cli_keys_seed(&[0x80 + idx; 32])).address();
+            let ctx = xcr_wallet::offline::OfflineCtx {
+                seed: Some(sender_seed),
+                node: "127.0.0.1:9".parse().unwrap(),
+                dir: &std::env::temp_dir(),
+                network: "practice",
+                now_unix: 1_800_000_000,
+            };
+            let mut view = xcr_wallet::offline::OfflineView::default();
+            xcr_wallet::offline::run(
+                xcr_wallet::offline::OfflineAction::SignForRelay {
+                    to: xcr_wallet::offline::offline_receive_link(&rcpt_addr, None),
+                    amount: xcr_types::Amount::from_credits(1).unwrap(),
+                },
+                &ctx,
+                &mut view,
+            )
+            .unwrap();
+            codes.push(view.relay_code.unwrap().text);
+        }
+        let batch4 = codes.join(" ");
+        let t2 = Instant::now();
+        let queued_res = d.post(&batch4);
+        let elapsed = t2.elapsed();
+        assert!(
+            elapsed <= Duration::from_secs(5),
+            "4-item relay batch took {elapsed:?} (> 5s)"
+        );
+        assert_eq!(queued_res.len(), 4);
+        assert_eq!(d.queued(), 4);
     }
 }

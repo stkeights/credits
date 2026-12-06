@@ -51,13 +51,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::GatewayListeners;
 use xcr_gateway::http_exchange;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{json_escape, json_string_field};
+use xcr_wallet::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 
 const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_BROWSER_DAEMON_DATADIR";
@@ -131,7 +131,7 @@ fn start_gateway(wallet: &Path, node: SocketAddr, public: bool) -> SocketAddr {
 
 fn balance_bits(wallet: &Path, node: SocketAddr) -> u64 {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance.bits(),
+        NodeRpcResponse::AccountInfo { balance, .. } => balance.bits(),
         other => panic!("{other:?}"),
     }
 }
@@ -299,7 +299,7 @@ fn start_site(shop: SocketAddr, wallet: SocketAddr) -> SocketAddr {
 
 #[test]
 fn the_micropass_works_in_a_real_browser() {
-    xcr_cli::set_cli_network(DEVNET);
+    xcr_wallet::set_cli_network(DEVNET);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;

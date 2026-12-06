@@ -452,11 +452,11 @@ fn main() {
     if wallet_mode || live_node_addr.is_some() || wallet_path.is_some() {
         let w_path = wallet_path.unwrap_or_else(|| PathBuf::from("./credit.wallet"));
         // Without --node, the wallet's own list of nodes, saved beside it: the built-in seeds
-        // only introduce it to others (`xcr_net::PeerBook`).
-        xcr_cli::set_cli_network(network);
+        // only introduce it to others (`xcr_net_link::PeerBook`).
+        xcr_wallet::set_cli_network(network);
         let target_node = live_node_addr.unwrap_or_else(|| match network {
             xcr_consensus::NetworkProfile::LocalDevnet => "127.0.0.1:9500".parse().unwrap(),
-            _ => xcr_cli::cli_wallet_node(&w_path),
+            _ => xcr_wallet::cli_wallet_node(&w_path),
         });
         println!("==========================================================================");
         println!("  Credits (∀ / XCR) — Live Network Wallet & Merchant POS Terminal");
@@ -499,6 +499,7 @@ fn main() {
                 webhook_url,
                 webhook_secret,
                 stream_resources,
+                http402_prices: Vec::new(),
                 operator_token: login.map(|(token, _)| token),
             },
         ) {
@@ -541,7 +542,7 @@ fn serve_relay_or_explorer(
     open_browser: bool,
 ) {
     if relay_mode {
-        xcr_cli::set_cli_network(public_network);
+        xcr_wallet::set_cli_network(public_network);
         let target_node = live_node_addr.unwrap_or_else(|| {
             public_network
                 .seed_nodes()

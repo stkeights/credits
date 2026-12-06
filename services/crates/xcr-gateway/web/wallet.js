@@ -34,6 +34,7 @@
 
     const CSRF = "__XCR_CSRF_TOKEN__";
     let posWatchTimer = null;
+    let walletEncryptedAndUnlocked = false;
 
     function apiPost(url, jsonBody) {
       const headers = { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF };
@@ -43,6 +44,14 @@
         init.body = JSON.stringify(jsonBody);
       }
       return fetch(url, init).then(x => x.json());
+    }
+
+    function rpcPost(payload) {
+      return fetch('/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF },
+        body: JSON.stringify(payload)
+      }).then(x => x.json());
     }
 
     function showToast(msg) {
@@ -59,9 +68,11 @@
       document.getElementById('burnPill').textContent = `Burned: ${r.total_burned}`;
       const lp = document.getElementById('lockPill');
       if (r.locked) {
+        walletEncryptedAndUnlocked = false;
         lp.textContent = '🔒 Locked (encrypted)';
         lp.style.color = 'var(--gold)';
       } else {
+        walletEncryptedAndUnlocked = !!r.encrypted_on_disk;
         lp.textContent = r.encrypted_on_disk ? '🔓 Encrypted & Unlocked' : '🔓 Unlocked';
         lp.style.color = 'var(--green)';
       }
@@ -164,11 +175,13 @@
 
     async function encryptOrUnlock() {
       const pw = document.getElementById('walletPass').value;
-      const r = await fetch('/api/wallet/unlock', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-XCR-CSRF': CSRF_TOKEN },
-        body: JSON.stringify({ password: pw })
-      }).then(x => x.json());
+      const body = { password: pw };
+      if (walletEncryptedAndUnlocked) {
+        const cur = prompt('Enter your current wallet passphrase to rotate the passphrase:');
+        if (!cur) return;
+        body.current_password = cur;
+      }
+      const r = await apiPost('/api/wallet/unlock', body);
       document.getElementById('walletPass').value = '';
       document.getElementById('lightOut').textContent = r.message || (r.ok ? '✓ Keystore ready' : r.error);
       await refresh();
@@ -422,14 +435,19 @@
     }
     let activeChanId = '';
     async function lockHtlcSwap() {
+      const toEl = document.getElementById('htlcTo');
+      const rawTo = (toEl && toEl.value.trim()) || document.getElementById('payTo').value.trim();
+      const to = encodeURIComponent(rawTo);
       const a = encodeURIComponent(document.getElementById('htlcAmt').value);
       const s = encodeURIComponent(document.getElementById('htlcAsset').value);
-      const r = await apiPost(`/api/htlc/lock?amount=${a}&asset=${s}&counter=0.001`);
+      const r = await apiPost(`/api/htlc/lock?to=${to}&amount=${a}&asset=${s}&counter=0.001`);
       document.getElementById('chanBox').value = r.ok ? `HTLC=${r.escrow_id}\nPREIMAGE=${r.preimage}\nYour XCR is locked until ${new Date(r.expiry_unix * 1000).toLocaleString()}.\nThe other side's lock must run out by ${new Date(r.counter_lock_must_expire_by_unix * 1000).toLocaleString()} (${Math.round(r.counter_lock_secs / 60)} minutes from when they lock). Do not claim from a lock that runs out later than that.\nBefore you claim (which reveals the secret), wait until their lock is final: on Ethereum, in a finalized block; on a rollup, in a block the rollup reports as finalized. Then claim at once, well before their lock runs out.` : r.error;
       await refresh();
     }
     async function openChan() {
-      const r = await apiPost('/api/paychan/open?amount=5.00');
+      const toEl = document.getElementById('htlcTo');
+      const rawTo = (toEl && toEl.value.trim()) || document.getElementById('payTo').value.trim();
+      const r = await apiPost(`/api/paychan/open?to=${encodeURIComponent(rawTo)}&amount=5.00`);
       if (r.ok) { activeChanId = r.channel_id; document.getElementById('chanBox').value = r.channel_id; }
       await refresh();
     }
@@ -473,60 +491,32 @@
       await refresh();
     }
     async function runSupplyCheck() {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'xcr_supplyCheck' })
-      }).then(x => x.json());
+      const res = await rpcPost({ jsonrpc: '2.0', id: 1, method: 'xcr_supplyCheck' });
       document.getElementById('rpcAuditBox').value = JSON.stringify(res.result || res.error);
     }
     async function testJsonRpc() {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'xcr_chainInfo' })
-      }).then(x => x.json());
+      const res = await rpcPost({ jsonrpc: '2.0', id: 2, method: 'xcr_chainInfo' });
       document.getElementById('rpcAuditBox').value = JSON.stringify(res.result || res.error);
     }
     async function lookupOnchainHandle() {
       const n = document.getElementById('xcrHandleLookup').value.trim();
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'xcr_resolveName', params: { name: n } })
-      }).then(x => x.json());
+      const res = await rpcPost({ jsonrpc: '2.0', id: 3, method: 'xcr_resolveName', params: { name: n } });
       document.getElementById('orderHandleBox').value = JSON.stringify(res.result || res.error);
     }
     async function loadOrderBook() {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'xcr_getOrderbook' })
-      }).then(x => x.json());
+      const res = await rpcPost({ jsonrpc: '2.0', id: 4, method: 'xcr_getOrderbook' });
       document.getElementById('orderHandleBox').value = JSON.stringify(res.result || res.error);
     }
     async function loadPolls() {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'xcr_getPolls' })
-      }).then(x => x.json());
+      const res = await rpcPost({ jsonrpc: '2.0', id: 5, method: 'xcr_getPolls' });
       document.getElementById('govArtBox').value = JSON.stringify(res.result || res.error);
     }
     async function loadDeeds() {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'xcr_getDeeds' })
-      }).then(x => x.json());
+      const res = await rpcPost({ jsonrpc: '2.0', id: 6, method: 'xcr_getDeeds' });
       document.getElementById('govArtBox').value = JSON.stringify(res.result || res.error);
     }
     async function loadPoolsAndPrices() {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'xcr_getLiquidityPools' })
-      }).then(x => x.json());
+      const res = await rpcPost({ jsonrpc: '2.0', id: 8, method: 'xcr_getLiquidityPools' });
       document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
     async function previewPayButton() {

@@ -37,7 +37,7 @@
 use std::time::Duration;
 
 use xcr_crypto::{Scalar, domain_hash, seal_stealth_memo};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{BearerVoucher, EncryptedActivityLog};
 use xcr_types::{Amount, Transaction, TransactionKind};
 use xcr_zk::BulletproofRange64;
@@ -55,14 +55,15 @@ impl LiveWalletGateway {
             return r#"{"accepted":false,"error":"invalid XCR amount"}"#.to_owned();
         }
         let fee = Amount::from_bits(500);
-        let mut kp = xcr_sdk::pocket_keypair(master_seed);
+        let mut kp = xcr_sdk::account_keypair(master_seed);
+        let account_addr = self.account_addr.unwrap_or_else(|| kp.address());
 
-        let Ok(NodeRpcResponse::PocketInfo {
+        let Ok(NodeRpcResponse::AccountInfo {
             found: true, nonce, ..
         }) = rpc_call(
             self.node_addr,
-            &NodeRpcRequest::GetPocket {
-                address: self.pocket_addr,
+            &NodeRpcRequest::GetAccount {
+                address: account_addr,
             },
             LIVE_RPC_TIMEOUT,
         )
@@ -85,8 +86,8 @@ impl LiveWalletGateway {
                 Some(memo.trim().to_owned())
             },
         );
-        let (stealth_out, _kdf, _, _) = voucher.derive_claim_material();
-        // Not from `kdf`: the claim publishes it (XCR-07).
+        let (stealth_out, _stealth_tweak, _, _) = voucher.derive_claim_material();
+        // Not from `stealth_tweak`: the claim publishes it (XCR-07).
         let memo_key = voucher.claim_memo_key();
 
         let gamma = Scalar::hash_from_parts(
@@ -100,7 +101,7 @@ impl LiveWalletGateway {
         };
         let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
         let kind = TransactionKind::FastTransfer {
-            from: self.pocket_addr,
+            from: account_addr,
             to_stealth: stealth_out.one_time_address,
             stealth_view_tag: stealth_out.view_tag,
             amount,
@@ -177,18 +178,19 @@ impl LiveWalletGateway {
         let Some(voucher) = BearerVoucher::parse(uri) else {
             return r#"{"accepted":false,"error":"invalid xcr://claim# voucher URI"}"#.to_owned();
         };
-        let pocket_kp = xcr_sdk::pocket_keypair(master_seed);
-        let (one_time_address, spend_pub, kdf, claim_signature) =
-            voucher.sign_claim_for(&seed_guard.chain_domain(), &self.pocket_addr);
+        let account_kp = xcr_sdk::account_keypair(master_seed);
+        let account_addr = self.account_addr.unwrap_or_else(|| account_kp.address());
+        let (one_time_address, spend_pub, stealth_tweak, claim_signature) =
+            voucher.sign_claim_for(&seed_guard.chain_domain(), &account_addr);
 
         match rpc_call(
             self.node_addr,
             &NodeRpcRequest::ClaimStealthUtxo {
                 one_time_address,
-                claimant_pocket: self.pocket_addr,
-                claimant_pubkey: pocket_kp.public_key(),
+                claimant_account: account_addr,
+                claimant_pubkey: account_kp.public_key(),
                 spend_pub,
-                kdf,
+                stealth_tweak,
                 claim_signature,
             },
             LIVE_RPC_TIMEOUT,

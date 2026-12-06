@@ -35,8 +35,8 @@
 //! **Metered streaming payments**: an `HTTP 402` resource paid for while it streams.
 //!
 //! [`crate::agent_pay::Http402Gate`] charges for a whole HTTP call. Here the buyer (typically an
-//! AI agent with a [`crate::agent_pay::ScopedAgentPocket`]) opens one payment channel to this
-//! gateway's pocket and then, while the response streams, sends cumulative channel vouchers
+//! AI agent with a [`crate::agent_pay::ScopedAgentAccount`]) opens one payment channel to this
+//! gateway's account and then, while the response streams, sends cumulative channel vouchers
 //! (`xcrchan1_…`, [`PayChanVoucher`]). The gateway keeps streaming only while the highest valid
 //! voucher, plus a small credit, covers what it has delivered. When the session ends it settles
 //! that one highest voucher on chain with the ordinary channel close (`ClosePayChannel`).
@@ -44,7 +44,7 @@
 //! # The flow
 //!
 //! 1. `GET /api/402/stream/challenge?resource=NAME` answers `402` with
-//!    `WWW-Authenticate: XCR-402-Stream …` ([`StreamChallenge`]): the payee pocket, the unit
+//!    `WWW-Authenticate: XCR-402-Stream …` ([`StreamChallenge`]): the payee account, the unit
 //!    (`byte`, `line` or `sse-event`), the price per unit, how often vouchers are due and how many
 //!    units the gateway delivers on credit.
 //! 2. `POST /api/402/stream/open` with a [`StreamOpenRequest`]: the challenge and a signed channel
@@ -93,7 +93,7 @@
 //! as soon as it can, retrying while the node does not take it, and remembers every channel it
 //! opened a session on (also across restarts) until the payer's reclaim opens
 //! ([`StreamHub::housekeeping`]). The payer's side is
-//! [`crate::agent_pay::ScopedAgentPocket::reclaim_stream_deposits`].
+//! [`crate::agent_pay::ScopedAgentAccount::reclaim_stream_deposits`].
 //!
 //! What each settled voucher paid is queued for the seller's history
 //! ([`StreamHub::drain_income`]).
@@ -128,7 +128,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xcr_crypto::{
     PublicKey, Signature, SignatureScheme, ct_eq_slice, domain_hash, os_random_16, os_random_32,
 };
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
     PICO_PER_BIT, PayChanVoucher, hex_decode, hex_encode, paychan_open_signing_digest,
     paychan_reclaim_opens_at,
@@ -455,7 +455,7 @@ impl UnitFramer {
 pub struct StreamChallenge {
     pub challenge_id: String,
     pub resource: String,
-    /// The gateway's pocket address (64 hex digits): the channel's payee.
+    /// The gateway's account address (64 hex digits): the channel's payee.
     pub payee: String,
     pub network: String,
     pub terms: StreamTerms,
@@ -620,7 +620,7 @@ impl StreamOpenRequest {
         })
     }
 
-    /// The payer's pocket address.
+    /// The payer's account address.
     pub fn payer(&self) -> Address {
         self.payer_pubkey.to_address()
     }
@@ -837,7 +837,7 @@ pub struct StreamHub {
 }
 
 impl StreamHub {
-    /// A hub paying `payee` (this gateway's pocket) on the network `chain` through the node at
+    /// A hub paying `payee` (this gateway's account) on the network `chain` through the node at
     /// `node_addr`. Vouchers left in `store_dir` by an earlier run are loaded and settled.
     pub fn new(
         resources: Vec<StreamResource>,
@@ -976,7 +976,7 @@ impl StreamHub {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The gateway's pocket address as the challenge states it.
+    /// The gateway's account address as the challenge states it.
     pub fn payee_hex(&self) -> String {
         Hash32(self.payee.0).to_hex()
     }
@@ -1094,7 +1094,7 @@ impl StreamHub {
                 fee: req.fee,
                 expiry_unix: req.expiry_unix,
                 salt: req.salt,
-                sig65: req.sig.clone(),
+                signature_bytes: req.sig.clone(),
             },
             RPC_TIMEOUT,
         );
@@ -1498,7 +1498,7 @@ impl StreamHub {
             &NodeRpcRequest::ClosePayChannel {
                 channel_id: v.channel_id,
                 cumulative_amount: v.cumulative_amount,
-                voucher_sig65: v.signature_65.clone(),
+                voucher_signature_bytes: v.signature_bytes.clone(),
             },
             RPC_TIMEOUT,
         );
@@ -2300,7 +2300,7 @@ mod tests {
         let channel_id = Hash32::from_bytes([0x51; 32]);
         let channel = ChannelState {
             channel_id,
-            payer_pubkey: xcr_sdk::pocket_keypair(&PAYER_SEED).public_key(),
+            payer_pubkey: xcr_sdk::account_keypair(&PAYER_SEED).public_key(),
             base_bits: 40,
             capacity_bits: 100,
             expiry_unix: NOW + 100,

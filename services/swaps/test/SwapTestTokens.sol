@@ -60,6 +60,10 @@ contract TestToken {
     mapping(address => mapping(address => uint256)) public allowance;
     uint8 public immutable mode;
     mapping(address => address) public hookOf;
+    mapping(address => bool) public blockedRevert;
+    mapping(address => bool) public blockedFalse;
+
+    error AccountBlacklisted();
 
     constructor(uint8 mode_) {
         mode = mode_;
@@ -78,6 +82,14 @@ contract TestToken {
         hookOf[msg.sender] = hook;
     }
 
+    function setBlockedRevert(address who, bool isBlocked) external {
+        blockedRevert[who] = isBlocked;
+    }
+
+    function setBlockedFalse(address who, bool isBlocked) external {
+        blockedFalse[who] = isBlocked;
+    }
+
     function transfer(address to, uint256 value) external {
         _move(msg.sender, to, value);
     }
@@ -88,7 +100,8 @@ contract TestToken {
     }
 
     function _move(address from, address to, uint256 value) private {
-        if (mode == 2) {
+        if (blockedRevert[from] || blockedRevert[to]) revert AccountBlacklisted();
+        if (mode == 2 || blockedFalse[from] || blockedFalse[to]) {
             assembly {
                 mstore(0, 0)
                 return(0, 32)
@@ -188,5 +201,34 @@ contract Hook {
         try swap.refund(target) {
             succeeded += 1;
         } catch {}
+    }
+}
+
+/// @notice An ETH recipient whose `receive()` either reverts or burns all forwarded gas, and can
+///         later pull its fallback balance via `withdrawClaimable(address,address)`.
+contract RejectEth {
+    bool public burnAllGas;
+
+    constructor(bool burnAllGas_) {
+        burnAllGas = burnAllGas_;
+    }
+
+    receive() external payable {
+        if (burnAllGas) {
+            while (true) {}
+        }
+        revert("no eth");
+    }
+
+    function pullEth(address swapAddr, address to) external returns (uint256 amount) {
+        (bool ok, bytes memory ret) = swapAddr.call(
+            abi.encodeWithSignature("withdrawClaimable(address,address)", address(0), to)
+        );
+        if (!ok) {
+            assembly {
+                revert(add(ret, 32), mload(ret))
+            }
+        }
+        amount = abi.decode(ret, (uint256));
     }
 }

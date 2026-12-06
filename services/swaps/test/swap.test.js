@@ -398,3 +398,68 @@ test('an ETH recipient cannot re-enter the swap when paid', async () => {
   assert.equal(await escrowStatus(c, swap, victim), OPEN);
   assert.equal(await c.balance(hook), 1000n);
 });
+
+test('a blacklisted ERC-20 recipient or reverting ETH receiver cannot grief Flow A claim and pulls via withdrawClaimable', async () => {
+  for (const blockFn of ['setBlockedRevert(address,bool)', 'setBlockedFalse(address,bool)']) {
+    const { c, swap, alice, bob } = await setup();
+    const bobSafe = c.eoa(0xb0b2);
+    const tok = await token(c, 0);
+    await fundAndApprove(c, tok, alice, swap, 2000n);
+    const p = secret(0x88);
+    const expiry = START + 3600n;
+    const id = b32((await lockToken(c, swap, tok, alice, bob, p, expiry, 2000n)).ret);
+
+    // Token issuer blacklists bob after XCR leg was locked & claimed on Credits.
+    assert.ok((await c.send(alice, tok, call(blockFn, ['address', 'bool'], [bob, true]))).ok);
+
+    // Claim STILL succeeds, marks CLAIMED, prevents depositor refund, and credits claimableTokens!
+    const claimRes = await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [id, p]));
+    assert.ok(claimRes.ok, `claim succeeds under ${blockFn}`);
+    assert.equal(await escrowStatus(c, swap, id), CLAIMED);
+    assert.equal(await tokenBalance(c, tok, bob), 0n);
+    assert.equal(await tokenBalance(c, tok, swap), 2000n);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+      2000n,
+    );
+
+    // Depositor cannot steal back the EVM leg after expiry!
+    c.setTime(expiry + 10n);
+    assert.equal((await c.send(alice, swap, call(REFUND, ['bytes32'], [id]))).revertId, errorId('EscrowNotOpen'));
+
+    // Withdrawing to still-blocked bob reverts without losing claimable balance; withdrawing to bobSafe pays 100%.
+    assert.equal(
+      (await c.send(bob, swap, call('withdrawClaimable(address)', ['address'], [tok]))).revertId,
+      errorId('TransferFailed'),
+    );
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+      2000n,
+    );
+    assert.ok(
+      (await c.send(bob, swap, call('withdrawClaimable(address,address)', ['address', 'address'], [tok, bobSafe]))).ok,
+    );
+    assert.equal(await tokenBalance(c, tok, bobSafe), 2000n);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+      0n,
+    );
+  }
+
+  // Reverting & gas-burning ETH recipient contracts also settle cleanly into claimableTokens(address(0), recipient).
+  for (const burnAll of [false, true]) {
+    const { c, swap, alice, bob } = await setup();
+    const rejecter = await c.deploy('test/SwapTestTokens.sol', 'RejectEth', ['bool'], [burnAll]);
+    const p = secret(burnAll ? 0x89 : 0x8a);
+    const id = b32((await lockEth(c, swap, alice, rejecter, p, START + 3600n, 1500n, 12)).ret);
+    assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [id, p]))).ok);
+    assert.equal(await escrowStatus(c, swap, id), CLAIMED);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [c.eoa(0), rejecter])),
+      1500n,
+    );
+    const before = await c.balance(bob);
+    assert.ok((await c.send(alice, rejecter, call('pullEth(address,address)', ['address', 'address'], [swap, bob]))).ok);
+    assert.equal((await c.balance(bob)) - before, 1500n);
+  }
+});

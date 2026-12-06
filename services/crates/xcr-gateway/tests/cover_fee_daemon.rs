@@ -44,15 +44,15 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use xcr_cli::payments::{PaymentsAction, PaymentsCtx, PaymentsView, run};
-use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::webhook::CheckoutIntent;
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{fee_cover_url, json_string_field};
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, PaymentsView, run};
+use xcr_wallet::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_COVER_DAEMON_DATADIR";
 /// The shop's secret: its server signs checkout intents with it.
@@ -137,7 +137,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -152,7 +152,7 @@ fn now() -> u64 {
 #[test]
 fn shop_covers_the_customers_fee_through_its_checkout_link() {
     // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+    xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -169,7 +169,7 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     let (shop_addr, _) = cli_init_wallet(&WalletFile::new(&shop), [0x5C; 32], node).unwrap();
     cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
-    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
+    let customer_seed = xcr_wallet::cli_keys_seed(&customer_seed);
     let (other_addr, _) =
         cli_init_wallet(&WalletFile::new(dir.join("other.wallet")), [0x07; 32], node).unwrap();
 
@@ -313,7 +313,7 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
 #[test]
 fn wallet_opens_the_shops_pay_button_and_pays_it() {
     // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+    xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -327,7 +327,7 @@ fn wallet_opens_the_shops_pay_button_and_pays_it() {
     cli_init_wallet(&WalletFile::new(&shop), [0x5E; 32], node).unwrap();
     cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
-    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
+    let customer_seed = xcr_wallet::cli_keys_seed(&customer_seed);
     // Customers reach the shop on its public listener.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
@@ -352,13 +352,13 @@ fn wallet_opens_the_shops_pay_button_and_pays_it() {
     .unwrap();
     let opened = view.pay_button.clone().unwrap();
     assert_eq!(opened.from_host, gw.to_string());
-    let choice = xcr_cli::payments::read_pay_button_choice(&opened.button.actions[0]).unwrap();
+    let choice = xcr_wallet::payments::read_pay_button_choice(&opened.button.actions[0]).unwrap();
     assert_eq!(choice.amount, Some(Amount::from_chips(250).unwrap()));
     assert_eq!(choice.memo.as_deref(), Some("Sticker pack"));
 
     // Paying it is an ordinary send (the apps show their send review first).
     let shop_start = balance(&shop, node);
-    xcr_cli::cli_send_to_recipient_with_seed(
+    xcr_wallet::cli_send_to_recipient_with_seed(
         &customer_seed,
         &choice.recipient,
         choice.amount.unwrap(),

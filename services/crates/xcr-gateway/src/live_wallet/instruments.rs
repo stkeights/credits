@@ -35,15 +35,18 @@
 //! Payment instruments beyond a plain transfer: atomic swaps (HTLC), payment channels, digital
 //! checks, limited session keys and token issues.
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::domain_hash;
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
+use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_sdk::owner_only::write_owner_only_file;
 use xcr_sdk::{
-    AtomicSwapOffer, DigitalCheck, LimitedKeyGrant, PayChanVoucher, TokenIssue,
-    generate_htlc_secret, hex_decode_array, sign_check_cancel, sign_check_cash, sign_htlc_lock,
-    sign_paychan_open,
+    AtomicSwapOffer, DigitalCheque, LimitedKeyGrant, PayChanVoucher, TokenIssue,
+    generate_htlc_secret, hex_decode_array, hex_encode, sign_check_cancel, sign_check_cash,
+    sign_htlc_lock, sign_paychan_open,
 };
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
@@ -155,6 +158,7 @@ impl CounterChain {
 /// project deploys it nowhere. Launch does not open other coins when this becomes true: Mainnet
 /// lists Bitcoin, Litecoin and Lightning, the same rule as xcr-core's `swap_offer_open_on_mainnet`
 /// (`docs/BITCOIN_ETHEREUM_XRP.md` section 5).
+#[cfg(test)]
 pub(super) const EVM_SWAP_CONTRACT_AUDITED: bool = false;
 
 /// Why a Mainnet gateway refuses to start a swap that is not Bitcoin, Litecoin or Lightning.
@@ -213,8 +217,138 @@ impl SwapSchedule {
     }
 }
 
+const HTLC_STORE_MAGIC: [u8; 8] = *b"XCRHTLC1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PersistedHtlcRecord {
+    pub escrow_id: Hash32,
+    pub preimage: [u8; 32],
+    pub hashlock: Hash32,
+    pub recipient: Address,
+    pub amount_bits: u64,
+    pub salt: [u8; 16],
+    pub own_lock_expiry_unix: u64,
+    pub counter_lock_must_expire_by_unix: u64,
+    pub asset: String,
+    pub created_unix: u64,
+}
+
+fn htlc_store_key(seed: &[u8; 32]) -> [u8; 32] {
+    domain_hash("XCR.GW.HTLC_STORE_KEY.V1", &[seed]).0
+}
+
+pub(super) fn load_persisted_htlc_records(
+    path: &Path,
+    seed: &[u8; 32],
+) -> Vec<PersistedHtlcRecord> {
+    let Ok(raw) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if raw.len() < 8 + 12 + 16 || raw[..8] != HTLC_STORE_MAGIC {
+        return Vec::new();
+    }
+    let Ok(nonce) = <[u8; 12]>::try_from(&raw[8..20]) else {
+        return Vec::new();
+    };
+    let Ok(tag) = <[u8; 16]>::try_from(&raw[raw.len() - 16..]) else {
+        return Vec::new();
+    };
+    let mut data = raw[20..raw.len() - 16].to_vec();
+    let mut key = htlc_store_key(seed);
+    let ok = open_in_place(&key, &nonce, &HTLC_STORE_MAGIC, &mut data, &tag);
+    zeroize_bytes(&mut key);
+    if !ok {
+        zeroize_bytes(&mut data);
+        return Vec::new();
+    }
+    let out = match std::str::from_utf8(&data) {
+        Ok(text) => text
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.splitn(10, '\t');
+                let escrow_id = Hash32::from_bytes(hex_decode_array::<32>(f.next()?)?);
+                let preimage = hex_decode_array::<32>(f.next()?)?;
+                let hashlock = Hash32::from_bytes(hex_decode_array::<32>(f.next()?)?);
+                let recipient = Address::from_bytes(hex_decode_array::<32>(f.next()?)?);
+                let amount_bits = f.next()?.parse().ok()?;
+                let salt = hex_decode_array::<16>(f.next()?)?;
+                let own_lock_expiry_unix = f.next()?.parse().ok()?;
+                let counter_lock_must_expire_by_unix = f.next()?.parse().ok()?;
+                let created_unix = f.next()?.parse().ok()?;
+                let asset = f.next()?.to_owned();
+                Some(PersistedHtlcRecord {
+                    escrow_id,
+                    preimage,
+                    hashlock,
+                    recipient,
+                    amount_bits,
+                    salt,
+                    own_lock_expiry_unix,
+                    counter_lock_must_expire_by_unix,
+                    asset,
+                    created_unix,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    zeroize_bytes(&mut data);
+    out
+}
+
+pub(super) fn append_persisted_htlc_record(
+    path: &Path,
+    seed: &[u8; 32],
+    rec: &PersistedHtlcRecord,
+) -> std::io::Result<()> {
+    let mut records = load_persisted_htlc_records(path, seed);
+    records.retain(|r| r.escrow_id != rec.escrow_id);
+    records.push(rec.clone());
+
+    let mut plain = String::new();
+    for r in &records {
+        let clean_asset: String = r
+            .asset
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+            .collect();
+        plain.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            r.escrow_id.to_hex(),
+            hex_encode(&r.preimage),
+            r.hashlock.to_hex(),
+            Hash32(r.recipient.0).to_hex(),
+            r.amount_bits,
+            hex_encode(&r.salt),
+            r.own_lock_expiry_unix,
+            r.counter_lock_must_expire_by_unix,
+            r.created_unix,
+            clean_asset,
+        ));
+    }
+    let mut data = plain.into_bytes();
+    let mut key = htlc_store_key(seed);
+    let mut nonce = [0u8; 12];
+    os_random_fill(&mut nonce);
+    let tag = seal_in_place(&key, &nonce, &HTLC_STORE_MAGIC, &mut data);
+    zeroize_bytes(&mut key);
+
+    let mut sealed = Vec::with_capacity(8 + 12 + data.len() + 16);
+    sealed.extend_from_slice(&HTLC_STORE_MAGIC);
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&data);
+    sealed.extend_from_slice(&tag);
+    zeroize_bytes(&mut data);
+
+    let res = write_owner_only_file(path, &sealed);
+    for r in &mut records {
+        zeroize_bytes(&mut r.preimage);
+    }
+    res
+}
+
 impl LiveWalletGateway {
-    pub(super) fn resolve_pocket_target(&self, s: &str) -> Option<Address> {
+    pub(super) fn resolve_account_target(&self, s: &str) -> Option<Address> {
         let t = s.trim();
         if t.len() == 64
             && let Some(raw) = decode_hex32_gw(t)
@@ -248,7 +382,7 @@ impl LiveWalletGateway {
         if !swap_open_on(self.network, asset) {
             return format!(r#"{{"ok":false,"error":"{EVM_SWAPS_CLOSED_ON_MAINNET}"}}"#);
         }
-        let Some(recipient) = self.resolve_pocket_target(to_str) else {
+        let Some(recipient) = self.resolve_account_target(to_str) else {
             return r#"{"ok":false,"error":"Unknown or unresolvable recipient handle/address"}"#
                 .to_owned();
         };
@@ -264,7 +398,7 @@ impl LiveWalletGateway {
         // Public salt must not reveal bytes of the HTLC preimage entropy.
         let salt = xcr_crypto::os_random_16();
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let (sender, sender_pubkey, escrow_id, sig65) = sign_htlc_lock(
+        let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
             &seed.chain_domain(),
             seed.as_bytes(),
             &recipient,
@@ -274,24 +408,32 @@ impl LiveWalletGateway {
             exp,
             salt,
         );
-        if let Ok(offer) = AtomicSwapOffer::sign_new(
-            &seed.chain_domain(),
-            seed.as_bytes(),
-            amount,
-            asset,
-            counter_amt,
+        // GW-07: Persist HTLC preimage, salt, recipient, and refund/claim deadlines durably
+        // (AEAD-encrypted, owner-only, fsynced) BEFORE broadcasting LockHtlc so a dropped HTTP
+        // connection or crash never strands locked XCR or reveals an unrecoverable offer.
+        let mut rec = PersistedHtlcRecord {
+            escrow_id,
+            preimage,
             hashlock,
-            schedule.taker_lock_secs,
-            schedule.offer_expiry_unix,
-        ) {
-            let _ = rpc_call(
-                self.node_addr,
-                &NodeRpcRequest::PostSwapOffer {
-                    offer_bytes: offer.to_bytes(),
-                },
-                LIVE_RPC_TIMEOUT,
+            recipient,
+            amount_bits: amount.bits(),
+            salt,
+            own_lock_expiry_unix: exp,
+            counter_lock_must_expire_by_unix: schedule.latest_taker_lock_expiry_unix(),
+            asset: asset.to_owned(),
+            created_unix: now,
+        };
+        if let Err(e) =
+            append_persisted_htlc_record(&self.sidecar_path("htlc-swaps"), seed.as_bytes(), &rec)
+        {
+            zeroize_bytes(&mut rec.preimage);
+            return format!(
+                r#"{{"ok":false,"error":"failed to persist HTLC recovery secret before locking: {}"}}"#,
+                json_escape(&e.to_string())
             );
         }
+        zeroize_bytes(&mut rec.preimage);
+
         match rpc_call(
             self.node_addr,
             &NodeRpcRequest::LockHtlc {
@@ -304,20 +446,40 @@ impl LiveWalletGateway {
                 hashlock,
                 expiry_unix: exp,
                 salt,
-                sig65,
+                signature_bytes,
             },
             LIVE_RPC_TIMEOUT,
         ) {
-            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => format!(
-                r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}","expiry_unix":{},"counter_lock_secs":{},"counter_lock_must_expire_by_unix":{},"claim_margin_secs":{}}}"#,
-                escrow_id,
-                Hash32(preimage),
-                hashlock,
-                exp,
-                schedule.taker_lock_secs,
-                schedule.latest_taker_lock_expiry_unix(),
-                schedule.claim_margin_secs
-            ),
+            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                if let Ok(offer) = AtomicSwapOffer::sign_new(
+                    &seed.chain_domain(),
+                    seed.as_bytes(),
+                    amount,
+                    asset,
+                    counter_amt,
+                    hashlock,
+                    schedule.taker_lock_secs,
+                    schedule.offer_expiry_unix,
+                ) {
+                    let _ = rpc_call(
+                        self.node_addr,
+                        &NodeRpcRequest::PostSwapOffer {
+                            offer_bytes: offer.to_bytes(),
+                        },
+                        LIVE_RPC_TIMEOUT,
+                    );
+                }
+                format!(
+                    r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}","expiry_unix":{},"counter_lock_secs":{},"counter_lock_must_expire_by_unix":{},"claim_margin_secs":{}}}"#,
+                    escrow_id,
+                    Hash32(preimage),
+                    hashlock,
+                    exp,
+                    schedule.taker_lock_secs,
+                    schedule.latest_taker_lock_expiry_unix(),
+                    schedule.claim_margin_secs
+                )
+            }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
                 format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
             }
@@ -329,7 +491,7 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let Some(payee) = self.resolve_pocket_target(payee_str) else {
+        let Some(payee) = self.resolve_account_target(payee_str) else {
             return r#"{"ok":false,"error":"Unknown or unresolvable payee handle/address"}"#
                 .to_owned();
         };
@@ -342,7 +504,7 @@ impl LiveWalletGateway {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let (payer, payer_pubkey, channel_id, sig65) = sign_paychan_open(
+        let (payer, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
             &seed.chain_domain(),
             seed.as_bytes(),
             &payee,
@@ -362,7 +524,7 @@ impl LiveWalletGateway {
                 fee,
                 expiry_unix: now.saturating_add(3_600),
                 salt,
-                sig65,
+                signature_bytes,
             },
             LIVE_RPC_TIMEOUT,
         ) {
@@ -401,7 +563,7 @@ impl LiveWalletGateway {
             &NodeRpcRequest::ClosePayChannel {
                 channel_id: v.channel_id,
                 cumulative_amount: v.cumulative_amount,
-                voucher_sig65: v.signature_65,
+                voucher_signature_bytes: v.signature_bytes,
             },
             LIVE_RPC_TIMEOUT,
         ) {
@@ -419,7 +581,7 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let Some(payee) = self.resolve_pocket_target(payee_str) else {
+        let Some(payee) = self.resolve_account_target(payee_str) else {
             return r#"{"ok":false,"error":"Unknown or unresolvable payee handle/address"}"#
                 .to_owned();
         };
@@ -432,7 +594,7 @@ impl LiveWalletGateway {
             .map(|d| d.as_secs())
             .unwrap_or(0)
             .saturating_add(86_400);
-        match DigitalCheck::issue(
+        match DigitalCheque::issue(
             &seed.chain_domain(),
             seed.as_bytes(),
             payee,
@@ -458,10 +620,10 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let Some(chk) = DigitalCheck::from_uri(&seed.chain_domain(), uri) else {
+        let Some(chk) = DigitalCheque::from_uri(&seed.chain_domain(), uri) else {
             return r#"{"ok":false,"error":"Invalid xcrcheck1_ URI"}"#.to_owned();
         };
-        let (actor_pubkey, actor_sig65, send_amt) = if cancel {
+        let (actor_pubkey, actor_signature_bytes, send_amt) = if cancel {
             let (_, pk, sig) =
                 sign_check_cancel(&seed.chain_domain(), seed.as_bytes(), &chk.check_id);
             (pk, sig, Amount::ZERO)
@@ -479,7 +641,7 @@ impl LiveWalletGateway {
                 check_id: chk.check_id,
                 actor_pubkey,
                 actual_amount: send_amt,
-                actor_sig65,
+                actor_signature_bytes,
             },
             LIVE_RPC_TIMEOUT,
         ) {
@@ -552,7 +714,7 @@ impl LiveWalletGateway {
                 decimals: mint.decimals,
                 fee: mint.fee,
                 salt: mint.salt,
-                sig65: mint.sig65,
+                signature_bytes: mint.signature_bytes,
             },
             LIVE_RPC_TIMEOUT,
         ) {
@@ -686,7 +848,7 @@ mod tests {
             assert!(!swap_open_on(NetworkProfile::Mainnet, asset), "{asset}");
             assert!(swap_open_on(NetworkProfile::TestnetBeta, asset), "{asset}");
         }
-        assert!(!EVM_SWAP_CONTRACT_AUDITED);
+        const { assert!(!EVM_SWAP_CONTRACT_AUDITED) };
     }
 
     #[test]
@@ -712,5 +874,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn htlc_preimage_and_escrow_metadata_are_encrypted_durably_before_rpc() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-gw-htlc-persist-{}-{}",
+            std::process::id(),
+            &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("htlc.wallet");
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        blackhole.set_nonblocking(true).unwrap();
+        let gw = LiveWalletGateway::open(
+            &wallet_path,
+            None,
+            "127.0.0.1:1".parse().unwrap(),
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        let rcpt_hex = "ab".repeat(32);
+        let resp = gw.handle_htlc_lock_and_offer(
+            &rcpt_hex,
+            Amount::from_credits(2).unwrap(),
+            "BTC-LN",
+            "0.001",
+        );
+        // Node at 127.0.0.1:1 fails RPC, yet the HTLC secret record WAS persisted beforehand!
+        assert!(resp.contains(r#""ok":false"#), "{resp}");
+        let sidecar = gw.sidecar_path("htlc-swaps");
+        let raw = std::fs::read(&sidecar).unwrap();
+        assert!(raw.starts_with(b"XCRHTLC1"));
+        // Wrong seed cannot decrypt it:
+        assert!(load_persisted_htlc_records(&sidecar, &[0x99; 32]).is_empty());
+        // Wallet seed decrypts preimage, hashlock, salt, and escrow_id cleanly:
+        let seed_bytes = gw.unlocked_seed.as_ref().unwrap().as_bytes();
+        let records = load_persisted_htlc_records(&sidecar, seed_bytes);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].amount_bits, 2_000_000);
+        assert_eq!(
+            xcr_crypto::sha256(&records[0].preimage),
+            records[0].hashlock.0
+        );
+        assert!(!String::from_utf8_lossy(&raw).contains(&hex_encode(&records[0].preimage)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

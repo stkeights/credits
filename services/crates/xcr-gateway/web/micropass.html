@@ -57,7 +57,19 @@
 </main>
 <script>
   const TOKEN = "__XCR_MICROPASS_TOKEN__";
+  const INITIAL_OPENER = window.opener;
+  const LOAD_LOCKED_ORIGIN = (() => {
+    const raw = new URLSearchParams(window.location.search).get('origin');
+    if (!raw) return null;
+    try {
+      const u = new URL(raw);
+      return /^https?:$/.test(u.protocol) ? u.origin : null;
+    } catch (_) {
+      return '__invalid__';
+    }
+  })();
   let handled = false, site = null, opener_ = null, challengeId = null, confirmId = null;
+  let lockedPrompt = null;
 
   function $(id) { return document.getElementById(id); }
   function show(id) { ['idle', 'ask', 'done'].forEach(x => { $(x).hidden = x !== id; }); }
@@ -71,6 +83,12 @@
 
   function render(r) {
     if (r.decision === 'paid') {
+      if (!opener_ || opener_ !== INITIAL_OPENER || opener_.closed || !site || (LOAD_LOCKED_ORIGIN && site !== LOAD_LOCKED_ORIGIN)) {
+        $('doneTitle').textContent = 'Not delivered';
+        $('doneText').textContent = 'The requesting window changed before completion.';
+        show('done');
+        return;
+      }
       // The one thing the site is ever told, and only the site that asked.
       opener_.postMessage({
         type: 'xcr-micropass-result', ok: true,
@@ -82,13 +100,22 @@
       setTimeout(() => window.close(), 1200);
     } else if (r.decision === 'confirm') {
       confirmId = r.confirm_id;
+      lockedPrompt = Object.freeze({
+        origin: site,
+        challengeId: challengeId,
+        confirmId: confirmId
+      });
       $('askAmount').textContent = r.amount;
       $('askSite').textContent = site;
       $('askResource').textContent = r.resource || '';
       $('askReason').textContent = r.reason || '';
       $('askBudget').textContent = r.budget || '';
+      $('payBtn').disabled = true;
       show('ask');
+      setTimeout(() => { if (confirmId && lockedPrompt) $('payBtn').disabled = false; }, 200);
     } else {
+      confirmId = null;
+      lockedPrompt = null;
       // Refused or failed: the site hears nothing.
       $('doneTitle').textContent = 'Not paid';
       $('doneText').textContent = r.error || 'The wallet refused this request.';
@@ -97,8 +124,23 @@
   }
 
   window.addEventListener('message', async (ev) => {
-    if (handled || !window.opener || ev.source !== window.opener) return;
+    if (!INITIAL_OPENER || ev.source !== window.opener || ev.source !== INITIAL_OPENER) return;
     if (!ev.data || ev.data.type !== 'xcr-micropass-request' || !/^https?:\/\//.test(ev.origin)) return;
+    if (LOAD_LOCKED_ORIGIN && ev.origin !== LOAD_LOCKED_ORIGIN) {
+      confirmId = null;
+      lockedPrompt = null;
+      render({ decision: 'refused', error: 'Opener origin did not match the locked target origin.' });
+      return;
+    }
+    if (handled) {
+      // Reject any cross-origin swap attempt after the popup locked onto its initial requester.
+      if (ev.origin !== site || String((ev.data.challenge || {}).challenge_id || '') !== challengeId) {
+        confirmId = null;
+        lockedPrompt = null;
+        render({ decision: 'refused', error: 'Payment prompt invalidated because a second request arrived.' });
+      }
+      return;
+    }
     handled = true;
     // The site is whoever the browser says sent this message, never what the message claims.
     site = ev.origin;
@@ -118,9 +160,22 @@
   });
 
   $('payBtn').addEventListener('click', async () => {
-    if (!confirmId) return;
-    const body = { confirm_id: confirmId };
+    if (!confirmId || !lockedPrompt) return;
+    if (!window.opener || window.opener !== INITIAL_OPENER || opener_ !== INITIAL_OPENER || window.opener.closed) {
+      confirmId = null;
+      lockedPrompt = null;
+      render({ decision: 'refused', error: 'The requesting window is no longer valid.' });
+      return;
+    }
+    if ((LOAD_LOCKED_ORIGIN && site !== LOAD_LOCKED_ORIGIN) || lockedPrompt.origin !== site || lockedPrompt.confirmId !== confirmId || $('askSite').textContent !== site) {
+      confirmId = null;
+      lockedPrompt = null;
+      render({ decision: 'refused', error: 'Origin verification failed before confirmation.' });
+      return;
+    }
+    const body = { confirm_id: confirmId, origin: lockedPrompt.origin };
     confirmId = null;
+    lockedPrompt = null;
     if ($('setBudget').checked) {
       body.ceiling = $('setCeiling').value.trim();
       body.monthly = $('setMonthly').value.trim();

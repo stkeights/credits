@@ -255,14 +255,17 @@ impl LiveWalletGateway {
         let Some(req) = xcr_sdk::checkout::FeeCoverRequest::from_code(&chain, code) else {
             return fail("That isn't a covered-fee request.");
         };
-        if req.recipient != self.pocket_addr {
+        let Some(account_addr) = self.account_addr else {
+            return fail("wallet is locked");
+        };
+        if req.recipient != account_addr {
             return fail("This shop only covers fees for payments to itself.");
         }
         if req.amount.bits() < COVER_FEE_MIN_PAYMENT_BITS {
             return fail("This shop covers fees for payments of 0.01 XCR or more.");
         }
         let now = now_unix();
-        match xcr_cli::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr) {
+        match xcr_wallet::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr) {
             Ok(msg) => {
                 let memo = if req.invoice.is_empty() {
                     String::from("fee covered")
@@ -314,10 +317,8 @@ pub(super) fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str
 /// covered-fee payments as `<reference> (fee covered)`.
 #[cfg(test)]
 pub(super) fn memo_names_reference(memo: &str, reference: &str) -> bool {
-    !reference.is_empty()
-        && memo.strip_prefix(reference).is_some_and(|rest| {
-            rest.is_empty() || rest.starts_with(": ") || rest == " (fee covered)"
-        })
+    super::invoices::is_valid_invoice_token(reference)
+        && super::invoices::memo_invoice_token(memo) == Some(reference)
 }
 
 #[cfg(test)]

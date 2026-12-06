@@ -51,7 +51,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xcr_consensus::{
     GenesisStandbyStatus, MAINNET_GENESIS_ISO8601, NetworkProfile, VerifiableGenesisBeacon,
 };
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, is_public_ip, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, is_public_ip, rpc_call};
 use xcr_sdk::{QrCode, format_pay_button_json};
 use xcr_types::{Amount, Hash32};
 use xcr_zk::{StateInclusionProof, StateLeaf};
@@ -78,7 +78,7 @@ struct NodeSample {
 fn is_plain_id(s: &str) -> bool {
     (1..=140).contains(&s.len())
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_@.-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_@.-:".contains(&b))
 }
 
 fn probe_single_node(ep: SocketAddr) -> NodeSample {
@@ -286,7 +286,7 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
 
 fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
     let q = raw_q.trim();
-    if q.len() < 6 || q.len() > 140 {
+    if q.len() < 6 || q.len() > 140 || !is_plain_id(q) {
         return r#"{"found":false,"error":"enter at least 6 hex chars (`address:…` or `tx_id`)"}"#
             .to_owned();
     }
@@ -516,20 +516,27 @@ pub fn serve_explorer_for_network(
                 ("200 OK", "application/json; charset=utf-8", paid_json)
             }
             ("GET", "/api/pay-button") => {
-                let to = query_param(query, "to")
-                    .map(percent_decode)
-                    .unwrap_or_else(|| "@treasury.xcr".to_owned());
-                let amount = query_param(query, "amount")
-                    .map(percent_decode)
-                    .unwrap_or_else(|| "5.00".to_owned());
-                let label = query_param(query, "label")
-                    .map(percent_decode)
-                    .unwrap_or_else(|| "Payment".to_owned());
-                (
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    Cow::Owned(format_pay_button_json(&to, &amount, &label)),
-                )
+                if query_param(query, "to").is_some() {
+                    (
+                        "403 Forbidden",
+                        "application/json; charset=utf-8",
+                        Cow::Borrowed(
+                            r#"{"accepted":false,"error":"destination override (?to=) is not permitted on public pay-button"}"#,
+                        ),
+                    )
+                } else {
+                    let amount = query_param(query, "amount")
+                        .map(percent_decode)
+                        .unwrap_or_else(|| "5.00".to_owned());
+                    let label = query_param(query, "label")
+                        .map(percent_decode)
+                        .unwrap_or_else(|| "Payment".to_owned());
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        Cow::Owned(format_pay_button_json("@treasury.xcr", &amount, &label)),
+                    )
+                }
             }
             ("OPTIONS", "/rpc") => ("200 OK", "application/json", Cow::Borrowed("")),
             ("POST", "/rpc") => {
@@ -791,6 +798,12 @@ mod tests {
         assert!(json.contains(r#""network_online":false"#));
         assert!(!json.contains(r#""validators""#));
         assert!(!json.contains(r#""nodes_online_now""#));
+
+        // GW-04 regression: ?to= destination override on /api/pay-button must be rejected.
+        let (code_redir, body_redir) =
+            http_request(addr, "GET", "/api/pay-button?to=%40attacker.xcr&amount=500").unwrap();
+        assert_eq!(code_redir, 403, "{body_redir}");
+        assert!(!body_redir.contains("attacker"), "{body_redir}");
     }
 
     #[test]

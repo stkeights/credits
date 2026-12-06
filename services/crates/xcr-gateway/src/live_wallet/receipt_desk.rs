@@ -54,8 +54,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_cli::merchant::{ReceiptRow, accept_receipt};
 use xcr_crypto::{sha256, zeroize_bytes};
+use xcr_wallet::merchant::{ReceiptRow, accept_receipt};
 
 /// The answer to every well-formed receipt, whatever happens to it next.
 pub(super) const QUEUED: &str = r#"{"accepted":true,"queued":true}"#;

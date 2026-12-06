@@ -47,10 +47,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use xcr_cli::merchant::{ReceiptBook, ReceiptRow};
 use xcr_sdk::EncryptedActivityLog;
+use xcr_wallet::merchant::{ReceiptBook, ReceiptRow};
 
 use super::checkout::CLAIM_FEE_KIND;
+use super::invoices::{is_valid_invoice_token, memo_invoice_token};
 
 /// The newest receipt for an order, as the checkout shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,9 +64,9 @@ pub(super) struct ReceiptSummary {
 /// Payments and receipts by order, for the checkout.
 #[derive(Debug, Default)]
 pub(super) struct CheckoutIndex {
-    /// Bits paid in (received, and the claim fees the network took on the way), by the memo the
-    /// payment carried.
-    paid_by_memo: BTreeMap<String, u64>,
+    /// Bits paid in (received, and the claim fees the network took on the way), indexed by the
+    /// exact canonical invoice token extracted from each payment's memo.
+    paid_by_invoice: BTreeMap<String, u64>,
     /// The newest receipt for each invoice.
     receipts: BTreeMap<String, ReceiptSummary>,
 }
@@ -83,34 +84,24 @@ impl CheckoutIndex {
         index
     }
 
-    /// Notes a history entry: only money paid in (`received` and the claim fee on it) counts.
+    /// Notes a history entry: only money paid in (`received` and the claim fee on it) counts,
+    /// credited strictly to the exact invoice token (`memo_invoice_token`).
     pub(super) fn record_payment(&mut self, kind: &str, memo: &str, bits: u64) {
-        if kind == "received" || kind == CLAIM_FEE_KIND {
-            let total = self.paid_by_memo.entry(memo.to_owned()).or_insert(0);
+        if (kind == "received" || kind == CLAIM_FEE_KIND)
+            && let Some(token) = memo_invoice_token(memo)
+        {
+            let total = self.paid_by_invoice.entry(token.to_owned()).or_insert(0);
             *total = total.saturating_add(bits);
         }
     }
 
-    /// What payers have paid towards `reference`, in bits: the same figure as
-    /// `super::checkout::paid_towards_reference` over the whole history, without reading it.
-    /// A memo names the reference alone, as `<reference>: <memo>`, or as
-    /// `<reference> (fee covered)` (`super::checkout::memo_names_reference`).
+    /// What payers have paid towards `reference`, in bits: exact invoice-token match with no
+    /// prefix collision.
     pub(super) fn paid_towards(&self, reference: &str) -> u64 {
-        if reference.is_empty() {
+        if !is_valid_invoice_token(reference) {
             return 0;
         }
-        let exact = self.paid_by_memo.get(reference).copied().unwrap_or(0);
-        let covered = self
-            .paid_by_memo
-            .get(&format!("{reference} (fee covered)"))
-            .copied()
-            .unwrap_or(0);
-        let prefix = format!("{reference}: ");
-        self.paid_by_memo
-            .range(prefix.clone()..)
-            .take_while(|(memo, _)| memo.starts_with(&prefix))
-            .map(|(_, bits)| *bits)
-            .fold(exact.saturating_add(covered), u64::saturating_add)
+        self.paid_by_invoice.get(reference).copied().unwrap_or(0)
     }
 
     /// Notes a receipt the shop accepted (or refunded): the newest one per invoice is shown.
@@ -203,6 +194,9 @@ mod tests {
             assert_eq!(live.paid_towards(reference), want, "{reference}");
         }
         assert_eq!(built.paid_towards("ORDER-1"), 9_990 + 10 + 5 + 7);
+        // GW-11 regression: "A: B: c" credits exact token "A" ONLY, never prefix-colliding "A: B".
+        assert_eq!(built.paid_towards("A"), 13);
+        assert_eq!(built.paid_towards("A: B"), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

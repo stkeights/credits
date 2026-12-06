@@ -88,7 +88,7 @@ fn shop_wallet(dir: &Path, password: Option<&str>) -> PathBuf {
             fs::write(&wallet, plain).unwrap();
         }
     }
-    let history = xcr_cli::sidecar_path_for_network(&wallet, DEVNET, "history");
+    let history = xcr_wallet::sidecar_path_for_network(&wallet, DEVNET, "history");
     let keys = xcr_sdk::network_seed(&SEED, DEVNET);
     for (bits, memo) in [
         (PRICE - 10, "ORDER-1: Coffee"),
@@ -205,7 +205,7 @@ fn checkout_polls_read_no_file() {
     assert_eq!(shop.poll("ORDER-2"), r#"{"paid":false}"#);
 
     // Take the history and the receipt book away: a poll that read them would now see nothing.
-    let history = xcr_cli::sidecar_path_for_network(&wallet, DEVNET, "history");
+    let history = xcr_wallet::sidecar_path_for_network(&wallet, DEVNET, "history");
     fs::write(&history, b"not a history").unwrap();
     fs::write(xcr_gateway::merchant::receipts_path(&wallet), b"not a book").unwrap();
     for _ in 0..50 {

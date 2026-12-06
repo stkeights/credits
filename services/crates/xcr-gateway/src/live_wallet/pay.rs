@@ -40,7 +40,7 @@ use std::time::Duration;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo,
 };
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{EncryptedActivityLog, parse_decimal_xcr};
 use xcr_types::{Amount, FeeSplit, Transaction, TransactionKind};
 use xcr_zk::BulletproofRange64;
@@ -53,27 +53,34 @@ impl LiveWalletGateway {
     /// wallet shares, using this wallet's saved contacts and node. Unrecognised text is an
     /// error, never a hashed address.
     /// What this wallet asks payers to scan: its short code (`xcrsid1_`) once its stealth address
-    /// is published to the node, giving a small QR code; otherwise the full address.
-    pub(super) fn receive_code(&mut self) -> String {
-        let meta = self.stealth_meta.clone();
+    /// is published to the node, giving a small QR code; otherwise the full address. Returns
+    /// `None` when the wallet has never been unlocked and has no verified merchant address yet.
+    pub(super) fn receive_code(&mut self) -> Option<String> {
+        let meta = self.stealth_meta.clone()?;
         if let Some(code) = &self.published_short_code
             && *code == meta.short_code()
         {
-            return code.clone();
+            return Some(code.clone());
         }
-        if let Ok(NodeRpcResponse::StealthAddressPublished { id }) = rpc_call(
-            self.node_addr,
-            &NodeRpcRequest::PublishStealthAddress {
-                meta_bytes: meta.to_bytes(),
-            },
-            LIVE_RPC_TIMEOUT,
-        ) && id == meta.id()
+        if self
+            .last_publish_attempt
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
         {
-            let code = meta.short_code();
-            self.published_short_code = Some(code.clone());
-            return code;
+            self.last_publish_attempt = Some(std::time::Instant::now());
+            if let Ok(NodeRpcResponse::StealthAddressPublished { id }) = rpc_call(
+                self.node_addr,
+                &NodeRpcRequest::PublishStealthAddress {
+                    meta_bytes: meta.to_bytes(),
+                },
+                Duration::from_millis(1_500),
+            ) && id == meta.id()
+            {
+                let code = meta.short_code();
+                self.published_short_code = Some(code.clone());
+                return Some(code);
+            }
         }
-        meta.to_uri()
+        Some(meta.to_uri())
     }
 
     pub(super) fn resolve_target(
@@ -86,7 +93,7 @@ impl LiveWalletGateway {
         } else {
             raw
         };
-        xcr_cli::resolve_recipient_destination(Some(&self.wallet_path), target, self.node_addr)
+        xcr_wallet::resolve_recipient_destination(Some(&self.wallet_path), target, self.node_addr)
             .map_err(|e| e.to_string())
     }
 
@@ -106,14 +113,15 @@ impl LiveWalletGateway {
         }
         let fee = Amount::from_bits(500);
 
-        let mut kp = xcr_sdk::pocket_keypair(master_seed);
+        let mut kp = xcr_sdk::account_keypair(master_seed);
+        let account_addr = self.account_addr.unwrap_or_else(|| kp.address());
 
-        let Ok(NodeRpcResponse::PocketInfo {
+        let Ok(NodeRpcResponse::AccountInfo {
             found: true, nonce, ..
         }) = rpc_call(
             self.node_addr,
-            &NodeRpcRequest::GetPocket {
-                address: self.pocket_addr,
+            &NodeRpcRequest::GetAccount {
+                address: account_addr,
             },
             LIVE_RPC_TIMEOUT,
         )
@@ -145,7 +153,7 @@ impl LiveWalletGateway {
             ],
         )
         .0;
-        let Some((stealth_out, _kdf, memo_key)) =
+        let Some((stealth_out, _stealth_tweak, memo_key)) =
             derive_stealth_output_with_memo_key(&target_meta, &eph_seed)
         else {
             return r#"{"ok":false,"error":"recipient stealth address has an invalid ML-KEM key"}"#
@@ -153,7 +161,7 @@ impl LiveWalletGateway {
         };
 
         // The blinding and the proof's randomness come from the output's memo key, never from
-        // `kdf`, which the recipient publishes when it claims (XCR-07).
+        // `stealth_tweak`, which the recipient publishes when it claims (XCR-07).
         let gamma =
             Scalar::hash_from_parts("XCR.GW.BP_GAMMA.V2", &[&memo_key, &nonce.to_le_bytes()]);
         let bp_seed = domain_hash("XCR.GW.BP_SEED.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
@@ -165,7 +173,7 @@ impl LiveWalletGateway {
 
         let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
         let kind = TransactionKind::FastTransfer {
-            from: self.pocket_addr,
+            from: account_addr,
             to_stealth: stealth_out.one_time_address,
             stealth_view_tag: stealth_out.view_tag,
             amount,

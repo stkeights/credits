@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn cold_requests_are_reviewed_and_signed_for_the_gateways_network() {
         let (gw, dir) = gateway("sign");
-        let req = request(gw.pocket_addr);
+        let req = request(gw.account_addr.unwrap());
         for text in [req.to_uri(), req.to_qr_parts().join(" ")] {
             let json = gw.handle_cold_sign(&text);
             assert!(json.contains(r#""ok":true"#), "{json}");

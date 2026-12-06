@@ -48,7 +48,7 @@ pragma solidity 0.8.38;
 ///         bridges, zero multisig custodians, and zero external Solidity dependencies**. The
 ///         contract is immutable and has no owner.
 /// @dev Uses EVM precompile `0x02` (`sha256(abi.encodePacked(preimage))`) rather than `keccak256`
-///      so the **exact same 32-byte preimage** unlocks both this contract and Credit's `HTLC`
+///      so the **exact same 32-byte preimage** unlocks both this contract and Credits' `HTLC`
 ///      (`xcr-cli htlc-lock` / `htlc-claim`). Credits checks `SHA-256(preimage) == hashlock` over
 ///      exactly 32 bytes with no domain prefix (`verify_htlc_preimage`), and so does `claim`:
 ///      the preimage is a `bytes32`, so a longer or shorter secret cannot be used on either side.
@@ -83,17 +83,17 @@ pragma solidity 0.8.38;
 /// 1. Taker generates `(preimage, hashlock = sha256(preimage))` via `xcr-cli htlc-secret` and
 ///    locks ETH/ERC-20 here with `expiry = now + 28 hours`.
 /// 2. Maker waits until that lock is finalized, checks `token`, `amount`, `recipient` (their own
-///    address), `hashlock` and `expiry` in storage, then locks `XCR` on Credit to the identical
+///    address), `hashlock` and `expiry` in storage, then locks `XCR` on Credits to the identical
 ///    `hashlock` expiring at least 25 hours before it (`now + 1 hour` if they lock within the
 ///    first 2 hours).
-/// 3. Taker claims `XCR` on Credit (`xcr-cli htlc-claim --preimage <S>`), exposing `<S>`.
+/// 3. Taker claims `XCR` on Credits (`xcr-cli htlc-claim --preimage <S>`), exposing `<S>`.
 /// 4. Maker calls `claim(escrowId, S)` here at once, by forced inclusion through Ethereum if the
 ///    sequencer is down. If abandoned, both sides call `refund` after their `expiry`.
 ///
 /// Flow B, the Credits side makes the preimage (the gateway's `POST /api/htlc/lock`): the
 /// gateway locks its own `XCR` first, for the other side's lock plus the gap plus the time the
 /// offer stays open. A lock made here in answer is the **shorter** one: check the `XCR` lock on
-/// Credit first, then lock here with an `expiry` that leaves the gap before the `XCR` lock
+/// Credits first, then lock here with an `expiry` that leaves the gap before the `XCR` lock
 /// expires. The gateway prints the latest `expiry` it accepts. The gateway's owner claims here
 /// only after this lock is finalized, and early enough that the claim lands before `expiry`.
 ///
@@ -120,8 +120,10 @@ pragma solidity 0.8.38;
 /// handled. Do not lock rebasing tokens (stETH, AMPL; use a wrapped, non-rebasing form such as
 /// wstETH): the contract holds every escrow of a token in one balance, so a rebase would move
 /// value between escrows. A
-/// token whose issuer can block addresses (USDC, USDT) can stop a `claim` or `refund` to a
-/// blocked address. ERC-777 hooks and other callbacks cannot re-enter: every state-changing
+/// token whose issuer can block addresses (USDC, USDT) or a contract recipient that rejects ETH
+/// cannot grief `claim` or `refund`: if the direct push fails, the escrow still settles and
+/// credits `claimableTokens[token][beneficiary]` for pull withdrawal via `withdrawClaimable` to
+/// an unblocked address. ERC-777 hooks and other callbacks cannot re-enter: every state-changing
 /// function holds one lock, and each escrow is closed before any tokens or ETH leave.
 contract CreditAtomicSwap {
     uint8 private constant STATUS_EMPTY = 0;
@@ -134,6 +136,8 @@ contract CreditAtomicSwap {
     uint64 public constant MIN_SWAP_DURATION = 1 hours;
     uint64 public constant MAX_SWAP_DURATION = 30 days;
     uint256 public constant MAX_TARGET_HANDLE_BYTES = 128;
+    uint256 private constant PUSH_GAS_RESERVE = 45_000;
+    uint256 private constant MAX_PUSH_GAS = 500_000;
 
     /// @dev Five storage slots: `token`, `expiry` and `status` share one (20 + 8 + 1 bytes).
     struct Escrow {
@@ -148,6 +152,11 @@ contract CreditAtomicSwap {
 
     uint256 private _reentrancyLock = 1;
     mapping(bytes32 => Escrow) public escrows;
+    /// @notice Pull-withdrawal fallback balances (`token => beneficiary => amount`, with
+    ///         `address(0)` for native ETH) credited when a direct push during `claim` or
+    ///         `refund` fails (for example, when `recipient` is blacklisted by USDC/USDT or is a
+    ///         contract whose `receive()` reverts).
+    mapping(address => mapping(address => uint256)) public claimableTokens;
 
     event Locked(
         bytes32 indexed escrowId,
@@ -161,6 +170,18 @@ contract CreditAtomicSwap {
     );
     event Claimed(bytes32 indexed escrowId, bytes32 preimage);
     event Refunded(bytes32 indexed escrowId);
+    event ClaimableCredited(
+        bytes32 indexed escrowId,
+        address indexed token,
+        address indexed recipient,
+        uint256 amount
+    );
+    event ClaimableWithdrawn(
+        address indexed token,
+        address indexed recipient,
+        address indexed to,
+        uint256 amount
+    );
 
     error ReentrancyBlocked();
     error InvalidParameters();
@@ -254,7 +275,7 @@ contract CreditAtomicSwap {
 
         e.status = STATUS_CLAIMED;
         emit Claimed(escrowId, preimage);
-        _pay(e.token, e.recipient, e.amount);
+        _payOrCredit(escrowId, e.token, e.recipient, e.amount);
     }
 
     /// @notice Refunds 100% of locked ETH or ERC-20 back to `depositor` once
@@ -267,7 +288,26 @@ contract CreditAtomicSwap {
 
         e.status = STATUS_REFUNDED;
         emit Refunded(escrowId);
-        _pay(e.token, e.depositor, e.amount);
+        _payOrCredit(escrowId, e.token, e.depositor, e.amount);
+    }
+
+    /// @notice Withdraws any fallback `claimableTokens[token][msg.sender]` balance to `msg.sender`.
+    /// @param token Token contract address, or `address(0)` for native ETH.
+    /// @return amount Exact amount withdrawn.
+    function withdrawClaimable(address token) external nonReentrant returns (uint256 amount) {
+        return _withdrawClaimable(token, msg.sender);
+    }
+
+    /// @notice Withdraws any fallback `claimableTokens[token][msg.sender]` balance to an
+    ///         unblocked destination `to`.
+    /// @param token Token contract address, or `address(0)` for native ETH.
+    /// @param to Non-zero destination address to receive the funds.
+    /// @return amount Exact amount withdrawn.
+    function withdrawClaimable(
+        address token,
+        address to
+    ) external nonReentrant returns (uint256 amount) {
+        return _withdrawClaimable(token, to);
     }
 
     function _checkLock(
@@ -343,6 +383,58 @@ contract CreditAtomicSwap {
         );
     }
 
+    function _withdrawClaimable(address token, address to) private returns (uint256 amount) {
+        amount = claimableTokens[token][msg.sender];
+        if (to == address(0) || amount == 0) revert InvalidParameters();
+        claimableTokens[token][msg.sender] = 0;
+        emit ClaimableWithdrawn(token, msg.sender, to, amount);
+        _pay(token, to, amount);
+    }
+
+    function _payOrCredit(
+        bytes32 escrowId,
+        address token,
+        address beneficiary,
+        uint256 value
+    ) private {
+        if (!_tryPay(token, beneficiary, value)) {
+            claimableTokens[token][beneficiary] += value;
+            emit ClaimableCredited(escrowId, token, beneficiary, value);
+        }
+    }
+
+    function _pushGasCap() private view returns (uint256) {
+        uint256 rem = gasleft();
+        if (rem <= PUSH_GAS_RESERVE) return 0;
+        uint256 cap = rem - PUSH_GAS_RESERVE;
+        return cap > MAX_PUSH_GAS ? MAX_PUSH_GAS : cap;
+    }
+
+    function _tryPay(address token, address to, uint256 value) private returns (bool) {
+        uint256 gasCap = _pushGasCap();
+        if (gasCap == 0) return false;
+        if (token == address(0)) {
+            (bool ethOk, ) = to.call{gas: gasCap, value: value}("");
+            return ethOk;
+        }
+        if (token.code.length == 0) return false;
+        (bool beforeOk, uint256 balBefore) = _tryBalanceOf(token, address(this));
+        if (!beforeOk) return false;
+        (bool ok, bytes memory ret) = token.call{gas: gasCap}(
+            abi.encodeWithSelector(0xa9059cbb, to, value)
+        );
+        if (!ok) return false;
+        (bool afterOk, uint256 balAfter) = _tryBalanceOf(token, address(this));
+        if (!_returnedTrueOrNothing(ret)) {
+            if (!afterOk || balAfter != balBefore) revert TransferFailed();
+            return false;
+        }
+        if (!afterOk || balBefore < balAfter || balBefore - balAfter != value) {
+            revert TransferFailed();
+        }
+        return true;
+    }
+
     function _pay(address token, address to, uint256 value) private {
         if (token == address(0)) {
             (bool ok, ) = to.call{value: value}("");
@@ -350,6 +442,18 @@ contract CreditAtomicSwap {
         } else {
             _safeTransfer(token, to, value);
         }
+    }
+
+    function _tryBalanceOf(
+        address token,
+        address account
+    ) private view returns (bool ok, uint256 bal) {
+        bytes memory ret;
+        (ok, ret) = token.staticcall{gas: 50_000}(
+            abi.encodeWithSelector(0x70a08231, account)
+        );
+        if (!ok || ret.length < 32) return (false, 0);
+        return (true, abi.decode(ret, (uint256)));
     }
 
     function _balanceOf(address token, address account) private view returns (uint256) {

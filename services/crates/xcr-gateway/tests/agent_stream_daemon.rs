@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Metered streams paid by channel vouchers, end to end on a real daemon: a gateway sells three
-//! streams fetched from a small upstream server, and an agent with a scoped pocket buys them.
+//! streams fetched from a small upstream server, and an agent with a scoped account buys them.
 //! The channel is opened and closed on chain, so what the seller settles is checked against the
 //! node, not against the gateway's own word.
 
@@ -46,19 +46,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use xcr_cli::{WalletFile, cli_init_wallet, cli_shutdown_daemon};
-use xcr_gateway::agent_pay::{ScopedAgentPocket, ScopedAgentPolicy};
+use xcr_gateway::agent_pay::{ScopedAgentAccount, ScopedAgentPolicy};
 use xcr_gateway::agent_stream::client::{
     close, fetch_challenge, open_session, post_voucher, run_paid_stream, status, wait_until_ended,
 };
 use xcr_gateway::agent_stream::{StreamResource, StreamTerms, StreamUnit, UnitFramer};
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::{HttpResponseStream, http_exchange};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::json_string_field;
 use xcr_sdk::{PayChanVoucher, ZeroizingSeed};
 use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::{WalletFile, cli_init_wallet, cli_shutdown_daemon};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_STREAM_DAEMON_DATADIR";
 const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
@@ -290,13 +291,13 @@ fn start_seller_of(
     gw
 }
 
-/// A scoped agent pocket with its own key, registered and funded on the devnet.
-fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentPocket, Address) {
-    let kp = xcr_sdk::pocket_keypair(&seed);
+/// A scoped agent account with its own key, registered and funded on the devnet.
+fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentAccount, Address) {
+    let kp = xcr_sdk::account_keypair(&seed);
     let address = kp.address();
     let grant_from_miner = Amount::from_credits(20).unwrap();
-    let daily_limit = xcr_types::DEFAULT_POCKET_DAILY_LIMIT;
-    let (_, public_key, signature) = xcr_sdk::sign_pocket_registration(
+    let daily_limit = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
+    let (_, public_key, signature) = xcr_sdk::sign_account_registration(
         &DEVNET.chain_domain(),
         &seed,
         daily_limit,
@@ -304,7 +305,7 @@ fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentPocket, Address
     );
     rpc_call(
         node,
-        &NodeRpcRequest::RegisterPocket {
+        &NodeRpcRequest::RegisterAccount {
             address,
             public_key,
             grant_from_miner,
@@ -315,7 +316,7 @@ fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentPocket, Address
     )
     .unwrap();
     assert!(balance_of(address, node).bits() > 0);
-    let pocket = ScopedAgentPocket::new(
+    let account = ScopedAgentAccount::new(
         Some(ZeroizingSeed::new(seed)),
         ScopedAgentPolicy {
             max_per_call: Amount::from_bits(50_000),
@@ -327,13 +328,13 @@ fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentPocket, Address
         DEVNET,
         node,
     );
-    assert_eq!(pocket.pocket_address(), Some(address));
-    (pocket, address)
+    assert_eq!(account.account_address(), Some(address));
+    (account, address)
 }
 
 fn balance_of(address: Address, node: SocketAddr) -> Amount {
-    match rpc_call(node, &NodeRpcRequest::GetPocket { address }, RPC).unwrap() {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+    match rpc_call(node, &NodeRpcRequest::GetAccount { address }, RPC).unwrap() {
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -351,12 +352,12 @@ fn channel_on_chain(channel_id: Hash32, node: SocketAddr) -> (Amount, bool, Amou
 }
 
 fn seller_address(shop_seed: &[u8; 32]) -> Address {
-    xcr_sdk::pocket_keypair(&xcr_cli::cli_keys_seed(shop_seed)).address()
+    xcr_sdk::account_keypair(&xcr_wallet::cli_keys_seed(shop_seed)).address()
 }
 
 #[test]
 fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_voucher() {
-    xcr_cli::set_cli_network(DEVNET);
+    xcr_wallet::set_cli_network(DEVNET);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -505,7 +506,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     cli_init_wallet(&WalletFile::new(&buyer_wallet), buyer_seed, node).unwrap();
     let agent_seed = xcr_crypto::domain_hash(
         "XCR.GW.SCOPED_AGENT_SEED.V1",
-        &[&xcr_cli::cli_keys_seed(&buyer_seed)],
+        &[&xcr_wallet::cli_keys_seed(&buyer_seed)],
     )
     .0;
     let (_, mcp_agent_addr) = funded_agent(agent_seed, node);
@@ -665,7 +666,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
 
 #[test]
 fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
-    xcr_cli::set_cli_network(DEVNET);
+    xcr_wallet::set_cli_network(DEVNET);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -860,7 +861,7 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
 /// counted until it is reclaimed.
 #[test]
 fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
-    xcr_cli::set_cli_network(DEVNET);
+    xcr_wallet::set_cli_network(DEVNET);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -987,7 +988,7 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
         &NodeRpcRequest::ClosePayChannel {
             channel_id: idle_channel,
             cumulative_amount: Amount::ZERO,
-            voucher_sig65: Vec::new(),
+            voucher_signature_bytes: Vec::new(),
         },
         RPC,
     )
@@ -1002,7 +1003,7 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
         node,
         &NodeRpcRequest::ReclaimPayChannel {
             channel_id: idle_channel,
-            sig65: xcr_sdk::sign_paychan_reclaim(
+            signature_bytes: xcr_sdk::sign_paychan_reclaim(
                 &DEVNET.chain_domain(),
                 &[0xC2; 32],
                 &idle_channel,
@@ -1032,8 +1033,8 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
 
     // The seller's history has the stream's income, once.
     let history = xcr_sdk::EncryptedActivityLog::load(
-        &xcr_cli::sidecar_path_for_network(&shop, DEVNET, "history"),
-        &xcr_cli::cli_keys_seed(&shop_seed),
+        &xcr_wallet::sidecar_path_for_network(&shop, DEVNET, "history"),
+        &xcr_wallet::cli_keys_seed(&shop_seed),
     );
     let income: Vec<_> = history
         .entries()
@@ -1045,7 +1046,7 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
     assert_eq!(income[0].amount.bits(), 125);
     // No voucher is left to settle; the gateway remembers the two channels until their payer
     // may reclaim them.
-    let store = xcr_cli::sidecar_path_for_network(&shop, DEVNET, "stream-vouchers");
+    let store = xcr_wallet::sidecar_path_for_network(&shop, DEVNET, "stream-vouchers");
     let left: Vec<String> = fs::read_dir(&store)
         .map(|d| {
             d.flatten()

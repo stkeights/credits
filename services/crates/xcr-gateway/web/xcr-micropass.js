@@ -67,7 +67,11 @@
       const amount = this.getAttribute('amount') || '0.01';
       // Opened inside the click, or the browser blocks it. The visitor's wallet decides in that
       // window; this page only ever hears back if a payment was made.
-      const pop = window.open(wallet + '/micropass', 'xcr-micropass', 'popup,width=420,height=600');
+      const pop = window.open(
+        wallet + '/micropass?origin=' + encodeURIComponent(window.location.origin),
+        'xcr-micropass',
+        'popup,width=420,height=600'
+      );
       if (!pop) {
         this._busy = false;
         this.emit('xcr:micropass-closed', { reason: 'popup-blocked' });

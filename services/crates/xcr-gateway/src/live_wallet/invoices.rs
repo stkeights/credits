@@ -75,6 +75,31 @@ pub(super) struct Invoices {
     map: BTreeMap<String, Invoice>,
 }
 
+/// True if `invoice` is a valid unambiguous invoice token (1..=128 printable chars without `:`
+/// or `" (fee covered)"`, so `<invoice>: <memo>` never collides across invoices).
+pub(super) fn is_valid_invoice_token(invoice: &str) -> bool {
+    !invoice.is_empty()
+        && invoice.len() <= 128
+        && !invoice.contains(':')
+        && !invoice.contains(" (fee covered)")
+        && !invoice.chars().any(char::is_control)
+}
+
+/// Extracts the exact unambiguous invoice token named by a payment `memo`:
+/// - `<token> (fee covered)` -> `<token>` (when `<token>` is a valid invoice token)
+/// - `<token>: <user_memo>` -> `<token>` (before the first `": "`)
+/// - `<token>` -> `<token>`
+pub(super) fn memo_invoice_token(memo: &str) -> Option<&str> {
+    if memo.is_empty() {
+        return None;
+    }
+    if let Some(base) = memo.strip_suffix(" (fee covered)") {
+        return is_valid_invoice_token(base).then_some(base);
+    }
+    let token = memo.split_once(": ").map_or(memo, |(tok, _)| tok);
+    is_valid_invoice_token(token).then_some(token)
+}
+
 impl Invoices {
     /// Opens `invoice` at `expected_bits`. Opening it again at the same price changes nothing
     /// (a checkout page may ask twice); at another price it is refused.
@@ -85,8 +110,10 @@ impl Invoices {
         expires_unix: Option<u64>,
         now_unix: u64,
     ) -> Result<(), &'static str> {
-        if invoice.is_empty() || invoice.len() > 128 || expected_bits == 0 {
-            return Err("an invoice needs a name of 1 to 128 characters and a price");
+        if !is_valid_invoice_token(invoice) || expected_bits == 0 {
+            return Err(
+                "an invoice needs a valid token of 1 to 128 characters (without ':' or ' (fee covered)') and a price",
+            );
         }
         if let Some(existing) = self.map.get(invoice) {
             return if existing.expected_bits == expected_bits {
@@ -120,33 +147,19 @@ impl Invoices {
     }
 
     /// The open invoice a payment's memo names, with its price. Wallets write the reference
-    /// alone, as `<reference>: <memo>`, or this gateway as `<reference> (fee covered)`
-    /// (`super::checkout::memo_names_reference`).
+    /// alone, as `<reference>: <memo>`, or this gateway as `<reference> (fee covered)`.
     pub(super) fn named_by(&self, memo: &str) -> Option<(&str, u64)> {
-        references_in(memo)
-            .find_map(|r| self.map.get_key_value(r))
+        let token = memo_invoice_token(memo)?;
+        self.map
+            .get_key_value(token)
             .map(|(k, v)| (k.as_str(), v.expected_bits))
     }
 }
 
-/// Every reference a payment's memo may be naming, longest first.
-pub(super) fn references_in(memo: &str) -> impl Iterator<Item = &str> {
-    let fee_covered = memo.strip_suffix(" (fee covered)");
-    let mut cuts: Vec<&str> = memo.match_indices(": ").map(|(i, _)| &memo[..i]).collect();
-    cuts.reverse();
-    std::iter::once(memo)
-        .chain(fee_covered)
-        .chain(cuts)
-        .filter(|r| !r.is_empty())
-}
-
 /// The order a payment's memo names, for a webhook when the gateway has no intent for it: the
-/// memo up to `": "`, or without `" (fee covered)"`.
+/// exact invoice token up to `": "`, or without `" (fee covered)"`.
 pub(super) fn reference_of(memo: &str) -> Option<String> {
-    let r = memo
-        .strip_suffix(" (fee covered)")
-        .unwrap_or_else(|| memo.split_once(": ").map_or(memo, |(r, _)| r));
-    (!r.is_empty()).then(|| r.to_owned())
+    memo_invoice_token(memo).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -192,11 +205,15 @@ mod tests {
     fn a_memo_names_the_invoice_it_was_paid_for() {
         let mut book = Invoices::default();
         book.register("ORDER-1", 5, None, 0).unwrap();
-        book.register("A: B", 7, None, 0).unwrap();
+        // GW-11: Invoice identifiers containing ':' are rejected to prevent prefix ambiguity.
+        assert!(book.register("ORDER-1: SUB", 7, None, 0).is_err());
         assert_eq!(book.named_by("ORDER-1"), Some(("ORDER-1", 5)));
         assert_eq!(book.named_by("ORDER-1: Coffee"), Some(("ORDER-1", 5)));
+        assert_eq!(
+            book.named_by("ORDER-1: Coffee: Oat milk"),
+            Some(("ORDER-1", 5))
+        );
         assert_eq!(book.named_by("ORDER-1 (fee covered)"), Some(("ORDER-1", 5)));
-        assert_eq!(book.named_by("A: B: note"), Some(("A: B", 7)));
         assert_eq!(book.named_by("ORDER-10"), None);
         assert_eq!(book.named_by(""), None);
         assert_eq!(reference_of("ORDER-9: Tea").as_deref(), Some("ORDER-9"));

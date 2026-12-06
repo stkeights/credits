@@ -44,14 +44,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 
-use xcr_cli::offline::{OfflineAction, OfflineCtx, OfflineView, offline_receive_link, run};
-use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::http_request;
 use xcr_gateway::relay::{DeskResult, RelayDesk, serve_relay};
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::url_encode;
 use xcr_types::Amount;
+use xcr_wallet::offline::{OfflineAction, OfflineCtx, OfflineView, offline_receive_link, run};
+use xcr_wallet::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_RELAY_DAEMON_DATADIR";
 
@@ -112,7 +112,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -144,7 +144,7 @@ fn post_form(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
 #[test]
 fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
     // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+    xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -160,7 +160,7 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
     let shop_w = dir.join("shop.wallet");
     cli_init_wallet(&WalletFile::new(&sender_w), sender_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
-    let sender_seed = xcr_cli::cli_keys_seed(&sender_seed);
+    let sender_seed = xcr_wallet::cli_keys_seed(&sender_seed);
     let (shop, _) = cli_init_wallet(&WalletFile::new(&shop_w), [0x72; 32], node).unwrap();
     let shop_start = balance(&shop_w, node);
 

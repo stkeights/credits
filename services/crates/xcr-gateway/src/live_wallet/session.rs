@@ -42,15 +42,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use std::{fs, io};
 
-use xcr_cli::duress_pin::{read_wallet_file, unlock_and_pair};
-use xcr_cli::open_wallet_file;
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::{StealthKeypair, domain_hash};
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_crypto::{ct_eq_slice, domain_hash};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
-    PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, is_encrypted_wallet_bytes, seal_paired_wallet,
+    KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, is_encrypted_wallet_bytes,
+    is_paired_wallet_bytes, open_and_pair, open_any_wallet, reseal_slot, seal_paired_wallet,
 };
-use xcr_types::{Address, Amount, DEFAULT_POCKET_DAILY_LIMIT, Hash32, VaultState};
+use xcr_types::{Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, Hash32, VaultState};
+use xcr_wallet::duress_pin::{read_wallet_file, unlock_and_pair};
+use xcr_wallet::open_wallet_file;
 
 use super::unlock_limiter::UnlockRateLimiter;
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
@@ -87,9 +88,10 @@ impl LiveWalletGateway {
                     wallet_path: wallet_path.to_path_buf(),
                     unlocked_seed: None,
                     encrypted_on_disk: true,
-                    pocket_addr: Address::default(),
-                    stealth_meta: StealthKeypair::from_seed(&[1u8; 32]).meta_address(),
+                    account_addr: None,
+                    stealth_meta: None,
                     published_short_code: None,
+                    last_publish_attempt: None,
                     node_addr,
                     network_label,
                     network,
@@ -105,13 +107,9 @@ impl LiveWalletGateway {
                     invoices: super::invoices::Invoices::default(),
                     index: super::checkout_index::CheckoutIndex::default(),
                     sweep_wanted: false,
-                    http402_gate: crate::agent_pay::Http402Gate::new(
-                        StealthKeypair::from_seed(&[1u8; 32])
-                            .meta_address()
-                            .to_uri(),
-                        network.chain_id(),
-                    ),
-                    agent_pocket: crate::agent_pay::ScopedAgentPocket::new(
+                    http402_prices: Vec::new(),
+                    http402_gate: None,
+                    agent_account: crate::agent_pay::ScopedAgentAccount::new(
                         None,
                         crate::agent_pay::ScopedAgentPolicy::default(),
                         network,
@@ -178,21 +176,21 @@ impl LiveWalletGateway {
         }
         let seed = UnlockedSeed::new(seed, network);
         let sb = seed.as_bytes();
-        let pocket_kp = xcr_sdk::pocket_keypair(sb);
-        let pocket_addr = pocket_kp.address();
+        let account_kp = xcr_sdk::account_keypair(sb);
+        let account_addr = account_kp.address();
 
-        if let Ok(NodeRpcResponse::PocketInfo { found: false, .. }) = rpc_call(
+        if let Ok(NodeRpcResponse::AccountInfo { found: false, .. }) = rpc_call(
             node_addr,
-            &NodeRpcRequest::GetPocket {
-                address: pocket_addr,
+            &NodeRpcRequest::GetAccount {
+                address: account_addr,
             },
             LIVE_RPC_TIMEOUT,
         ) {
-            // Signed by the Pocket's own key for this network, with the protocol's default
+            // Signed by the Account's own key for this network, with the protocol's default
             // daily limit, as `xcr-cli init` registers a new wallet.
             let grant_from_miner = Amount::from_credits(20).unwrap();
-            let daily_limit = DEFAULT_POCKET_DAILY_LIMIT;
-            let (address, public_key, signature) = xcr_sdk::sign_pocket_registration(
+            let daily_limit = DEFAULT_ACCOUNT_DAILY_LIMIT;
+            let (address, public_key, signature) = xcr_sdk::sign_account_registration(
                 &seed.chain_domain(),
                 sb,
                 daily_limit,
@@ -200,7 +198,7 @@ impl LiveWalletGateway {
             );
             let _ = rpc_call(
                 node_addr,
-                &NodeRpcRequest::RegisterPocket {
+                &NodeRpcRequest::RegisterAccount {
                     address,
                     public_key,
                     grant_from_miner,
@@ -223,19 +221,19 @@ impl LiveWalletGateway {
             crate::agent_pay::Http402Gate::new(stealth_meta.to_uri(), network.chain_id());
         // The one time the checkout reads the history and the receipt book (`checkout_index`).
         let index = super::checkout_index::CheckoutIndex::build(
-            &xcr_cli::sidecar_path_for_network(&wallet_path, network, "history"),
+            &xcr_wallet::sidecar_path_for_network(&wallet_path, network, "history"),
             &crate::merchant::receipts_path(&wallet_path),
             sb,
         );
         let derived_agent_seed = domain_hash("XCR.GW.SCOPED_AGENT_SEED.V1", &[sb]).0;
         // The owner's policy for the agent and what it spent today outlive a restart.
-        let agent_pocket = crate::agent_pay::ScopedAgentPocket::new(
+        let agent_account = crate::agent_pay::ScopedAgentAccount::new(
             Some(ZeroizingSeed::new(derived_agent_seed)),
             crate::agent_pay::ScopedAgentPolicy::default(),
             network,
             node_addr,
         )
-        .with_state_file(xcr_cli::sidecar_path_for_network(
+        .with_state_file(xcr_wallet::sidecar_path_for_network(
             &wallet_path,
             network,
             "agent-policy",
@@ -245,9 +243,10 @@ impl LiveWalletGateway {
             wallet_path,
             unlocked_seed: Some(seed),
             encrypted_on_disk,
-            pocket_addr,
-            stealth_meta,
+            account_addr: Some(account_addr),
+            stealth_meta: Some(stealth_meta),
             published_short_code: None,
+            last_publish_attempt: None,
             node_addr,
             network_label,
             network,
@@ -263,8 +262,9 @@ impl LiveWalletGateway {
             invoices: super::invoices::Invoices::default(),
             index,
             sweep_wanted: false,
-            http402_gate,
-            agent_pocket,
+            http402_prices: Vec::new(),
+            http402_gate: Some(http402_gate),
+            agent_account,
             stream_resources: Vec::new(),
             stream_hub: None,
             micropass: super::micropass::MicropassSession::new(),
@@ -275,6 +275,7 @@ impl LiveWalletGateway {
         &mut self,
         peer_ip: IpAddr,
         password: &str,
+        current_password: Option<&str>,
     ) -> (&'static str, String) {
         let now = Instant::now();
         if !self.unlock_limiter.check_allowed(peer_ip, now) {
@@ -291,7 +292,135 @@ impl LiveWalletGateway {
             );
         }
         if let Some(ref current_seed) = self.unlocked_seed {
-            // The same two-slot file `xcr-cli` and the apps write.
+            let raw = match read_wallet_file(&self.wallet_path) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return (
+                        "404 Not Found",
+                        r#"{"ok":false,"error":"wallet file missing"}"#.to_owned(),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        "500 Internal Server Error",
+                        format!(
+                            r#"{{"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
+                    );
+                }
+            };
+            if self.encrypted_on_disk || is_encrypted_wallet_bytes(&raw) {
+                let Some(cur_pw) = current_password.filter(|p| !p.is_empty()) else {
+                    return (
+                        "409 Conflict",
+                        r#"{"ok":false,"error":"wallet is already encrypted and unlocked — supply current_password to rotate passphrase","password_required":true}"#
+                            .to_owned(),
+                    );
+                };
+                let paired_raw = if is_paired_wallet_bytes(&raw) {
+                    raw
+                } else {
+                    match open_and_pair(&raw, cur_pw) {
+                        Ok((_, Some(file))) => file.to_vec(),
+                        Ok((_, None)) => raw,
+                        Err(ref err @ KeystoreError::NewerFormat(_)) => {
+                            return (
+                                "500 Internal Server Error",
+                                format!(
+                                    r#"{{"ok":false,"error":"{}"}}"#,
+                                    json_escape(&err.to_string())
+                                ),
+                            );
+                        }
+                        Err(_) => {
+                            self.unlock_limiter.record_failure(peer_ip, now);
+                            return (
+                                "403 Forbidden",
+                                r#"{"ok":false,"error":"incorrect current wallet passphrase","password_required":true}"#
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                };
+                let opened = match open_any_wallet(&paired_raw, Some(cur_pw)) {
+                    Ok(o) => o,
+                    Err(ref err @ KeystoreError::NewerFormat(_)) => {
+                        return (
+                            "500 Internal Server Error",
+                            format!(
+                                r#"{{"ok":false,"error":"{}"}}"#,
+                                json_escape(&err.to_string())
+                            ),
+                        );
+                    }
+                    Err(_) => {
+                        self.unlock_limiter.record_failure(peer_ip, now);
+                        return (
+                            "403 Forbidden",
+                            r#"{"ok":false,"error":"incorrect current wallet passphrase","password_required":true}"#
+                                .to_owned(),
+                        );
+                    }
+                };
+                if !ct_eq_slice(opened.seed.as_bytes(), current_seed.master()) {
+                    self.unlock_limiter.record_failure(peer_ip, now);
+                    return (
+                        "403 Forbidden",
+                        r#"{"ok":false,"error":"current passphrase does not match the unlocked wallet","password_required":true}"#
+                            .to_owned(),
+                    );
+                }
+                self.unlock_limiter.record_success(peer_ip);
+                let resealed = match opened.slot {
+                    Some(slot) if is_paired_wallet_bytes(&paired_raw) => reseal_slot(
+                        &paired_raw,
+                        slot,
+                        opened.seed.as_bytes(),
+                        password,
+                        opened.role,
+                    )
+                    .map(|f| f.to_vec())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string())),
+                    _ => seal_wallet(current_seed.master(), password),
+                };
+                return match resealed {
+                    Ok(sealed) => {
+                        if let Err(e) = write_wallet_file(&self.wallet_path, &sealed) {
+                            return (
+                                "500 Internal Server Error",
+                                format!(
+                                    r#"{{"ok":false,"error":"{}"}}"#,
+                                    json_escape(&e.to_string())
+                                ),
+                            );
+                        }
+                        self.encrypted_on_disk = true;
+                        (
+                            "200 OK",
+                            r#"{"ok":true,"message":"✓ Wallet passphrase updated"}"#.to_owned(),
+                        )
+                    }
+                    Err(e) => (
+                        "400 Bad Request",
+                        format!(
+                            r#"{{"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
+                    ),
+                };
+            }
+            if raw.len() != 40
+                || !raw.starts_with(&PLAIN_WALLET_MAGIC)
+                || !ct_eq_slice(&raw[8..40], current_seed.master())
+            {
+                return (
+                    "409 Conflict",
+                    r#"{"ok":false,"error":"refusing to overwrite non-plaintext wallet file without current passphrase"}"#
+                        .to_owned(),
+                );
+            }
+            // Initial encryption of an unencrypted `XCRSEED1` wallet file on disk.
             match seal_wallet(current_seed.master(), password) {
                 Ok(sealed) => {
                     if let Err(e) = write_wallet_file(&self.wallet_path, &sealed) {
@@ -357,6 +486,12 @@ impl LiveWalletGateway {
                             reloaded.invoices = std::mem::take(&mut self.invoices);
                             reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
                             reloaded.stream_resources = std::mem::take(&mut self.stream_resources);
+                            reloaded.http402_prices = std::mem::take(&mut self.http402_prices);
+                            if let Some(gate) = reloaded.http402_gate.as_mut() {
+                                for (res, amt) in &reloaded.http402_prices {
+                                    gate.set_resource_price(res.clone(), *amt);
+                                }
+                            }
                             reloaded.stream_hub = self.stream_hub.take();
                             // The micropass window may be open across an unlock: keep its token.
                             std::mem::swap(&mut reloaded.micropass, &mut self.micropass);
@@ -437,9 +572,9 @@ pub(super) fn seal_wallet(seed: &[u8; 32], passphrase: &str) -> io::Result<Vec<u
 /// Writes a wallet file so that a crash never leaves half of one and no other user can read
 /// it, on Unix or Windows: an owner-only temporary file, `fsync`, then a rename over `path`
 /// and a sync of its folder. A wallet file a newer version of Credits wrote is never replaced
-/// (`xcr_cli::duress_pin::write_wallet_file`, the same write `xcr-cli` and the apps use).
+/// (`xcr_wallet::duress_pin::write_wallet_file`, the same write `xcr-cli` and the apps use).
 pub(super) fn write_wallet_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    xcr_cli::duress_pin::write_wallet_file(path, bytes)
+    xcr_wallet::duress_pin::write_wallet_file(path, bytes)
 }
 
 /// Before a recovery replaces the wallet file at `path` with a different wallet, copies the
@@ -465,4 +600,120 @@ pub(super) fn back_up_replaced_wallet(path: &Path) -> io::Result<Option<std::pat
     }
     write_wallet_file(&backup, &old)?;
     Ok(Some(backup))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-gw-session-{tag}-{}-{}",
+            std::process::id(),
+            &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn locked_encrypted_wallet_exposes_no_dummy_burn_or_stealth_addresses() {
+        let dir = scratch_dir("gw01");
+        let path = dir.join("merchant.wallet");
+        let node: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let gw1 = LiveWalletGateway::open(
+            &path,
+            Some("merchant-pass-99"),
+            node,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        let real_account = gw1.account_addr.expect("unlocked has pocket");
+        let real_stealth = gw1.stealth_meta.clone().expect("unlocked has stealth");
+        drop(gw1);
+
+        let mut locked = LiveWalletGateway::open(
+            &path,
+            None,
+            node,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        assert!(locked.unlocked_seed.is_none());
+        assert!(locked.account_addr.is_none());
+        assert!(locked.stealth_meta.is_none());
+        assert!(locked.http402_gate.is_none());
+        assert!(locked.receive_code().is_none());
+
+        let (st, body) = locked.handle_unlock_or_encrypt(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "merchant-pass-99",
+            None,
+        );
+        assert_eq!(st, "200 OK", "{body}");
+        assert_eq!(locked.account_addr, Some(real_account));
+        assert_eq!(locked.stealth_meta, Some(real_stealth));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_endpoint_refuses_overwriting_encrypted_wallet_without_current_passphrase_and_preserves_duress()
+     {
+        let dir = scratch_dir("gw02");
+        let path = dir.join("owner.wallet");
+        let node: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // Plaintext wallet can be encrypted once, then refuses unauthenticated overwrite.
+        let mut gw = LiveWalletGateway::open(
+            &path,
+            None,
+            node,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        assert!(!gw.encrypted_on_disk);
+        let (st, body) = gw.handle_unlock_or_encrypt(peer, "real-pass-1", None);
+        assert_eq!(st, "200 OK", "{body}");
+        assert!(gw.encrypted_on_disk);
+
+        // Pair a duress decoy slot on disk.
+        let decoy_seed =
+            xcr_wallet::duress_pin::set_duress_pin(&path, "real-pass-1", "9999", None).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        // Calling unlock while already unlocked without current_password MUST NOT overwrite!
+        let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", None);
+        assert_eq!(st, "409 Conflict", "{body}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // Wrong current_password MUST fail and count towards rate limiter without touching disk.
+        let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", Some("wrong-pass"));
+        assert_eq!(st, "403 Forbidden", "{body}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // Supplying the duress PIN as current_password while the real wallet is unlocked MUST fail.
+        let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", Some("9999"));
+        assert_eq!(st, "403 Forbidden", "{body}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // Correct current_password rotates ONLY the real slot and preserves the duress slot!
+        let (st, body) = gw.handle_unlock_or_encrypt(peer, "real-pass-2", Some("real-pass-1"));
+        assert_eq!(st, "200 OK", "{body}");
+        let rotated = fs::read(&path).unwrap();
+        assert!(open_any_wallet(&rotated, Some("real-pass-1")).is_err());
+        let real_opened = open_any_wallet(&rotated, Some("real-pass-2")).unwrap();
+        assert_eq!(
+            real_opened.seed.as_bytes(),
+            gw.unlocked_seed.as_ref().unwrap().master()
+        );
+        let decoy_opened = open_any_wallet(&rotated, Some("9999")).unwrap();
+        assert_eq!(decoy_opened.seed.as_bytes(), &decoy_seed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

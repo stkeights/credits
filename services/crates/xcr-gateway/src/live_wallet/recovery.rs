@@ -155,13 +155,22 @@ impl LiveWalletGateway {
             Ok(mut reloaded) => {
                 reloaded.webhook = self.webhook.clone();
                 reloaded.webhook_secret = self.webhook_secret.clone();
+                reloaded.invoices = std::mem::take(&mut self.invoices);
                 reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
+                reloaded.stream_resources = std::mem::take(&mut self.stream_resources);
+                reloaded.http402_prices = std::mem::take(&mut self.http402_prices);
+                if let Some(gate) = reloaded.http402_gate.as_mut() {
+                    for (res, amt) in &reloaded.http402_prices {
+                        gate.set_resource_price(res.clone(), *amt);
+                    }
+                }
+                std::mem::swap(&mut reloaded.micropass, &mut self.micropass);
                 *self = reloaded;
                 (
                     "200 OK",
                     format!(
                         r#"{{"recovered":true,"encrypted_on_disk":{encrypted_on_disk},"pocket_address":"{}"}}"#,
-                        self.pocket_addr
+                        self.account_addr.map(|a| a.to_string()).unwrap_or_default()
                     ),
                 )
             }
@@ -245,10 +254,18 @@ impl LiveWalletGateway {
 
     pub(super) fn handle_shamir_split(
         &mut self,
+        from_wallet_page: bool,
         k: u8,
         n: u8,
         password: &str,
     ) -> (&'static str, String) {
+        if !from_wallet_page {
+            return (
+                "403 Forbidden",
+                r#"{"ok":false,"error":"Only the wallet page can split recovery shares."}"#
+                    .to_owned(),
+            );
+        }
         let now = Instant::now();
         let peer_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         if !self.unlock_limiter.check_allowed(peer_ip, now) {
@@ -366,13 +383,22 @@ impl LiveWalletGateway {
                     Ok(mut reloaded) => {
                         reloaded.webhook = self.webhook.clone();
                         reloaded.webhook_secret = self.webhook_secret.clone();
+                        reloaded.invoices = std::mem::take(&mut self.invoices);
                         reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
+                        reloaded.stream_resources = std::mem::take(&mut self.stream_resources);
+                        reloaded.http402_prices = std::mem::take(&mut self.http402_prices);
+                        if let Some(gate) = reloaded.http402_gate.as_mut() {
+                            for (res, amt) in &reloaded.http402_prices {
+                                gate.set_resource_price(res.clone(), *amt);
+                            }
+                        }
+                        std::mem::swap(&mut reloaded.micropass, &mut self.micropass);
                         *self = reloaded;
                         (
                             "200 OK",
                             format!(
                                 r#"{{"ok":true,"encrypted_on_disk":{encrypted_on_disk},"pocket_address":"{}"}}"#,
-                                self.pocket_addr
+                                self.account_addr.map(|a| a.to_string()).unwrap_or_default()
                             ),
                         )
                     }
@@ -499,7 +525,7 @@ mod tests {
                 let mut gw = open(&path, None);
                 assert!(gw.unlocked_seed.is_none(), "an encrypted file opens locked");
                 let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-                let (status, body) = gw.handle_unlock_or_encrypt(peer, pass);
+                let (status, body) = gw.handle_unlock_or_encrypt(peer, pass, None);
                 assert_eq!(status, "200 OK", "{body}");
                 gw
             };

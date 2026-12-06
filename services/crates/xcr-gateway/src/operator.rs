@@ -77,7 +77,7 @@ pub const TOKEN_FILE_NAME: &str = "operator-token";
 /// Where the live gateway keeps the operator token for `wallet` on `network`: beside the wallet
 /// file, like its other sidecar files.
 pub fn token_path_for_wallet(wallet: &Path, network: NetworkProfile) -> PathBuf {
-    xcr_cli::sidecar_path_for_network(wallet, network, TOKEN_FILE_NAME)
+    xcr_wallet::sidecar_path_for_network(wallet, network, TOKEN_FILE_NAME)
 }
 
 /// Name of the agent token file (beside the wallet file, like [`TOKEN_FILE_NAME`]).
@@ -88,11 +88,11 @@ pub const AGENT_TOKEN_FILE_NAME: &str = "agent-token";
 /// listener. A new one is written at every start, owner-only, like the operator token.
 ///
 /// An AI agent can be talked into things by what it reads (prompt injection), so it never gets
-/// the operator token, which opens everything: sending from the owner's Pocket, the recovery
+/// the operator token, which opens everything: sending from the owner's Account, the recovery
 /// words, the agent's own spending policy. With the agent token it can only ask `/mcp`, whose
 /// budget, approvals and rate limit the gateway enforces (`crate::agent_pay`).
 pub fn agent_token_path_for_wallet(wallet: &Path, network: NetworkProfile) -> PathBuf {
-    xcr_cli::sidecar_path_for_network(wallet, network, AGENT_TOKEN_FILE_NAME)
+    xcr_wallet::sidecar_path_for_network(wallet, network, AGENT_TOKEN_FILE_NAME)
 }
 
 /// Where the standalone gateway keeps the operator token: `--data-dir`/[`TOKEN_FILE_NAME`].

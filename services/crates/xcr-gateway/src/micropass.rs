@@ -83,9 +83,9 @@
 //! - It also learns that a wallet answered at the address the button was pointed at.
 //!
 //! **The payment itself is on chain, and at `core-0.5.3` an ordinary private payment
-//! (`FastTransfer` to a one-time stealth address) names the payer's pocket address in the
+//! (`FastTransfer` to a one-time stealth address) names the payer's account address in the
 //! clear.** The recipient cannot be linked across payments, but the payer can: two sites that
-//! compare the transactions that paid them see the same pocket. The gateway cannot hide that;
+//! compare the transactions that paid them see the same account. The gateway cannot hide that;
 //! it would take a payment whose sender is shielded, which this core tag does not have.
 
 use std::path::Path;

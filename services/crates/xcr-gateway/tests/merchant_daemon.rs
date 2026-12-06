@@ -34,7 +34,7 @@
 
 //! Receipts, private refunds, travel-rule details and proof of reserves, end to end on a real
 //! daemon. The customer's side runs the same code as Credits Desktop and Credits Mobile
-//! (`xcr_cli::merchant`); the shop's side is the gateway's checkout and point of sale.
+//! (`xcr_wallet::merchant`); the shop's side is the gateway's checkout and point of sale.
 
 use std::env;
 use std::fs;
@@ -44,24 +44,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use xcr_cli::merchant::{
-    MerchantAction, MerchantCtx, MerchantView, check_reserves, run as run_merchant,
-};
-use xcr_cli::{
-    WalletFile, cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2,
-    cli_shutdown_daemon,
-};
 use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::operator::{OperatorToken, operator_request, token_path_for_wallet};
 use xcr_gateway::webhook::CheckoutIntent;
-use xcr_net::NodeRpcResponse;
+use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{http_request as wallet_http, json_bool_field, json_string_field};
 use xcr_sdk::payment_receipts::{
     TravelRuleData, TravelRuleParty, asks_travel_rule, receipt_key, receipt_url,
 };
 use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::merchant::{
+    MerchantAction, MerchantCtx, MerchantView, check_reserves, run as run_merchant,
+};
+use xcr_wallet::{
+    WalletFile, cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2,
+    cli_shutdown_daemon,
+};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_MERCHANT_DAEMON_DATADIR";
 
@@ -122,7 +122,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
-        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
 }
@@ -190,7 +190,7 @@ fn xcr(s: &str) -> Amount {
 #[test]
 fn shop_refunds_a_customer_privately_through_the_receipt() {
     // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+    xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -207,7 +207,7 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     cli_init_wallet(&WalletFile::new(&shop), [0xD2; 32], node).unwrap();
     cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
-    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
+    let customer_seed = xcr_wallet::cli_keys_seed(&customer_seed);
     let shop_gw = start_gateway(&shop, node);
     let gw = shop_gw.public;
 
@@ -339,7 +339,7 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     }
     let (_, amount, claimed, _, memo) = found.expect("refund found by the customer's scan");
     assert!(claimed);
-    // Sweeping a private output into the pocket costs its usual small claim fee.
+    // Sweeping a private output into the account costs its usual small claim fee.
     assert!(amount <= xcr("2") && amount > xcr("1.999"), "{amount:?}");
     assert_eq!(memo.as_deref(), Some("Refund: POS-21"));
     assert_eq!(balance(&customer, node), before_scan.saturating_add(amount));
@@ -380,9 +380,9 @@ fn alice(account: &str) -> TravelRuleParty {
 }
 
 #[test]
-fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
+fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_account() {
     // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+    xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -401,10 +401,10 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
     let (customer_addr, _) =
         cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
-    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
+    let customer_seed = xcr_wallet::cli_keys_seed(&customer_seed);
     let gw = start_gateway(&exchange, node).public;
 
-    // The exchange's deposit link pays its public pocket and asks for travel-rule details.
+    // The exchange's deposit link pays its public account and asks for travel-rule details.
     let (_, body) = http_request(
         gw,
         "GET",
@@ -472,10 +472,10 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
 
     // The exchange's book holds the IVMS101 details, with its name filled in from the link. The
     // gateway opens queued receipts on a thread of its own, so give it a moment.
-    let exchange_seed = xcr_cli::load_wallet_seed(&exchange).unwrap();
+    let exchange_seed = xcr_wallet::load_wallet_seed(&WalletFile::new(&exchange)).unwrap();
     let mut rows = Vec::new();
     for _ in 0..50 {
-        rows = xcr_cli::merchant::ReceiptBook::load(
+        rows = xcr_wallet::merchant::ReceiptBook::load(
             &xcr_gateway::merchant::receipts_path(&exchange),
             &exchange_seed,
         )
@@ -503,7 +503,7 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
 #[test]
 fn reserves_report_is_checked_against_live_balances() {
     // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+    xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -515,7 +515,7 @@ fn reserves_report_is_checked_against_live_balances() {
     let exchange_seed = [0xF1; 32];
     cli_init_wallet(&WalletFile::new(&exchange), exchange_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
-    let exchange_seed = xcr_cli::cli_keys_seed(&exchange_seed);
+    let exchange_seed = xcr_wallet::cli_keys_seed(&exchange_seed);
     cli_init_wallet(&WalletFile::new(dir.join("other.wallet")), [0xF2; 32], node).unwrap();
     let gw = start_gateway(&exchange, node).public;
 
@@ -525,7 +525,7 @@ fn reserves_report_is_checked_against_live_balances() {
 
     // The exchange owes 12.5 + 3 XCR and holds 20.
     let csv = "customer,balance\nalice@example,12.5\nbob@example,3\n";
-    let built = xcr_cli::merchant::build_reserves(
+    let built = xcr_wallet::merchant::build_reserves(
         "Example Exchange",
         csv,
         &[exchange_seed],
@@ -628,7 +628,7 @@ fn reserves_report_is_checked_against_live_balances() {
     assert!(!view.reserves.as_ref().unwrap().ok);
 
     // An exchange that owes more than it holds can't make a report.
-    let short = xcr_cli::merchant::build_reserves(
+    let short = xcr_wallet::merchant::build_reserves(
         "Example Exchange",
         "alice,500\n",
         &[exchange_seed],
@@ -639,8 +639,8 @@ fn reserves_report_is_checked_against_live_balances() {
     assert!(short.is_err());
 
     // Moving the reserves out after publishing is caught.
-    let other_addr = xcr_sdk::pocket_keypair(&xcr_cli::cli_keys_seed(&[0xF2; 32])).address();
-    xcr_cli::cli_free_transfer_with_seed(
+    let other_addr = xcr_sdk::account_keypair(&xcr_wallet::cli_keys_seed(&[0xF2; 32])).address();
+    xcr_wallet::cli_free_transfer_with_seed(
         &exchange_seed,
         &xcr_types::Hash32(other_addr.0).to_hex(),
         xcr("10"),

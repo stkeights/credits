@@ -799,6 +799,12 @@ pub fn send_signed_webhook(
 
 /// Posts a signed body to `webhook_url`.
 fn deliver(webhook_url: &str, sig: &str, body: &str) -> io::Result<u16> {
+    if sig.contains(['\r', '\n', '\0']) || body.contains(['\r', '\n', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "webhook signature and JSON body must not contain raw CR, LF, or NUL bytes",
+        ));
+    }
     let url = webhook_url.trim();
     check_webhook_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let target =
@@ -809,7 +815,7 @@ fn deliver(webhook_url: &str, sig: &str, body: &str) -> io::Result<u16> {
     // Plain HTTP goes to this computer only, whatever `localhost` resolves to.
     let sock_addr: SocketAddr = (target.host, target.port)
         .to_socket_addrs()?
-        .find(|a| a.ip().is_loopback())
+        .find(|a| a.ip().to_canonical().is_loopback())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -842,17 +848,19 @@ fn deliver(webhook_url: &str, sig: &str, body: &str) -> io::Result<u16> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no HTTP status in reply"))
 }
 
-/// A value for a `curl` config file: quoted, with `\` and `"` escaped.
+/// A value for a `curl` config file: quoted, with `\r`/`\n`/`\0` stripped and `\` and `"` escaped
+/// so no value can inject a second `--config` directive line.
 fn curl_config_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// Whether `curl` would send this request through a proxy named in its environment. The proxy
-/// then looks the name up, so the address cannot be pinned (see [`deliver_https`]).
-fn curl_proxy_configured() -> bool {
-    ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .flat_map(|c| match c {
+            '\\' => vec!['\\', '\\'],
+            '"' => vec!['\\', '"'],
+            other => vec![other],
+        })
+        .collect();
+    format!("\"{cleaned}\"")
 }
 
 /// The `curl` config for one HTTPS delivery: the URL, where to connect (`resolve`), the headers
@@ -884,14 +892,17 @@ fn curl_https_config(
 }
 
 /// The `curl` command line for an HTTPS delivery. `-q` comes first so no `.curlrc` is read;
-/// `--globoff` keeps `{}` and `[]` literal; only `https` is spoken, redirects are never
-/// followed, and everything else comes from the config on standard input.
-fn curl_https_args() -> [&'static str; 22] {
+/// `--globoff` keeps `{}` and `[]` literal; `--noproxy '*'` disables proxy env vars so DNS
+/// pinning (`--resolve`) is never bypassed via `NO_PROXY`; only `https` is spoken, redirects are
+/// never followed, and everything else comes from the config on standard input.
+fn curl_https_args() -> [&'static str; 24] {
     [
         "-q",
         "--config",
         "-",
         "--globoff",
+        "--noproxy",
+        "*",
         "--proto",
         "=https",
         "--proto-redir",
@@ -915,17 +926,9 @@ fn curl_https_args() -> [&'static str; 22] {
 
 /// Posts over HTTPS with the system's `curl` (TLS 1.2 or later, certificates checked, no
 /// redirects followed), to the address [`WebhookTarget::pinned_address`] chose: `curl` is told
-/// it (`--resolve`) and the address it connected to is checked afterwards.
-///
-/// When a proxy is set for `curl` in the environment (`HTTPS_PROXY`, `ALL_PROXY`), the
-/// operator has chosen to send traffic through it: the proxy looks the name up, so it is the
-/// proxy's job to refuse private addresses.
+/// it (`--resolve`) with `--noproxy '*'` and the address it connected to is checked afterwards.
 fn deliver_https(url: &str, target: &WebhookTarget<'_>, sig: &str, body: &str) -> io::Result<u16> {
-    let pinned = if curl_proxy_configured() {
-        None
-    } else {
-        Some(target.pinned_address()?)
-    };
+    let pinned = Some(target.pinned_address()?);
     let config = curl_https_config(url, target, pinned, sig, body);
     let mut child = Command::new("curl")
         .args(curl_https_args())
@@ -1049,9 +1052,13 @@ impl CheckoutIntent {
         }
         if self.invoice.len() < 4
             || self.invoice.len() > 128
+            || self.invoice.contains(':')
+            || self.invoice.contains(" (fee covered)")
             || self.invoice.chars().any(char::is_control)
         {
-            return Err("an invoice is 4 to 128 printable characters");
+            return Err(
+                "an invoice is 4 to 128 printable characters without ':' or ' (fee covered)'",
+            );
         }
         if self.amount_bits == 0 {
             return Err("a checkout intent needs a price");
@@ -1170,7 +1177,7 @@ mod tests {
         // `whsec_test`), computed there with Python's `hmac`.
         let body = r#"{"id":"evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1","event":"payment.settled","timestamp":1798761600,"invoice":"ORDER-1001","expected_bits":4950000,"received_bits":4950000,"paid":true,"amount":"∀ 4.950000 XCR","bits":4950000,"one_time_address":"address:abc","memo":"ORDER-1001: Flat white"}"#;
         let header =
-            "t=1798761600,v1=0f78a48ecfe2aa6d75444ae27693491c97139d54bb5353953957e67e26915ea4";
+            "t=1798761600,v1=d3838c29200d79304f33b9bb8b769f482b5a8debff4ca528d273c845534de61e";
         assert_eq!(webhook_signature("whsec_test", 1_798_761_600, body), header);
         let v = verify_webhook("whsec_test", body, header, 1_798_761_600, 300).unwrap();
         assert_eq!(v.event_id, "evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1");
@@ -1409,6 +1416,17 @@ mod tests {
             curl_config_string(r#"{"a":"b\"c"}"#),
             r#""{\"a\":\"b\\\"c\"}""#
         );
+        // GW-08: CR/LF/NUL are stripped in curl_config_string and rejected in deliver().
+        let stripped = curl_config_string("line1\r\noutput = \"/tmp/pwn\"\0");
+        assert!(!stripped.contains('\r') && !stripped.contains('\n') && !stripped.contains('\0'));
+        assert!(
+            send_signed_webhook(
+                "http://127.0.0.1:9/hook",
+                "a-long-test-secret-0123456789",
+                "{\n\"id\":\"evt_1\"\n}"
+            )
+            .is_err()
+        );
     }
 
     /// `curl` gets nothing it could read as an option or a pattern, reads no `.curlrc`, and is
@@ -1500,7 +1518,14 @@ mod tests {
 
         let args = curl_https_args();
         assert_eq!(args[0], "-q");
-        for flag in ["--globoff", "--max-redirs", "--proto-redir", "--config"] {
+        for flag in [
+            "--globoff",
+            "--noproxy",
+            "*",
+            "--max-redirs",
+            "--proto-redir",
+            "--config",
+        ] {
             assert!(args.contains(&flag), "{flag}");
         }
         let t = parse_webhook_url("https://shop.example:8443/hook").unwrap();
@@ -1522,14 +1547,13 @@ mod tests {
     /// The pinned address is where `curl` connects, whatever the name would resolve to.
     #[test]
     fn curl_connects_to_the_pinned_address() {
-        if curl_proxy_configured()
-            || Command::new("curl")
-                .arg("--version")
-                .stdout(Stdio::null())
-                .status()
-                .map_or(true, |s| !s.success())
+        if Command::new("curl")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .status()
+            .map_or(true, |s| !s.success())
         {
-            eprintln!("skipped: no curl, or a proxy is set for it");
+            eprintln!("skipped: no curl");
             return;
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

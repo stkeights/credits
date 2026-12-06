@@ -47,7 +47,7 @@
 //!
 //! Methods:
 //! - `xcr_chainInfo` -> live epoch, supply, burned fees, active miners, and WAL state root
-//! - `xcr_getBalance` -> Pocket balance, nonce, and `<256B` Merkle account proof verification
+//! - `xcr_getBalance` -> Account balance, nonce, and `<256B` Merkle account proof verification
 //! - `xcr_getMerkleProof` -> raw hex Merkle branch + authenticated root
 //! - `xcr_supplyCheck` -> supply check: every coin and token accounted for
 //! - `xcr_getTokens` -> native bearer multi-asset registry & balances
@@ -57,7 +57,7 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{CredEvalContext, CredScript, decode_witness_stack, hex_decode, hex_encode};
 use xcr_types::{Address, Hash32};
 use xcr_zk::{StateInclusionProof, StateLeaf};
@@ -169,7 +169,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
             timeout,
         ) {
             Ok(NodeRpcResponse::SupplyAndContractsSummary {
-                pockets_total,
+                accounts_total,
                 stealth_utxos_total,
                 locked_contracts_total,
                 circulating_supply,
@@ -182,7 +182,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                 let _ = write!(
                     out,
                     r#"{{"pockets_total":"{}","stealth_utxos_total":"{}","locked_contracts_total":"{}","circulating_supply":"{}","total_burned":"{}","delta_conservation_verified":{},"open_script_vaults":{},"group_pledges":["#,
-                    pockets_total.format_symbolic(),
+                    accounts_total.format_symbolic(),
                     stealth_utxos_total.format_symbolic(),
                     locked_contracts_total.format_symbolic(),
                     circulating_supply.format_symbolic(),
