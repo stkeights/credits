@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
-# to match the current `HEAD` commit SHA of `xcr-immutable`, `xcr-core`, `xcr-ui`, and `xcr-tui`.
+# to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
+# `xcr-client-shared` (fallback `xcr-ui`), `xcr-operator-keys` (fallback `xcr-keys`), and `xcr-tui`.
 
 set -eu
 
@@ -14,27 +15,46 @@ repo_head() {
     git -C "$dir" rev-parse HEAD
 }
 
-IMM_SHA="$(repo_head xcr-immutable)"
+preferred_head() {
+    sha="$(repo_head "$1")"
+    if [ -n "$sha" ]; then
+        printf '%s\n' "$sha"
+    else
+        repo_head "$2"
+    fi
+}
+
+PROTO_SHA="$(preferred_head xcr-protocol xcr-immutable)"
 CORE_SHA="$(repo_head xcr-core)"
-UI_SHA="$(repo_head xcr-ui)"
+SHARED_SHA="$(preferred_head xcr-client-shared xcr-ui)"
+KEYS_SHA="$(preferred_head xcr-operator-keys xcr-keys)"
 TUI_SHA="$(repo_head xcr-tui)"
 
-if [ -n "$IMM_SHA" ] && [ -f "$CORE_ROOT/contrib/repro/xcr-immutable.rev" ]; then
-    cat > "$CORE_ROOT/contrib/repro/xcr-immutable.rev" <<EOF
-# Pinned xcr-immutable Git revision for reproducible builds and CI (ARCH-01 / ARCH-02).
+if [ -n "$PROTO_SHA" ]; then
+    for rev_name in xcr-protocol xcr-immutable; do
+        rev_file="$CORE_ROOT/contrib/repro/$rev_name.rev"
+        if [ -f "$rev_file" ]; then
+            cat > "$rev_file" <<EOF
+# Pinned $rev_name Git revision for reproducible builds and CI (ARCH-01 / ARCH-02).
 # Must be a lowercase 40-hex commit SHA for every release tag (v*); HEAD is allowed only during
 # local uncommitted development and is refused on release tags.
-$IMM_SHA
+$PROTO_SHA
 EOF
+        fi
+    done
 fi
 
-for repo in xcr-core xcr-gateway xcr-keys xcr-tui xcr-tui-linux xcr-tui-windows xcr-ui xcr-desktop xcr-android xcr-ios xcr-chain-review; do
+for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-tui xcr-client-shared xcr-ui xcr-desktop xcr-android xcr-ios xcr-web-wallet xcr-explorer; do
     repo_dir="$PARENT_ROOT/$repo"
     [ -d "$repo_dir" ] || continue
-    find "$repo_dir" -maxdepth 3 -name Cargo.toml | while IFS= read -r manifest; do
-        [ -n "$IMM_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-immutable\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$IMM_SHA\"|g" "$manifest"
+    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust"; do
+        [ -e "$sub" ] || continue
+        find "$sub" -maxdepth 3 -name Cargo.toml 2>/dev/null
+    done | sort -u | while IFS= read -r manifest; do
+        [ -n "$PROTO_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-(protocol|immutable)\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$PROTO_SHA\"|g" "$manifest"
         [ -n "$CORE_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-core\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$CORE_SHA\"|g" "$manifest"
-        [ -n "$UI_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-ui\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$UI_SHA\"|g" "$manifest"
+        [ -n "$SHARED_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-(client-shared|ui)\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$SHARED_SHA\"|g" "$manifest"
+        [ -n "$KEYS_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-(operator-keys|keys)\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$KEYS_SHA\"|g" "$manifest"
         [ -n "$TUI_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-tui\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$TUI_SHA\"|g" "$manifest"
         rm -f "$manifest.bak"
     done

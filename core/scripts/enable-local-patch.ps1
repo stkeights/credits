@@ -10,66 +10,139 @@ $ErrorActionPreference = "Stop"
 $CoreRoot = Split-Path -Parent $PSScriptRoot
 $ParentRoot = Split-Path -Parent $CoreRoot
 
-$ImmutablePatch = @"
-[patch."https://github.com/xcr-org/xcr-immutable.git"]
-xcr-types = { path = "../xcr-immutable/crates/money/xcr-types" }
-xcr-codec = { path = "../xcr-immutable/crates/messages/xcr-codec" }
-xcr-net-protocol = { path = "../xcr-immutable/crates/messages/xcr-net-protocol" }
-xcr-os-rng = { path = "../xcr-immutable/crates/crypto/xcr-os-rng" }
-xcr-crypto = { path = "../xcr-immutable/crates/crypto/xcr-crypto" }
-xcr-zk = { path = "../xcr-immutable/crates/proofs/xcr-zk" }
-xcr-stark = { path = "../xcr-immutable/crates/proofs/xcr-stark" }
-xcr-ponc = { path = "../xcr-immutable/crates/consensus/xcr-ponc" }
-xcr-consensus = { path = "../xcr-immutable/crates/consensus/xcr-consensus" }
-xcr-net-operator = { path = "../xcr-immutable/crates/seal/xcr-net-operator" }
-xcr-state = { path = "../xcr-immutable/crates/ledger/xcr-state" }
-xcr-contracts = { path = "../xcr-immutable/crates/contracts/xcr-contracts" }
-xcr-request-handlers = { path = "../xcr-immutable/crates/contracts/xcr-request-handlers" }
-"@
-
-$CorePatch = @"
-[patch."https://github.com/xcr-org/xcr-core.git"]
-xcr-net-link = { path = "../xcr-core/crates/xcr-net-link" }
-xcr-storage = { path = "../xcr-core/crates/xcr-storage" }
-xcr-release = { path = "../xcr-core/crates/xcr-release" }
-xcr-secrets = { path = "../xcr-core/crates/xcr-secrets" }
-xcr-durable-fs = { path = "../xcr-core/crates/xcr-durable-fs" }
-xcr-sdk = { path = "../xcr-core/crates/xcr-sdk" }
-xcr-gpu-sys = { path = "../xcr-core/crates/xcr-gpu-sys" }
-xcr-node = { path = "../xcr-core/crates/xcr-node" }
-xcr-node-ledger = { path = "../xcr-core/crates/xcr-node-ledger" }
-xcr-node-update-daemon = { path = "../xcr-core/crates/xcr-node-update-daemon" }
-xcr-wallet = { path = "../xcr-core/crates/xcr-wallet" }
-xcr-cli = { path = "../xcr-core/crates/xcr-cli" }
-"@
-
-$UiPatch = @"
-[patch."https://github.com/xcr-org/xcr-ui.git"]
-xcr-ui = { path = "../xcr-ui/crates/xcr-ui" }
-xcr-mobile = { path = "../xcr-ui/crates/xcr-mobile" }
-xcr-multichain = { path = "../xcr-ui/crates/xcr-multichain" }
-"@
-
-$TuiPatch = @"
-[patch."https://github.com/xcr-org/xcr-tui.git"]
-xcr-tui = { path = "../xcr-tui" }
-"@
-
-$RepoPatches = [ordered]@{
-    "xcr-core"         = @($ImmutablePatch)
-    "xcr-gateway"      = @($ImmutablePatch, $CorePatch)
-    "xcr-keys"         = @($ImmutablePatch, $CorePatch)
-    "xcr-tui"          = @($ImmutablePatch, $CorePatch)
-    "xcr-tui-linux"    = @($ImmutablePatch, $CorePatch, $TuiPatch)
-    "xcr-tui-windows"  = @($ImmutablePatch, $CorePatch, $TuiPatch)
-    "xcr-ui"           = @($ImmutablePatch, $CorePatch)
-    "xcr-chain-review" = @($ImmutablePatch, $CorePatch)
-    "xcr-desktop"      = @($ImmutablePatch, $CorePatch, $UiPatch)
-    "xcr-android"      = @($ImmutablePatch, $CorePatch, $UiPatch)
-    "xcr-ios"          = @($ImmutablePatch, $CorePatch, $UiPatch)
+function Resolve-SiblingRepo([string]$Preferred, [string]$Fallback) {
+    if (Test-Path (Join-Path $ParentRoot $Preferred)) { return $Preferred }
+    return $Fallback
 }
 
-foreach ($entry in $RepoPatches.GetEnumerator()) {
+function Get-RepoManifests([string]$RepoDir) {
+    $out = @()
+    $rootToml = Join-Path $RepoDir "Cargo.toml"
+    if (Test-Path $rootToml) { $out += (Get-Item -LiteralPath $rootToml) }
+    foreach ($sub in @("crates", "tools", "src-tauri", "rust")) {
+        $subDir = Join-Path $RepoDir $sub
+        if (-not (Test-Path $subDir)) { continue }
+        $stack = New-Object System.Collections.Generic.Stack[string]
+        $stack.Push($subDir)
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            $toml = Join-Path $cur "Cargo.toml"
+            if (Test-Path $toml) { $out += (Get-Item -LiteralPath $toml) }
+            foreach ($child in [System.IO.Directory]::GetDirectories($cur)) {
+                $leaf = [System.IO.Path]::GetFileName($child)
+                if ($leaf -in @("target", ".git", ".agent-targets", "node_modules", "dist", "pkg")) { continue }
+                $stack.Push($child)
+            }
+        }
+    }
+    return $out
+}
+
+function Get-PackageEntries([string]$RepoName) {
+    $repoDir = Join-Path $ParentRoot $RepoName
+    if (-not (Test-Path $repoDir)) { return @() }
+    $entries = @()
+    foreach ($m in (Get-RepoManifests $repoDir)) {
+        if ($m.DirectoryName -like "*\tools\*") { continue }
+        $lines = [System.IO.File]::ReadAllLines($m.FullName)
+        $inPkg = $false
+        $pkgName = $null
+        foreach ($line in $lines) {
+            $t = $line.Trim()
+            if ($t.StartsWith("[")) {
+                $inPkg = ($t -eq "[package]")
+                continue
+            }
+            if ($inPkg -and $t -match '^name\s*=\s*"([^"]+)"') {
+                $pkgName = $Matches[1]
+                break
+            }
+        }
+        if ($pkgName) {
+            $rel = $m.DirectoryName.Substring($repoDir.Length).TrimStart('\', '/').Replace('\', '/')
+            $relPath = if ($rel) { "../$RepoName/$rel" } else { "../$RepoName" }
+            $entries += "$pkgName = { path = `"$relPath`" }"
+        }
+    }
+    return ($entries | Sort-Object -Unique)
+}
+
+function Build-PatchSection([string]$GitUrl, [string[]]$Lines) {
+    if (-not $Lines -or $Lines.Count -eq 0) { return $null }
+    return "[patch.`"$GitUrl`"]`n" + ($Lines -join "`n")
+}
+
+$ProtoRepo = Resolve-SiblingRepo "xcr-protocol" "xcr-immutable"
+$ProtoEntries = Get-PackageEntries $ProtoRepo
+if ($ProtoEntries.Count -eq 0) {
+    $ProtoEntries = @(
+        "xcr-types = { path = `"../$ProtoRepo/crates/money/xcr-types`" }",
+        "xcr-codec = { path = `"../$ProtoRepo/crates/messages/xcr-codec`" }",
+        "xcr-net-protocol = { path = `"../$ProtoRepo/crates/messages/xcr-net-protocol`" }",
+        "xcr-os-rng = { path = `"../$ProtoRepo/crates/crypto/xcr-os-rng`" }",
+        "xcr-crypto = { path = `"../$ProtoRepo/crates/crypto/xcr-crypto`" }",
+        "xcr-zk = { path = `"../$ProtoRepo/crates/proofs/xcr-zk`" }",
+        "xcr-stark = { path = `"../$ProtoRepo/crates/proofs/xcr-stark`" }",
+        "xcr-ponc = { path = `"../$ProtoRepo/crates/consensus/xcr-ponc`" }",
+        "xcr-consensus = { path = `"../$ProtoRepo/crates/consensus/xcr-consensus`" }",
+        "xcr-net-operator = { path = `"../$ProtoRepo/crates/seal/xcr-net-operator`" }",
+        "xcr-state = { path = `"../$ProtoRepo/crates/ledger/xcr-state`" }",
+        "xcr-contracts = { path = `"../$ProtoRepo/crates/contracts/xcr-contracts`" }",
+        "xcr-request-handlers = { path = `"../$ProtoRepo/crates/contracts/xcr-request-handlers`" }"
+    )
+}
+
+$CoreEntries = @(
+    'xcr-net-socket = { path = "../xcr-core/crates/xcr-net-socket" }',
+    'xcr-p2p = { path = "../xcr-core/crates/xcr-p2p" }',
+    'xcr-wal-store = { path = "../xcr-core/crates/xcr-wal-store" }',
+    'xcr-release = { path = "../xcr-core/crates/xcr-release" }',
+    'xcr-secrets = { path = "../xcr-core/crates/xcr-secrets" }',
+    'xcr-durable-fs = { path = "../xcr-core/crates/xcr-durable-fs" }',
+    'xcr-sdk = { path = "../xcr-core/crates/xcr-sdk" }',
+    'xcr-gpu-sys = { path = "../xcr-core/crates/xcr-gpu-sys" }',
+    'xcr-node = { path = "../xcr-core/crates/xcr-node" }',
+    'xcr-headless-node = { path = "../xcr-core/crates/xcr-headless-node" }',
+    'xcr-ledger-executor = { path = "../xcr-core/crates/xcr-ledger-executor" }',
+    'xcr-self-update = { path = "../xcr-core/crates/xcr-self-update" }',
+    'xcr-wallet = { path = "../xcr-core/crates/xcr-wallet" }',
+    'xcr-cli = { path = "../xcr-core/crates/xcr-cli" }'
+)
+
+$SharedRepo = Resolve-SiblingRepo "xcr-client-shared" "xcr-ui"
+$SharedEntries = Get-PackageEntries $SharedRepo
+if ($SharedEntries.Count -eq 0) {
+    $SharedEntries = @(
+        "$SharedRepo = { path = `"../$SharedRepo/crates/$SharedRepo`" }",
+        "xcr-mobile = { path = `"../$SharedRepo/crates/xcr-mobile`" }",
+        "xcr-multichain = { path = `"../$SharedRepo/crates/xcr-multichain`" }"
+    )
+}
+
+$TuiEntries = Get-PackageEntries "xcr-tui"
+if ($TuiEntries.Count -eq 0) {
+    $TuiEntries = @('xcr-tui = { path = "../xcr-tui" }')
+}
+
+$RepoKinds = [ordered]@{
+    "xcr-core"          = @("proto")
+    "xcr-gateway"       = @("proto", "core")
+    "xcr-operator-keys" = @("proto", "core")
+    "xcr-keys"          = @("proto", "core")
+    "xcr-tui"           = @("proto", "core")
+    "xcr-client-shared" = @("proto", "core")
+    "xcr-ui"            = @("proto", "core")
+    "xcr-desktop"       = @("proto", "core", "shared")
+    "xcr-android"       = @("proto", "core", "shared")
+    "xcr-ios"           = @("proto", "core", "shared")
+    "xcr-web-wallet"    = @("proto", "core", "shared")
+    "xcr-explorer"      = @("proto", "core", "shared")
+    "xcr-tui-linux"     = @("proto", "core", "tui")
+    "xcr-tui-windows"   = @("proto", "core", "tui")
+    "xcr-chain-review"  = @("proto", "core")
+}
+
+foreach ($entry in $RepoKinds.GetEnumerator()) {
     $repoDir = Join-Path $ParentRoot $entry.Key
     if (-not (Test-Path $repoDir)) { continue }
     $cargoDir = Join-Path $repoDir ".cargo"
@@ -81,11 +154,50 @@ foreach ($entry in $RepoPatches.GetEnumerator()) {
         }
         continue
     }
+    if ($entry.Key -in @("xcr-tui-linux", "xcr-tui-windows", "xcr-chain-review")) { continue }
+
+    $manifests = Get-RepoManifests $repoDir
+    if ($manifests.Count -eq 0) { continue }
+    $combinedText = ($manifests | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+
+    $sections = @()
+    foreach ($kind in $entry.Value) {
+        switch ($kind) {
+            "proto" {
+                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-immutable.git")) {
+                    if ($combinedText.Contains($url)) {
+                        $sections += (Build-PatchSection $url $ProtoEntries)
+                    }
+                }
+            }
+            "core" {
+                $url = "https://github.com/xcr-org/xcr-core.git"
+                if ($combinedText.Contains($url)) {
+                    $sections += (Build-PatchSection $url $CoreEntries)
+                }
+            }
+            "shared" {
+                foreach ($url in @("https://github.com/xcr-org/xcr-client-shared.git", "https://github.com/xcr-org/xcr-ui.git")) {
+                    if ($combinedText.Contains($url)) {
+                        $sections += (Build-PatchSection $url $SharedEntries)
+                    }
+                }
+            }
+            "tui" {
+                $url = "https://github.com/xcr-org/xcr-tui.git"
+                if ($combinedText.Contains($url)) {
+                    $sections += (Build-PatchSection $url $TuiEntries)
+                }
+            }
+        }
+    }
+    if ($sections.Count -eq 0) { continue }
+
     if (-not (Test-Path $cargoDir)) {
         New-Item -ItemType Directory -Path $cargoDir | Out-Null
     }
     $header = "# Generated by xcr-core/scripts/enable-local-patch.ps1 (gitignored).`n`n"
-    $body = $header + ($entry.Value -join "`n`n") + "`n"
+    $body = $header + ($sections -join "`n`n") + "`n"
     [System.IO.File]::WriteAllText($patchFile, $body)
     Write-Output "Enabled $patchFile"
 }

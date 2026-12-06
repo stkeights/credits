@@ -2,9 +2,9 @@
 
 # Naming migration (`0.5.8`)
 
-**Applies to:** `xcr-immutable`, `xcr-core` and every downstream Rust repository · **Decided by Sam, 2026-12-06**
+**Applies to:** `xcr-protocol` *(formerly `xcr-immutable`)*, `xcr-core` and every downstream repository across `github.com/xcr-org` · **Decided by Sam, 2026-12-06**
 
-Identifiers across the workspace were renamed to standard cryptographic, mathematical and financial terminology. **Only Rust identifiers changed.** No domain-separation string (`"XCR.…"`), WAL / RPC / sync tag number, field order, byte layout, JSON key, CLI flag or user-facing string changed, so every digest, signature, state root and pinned vector is byte-for-byte what it was. (`XCR.STATE.POCKET_LEAF.V4`, `XCR.POCKET.REGISTER.V1` and `XCR.STORAGE.WAL_MAC.V1` keep their historical spelling because they are hashed.) The `sha256=` column of every pinned vector file is unchanged; only labels derived from Rust variant names were re-blessed.
+Repositories, crates, source files and Rust identifiers across the Credits ecosystem were aligned to standard cryptographic, systems, networking and financial terminology. **Only repository, crate, module/file and Rust identifier names changed.** No domain-separation string (`"XCR.…"`), WAL / RPC / sync tag number, field order, byte layout, JSON key, CLI flag or user-facing string changed, so every digest, signature, state root and pinned vector is byte-for-byte what it was. (`XCR.STATE.POCKET_LEAF.V4`, `XCR.POCKET.REGISTER.V1` and `XCR.STORAGE.WAL_MAC.V1` keep their historical spelling because they are hashed.) The `sha256=` column of every pinned vector file is unchanged; only labels derived from Rust variant names were re-blessed.
 
 ## Migrating a branch
 
@@ -66,5 +66,63 @@ Every identifier containing `Pocket` / `pocket` / `POCKET` now says `Account` / 
 Two names avoid existing items: `verify_pocket_sig` → `verify_address_sig` and `verify_pocket_sig_in` → `verify_address_sig_in` (`verify_account_sig*` and `verify_owner_sig*` already mean something else).
 
 **Unchanged on purpose:** the hashed domain strings above, and user-facing text in the apps and CLI ("Spending Pocket", "Pocket Address"), which is product copy, not an identifier. Release-probe checkpoint labels (for example `contracts.pocket_registration` in `release_suite_components.txt`) also keep their spelling, so a shadow run still compares like with like across versions.
+
+---
+
+## Repository architecture (14 focused repositories)
+
+| Old repository | Canonical repository | Scope and structural changes |
+| :--- | :--- | :--- |
+| `xcr-immutable` | **`xcr-protocol`** (`https://github.com/xcr-org/xcr-protocol`) | 14 pure deterministic protocol, consensus, cryptography, proof, state and wire crates; zero external dependencies and zero network sockets (`unsafe` forbidden in 13 of 14, isolated solely to `xcr-csprng`). |
+| `xcr-core` | **`xcr-core`** | 18 zero-dependency core runtime, storage, P2P mesh, node, self-updater, wallet, CLI and verification crates (`unsafe` forbidden in 15 of 18). |
+| `xcr-gateway` *(monolith)* | **`xcr-gateway`** | 5 headless HTTP/POS/HTTP-402/MCP/relay workspace crates (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`). |
+| *(extracted from `xcr-gateway`)* | **`xcr-web-wallet`** | Loopback-only browser wallet UI and standalone sandbox. |
+| *(extracted from `xcr-gateway`)* | **`xcr-explorer`** | Keyless read-only public network status and validator snapshotter. |
+| *(extracted from `xcr-gateway`)* | **`xcr-evm-swaps`** | Immutable Solidity EVM atomic-swap contract (`CreditAtomicSwap.sol`) and Hardhat test suite. |
+| `xcr-ui` (+ retired `xcr-chain-review`) | **`xcr-client-shared`** | Shared `egui` design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and unified feature-gated `xcr-multichain` (`xcr-chain-review` retired). |
+| `xcr-tui`, `xcr-tui-linux`, `xcr-tui-windows` | **`xcr-tui`** | Unified cross-platform terminal workspace (`xcr-tui`, `xcr-tui-node`, `xcr-tui-wallet`, `packaging/{linux,windows}/`; separate OS repos retired). |
+| `xcr-keys` | **`xcr-operator-keys`** | Air-gapped custodian key-ceremony utility (`crates/xcr-operator-keys`). |
+| `xcr-desktop`, `xcr-ios`, `xcr-android` | **`xcr-desktop`**, **`xcr-ios`**, **`xcr-android`** | Windowed desktop and native mobile platform applications. |
+| `xcr-websites` | **`xcr-web`** | Public websites (`xcr-credits.{com,org,dev,net}`), brand assets and source-generated developer reference (`scripts/dev-site.rs`). |
+
+---
+
+## Protocol rules crate and source-file architecture (`xcr-protocol`, 14 crates)
+
+| Old crate path | Canonical crate path | Canonical source modules (renamed / relocated) |
+| :--- | :--- | :--- |
+| `crates/money/xcr-types` | **`crates/primitives/xcr-primitives`** | `account_state.rs`, `vault_state.rs`, `state_commitment.rs`, `credchip_status.rs`, `inheritance.rs` |
+| `crates/messages/xcr-codec` | **`crates/messages/xcr-codec`** | Pure hex, base64url and wire codecs |
+| `crates/crypto/xcr-os-rng` | **`crates/sys/xcr-csprng`** | `csprng.rs`, `zeroize.rs` *(dual-stack UDP socket FFI moved to `xcr-core/crates/xcr-net-socket`)* |
+| `crates/crypto/xcr-crypto` | **`crates/crypto/xcr-crypto`** | `edwards25519.rs`, `schnorr25519.rs`, `hybrid_handshake.rs`, `session_cipher.rs`, `fors.rs`, `key_rotation_cert.rs`, `signing_keys.rs`, `wots_merkle.rs`, `sha256.rs`, `domain_hash.rs`, `constant_time.rs`, `zeroize.rs` |
+| `crates/proofs/xcr-zk` | **`crates/proofs/xcr-bulletproofs`** | `pedersen.rs`, `bulletproof.rs`, `borromean_range.rs`, `confidential_balance.rs`, `iso20022_receipt.rs` *(`light_client.rs` moved to `xcr-state`)* |
+| `crates/proofs/xcr-stark` *(engine + circuits)* | **`crates/proofs/xcr-stark`** + **`crates/proofs/xcr-stark-circuits`** | `xcr-stark`: pure Goldilocks / RPO-256 / FRI IOP engine; `xcr-stark-circuits`: `pool.rs`, `pool_air.rs`, `pool_tx.rs`, `association_set_air.rs`, `association_set_proof.rs`, `pq_reserves.rs`, `holder_signal.rs` |
+| `crates/consensus/xcr-ponc` | **`crates/consensus/xcr-ponc`** | `zk_fold_vm.rs`, `share_weight.rs` |
+| `crates/consensus/xcr-consensus` | **`crates/consensus/xcr-consensus`** | `bft_median_clock.rs`, `sequential_seed_delay.rs`, `genesis_beacon.rs`, `epoch_state_machine.rs` |
+| `crates/seal/xcr-net-operator` | **`crates/consensus/xcr-epoch-kernel`** | Epoch difficulty derivation, seal judgment, emission schedule, seal-chain checks and constitutional money guard |
+| `crates/ledger/xcr-state` | **`crates/ledger/xcr-state`** | `wal_header.rs`, `cosigner_cancel.rs`, `inheritance.rs`, `light_client.rs`, `ledger_apply.rs` |
+| `crates/messages/xcr-net-protocol` | **`crates/messages/xcr-wire-protocol`** | `rpc_family.rs`, `rpc_guardian.rs`, `rpc_inheritance.rs` |
+| `crates/contracts/xcr-contracts` | **`crates/contracts/xcr-contracts`** | `cheques.rs`, `metered_cheques.rs`, `handles.rs`, `cosigner_cancel.rs`, `inheritance.rs`, `session_keys.rs`, `fee_sponsorship.rs`, `amm_pools.rs`, `smart_order_router.rs`, `order_book.rs`, `token_payments.rs`, `oracle_feeds.rs`, `fiat_indexed_pay.rs`, `htlc.rs`, `atomic_swap_offers.rs`, `lanes.rs`, `key_rotation.rs` |
+| `crates/contracts/xcr-request-handlers` | **`crates/contracts/xcr-state-transition`** | Pure deterministic contract state-transition handlers |
+
+---
+
+## Core crate and source-file architecture (`xcr-core`, 18 crates)
+
+| Old crate | Canonical crate | Canonical source modules & role |
+| :--- | :--- | :--- |
+| `xcr-net-socket` | **`xcr-net-socket`** | `dual_stack_udp.rs` — scoped OS dual-stack UDP socket setup |
+| `xcr-net-link` | **`xcr-p2p`** | `kademlia_table.rs`, `nat_detector.rs`, `peer_locator.rs`, `delay_tolerant_bridge.rs`, `partition_mode.rs`, `discovery/*`, `transport/datagram_endpoint.rs` (`DatagramEndpoint`), `transport/xq02_header.rs` (`Xq02Header`), `btc_genesis_fetch.rs` |
+| `xcr-storage` | **`xcr-wal-store`** | `wal_frame_io.rs`, `wal_raid6_ecc.rs` — crash-safe WAL persistence, RAID-6 parity scrub, compaction and snapshots |
+| `xcr-durable-fs` | **`xcr-durable-fs`** | Atomic temp-file, `fsync`, rename and directory `fsync` helper |
+| `xcr-release` | **`xcr-release`** | Threshold release manifests, succession chains and `xcr-release-verify` |
+| `xcr-secrets` | **`xcr-secrets`** | Master seed, per-network seed, key-file headers and owner-only `admin.cookie` (`owner_only::windows_acl`) |
+| `xcr-gpu-sys` | **`xcr-gpu-sys`** | Isolated out-of-process OpenCL worker bridge on Linux |
+| `xcr-node` *(lib + bin)* | **`xcr-node`** *(pure library)* + **`xcr-headless-node`** *(thin binary)* | `xcr-node`: `fast_path_coordinator.rs`, `vote_batch_signer.rs`, `share_gossip.rs`, `fast_path_gossip.rs`, `dandelion_relay.rs`, `snapshot_server.rs`, `state_sync_client.rs`, `supply_line_tests.rs`; `xcr-headless-node`: CLI entrypoint |
+| `xcr-node-ledger` | **`xcr-ledger-executor`** | Node seal-time contract, pool, vault, handle and inheritance execution |
+| `xcr-node-update-daemon` | **`xcr-self-update`** | P2P Merkle-swarm release staging, shadow replay, rollout waves and rollback |
+| `xcr-sdk` | **`xcr-sdk`** | `reed_solomon_backup.rs`, `keystore_v6.rs`, `keystore_legacy.rs`, `duress_policy.rs`, `recipient_shield.rs`, `presigned_transfers.rs`, `subscription_schedules.rs`, `merchant_checkout.rs`, `http_client.rs`, `multipart_qr.rs` |
+| `xcr-wallet` | **`xcr-wallet`** | `atomic_swaps.rs`, `fiat_escrow.rs`, `htlc.rs`, `paychan.rs`, `cheques.rs`, `metered_cheques.rs`, `handles.rs`, `inheritance.rs`, `cosigner_cancel.rs`, `recipient_shield.rs`, `credscript.rs`, `session_keys.rs`, `bolt11_swaps.rs`, `raw_lane_export.rs` |
+| `xcr-cli`, `xcr-bench-fuzz`, `xcr-claims`, `xcr-sim`, `xcr-testnet` | **`xcr-cli`**, **`xcr-bench-fuzz`**, **`xcr-claims`**, **`xcr-sim`**, **`xcr-testnet`** | Command-line tool and verification suites (`xcr-testnet`: `network_impairment.rs`) |
 
 <!-- xcr-rename: keep-end -->

@@ -20,8 +20,8 @@ never in a public issue or pull request (see [docs/SECURITY.md](docs/SECURITY.md
   (`git config commit.gpgsign true`, with a GPG or SSH signing key added to your GitHub
   account). Pull requests are rebased or squashed; there are no merge commits.
 - **Review.** A pull request needs green CI and two maintainer approvals. Changes to the rules
-  layer in `xcr-immutable`, the vector files under `crates/*/tests/vectors/` (or
-  `xcr-immutable/crates/*/*/tests/vectors/`), the state root or how a node applies
+  layer in `xcr-protocol`, the vector files under `crates/*/tests/vectors/` (or
+  `xcr-protocol/crates/*/*/tests/vectors/`), the state root or how a node applies
   a seal also need a consensus reviewer ([.github/CODEOWNERS](.github/CODEOWNERS)). These rules
   are written down but not enforced on GitHub yet.
 - **Releases** are cut on `release/X.Y` branches and tried on the practice network before they
@@ -61,11 +61,11 @@ file and refuses to compile one that has two, or one whose value is not a licenc
 
 ## Before you open a pull request
 
-Run the same checks that continuous integration runs, with a stable Rust toolchain (1.88 or later). If you are developing alongside a local `../xcr-immutable` checkout, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1`) during local iteration and `sh scripts/pin-revs.sh` before opening a pull request:
+Run the same checks that continuous integration runs, with a stable Rust toolchain (1.88 or later). If you are developing alongside a local `../xcr-protocol` checkout, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1`) during local iteration and `sh scripts/pin-revs.sh` before opening a pull request:
 
 ```sh
-# 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-immutable is permitted)
-grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-immutable'
+# 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-protocol is permitted)
+grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'
 
 # 2. Check formatting, run Clippy on all targets with warnings as errors, and run the full test suite
 cargo fmt --all -- --check
@@ -73,12 +73,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-A new rules crate must be listed in `xcr-immutable`'s `crates/contracts/xcr-contracts/tests/layers.rs`, and a new crate in `xcr-core` must be added to the workspace and passes `crates/xcr-claims/tests/workspace.rs` (`unsafe_code` is forbidden everywhere except `xcr-gpu-sys`, `xcr-secrets`'s `owner_only::windows_acl` module, and `xcr-os-rng` in `xcr-immutable`). A change that
+A new rules crate must be listed in `xcr-protocol`'s `crates/contracts/xcr-contracts/tests/layers.rs`, and a new crate in `xcr-core` must be added to the workspace and pass `crates/xcr-claims/tests/workspace.rs` (`unsafe_code` is forbidden everywhere except `xcr-gpu-sys`, scoped dual-stack UDP FFI modules in `xcr-net-socket`, `xcr-secrets`'s `owner_only::windows_acl` module, and `xcr-csprng` in `xcr-protocol`). A change that
 alters a message or record format that nodes already exchange or store needs network coordination;
 see [docs/UPGRADES.md](docs/UPGRADES.md), section 10.
 
-Some changes span several repositories (`xcr-immutable`, `xcr-core`, `xcr-tui`, `xcr-tui-linux`,
-`xcr-tui-windows`, `xcr-keys`, `xcr-gateway`, `xcr-ui`, `xcr-desktop`, `xcr-ios`, `xcr-android` and
-`xcr-websites`). For the tag order (`immutable-X.Y.Z`, then `core-X.Y.Z`, then downstream consumers), keeping the bundled `assets/licences.txt` notices current with
-`cargo fetch`, and regenerating the `xcr-websites` reference documents (`scripts/dev-site.rs` and
+Some changes span several repositories (`xcr-protocol`, `xcr-core`, `xcr-tui`,
+`xcr-operator-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`,
+`xcr-client-shared`, `xcr-desktop`, `xcr-ios`, `xcr-android` and
+`xcr-web`). For the tag order (`protocol-X.Y.Z`, then `core-X.Y.Z`, then downstream consumers), keeping the bundled `assets/licences.txt` notices current with
+`cargo fetch`, and regenerating the `xcr-web` reference documents (`scripts/dev-site.rs` and
 `web/org/tools/build.rs`), see [docs/RELEASE_AND_OPERATIONS.md](docs/RELEASE_AND_OPERATIONS.md).

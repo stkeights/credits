@@ -34,8 +34,9 @@ from dataclasses import dataclass, field
 KEEP_MARKER = "xcr-rename: keep"
 
 RUST_REPOS = [
-    "xcr-immutable", "xcr-core", "xcr-gateway", "xcr-ui", "xcr-desktop", "xcr-tui",
-    "xcr-tui-linux", "xcr-tui-windows", "xcr-android", "xcr-ios", "xcr-keys", "xcr-chain-review",
+    "xcr-protocol", "xcr-immutable", "xcr-core", "xcr-gateway", "xcr-client-shared", "xcr-ui",
+    "xcr-desktop", "xcr-tui", "xcr-android", "xcr-ios", "xcr-operator-keys", "xcr-keys",
+    "xcr-web-wallet", "xcr-explorer",
 ]
 # Never rewritten: open in an editor / owns unrelated identically named items.
 EXCLUDED_PATHS = [
@@ -65,7 +66,7 @@ J = os.path.join
 STARK = J("xcr-immutable", "crates", "proofs", "xcr-stark")
 CORE = "xcr-core"
 WAL_FILES = [
-    J("xcr-core", "crates", "xcr-storage", "src"),
+    J("xcr-core", "crates", "xcr-wal-store", "src"),
     J("xcr-immutable", "crates", "ledger", "xcr-state", "src", "wal_codec.rs"),
 ]
 CONTRACT_OPS = J("xcr-core", "crates", "xcr-node", "src", "mesh_node", "contract_ops.rs")
