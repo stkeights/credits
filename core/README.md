@@ -1,6 +1,6 @@
-# xcr-keys
+# xcr-operator-keys
 
-Turns one phrase you remember into a Credits key.
+Turns one phrase you remember into a Credits operator key (`crates/xcr-operator-keys`, providing `xcr-operator-keys` plus a `xcr-keys` compatibility alias).
 
 The phrase is the only secret. The tool hashes it with SHA-512 and stretches those 64 bytes with Argon2id. Type the phrase. Typing the hash instead hashes it a second time and builds a different key. The hash does not make a short word harder to guess.
 
@@ -12,7 +12,7 @@ The seed carries the version mark `xcr-cli` expects, so that program accepts the
 
 ## Build
 
-`Cargo.toml` pins `xcr-org/xcr-immutable` and `xcr-org/xcr-core` by commit `rev` (keep sibling `xcr-immutable` and `xcr-core` checkouts alongside this directory when building with local patches).
+`crates/xcr-operator-keys/Cargo.toml` pins `xcr-org/xcr-immutable` and `xcr-org/xcr-core` by commit `rev` (keep sibling `xcr-immutable` and `xcr-core` checkouts alongside this directory when building with local patches).
 
 ```
 cargo build --release
@@ -21,7 +21,7 @@ cargo build --release
 ## Launch key
 
 ```
-xcr-keys launch-key
+xcr-operator-keys launch-key
 ```
 
 It prints one line:
@@ -33,7 +33,7 @@ Authentication key : <64 hex characters>
 That line is the launch key. Copy it into `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX`.
 
 ```
-xcr-keys launch-key --wallet E:\classical.wallet
+xcr-operator-keys launch-key --wallet E:\classical.wallet
 ```
 
 `--wallet` writes that key's seed as a plain `XCRSEED1` file. A path that already exists is left as it is. The file is unencrypted and does not contain the phrase. Keep it offline, or delete it and rebuild it from the phrase. You can seal it afterwards with `xcr-cli encrypt-wallet`.
@@ -45,7 +45,7 @@ xcr-keys launch-key --wallet E:\classical.wallet
 Sam runs this once, from the same phrase as the launch key, and sends the line it prints:
 
 ```
-xcr-keys enroll-key
+xcr-operator-keys enroll-key
 ```
 
 ```
@@ -55,7 +55,7 @@ Public key : <66 hex characters starting with 04>
 That public key is a different key from the launch key. The keyholder turns the network off and runs:
 
 ```
-xcr-keys authentication-key --public-key <those 66 hex characters> --wallet E:\holder.wallet
+xcr-operator-keys authentication-key --public-key <those 66 hex characters> --wallet E:\holder.wallet
 ```
 
 Pasting the launch key stops the command. Their own phrase plus that public key prints one line:

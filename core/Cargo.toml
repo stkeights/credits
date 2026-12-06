@@ -1,15 +1,17 @@
-[package]
-name = "xcr-keys"
+[workspace]
+resolver = "2"
+members = [
+    "crates/xcr-operator-keys",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-publish = false
-description = "Derive Credits keys from one remembered phrase."
+repository = "https://github.com/xcr-org/xcr-operator-keys"
 
-[dependencies]
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
-xcr-release = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 # Argon2 and the curve are slow without optimisation, including in tests.
 [profile.dev.package.xcr-crypto]
@@ -18,6 +20,3 @@ opt-level = 3
 [profile.release]
 overflow-checks = true
 lto = "thin"
-
-[lints.rust]
-unsafe_code = "forbid"

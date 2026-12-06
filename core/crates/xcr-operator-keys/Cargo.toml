@@ -1,0 +1,27 @@
+[package]
+name = "xcr-operator-keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Derive Credits operator keys from one remembered phrase."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "xcr-operator-keys"
+path = "src/bin/xcr-operator-keys.rs"
+
+[[bin]]
+name = "xcr-keys"
+path = "src/bin/xcr-keys.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-release = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }

@@ -1,4 +1,4 @@
-//! `xcr-keys`: Credits keys from one remembered phrase.
+//! `xcr-operator-keys`: Credits operator keys from one remembered phrase.
 //!
 //! `launch-key` prints the launch key. `enroll-key` prints the public key Sam gives
 //! someone while they make their own key. `authentication-key` makes that key.
@@ -36,7 +36,7 @@ struct Opts {
     wallet: Option<PathBuf>,
 }
 
-fn main() {
+pub fn cli_main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", usage());
@@ -198,9 +198,9 @@ fn need(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<PathBuf, 
 fn usage() -> String {
     "\
 Usage:
-  xcr-keys launch-key [--password-stdin] [--wallet FILE]
-  xcr-keys enroll-key [--password-stdin]
-  xcr-keys authentication-key --public-key HEX [--password-stdin] [--wallet FILE]
+  xcr-operator-keys launch-key [--password-stdin] [--wallet FILE]
+  xcr-operator-keys enroll-key [--password-stdin]
+  xcr-operator-keys authentication-key --public-key HEX [--password-stdin] [--wallet FILE]
 
 launch-key prints the launch key: Authentication key, 64 hex characters.
 enroll-key prints the public key you give someone while they make their key.

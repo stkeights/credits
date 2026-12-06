@@ -283,8 +283,7 @@ mod tests {
     #[test]
     fn internal_whitespace_runs_derive_identical_keys() {
         let a = derive_classical_with("correct horse battery staple", FAST).unwrap();
-        let b =
-            derive_classical_with("  correct   horse\u{00a0}battery  staple  ", FAST).unwrap();
+        let b = derive_classical_with("  correct   horse\u{00a0}battery  staple  ", FAST).unwrap();
         assert_eq!(a.as_bytes(), b.as_bytes());
     }
 
