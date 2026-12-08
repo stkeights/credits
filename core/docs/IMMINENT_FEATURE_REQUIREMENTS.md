@@ -7,7 +7,7 @@
 Credits (`XCR`) already enforces self-regulating difficulty, sliding-window committee continuity, resilient checkpoint handovers, priority safety lanes, ledger conservation checks and binary canary rollbacks ([SELF_REGULATION.md](SELF_REGULATION.md) `SR-01`..`SR-21`). Before Epoch `0` seals on Mainnet, two classes of work carry the highest leverage in the life of the protocol:
 
 1. **Same-day launch polish (`IFR-01`..`IFR-08`, `IFR-21` — now Active):** surgical improvements in `xcr-console`, `xcr-wallet`, `xcr-sdk`, `xcr-node` and `xcr-gateway` that close real Day-1 operator traps, multi-user shared-node login dilemmas, remote-RPC trust gaps and user-onboarding friction without destabilising consensus.
-2. **Pre-Genesis wire and Epoch-0 hardening (`IFR-09`..`IFR-14`):** compact wire-format refinements and launch-hour Sybil defences that are trivial to freeze before Genesis and costly to version after Mainnet nodes are live.
+2. **Pre-Genesis wire and Epoch-0 hardening (`IFR-09`..`IFR-14` — now Active):** compact wire-format refinements and launch-hour Sybil defences frozen before Genesis across `xcr-immutable`, `xcr-core` and `xcr-console`.
 3. **Launch-week liquidity, utility and scale multipliers (`IFR-15`..`IFR-20`):** turnkey tools that give Credits immediate two-way liquidity, machine-to-machine HTTP payments, recurring commerce and low-bandwidth gossip from Week 1.
 
 All terminology in this document follows Credits-native naming ([NAMING_MIGRATION.md](NAMING_MIGRATION.md)): plain, general engineering terms with no borrowed slang from other chains.
@@ -161,7 +161,14 @@ These six features build directly on contracts and cryptographic primitives alre
 | **Lane 3 — Console Multi-Profile, Handle Onboarding & Wallet Loop** | `IFR-01`, `IFR-02` (sweep), `IFR-04` (`verify-backup`), `IFR-07`, `IFR-21` (profiles & CLI/TUI) | `xcr-console-wallet/src/`, `xcr-console-ui/src/`, `xcr-console/src/` | `20` console unit tests passing |
 | **Lane 4 — HTTP-402 Paid-API Reverse Proxy** | `IFR-08` | `xcr-http402/src/`, `xcr-gateway/src/` | `112` gateway workspace tests passing |
 
-Immediately after Wave A lands, **Wave B (`IFR-09`..`IFR-14`)** can freeze the Epoch-0 Sybil shield and V1 transaction envelope updates in `xcr-immutable` before pinning the final pre-launch SHA into `xcr-core`.
+Immediately after Wave A landed, **Wave B (`IFR-09`..`IFR-14`)** was executed across **four parallel subagents** (2 in `xcr-immutable`, followed by 2 in `xcr-core` + console CLI wiring):
+
+| Agent lane | Assigned items | Exclusive crate / file ownership | Verification |
+| :--- | :--- | :--- | :--- |
+| **Wave B1 Lane 1 — Consensus Sybil Shield & Cold Heartbeats** | `IFR-09`, `IFR-14` (protocol layer) | `xcr-consensus`, `xcr-epoch-kernel`, `xcr-contracts`, `xcr-state-transition` | `328` unit tests passing |
+| **Wave B1 Lane 2 — Wire V1 Fast-Path Primitives & Codecs** | `IFR-10`..`IFR-14` (wire & digests) | `xcr-primitives`, `signing_digest.rs`, `xcr-wire-protocol` | `76` unit & vector tests passing |
+| **Wave B2 Lane 1 — Node Fast-Path Engine & Subnet Cap** | `IFR-09`..`IFR-14` (node execution) | `xcr-node/src/mesh_node/` | `118` node unit tests passing |
+| **Wave B2 Lane 2 — Wallet Batch, Direct Stealth & Heartbeat CLI** | `IFR-10`..`IFR-14` (wallet/SDK/console) | `xcr-sdk/src/`, `xcr-wallet/src/`, `xcr-console` | `330` wallet/SDK + live E2E daemon tests passing |
 
 ---
 
@@ -177,12 +184,12 @@ Immediately after Wave A lands, **Wave B (`IFR-09`..`IFR-14`)** can freeze the E
 | **`IFR-06`** | Zero-balance sponsored first action (`SponsoredFeeVoucher`) & pending `@handle.xcr` onboarding | `xcr-wallet/src/handle_onboarding.rs`, `xcr-contracts/src/fee_sponsorship.rs` | Uses existing `fee_sponsorship` | **Integrate today** | **Active** |
 | **`IFR-07`** | Local AEAD-encrypted activity history & decrypted stealth memo view (`xcr-console history` / `[h]`) | `xcr-console-wallet/src/activity.rs`, `xcr-console/src/{cli.rs, modals.rs}` | None | **Integrate today** | **Active** |
 | **`IFR-08`** | Turnkey `--proxy-upstream` HTTP-402 / sub-bit channel reverse proxy in `xcr-gateway` | `xcr-http402/src/reverse_proxy.rs`, `xcr-gateway/src/headless_gateway.rs` | HTTP header only | **Integrate today** | **Active** |
-| **`IFR-09`** | Epoch-`0..60` equal-seat lottery weight, `/16` & `/48` subnet caps & `13–14` bit Mainnet Genesis floor | `xcr-consensus/src/committee.rs`, `xcr-epoch-kernel/src/epoch.rs` | Consensus rule (Genesis) | **Before Genesis** | Planned |
-| **`IFR-10`** | 1-RTT direct `StealthUtxo -> StealthUtxo` fast-path spend (Day-1 unlinkable privacy) | `xcr-primitives/src/transactions.rs`, `xcr-node/src/mesh_node/fast_pay.rs` | New V1 tx variant | **Before Genesis** | Planned |
-| **`IFR-11`** | Bind or omit unverified 672-byte `BulletproofRange64` on plaintext-amount `FastTransfer` ([ZK_COMPLIANCE.md](ZK_COMPLIANCE.md) §2.2) | `xcr-primitives/src/transactions.rs`, `xcr-state`, `xcr-wallet` | V1 `FastTransfer` layout | **Before Genesis** | Planned |
-| **`IFR-12`** | Mandatory `expires_epoch` TTL on `FastTransfer` & signed contract envelopes (no zombie delayed tx) | `xcr-primitives/src/transactions.rs`, `xcr-contracts` | V1 signing digest | **Before Genesis** | Planned |
-| **`IFR-13`** | Multi-recipient batch `FastTransfer` (`1..=8` outputs under one `3.4 KB` `ML-DSA-65` hybrid signature) | `xcr-primitives/src/transactions.rs`, `xcr-state`, `xcr-wallet` | New/extended V1 field | **Before Genesis** | Planned |
-| **`IFR-14`** | Same-nonce priority self-cancel (`CancelPendingNonce`) & pre-signed epoch-gated cold heartbeat batch | `xcr-node`, `xcr-contracts/src/inheritance.rs`, `xcr-wallet` | New contract op | **Before Genesis** | Planned |
+| **`IFR-09`** | Epoch-`0..60` equal-seat lottery weight, `/16` & `/48` subnet caps & `13`-bit Mainnet Genesis floor | `xcr-consensus/src/{committee.rs, rules.rs}`, `xcr-epoch-kernel/src/seal.rs`, `xcr-node/src/mesh_node/peers.rs` | Consensus rule (Genesis) | **Before Genesis** | **Active** |
+| **`IFR-10`** | 1-RTT direct `StealthUtxo -> StealthUtxo` fast-path spend (Day-1 unlinkable privacy) | `xcr-primitives/src/transactions.rs`, `xcr-node/src/mesh_node/{fast_pay.rs, payment_guards.rs}`, `xcr-wallet/src/batch_fast_pay.rs` | New V1 `disc_tag = 3` | **Before Genesis** | **Active** |
+| **`IFR-11`** | Compact zero-range-proof (`0`-byte `bulletproof_672`) plaintext `FastTransfer` mode ([ZK_COMPLIANCE.md](ZK_COMPLIANCE.md) §2.2) | `xcr-consensus/src/signing_digest.rs`, `xcr-node/src/mesh_node/{fast_pay.rs, payment_verify.rs}`, `xcr-wallet/src/transfers.rs` | `0`-byte proof on existing V1 tag | **Before Genesis** | **Active** |
+| **`IFR-12`** | Mandatory `expires_epoch` TTL (`<= 1,440` epochs) on `BatchFastTransfer` & `DirectStealthTransfer` | `xcr-primitives/src/transactions.rs`, `xcr-node/src/mesh_node/{fast_pay.rs, fast_path_coordinator.rs}` | V1 signing digest | **Before Genesis** | **Active** |
+| **`IFR-13`** | Multi-recipient `BatchFastTransfer` (`1..=8` outputs under one `3.4 KB` `ML-DSA-65` hybrid signature) | `xcr-primitives/src/transactions.rs`, `xcr-wire-protocol`, `xcr-node/src/mesh_node/fast_pay.rs`, `xcr-wallet/src/batch_fast_pay.rs` | New V1 `disc_tag = 2` | **Before Genesis** | **Active** |
+| **`IFR-14`** | Same-nonce `0`-output priority self-cancel (`cli_cancel_pending_nonce`) & `XCRHBS01` watch-only pre-signed `HeartbeatPing` schedule | `xcr-contracts/src/inheritance.rs`, `xcr-state-transition/src/inheritance.rs`, `xcr-wallet/src/{batch_fast_pay.rs, inheritance.rs}` | `disc_tag = 2` (`0` outputs) + existing `ProofOfLife` | **Before Genesis** | **Active** |
 | **`IFR-15`** | Headless `xcr-cli swap-maker` responder for 3-second non-custodial `XCR ↔ BTC (Lightning)` swaps | `xcr-cli`, `xcr-wallet/src/bolt11_swaps.rs`, `atomic_swap_offers.rs` | None (uses existing HTLC) | **Launch week** | Planned |
 | **`IFR-16`** | Multi-hour adversarial chaos soak (Bitcoin standby -> 25% loss -> `SIGKILL` WAL -> handover -> canary) | `xcr-testnet`, CI scripts | None | **Launch week** | Planned |
 | **`IFR-17`** | Multi-tier constant-product pools (`5 / 30 / 100 bps`) aggregated in `BestPriceSwap` | `xcr-contracts/src/amm_pools.rs`, `xcr-node` | Pool key extension | **Launch week** | Planned |

@@ -215,11 +215,15 @@ impl NodeState {
             self.adopt_unfinished_payment(account, number);
             return false;
         }
-        match self.freeze_reserved_accounts(
+        match self.freeze_reserved_inputs(
             reserves
                 .account_nonce_pins
                 .iter()
                 .map(|(account, _)| *account),
+            reserves
+                .stealth
+                .iter()
+                .map(|(stealth_addr, _)| *stealth_addr),
         ) {
             Ok(()) => true,
             Err(e) => {

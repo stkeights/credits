@@ -93,6 +93,9 @@ pub(super) struct CommitTracker {
     /// epoch has not arrived. A certified payment is final, so it waits here until it applies;
     /// it is never dropped.
     pub(super) deferred: BTreeMap<(Address, u64), CertifiedCommit>,
+    /// Certified `DirectStealthTransfer` commits awaiting either the funding stealth output or
+    /// the seal opening `certificate.epoch` (`IFR-10`).
+    pub(super) deferred_stealth: BTreeMap<Address, CertifiedCommit>,
     /// The time of the seal that opened each recent epoch, by epoch number.
     pub(super) epoch_opened_unix: BTreeMap<u64, u64>,
     /// Where the next summary of older payments starts ([`Self::recent_summary`]).
@@ -110,7 +113,8 @@ fn keep_record(commit: &CertifiedCommit) -> Vec<u8> {
 
 fn sender_nonce(tx: &Transaction) -> Option<(Address, u64)> {
     match &tx.kind {
-        TransactionKind::FastTransfer { from, nonce, .. } => Some((*from, *nonce)),
+        TransactionKind::FastTransfer { from, nonce, .. }
+        | TransactionKind::BatchFastTransfer { from, nonce, .. } => Some((*from, *nonce)),
         _ => None,
     }
 }
@@ -285,12 +289,21 @@ impl CommitTracker {
 
     /// `true` if this exact transaction is already waiting to be applied.
     pub(super) fn is_deferred(&self, tx: &Transaction) -> bool {
-        let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind else {
-            return false;
-        };
-        self.deferred
-            .get(&(*from, *nonce))
-            .is_some_and(|c| c.tx.id == tx.id)
+        match &tx.kind {
+            TransactionKind::FastTransfer { from, nonce, .. }
+            | TransactionKind::BatchFastTransfer { from, nonce, .. } => self
+                .deferred
+                .get(&(*from, *nonce))
+                .is_some_and(|c| c.tx.id == tx.id),
+            TransactionKind::DirectStealthTransfer {
+                input_one_time_address,
+                ..
+            } => self
+                .deferred_stealth
+                .get(input_one_time_address)
+                .is_some_and(|c| c.tx.id == tx.id),
+            _ => false,
+        }
     }
 
     pub(super) fn apply_or_defer(
@@ -302,26 +315,44 @@ impl CommitTracker {
         rules: &RuleSchedule,
     ) -> io::Result<bool> {
         let tx = &commit.tx;
-        if ledger.finalized_txs.contains(&tx.id) {
+        if ledger.finalized_txs.contains(&tx.id)
+            || tx.check_expiry_at(commit.certificate.epoch).is_err()
+        {
             return Ok(false);
         }
-        let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind else {
-            return Ok(false);
-        };
-        let sender = *from;
-        let tx_nonce = *nonce;
+        match &tx.kind {
+            TransactionKind::FastTransfer { from, nonce, .. }
+            | TransactionKind::BatchFastTransfer { from, nonce, .. } => {
+                let sender = *from;
+                let tx_nonce = *nonce;
 
-        let local_nonce = ledger.accounts.get(&sender).map(|sp| sp.state.nonce);
-        if local_nonce.is_some_and(|cur| cur > tx_nonce) {
-            // A payment with this number was applied already.
-            return Ok(false);
+                let local_nonce = ledger.accounts.get(&sender).map(|sp| sp.state.nonce);
+                if local_nonce.is_some_and(|cur| cur > tx_nonce) {
+                    // A payment with this number was applied already.
+                    return Ok(false);
+                }
+                // Whatever stops it applying now (an earlier payment, the seal that creates or
+                // funds the Account, or the seal that opens its epoch has not arrived), it waits.
+                self.deferred.insert((sender, tx_nonce), commit.clone());
+                let before = ledger.finalized_txs.len();
+                self.drain_deferred_for_sender(sender, ledger, locks, unsettled_fee_bits, rules)?;
+                if ledger.finalized_txs.len() > before {
+                    self.drain_deferred_stealth(ledger, locks, unsettled_fee_bits, rules)?;
+                }
+                Ok(ledger.finalized_txs.len() > before && ledger.finalized_txs.contains(&tx.id))
+            }
+            TransactionKind::DirectStealthTransfer {
+                input_one_time_address,
+                ..
+            } => {
+                self.deferred_stealth
+                    .insert(*input_one_time_address, commit.clone());
+                let before = ledger.finalized_txs.len();
+                self.drain_deferred_stealth(ledger, locks, unsettled_fee_bits, rules)?;
+                Ok(ledger.finalized_txs.len() > before && ledger.finalized_txs.contains(&tx.id))
+            }
+            _ => Ok(false),
         }
-        // Whatever stops it applying now (an earlier payment, the seal that creates or funds
-        // the Account, or the seal that opens its epoch has not arrived), it waits.
-        self.deferred.insert((sender, tx_nonce), commit.clone());
-        let before = ledger.finalized_txs.len();
-        self.drain_deferred_for_sender(sender, ledger, locks, unsettled_fee_bits, rules)?;
-        Ok(ledger.finalized_txs.len() > before && ledger.finalized_txs.contains(&tx.id))
     }
 
     /// Applies every waiting payment that can now be applied. Called after a seal, which may
@@ -344,6 +375,68 @@ impl CommitTracker {
         let senders: BTreeSet<Address> = self.deferred.keys().map(|&(sender, _)| sender).collect();
         for sender in senders {
             self.drain_deferred_for_sender(sender, ledger, locks, unsettled_fee_bits, rules)?;
+        }
+        self.drain_deferred_stealth(ledger, locks, unsettled_fee_bits, rules)?;
+        Ok(())
+    }
+
+    pub(super) fn drain_deferred_stealth(
+        &mut self,
+        ledger: &mut PersistentLedger,
+        locks: &mut BTreeMap<(Address, u64), Hash32>,
+        unsettled_fee_bits: &mut i64,
+        rules: &RuleSchedule,
+    ) -> io::Result<()> {
+        loop {
+            let mut made_progress = false;
+            let keys: Vec<Address> = self.deferred_stealth.keys().copied().collect();
+            for input_addr in keys {
+                let Some(queued) = self.deferred_stealth.get(&input_addr) else {
+                    continue;
+                };
+                if ledger.finalized_txs.contains(&queued.tx.id) {
+                    self.deferred_stealth.remove(&input_addr);
+                    continue;
+                }
+                let Some(day) = self.payment_day(queued.certificate.epoch) else {
+                    continue;
+                };
+                let legacy_supply_floor_bps =
+                    effective_legacy_floor_bps(rules.rules_at(queued.certificate.epoch));
+                if !apply_finalized_tx_to_wal(
+                    &queued.tx,
+                    queued.certificate.epoch,
+                    day,
+                    legacy_supply_floor_bps,
+                    ledger,
+                    locks,
+                )? {
+                    // Drop only if this input stealth output was already emptied and its base
+                    // nullifier spent (overtaken by an earlier claim).
+                    if !ledger.stealth_utxos.contains_key(&input_addr)
+                        && ledger.spent_nullifiers.contains(&domain_hash(
+                            "XCR.STEALTH.CLAIM_NULL.V1",
+                            &[input_addr.as_bytes()],
+                        ))
+                    {
+                        self.deferred_stealth.remove(&input_addr);
+                    }
+                    continue;
+                }
+                let applied = self
+                    .deferred_stealth
+                    .remove(&input_addr)
+                    .expect("looked up above");
+                crate::add_unsettled_fee(
+                    unsettled_fee_bits,
+                    &crate::charge_split(legacy_supply_floor_bps, applied.tx.fee()),
+                );
+                self.record_committed(&applied);
+                made_progress = true;
+            }
+            if !made_progress {
+                break;
+            }
         }
         Ok(())
     }

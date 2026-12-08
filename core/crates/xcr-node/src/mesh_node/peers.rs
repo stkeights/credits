@@ -92,22 +92,75 @@ pub(super) const MAX_KNOWN_TARGETS: usize = 512;
 /// Hard cap on concurrent established sessions (`NODE-08`), plus per-IP and per-subnet limits.
 pub(super) const MAX_ESTABLISHED_SESSIONS: usize = 2_048;
 pub(super) const MAX_SESSIONS_PER_IP: usize = 4;
-pub(super) const MAX_SESSIONS_PER_SUBNET: usize = 16;
+/// Maximum concurrent active peer sessions or directory entries admitted from any single public
+/// `/16` IPv4 (including `::ffff:` IPv4-mapped IPv6) or `/48` IPv6 routing prefix (`IFR-09`).
+pub const MAX_PEER_SESSIONS_PER_SUBNET: usize = 4;
 /// Maximum unanswered dial attempts before a non-seed/non-anchor target is evicted (`NODE-07`).
 pub(super) const MAX_TARGET_DIAL_FAILURES: u32 = 5;
 
-/// Computes the `/24` IPv4 or `/48` IPv6 subnet bucket key for Sybil session rate-limiting (`NODE-08`).
-pub(super) fn session_subnet_bucket(ip: std::net::IpAddr) -> [u8; 7] {
-    match xcr_p2p::canonical_peer_addr(SocketAddr::new(ip, 1)).ip() {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            [4, o[0], o[1], o[2], 0, 0, 0]
+/// Returns `true` when `peer_addr` may be admitted into `occupied_addrs` under the
+/// [`MAX_PEER_SESSIONS_PER_SUBNET`] `/16` IPv4 (including `::ffff:` IPv4-mapped IPv6) and `/48`
+/// IPv6 eclipse-defence cap (`IFR-09`).
+///
+/// Loopback/unspecified addresses (`IpSubnetBucket::Loopback`), addresses already present in
+/// `occupied_addrs`, and explicitly configured `seed_peers` are exempt.
+pub(super) fn peer_subnet_admission_allowed<'a>(
+    peer_addr: SocketAddr,
+    occupied_addrs: impl IntoIterator<Item = &'a SocketAddr>,
+    seed_peers: &[SocketAddr],
+) -> bool {
+    let canonical = xcr_p2p::canonical_peer_addr(peer_addr);
+    let bucket = xcr_consensus::IpSubnetBucket::of_ip(canonical.ip());
+    if bucket == xcr_consensus::IpSubnetBucket::Loopback {
+        return true;
+    }
+    if seed_peers
+        .iter()
+        .any(|&seed| xcr_p2p::canonical_peer_addr(seed) == canonical)
+    {
+        return true;
+    }
+    let mut occupied = 0usize;
+    for &existing in occupied_addrs {
+        let existing_canon = xcr_p2p::canonical_peer_addr(existing);
+        if existing_canon == canonical {
+            return true;
         }
-        std::net::IpAddr::V6(v6) => {
-            let o = v6.octets();
-            [6, o[0], o[1], o[2], o[3], o[4], o[5]]
+        if xcr_consensus::IpSubnetBucket::of_ip(existing_canon.ip()) == bucket {
+            occupied += 1;
+            if occupied >= MAX_PEER_SESSIONS_PER_SUBNET {
+                return false;
+            }
         }
     }
+    true
+}
+
+/// Filters committee candidates by public `/16` IPv4 and `/48` IPv6 diversity (`IFR-09`) using
+/// known peer IPs from active sessions and the Kademlia directory (`None` when local or unknown).
+#[allow(dead_code)]
+pub(super) fn filter_committee_candidates_for_known_peers(
+    candidates: Vec<QuorumMember>,
+    sessions: &BTreeMap<SocketAddr, EstablishedPeer>,
+    dht: &KademliaRoutingTable,
+) -> Vec<QuorumMember> {
+    let mut ip_by_id: BTreeMap<Address, std::net::IpAddr> = BTreeMap::new();
+    for peer in dht.all_peers() {
+        ip_by_id
+            .entry(peer.address)
+            .or_insert_with(|| xcr_p2p::canonical_peer_addr(peer.socket_addr).ip());
+    }
+    for (&sock, session) in sessions {
+        ip_by_id.insert(session.address, xcr_p2p::canonical_peer_addr(sock).ip());
+    }
+    let tagged = candidates
+        .into_iter()
+        .map(|member| {
+            let ip = ip_by_id.get(&member.address).copied();
+            (member, ip)
+        })
+        .collect();
+    xcr_consensus::filter_candidates_by_subnet_cap(tagged, xcr_consensus::MAX_VALIDATORS_PER_SUBNET)
 }
 /// Most peers from one network range in a wallet's introductions ([`xcr_p2p::varied_sample`]).
 pub(super) const PEERS_PER_RANGE: usize = 2;
@@ -371,5 +424,139 @@ impl NodeState {
                 SEED_DNS_WORKER_TIMEOUT,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_subnet_cap_limits_slash16_ipv4_mapped_ipv6_and_slash48_ipv6_with_loopback_and_seed_exemptions()
+    {
+        assert_eq!(MAX_PEER_SESSIONS_PER_SUBNET, 4);
+
+        let mut active: BTreeSet<SocketAddr> = BTreeSet::new();
+        let seeds: Vec<SocketAddr> = vec![
+            "203.0.250.99:9730".parse().unwrap(),
+            "[2001:db8:abcd:eeee::9]:9730".parse().unwrap(),
+        ];
+
+        // 1. `/16` IPv4 bucket (`203.0.0.0/16`), mixing plain IPv4 and `::ffff:` IPv4-mapped IPv6:
+        let v4_same_slash16: [SocketAddr; 5] = [
+            "203.0.1.10:9730".parse().unwrap(),
+            "203.0.42.11:9730".parse().unwrap(),
+            "[::ffff:203.0.113.12]:9730".parse().unwrap(),
+            "203.0.200.13:9730".parse().unwrap(),
+            "203.0.99.14:9730".parse().unwrap(),
+        ];
+        for &peer in &v4_same_slash16[..MAX_PEER_SESSIONS_PER_SUBNET] {
+            assert!(
+                peer_subnet_admission_allowed(peer, &active, &seeds),
+                "first 4 sessions in 203.0.0.0/16 must be admitted: {peer}"
+            );
+            active.insert(xcr_p2p::canonical_peer_addr(peer));
+        }
+        // 5th session in the same `/16` is refused both as IPv4 and as `::ffff:` IPv4-mapped IPv6:
+        assert!(!peer_subnet_admission_allowed(
+            v4_same_slash16[4],
+            &active,
+            &seeds
+        ));
+        assert!(!peer_subnet_admission_allowed(
+            "[::ffff:203.0.77.88]:9730".parse().unwrap(),
+            &active,
+            &seeds,
+        ));
+        // Re-admitting an already active canonical peer in the saturated `/16` stays allowed:
+        assert!(peer_subnet_admission_allowed(
+            "203.0.113.12:9730".parse().unwrap(),
+            &active,
+            &seeds,
+        ));
+        // An explicit seed inside the saturated `203.0.0.0/16` bucket is exempt (both v4 and ::ffff:):
+        assert!(peer_subnet_admission_allowed(seeds[0], &active, &seeds));
+        assert!(peer_subnet_admission_allowed(
+            "[::ffff:203.0.250.99]:9730".parse().unwrap(),
+            &active,
+            &seeds,
+        ));
+        // A different `/16` (`203.1.0.0/16`) is unaffected:
+        assert!(peer_subnet_admission_allowed(
+            "203.1.0.1:9730".parse().unwrap(),
+            &active,
+            &seeds,
+        ));
+
+        // 2. `/48` IPv6 bucket (`2001:db8:abcd::/48`):
+        let v6_same_slash48: [SocketAddr; 5] = [
+            "[2001:db8:abcd:0001::1]:9730".parse().unwrap(),
+            "[2001:db8:abcd:0002::2]:9730".parse().unwrap(),
+            "[2001:db8:abcd:0003::3]:9730".parse().unwrap(),
+            "[2001:db8:abcd:0004::4]:9730".parse().unwrap(),
+            "[2001:db8:abcd:9999::5]:9730".parse().unwrap(),
+        ];
+        for &peer in &v6_same_slash48[..MAX_PEER_SESSIONS_PER_SUBNET] {
+            assert!(peer_subnet_admission_allowed(peer, &active, &seeds));
+            active.insert(peer);
+        }
+        assert!(!peer_subnet_admission_allowed(
+            v6_same_slash48[4],
+            &active,
+            &seeds
+        ));
+        // Explicit IPv6 seed inside the saturated `/48` is exempt:
+        assert!(peer_subnet_admission_allowed(seeds[1], &active, &seeds));
+        // Different `/48` (`2001:db8:abce::/48`) is admitted:
+        assert!(peer_subnet_admission_allowed(
+            "[2001:db8:abce:0001::1]:9730".parse().unwrap(),
+            &active,
+            &seeds,
+        ));
+
+        // 3. Loopback IPv4 (`127.0.0.0/8`) and IPv6 (`[::1]`) are exempt past any count:
+        for port in 9800..9820u16 {
+            let lo4 = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+            let lo6 = SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port);
+            assert!(peer_subnet_admission_allowed(lo4, &active, &seeds));
+            active.insert(lo4);
+            assert!(peer_subnet_admission_allowed(lo6, &active, &seeds));
+            active.insert(lo6);
+        }
+    }
+
+    #[test]
+    fn committee_candidate_filter_caps_known_peer_subnets_and_exempts_loopback() {
+        let local_id = Address::from_bytes([0xee; 32]);
+        let mut dht = KademliaRoutingTable::new(local_id);
+        let sessions = BTreeMap::new();
+
+        let mut candidates = Vec::new();
+        // 4 candidates in the same `/16` (`198.51.x.y`), plus 2 candidates in `192.0.x.y`:
+        for idx in 0..6u8 {
+            let kp = Keypair::from_seed(SignatureScheme::Ed25519, [idx + 1; 32]);
+            let addr = kp.address();
+            let weight = 1_000 - u64::from(idx) * 10;
+            let sock: SocketAddr = if idx < 4 {
+                format!("198.51.{}.10:9730", idx + 1).parse().unwrap()
+            } else {
+                format!("192.{}.1.10:9730", idx + 1).parse().unwrap()
+            };
+            dht.upsert_peer(PeerDescriptor {
+                address: addr,
+                static_x25519: [idx + 1; 32],
+                socket_addr: sock,
+            });
+            candidates.push(QuorumMember {
+                address: addr,
+                public_key: kp.public_key(),
+                weight,
+                wan_rtt_ms: 40,
+            });
+        }
+        let filtered = filter_committee_candidates_for_known_peers(candidates, &sessions, &dht);
+        // Only the top 2 (`MAX_VALIDATORS_PER_SUBNET = 2`) from `198.51.0.0/16` plus the 2 from
+        // distinct `192.x.0.0/16` subnets survive (`4` total out of `6`):
+        assert_eq!(filtered.len(), 4);
     }
 }

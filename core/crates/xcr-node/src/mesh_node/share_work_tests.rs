@@ -127,12 +127,10 @@ fn stateless_q8_difficulty_scaling() {
     // Stateless dynamic Q8 difficulty rises when prior seal exceeded `DEFAULT_TARGET_EPOCH_SHARES`
     // with high-difficulty shares, and drops cleanly back to `floor_q8` when sparse:
     let main_rules = *RuleSchedule::for_network(NetworkProfile::Mainnet).rules_at(EpochId(0));
-    assert_eq!(
-        derive_epoch_difficulty_q8(&main_rules, &[]),
-        10 * DIFFICULTY_Q8_ONE_BIT
-    );
+    let floor_q8 = xcr_consensus::MAINNET_GENESIS_CPU_ZERO_BITS * DIFFICULTY_Q8_ONE_BIT;
+    assert_eq!(derive_epoch_difficulty_q8(&main_rules, &[]), floor_q8);
     let mut heavy_digest = [0u8; 32];
-    heavy_digest[2] = 0b1000_0000; // 16 leading zero bits
+    heavy_digest[2] = 0b0010_0000; // 18 leading zero bits
     let fake_share = ComputeShare {
         id: Hash32::from_bytes([1; 32]),
         epoch: EpochId(0),
@@ -157,8 +155,8 @@ fn stateless_q8_difficulty_scaling() {
         .collect();
     let raised = derive_epoch_difficulty_q8(&main_rules, &crowded);
     assert!(
-        raised >= 13 * DIFFICULTY_Q8_ONE_BIT,
-        "expected raised Q8 threshold >= 13 bits on crowded 16-bit seal, got {raised}"
+        raised > floor_q8,
+        "expected raised Q8 threshold > {floor_q8} on crowded 18-bit seal, got {raised}"
     );
 }
 

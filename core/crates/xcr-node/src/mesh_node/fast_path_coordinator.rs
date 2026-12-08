@@ -72,7 +72,29 @@ impl NodeState {
                     &P2pMessage::RequestSenderCommits { sender, from_nonce },
                 );
             }
+            let missing_stealth: Vec<Address> = self
+                .commit_tracker
+                .deferred_stealth
+                .keys()
+                .filter(|addr| !self.ledger.stealth_utxos.contains_key(*addr))
+                .take(xcr_p2p::p2p::MAX_REQUESTED_STEALTH_FUNDING)
+                .copied()
+                .collect();
+            if !missing_stealth.is_empty() {
+                broadcast_encrypted(
+                    &mut self.endpoint,
+                    &mut self.sessions,
+                    None,
+                    &P2pMessage::RequestStealthFunding {
+                        one_time_addresses: missing_stealth,
+                    },
+                );
+            }
         }
+
+        // Drop pending requests whose `expires_epoch` has passed (`self.active_epoch > exp`,
+        // `IFR-12`) and notify the waiting client immediately so expired transfers never retry.
+        self.drop_epoch_expired_pending_votes();
 
         // This node's own vote on requests whose epoch closed before they gathered a quorum.
         let mut vote_again = Vec::new();
@@ -84,7 +106,12 @@ impl NodeState {
                 {
                     pending.keep_votes_of(comm.epoch);
                     if comm.get_member(&self.local_address).is_some() {
-                        vote_again.push((req_id, pending.tx.clone(), pending.value_commitment));
+                        vote_again.push((
+                            req_id,
+                            pending.tx.clone(),
+                            pending.value_commitment,
+                            pending.bulletproof_672.clone(),
+                        ));
                     }
                 }
                 let missing_peers: Vec<SocketAddr> = self
@@ -93,7 +120,8 @@ impl NodeState {
                     .filter(|(_, p)| !pending.votes.iter().any(|(v, _)| v.validator == p.address))
                     .map(|(&addr, _)| addr)
                     .collect();
-                if let TransactionKind::FastTransfer { from, nonce, .. } = &pending.tx.kind
+                if let TransactionKind::FastTransfer { from, nonce, .. }
+                | TransactionKind::BatchFastTransfer { from, nonce, .. } = &pending.tx.kind
                     && let Some(prev_nonce) = nonce.checked_sub(1)
                     && let Some(&prev_id) = self
                         .commit_tracker
@@ -123,19 +151,22 @@ impl NodeState {
             }
         }
 
-        for (request_id, tx, value_commitment) in vote_again {
+        for (request_id, tx, value_commitment, bulletproof_672) in vote_again {
             // The same checks as for any vote: the payment must still be good as the ledger
             // stands in the new epoch.
             if validate_fast_transfer_state(
                 &self.chain,
                 &tx,
                 &value_commitment,
+                &bulletproof_672,
                 &self.ledger,
                 &mut self.non_equivocation_locks,
                 false,
                 self.rules.rules_at(self.active_epoch).min_base_fee_bits,
+                self.active_epoch,
                 self.seal.last_seal_time_unix / 86_400,
                 self.payment_guards.frozen_in(self.active_epoch),
+                self.payment_guards.frozen_stealth_in(self.active_epoch),
             )
             .is_ok()
             {
@@ -225,6 +256,36 @@ impl NodeState {
             }
         }
         Ok(())
+    }
+
+    /// Drops pending fast-path quorum requests whose `expires_epoch` has passed
+    /// (`self.active_epoch > exp`, `IFR-12`), answering any real waiting client with
+    /// `"rejected: transaction expired"`.
+    pub(super) fn drop_epoch_expired_pending_votes(&mut self) {
+        let active_epoch = self.active_epoch;
+        let epoch_expired: Vec<u64> = self
+            .pending_votes
+            .iter()
+            .filter(|(_, p)| p.tx.expires_epoch().is_some_and(|exp| active_epoch > exp))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in epoch_expired {
+            if let Some(p) = self.pending_votes.remove(&id) {
+                if !Self::is_real_client(p.client_addr) {
+                    continue;
+                }
+                let resp = NodeRpcResponse::FastPayReceipt {
+                    accepted: false,
+                    tx_id: p.tx.id,
+                    finality_latency_ms: 0,
+                    fee_worker: Amount::ZERO,
+                    fee_burned: Amount::ZERO,
+                    new_state_root: self.ledger.state_merkle_root(),
+                    message: PaymentRejection::Expired("transaction expired").to_string(),
+                };
+                let _ = send_rpc_reply(&mut self.endpoint, p.client_addr, &resp);
+            }
+        }
     }
 
     /// Attach known key bundles to the committee, keep recent committees, and sign queued votes.

@@ -320,3 +320,48 @@ fn certified_payments_survive_a_restart_until_sealed_states_pass_them() {
     assert_eq!(tracker.by_sender_nonce.len(), (count - 100) as usize);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn expiring_commits_verify_against_certificate_epoch_on_later_peers_and_reject_late_certificates() {
+    let kind = TransactionKind::BatchFastTransfer {
+        from: Address::from_bytes([0x11; 32]),
+        outputs: vec![xcr_primitives::StealthTransferOutput {
+            to_stealth: Address::from_bytes([0x22; 32]),
+            stealth_view_tag: 4,
+            amount: Amount::from_credits(1).unwrap(),
+        }],
+        fee: Amount::from_bits(1_000),
+        nonce: 0,
+        expires_epoch: EpochId(5),
+    };
+    let batch_tx = Transaction {
+        id: tx_signing_digest(CHAIN, &kind),
+        kind,
+        signature_bytes: Vec::new(),
+    };
+
+    // Certified in Epoch 5 (`<= expires_epoch = 5`), checked by a peer now at Epoch 7:
+    let (comm_5, mut kps_5) = committee(5);
+    let (comm_7, _) = committee(7);
+    let timely = certified(&batch_tx, &comm_5, &mut kps_5[..3]);
+    assert!(verify_certified_commit(
+        &timely,
+        CHAIN,
+        &Some(comm_7),
+        &VecDeque::from([comm_5]),
+        &mut VerifiedVoteCache::default(),
+        &RuleSchedule::for_network(NetworkProfile::LocalDevnet),
+    ));
+
+    // Certified in Epoch 6 (`> expires_epoch = 5`): rejected even with 3 valid validator votes!
+    let (comm_6, mut kps_6) = committee(6);
+    let late = certified(&batch_tx, &comm_6, &mut kps_6[..3]);
+    assert!(!verify_certified_commit(
+        &late,
+        CHAIN,
+        &Some(comm_6),
+        &VecDeque::new(),
+        &mut VerifiedVoteCache::default(),
+        &RuleSchedule::for_network(NetworkProfile::LocalDevnet),
+    ));
+}

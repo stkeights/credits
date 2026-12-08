@@ -101,20 +101,72 @@ pub(super) struct SenderKey {
     pub(super) bundle: Option<HybridKeyBundle>,
 }
 
+/// Returns the single-owner non-equivocation lock slot `(address, nonce_or_zero)` for any
+/// 1-RTT fast-path payment variant (`FastTransfer`, `BatchFastTransfer`, `DirectStealthTransfer`).
+pub(super) fn fast_path_slot(tx: &Transaction) -> Option<(Address, u64)> {
+    match &tx.kind {
+        TransactionKind::FastTransfer { from, nonce, .. }
+        | TransactionKind::BatchFastTransfer { from, nonce, .. } => Some((*from, *nonce)),
+        TransactionKind::DirectStealthTransfer {
+            input_one_time_address,
+            ..
+        } => Some((*input_one_time_address, 0)),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `tx` funds `target` with a non-zero stealth output across any fast-path
+/// payment variant (`FastTransfer`, `BatchFastTransfer`, or `DirectStealthTransfer`).
+pub(super) fn tx_funds_stealth_output(tx: &Transaction, target: &Address) -> bool {
+    match &tx.kind {
+        TransactionKind::FastTransfer {
+            to_stealth, amount, ..
+        } => to_stealth == target && !amount.is_zero(),
+        TransactionKind::BatchFastTransfer { outputs, .. }
+        | TransactionKind::DirectStealthTransfer { outputs, .. } => outputs
+            .iter()
+            .any(|o| o.to_stealth == *target && !o.amount.is_zero()),
+        _ => false,
+    }
+}
+
 impl SenderKey {
     pub(super) fn of(tx: &Transaction, ledger: &PersistentLedger) -> Option<Self> {
-        let TransactionKind::FastTransfer { from, .. } = &tx.kind else {
-            return None;
-        };
-        let account = ledger.accounts.get(from)?;
-        let public_key = ledger
-            .key_records
-            .get(from)
-            .map_or(account.public_key, |record| record.active_pubkey);
-        Some(Self {
-            public_key,
-            bundle: ledger.key_bundles.get(from).cloned(),
-        })
+        match &tx.kind {
+            TransactionKind::FastTransfer { from, .. }
+            | TransactionKind::BatchFastTransfer { from, .. } => {
+                let account = ledger.accounts.get(from)?;
+                let public_key = ledger
+                    .key_records
+                    .get(from)
+                    .map_or(account.public_key, |record| record.active_pubkey);
+                Some(Self {
+                    public_key,
+                    bundle: ledger.key_bundles.get(from).cloned(),
+                })
+            }
+            TransactionKind::DirectStealthTransfer {
+                input_one_time_address,
+                spend_pub,
+                ..
+            } => {
+                if !ledger
+                    .stealth_utxos
+                    .get(input_one_time_address)
+                    .is_some_and(|amt| !amt.is_zero())
+                {
+                    return None;
+                }
+                Some(Self {
+                    public_key: PublicKey {
+                        scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                        merkle_root: Hash32(*spend_pub),
+                    },
+                    bundle: None,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -138,8 +190,10 @@ pub(super) enum PaymentRejection {
     AmountOverflow,
     Account(AccountError),
     InvalidBulletproof,
-    /// The committee is deciding a seal whose operations spend from the sender's Account.
+    /// The committee is deciding a seal whose operations spend from the sender's Account or stealth output.
     HeldForSeal,
+    /// The payment's `expires_epoch` has passed or exceeds the 24-hour maximum horizon (`IFR-12`).
+    Expired(&'static str),
 }
 
 impl std::fmt::Display for PaymentRejection {
@@ -167,6 +221,13 @@ impl std::fmt::Display for PaymentRejection {
                 "rejected: a contract operation of this Pocket is being sealed; send the \
                  payment again in a moment",
             ),
+            Self::Expired(msg) => {
+                if let Some(rest) = msg.strip_prefix("rejected: ") {
+                    write!(f, "rejected: {rest}")
+                } else {
+                    write!(f, "rejected: {msg}")
+                }
+            }
         }
     }
 }
@@ -234,13 +295,16 @@ impl BulletproofVerifierPool {
                                 .into_iter()
                                 .next()
                                 .unwrap_or(Ok(()))
-                                .and_then(|()| {
-                                    let (vc_bytes, bp_bytes) = task_commitment_and_proof(&task);
-                                    bulletproof_verdict(
-                                        PedersenCommitment::from_bytes(vc_bytes)
-                                            .zip(BulletproofRange64::from_bytes(bp_bytes, 64))
-                                            .is_some_and(|(vc, bp)| bp.verify(&vc, 64)),
-                                    )
+                                .and_then(|()| match task_plaintext_commitment_verdict(&task) {
+                                    Some(v) => v,
+                                    None => {
+                                        let (vc_bytes, bp_bytes) = task_commitment_and_proof(&task);
+                                        bulletproof_verdict(
+                                            PedersenCommitment::from_bytes(vc_bytes)
+                                                .zip(BulletproofRange64::from_bytes(bp_bytes, 64))
+                                                .is_some_and(|(vc, bp)| bp.verify(&vc, 64)),
+                                        )
+                                    }
                                 });
                         if tx_out.send((task, verdict)).is_err() {
                             break;
@@ -260,11 +324,18 @@ impl BulletproofVerifierPool {
                     )
                     .0;
 
+                    let plain_verdicts: Vec<Option<Verdict>> =
+                        batch.iter().map(task_plaintext_commitment_verdict).collect();
+
                     let decoded: Vec<Option<(PedersenCommitment, BulletproofRange64)>> = batch
                         .iter()
                         .zip(&sig_verdicts)
-                        .map(|(t, sig)| {
+                        .zip(&plain_verdicts)
+                        .map(|((t, sig), plain)| {
                             sig.as_ref().ok()?;
+                            if plain.is_some() {
+                                return None;
+                            }
                             let (vc_b, bp_b) = task_commitment_and_proof(t);
                             PedersenCommitment::from_bytes(vc_b)
                                 .zip(BulletproofRange64::from_bytes(bp_b, 64))
@@ -279,13 +350,19 @@ impl BulletproofVerifierPool {
                     let all_decoded_valid = !valid_refs.is_empty()
                         && BulletproofRange64::verify_batch(&valid_refs, 64, &entropy);
 
-                    for ((task, dec_opt), sig) in batch.into_iter().zip(decoded).zip(sig_verdicts) {
-                        let verdict = sig.and_then(|()| {
-                            bulletproof_verdict(match dec_opt {
+                    for (((task, dec_opt), plain_opt), sig) in batch
+                        .into_iter()
+                        .zip(decoded)
+                        .zip(plain_verdicts)
+                        .zip(sig_verdicts)
+                    {
+                        let verdict = sig.and_then(|()| match plain_opt {
+                            Some(v) => v,
+                            None => bulletproof_verdict(match dec_opt {
                                 None => false,
                                 Some(_) if all_decoded_valid => true,
                                 Some((vc, bp)) => bp.verify(&vc, 64),
-                            })
+                            }),
                         });
                         if tx_out.send((task, verdict)).is_err() {
                             return;
@@ -310,6 +387,65 @@ pub(super) fn task_signature(chain: &ChainDomain, task: &VerifyTask) -> Verdict 
     let (VerifyTask::ClientFastPay { tx, sender, .. } | VerifyTask::PeerVote { tx, sender, .. }) =
         task;
     check_fast_transfer_signature(chain, tx, sender)
+}
+
+pub(super) fn task_tx(task: &VerifyTask) -> &Transaction {
+    match task {
+        VerifyTask::ClientFastPay { tx, .. } | VerifyTask::PeerVote { tx, .. } => tx,
+    }
+}
+
+/// Evaluates compact zero-range-proof commitment bindings (`IFR-11`):
+/// - Returns `None` only for `FastTransfer` carrying a non-empty 672-byte `BulletproofRange64`.
+/// - Returns `Some(Ok(()))` when `bp_bytes.is_empty()` and `value_commitment` matches the exact
+///   plaintext commitment rule (`plaintext_fast_transfer_commitment` or
+///   `plain_wire_value_commitment`), skipping `BulletproofRange64` EC IPA verification.
+/// - Fails closed (`Some(Err(..))`) on any forged commitment or unexpected proof payload.
+pub(super) fn task_plaintext_commitment_verdict(task: &VerifyTask) -> Option<Verdict> {
+    let tx = task_tx(task);
+    let (vc_bytes, bp_bytes) = task_commitment_and_proof(task);
+    match &tx.kind {
+        TransactionKind::FastTransfer {
+            from,
+            amount,
+            fee,
+            nonce,
+            commitment,
+            ..
+        } => {
+            if !bp_bytes.is_empty() {
+                return None;
+            }
+            if amount.checked_add(*fee).is_none() {
+                return Some(Err(PaymentRejection::AmountOverflow));
+            }
+            let (expected_vc, expected_commit) =
+                xcr_consensus::plaintext_fast_transfer_commitment(from, *nonce, *amount);
+            if *vc_bytes == expected_vc && *commitment == expected_commit {
+                Some(Ok(()))
+            } else {
+                Some(Err(PaymentRejection::CommitmentMismatch))
+            }
+        }
+        TransactionKind::BatchFastTransfer { fee, .. }
+        | TransactionKind::DirectStealthTransfer { fee, .. } => {
+            if !bp_bytes.is_empty() {
+                return Some(Err(PaymentRejection::InvalidBulletproof));
+            }
+            let Some(sum) = tx.checked_output_sum() else {
+                return Some(Err(PaymentRejection::AmountOverflow));
+            };
+            if sum.checked_add(*fee).is_none() {
+                return Some(Err(PaymentRejection::AmountOverflow));
+            }
+            if *vc_bytes == xcr_consensus::plain_wire_value_commitment(&tx.id) {
+                Some(Ok(()))
+            } else {
+                Some(Err(PaymentRejection::CommitmentMismatch))
+            }
+        }
+        _ => Some(Err(PaymentRejection::NotFastTransfer)),
+    }
 }
 
 pub(super) fn task_commitment_and_proof(task: &VerifyTask) -> (&[u8; 32], &[u8]) {

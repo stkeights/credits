@@ -55,13 +55,9 @@ impl NodeState {
         {
             return true;
         }
-        self.pending_votes.values().any(|p| {
-            matches!(
-                &p.tx.kind,
-                TransactionKind::FastTransfer { to_stealth, amount, .. }
-                    if to_stealth == one_time_address && !amount.is_zero()
-            )
-        })
+        self.pending_votes
+            .values()
+            .any(|p| tx_funds_stealth_output(&p.tx, one_time_address))
     }
 
     /// Validates `(ephemeral_pub, kem_ciphertext)` and stores up to `4` distinct candidate

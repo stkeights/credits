@@ -85,8 +85,8 @@ impl NodeState {
                     ..
                 } => {
                     self.in_flight_client_txs.remove(&tx.id);
-                    if let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind {
-                        self.in_flight_sender_nonces.remove(&(*from, *nonce));
+                    if let Some(slot) = fast_path_slot(&tx) {
+                        self.in_flight_sender_nonces.remove(&slot);
                     }
                     if let Err(reason) = verdict {
                         let _ = send_rpc_reply(
@@ -151,12 +151,15 @@ impl NodeState {
                         &self.chain,
                         &tx,
                         &value_commitment,
+                        &bulletproof_672,
                         &self.ledger,
                         &mut self.non_equivocation_locks,
                         true,
                         min_fee_bits,
+                        self.active_epoch,
                         self.seal.last_seal_time_unix / 86_400,
                         self.payment_guards.frozen_in(self.active_epoch),
+                        self.payment_guards.frozen_stealth_in(self.active_epoch),
                     ) {
                         let _ = send_rpc_reply(
                             &mut self.endpoint,
@@ -230,8 +233,8 @@ impl NodeState {
                     ..
                 } => {
                     let mut waiters = self.in_flight_peer_votes.remove(&tx.id).unwrap_or_default();
-                    if let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind {
-                        self.in_flight_sender_nonces.remove(&(*from, *nonce));
+                    if let Some(slot) = fast_path_slot(&tx) {
+                        self.in_flight_sender_nonces.remove(&slot);
                     }
                     if !waiters.contains(&(peer_addr, request_id)) {
                         waiters.push((peer_addr, request_id));
@@ -254,12 +257,15 @@ impl NodeState {
                             &self.chain,
                             &tx,
                             &value_commitment,
+                            &bulletproof_672,
                             &self.ledger,
                             &mut self.non_equivocation_locks,
                             true,
                             min_fee_bits,
+                            self.active_epoch,
                             self.seal.last_seal_time_unix / 86_400,
                             self.payment_guards.frozen_in(self.active_epoch),
+                            self.payment_guards.frozen_stealth_in(self.active_epoch),
                         )
                         .is_ok();
                     if votable {
@@ -504,6 +510,11 @@ impl NodeState {
             }
             if target_addr != self.actual_bind
                 && self.endpoint.can_dial(&target_addr)
+                && peer_subnet_admission_allowed(
+                    target_addr,
+                    self.sessions.keys(),
+                    &self.cfg.seed_peers,
+                )
                 && !self.pending_handshakes.contains_key(&target_addr)
                 && !self.inbound_handshakes.contains(&target_addr, now_dial)
                 && !self.hello_backoff.contains_key(&target_addr)

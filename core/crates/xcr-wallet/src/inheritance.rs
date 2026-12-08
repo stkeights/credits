@@ -45,19 +45,23 @@ use crate::payments::PaymentsCtx;
 use crate::pq_wallet::{
     cli_pool_legacy_sweep, export_legacy_sweep_key_with_seed, pool_spending_key,
 };
+use crate::wallet_file::{WalletFile, load_wallet_seed};
 use crate::{cli_resolve_account_address, cli_sidecar_path, resolve_recipient_destination};
-use xcr_crypto::{StealthMetaAddress, os_random_16, os_random_32};
+use xcr_crypto::{PublicKey, SignatureScheme, StealthMetaAddress, os_random_16, os_random_32};
 use xcr_p2p::{
     FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
-    LegacyStatusQueryWire, NodeRpcRequest, NodeRpcResponse, ProofOfLifeWire,
+    LegacyStatusQueryWire, MAX_VAULT_OR_LEGACY_SIG_BYTES, NodeRpcRequest, NodeRpcResponse,
+    ProofOfLifeWire,
 };
 use xcr_primitives::{
-    Address, Amount, EpochId, LEGACY_BPS_TOTAL, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
+    Address, Amount, EpochId, Hash32, LEGACY_BPS_TOTAL, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
     MIN_BASE_FEE_BITS,
 };
 use xcr_sdk::{
-    EncryptedActivityLog, MAX_LEGACY_NOTE_TEXT_BYTES, build_direct_legacy_allocation,
-    build_stealth_legacy_allocation, heartbeat_ping_digest, heir_escrow_claim_id,
+    EncryptedActivityLog, HEARTBEAT_FUTURE_SLACK_EPOCHS, HEARTBEAT_PAST_WINDOW_EPOCHS,
+    MAX_LEGACY_NOTE_TEXT_BYTES, MAX_PRESIGNED_HEARTBEAT_BATCH, PreSignedHeartbeat,
+    build_direct_legacy_allocation, build_presigned_heartbeat_batch,
+    build_stealth_legacy_allocation, heartbeat_ping_digest, heir_escrow_claim_id, hex_decode,
     legacy_cancel_claim_digest, legacy_set_policy_digest, legacy_status_query_digest,
     scan_finalized_legacy_allocation, sign_held_payment_claim, sign_legacy_owner,
 };
@@ -606,6 +610,230 @@ pub fn sweep_legacy_pool(
     cli_pool_legacy_sweep(legacy_key_uri, deceased_account, fee, node)
 }
 
+// ============================================================================
+// 3. Portable Watch-Only Pre-Signed `HeartbeatPing` Schedule (`IFR-14`)
+// ============================================================================
+
+/// Magic header (`XCRHBS01`) for portable watch-only pre-signed `ProofOfLife` schedules (`IFR-14`).
+/// Schedule files hold ONLY public [`PreSignedHeartbeat`] envelopes and zero secret key material.
+pub const PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC: [u8; 8] = *b"XCRHBS01";
+
+/// Serializes a slice of public [`PreSignedHeartbeat`] envelopes into a portable binary schedule
+/// prefixed with [`PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC`] (`XCRHBS01`, zero secret key material).
+pub fn encode_presigned_heartbeat_schedule(batch: &[PreSignedHeartbeat]) -> Vec<u8> {
+    const FIXED_RECORD_HEAD: usize = 32 + 1 + 32 + 8 + 16 + 32 + 4;
+    let total_sig_bytes: usize = batch.iter().map(|h| h.sig.len()).sum();
+    let mut out = Vec::with_capacity(8 + 4 + batch.len() * FIXED_RECORD_HEAD + total_sig_bytes);
+    out.extend_from_slice(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC);
+    out.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+    for item in batch {
+        out.extend_from_slice(item.owner.as_bytes());
+        out.push(item.owner_pubkey.scheme as u8);
+        out.extend_from_slice(item.owner_pubkey.merkle_root.as_bytes());
+        out.extend_from_slice(&item.target_epoch.0.to_le_bytes());
+        out.extend_from_slice(&item.salt);
+        out.extend_from_slice(item.tx_id.as_bytes());
+        out.extend_from_slice(&(item.sig.len() as u32).to_le_bytes());
+        out.extend_from_slice(&item.sig);
+    }
+    out
+}
+
+/// Decodes a portable watch-only [`PreSignedHeartbeat`] schedule (`XCRHBS01` binary or ASCII hex
+/// encoding of it), enforcing [`MAX_PRESIGNED_HEARTBEAT_BATCH`] and signature size bounds.
+pub fn decode_presigned_heartbeat_schedule(bytes: &[u8]) -> io::Result<Vec<PreSignedHeartbeat>> {
+    let hex_buf;
+    let raw: &[u8] = if bytes.starts_with(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC) {
+        bytes
+    } else if let Ok(s) = std::str::from_utf8(bytes)
+        && let trimmed = s.trim()
+        && trimmed.len() >= 24
+        && let Some(decoded) = hex_decode(trimmed)
+    {
+        hex_buf = decoded;
+        &hex_buf
+    } else {
+        bytes
+    };
+
+    if raw.len() < 12 || raw[..8] != PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pre-signed heartbeat schedule header (expected XCRHBS01)",
+        ));
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().expect("4-byte count")) as usize;
+    if count > MAX_PRESIGNED_HEARTBEAT_BATCH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "pre-signed heartbeat schedule count ({count}) exceeds maximum ({MAX_PRESIGNED_HEARTBEAT_BATCH})"
+            ),
+        ));
+    }
+
+    const MIN_RECORD_BYTES: usize = 32 + 1 + 32 + 8 + 16 + 32 + 4 + 1;
+    let rem_total = raw.len() - 12;
+    if count > rem_total / MIN_RECORD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated pre-signed heartbeat schedule",
+        ));
+    }
+
+    let mut pos = 12usize;
+    let mut batch = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(head) = raw.get(pos..pos.saturating_add(125)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated pre-signed heartbeat entry header",
+            ));
+        };
+        pos += 125;
+
+        let owner = Address::from_bytes(head[0..32].try_into().expect("32-byte owner"));
+        let scheme = SignatureScheme::from_u8(head[32]).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid signature scheme in pre-signed heartbeat schedule",
+            )
+        })?;
+        let merkle_root =
+            Hash32::from_bytes(head[33..65].try_into().expect("32-byte merkle_root"));
+        let owner_pubkey = PublicKey {
+            scheme,
+            merkle_root,
+        };
+        let target_epoch = EpochId(u64::from_le_bytes(
+            head[65..73].try_into().expect("8-byte epoch"),
+        ));
+        let salt: [u8; 16] = head[73..89].try_into().expect("16-byte salt");
+        let tx_id = Hash32::from_bytes(head[89..121].try_into().expect("32-byte tx_id"));
+        let sig_len = u32::from_le_bytes(head[121..125].try_into().expect("4-byte sig_len"))
+            as usize;
+        if sig_len == 0 || sig_len > MAX_VAULT_OR_LEGACY_SIG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid signature length in pre-signed heartbeat schedule",
+            ));
+        }
+        let Some(sig_slice) = raw.get(pos..pos.saturating_add(sig_len)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated signature in pre-signed heartbeat schedule",
+            ));
+        };
+        pos += sig_len;
+        batch.push(PreSignedHeartbeat {
+            owner,
+            owner_pubkey,
+            target_epoch,
+            salt,
+            tx_id,
+            sig: sig_slice.to_vec(),
+        });
+    }
+
+    if pos != raw.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes after pre-signed heartbeat schedule",
+        ));
+    }
+    Ok(batch)
+}
+
+/// Generates `count` (`1..=120`) epoch-gated [`PreSignedHeartbeat`] check-ins spaced
+/// `interval_epochs` (`>= 60`) apart starting at `first_target_epoch`, and writes the portable
+/// `XCRHBS01` schedule (owner-only permissions, **zero secret key material**) to `out_path` (`IFR-14`).
+pub fn cli_export_presigned_heartbeats(
+    wallet_path: &WalletFile,
+    first_target_epoch: EpochId,
+    interval_epochs: u64,
+    count: usize,
+    out_path: &Path,
+) -> io::Result<usize> {
+    let mut seed = load_wallet_seed(wallet_path)?;
+    let mut kp = xcr_sdk::account_keypair(&seed);
+    xcr_sdk::wipe_bytes(&mut seed);
+
+    let mut salt_seed = os_random_32();
+    let batch = build_presigned_heartbeat_batch(
+        &crate::cli_chain(),
+        &mut kp,
+        first_target_epoch,
+        interval_epochs,
+        count,
+        &salt_seed,
+    )
+    .map_err(bad_input)?;
+    xcr_sdk::wipe_bytes(&mut salt_seed);
+
+    let encoded = encode_presigned_heartbeat_schedule(&batch);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    xcr_sdk::owner_only::write_owner_only_file(out_path, &encoded)?;
+    Ok(batch.len())
+}
+
+/// Selects the latest due [`PreSignedHeartbeat`] from `batch` whose acceptance window
+/// `[target_epoch - HEARTBEAT_FUTURE_SLACK_EPOCHS ..= target_epoch + HEARTBEAT_PAST_WINDOW_EPOCHS]`
+/// contains `current_epoch`, or `None` when no entry is currently due (`IFR-14`).
+pub fn select_due_presigned_heartbeat(
+    batch: &[PreSignedHeartbeat],
+    current_epoch: EpochId,
+) -> Option<&PreSignedHeartbeat> {
+    batch
+        .iter()
+        .filter(|item| {
+            let min_ep = item
+                .target_epoch
+                .0
+                .saturating_sub(HEARTBEAT_FUTURE_SLACK_EPOCHS);
+            let max_ep = item
+                .target_epoch
+                .0
+                .saturating_add(HEARTBEAT_PAST_WINDOW_EPOCHS);
+            (min_ep..=max_ep).contains(&current_epoch.0)
+        })
+        .fold(None, |best: Option<&PreSignedHeartbeat>, item| match best {
+            Some(prev) if prev.target_epoch.0 > item.target_epoch.0 => Some(prev),
+            _ => Some(item),
+        })
+}
+
+/// Loads a watch-only `XCRHBS01` schedule from `schedule_path` (requiring **no wallet file and
+/// no secret seed**), queries `node_addr`'s live epoch, and submits the due `ProofOfLife` check-in
+/// if `current_epoch` falls inside an entry's valid acceptance window (`IFR-14`).
+pub fn cli_submit_due_presigned_heartbeat(
+    schedule_path: &Path,
+    node_addr: SocketAddr,
+) -> io::Result<Option<(EpochId, NodeRpcResponse)>> {
+    let raw = std::fs::read(schedule_path)?;
+    let batch = decode_presigned_heartbeat_schedule(&raw)?;
+    let current_epoch = node_epoch(node_addr)?;
+    let Some(due) = select_due_presigned_heartbeat(&batch, current_epoch) else {
+        return Ok(None);
+    };
+    let resp = rpc_call(
+        node_addr,
+        &NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
+            tx_id: due.tx_id,
+            owner: due.owner,
+            owner_pubkey: due.owner_pubkey,
+            epoch: due.target_epoch,
+            salt: due.salt,
+            sig: due.sig.clone(),
+        }),
+        RPC_TIMEOUT,
+    )?;
+    Ok(Some((due.target_epoch, resp)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,5 +856,198 @@ mod tests {
         let err = parse_legacy_recipient_specs("address/private:aaa:60;address/private:bbb:30")
             .unwrap_err();
         assert!(err.contains("100.00%"), "{err}");
+    }
+
+    #[test]
+    fn presigned_heartbeat_12_month_export_round_trip_window_selection_and_zero_secret_leak() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, mpsc};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_presigned_hb_test_{}_{}",
+            std::process::id(),
+            xcr_sdk::hex_encode(&xcr_crypto::os_random_16()[..6])
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("cold_owner.wallet"));
+        let master_seed = xcr_sdk::new_master_seed();
+        crate::save_wallet_seed(&wallet, &master_seed).unwrap();
+
+        let net_seed = crate::cli_keys_seed(&master_seed);
+        let account_sk = xcr_sdk::account_secret(&net_seed);
+        let stealth_sk = xcr_crypto::domain_hash(xcr_sdk::STEALTH_KEY_TAG, &[&net_seed]).0;
+        let owner_kp = xcr_sdk::account_keypair(&net_seed);
+
+        let schedule_path = dir.join("watch_only_12m.hbs");
+        let first_epoch = EpochId(100_000);
+        let monthly_interval = 43_200u64; // 30 days of 1-minute epochs
+        let exported_count = cli_export_presigned_heartbeats(
+            &wallet,
+            first_epoch,
+            monthly_interval,
+            12,
+            &schedule_path,
+        )
+        .expect("export 12-month presigned heartbeat schedule");
+        assert_eq!(exported_count, 12);
+
+        let raw_file = std::fs::read(&schedule_path).expect("read exported schedule");
+        assert!(raw_file.starts_with(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC));
+
+        // Verify ZERO secret seed material (even any 8-byte contiguous fragment of master_seed,
+        // network_seed, account_secret, or stealth_secret) appears anywhere in the exported file!
+        let hex_file = xcr_sdk::hex_encode(&raw_file);
+        for secret in [&master_seed, &net_seed, &account_sk, &stealth_sk] {
+            for window in secret.windows(8) {
+                assert!(
+                    !raw_file.windows(8).any(|w| w == window),
+                    "exported watch-only schedule leaked binary secret window!"
+                );
+                let win_hex = xcr_sdk::hex_encode(window);
+                assert!(
+                    !hex_file.contains(&win_hex),
+                    "exported watch-only schedule leaked hex secret window!"
+                );
+            }
+        }
+
+        // Round-trips cleanly from both binary `XCRHBS01` and hex-armored `XCRHBS01`:
+        let batch = decode_presigned_heartbeat_schedule(&raw_file).expect("decode binary schedule");
+        assert_eq!(batch.len(), 12);
+        assert_eq!(encode_presigned_heartbeat_schedule(&batch), raw_file);
+        let batch_from_hex = decode_presigned_heartbeat_schedule(hex_file.as_bytes())
+            .expect("decode hex-armored schedule");
+        assert_eq!(batch_from_hex, batch);
+
+        // Rejects malformed headers, oversized counts, and trailing bytes:
+        assert!(decode_presigned_heartbeat_schedule(b"BADMAGIC0000").is_err());
+        let mut trailing = raw_file.clone();
+        trailing.push(0);
+        assert!(decode_presigned_heartbeat_schedule(&trailing).is_err());
+
+        // Every exported envelope verifies under owner's public key and covers its monthly window:
+        for (m, item) in batch.iter().enumerate() {
+            let target = first_epoch.0 + (m as u64) * monthly_interval;
+            assert_eq!(item.owner, owner_kp.address());
+            assert_eq!(item.owner_pubkey, owner_kp.public_key());
+            assert_eq!(item.target_epoch, EpochId(target));
+            assert!(xcr_sdk::verify_owner_sig(
+                &item.owner,
+                &item.owner_pubkey,
+                &item.tx_id,
+                &item.sig
+            ));
+
+            // Before `-HEARTBEAT_FUTURE_SLACK_EPOCHS` -> not due yet:
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target - HEARTBEAT_FUTURE_SLACK_EPOCHS - 1)
+                ),
+                None
+            );
+            // Inside `[target - 4 ..= target + 10,080]` -> selects month `m`:
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target - HEARTBEAT_FUTURE_SLACK_EPOCHS)
+                ),
+                Some(item)
+            );
+            assert_eq!(
+                select_due_presigned_heartbeat(&batch, EpochId(target)),
+                Some(item)
+            );
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target + HEARTBEAT_PAST_WINDOW_EPOCHS)
+                ),
+                Some(item)
+            );
+            // After `+HEARTBEAT_PAST_WINDOW_EPOCHS` (between months) -> None:
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target + HEARTBEAT_PAST_WINDOW_EPOCHS + 1)
+                ),
+                None
+            );
+        }
+
+        // Delete the wallet file completely to prove watch-only submission needs zero secret keys:
+        std::fs::remove_file(wallet.path()).unwrap();
+        assert!(!wallet.path().exists());
+
+        let mut node_ep = DatagramEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0x7711_0003,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let node_addr = node_ep.local_addr();
+        let mock_epoch = Arc::new(AtomicU64::new(
+            first_epoch.0 + 5 * monthly_interval + 1_500, // Month 5 + ~25 hours outage recovery
+        ));
+        let server_epoch = Arc::clone(&mock_epoch);
+        let (submitted_tx, submitted_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (src, pkt) = node_ep.recv_packet().unwrap();
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: EpochId(server_epoch.load(Ordering::SeqCst)),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 10,
+                        state_root: Hash32::from_bytes([0x66; 32]),
+                        validator_address: Address::ZERO,
+                    },
+                    NodeRpcRequest::ProofOfLife(wire) => {
+                        let _ = submitted_tx.send(wire.clone());
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: wire.tx_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::from_bytes([0x66; 32]),
+                            message: "heartbeat recorded".to_owned(),
+                        }
+                    }
+                    other => panic!("unexpected RPC request: {other:?}"),
+                };
+                node_ep
+                    .send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode())
+                    .unwrap();
+            }
+        });
+
+        // 1. At month 5 + 1,500 epochs -> submits month 5's pre-signed ProofOfLife:
+        let submitted = cli_submit_due_presigned_heartbeat(&schedule_path, node_addr)
+            .expect("watch-only submit succeeds")
+            .expect("month 5 heartbeat is due");
+        assert_eq!(submitted.0, batch[5].target_epoch);
+        assert!(matches!(
+            submitted.1,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ));
+        let wire = submitted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(wire.tx_id, batch[5].tx_id);
+        assert_eq!(wire.epoch, batch[5].target_epoch);
+        assert_eq!(wire.owner, owner_kp.address());
+
+        // 2. Between months (past +10,080 window) -> returns Ok(None) without submitting:
+        mock_epoch.store(
+            first_epoch.0 + 5 * monthly_interval + HEARTBEAT_PAST_WINDOW_EPOCHS + 50,
+            Ordering::SeqCst,
+        );
+        let none_due = cli_submit_due_presigned_heartbeat(&schedule_path, node_addr)
+            .expect("between-window check succeeds");
+        assert!(none_due.is_none());
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

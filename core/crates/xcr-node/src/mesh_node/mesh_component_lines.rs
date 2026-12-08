@@ -160,11 +160,14 @@ fn fast_pay_line(dir: &Path) -> Result<String, String> {
         &chain,
         &vault,
         &[0; 32],
+        &[],
         &ledger,
         &mut locks,
         false,
         1,
+        EpochId(0),
         0,
+        None,
         None,
     );
     let commitment = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&[4; 32]]);
@@ -186,11 +189,14 @@ fn fast_pay_line(dir: &Path) -> Result<String, String> {
         &chain,
         &fast,
         &[4; 32],
+        &[0u8; 672],
         &ledger,
         &mut locks,
         false,
         1,
+        EpochId(0),
         0,
+        None,
         None,
     );
     let not_fast_ok = matches!(not_fast, Err(PaymentRejection::NotFastTransfer));

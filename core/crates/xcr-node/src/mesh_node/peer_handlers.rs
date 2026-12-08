@@ -56,9 +56,10 @@ impl NodeState {
     }
 
     /// Admits an authenticated `EstablishedPeer` into `self.sessions` under strict total
-    /// (`<= 2,048`), per-IP (`<= 4`), and per-subnet (`/24` IPv4 / `/48` IPv6 `<= 16`) bounds
-    /// while deduplicating by `peer.address` and protecting `QuorumCommittee` members (`NODE-08`),
-    /// and binds the secret `SessionCipher` fragment key on `self.endpoint` (`NODE-04`).
+    /// (`<= 2,048`), per-IP (`<= 4`), and per-subnet (`/16` IPv4 / `/48` IPv6
+    /// `<= MAX_PEER_SESSIONS_PER_SUBNET`, `IFR-09`) bounds while deduplicating by `peer.address`
+    /// and protecting `QuorumCommittee` members (`NODE-08`), and binds the secret `SessionCipher`
+    /// fragment key on `self.endpoint` (`NODE-04`).
     pub(super) fn admit_established_session(
         &mut self,
         src: SocketAddr,
@@ -66,6 +67,14 @@ impl NodeState {
     ) -> bool {
         let src = xcr_p2p::canonical_peer_addr(src);
         let protected = self.is_protected_session_peer(&src, &peer.address);
+        let is_committee_member = self
+            .committee
+            .as_ref()
+            .is_some_and(|c| c.get_member(&peer.address).is_some())
+            || self
+                .committee_history
+                .iter()
+                .any(|c| c.get_member(&peer.address).is_some());
         let session_secret = *peer.cipher.session_id.as_bytes();
 
         // 1. Deduplicate per `PeerIdentity` (`peer.address`) so one identity cannot open 1,000 sockets:
@@ -80,7 +89,35 @@ impl NodeState {
             self.endpoint.clear_peer_session(&old_sock);
         }
 
-        // 2. Enforce per-IP and per-subnet limits on non-loopback unprotected sessions:
+        // 2a. Enforce `/16` IPv4 (`+ ::ffff:`) and `/48` IPv6 cap (`MAX_PEER_SESSIONS_PER_SUBNET`,
+        // `IFR-09`) across inbound and discovered peers (loopback and explicit `seed_peers` exempt):
+        if !self.sessions.contains_key(&src)
+            && !peer_subnet_admission_allowed(src, self.sessions.keys(), &self.cfg.seed_peers)
+        {
+            if is_committee_member {
+                let target_bucket = xcr_consensus::IpSubnetBucket::of_ip(src.ip());
+                let victim = self
+                    .sessions
+                    .iter()
+                    .filter(|(s, p)| {
+                        xcr_consensus::IpSubnetBucket::of_ip(s.ip()) == target_bucket
+                            && !self.is_protected_session_peer(s, &p.address)
+                    })
+                    .min_by_key(|(_, p)| (p.hello.is_some(), p.outbound, p.last_heard))
+                    .map(|(&s, _)| s);
+                if let Some(evict) = victim {
+                    self.sessions.remove(&evict);
+                    self.endpoint.clear_peer_session(&evict);
+                }
+                if !peer_subnet_admission_allowed(src, self.sessions.keys(), &self.cfg.seed_peers) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+
+        // 2b. Enforce per-IP limit on non-loopback unprotected sessions:
         if !src.ip().is_loopback() && !protected && !self.sessions.contains_key(&src) {
             let same_ip_count = self.sessions.keys().filter(|s| s.ip() == src.ip()).count();
             if same_ip_count >= MAX_SESSIONS_PER_IP {
@@ -101,15 +138,6 @@ impl NodeState {
                 } else {
                     return false;
                 }
-            }
-            let bucket = session_subnet_bucket(src.ip());
-            let same_subnet_count = self
-                .sessions
-                .keys()
-                .filter(|s| !s.ip().is_loopback() && session_subnet_bucket(s.ip()) == bucket)
-                .count();
-            if same_subnet_count >= MAX_SESSIONS_PER_SUBNET && !peer.outbound {
-                return false;
             }
         }
 
@@ -192,18 +220,41 @@ impl NodeState {
     pub(super) fn on_handshake(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
         {
             let Some(hs) = P2pHandshakePacket::decode(&frame.payload) else {
+                let canon_src = xcr_p2p::canonical_peer_addr(src);
                 if HolePunchPlan::verify_probe_payload(&frame.payload, &self.local_address, None)
                     .is_some()
                     && self.known_targets.len() < MAX_KNOWN_TARGETS
+                    && peer_subnet_admission_allowed(
+                        canon_src,
+                        &self.known_targets,
+                        &self.cfg.seed_peers,
+                    )
+                    && peer_subnet_admission_allowed(
+                        canon_src,
+                        self.sessions.keys(),
+                        &self.cfg.seed_peers,
+                    )
                 {
-                    self.known_targets.insert(src);
+                    self.known_targets.insert(canon_src);
                 }
                 return Ok(Flow::Continue);
             };
             match hs {
                 P2pHandshakePacket::HolePunchProbe { .. } => {
-                    if self.known_targets.len() < MAX_KNOWN_TARGETS {
-                        self.known_targets.insert(src);
+                    let canon_src = xcr_p2p::canonical_peer_addr(src);
+                    if self.known_targets.len() < MAX_KNOWN_TARGETS
+                        && peer_subnet_admission_allowed(
+                            canon_src,
+                            &self.known_targets,
+                            &self.cfg.seed_peers,
+                        )
+                        && peer_subnet_admission_allowed(
+                            canon_src,
+                            self.sessions.keys(),
+                            &self.cfg.seed_peers,
+                        )
+                    {
+                        self.known_targets.insert(canon_src);
                     }
                 }
                 // Flight 1: a node wants a session. Answer with fresh keys; who it is comes
@@ -424,8 +475,20 @@ impl NodeState {
             static_x25519: peer.static_x25519,
             socket_addr: src,
         };
-        self.dht.upsert_peer(descriptor);
-        if self.known_targets.len() < MAX_KNOWN_TARGETS {
+        let dht_addrs: Vec<SocketAddr> = self
+            .dht
+            .all_peers()
+            .into_iter()
+            .map(|d| d.socket_addr)
+            .collect();
+        if self.dht.get_peer(&descriptor.address).is_some()
+            || peer_subnet_admission_allowed(src, &dht_addrs, &self.cfg.seed_peers)
+        {
+            self.dht.upsert_peer(descriptor);
+        }
+        if self.known_targets.len() < MAX_KNOWN_TARGETS
+            && peer_subnet_admission_allowed(src, &self.known_targets, &self.cfg.seed_peers)
+        {
             self.known_targets.insert(src);
         }
         self.hello_backoff.remove(&src);
@@ -497,9 +560,20 @@ impl NodeState {
                 {
                     // A suggestion to dial, not yet a peer: it enters the routing table (and is
                     // passed on to others) only once it says `Hello` itself.
-                    if self.known_targets.len() < MAX_KNOWN_TARGETS {
-                        self.known_targets
-                            .insert(xcr_p2p::canonical_peer_addr(peer_desc.socket_addr));
+                    let canon = xcr_p2p::canonical_peer_addr(peer_desc.socket_addr);
+                    if self.known_targets.len() < MAX_KNOWN_TARGETS
+                        && peer_subnet_admission_allowed(
+                            canon,
+                            &self.known_targets,
+                            &self.cfg.seed_peers,
+                        )
+                        && peer_subnet_admission_allowed(
+                            canon,
+                            self.sessions.keys(),
+                            &self.cfg.seed_peers,
+                        )
+                    {
+                        self.known_targets.insert(canon);
                     }
                 }
             }
@@ -559,7 +633,14 @@ impl NodeState {
             && addr != self.actual_bind
             && self.endpoint.can_dial(&addr)
             && allowed_family
-            && (self.known_targets.contains(&addr) || self.known_targets.len() < MAX_KNOWN_TARGETS)
+            && peer_subnet_admission_allowed(addr, self.sessions.keys(), &self.cfg.seed_peers)
+            && (self.known_targets.contains(&addr)
+                || (self.known_targets.len() < MAX_KNOWN_TARGETS
+                    && peer_subnet_admission_allowed(
+                        addr,
+                        &self.known_targets,
+                        &self.cfg.seed_peers,
+                    )))
         {
             self.known_targets.insert(addr);
             let probe_payload = P2pHandshakePacket::HolePunchProbe {

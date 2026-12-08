@@ -105,7 +105,11 @@ pub fn sign_fast_transfer(
     kind: &TransactionKind,
 ) -> (Hash32, Vec<u8>) {
     let tx_id = xcr_consensus::tx_signing_digest(chain, kind);
-    let first_spend = matches!(kind, TransactionKind::FastTransfer { nonce: 0, .. });
+    let first_spend = matches!(
+        kind,
+        TransactionKind::FastTransfer { nonce: 0, .. }
+            | TransactionKind::BatchFastTransfer { nonce: 0, .. }
+    );
     let sig = if first_spend {
         sign_self_contained(kp, tx_id.as_bytes())
     } else {
@@ -224,5 +228,45 @@ mod tests {
             w.stealth_meta_address().to_uri(),
             stealth_keypair(&seed).meta_address().to_uri()
         );
+    }
+
+    #[test]
+    fn sign_fast_transfer_publishes_key_bundle_on_nonce_zero_batch_and_omits_later() {
+        use xcr_crypto::Signature;
+        use xcr_primitives::{Address, Amount, EpochId, StealthTransferOutput};
+
+        let mut kp = account_keypair(&[0x55; 32]);
+        let out = StealthTransferOutput {
+            to_stealth: Address::from_bytes([0xaa; 32]),
+            stealth_view_tag: 9,
+            amount: Amount::from_bits(1_000),
+        };
+        let batch_n0 = TransactionKind::BatchFastTransfer {
+            from: kp.address(),
+            outputs: vec![out],
+            fee: Amount::from_bits(10),
+            nonce: 0,
+            expires_epoch: EpochId(25),
+        };
+        let (id0, sig0_bytes) = sign_fast_transfer(&crate::TEST_CHAIN, &mut kp, &batch_n0);
+        let sig0 = Signature::from_bytes(&sig0_bytes).expect("valid hybrid signature");
+        assert!(sig0.hybrid_key_bundle().is_some());
+        assert!(kp.public_key().verify(id0.as_bytes(), &sig0));
+
+        let batch_n1 = TransactionKind::BatchFastTransfer {
+            from: kp.address(),
+            outputs: vec![out],
+            fee: Amount::from_bits(10),
+            nonce: 1,
+            expires_epoch: EpochId(25),
+        };
+        let (id1, sig1_bytes) = sign_fast_transfer(&crate::TEST_CHAIN, &mut kp, &batch_n1);
+        let sig1 = Signature::from_bytes(&sig1_bytes).expect("valid compact hybrid signature");
+        assert!(sig1.hybrid_key_bundle().is_none());
+        assert!(kp.public_key().verify_with_key_bundle(
+            id1.as_bytes(),
+            &sig1,
+            sig0.hybrid_key_bundle().unwrap()
+        ));
     }
 }

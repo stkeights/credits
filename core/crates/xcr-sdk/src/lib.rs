@@ -244,11 +244,13 @@ pub use htlc::{
     generate_htlc_secret, htlc_lock_signing_digest, sign_htlc_lock, verify_htlc_preimage,
 };
 pub use inheritance::{
-    DEFAULT_LEGACY_GRACE_EPOCHS, DEFAULT_LEGACY_INACTIVITY_EPOCHS, MAX_LEGACY_NOTE_TEXT_BYTES,
-    build_direct_legacy_allocation, build_stealth_legacy_allocation, heartbeat_ping_digest,
-    heir_escrow_claim_id, legacy_cancel_claim_digest, legacy_set_policy_digest,
-    legacy_status_query_digest, open_legacy_note_512, policy_commitment_hash,
-    scan_finalized_legacy_allocation, seal_legacy_note_512, sign_legacy_owner,
+    DEFAULT_LEGACY_GRACE_EPOCHS, DEFAULT_LEGACY_INACTIVITY_EPOCHS, HEARTBEAT_FUTURE_SLACK_EPOCHS,
+    HEARTBEAT_PAST_WINDOW_EPOCHS, MAX_LEGACY_NOTE_TEXT_BYTES, MAX_PRESIGNED_HEARTBEAT_BATCH,
+    PreSignedHeartbeat, build_direct_legacy_allocation, build_presigned_heartbeat_batch,
+    build_stealth_legacy_allocation, heartbeat_ping_digest, heir_escrow_claim_id,
+    legacy_cancel_claim_digest, legacy_set_policy_digest, legacy_status_query_digest,
+    open_legacy_note_512, policy_commitment_hash, scan_finalized_legacy_allocation,
+    seal_legacy_note_512, sign_legacy_owner,
 };
 pub use keystore_legacy::{
     ENCRYPTED_WALLET_LEN, ENCRYPTED_WALLET_MAGIC, LEGACY_PAIRED_WALLET_LEN,

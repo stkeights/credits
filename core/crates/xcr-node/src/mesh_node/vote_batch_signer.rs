@@ -128,6 +128,9 @@ pub(super) fn verify_certified_commit(
     cache: &mut VerifiedVoteCache,
     rules: &RuleSchedule,
 ) -> bool {
+    if commit.tx.check_expiry_at(commit.certificate.epoch).is_err() {
+        return false;
+    }
     let fs = crate::charge_split(
         effective_legacy_floor_bps(rules.rules_at(commit.certificate.epoch)),
         commit.tx.fee(),

@@ -41,6 +41,7 @@
 
 pub mod atomic_swaps;
 pub mod backup;
+pub mod batch_fast_pay;
 pub mod bolt11_swaps;
 pub mod bundles;
 pub mod burn_receipts;
@@ -213,6 +214,7 @@ pub const CLI_UI_MESSAGE_SOURCES: &[(&str, &str)] = &[
 ];
 
 pub use backup::*;
+pub use batch_fast_pay::*;
 pub use bolt11_swaps::*;
 pub use bundles::*;
 pub use burn_receipts::*;
@@ -232,6 +234,11 @@ pub use handle_onboarding::*;
 pub use handles::*;
 pub use held_payments::*;
 pub use htlc::*;
+pub use inheritance::{
+    PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC, cli_export_presigned_heartbeats,
+    cli_submit_due_presigned_heartbeat, decode_presigned_heartbeat_schedule,
+    encode_presigned_heartbeat_schedule, select_due_presigned_heartbeat,
+};
 pub use invoices::*;
 pub use lanes::*;
 pub use metered_cheques::*;

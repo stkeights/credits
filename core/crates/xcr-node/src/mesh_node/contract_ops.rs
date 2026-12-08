@@ -983,6 +983,10 @@ impl NodeState {
             one_time_address, ..
         } = req
         {
+            if self.unapplied_stealth_payment_vote(*one_time_address).is_some() {
+                self.adopt_unfinished_payment(*one_time_address, 0);
+                return false;
+            }
             let amount = self
                 .ledger
                 .stealth_utxos

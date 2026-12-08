@@ -60,36 +60,81 @@ impl NodeState {
                         tx_id: tx.id,
                     });
                     self.vote_queue_since.get_or_insert_with(Instant::now);
-                } else if let TransactionKind::FastTransfer { from, nonce, .. } = &tx.kind {
-                    let local_nonce = self.ledger.accounts.get(from).map(|sp| sp.state.nonce);
+                } else if let Some(slot) = fast_path_slot(&tx) {
+                    let missing_prior = match &tx.kind {
+                        TransactionKind::FastTransfer { from, nonce, .. }
+                        | TransactionKind::BatchFastTransfer { from, nonce, .. } => {
+                            let local_nonce =
+                                self.ledger.accounts.get(from).map(|sp| sp.state.nonce);
+                            if local_nonce.is_none_or(|cur| cur < *nonce) {
+                                let _ = send_encrypted(
+                                    &mut self.endpoint,
+                                    &mut self.sessions,
+                                    src,
+                                    &P2pMessage::RequestSenderCommits {
+                                        sender: *from,
+                                        from_nonce: local_nonce.unwrap_or(0),
+                                    },
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        TransactionKind::DirectStealthTransfer {
+                            input_one_time_address,
+                            input_amount,
+                            ..
+                        } => {
+                            let local_amt = self
+                                .ledger
+                                .stealth_utxos
+                                .get(input_one_time_address)
+                                .copied()
+                                .unwrap_or(Amount::ZERO);
+                            let already_spent = local_amt.is_zero()
+                                && self.ledger.spent_nullifiers.contains(&domain_hash(
+                                    "XCR.STEALTH.CLAIM_NULL.V1",
+                                    &[input_one_time_address.as_bytes()],
+                                ));
+                            if local_amt < *input_amount && !already_spent {
+                                let _ = send_encrypted(
+                                    &mut self.endpoint,
+                                    &mut self.sessions,
+                                    src,
+                                    &P2pMessage::RequestStealthFunding {
+                                        one_time_addresses: vec![*input_one_time_address],
+                                    },
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => true,
+                    };
                     let min_fee_bits = self.fast_pay_min_fee_bits();
-                    if local_nonce.is_none_or(|cur| cur < *nonce) {
-                        let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            src,
-                            &P2pMessage::RequestSenderCommits {
-                                sender: *from,
-                                from_nonce: local_nonce.unwrap_or(0),
-                            },
-                        );
-                    } else if validate_fast_transfer_state(
-                        &self.chain,
-                        &tx,
-                        &value_commitment,
-                        &self.ledger,
-                        &mut self.non_equivocation_locks,
-                        false,
-                        min_fee_bits,
-                        self.seal.last_seal_time_unix / 86_400,
-                        self.payment_guards.frozen_in(self.active_epoch),
-                    )
-                    .is_ok()
+                    if !missing_prior
+                        && validate_fast_transfer_state(
+                            &self.chain,
+                            &tx,
+                            &value_commitment,
+                            &bulletproof_672,
+                            &self.ledger,
+                            &mut self.non_equivocation_locks,
+                            false,
+                            min_fee_bits,
+                            self.active_epoch,
+                            self.seal.last_seal_time_unix / 86_400,
+                            self.payment_guards.frozen_in(self.active_epoch),
+                            self.payment_guards.frozen_stealth_in(self.active_epoch),
+                        )
+                        .is_ok()
                     {
                         if self.verified_cache.get(&tx.id)
                             == Some(&verified_key(&tx, &value_commitment))
                         {
-                            self.non_equivocation_locks.insert((*from, *nonce), tx.id);
+                            self.non_equivocation_locks.insert(slot, tx.id);
                             self.remember_locked_payment(&tx, value_commitment, &bulletproof_672);
                             self.vote_queue.push(QueuedVote {
                                 reply_to: Some(src),
@@ -102,11 +147,10 @@ impl NodeState {
                                 waiters.push((src, request_id));
                             }
                         } else if self.in_flight_peer_votes.len() < MAX_PENDING_BP_VERIFY_JOBS
-                            && !self.in_flight_sender_nonces.contains(&(*from, *nonce))
+                            && !self.in_flight_sender_nonces.contains(&slot)
                             && let Some(sender) = SenderKey::of(&tx, &self.ledger)
                             && check_fast_transfer_signature(&self.chain, &tx, &sender).is_ok()
                         {
-                            let sender_nonce = (*from, *nonce);
                             let tx_id = tx.id;
                             if self
                                 .bp_pool
@@ -123,7 +167,7 @@ impl NodeState {
                             {
                                 self.in_flight_peer_votes
                                     .insert(tx_id, vec![(src, request_id)]);
-                                self.in_flight_sender_nonces.insert(sender_nonce);
+                                self.in_flight_sender_nonces.insert(slot);
                             }
                         }
                     }

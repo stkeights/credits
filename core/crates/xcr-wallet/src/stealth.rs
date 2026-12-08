@@ -153,6 +153,50 @@ pub(crate) fn fetch_stealth_outputs(
     }
 }
 
+pub(crate) fn scan_stealth_records(
+    stealth_kp: &StealthKeypair,
+    unscanned: &[StealthOutputRecordV2],
+    record_non_mine: bool,
+) -> (Vec<MatchedStealthCandidate>, Vec<Address>) {
+    if unscanned.len() >= 128 {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let chunk_len = unscanned.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let kp_ref = stealth_kp;
+            let mut handles = Vec::with_capacity(threads);
+            for chunk in unscanned.chunks(chunk_len) {
+                handles.push(s.spawn(move || scan_stealth_slice(kp_ref, chunk, record_non_mine)));
+            }
+            let mut all_hits = Vec::new();
+            let mut all_rej = if record_non_mine {
+                Vec::with_capacity(unscanned.len())
+            } else {
+                Vec::new()
+            };
+            for h in handles {
+                let (part_hits, part_rej) = h.join().unwrap();
+                all_hits.extend(part_hits);
+                all_rej.extend(part_rej);
+            }
+            (all_hits, all_rej)
+        })
+    } else {
+        scan_stealth_slice(stealth_kp, unscanned, record_non_mine)
+    }
+}
+
+pub(crate) fn scan_unspent_stealth_candidates(
+    stealth_kp: &StealthKeypair,
+    node_addr: SocketAddr,
+) -> io::Result<Vec<MatchedStealthCandidate>> {
+    let outputs = fetch_stealth_outputs(node_addr)?;
+    let (hits, _) = scan_stealth_records(stealth_kp, &outputs, false);
+    Ok(hits)
+}
+
 pub(crate) fn scan_and_claim_stealth_v2_inner(
     master: &[u8; 32],
     wallet_path_opt: Option<&Path>,
@@ -177,34 +221,7 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
         None => outputs,
     };
 
-    let (hits, newly_rejected) = if unscanned.len() >= 128 {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 16);
-        let chunk_len = unscanned.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            let kp_ref = &stealth_kp;
-            let mut handles = Vec::with_capacity(threads);
-            for chunk in unscanned.chunks(chunk_len) {
-                handles.push(s.spawn(move || scan_stealth_slice(kp_ref, chunk, record_non_mine)));
-            }
-            let mut all_hits = Vec::new();
-            let mut all_rej = if record_non_mine {
-                Vec::with_capacity(unscanned.len())
-            } else {
-                Vec::new()
-            };
-            for h in handles {
-                let (part_hits, part_rej) = h.join().unwrap();
-                all_hits.extend(part_hits);
-                all_rej.extend(part_rej);
-            }
-            (all_hits, all_rej)
-        })
-    } else {
-        scan_stealth_slice(&stealth_kp, &unscanned, record_non_mine)
-    };
+    let (hits, newly_rejected) = scan_stealth_records(&stealth_kp, &unscanned, record_non_mine);
 
     if let Some(ref mut seen) = skip_non_mine {
         if seen.len() > 100_000 {
