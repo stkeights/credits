@@ -37,8 +37,8 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
-use xcr_types::{Address, Amount};
 
 use super::Section;
 use super::metered::MeterMode;
@@ -143,7 +143,7 @@ fn writing_a_cheque_signing_a_reading_and_cancelling_each_review_first() {
 
 /// How many QR codes `text` is cut into.
 fn snap_parts(text: &str) -> usize {
-    xcr_sdk::text_parts::split_into_parts(text, xcr_sdk::text_parts::QR_PART_CHARS)
+    xcr_sdk::multipart_qr::split_into_parts(text, xcr_sdk::multipart_qr::QR_PART_CHARS)
         .unwrap()
         .len()
 }
@@ -271,7 +271,7 @@ fn a_cheque_or_reading_to_pass_on_draws_as_changing_qr_codes_in_light_and_dark()
         ] {
             let mut snap = demo_snapshot(appearance);
             let parts =
-                xcr_sdk::text_parts::split_into_parts(text, xcr_sdk::text_parts::QR_PART_CHARS)
+                xcr_sdk::multipart_qr::split_into_parts(text, xcr_sdk::multipart_qr::QR_PART_CHARS)
                     .unwrap();
             assert!(parts.len() > 1);
             snap.metered.shown = Some(ShownCode {

@@ -39,7 +39,7 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use super::super::MobileApp;
 use super::Side;
@@ -176,7 +176,7 @@ fn the_person_with_lightning_is_told_not_to_pay_when_the_lock_is_wrong() {
     let (text, _, _) = invoice(0x55, 1_000, "x", 60, 3_600);
     let code = encode_code(&crate::core::lightning::LockCode {
         escrow_id: Hash32([0x77; 32]),
-        xcr: xcr_types::Amount::from_bits(1_000_000),
+        xcr: xcr_primitives::Amount::from_bits(1_000_000),
         invoice: text,
     });
     let h = harness(demo(), |a| a.open_lightning_code(&code));

@@ -42,7 +42,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_wallet::cancellable::{
     CancellableBook, cancel_send_with_seed, cancellable_book_path, cancellable_recipient,
     receipt_message, recipient_key, send_cancellable_with_seed, window_label,
@@ -136,7 +136,7 @@ impl Worker {
                 }
                 // With the scam shield on, a payment it wants cancellable goes through it: the
                 // window is never shorter than the shield's, and the co-pilot is told.
-                match xcr_wallet::co_pilot::shield_route_with_window(
+                match xcr_wallet::recipient_shield::shield_route_with_window(
                     &seed,
                     &to,
                     amount,
@@ -160,9 +160,9 @@ impl Worker {
                             CancellableBook::remember_made(&book, &seed, &signed);
                             self.remember_paid(&seed, &to);
                             // The scam shield knows them from now on, as after any payment.
-                            xcr_wallet::co_pilot::remember_paid(
+                            xcr_wallet::recipient_shield::remember_paid(
                                 &seed,
-                                &xcr_wallet::co_pilot::ShieldTo::both(&to, recipient),
+                                &xcr_wallet::recipient_shield::ShieldTo::both(&to, recipient),
                             );
                             self.books.current(&self.paths.data(), &self.state, |b| {
                                 b.record(

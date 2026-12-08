@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use xcr_sdk::text_parts::{PartCollector, PartProgress};
+use xcr_sdk::multipart_qr::{PartCollector, PartProgress};
 
 /// One camera frame in 8-bit greyscale, row by row with no padding.
 #[derive(Clone)]

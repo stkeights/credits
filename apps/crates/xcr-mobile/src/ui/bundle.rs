@@ -41,11 +41,11 @@
 //! can take, which is signed into it. The maths is `xcr_sdk`'s, shared with Credits Desktop.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     BUNDLE_ALL_OR_NOTHING_NOTE, BookLevel, BundleStep, DraftToken, MAX_BUNDLE_STEPS, StepKind,
     bundle_review_lines, check_bundle, draft_step,
 };
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use super::Review;
 use super::theme::{Palette, SPACE_S};

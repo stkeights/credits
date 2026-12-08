@@ -42,12 +42,12 @@
 
 use std::path::PathBuf;
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::Address;
 use xcr_sdk::sign_parallel_lane_pay;
-use xcr_types::Address;
 use xcr_wallet::cli_resolve_account_address;
-use xcr_wallet::co_pilot::{self, ShieldTo};
 use xcr_wallet::community::receipt_result;
+use xcr_wallet::recipient_shield::{self, ShieldTo};
 
 use super::{Worker, fee, mutate, network_error, read};
 use crate::core::tills::{
@@ -161,7 +161,7 @@ impl Worker {
         };
         // The same gate every send passes: the scam shield and a co-pilot's rules.
         let shield_to = ShieldTo::both(text, recipient);
-        if let Err(e) = co_pilot::gate(seed, &shield_to, plan.amount) {
+        if let Err(e) = recipient_shield::gate(seed, &shield_to, plan.amount) {
             self.fail(e.to_string());
             return false;
         }
@@ -216,7 +216,7 @@ impl Worker {
         );
         match receipt_result(res.map_err(|e| std::io::Error::other(network_error(&e)))) {
             Ok(_) => {
-                co_pilot::remember_paid(seed, &shield_to);
+                recipient_shield::remember_paid(seed, &shield_to);
                 self.remember_paid(seed, text);
                 self.books.current(&self.paths.data(), &self.state, |b| {
                     b.record(seed, xcr_sdk::KIND_SENT, plan.amount, text, &plan.note);

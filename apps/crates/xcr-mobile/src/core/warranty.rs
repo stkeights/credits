@@ -52,8 +52,8 @@
 //! as when it was written and is plain one-line text ([`super::untrusted`]) before it is shown.
 //! The same layout, limits and words as Credits Desktop's `warranty`.
 
+use xcr_primitives::{Address, Hash32};
 use xcr_sdk::{deed_content_hash, utc_date_string};
-use xcr_types::{Address, Hash32};
 
 use super::Network;
 use super::untrusted;
@@ -225,7 +225,7 @@ fn exact(value: &str, max_chars: usize) -> Result<String, CardError> {
 }
 
 fn hex32(text: &str) -> Result<Hash32, CardError> {
-    let id = xcr_types::decode_hex_array::<32>(text)
+    let id = xcr_primitives::decode_hex_array::<32>(text)
         .map(Hash32::from_bytes)
         .ok_or(CardError::Damaged)?;
     // One spelling only (lower case), so a card has one text.
@@ -238,7 +238,7 @@ fn hex32(text: &str) -> Result<Hash32, CardError> {
 
 /// A new card number: twelve random hex digits.
 pub fn new_number() -> String {
-    xcr_types::hex_encode(&xcr_crypto::os_random_32()[..6])
+    xcr_primitives::hex_encode(&xcr_crypto::os_random_32()[..6])
 }
 
 /// Where a card stands on `today`.

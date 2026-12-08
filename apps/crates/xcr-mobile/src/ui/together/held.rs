@@ -35,8 +35,8 @@
 //! Held payments.
 
 use egui::{RichText, Ui};
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 use xcr_wallet::community::HeldStatus;
 
 use super::{PasteField, State, copy_line, days_chip, paste_field, when, who};

@@ -48,8 +48,8 @@
 //! - No counts of payments sent, no celebration: a payment going out is a calm fact.
 
 use egui::Ui;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::format_utc_minute;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_ui::{Icon, StatusChip, Tone as KitTone};
 
 use super::Review;

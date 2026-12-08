@@ -37,8 +37,8 @@
 //! (`milestones::schedule`), as the person types.
 
 use egui::{RichText, Ui};
+use xcr_primitives::Amount;
 use xcr_sdk::history::utc_date_string;
-use xcr_types::Amount;
 
 use super::{when, who};
 use crate::core::Command;

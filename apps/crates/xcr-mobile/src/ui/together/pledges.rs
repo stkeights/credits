@@ -36,8 +36,8 @@
 //! [`super::staged`] and [`super::stages_form`]).
 
 use egui::{RichText, Ui};
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 use xcr_wallet::community::{GroupPledgeView, MAX_TITLE_BYTES, PledgeOutcome, parse_id};
 use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView};
 

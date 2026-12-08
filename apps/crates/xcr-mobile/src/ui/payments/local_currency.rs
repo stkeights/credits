@@ -35,8 +35,8 @@
 //! Local-currency invoices: paying one within an XCR limit, and making one.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::format_utc_minute;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::PaymentsAction;
 
 use super::{PasteField, State, act};
@@ -238,11 +238,11 @@ fn make_local_invoice(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut Stat
         }
     });
     widgets::field(ui, pal, "Note (optional)", &mut st.local_make_memo, "Lunch");
-    let Some(cents) = xcr_sdk::checkout::parse_cents(&st.local_make_price) else {
+    let Some(cents) = xcr_sdk::merchant_checkout::parse_cents(&st.local_make_price) else {
         widgets::note(ui, pal, "Enter a price like 15 or 15.50.");
         return;
     };
-    let inv = xcr_sdk::checkout::LocalCurrencyInvoice {
+    let inv = xcr_sdk::merchant_checkout::LocalCurrencyInvoice {
         recipient: snap.full_address_hex.clone(),
         currency: unit.to_owned(),
         fiat_cents: cents,

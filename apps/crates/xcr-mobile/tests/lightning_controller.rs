@@ -44,7 +44,7 @@ use xcr_mobile::core::controller::lightning::LightningCommand;
 use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::lightning::*;
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 /// A practice-network invoice for 21,000 sats, "Coffee", made at 1,765,000,000 for an hour.
 const INVOICE: &str = "lntb210u1p5n8s6qpp5g6hhwkwr8wuu47pa0ntwhl8j0zyu6gsddpm5laqgfuvz064tf3vqdq2gdhkven9v5xqrrsstfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6tfd95kj6q8x0k0";

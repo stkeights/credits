@@ -40,8 +40,8 @@
 //! phone remembers the IDs this wallet started, backed or looked up and reads each by its ID.
 
 use egui::{RichText, Ui};
+use xcr_primitives::Amount;
 use xcr_sdk::history::utc_date_string;
-use xcr_types::Amount;
 use xcr_wallet::community::parse_id;
 use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 

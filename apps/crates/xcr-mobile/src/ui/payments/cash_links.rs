@@ -38,9 +38,9 @@
 //! previews and passers-by, not someone who has the link and tries every PIN.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::cash_links::normalize_cash_link_pin;
 use xcr_sdk::{QrCode, format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32};
 use xcr_wallet::cash_links::cash_link_needs_take_back;
 use xcr_wallet::community::{HeldPaymentView, HeldStatus};
 

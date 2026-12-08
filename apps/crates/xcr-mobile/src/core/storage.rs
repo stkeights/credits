@@ -43,8 +43,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use xcr_primitives::VaultState;
 use xcr_sdk::VaultLedgerRead;
-use xcr_types::VaultState;
 use xcr_wallet::duress_pin::DecoyScratch;
 
 use super::net::Network;
@@ -292,10 +292,10 @@ mod tests {
 
     fn vault_with(bits: u64) -> VaultState {
         VaultState::new(
-            xcr_types::Amount::from_bits(bits),
+            xcr_primitives::Amount::from_bits(bits),
             xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
             2,
-            xcr_types::Hash32::ZERO,
+            xcr_primitives::Hash32::ZERO,
         )
     }
 

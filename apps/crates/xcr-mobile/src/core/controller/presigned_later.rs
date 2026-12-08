@@ -42,12 +42,12 @@
 //! `cli_lane_advance`), which a phone does not have, so this does the same with the unlocked
 //! seed and the rules in `xcr_sdk`.
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{
     MAX_LANE_ID, PresignedTransferV2, SignedPresignedTransferV2, format_utc_minute,
     sign_lane_advance,
 };
-use xcr_types::{Address, Amount};
 use xcr_wallet::community::receipt_result;
 use xcr_wallet::{cli_resolve_account_address, payments::read_presigned_any};
 
@@ -210,8 +210,8 @@ impl Worker {
                     return self.fail("That isn't a prepared transfer with a date.");
                 };
                 // Signing is what authorises the payment; anyone can send it afterwards.
-                let shield = xcr_wallet::co_pilot::ShieldTo::address(t.recipient);
-                if let Err(e) = xcr_wallet::co_pilot::gate(&seed, &shield, t.amount) {
+                let shield = xcr_wallet::recipient_shield::ShieldTo::address(t.recipient);
+                if let Err(e) = xcr_wallet::recipient_shield::gate(&seed, &shield, t.amount) {
                     return self.fail(plain(&e.to_string(), None));
                 }
                 match t.sign_offline(&chain, &seed) {

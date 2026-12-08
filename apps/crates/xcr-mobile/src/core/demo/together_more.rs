@@ -35,7 +35,7 @@
 //! Demo data for the newer parts of Together: a group splitting a trip's costs, and two
 //! pledges paid in stages.
 
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
 
 use super::{id, xcr};
@@ -59,7 +59,7 @@ pub(super) fn demo_group_tabs(me: Address) -> GroupTabsView {
     let member = |address, name: &str, net_xcr: i128| MemberRow {
         address,
         name: name.into(),
-        net_bits: net_xcr * i128::from(xcr_types::BITS_PER_CREDIT),
+        net_bits: net_xcr * i128::from(xcr_primitives::BITS_PER_CREDIT),
         me: address == me,
     };
     let lisbon = TabCard {
@@ -71,7 +71,7 @@ pub(super) fn demo_group_tabs(me: Address) -> GroupTabsView {
             member(jon, "Jon", -10),
         ],
         counted: 2,
-        my_net_bits: -50 * i128::from(xcr_types::BITS_PER_CREDIT),
+        my_net_bits: -50 * i128::from(xcr_primitives::BITS_PER_CREDIT),
         plan: vec![
             PlanRow {
                 from: "Sam".into(),

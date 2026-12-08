@@ -36,8 +36,8 @@
 //! recording a cost, and settling up.
 
 use egui::{RichText, Ui};
+use xcr_primitives::Amount;
 use xcr_sdk::hex_encode;
-use xcr_types::Amount;
 use xcr_ui::Icon;
 
 use super::super::State;
@@ -191,7 +191,7 @@ fn balances(ui: &mut Ui, pal: &Palette, snap: &Snapshot, tab: &TabCard) {
     }
 }
 
-fn full(a: &xcr_types::Address) -> String {
+fn full(a: &xcr_primitives::Address) -> String {
     hex_encode(a.as_bytes())
 }
 

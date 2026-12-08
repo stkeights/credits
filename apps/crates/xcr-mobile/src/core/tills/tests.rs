@@ -35,13 +35,13 @@
 //! Tests: a till's label survives the payer's wallet and comes back safe to show, and a
 //! refund goes on the device's lane only when it can.
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{ActivityEntry, MOVE_TO_NEW_WALLET_MEMO, Recipient, parse_recipient};
-use xcr_types::{Address, Amount};
 
 use super::*;
 use crate::core::storage::Paths;
 
-const FEE: Amount = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+const FEE: Amount = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
 
 fn xcr(text: &str) -> Amount {
     parse_decimal_xcr(text).unwrap()
@@ -160,7 +160,7 @@ fn paid(amount: &str, label: &str, refunded: &str) -> PaidIn {
 
 #[test]
 fn a_refund_uses_the_devices_lane_only_for_a_public_address() {
-    let public = String::from("ab12cd34ef56");
+    let public = "ab12cd34".repeat(8);
     let p = paid("4.95", "Front counter", "");
     let plan = plan_refund(&public, "4.95", Some(&p), Some(2), xcr("100"), FEE).unwrap();
     assert_eq!(plan.route, RefundRoute::Lane(2));

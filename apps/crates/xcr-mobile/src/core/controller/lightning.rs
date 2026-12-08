@@ -43,9 +43,9 @@
 
 use std::path::Path;
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{htlc_lock_signing_digest, random_salt16};
-use xcr_types::{Address, Amount, Hash32};
-use xcr_wallet::swaps::{self, HtlcView, map_wire_htlcs};
+use xcr_wallet::atomic_swaps::{self, HtlcView, map_wire_htlcs};
 
 use super::shared::{Books, mutate, network_error, read, receipt, toast};
 use super::{Shared, Worker, fee, now_secs};
@@ -109,7 +109,7 @@ pub(super) fn take_back_due(
     let st = read(state);
     let items = st.lightning.items_for(st.address, st.network);
     for item in lightning::due_back(items, &st.swaps.htlcs, &st.address, now_secs()) {
-        if receipt(swaps::refund_htlc(item.escrow_id, node)).is_ok() {
+        if receipt(atomic_swaps::refund_htlc(item.escrow_id, node)).is_ok() {
             books.current(dir, state, |b| {
                 b.record(
                     seed,
@@ -201,7 +201,7 @@ impl Worker {
                 preimage,
             } => self.claim_with_proof(&seed, escrow_id, preimage),
             LightningCommand::TakeBack(id) => {
-                match receipt(swaps::refund_htlc(id, self.endpoint())) {
+                match receipt(atomic_swaps::refund_htlc(id, self.endpoint())) {
                     Ok(_) => self.ok("Taken back. The XCR is in your wallet again."),
                     Err(e) => self.fail(format!("Couldn't take it back: {e}")),
                 }
@@ -360,7 +360,11 @@ impl Worker {
             return self.fail("This lock can't be claimed any more: it was claimed already, or its time limit passed.");
         }
         let amount = h.amount;
-        match receipt(swaps::claim_htlc(escrow_id, preimage, self.endpoint())) {
+        match receipt(atomic_swaps::claim_htlc(
+            escrow_id,
+            preimage,
+            self.endpoint(),
+        )) {
             Ok(_) => {
                 self.books.current(&self.paths.data(), &self.state, |b| {
                     b.record(

@@ -35,8 +35,8 @@
 //! What the snapshot shows for the wallet that is open: state scoped to a network, the
 //! notebook (alerts, contacts, envelopes), and the decoy session's view of it.
 
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
 use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, SlotRole, UnlockedSeed, WalletNotebook};
-use xcr_types::{Address, Amount, Hash32, VaultState};
 use xcr_wallet::wallet_safety::{self, SafetyAction, SafetyView, notebook_path};
 
 use crate::core::controller::{Shared, Worker, apply_identity, mutate, read, toast};
@@ -75,12 +75,12 @@ pub(crate) fn reset_network_scoped_state(
     st.legacy = LegacyView::default();
     st.shamir = ShamirView::default();
     st.market = Default::default();
-    st.swaps = xcr_wallet::swaps::AtomicSwapSnapshot {
-        local_secrets: xcr_wallet::swaps::load_swap_secrets(&paths.data()),
+    st.swaps = xcr_wallet::atomic_swaps::AtomicSwapSnapshot {
+        local_secrets: xcr_wallet::atomic_swaps::load_swap_secrets(&paths.data()),
         ..Default::default()
     };
-    st.fiat = xcr_wallet::swaps::P2pFiatSnapshot {
-        escrows: xcr_wallet::swaps::load_fiat_escrows(&paths.data()),
+    st.fiat = xcr_wallet::fiat_escrow::P2pFiatSnapshot {
+        escrows: xcr_wallet::fiat_escrow::load_fiat_escrows(&paths.data()),
         ..Default::default()
     };
     st.online = false;
@@ -195,8 +195,8 @@ pub(crate) fn restore_real_view(paths: &Paths, st: &mut Snapshot) {
     // The real wallet is locked now: its sealed vault ledger is read when it next opens
     // (`load_view`).
     st.balance = st.total_in_vault();
-    st.swaps.local_secrets = xcr_wallet::swaps::load_swap_secrets(&paths.data());
-    st.fiat.escrows = xcr_wallet::swaps::load_fiat_escrows(&paths.data());
+    st.swaps.local_secrets = xcr_wallet::atomic_swaps::load_swap_secrets(&paths.data());
+    st.fiat.escrows = xcr_wallet::fiat_escrow::load_fiat_escrows(&paths.data());
 }
 
 /// After the history noticed a balance change, or a private payment came in.

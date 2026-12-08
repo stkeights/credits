@@ -42,8 +42,8 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::silent_sos::{AlertState, SosAlert, SosReason};
-use xcr_types::{Address, Amount};
 use xcr_wallet::silent_sos::{self, add_ward, guardian_book, remove_ward};
 
 use super::super::shield::{notes_log, notes_stub};

@@ -416,7 +416,7 @@ mod tests {
     fn another_wallets_computer_is_never_shown() {
         // A record read for another wallet (the real one, while the decoy is open).
         let mut snap = demo_snapshot(Appearance::Light);
-        snap.home_node.scope = Some((xcr_types::Address::from_bytes([9; 32]), snap.network));
+        snap.home_node.scope = Some((xcr_primitives::Address::from_bytes([9; 32]), snap.network));
         let h = harness(snap, None);
         assert!(!has(&h, "192.168.1.20"));
         assert!(has(&h, "Scan or paste the code"));

@@ -40,10 +40,10 @@
 //! registered this wallet's code on the network, they can cancel by themselves.
 
 use egui::{RichText, Ui};
-use xcr_sdk::co_pilot::UndoCode;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
+use xcr_sdk::recipient_shield::UndoCode;
 use xcr_wallet::cancellable::time_left_label;
-use xcr_wallet::co_pilot::{NOTE_CARRIER_BITS, WatchedStatus};
+use xcr_wallet::recipient_shield::{NOTE_CARRIER_BITS, WatchedStatus};
 
 use super::shield::{cmd, keep_fresh, short_code};
 use super::{PasteField, State};

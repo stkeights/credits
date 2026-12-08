@@ -35,8 +35,8 @@
 //! Limited keys: issuing a key that can spend up to a limit for a while, and revoking it.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::{IssuedKey, KeyStatus, PaymentsAction};
 
 use super::trade_keys::{KeyKind, trade_keys};

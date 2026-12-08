@@ -34,10 +34,10 @@
 
 //! Heartbeat Legacy Splits: saving and clearing the plan, the check-in, the Live Veto, the
 //! Executor Card and claiming finalized gifts. The wallet-side logic is in
-//! `xcr_wallet::legacy_cli`.
+//! `xcr_wallet::inheritance`.
 
-use xcr_types::Amount;
-use xcr_wallet::legacy_cli::{
+use xcr_primitives::Amount;
+use xcr_wallet::inheritance::{
     self, build_legacy_policy_from_specs, cancel_legacy_claim_with_seed, heartbeat_ping_with_seed,
     parse_legacy_recipient_specs, scan_and_optionally_claim_finalized_legacies_with_seed,
     set_legacy_policy_with_seed,
@@ -170,7 +170,7 @@ impl Worker {
 
     pub(super) fn export_executor_card(&self) {
         let Some(seed) = self.seed() else { return };
-        let (owner, card_uri) = legacy_cli::export_executor_card(&seed);
+        let (owner, card_uri) = inheritance::export_executor_card(&seed);
         mutate(&self.state, |st| {
             st.legacy.executor_card = Some((owner, card_uri));
         });

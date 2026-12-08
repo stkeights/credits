@@ -36,8 +36,8 @@
 //! then the review sheet with the full address in groups before anything is signed.
 
 use egui::Ui;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_ui::{Card, Icon, ListRow, StatusChip, TextField, Tone};
 
 use super::Review;

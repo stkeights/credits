@@ -57,10 +57,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcr_net_link::NodeRpcRequest;
+use xcr_p2p::NodeRpcRequest;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::payment_receipts::{open_for_wallet, seal_for_wallet};
 use xcr_sdk::{hex_decode_array, hex_encode};
-use xcr_types::{Address, Amount, Hash32};
 use xcr_wallet::offline::{RelayOutcome, RelayStatus, RelayView, read_relay_code};
 
 use super::untrusted;

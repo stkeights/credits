@@ -35,13 +35,13 @@
 //! Market data for the mobile UI: tokens, liquidity pools and the order book.
 //!
 //! This module only fetches and caches. The pricing maths (swap quote, mid price, pool
-//! ratio) lives in `xcr_sdk::liquidity_pools`, shared with Credits Desktop.
+//! ratio) lives in `xcr_sdk::amm_pools`, shared with Credits Desktop.
 
 use std::collections::HashMap;
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{BestPriceQuote, BookLevel, ConvertingQuote};
-use xcr_types::{Address, Amount, Hash32};
 
 use super::net::RpcPool;
 

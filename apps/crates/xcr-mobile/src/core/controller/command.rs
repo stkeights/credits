@@ -34,8 +34,8 @@
 
 //! [`Command`]: everything the UI can ask the wallet to do.
 
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::Recipient;
-use xcr_types::{Amount, Hash32};
 
 use super::home_node::HomeNodeCommand;
 use super::lightning::LightningCommand;
@@ -162,7 +162,7 @@ pub enum Command {
     /// Asks the practice network for its 25 starter XCR again.
     GetPracticeCoins,
 
-    // Cross-chain swaps (see `xcr_wallet::swaps`).
+    // Cross-chain swaps (see `xcr_wallet::atomic_swaps`).
     /// Offer `xcr` for `counter_amount` of another chain's coin. Makes and saves the secret.
     PostSwapOffer {
         counter_asset: String,

@@ -34,18 +34,18 @@
 
 //! The book of metered cheques this wallet wrote: each cheque's meter key and the highest
 //! running total signed for it, encrypted with the wallet's seed. Written in the format core's
-//! `MeterBook` reads (`xcr_wallet::metered_checks`), so the same file opens in Credits Desktop's
+//! `MeterBook` reads (`xcr_wallet::metered_cheques`), so the same file opens in Credits Desktop's
 //! wallet tools.
 
 use std::path::{Path, PathBuf};
 
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_sdk::hex::hex_encode;
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
 use xcr_wallet::{MeterBook, WrittenMeteredCheck};
 
-/// The book's entry kinds. The first two are core's (`xcr_wallet::metered_checks`), so its
+/// The book's entry kinds. The first two are core's (`xcr_wallet::metered_cheques`), so its
 /// `MeterBook` reads what is written here; the third is this app's note that the wallet
 /// cancelled a cheque, which core's reader skips.
 const KIND_WRITTEN: &str = "metered_check";

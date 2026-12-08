@@ -98,7 +98,7 @@ pub struct State {
     /// The payment proof from their Lightning wallet (person with Lightning).
     proof: String,
     /// The payment opened in the list.
-    open: Option<xcr_types::Hash32>,
+    open: Option<xcr_primitives::Hash32>,
     /// The invoice is shown as a QR code for a Lightning wallet on another device.
     invoice_qr_shown: bool,
     qr: Option<(String, xcr_sdk::QrCode)>,
@@ -340,7 +340,7 @@ fn invoice_lines(ui: &mut Ui, pal: &Palette, inv: &ln::Invoice) {
 
 /// The agreed rate, and the network's reference price as a sanity check, with a warning when
 /// they're far apart.
-fn rate_lines(ui: &mut Ui, pal: &Palette, snap: &Snapshot, msat: u64, xcr: xcr_types::Amount) {
+fn rate_lines(ui: &mut Ui, pal: &Palette, snap: &Snapshot, msat: u64, xcr: xcr_primitives::Amount) {
     let Some(agreed) = ln::centisats_per_xcr(msat, xcr) else {
         return;
     };

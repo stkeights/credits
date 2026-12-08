@@ -35,8 +35,8 @@
 //! Pay buttons: opening and paying a website's button, and making one.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::PaymentsAction;
 
 use super::{PasteField, State, act};
@@ -247,8 +247,11 @@ fn make_pay_button(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) 
     } else {
         snap.handle.trim().to_owned()
     };
-    let button =
-        xcr_sdk::checkout::PayButton::standard(&target, &amount.to_decimal_string(), label);
+    let button = xcr_sdk::merchant_checkout::PayButton::standard(
+        &target,
+        &amount.to_decimal_string(),
+        label,
+    );
     let link = button.actions[0].href.clone();
     if st.qr_cache.as_ref().is_none_or(|(s, _)| *s != link) {
         st.qr_cache = xcr_sdk::QrCode::encode_str(&link)

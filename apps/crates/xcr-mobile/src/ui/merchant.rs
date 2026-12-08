@@ -42,10 +42,10 @@
 //! return a [`Review`] for the sheet.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::payment_receipts::{RECEIPT_PREFIX, TravelRuleData, TravelRuleParty};
 use xcr_sdk::reserves::{RESERVES_ENTRY_PREFIX, RESERVES_REPORT_PREFIX};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::merchant::{MerchantAction, ReceiptRow, read_receipt_link};
 
 use super::Review;

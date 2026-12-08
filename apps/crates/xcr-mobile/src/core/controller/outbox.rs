@@ -45,7 +45,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 use xcr_wallet::offline::{
     OfflineAction, OfflineCtx, RelayStatus, load_on_chain, offline_book_path, read_relay_code, run,
     submit_relay,
@@ -530,7 +530,7 @@ mod tests {
             tx_id: Hash32([1; 32]),
             from: Address::from_bytes([1; 32]),
             to: Address::from_bytes([2; 32]),
-            amount: xcr_types::Amount::from_bits(5),
+            amount: xcr_primitives::Amount::from_bits(5),
             offline_payment: false,
             kept_unix: 0,
             tries: 1,

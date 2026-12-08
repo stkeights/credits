@@ -35,7 +35,7 @@
 //! What the Settings screen changes: appearance, hidden figures, the network in use, the
 //! backup reminder and the wallet's handle. Also the two commands that only nudge the app.
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
 use xcr_wallet::cli_register_handle_with_seed;
 

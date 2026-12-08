@@ -38,10 +38,10 @@
 //!
 //! A child of the controller, so it runs on the command thread with the worker's own helpers.
 //! The wallet-side logic is shared with `xcr-cli` and `xcr-desktop` in
-//! `xcr_wallet::legacy_cli`, `xcr_wallet::wallet_safety`, and `xcr_wallet::duress_pin`.
+//! `xcr_wallet::inheritance`, `xcr_wallet::wallet_safety`, and `xcr_wallet::duress_pin`.
 
+use xcr_primitives::Amount;
 use xcr_sdk::{ShamirShare, ZeroizingSeed, combine_secret_shamir};
-use xcr_types::Amount;
 use xcr_wallet::wallet_safety::SafetyAction;
 
 /// The router for [`SafetyCommand`].

@@ -37,8 +37,8 @@
 //! The review sheets quote everything first (`ui/convert.rs`, `ui/bundle.rs`); by the time a command arrives
 //! here the user has seen and confirmed the exact limits being signed.
 
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{check_bundle, random_salt16};
-use xcr_types::{Amount, Hash32};
 use xcr_wallet::{cli_converting_payment_with_seed, cli_run_bundle_steps_with_seed};
 
 use super::{Worker, fee, read, receipt};

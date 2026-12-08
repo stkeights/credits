@@ -56,8 +56,8 @@ use xcr_mobile::core::{
     Appearance, Command, Controller, MemoryStore, Network, SecureStore, Snapshot,
 };
 use xcr_mobile::ui::MobileApp;
-use xcr_net_link::NodeRpcRequest;
-use xcr_types::{Address, Amount, Hash32};
+use xcr_p2p::NodeRpcRequest;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_wallet::offline::{RelayStatus, RelayView, relay_code};
 
 /// Core checks a relay code's signature for the network the whole process is on
@@ -73,7 +73,7 @@ fn one_network_at_a_time() -> MutexGuard<'static, ()> {
 fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
     let to = Address::from_bytes([0x5a; 32]);
     let amount = Amount::from_credits(credits).unwrap();
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     let (sender, sender_pubkey, tx_id, signature_bytes) =
         xcr_sdk::sign_parallel_lane_pay(&xcr_wallet::cli_chain(), &seed, &to, lane, 0, amount, fee)
             .unwrap();

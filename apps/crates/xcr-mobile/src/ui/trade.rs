@@ -37,8 +37,8 @@
 //! bundles of several steps that all happen or none do ([`super::bundle`]).
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Amount, Hash32};
 use xcr_ui::{Card, Icon, IconStyle, ListRow, StatusChip, Tone};
 
 use super::Review;
@@ -289,7 +289,7 @@ fn swap(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if widgets::pill(ui, pal, "Max").clicked() {
                             st.amount = if st.buy {
-                                let fee = xcr_types::MIN_BASE_FEE_BITS;
+                                let fee = xcr_primitives::MIN_BASE_FEE_BITS;
                                 plain_xcr(snap.available().bits().saturating_sub(fee))
                             } else {
                                 asset.owner_balance.to_string()

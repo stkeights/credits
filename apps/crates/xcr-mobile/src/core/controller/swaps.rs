@@ -32,15 +32,16 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Cross-chain swaps and P2P fiat. The logic is in `xcr_wallet::swaps`, shared with the
-//! desktop; this only checks balances, keeps the snapshot current and saves to disk.
+//! Cross-chain swaps and P2P fiat. The logic is in `xcr_wallet::atomic_swaps` and
+//! `xcr_wallet::fiat_escrow`, shared with the desktop; this only checks balances, keeps the
+//! snapshot current and saves to disk.
 
-use xcr_net_link::NodeRpcResponse;
-use xcr_types::{Amount, Hash32};
-use xcr_wallet::swaps::{
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32};
+use xcr_wallet::atomic_swaps::{self, post_cross_chain_offer};
+use xcr_wallet::fiat_escrow::{
     self, LocalFiatEscrow, buyer_sign_fiat_sent, decode_fiat_escrow_ticket, decode_pubkey_hex66,
-    fiat_lock_total, post_cross_chain_offer, save_fiat_escrows, seller_bond,
-    seller_release_fiat_escrow,
+    fiat_lock_total, save_fiat_escrows, seller_bond, seller_release_fiat_escrow,
 };
 
 use super::Worker;
@@ -89,7 +90,7 @@ impl Worker {
         if !self.spendable_check(xcr.saturating_add(fee())) {
             return;
         }
-        let res = swaps::lock_htlc(
+        let res = atomic_swaps::lock_htlc(
             &seed,
             recipient,
             xcr,
@@ -107,7 +108,7 @@ impl Worker {
     }
 
     pub(super) fn refund_htlc(&self, id: Hash32) {
-        match receipt(swaps::refund_htlc(id, self.endpoint())) {
+        match receipt(atomic_swaps::refund_htlc(id, self.endpoint())) {
             Ok(_) => self.ok("Refunded. The XCR is back in your wallet."),
             Err(e) => self.fail(format!("Couldn't refund: {e}")),
         }
@@ -119,10 +120,10 @@ impl Worker {
         if xcr > Amount::from_credits(cap).unwrap_or(Amount::ZERO) {
             return self.fail(format!(
                 "New traders can sell up to {} XCR at a time. Finish a smaller trade first.",
-                xcr_types::group_thousands(cap)
+                xcr_primitives::group_thousands(cap)
             ));
         }
-        match receipt(swaps::post_fiat_offer(
+        match receipt(fiat_escrow::post_fiat_offer(
             &seed,
             xcr,
             rail,
@@ -153,7 +154,7 @@ impl Worker {
         if !self.spendable_check(fiat_lock_total(trade, bond)) {
             return;
         }
-        match swaps::lock_fiat_escrow(&seed, buyer, trade, bond, label, self.endpoint()) {
+        match fiat_escrow::lock_fiat_escrow(&seed, buyer, trade, bond, label, self.endpoint()) {
             Ok((esc, NodeRpcResponse::ContractReceipt { accepted: true, .. })) => {
                 self.update_escrows(|v| v.push(esc));
                 self.ok("Locked. Send the buyer the trade ticket.");

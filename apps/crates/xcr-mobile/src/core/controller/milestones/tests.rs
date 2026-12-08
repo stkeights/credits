@@ -35,8 +35,8 @@
 //! A staged pledge's schedule is checked the way every node checks it, and the pledges a
 //! wallet follows are remembered per wallet and network.
 
+use xcr_primitives::{Address, Hash32};
 use xcr_sdk::milestone_pledges::{MAX_TRANCHE_HORIZON_SECS, UNLOCKS_WHEN_FUNDED};
-use xcr_types::{Address, Hash32};
 
 use super::{
     MAX_STAGE_DAYS, Stage, forget, milestone_book_path, parse_percent, percent, remember,

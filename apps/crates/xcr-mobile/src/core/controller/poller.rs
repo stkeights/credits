@@ -40,10 +40,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::{Address, Amount, PendingWithdrawal};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, PendingWithdrawal};
+use xcr_wallet::atomic_swaps::{claim_htlc, claimable_htlcs};
 use xcr_wallet::cli_scan_and_claim_stealth_v2_with_seed;
-use xcr_wallet::swaps::{SwapBoard, claim_htlc, claimable_htlcs};
+use xcr_wallet::fiat_escrow::SwapBoard;
 
 use super::command::Command;
 use super::shared::{Books, mutate, now_secs, read, toast};
@@ -238,7 +239,7 @@ impl Poller {
         if check && let Ok(mine) = account {
             account = Ok(checked_against_others(p, &req, mine));
         }
-        let vault_wire = xcr_wallet::vault_cli::fetch_vault_state(p.endpoint(), &addr).ok();
+        let vault_wire = xcr_wallet::vault::fetch_vault_state(p.endpoint(), &addr).ok();
         let endpoint = p.endpoint().to_string();
         let synced_vault = vault_wire.as_ref().map(safety::vault_state_from_wire);
         let seed = self.seed.lock().unwrap().as_ref().map(|z| *z.as_bytes());

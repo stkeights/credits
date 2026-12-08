@@ -38,10 +38,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Address, Hash32};
 use xcr_sdk::{AccountBook, UnlockedSeed};
-use xcr_types::{Address, Hash32};
-use xcr_wallet::swaps::my_trade_pubkey_hex;
+use xcr_wallet::fiat_escrow::my_trade_pubkey_hex;
 
 use super::Shared;
 use crate::core::net::Network;

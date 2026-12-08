@@ -37,12 +37,13 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use xcr_net_link::LegacyOwnerStatusWire;
+use xcr_p2p::LegacyOwnerStatusWire;
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
 use xcr_sdk::ShamirShare;
-use xcr_types::{Address, Amount, Hash32, VaultState};
-use xcr_wallet::legacy_cli::DiscoveredFinalizedLegacy;
+use xcr_wallet::atomic_swaps::AtomicSwapSnapshot;
+use xcr_wallet::fiat_escrow::P2pFiatSnapshot;
+use xcr_wallet::inheritance::DiscoveredFinalizedLegacy;
 use xcr_wallet::ownership_panel::OwnershipSnapshot;
-use xcr_wallet::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
 
 use super::market::MarketSnapshot;
 use super::net::Network;

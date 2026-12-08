@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::controller::warranty::WarrantyCommand;
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 const PASSCODE: &str = "correct horse";
 const PIN: &str = "246801";

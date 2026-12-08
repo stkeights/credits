@@ -35,8 +35,8 @@
 //! The tax report of the demo wallet: a year of payments, most priced from the network, one
 //! price typed in, and two still without one (one from last year).
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::ActivityEntry;
-use xcr_types::{Address, Amount};
 
 use crate::core::controller::tax::{Method, PriceBook, TaxView, report};
 use crate::core::net::Network;

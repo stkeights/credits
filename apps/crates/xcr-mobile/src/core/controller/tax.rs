@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use super::shared::{Books, mutate, now_secs, read};
 use super::{Shared, Worker};

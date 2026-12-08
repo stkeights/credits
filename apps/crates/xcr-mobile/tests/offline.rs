@@ -41,8 +41,8 @@ use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{MobileApp, OfflineSection};
-use xcr_sdk::text_parts::{QR_PART_CHARS, split_into_parts};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
+use xcr_sdk::multipart_qr::{QR_PART_CHARS, split_into_parts};
 use xcr_wallet::offline::{IncomingReview, ShowCode};
 
 fn harness(snap: Snapshot, section: OfflineSection) -> Harness<'static, MobileApp> {

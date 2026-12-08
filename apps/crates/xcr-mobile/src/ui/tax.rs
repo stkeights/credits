@@ -79,7 +79,7 @@ pub struct State {
     /// When every year's plain list was copied, and how many payments it held.
     copied_all: Option<(Instant, usize)>,
     /// The report last asked for (wallet, network, year), so it is asked for once.
-    requested: Option<(xcr_types::Address, Network, i64)>,
+    requested: Option<(xcr_primitives::Address, Network, i64)>,
 }
 
 impl State {

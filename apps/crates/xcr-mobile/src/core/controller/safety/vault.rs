@@ -37,13 +37,13 @@
 
 use std::net::SocketAddr;
 
-use xcr_net_link::VaultInfoWire;
+use xcr_p2p::VaultInfoWire;
+use xcr_primitives::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use xcr_sdk::{AccountBook, DEFAULT_SAFETY_VAULT_TIMELOCK_MS};
-use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
-use xcr_wallet::legacy_cli::fetch_legacy_owner_status_with_seed;
+use xcr_wallet::inheritance::fetch_legacy_owner_status_with_seed;
 use xcr_wallet::payments::PaymentsCtx;
-use xcr_wallet::vault_cli::{
+use xcr_wallet::vault::{
     fetch_vault_state, vault_deposit_with_seed, vault_emergency_cancel_with_seed,
     vault_queue_withdrawal_with_seed,
 };
@@ -294,9 +294,9 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use xcr_net_link::VaultInfoWire;
+    use xcr_p2p::VaultInfoWire;
+    use xcr_primitives::{Address, Amount, PendingWithdrawal};
     use xcr_sdk::{AccountBook, KIND_RECEIVED};
-    use xcr_types::{Address, Amount, PendingWithdrawal};
 
     use super::{paid_out, record_paid_out, record_vault_fee};
     use crate::core::controller::now_secs;

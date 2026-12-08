@@ -169,7 +169,7 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
     ui.vertical_centered(|ui| {
         ui.label(
             xcr_ui::TextRole::Caption
-                .text(format!("Credits Mobile {}", xcr_types::FULL_VERSION))
+                .text(format!("Credits Mobile {}", xcr_primitives::FULL_VERSION))
                 .color(pal.text_faint),
         );
     });

@@ -226,7 +226,7 @@ fn sos_settings_open_only_in_the_real_wallet_and_the_decoy_shows_nothing() {
     assert_eq!(s.sos.decoy.unwrap().short_hex(), fake_short);
     assert!(s.sos.guardians.is_empty());
     // It answers a setting as the real one does (here offline, before any guardian).
-    let threshold = xcr_types::Amount::from_credits(5).unwrap();
+    let threshold = xcr_primitives::Amount::from_credits(5).unwrap();
     let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
     ctrl.send(sos(SosCommand::Threshold(threshold)));
     let s = wait(&ctrl, "threshold", |s| {

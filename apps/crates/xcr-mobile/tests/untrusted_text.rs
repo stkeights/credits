@@ -45,8 +45,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use xcr_mobile::core::{GrayFrame, Recipient, parse_recipient};
 use xcr_multichain::scan::{Scanned, classify};
 use xcr_multichain::{Network, parse_units};
+use xcr_sdk::multipart_qr::{PartCollector, PartProgress, parse_part, split_into_parts};
 use xcr_sdk::payment_uri::{BearerVoucher, PaymentRequestUri, parse_decimal_xcr, url_decode};
-use xcr_sdk::text_parts::{PartCollector, PartProgress, parse_part, split_into_parts};
 
 /// xorshift64*: small, fast and the same on every machine.
 struct Rng(u64);
@@ -340,9 +340,11 @@ fn recipients_and_payment_links_never_panic_and_never_accept_look_alikes() {
                 assert!(is_plain_handle(name), "handle {h:?} from {text:?}");
             }
             Recipient::Account(p) => assert!(
-                p.bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b'_' || b.is_ascii_lowercase()),
-                "pocket {p:?}"
+                p.bytes().all(|b| b.is_ascii_hexdigit()
+                    || b == b':'
+                    || b == b'_'
+                    || b.is_ascii_lowercase()),
+                "account {p:?}"
             ),
             // `user@host[:port]` or `$host[:port]`. The host name is plain ASCII letters,
             // digits, dots and hyphens; see `remote_handle_ports_are_digits_only` for the port.
@@ -528,7 +530,7 @@ fn decimal_amounts_are_exact_or_refused_never_wrapped() {
         }
     });
     never_panics("parse_cents", &amounts, |text| {
-        let _ = xcr_sdk::checkout::parse_cents(text);
+        let _ = xcr_sdk::merchant_checkout::parse_cents(text);
     });
 }
 
@@ -537,7 +539,7 @@ type Reader = Box<dyn Fn(&str)>;
 /// A reader whose result doesn't matter here, only that it comes back.
 /// The network the readers check signatures for. Hostile text must be refused calmly on any
 /// network; the app's own one is the practice network until the person picks mainnet.
-fn chain() -> xcr_types::ChainDomain {
+fn chain() -> xcr_primitives::ChainDomain {
     xcr_mobile::core::Network::Testnet.profile().chain_domain()
 }
 
@@ -558,7 +560,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "text_parts::b64url_decode",
-            reader(xcr_sdk::text_parts::b64url_decode),
+            reader(xcr_sdk::multipart_qr::b64url_decode),
         ),
         (
             "OfflinePayment::from_text",
@@ -578,16 +580,19 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "FeeCoverRequest::from_code",
-            reader(|t| xcr_sdk::checkout::FeeCoverRequest::from_code(&chain(), t)),
+            reader(|t| xcr_sdk::merchant_checkout::FeeCoverRequest::from_code(&chain(), t)),
         ),
-        ("fee_cover_url", reader(xcr_sdk::checkout::fee_cover_url)),
+        (
+            "fee_cover_url",
+            reader(xcr_sdk::merchant_checkout::fee_cover_url),
+        ),
         (
             "PayButton::parse_json",
-            reader(xcr_sdk::checkout::PayButton::parse_json),
+            reader(xcr_sdk::merchant_checkout::PayButton::parse_json),
         ),
         (
             "LocalCurrencyInvoice::parse",
-            reader(xcr_sdk::checkout::LocalCurrencyInvoice::parse),
+            reader(xcr_sdk::merchant_checkout::LocalCurrencyInvoice::parse),
         ),
         (
             "PresignedTransfer::from_uri",
@@ -610,7 +615,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
             "outbox::keep",
             reader(|t| {
                 let mut items = Vec::new();
-                let me = xcr_types::Address::from_bytes([1; 32]);
+                let me = xcr_primitives::Address::from_bytes([1; 32]);
                 xcr_mobile::core::outbox::keep(&mut items, t, &me, 0)
             }),
         ),
@@ -677,15 +682,15 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "decode_fiat_escrow_ticket",
-            reader(xcr_wallet::swaps::decode_fiat_escrow_ticket),
+            reader(xcr_wallet::fiat_escrow::decode_fiat_escrow_ticket),
         ),
         (
             "decode_pubkey_hex66",
-            reader(xcr_wallet::swaps::decode_pubkey_hex66),
+            reader(xcr_wallet::fiat_escrow::decode_pubkey_hex66),
         ),
         (
             "parse_legacy_recipient_specs",
-            reader(xcr_wallet::legacy_cli::parse_legacy_recipient_specs),
+            reader(xcr_wallet::inheritance::parse_legacy_recipient_specs),
         ),
         (
             "parse_receipt_id",
@@ -764,7 +769,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "UndoCode::parse",
-            reader(|t| xcr_sdk::co_pilot::UndoCode::parse(t).map(|c| c.verify(&chain()))),
+            reader(|t| xcr_sdk::recipient_shield::UndoCode::parse(t).map(|c| c.verify(&chain()))),
         ),
         (
             "EstateCard::from_text",
@@ -787,7 +792,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
         ),
         (
             "parse_copilot_key_code",
-            reader(xcr_sdk::cancel_copilot::parse_copilot_key_code),
+            reader(xcr_sdk::cosigner_cancel::parse_copilot_key_code),
         ),
     ];
     for (name, read) in &readers {

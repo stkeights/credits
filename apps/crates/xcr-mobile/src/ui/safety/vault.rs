@@ -37,8 +37,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, parse_decimal_xcr};
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_ui::{Button, Card, Icon, ListRow, StatusChip, Tone as KitTone};
 use xcr_wallet::guardian::GuardianStatus;
 

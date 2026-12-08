@@ -40,7 +40,7 @@
 //! While the record is there the phone asks the computer first whenever it answers on the
 //! local network, and other nodes otherwise. It never controls the computer.
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use super::Worker;
 use super::shared::{mutate, read};

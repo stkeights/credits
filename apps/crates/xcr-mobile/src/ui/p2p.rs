@@ -33,17 +33,18 @@
 // ============================================================================================== //
 
 //! Trading with people instead of pools: swaps with other chains (Bitcoin, Ethereum, …) and
-//! cash trades over bank rails. The logic is shared with the desktop in `xcr_wallet::swaps`.
+//! cash trades over bank rails. The logic is shared with the desktop in
+//! `xcr_wallet::atomic_swaps` and `xcr_wallet::fiat_escrow`.
 //!
 //! Each flow is a short list of plain steps, and every step that moves money goes through
 //! the review sheet first.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{AtomicSwapOffer, hex_encode, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32};
-use xcr_wallet::swaps::{
-    EXTERNAL_RAILS, FIAT_OFFER_PREFIX, FIAT_RAILS, FiatStep, HtlcView, LocalFiatEscrow,
-    encode_fiat_escrow_ticket, fiat_lock_total, seller_bond,
+use xcr_wallet::atomic_swaps::{EXTERNAL_RAILS, FIAT_OFFER_PREFIX, HtlcView};
+use xcr_wallet::fiat_escrow::{
+    FIAT_RAILS, FiatStep, LocalFiatEscrow, encode_fiat_escrow_ticket, fiat_lock_total, seller_bond,
 };
 
 use super::Review;
@@ -630,7 +631,7 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
         widgets::note(
             ui,
             pal,
-            &format!("You can sell up to {} XCR per trade for now. Each completed trade raises it.", xcr_types::group_thousands(cap)),
+            &format!("You can sell up to {} XCR per trade for now. Each completed trade raises it.", xcr_primitives::group_thousands(cap)),
         );
         let xcr = xcr_field(&st.sell_xcr);
         let price_ok = st.sell_price.trim().parse::<f64>().is_ok_and(|v| v > 0.0);
@@ -700,7 +701,7 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
         let trade = xcr_field(&st.lock_xcr);
         let bond = trade.map(|t| seller_bond(t, st.bond_pct));
         let total = trade.zip(bond).map(|(t, b)| fiat_lock_total(t, b));
-        let key_ok = xcr_wallet::swaps::decode_pubkey_hex66(&st.buyer_key).is_some();
+        let key_ok = xcr_wallet::fiat_escrow::decode_pubkey_hex66(&st.buyer_key).is_some();
         if let (Some(b), Some(t)) = (bond, total) {
             widgets::kv(
                 ui,
@@ -827,7 +828,7 @@ fn trade_card(
     snap: &Snapshot,
     st: &mut State,
     esc: &LocalFiatEscrow,
-    me: &xcr_types::Address,
+    me: &xcr_primitives::Address,
 ) -> Option<Review> {
     let mut review = None;
     let step = esc.step_for(me);

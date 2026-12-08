@@ -37,8 +37,8 @@
 //! with every unsent one signed before it on its lane.
 
 use egui::Ui;
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_sdk::{PresignedTransferV2, SignedPresignedTransferV2, format_utc_minute};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::core::controller::presigned_later::LaterCommand;
 use crate::core::{Command, Snapshot, fee, now_secs};

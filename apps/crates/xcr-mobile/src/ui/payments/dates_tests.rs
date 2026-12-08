@@ -37,8 +37,8 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{PresignedTransferV2, format_utc_minute};
-use xcr_types::{Address, Amount};
 
 use super::Section;
 use super::presigned::PreMode;

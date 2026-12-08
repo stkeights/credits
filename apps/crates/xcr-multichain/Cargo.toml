@@ -35,9 +35,9 @@ serde_json = "1"
 # Mozilla root list: this is the transport only and never sees a wallet key.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # ChaCha20-Poly1305 and domain-separated hashing for the encrypted history file.
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
 
 [dev-dependencies]
 # Only to read the frozen test recovery phrase in Credits' word list
 # (`tests/frozen_seed_derivation.rs`); the same revision `xcr-ui` already uses.
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }

@@ -41,7 +41,7 @@
 //! thumb's reach (Fitts's law).
 
 use egui::Ui;
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 use xcr_ui::{Icon, Tone as KitTone};
 
 use super::super::Review;

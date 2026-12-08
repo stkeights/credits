@@ -36,8 +36,8 @@
 //! afterwards the code to send them and where the payment stands.
 
 use egui::Ui;
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 
 use super::{PasteField, State, code_text, invoice_lines, qr_and_copy, rate_lines, scan_paste};
 use crate::core::controller::lightning::LightningCommand;
@@ -172,7 +172,7 @@ fn form(
 pub(super) fn review(
     snap: &Snapshot,
     inv: &ln::Invoice,
-    maker: xcr_types::Address,
+    maker: xcr_primitives::Address,
     xcr: Amount,
     expiry: u64,
 ) -> Review {

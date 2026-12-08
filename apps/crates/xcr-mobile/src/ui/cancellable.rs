@@ -39,9 +39,9 @@
 //! balance: it's shown apart, as "not yet yours", with when it becomes final.
 
 use egui::{RichText, Ui};
+use xcr_primitives::Amount;
 use xcr_sdk::cancellable_sends::CancellableStatus;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 use xcr_wallet::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 
 use super::theme::{Palette, SPACE_S, SUBHEAD};

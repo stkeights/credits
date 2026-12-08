@@ -36,8 +36,8 @@
 //! be paid, and cash it once.
 
 use egui::Ui;
+use xcr_primitives::ChainDomain;
 use xcr_sdk::{MeterReading, MeteredCheque, format_utc_minute};
-use xcr_types::ChainDomain;
 
 use super::{send, sentence};
 use crate::core::controller::metered::MeteredCommand;

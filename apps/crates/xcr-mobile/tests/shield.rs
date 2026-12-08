@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::controller::safety::shield::{ShieldCommand, shield_book_path};
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 const PASSCODE: &str = "correct horse";
 

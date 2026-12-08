@@ -36,9 +36,9 @@
 //! covering someone's fee.
 
 use egui::Ui;
-use xcr_sdk::checkout::FeeCoverRequest;
+use xcr_primitives::{Amount, ChainDomain, MIN_BASE_FEE_BITS};
+use xcr_sdk::merchant_checkout::FeeCoverRequest;
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
-use xcr_types::{Amount, ChainDomain, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::PaymentsAction;
 
 use super::{PasteField, State, act};
@@ -294,7 +294,7 @@ fn cover_someones_fee(
         .hero(snap.show(fee))
         .line("Their payment", snap.show(r.amount))
         .line("From", r.payer().short_hex())
-        .address("To", xcr_types::Hash32(r.recipient.0).to_hex())
+        .address("To", xcr_primitives::Hash32(r.recipient.0).to_hex())
         .line("Expires", format_utc_minute(r.grant.expiry_unix))
         .warn("You pay only the network fee. Their payment comes from their own wallet."),
     )

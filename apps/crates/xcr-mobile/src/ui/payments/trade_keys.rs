@@ -41,9 +41,9 @@
 //! as dangerous as no band, up to the daily caps.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{TradeKeyBand, TradeKeyBandError, format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
-use xcr_wallet::swaps::decode_pubkey_hex66;
+use xcr_wallet::fiat_escrow::decode_pubkey_hex66;
 
 use super::{PasteField, State};
 use crate::core::controller::trade_keys::{BoundTradeKey, TradeKeyCommand};

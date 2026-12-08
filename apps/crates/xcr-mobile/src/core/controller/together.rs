@@ -39,8 +39,8 @@
 //! Credits Desktop in `xcr_wallet::community`.
 
 use xcr_consensus::NetworkProfile;
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::random_salt16;
-use xcr_types::{Amount, Hash32};
 use xcr_wallet::cli_drop_claim_with_seed;
 use xcr_wallet::cli_held_payment_claim_with_seed;
 use xcr_wallet::community::{

@@ -338,7 +338,7 @@ pub fn show(
 
     let _ = Card::new().title("About").show(ui, &theme, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let version = format!("Credits Mobile {}", xcr_types::FULL_VERSION);
+        let version = format!("Credits Mobile {}", xcr_primitives::FULL_VERSION);
         let _ = ListRow::new(&version)
             .avatar(Avatar::Icon(Icon::Phone, Tone::Neutral))
             .subtitle("A wallet. Mining and running a node stay in Credits Desktop.")

@@ -67,13 +67,13 @@
 //! wallet would not.
 
 use egui::Ui;
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::format_utc_minute;
-use xcr_types::{Address, Amount};
 use xcr_ui::{Avatar, Banner, Card, Icon, ListRow, StatusChip, Tone};
 use xcr_wallet::cancellable::time_left_label;
-use xcr_wallet::co_pilot::WatchedStatus;
+use xcr_wallet::fiat_escrow::FiatStep;
 use xcr_wallet::milestone_pledges::MilestoneOutcome;
-use xcr_wallet::swaps::FiatStep;
+use xcr_wallet::recipient_shield::WatchedStatus;
 
 use super::home::hours_minutes;
 use super::theme::Palette;

@@ -38,7 +38,7 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::core::controller::warranty::WarrantyCommand;
 use crate::core::demo::demo_snapshot;

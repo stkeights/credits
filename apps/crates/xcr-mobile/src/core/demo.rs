@@ -38,11 +38,11 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use xcr_primitives::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use xcr_sdk::{AtomicSwapOffer, CredScript};
-use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
-use xcr_wallet::swaps::{
-    AtomicSwapSnapshot, HtlcView, LocalFiatEscrow, P2pFiatSnapshot,
-    default_community_mediator_pubkey,
+use xcr_wallet::atomic_swaps::{AtomicSwapSnapshot, HtlcView};
+use xcr_wallet::fiat_escrow::{
+    LocalFiatEscrow, P2pFiatSnapshot, default_community_mediator_pubkey,
 };
 
 use super::market::{MarketAsset, MarketSnapshot, OrderRow, PoolView};
@@ -64,12 +64,12 @@ fn id(b: u8) -> Hash32 {
 
 /// What the demo's signed offers and codes commit to: the practice network, which the demo
 /// wallet is on (`Snapshot::default`, and the practice node in its endpoint).
-pub fn demo_chain() -> xcr_types::ChainDomain {
+pub fn demo_chain() -> xcr_primitives::ChainDomain {
     super::net::Network::Testnet.profile().chain_domain()
 }
 
 fn xcr(whole: u64, frac_bits: u64) -> Amount {
-    Amount::from_bits(whole * xcr_types::BITS_PER_CREDIT + frac_bits)
+    Amount::from_bits(whole * xcr_primitives::BITS_PER_CREDIT + frac_bits)
 }
 
 /// Cross-chain offers from others and one of ours, an outgoing swap, cash offers, and two
@@ -290,7 +290,7 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
 
     Snapshot {
         initialized: true,
-        trade_key_hex: xcr_wallet::swaps::my_trade_pubkey_hex(&seed),
+        trade_key_hex: xcr_wallet::fiat_escrow::my_trade_pubkey_hex(&seed),
         watch_key_hex: super::home_node::watch_key_hex(
             &xcr_sdk::account_keypair(&seed).public_key(),
         ),
@@ -744,8 +744,8 @@ fn demo_trade_keys(me: Address) -> super::controller::trade_keys::TradeKeysView 
                 max_buy_price_bits: buy,
                 max_units_per_order: Some(20),
                 max_units_per_day: 100,
-                max_fee_bits_per_order: 4 * xcr_types::MIN_BASE_FEE_BITS,
-                max_fee_bits_per_day: 100 * xcr_types::MIN_BASE_FEE_BITS,
+                max_fee_bits_per_order: 4 * xcr_primitives::MIN_BASE_FEE_BITS,
+                max_fee_bits_per_day: 100 * xcr_primitives::MIN_BASE_FEE_BITS,
             },
             bound_unix: now - 3 * 86_400,
             revoked,
@@ -799,8 +799,8 @@ fn demo_shield(
     use crate::core::controller::safety::shield::{
         Registered, ShieldView, ShieldedRow, WardRow, WatchedRow,
     };
-    use xcr_sdk::co_pilot::{KnownParty, ShieldPolicy};
-    use xcr_wallet::co_pilot::WatchedStatus;
+    use xcr_sdk::recipient_shield::{KnownParty, ShieldPolicy};
+    use xcr_wallet::recipient_shield::WatchedStatus;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -837,9 +837,9 @@ fn demo_shield(
             asked: true,
             cancelled: false,
         }],
-        registered: Registered::Code(xcr_wallet::copilot_chain::my_copilot_key_code(&maya)),
+        registered: Registered::Code(xcr_wallet::cosigner_cancel::my_copilot_key_code(&maya)),
         register_delay_secs: 86_400,
-        my_code: xcr_wallet::copilot_chain::my_copilot_key_code(seed),
+        my_code: xcr_wallet::cosigner_cancel::my_copilot_key_code(seed),
         wards: vec![WardRow {
             name: "Dad".into(),
             address: dad,
@@ -908,7 +908,7 @@ fn demo_sos(decoy: Address) -> crate::core::controller::safety::sos::SosView {
         decoy: Some(decoy),
         guardians: vec![guardian("Ana", 1), guardian("Ben", 1)],
         min_transfer: xcr(5, 0),
-        courier: Some(Amount::from_bits(30 * xcr_types::BITS_PER_CHIP)),
+        courier: Some(Amount::from_bits(30 * xcr_primitives::BITS_PER_CHIP)),
         alarm_cost: xcr_wallet::silent_sos::sos_cost(2),
         loaded: true,
         wards: vec![WardRow {

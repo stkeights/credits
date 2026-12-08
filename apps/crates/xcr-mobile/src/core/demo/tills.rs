@@ -35,7 +35,7 @@
 //! The demo wallet as a shop's till: this phone is "Front counter", till 2 of several, and
 //! three payments came in, one already partly refunded.
 
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 
 use crate::core::net::Network;
 use crate::core::tills::{PaidIn, TillSetup, TillsView};

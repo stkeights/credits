@@ -44,8 +44,8 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
+use xcr_primitives::{Amount, BITS_PER_CREDIT};
 use xcr_sdk::ActivityEntry;
-use xcr_types::{Amount, BITS_PER_CREDIT};
 
 use super::prices::{Price, PriceBook};
 
@@ -545,7 +545,7 @@ pub fn money(micros: i128) -> String {
     let sign = if micros < 0 && cents > 0 { "-" } else { "" };
     format!(
         "{sign}{}.{:02}",
-        xcr_types::group_thousands(whole),
+        xcr_primitives::group_thousands(whole),
         cents % 100
     )
 }

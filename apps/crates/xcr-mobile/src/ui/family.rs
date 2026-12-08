@@ -42,10 +42,10 @@
 use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::family_accounts::{FamilyJoinCode, key_fingerprint};
 use xcr_sdk::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, GuardianRecord};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32};
 use xcr_wallet::family::{AccountView, FamilyAction};
 use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
 use xcr_wallet::payments::KeyStatus;

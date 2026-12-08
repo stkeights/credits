@@ -40,8 +40,8 @@
 //! Desktop uses, and are all on the review sheet before anything is signed.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{CONVERTING_LIMITS_NOTE, ConvertingQuote, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use super::Review;
 use super::theme::{Palette, SPACE_S};

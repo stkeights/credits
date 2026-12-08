@@ -41,8 +41,8 @@ use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{FamilySection, MobileApp, Route};
+use xcr_primitives::Hash32;
 use xcr_sdk::guardian_keys::GuardianRecord;
-use xcr_types::Hash32;
 use xcr_wallet::family::AccountView;
 use xcr_wallet::guardian::{GuardianStatus, GuardianView};
 
@@ -70,7 +70,10 @@ fn a_parent_sees_the_spending_and_ending_needs_the_review() {
         h.query_by_label_contains("Spent 7.001 XCR of 20.00 XCR")
             .is_some()
     );
-    assert!(h.query_by_label_contains("4.50 XCR to address:").is_some());
+    assert!(
+        h.query_by_label_contains("4.50 XCR to 3e3e3e3e3e3e")
+            .is_some()
+    );
     let mut h = h;
     h.get_by_label("End pocket").click();
     h.run();

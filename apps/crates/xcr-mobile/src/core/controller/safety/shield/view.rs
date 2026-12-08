@@ -39,14 +39,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::EncryptedActivityLog;
-use xcr_sdk::cancel_copilot::copilot_key_code;
-use xcr_sdk::co_pilot::{
+use xcr_sdk::cosigner_cancel::copilot_key_code;
+use xcr_sdk::recipient_shield::{
     CoPilotBook, CoPilotMemo, KnownParty, ShieldDecision, ShieldPolicy, network_window_limits,
 };
-use xcr_types::{Address, Amount, Hash32};
-use xcr_wallet::co_pilot::{self, WatchedStatus};
-use xcr_wallet::copilot_chain;
+use xcr_wallet::cosigner_cancel;
+use xcr_wallet::recipient_shield::{self, WatchedStatus};
 
 use crate::core::controller::{Shared, mutate, now_secs, read, toast};
 use crate::core::net::Network;
@@ -172,7 +172,7 @@ impl ShieldView {
     /// What the shield will do with a payment of `amount` to `to`, as far as this phone can
     /// tell before the recipient is looked up. Core decides again when the payment is sent.
     pub fn preview(&self, to: &str, amount: Amount, now: u64) -> ShieldDecision {
-        xcr_sdk::co_pilot::decide(&self.policy_at(now), &[to], amount, &self.known, now)
+        xcr_sdk::recipient_shield::decide(&self.policy_at(now), &[to], amount, &self.known, now)
     }
 
     /// Payments the co-pilot asked to cancel that still can be.
@@ -200,7 +200,7 @@ pub fn shield_book_path(dir: &Path, address: &Address, network: Network) -> Path
 }
 
 /// The name core is given as "the wallet file" of this wallet: the notes of payments it
-/// collected are kept beside it, where `co_pilot::sync` and the guardian's watch read them.
+/// collected are kept beside it, where `recipient_shield::sync` and the guardian's watch read them.
 pub(in crate::core::controller) fn notes_stub(
     dir: &Path,
     address: &Address,
@@ -323,8 +323,8 @@ pub(in crate::core::controller) fn refresh(
     };
     view.owner = me;
     view.window_limits = network_window_limits(st.network.profile());
-    view.my_code = copilot_chain::my_copilot_key_code(seed);
-    match co_pilot::load_book(&path, seed) {
+    view.my_code = cosigner_cancel::my_copilot_key_code(seed);
+    match recipient_shield::load_book(&path, seed) {
         Ok(book) => rows_from_book(&book, &mut view, now),
         Err(_) => {
             view.loaded = true;
@@ -332,7 +332,7 @@ pub(in crate::core::controller) fn refresh(
         }
     }
     if let Some(node) = node {
-        if let Ok(c) = copilot_chain::copilot_status(&me, node) {
+        if let Ok(c) = cosigner_cancel::copilot_status(&me, node) {
             view.registered = match &c.in_force {
                 Some(key) => Registered::Code(copilot_key_code(key)),
                 None => Registered::Nobody,
@@ -351,7 +351,7 @@ pub(in crate::core::controller) fn refresh(
             view.register_delay_secs = c.change_delay_secs;
         }
         if !view.wards.is_empty()
-            && let Ok(watched) = co_pilot::watched_sends(&path, seed, node)
+            && let Ok(watched) = recipient_shield::watched_sends(&path, seed, node)
         {
             view.watched = watched
                 .into_iter()
@@ -390,7 +390,7 @@ pub(in crate::core::controller) fn poll(
         return;
     }
     let path = shield_book_path(dir, &me, st.network);
-    let Ok(book) = co_pilot::load_book(&path, seed) else {
+    let Ok(book) = recipient_shield::load_book(&path, seed) else {
         return refresh(state, dir, seed, None);
     };
     let now = now_secs();
@@ -406,7 +406,7 @@ pub(in crate::core::controller) fn poll(
         return;
     }
     let stub = notes_stub(dir, &me, st.network);
-    let report = co_pilot::sync(&path, seed, Some(&stub), node).unwrap_or_default();
+    let report = recipient_shield::sync(&path, seed, Some(&stub), node).unwrap_or_default();
     refresh(state, dir, seed, Some(node));
     mutate(state, |s| {
         if s.address != me {

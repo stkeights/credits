@@ -36,8 +36,8 @@
 //! 24-hour Safety Vault. (Network PoNC mining stays in Credits Desktop and `xcr-node`.)
 
 use egui::Ui;
+use xcr_primitives::Hash32;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Hash32;
 use xcr_ui::{Banner, Button, Card, Icon, ListRow, StatusChip, TextRole, Tone, Weight};
 
 use super::Review;
@@ -411,11 +411,11 @@ fn vault(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mu
         ui.spacing_mut().item_spacing.y = xcr_ui::space::SM;
         let available = format!("Available: {}", snap.show(snap.available()));
         let dep = parse_decimal_xcr(st.deposit.trim()).filter(|a| !a.is_zero());
-        let fee_amt = xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+        let fee_amt = xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
         let max_dep = snap
             .available()
             .checked_sub(fee_amt)
-            .unwrap_or(xcr_types::Amount::ZERO);
+            .unwrap_or(xcr_primitives::Amount::ZERO);
         let over = dep.is_some_and(|a| a.saturating_add(fee_amt) > snap.available());
         let (_, max) = widgets::amount_full(
             ui,

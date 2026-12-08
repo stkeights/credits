@@ -37,8 +37,8 @@
 //! sees what will be paid, and cashes it once.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{Recipient, format_utc_minute, parse_decimal_xcr, parse_recipient};
-use xcr_types::{Amount, Hash32};
 
 use super::shared::{QrParts, animated_qr, when};
 use super::{PasteField, State};

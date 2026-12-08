@@ -37,7 +37,7 @@
 //! down its words, move the money. The controller does the work.
 
 use egui::Ui;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use super::backup::word_grid;
 use super::theme::{Palette, SPACE_S};

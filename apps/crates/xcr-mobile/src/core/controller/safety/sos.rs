@@ -55,14 +55,14 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::ZeroizingSeed;
-use xcr_types::{Address, Amount};
 use xcr_wallet::silent_sos::{
     self, SOS_SETUP_REFUSED, courier_balance, decoy_seed_for_setup, enrol_guardian, fund_courier,
     next_withdrawal_number, remove_guardian, send_drill, set_transfer_threshold, sos_cost,
     sweep_courier,
 };
-use xcr_wallet::vault_cli::fetch_vault_state;
+use xcr_wallet::vault::fetch_vault_state;
 
 use crate::core::controller::{Worker, mutate, now_secs, read};
 use crate::core::net::Network;

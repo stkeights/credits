@@ -320,7 +320,7 @@ fn search_card(ui: &mut Ui, pal: &Palette, st: &mut State, opts: &[Options], net
                 pal,
                 &format!(
                     "{} possible phrases. Only a few fit together; you choose yours.",
-                    xcr_types::group_thousands(n)
+                    xcr_primitives::group_thousands(n)
                 ),
             ),
             Plan::NeedsAddress(n) => widgets::note(
@@ -328,7 +328,7 @@ fn search_card(ui: &mut Ui, pal: &Palette, st: &mut State, opts: &[Options], net
                 pal,
                 &format!(
                     "{} possible phrases: too many fit to choose from. Give an address of this wallet and the app finds the phrase that has it.",
-                    xcr_types::group_thousands(n)
+                    xcr_primitives::group_thousands(n)
                 ),
             ),
             Plan::TooMany(_) => widgets::error(

@@ -44,13 +44,13 @@
 use std::path::{Path, PathBuf};
 
 use xcr_crypto::PublicKey;
-use xcr_net_link::{NodeRpcRequest, rpc_call};
+use xcr_p2p::{NodeRpcRequest, rpc_call};
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::hex::{hex_decode, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{KEY_ROLE_REVOKE, TradeKeyBand, sign_restricted_key_bind, sign_trade_key_bind};
-use xcr_types::{Address, Amount};
 use xcr_wallet::community::receipt_result;
-use xcr_wallet::swaps::decode_pubkey_hex66;
+use xcr_wallet::fiat_escrow::decode_pubkey_hex66;
 
 use super::{Worker, fee, mutate, network_error, read};
 use crate::core::net::Network;
@@ -270,7 +270,7 @@ impl Worker {
                         actor_pubkey,
                         proxy_pubkey: pk,
                         role: KEY_ROLE_REVOKE,
-                        target_id: xcr_types::Hash32::ZERO,
+                        target_id: xcr_primitives::Hash32::ZERO,
                         vote_choice_or_side: 0,
                         units: 0,
                         price_bits: 0,
@@ -319,7 +319,7 @@ mod tests {
 
     fn band(asset: u8) -> TradeKeyBand {
         TradeKeyBand {
-            asset_id: xcr_types::Hash32::from_bytes([asset; 32]),
+            asset_id: xcr_primitives::Hash32::from_bytes([asset; 32]),
             min_sell_price_bits: 2_000,
             max_buy_price_bits: 1_000,
             max_units_per_order: Some(5),

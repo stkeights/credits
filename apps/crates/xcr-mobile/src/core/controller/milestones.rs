@@ -43,11 +43,11 @@
 
 use std::path::{Path, PathBuf};
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::milestone_pledges::{
     MAX_TRANCHES, MIN_TRANCHES, MilestoneError, Tranche, validate_deadline, validate_schedule,
 };
 use xcr_sdk::{EncryptedActivityLog, random_salt16};
-use xcr_types::{Address, Amount, Hash32};
 use xcr_wallet::community::{group_pledge_join_with_seed, parse_id, receipt_result};
 use xcr_wallet::milestone_pledges::{
     MilestonePledgeView, milestone_pledge_create_with_seed, milestone_pledge_status,

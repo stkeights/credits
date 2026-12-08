@@ -47,12 +47,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
+use xcr_primitives::Amount;
 use xcr_sdk::{
     UnlockedSeed, encode_mnemonic_24, is_encrypted_wallet_bytes, newer_wallet_format,
     open_wallet_bytes,
 };
-use xcr_types::Amount;
-use xcr_wallet::swaps::{load_fiat_escrows, load_swap_secrets};
+use xcr_wallet::atomic_swaps::load_swap_secrets;
+use xcr_wallet::fiat_escrow::load_fiat_escrows;
 
 use super::AUTO_LOCK_AFTER_SECS;
 use super::net::{Network, Nodes};
@@ -120,7 +121,7 @@ mod session;
 mod settings;
 /// Helpers shared by the command thread, the poller and the modules here.
 mod shared;
-/// Cross-chain swaps and P2P fiat (`xcr_wallet::swaps`).
+/// Cross-chain swaps and P2P fiat (`xcr_wallet::atomic_swaps`, `xcr_wallet::fiat_escrow`).
 mod swaps;
 /// Token swaps, limit orders and pool liquidity.
 mod trade;
@@ -457,13 +458,13 @@ impl Worker {
 
     /// What a signature made now commits to: the network of the node the app talks to
     /// ([`Self::endpoint`]), never a fixed one. A signature made for another network is refused.
-    fn chain(&self) -> xcr_types::ChainDomain {
+    fn chain(&self) -> xcr_primitives::ChainDomain {
         read(&self.state).network.profile().chain_domain()
     }
 
     /// The wallet and network open now, which views read from this wallet's books record
     /// as their owner.
-    fn here(&self) -> (xcr_types::Address, Network) {
+    fn here(&self) -> (xcr_primitives::Address, Network) {
         let st = read(&self.state);
         (st.address, st.network)
     }

@@ -202,7 +202,7 @@ impl MobileApp {
     }
 
     /// Opens one group under Together, Split, with its details showing.
-    pub fn open_split_group(&mut self, group: xcr_types::Hash32) {
+    pub fn open_split_group(&mut self, group: xcr_primitives::Hash32) {
         self.open_together(TogetherSection::Split);
         self.together.open_group(group);
     }

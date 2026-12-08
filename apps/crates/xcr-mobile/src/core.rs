@@ -76,7 +76,7 @@ pub const MIN_PASSCODE_LEN: usize = 6;
 /// How long the app may sit in the background before an encrypted wallet locks itself.
 pub const AUTO_LOCK_AFTER_SECS: u64 = 120;
 
-pub use xcr_types::group_thousands;
+pub use xcr_primitives::group_thousands;
 
 /// Seconds since the Unix epoch, by this device's clock.
 pub(crate) fn now_secs() -> u64 {
@@ -86,13 +86,13 @@ pub(crate) fn now_secs() -> u64 {
 }
 
 /// The network's minimum fee, which every transaction the app signs pays.
-pub(crate) fn fee() -> xcr_types::Amount {
-    xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+pub(crate) fn fee() -> xcr_primitives::Amount {
+    xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
-/// An XCR amount split for display; the format lives in `xcr_types::Amount::display_parts`.
+/// An XCR amount split for display; the format lives in `xcr_primitives::Amount::display_parts`.
 pub fn xcr_parts(bits: u64) -> (String, String) {
-    xcr_types::Amount::from_bits(bits).display_parts()
+    xcr_primitives::Amount::from_bits(bits).display_parts()
 }
 
 /// Formats bits (`1 XCR = 1_000_000 bits`) as `1,284.52 XCR`, honouring hide-figures.

@@ -43,8 +43,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
+use xcr_primitives::Address;
 use xcr_sdk::{QrCode, format_utc_minute, parse_decimal_xcr};
-use xcr_types::Address;
 
 use super::Review;
 use super::theme::{BODY, Palette, SPACE_S};
@@ -68,7 +68,7 @@ pub struct RefundForm {
 pub struct State {
     loaded_for: Option<(Address, Network)>,
     /// The balance when the list was last read: a change means a payment may have come in.
-    seen_balance: Option<xcr_types::Amount>,
+    seen_balance: Option<xcr_primitives::Amount>,
     setup_loaded: bool,
     /// The label on the request: this till's name, or an order's.
     label: String,

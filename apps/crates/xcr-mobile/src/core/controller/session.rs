@@ -39,9 +39,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::Amount;
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed, decode_mnemonic_24};
-use xcr_types::Amount;
 
 use super::Worker;
 use super::shared::{apply_identity, mutate, network_error, read, toast};
@@ -279,7 +279,7 @@ impl Worker {
         let poke = self.poke.clone();
         let repaint = Arc::clone(&self.repaint);
         thread::spawn(move || {
-            let res = xcr_net_link::rpc_call(
+            let res = xcr_p2p::rpc_call(
                 ep,
                 &NodeRpcRequest::RegisterAccount {
                     address,

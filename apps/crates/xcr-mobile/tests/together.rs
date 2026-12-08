@@ -117,7 +117,7 @@ fn harness_with(snap: Snapshot, setup: impl FnOnce(&mut MobileApp)) -> Harness<'
     h
 }
 
-const LISBON: xcr_types::Hash32 = xcr_types::Hash32([0x80; 32]);
+const LISBON: xcr_primitives::Hash32 = xcr_primitives::Hash32([0x80; 32]);
 
 #[test]
 fn split_shows_where_you_stand_and_opens_a_group_in_one_tap() {

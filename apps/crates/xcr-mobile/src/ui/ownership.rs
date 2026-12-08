@@ -36,7 +36,7 @@
 //! review sheet.
 
 use egui::{RichText, Ui};
-use xcr_types::Address;
+use xcr_primitives::Address;
 use xcr_wallet::ownership_panel::{LookupResult, OwnershipCommand};
 use xcr_wallet::{
     DeedView, EndorsementView, check_deed_fields, check_endorsement_fields, deed_fee,
@@ -87,7 +87,7 @@ fn cmd(c: OwnershipCommand) -> Command {
 }
 
 fn hex(a: &Address) -> String {
-    xcr_types::hex_encode(a.as_bytes())
+    xcr_primitives::hex_encode(a.as_bytes())
 }
 
 fn who(a: &Address, me: &Address) -> String {
@@ -655,7 +655,7 @@ pub fn deposit_filter(
             "@payroll.xcr, @family.xcr",
         );
         let min = if st.filter_min.trim().is_empty() {
-            Some(xcr_types::Amount::ZERO)
+            Some(xcr_primitives::Amount::ZERO)
         } else {
             xcr_sdk::parse_decimal_xcr(st.filter_min.trim())
         };

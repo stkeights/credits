@@ -41,7 +41,7 @@
 use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use super::Review;
 use super::theme::{CAPTION, Palette, SUBHEAD};

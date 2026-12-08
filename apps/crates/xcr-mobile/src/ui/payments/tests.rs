@@ -36,8 +36,8 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::Recipient;
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::{IssuedKey, PaymentsAction};
 
 use super::Section;
@@ -111,7 +111,7 @@ fn issuing_and_revoking_keys_open_a_review_first() {
 #[test]
 fn covering_a_fee_reviews_the_payment_first() {
     let shop = Address::from_bytes([0x77; 32]);
-    let req = xcr_sdk::checkout::FeeCoverRequest::build(
+    let req = xcr_sdk::merchant_checkout::FeeCoverRequest::build(
         &demo_chain(),
         &[0x61; 32],
         shop,
@@ -135,7 +135,7 @@ fn covering_a_fee_reviews_the_payment_first() {
     let r = h.state().review.as_ref().unwrap();
     assert_eq!(
         r.address.as_ref().map(|(_, a)| a.as_str()),
-        Some(xcr_types::Hash32(shop.0).to_hex().as_str())
+        Some(xcr_primitives::Hash32(shop.0).to_hex().as_str())
     );
 }
 
@@ -169,7 +169,11 @@ fn a_prepared_transfer_pasted_into_send_opens_signing_with_a_review() {
 fn paying_a_pay_button_reviews_the_websites_choice() {
     let mut snap = demo_snapshot(Appearance::Light);
     snap.payments.pay_button = Some(xcr_wallet::payments::OpenedPayButton {
-        button: xcr_sdk::checkout::PayButton::standard("@cafe.xcr", "2.50", "Sticker pack"),
+        button: xcr_sdk::merchant_checkout::PayButton::standard(
+            "@cafe.xcr",
+            "2.50",
+            "Sticker pack",
+        ),
         from_host: String::from("shop.example:8080"),
     });
     let mut h = app_with(snap, Section::PayButtons);
@@ -193,7 +197,7 @@ fn paying_a_pay_button_reviews_the_websites_choice() {
 #[test]
 fn scanning_a_dollar_invoice_opens_it_and_reviews_the_xcr_limit() {
     let mut snap = demo_snapshot(Appearance::Light);
-    let invoice = xcr_sdk::checkout::LocalCurrencyInvoice {
+    let invoice = xcr_sdk::merchant_checkout::LocalCurrencyInvoice {
         recipient: String::from("@cafe.xcr"),
         currency: String::from("EUR"),
         fiat_cents: 1_500,

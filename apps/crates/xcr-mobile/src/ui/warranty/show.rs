@@ -38,8 +38,8 @@
 use std::time::Duration;
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Address, Hash32};
 use xcr_sdk::QrCode;
-use xcr_types::{Address, Hash32};
 
 use super::super::theme::{CAPTION, Palette};
 use super::super::widgets::{self, Tone};
@@ -64,8 +64,9 @@ pub(super) fn hand_over(
     cache: &mut QrParts,
 ) {
     let text = share_text(card, deed_id);
-    let parts = xcr_sdk::text_parts::split_into_parts(&text, xcr_sdk::text_parts::QR_PART_CHARS)
-        .unwrap_or_default();
+    let parts =
+        xcr_sdk::multipart_qr::split_into_parts(&text, xcr_sdk::multipart_qr::QR_PART_CHARS)
+            .unwrap_or_default();
     if cache.len() != parts.len() || cache.first().is_none_or(|(p, _)| Some(p) != parts.first()) {
         *cache = parts
             .iter()
@@ -138,7 +139,7 @@ pub(super) fn card_details(
             (None, true) => String::from("Issued by this address"),
         };
         widgets::label(ui, pal, &who);
-        widgets::address_groups(ui, pal, &xcr_types::hex_encode(a.as_bytes()));
+        widgets::address_groups(ui, pal, &xcr_primitives::hex_encode(a.as_bytes()));
     } else if !card.shop.is_empty() {
         widgets::kv(ui, pal, "Shop", untrusted::shown(&card.shop, 32));
     }

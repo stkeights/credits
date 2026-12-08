@@ -250,7 +250,7 @@ fn wipe(seed: &mut [u8; 32]) {
     std::hint::black_box(seed);
 }
 
-fn address_on(seed: &[u8; 32], net: NetworkProfile) -> xcr_types::Address {
+fn address_on(seed: &[u8; 32], net: NetworkProfile) -> xcr_primitives::Address {
     let mut keys = xcr_sdk::network_seed(seed, net);
     let addr = xcr_sdk::account_keypair(&keys).address();
     wipe(&mut keys);

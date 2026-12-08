@@ -41,9 +41,9 @@
 //! until they are given.
 
 use egui::{RichText, Ui};
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_sdk::silent_sos::{DEFAULT_SOS_TICKETS, MAX_SOS_GUARDIANS};
-use xcr_types::Amount;
 use xcr_wallet::silent_sos::{SOS_CARRIER_AMOUNT, SOS_COURIER_FLOAT};
 
 use super::{PasteField, State};

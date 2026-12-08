@@ -38,10 +38,10 @@
 use std::time::Instant;
 
 use egui::{RichText, Ui};
-use xcr_sdk::cancel_copilot::parse_copilot_key_code;
-use xcr_sdk::co_pilot::{DEFAULT_SHIELD_WINDOW_SECS, ShieldDecision, ShieldPolicy};
+use xcr_primitives::Amount;
+use xcr_sdk::cosigner_cancel::parse_copilot_key_code;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
+use xcr_sdk::recipient_shield::{DEFAULT_SHIELD_WINDOW_SECS, ShieldDecision, ShieldPolicy};
 use xcr_ui::{Icon, StatusChip, Tone as ChipTone};
 use xcr_wallet::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 

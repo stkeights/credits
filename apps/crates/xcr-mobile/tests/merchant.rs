@@ -44,8 +44,8 @@ use xcr_mobile::Insets;
 use xcr_mobile::core::demo::demo_snapshot;
 use xcr_mobile::core::{Appearance, Controller, Snapshot};
 use xcr_mobile::ui::{MerchantScreen, MobileApp};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::reserves::ReservesError;
-use xcr_types::{Amount, Hash32};
 use xcr_wallet::merchant::{ReceiptRow, ReservesCheck};
 
 fn harness(snap: Snapshot, section: MerchantScreen) -> Harness<'static, MobileApp> {

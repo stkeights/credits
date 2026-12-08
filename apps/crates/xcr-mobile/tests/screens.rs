@@ -106,7 +106,7 @@ const DEEPER: &[(&str, Setup)] = &[
         a.open_together(TogetherSection::Split)
     }),
     ("together-split-group", |a| {
-        a.open_split_group(xcr_types::Hash32([0x80; 32]))
+        a.open_split_group(xcr_primitives::Hash32([0x80; 32]))
     }),
     ("together-burn", |a| a.open_together(TogetherSection::Burn)),
     ("together-polls", |a| {
@@ -174,7 +174,7 @@ const DEEPER: &[(&str, Setup)] = &[
     }),
     ("warranties", |a| a.open_warranties(None)),
     ("warranties-card", |a| {
-        a.open_warranties(Some(xcr_types::Hash32([0xa1; 32])))
+        a.open_warranties(Some(xcr_primitives::Hash32([0xa1; 32])))
     }),
     ("connectivity", |a| a.open(Route::Connectivity)),
     ("settings", |a| a.open(Route::Settings)),

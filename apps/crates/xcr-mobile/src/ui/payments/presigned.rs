@@ -36,10 +36,10 @@
 //! "can be sent from" date, and cancelling, are in `presigned_later.rs`.
 
 use egui::Ui;
+use xcr_primitives::ChainDomain;
 use xcr_sdk::{
     PresignedTransfer, Recipient, SignedPresignedTransfer, parse_decimal_xcr, parse_recipient,
 };
-use xcr_types::ChainDomain;
 use xcr_wallet::payments::PaymentsAction;
 
 use super::presigned_later as later;
@@ -297,7 +297,7 @@ fn presigned_sign(
             Command::Payments(PaymentsAction::SignPresigned { unsigned: code }),
         )
         .hero(snap.show(t.amount))
-        .address("To", xcr_types::Hash32(t.recipient.0).to_hex())
+        .address("To", xcr_primitives::Hash32(t.recipient.0).to_hex())
         .line("From", "This wallet")
         .line("Network fee", snap.show(t.fee))
         .line("Total", snap.show(t.amount.saturating_add(t.fee)))
@@ -363,7 +363,7 @@ fn presigned_send(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -
             Command::Payments(PaymentsAction::BroadcastPresigned { signed: code }),
         )
         .hero(snap.show(t.amount))
-        .address("To", xcr_types::Hash32(t.recipient.0).to_hex())
+        .address("To", xcr_primitives::Hash32(t.recipient.0).to_hex())
         .line("From", t.sender.short_hex())
         .line("Network fee", snap.show(t.fee))
         .line("Total", snap.show(t.amount.saturating_add(t.fee)))

@@ -34,8 +34,8 @@
 
 //! Issuing a warranty card (the shop's form) and checking one against its deed.
 
+use xcr_primitives::{Address, Hash32};
 use xcr_sdk::{Recipient, parse_recipient};
-use xcr_types::{Address, Hash32};
 use xcr_wallet::DeedView;
 
 use super::{
@@ -87,7 +87,7 @@ pub fn plan_issue(
         Ok(Recipient::Account(_) | Recipient::Handle(_)) => {}
         _ => return Err("Use the customer's @handle or public address"),
     }
-    if xcr_sdk::address_check::canonical_address(customer) == me.short_hex() {
+    if xcr_sdk::address_check::canonical_address(customer) == me.to_hex() {
         return Err("That's this wallet: enter the customer");
     }
     if d.item.trim().is_empty() {
@@ -211,7 +211,7 @@ pub fn contact_name<'a>(
     contacts: impl IntoIterator<Item = (&'a str, &'a str)>,
     address: &Address,
 ) -> Option<String> {
-    let id = address.short_hex();
+    let id = address.to_hex();
     contacts
         .into_iter()
         .find(|(_, a)| xcr_sdk::address_check::canonical_address(a) == id)

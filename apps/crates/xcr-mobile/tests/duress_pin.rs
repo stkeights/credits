@@ -43,8 +43,8 @@ use xcr_mobile::core::controller::cancellable::CancellableCommand;
 use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::controller::tax::{Method, TaxCommand};
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
+use xcr_primitives::Amount;
 use xcr_sdk::payment_receipts::TravelRuleParty;
-use xcr_types::Amount;
 use xcr_wallet::merchant::MerchantAction;
 use xcr_wallet::offline::OfflineAction;
 use xcr_wallet::wallet_safety::SafetyAction;
@@ -117,7 +117,9 @@ fn the_duress_pin_opens_only_the_decoy() {
     ctrl.send(Command::Safety(SafetyCommand::Notebook(
         SafetyAction::AddContact {
             name: "Maya".into(),
-            address: "address:9f2c41aa0b7e".into(),
+            address: xcr_crypto::format_payable_address(&xcr_primitives::Address::from_bytes(
+                [0x9f; 32],
+            )),
         },
     )));
     wait(&ctrl, "contact", |s| s.safety.notebook.contacts.len() == 1);

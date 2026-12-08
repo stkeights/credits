@@ -37,8 +37,8 @@
 use std::fs;
 use std::sync::Mutex;
 
+use xcr_primitives::Amount;
 use xcr_sdk::{ZeroizingSeed, encode_mnemonic_24, open_wallet_bytes};
-use xcr_types::Amount;
 use xcr_wallet::{SafeSendError, cli_move_to_new_wallet_with_seeds};
 
 use super::Worker;

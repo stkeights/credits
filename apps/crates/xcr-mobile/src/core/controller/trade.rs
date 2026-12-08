@@ -35,9 +35,9 @@
 //! Trading tokens on the network's own market: best-price swaps, limit orders and pool
 //! liquidity. Each handler re-checks the XCR the trade needs before signing.
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::random_salt16;
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::{
     cli_best_price_swap_with_seed, cli_cancel_order_with_seed, cli_place_order_with_seed,
     cli_pool_liquidity_with_seed,
@@ -177,7 +177,7 @@ impl Worker {
             Ok(_) => self.ok(format!(
                 "Put {} and {} {ticker} into the {ticker} pool.",
                 xcr.format_display(),
-                xcr_types::group_thousands(units)
+                xcr_primitives::group_thousands(units)
             )),
             Err(e) => self.fail(format!("Couldn't add liquidity: {e}")),
         }
@@ -198,7 +198,7 @@ impl Worker {
             Ok(_) => self.ok(format!(
                 "Took {} pool shares out of the {ticker} pool. Your part of both sides is back in \
                  your wallet.",
-                xcr_types::group_thousands(lp_shares)
+                xcr_primitives::group_thousands(lp_shares)
             )),
             Err(e) => self.fail(format!("Couldn't withdraw liquidity: {e}")),
         }

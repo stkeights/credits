@@ -43,12 +43,12 @@
 use std::time::Duration;
 
 use egui::{RichText, Ui};
+use xcr_primitives::Hash32;
 use xcr_sdk::QrCode;
 use xcr_sdk::group_tabs::{
     GROUP_EXPENSE_PREFIX, GROUP_INVITE_PREFIX, GROUP_SIGNATURE_PREFIX, Group, MAX_GROUP_NAME_BYTES,
     MAX_MEMBER_NAME_BYTES,
 };
-use xcr_types::Hash32;
 
 use super::{PasteField, State, paste_field};
 use crate::core::controller::group_tabs::{GroupTabCommand, ShareCode};
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(invited_to("xcrgroup1_nonsense"), None);
         let g = Group::create(
             "Flat",
-            xcr_types::Address::from_bytes([1; 32]),
+            xcr_primitives::Address::from_bytes([1; 32]),
             "A",
             1,
             [2; 16],

@@ -263,7 +263,7 @@ fn a_toast_with_an_undo_offers_it_and_stays_long_enough_to_use() {
         toast: Some((text.into(), true, at)),
         undo: Some((
             at,
-            crate::core::Undo::CancelSend(xcr_types::Hash32([7; 32])),
+            crate::core::Undo::CancelSend(xcr_primitives::Hash32([7; 32])),
         )),
         ..demo_snapshot(Appearance::Light)
     };
@@ -299,7 +299,7 @@ fn a_toast_without_an_undo_has_no_action() {
         // An undo that belongs to an earlier toast is not offered on this one.
         undo: Some((
             Instant::now() - Duration::from_secs(1),
-            crate::core::Undo::CancelCheque(xcr_types::Hash32([8; 32])),
+            crate::core::Undo::CancelCheque(xcr_primitives::Hash32([8; 32])),
         )),
         ..demo_snapshot(Appearance::Light)
     };

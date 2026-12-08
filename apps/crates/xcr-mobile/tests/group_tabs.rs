@@ -64,7 +64,7 @@ fn wait(ctrl: &Controller, what: &str, done: impl Fn(&Snapshot) -> bool) -> Arc<
     }
 }
 
-fn here(s: &Snapshot) -> (xcr_types::Address, Network) {
+fn here(s: &Snapshot) -> (xcr_primitives::Address, Network) {
     (s.address, s.network)
 }
 

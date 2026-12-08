@@ -51,7 +51,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use xcr_crypto::PublicKey;
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use super::net::Network;
 

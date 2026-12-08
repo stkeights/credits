@@ -36,10 +36,10 @@
 //! Live Veto banner.
 
 use egui::{RichText, Ui};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::QrCode;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_ui::{Banner, Button, Card, Icon};
-use xcr_wallet::legacy_cli::parse_legacy_recipient_specs;
+use xcr_wallet::inheritance::parse_legacy_recipient_specs;
 
 use super::{PasteField, State};
 use crate::core::controller::safety::{EPOCHS_PER_DAY, SafetyCommand};

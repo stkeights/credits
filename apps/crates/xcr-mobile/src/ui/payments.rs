@@ -40,7 +40,7 @@
 //! here directly.
 
 use egui::Ui;
-use xcr_types::Address;
+use xcr_primitives::Address;
 use xcr_wallet::payments::PaymentsAction;
 
 use super::Review;
@@ -223,15 +223,15 @@ impl State {
                 self.pre_mode = PreMode::Sign;
             }
             self.section = Section::Presigned;
-        } else if t.starts_with(xcr_sdk::checkout::FeeCoverRequest::PREFIX) {
+        } else if t.starts_with(xcr_sdk::merchant_checkout::FeeCoverRequest::PREFIX) {
             self.cover_code = t.to_owned();
             self.cover_mode = CoverMode::Cover;
             self.section = Section::CoveredFees;
-        } else if xcr_sdk::checkout::fee_cover_url(t).is_some() {
+        } else if xcr_sdk::merchant_checkout::fee_cover_url(t).is_some() {
             self.cover_link = t.to_owned();
             self.cover_mode = CoverMode::PayLink;
             self.section = Section::CoveredFees;
-        } else if xcr_sdk::checkout::LocalCurrencyInvoice::parse(t).is_some() {
+        } else if xcr_sdk::merchant_checkout::LocalCurrencyInvoice::parse(t).is_some() {
             self.local_link = t.to_owned();
             self.local_mode = LocalMode::Pay;
             self.section = Section::LocalCurrency;

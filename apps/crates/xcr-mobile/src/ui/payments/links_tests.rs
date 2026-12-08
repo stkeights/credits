@@ -37,8 +37,8 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::CashLink;
-use xcr_types::{Address, Amount, Hash32};
 
 use super::Section;
 use super::cash_links::CashMode;
