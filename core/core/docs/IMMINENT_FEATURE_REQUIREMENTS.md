@@ -8,7 +8,7 @@ Credits (`XCR`) already enforces self-regulating difficulty, sliding-window comm
 
 1. **Same-day launch polish (`IFR-01`..`IFR-08`, `IFR-21` — now Active):** surgical improvements in `xcr-console`, `xcr-wallet`, `xcr-sdk`, `xcr-node` and `xcr-gateway` that close real Day-1 operator traps, multi-user shared-node login dilemmas, remote-RPC trust gaps and user-onboarding friction without destabilising consensus.
 2. **Pre-Genesis wire and Epoch-0 hardening (`IFR-09`..`IFR-14` — now Active):** compact wire-format refinements and launch-hour Sybil defences frozen before Genesis across `xcr-immutable`, `xcr-core` and `xcr-console`.
-3. **Launch-week liquidity, utility and scale multipliers (`IFR-15`..`IFR-20`):** turnkey tools that give Credits immediate two-way liquidity, machine-to-machine HTTP payments, recurring commerce and low-bandwidth gossip from Week 1.
+3. **Launch-week liquidity, utility and scale multipliers (`IFR-15`..`IFR-20` — now Active):** turnkey tools that give Credits immediate two-way liquidity, machine-to-machine HTTP payments, recurring commerce and low-bandwidth gossip from Week 1.
 
 All terminology in this document follows Credits-native naming ([NAMING_MIGRATION.md](NAMING_MIGRATION.md)): plain, general engineering terms with no borrowed slang from other chains.
 
@@ -130,7 +130,7 @@ These six features build directly on contracts and cryptographic primitives alre
 
 ### `IFR-16` — Multi-hour adversarial launch & chaos soak (`xcr-testnet`)
 * **Foundation already in repo:** `xcr-sim` verifies 1,000-year deterministic control loops (`29.43B` epochs) and `xcr-testnet` spins up multi-node local meshes.
-* **Requirement (`xcr-testnet`, CI rehearsal script):** Add an automated multi-process chaos rehearsal (`xcr-testnet --chaos-launch-soak`) that drives real UDP sockets and RocksDB/WAL stores through: (1) Bitcoin Genesis standby -> Epoch-0 unlock, (2) 25% UDP packet drop / asymmetric peer blackhole, (3) `SIGKILL` mid-seal WAL crash + restart, (4) accelerated checkpoint handover + seal-chain pruning, and (5) staged self-update binary canary swap + automatic rollback—asserting zero quorum deadlocks and bit-exact supply conservation throughout.
+* **Requirement (`xcr-testnet`, CI rehearsal script):** Add an automated multi-process chaos rehearsal (`xcr-testnet-node --chaos-launch-soak`) that drives real UDP sockets and on-disk WAL stores through: (1) Epoch-0 unlock and latecomer catch-up, (2) 25% UDP packet drop and an asymmetric peer partition, (3) `SIGKILL` mid-epoch WAL crash and restart, (4) `--self-check` plus `--shadow-replay` acceptance of a healthy WAL and rejection of a truncated WAL, and (5) bit-exact supply conservation after the cluster heals. Run it on demand with `.github/workflows/chaos-launch-soak.yml`. Bitcoin Genesis standby stays the separate Mainnet readiness gate (`btc_genesis`); checkpoint handover pruning stays covered by the seal-chain unit tests.
 
 ### `IFR-17` — Multi-tier constant-product pools (`5 / 30 / 100 bps`) in `BestPriceSwap`
 * **Foundation already in repo:** `amm_pools.rs` (`ConstantProductPool`) and `BestPriceSwap` already route deterministically across on-chain pools and orderbook offers at a fixed `30 bps` fee.
@@ -170,6 +170,12 @@ Immediately after Wave A landed, **Wave B (`IFR-09`..`IFR-14`)** was executed ac
 | **Wave B2 Lane 1 — Node Fast-Path Engine & Subnet Cap** | `IFR-09`..`IFR-14` (node execution) | `xcr-node/src/mesh_node/` | `118` node unit tests passing |
 | **Wave B2 Lane 2 — Wallet Batch, Direct Stealth & Heartbeat CLI** | `IFR-10`..`IFR-14` (wallet/SDK/console) | `xcr-sdk/src/`, `xcr-wallet/src/`, `xcr-console` | `330` wallet/SDK + live E2E daemon tests passing |
 
+**Wave C (`IFR-15`..`IFR-20`)** lands in this same tree:
+
+| Agent lane | Assigned items | Exclusive crate / file ownership | Verification |
+| :--- | :--- | :--- | :--- |
+| **Wave C — Pools, mandates, sketches, soak, swap-maker, watch-only** | `IFR-15`..`IFR-20` | `xcr-state-transition`, `xcr-wallet`, `xcr-cli`, `xcr-p2p`, `xcr-testnet` | Tier-split swap, mandate lifecycle, `75%` sketch cut, and swap-maker flag parsing covered by unit tests. The multi-process soak is `xcr-testnet-node --chaos-launch-soak`, run on demand from `.github/workflows/chaos-launch-soak.yml`. |
+
 ---
 
 ## 5. Living implementation tracker
@@ -190,10 +196,10 @@ Immediately after Wave A landed, **Wave B (`IFR-09`..`IFR-14`)** was executed ac
 | **`IFR-12`** | Mandatory `expires_epoch` TTL (`<= 1,440` epochs) on `BatchFastTransfer` & `DirectStealthTransfer` | `xcr-primitives/src/transactions.rs`, `xcr-node/src/mesh_node/{fast_pay.rs, fast_path_coordinator.rs}` | V1 signing digest | **Before Genesis** | **Active** |
 | **`IFR-13`** | Multi-recipient `BatchFastTransfer` (`1..=8` outputs under one `3.4 KB` `ML-DSA-65` hybrid signature) | `xcr-primitives/src/transactions.rs`, `xcr-wire-protocol`, `xcr-node/src/mesh_node/fast_pay.rs`, `xcr-wallet/src/batch_fast_pay.rs` | New V1 `disc_tag = 2` | **Before Genesis** | **Active** |
 | **`IFR-14`** | Same-nonce `0`-output priority self-cancel (`cli_cancel_pending_nonce`) & `XCRHBS01` watch-only pre-signed `HeartbeatPing` schedule | `xcr-contracts/src/inheritance.rs`, `xcr-state-transition/src/inheritance.rs`, `xcr-wallet/src/{batch_fast_pay.rs, inheritance.rs}` | `disc_tag = 2` (`0` outputs) + existing `ProofOfLife` | **Before Genesis** | **Active** |
-| **`IFR-15`** | Headless `xcr-cli swap-maker` responder for 3-second non-custodial `XCR ↔ BTC (Lightning)` swaps | `xcr-cli`, `xcr-wallet/src/bolt11_swaps.rs`, `atomic_swap_offers.rs` | None (uses existing HTLC) | **Launch week** | Planned |
-| **`IFR-16`** | Multi-hour adversarial chaos soak (Bitcoin standby -> 25% loss -> `SIGKILL` WAL -> handover -> canary) | `xcr-testnet`, CI scripts | None | **Launch week** | Planned |
-| **`IFR-17`** | Multi-tier constant-product pools (`5 / 30 / 100 bps`) aggregated in `BestPriceSwap` | `xcr-contracts/src/amm_pools.rs`, `xcr-node` | Pool key extension | **Launch week** | Planned |
-| **`IFR-18`** | On-chain bounded pull subscriptions (`RecurringMandate` with refundable bond & undo window) | `xcr-contracts`, `xcr-node`, `xcr-wallet/src/subscriptions.rs` | New contract op | **Launch week** | Planned |
-| **`IFR-19`** | Watch-only & cold-treasury audit descriptors (`Account` + stealth viewing key, zero spend keys) | `xcr-wallet`, `xcr-console-wallet`, `xcr-cli` | Local file only | **Launch week** | Planned |
-| **`IFR-20`** | Salted `64-bit` short-ID sketch reconciliation for PoNC share & contract gossip (`-75..80%` bandwidth) | `xcr-p2p`, `xcr-node` | P2P relay frame | **Launch week** | Planned |
+| **`IFR-15`** | Headless `xcr-cli swap-maker` responder for non-custodial `XCR ↔ BTC (Lightning)` swaps (LND REST or loopback) | `xcr-cli/src/commands/bolt11_swaps.rs`, `xcr-wallet/src/bolt11_swaps.rs` | None (uses existing HTLC) | **Launch week** | **Active** |
+| **`IFR-16`** | Adversarial devnet chaos soak: Epoch-0 unlock, 25% UDP loss, asymmetric partition, `SIGKILL` WAL restart, shadow-replay canary gate, supply conservation | `xcr-testnet/src/chaos_soak.rs`, `.github/workflows/chaos-launch-soak.yml` | None | **Launch week** | **Active** |
+| **`IFR-17`** | Multi-tier constant-product pools (`5 / 30 / 100 bps`) split inside `BestPriceSwap` | `xcr-contracts/src/amm_pools.rs`, `xcr-state-transition/src/smart_order_router.rs` | Pool key extension | **Launch week** | **Active** |
+| **`IFR-18`** | On-chain bounded pull subscriptions (`RecurringMandate` with refundable bond & undo window) | `xcr-contracts/src/recurring_mandates.rs`, `xcr-state-transition/src/recurring_mandates.rs`, `xcr-wallet/src/subscriptions.rs` | New contract op | **Launch week** | **Active** |
+| **`IFR-19`** | Watch-only & cold-treasury audit descriptors (`Account` + stealth viewing key, zero spend keys) | `xcr-wallet/src/watch_only.rs`, `xcr-console-wallet/src/watch_only.rs`, `xcr-cli` | Local file only | **Launch week** | **Active** |
+| **`IFR-20`** | Salted `64-bit` short-ID sketch reconciliation for PoNC share & contract gossip (`-75..80%` bandwidth) | `xcr-p2p/src/sketch_reconcile.rs`, `xcr-node/src/mesh_node/share_gossip.rs` | P2P relay frame | **Launch week** | **Active** |
 | **`IFR-21`** | Handle-first onboarding + auto-claim, multi-profile wallet login, owner-signed `@handle` reward/split policy & `ML-KEM-768` device pairing | `xcr-console-node/src/layout.rs`, `xcr-console-wallet/src/{profiles.rs, policy_and_pairing.rs}`, `xcr-node/src/mesh_node/identity.rs`, `xcr-sdk/src/device_pairing.rs` | Local policy + P2P pairing | **Integrate today** | **Active** |
