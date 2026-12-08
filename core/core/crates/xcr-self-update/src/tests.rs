@@ -663,3 +663,29 @@ fn boot_watchdog_ignores_forged_prev_exe_in_guard_file_and_writes_atomically() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn staged_executable_rolls_back_to_the_previous_bytes_after_two_failed_boots() {
+    let dir = env::temp_dir().join(format!("xcr_canary_rollback_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("node.exe");
+    let previous = b"PREVIOUS-NODE-BYTES".to_vec();
+    fs::write(&exe, &previous).unwrap();
+    let candidate = b"CANDIDATE-NODE-BYTES";
+    super::install_staged_executable(&exe, candidate, &dir, 9_001).unwrap();
+    assert_eq!(fs::read(&exe).unwrap(), candidate);
+    assert_eq!(fs::read(dir.join("node.exe.prev")).unwrap(), previous);
+    assert!(
+        !super::rollback_unhealthy_boot(&dir, &exe).unwrap(),
+        "the first failed boot only counts"
+    );
+    assert!(
+        !super::rollback_unhealthy_boot(&dir, &exe).unwrap(),
+        "the second failed boot only counts"
+    );
+    assert!(super::rollback_unhealthy_boot(&dir, &exe).unwrap());
+    assert_eq!(fs::read(&exe).unwrap(), previous);
+    assert!(!dir.join(super::BOOT_GUARD_FILE).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
