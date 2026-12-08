@@ -2,7 +2,7 @@
 
 # Credits Desktop (`xcr-desktop`)
 
-Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the launch release. At launch, Credits publishes the headless node (`xcr-headless-node`), the command-line wallet (`xcr-cli`), and the source-built text apps (`xcr-tui-wallet` and `xcr-tui-node`) for Linux and Windows. This app follows that, Linux first and then Windows, with a gap after launch and another gap before Windows. Android follows those, and Mac, iPhone and iPad are last. Each step waits until the one before it has been out long enough to see how people use it. It includes:
+Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the launch release. At launch, Credits publishes the command-line wallet (`xcr-cli`) and **Credits Console** (`xcr-console`, the unified terminal wallet, miner and server node) for Linux and Windows. This app follows that, Linux first and then Windows, with a gap after launch and another gap before Windows. Android follows those, and Mac, iPhone and iPad are last. Each step waits until the one before it has been out long enough to see how people use it. It includes:
 
 - the wallet: send, receive and request XCR and tokens, with a review step before anything is signed;
 - payment links: `xcr:` links (the **Open in Credits** button on the website's pay page, links in emails and chats) open Credits on Pay, Send, filled in for you to check and review; see [Payment links](#payment-links);
@@ -183,9 +183,9 @@ xcr-cli release-verify desktop-update.manifest <file>
 | Repository | Contents |
 | :--- | :--- |
 | [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
-| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node (`xcr-node`, `xcr-headless-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
+| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node library (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
 | [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, explorer snapshotter and the EVM atomic-swap contract |
-| [`xcr-org/xcr-tui`](https://github.com/xcr-org/xcr-tui) | Shared text-app engine for `xcr-tui-wallet` and `xcr-tui-node` (packaged in `xcr-tui-linux` and `xcr-tui-windows`) |
+| [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) | Unified zero-third-party-dependency 60-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |
 | [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) | Phrase-stretched launch and keyholder ceremony tool (`xcr-keys`) |
 | [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and Bitcoin/Litecoin library (`xcr-multichain`) |
 | [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) (this repository) | Credits Desktop (`xcr-desktop`) for Linux and Windows (post-launch; macOS later), and its signed update manifests |
