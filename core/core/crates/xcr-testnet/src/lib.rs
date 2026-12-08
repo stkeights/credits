@@ -114,6 +114,9 @@ pub struct Config {
     /// Groups the network is split into from the moment it starts, as for
     /// [`Testnet::partition`]; empty for none. The split lasts until [`Testnet::heal`].
     pub split_at_start: Vec<Vec<usize>>,
+    /// Local-devnet only: nodes stay in genesis standby until `genesis_headers.bin` holds the
+    /// rehearsal Bitcoin header chain. Ignored by every other test.
+    pub rehearse_genesis_standby: bool,
 }
 
 impl Config {
@@ -126,6 +129,7 @@ impl Config {
             min_quorum_peers: 3.min(nodes),
             founders: 3.min(nodes),
             split_at_start: Vec::new(),
+            rehearse_genesis_standby: false,
         }
     }
 }
@@ -321,6 +325,11 @@ impl Testnet {
             net.relay.partition(&groups);
         }
         let founders = net.config.founders.clamp(1, net.config.nodes);
+        if net.config.rehearse_genesis_standby {
+            // Standby nodes do not seal Epoch 0 until the rehearsal header chain is installed.
+            net.add_nodes(0..net.config.nodes);
+            return net;
+        }
         net.add_nodes(0..founders);
         let first: Vec<usize> = (0..founders).collect();
         net.wait_for_epoch(&first, 1, START_TIMEOUT);
@@ -748,6 +757,9 @@ fn start_node(
         .arg("--epoch-ms")
         .arg(config.epoch_ms.to_string())
         .args(["--threads", "1", "--no-gpu", "--auto-update", "off"]);
+    if config.rehearse_genesis_standby {
+        cmd.arg("--rehearse-genesis-standby");
+    }
     for seed in seeds {
         cmd.arg("--seed").arg(seed.to_string());
     }

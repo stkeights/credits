@@ -112,6 +112,18 @@ fn chaos_launch_soak_survives_loss_partition_sigkill_and_conserves_supply() {
         "canary --self-check and --shadow-replay WAL gate must pass"
     );
     assert!(
+        report.genesis_standby_unlocked,
+        "Bitcoin-header standby must unlock Epoch 0"
+    );
+    assert!(
+        report.seal_chain_pruned,
+        "checkpoint handover must prune interior seals"
+    );
+    assert!(
+        report.binary_canary_rolled_back,
+        "staged binary must roll back after two failed boots"
+    );
+    assert!(
         report.supply_delta_conserved,
         "bit-exact supply conservation must hold on every node"
     );

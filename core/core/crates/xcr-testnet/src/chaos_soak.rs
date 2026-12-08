@@ -35,19 +35,22 @@
 //! Multi-process adversarial launch and recovery chaos soak (`IFR-16`).
 //!
 //! Drives a real UDP [`Testnet`] of 5 to 12 OS node processes through:
-//! 1. Genesis Epoch-0 unlock (`founders = 3`) and latecomer catch-up (`3..nodes`), opening two
+//! 1. Local-devnet Bitcoin-header standby: three nodes stay at Epoch 0 with zero supply until
+//!    the compiled-in rehearsal header chain is installed, then they unlock and seal together.
+//!    Mainnet still unlocks only from its pinned checkpoint.
+//! 2. Genesis Epoch-0 unlock (`founders = 3`) and latecomer catch-up (`3..nodes`), opening two
 //!    user `Account`s (`alice`, `bob`) across distinct nodes funded purely from earned PoNC miner
-//!    rewards (zero synthetic supply injection).
-//! 2. `25%` UDP packet loss (`250,000 ppm`) with latency/jitter, asymmetric network partitioning,
+//!    rewards (zero synthetic supply injection). The devnet checkpoint interval is 8 epochs;
+//!    once the handover to checkpoint 8 is certified, interior seals `1..7` are pruned.
+//! 3. `25%` UDP packet loss (`250,000 ppm`) with latency/jitter, asymmetric network partitioning,
 //!    live 1-RTT Bulletproof payments on the majority partition, epoch sealing under packet loss,
 //!    and partition healing without quorum deadlock.
-//! 3. Hard `SIGKILL` (`Testnet::kill`) mid-epoch write-ahead log (`XCRWAL01`) crashes on two
+//! 4. Hard `SIGKILL` (`Testnet::kill`) mid-epoch write-ahead log (`XCRWAL01`) crashes on two
 //!    nodes, live payments and epoch advancement through surviving nodes, and on-disk WAL replay
 //!    recovery (`Testnet::restart`) back to the exact cluster `state_root`.
-//! 4. Staged self-update canary preflight (`--self-check`) and `--shadow-replay` write-ahead log
-//!    gate rehearsal, proving both that a healthy WAL passes shadow replay and that truncated or
-//!    corrupted WAL copies are deterministically rejected with a non-zero exit code.
-//! 5. Bit-exact quorum convergence (`wait_for_agreement`) and `GetSupplyAndContractsSummary`
+//! 5. Staged self-update: `--self-check` and `--shadow-replay` on a healthy WAL and on damaged
+//!    copies, then a scratch-binary swap that restores the previous bytes after two failed boots.
+//! 6. Bit-exact quorum convergence (`wait_for_agreement`) and `GetSupplyAndContractsSummary`
 //!    conservation audit across every node (`accounts_total + stealth_utxos_total +
 //!    locked_contracts_total == circulating_supply`).
 
@@ -125,6 +128,12 @@ pub struct ChaosSoakReport {
     pub wal_crash_restarts: usize,
     /// `true` once `--self-check`, healthy `--shadow-replay`, and corrupted-WAL rejection pass.
     pub canary_shadow_replay_verified: bool,
+    /// `true` once standby nodes unlock from the rehearsal Bitcoin header chain and seal.
+    pub genesis_standby_unlocked: bool,
+    /// `true` once checkpoint 8's handover has dropped interior seals `1..7` on every node.
+    pub seal_chain_pruned: bool,
+    /// `true` once a staged executable is restored from `<exe>.prev` after two failed boots.
+    pub binary_canary_rolled_back: bool,
     /// `true` once every node reports `delta_conserved` and exact bit-for-bit supply equality.
     pub supply_delta_conserved: bool,
 }
@@ -559,7 +568,114 @@ fn rehearse_canary_self_check_and_shadow_replay(
     }
 }
 
-/// Executes the 5-phase multi-process adversarial launch and recovery chaos soak.
+/// Three devnet nodes stay locked at Epoch 0 until the rehearsal header chain is on disk, then
+/// they unlock from that chain and seal.
+fn rehearse_bitcoin_genesis_standby(epoch_ms: u64, timeout: Duration) {
+    let mut cfg = Config::new("genesis-standby", 3);
+    cfg.founders = 3;
+    cfg.min_quorum_peers = 3;
+    cfg.epoch_ms = epoch_ms;
+    cfg.rehearse_genesis_standby = true;
+    let mut net = Testnet::start(cfg);
+    let all = net.all();
+    thread::sleep(Duration::from_millis(epoch_ms.saturating_mul(3).max(2_000)));
+    for &i in &all {
+        let status = net
+            .status(i)
+            .unwrap_or_else(|| panic!("node {i} did not answer during genesis standby"));
+        assert_eq!(
+            status.epoch.0, 0,
+            "node {i} left standby before the header chain"
+        );
+        assert!(
+            status.circulating_supply.is_zero(),
+            "node {i} minted during standby"
+        );
+        assert!(
+            net.log(i).contains("devnet rehearsal standby"),
+            "node {i} did not log genesis standby:\n{}",
+            net.log(i)
+        );
+    }
+    let bytes = xcr_consensus::VerifiableGenesisBeacon::devnet_rehearsal_genesis_proof().to_bytes();
+    for &i in &all {
+        fs::write(net.data_dir(i).join("genesis_headers.bin"), &bytes)
+            .expect("write rehearsal genesis headers");
+        net.restart(i);
+    }
+    net.wait_for_epoch(&all, 1, timeout);
+    let agreed = net.wait_for_agreement(&all, timeout);
+    assert!(
+        agreed.epoch.0 >= 1,
+        "rehearsal nodes did not seal after the header chain"
+    );
+    assert!(
+        !agreed.circulating_supply.is_zero(),
+        "epoch 0 seal should pay the rehearsal miners"
+    );
+    for &i in &all {
+        assert!(
+            net.log(i)
+                .contains("devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"),
+            "node {i} did not log the rehearsal unlock:\n{}",
+            net.log(i)
+        );
+    }
+}
+
+/// Waits until every node's seal file has dropped epochs `1..7` after the handover to checkpoint 8.
+fn assert_checkpoint_handover_pruned(net: &Testnet, nodes: &[usize], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let sample = xcr_node::mesh_node::retained_seal_epochs(&net.data_dir(nodes[0]));
+        let pruned = sample.contains(&0)
+            && sample.contains(&8)
+            && (1..8).all(|epoch| !sample.contains(&epoch));
+        if pruned {
+            for &i in nodes {
+                let epochs = xcr_node::mesh_node::retained_seal_epochs(&net.data_dir(i));
+                assert!(
+                    epochs.contains(&8) && (1..8).all(|epoch| !epochs.contains(&epoch)),
+                    "node {i} still holds interior seals after the checkpoint handover: {epochs:?}"
+                );
+            }
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "checkpoint handover did not prune interior seals; node {} kept {sample:?}",
+            nodes[0]
+        );
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Swaps a scratch executable, counts two failed boots, and checks the previous bytes return.
+fn rehearse_staged_binary_swap_and_rollback(scratch: &ScratchDir) {
+    let dir = scratch.path().join("canary-swap");
+    fs::create_dir_all(&dir).expect("create canary swap directory");
+    let exe = dir.join("node.exe");
+    let previous = b"PREVIOUS-NODE-BYTES".to_vec();
+    fs::write(&exe, &previous).expect("write previous executable bytes");
+    xcr_node::self_update::install_staged_executable(&exe, b"CANDIDATE-NODE-BYTES", &dir, 9_001)
+        .expect("stage candidate executable");
+    assert_eq!(fs::read(&exe).expect("read staged executable"), b"CANDIDATE-NODE-BYTES");
+    assert!(
+        !xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
+            .expect("count the first failed boot")
+    );
+    assert!(
+        !xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
+            .expect("count the second failed boot")
+    );
+    assert!(
+        xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
+            .expect("roll back after two failed boots")
+    );
+    assert_eq!(fs::read(&exe).expect("read rolled-back executable"), previous);
+}
+
+/// Executes the multi-process adversarial launch and recovery chaos soak.
 pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
     assert!(
         (5..=12).contains(&cfg.nodes),
@@ -583,6 +699,8 @@ pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
     );
 
     let timeout = phase_timeout_for(cfg.epoch_ms);
+    rehearse_bitcoin_genesis_standby(cfg.epoch_ms, timeout);
+    let genesis_standby_unlocked = true;
     let scratch = ScratchDir::new("wallets-and-shadow");
 
     // =========================================================================
@@ -625,6 +743,8 @@ pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
     // PoNC signing committee before link impairment and partitions begin.
     net.wait_for_sealed_epochs(&all, 1, timeout);
     let phase1_settled = net.wait_for_agreement(&all, timeout);
+    assert_checkpoint_handover_pruned(&net, &all, timeout);
+    let seal_chain_pruned = true;
 
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let pay_step = Amount::from_bits(25_000); // 0.025000 XCR per payment
@@ -805,6 +925,9 @@ pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
         assert_cluster_supply_conservation(&net, &all, expected_tx_count, timeout);
     }
 
+    rehearse_staged_binary_swap_and_rollback(&scratch);
+    let binary_canary_rolled_back = true;
+
     let (agreed, supply_delta_conserved) =
         assert_cluster_supply_conservation(&net, &all, expected_tx_count, timeout);
     let counts_end = net.relay().counts();
@@ -830,6 +953,9 @@ pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
         dropped_packets,
         wal_crash_restarts,
         canary_shadow_replay_verified,
+        genesis_standby_unlocked,
+        seal_chain_pruned,
+        binary_canary_rolled_back,
         supply_delta_conserved,
     }
 }

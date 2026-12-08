@@ -132,6 +132,7 @@ fn main() {
         let mut min_quorum_peers: usize = 3;
         let mut epoch_ms: u64 = 60_000;
         let mut auto_update_mode: Option<AutoUpdateMode> = None;
+        let mut rehearse_genesis_standby = false;
 
         let mut i = 1usize;
         while i < args.len() {
@@ -215,6 +216,10 @@ fn main() {
                     ));
                     i += 2;
                 }
+                "--rehearse-genesis-standby" => {
+                    rehearse_genesis_standby = true;
+                    i += 1;
+                }
                 arg if arg.starts_with("--auto-update=") => {
                     let val = arg.trim_start_matches("--auto-update=");
                     auto_update_mode = Some(AutoUpdateMode::parse(val).unwrap_or_else(|| {
@@ -255,6 +260,13 @@ fn main() {
             }
         });
         set_node_auto_update_mode(chosen_mode);
+        if rehearse_genesis_standby {
+            if network != NetworkProfile::LocalDevnet {
+                eprintln!("--rehearse-genesis-standby is only valid with --network devnet");
+                process::exit(2);
+            }
+            xcr_node::set_devnet_genesis_standby_rehearsal(true);
+        }
 
         let _ = fs::create_dir_all(&data_dir);
         if let Ok(true) = check_startup_boot_watchdog(&data_dir)
@@ -404,7 +416,7 @@ fn run_chaos_soak_cli(args: &[String]) {
 
     let report = xcr_testnet::chaos_soak::run_chaos_launch_soak(cfg);
     println!(
-        "CHAOS_LAUNCH_SOAK_OK final_epoch={} finalized_tx_count={} final_state_root={} circulating_supply=\"{}\" total_burned=\"{}\" dropped_packets={} wal_crash_restarts={} canary_shadow_replay_verified={} supply_delta_conserved={}",
+        "CHAOS_LAUNCH_SOAK_OK final_epoch={} finalized_tx_count={} final_state_root={} circulating_supply=\"{}\" total_burned=\"{}\" dropped_packets={} wal_crash_restarts={} canary_shadow_replay_verified={} genesis_standby_unlocked={} seal_chain_pruned={} binary_canary_rolled_back={} supply_delta_conserved={}",
         report.final_epoch,
         report.finalized_tx_count,
         report.final_state_root.to_hex(),
@@ -413,6 +425,9 @@ fn run_chaos_soak_cli(args: &[String]) {
         report.dropped_packets,
         report.wal_crash_restarts,
         report.canary_shadow_replay_verified,
+        report.genesis_standby_unlocked,
+        report.seal_chain_pruned,
+        report.binary_canary_rolled_back,
         report.supply_delta_conserved,
     );
 }
