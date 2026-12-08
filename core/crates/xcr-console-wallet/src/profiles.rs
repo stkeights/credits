@@ -49,21 +49,29 @@ pub(crate) fn profile_wallet_path(layout: &Layout, slug: &str) -> PathBuf {
     }
 }
 
-/// Returns `true` when the currently active profile already has a wallet file on disk.
+/// Returns `true` when the currently active profile already has a spending `.wallet` or
+/// watch-only `.watch` file on disk.
 pub fn has_active_wallet(layout: &Layout) -> bool {
-    fs::symlink_metadata(active_wallet_path(layout)).is_ok()
+    let path = active_wallet_path(layout);
+    fs::symlink_metadata(&path).is_ok()
+        || fs::symlink_metadata(crate::watch_only::watch_sidecar_path(&path)).is_ok()
 }
 
-/// Returns `true` if ANY wallet file (`wallet.xcr` or `wallets/*.wallet`) already exists under `layout`.
+/// Returns `true` if ANY wallet file (`wallet.xcr`, `wallet.xcr.watch`, `wallets/*.wallet`, or
+/// `wallets/*.wallet.watch`) already exists under `layout`.
 pub(crate) fn any_wallet_exists(layout: &Layout) -> bool {
     !list_wallet_profiles(layout).is_empty()
 }
 
-/// Lists all wallet profiles present under `layout` (`"default"` if `wallet.xcr` exists, plus
-/// sorted `<slug>` names from `wallets/<slug>.wallet`).
+/// Lists all wallet profiles present under `layout` (`"default"` if `wallet.xcr` or
+/// `wallet.xcr.watch` exists, plus sorted `<slug>` names from `wallets/<slug>.wallet` and
+/// `wallets/<slug>.wallet.watch`).
 pub fn list_wallet_profiles(layout: &Layout) -> Vec<String> {
     let mut profiles = Vec::new();
-    if fs::symlink_metadata(layout.root.join("wallet.xcr")).is_ok() {
+    let default_path = layout.root.join("wallet.xcr");
+    if fs::symlink_metadata(&default_path).is_ok()
+        || fs::symlink_metadata(crate::watch_only::watch_sidecar_path(&default_path)).is_ok()
+    {
         profiles.push(DEFAULT_PROFILE.to_owned());
     }
     let wallets_dir = layout.root.join(WALLETS_DIR);
@@ -71,14 +79,20 @@ pub fn list_wallet_profiles(layout: &Layout) -> Vec<String> {
         let mut named = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("wallet") {
-                continue;
-            }
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && let Ok(slug) = normalize_profile_slug(stem)
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name_str
+                .strip_suffix(".wallet")
+                .or_else(|| name_str.strip_suffix(".wallet.watch"))
+            else {
+                continue;
+            };
+            if let Ok(slug) = normalize_profile_slug(stem)
                 && slug != DEFAULT_PROFILE
             {
                 named.push(slug);
@@ -92,11 +106,20 @@ pub fn list_wallet_profiles(layout: &Layout) -> Vec<String> {
 }
 
 /// Switches the active profile in `layout.root.join("active_profile.txt")` to `name` (accepting
-/// `"default"`, a profile slug, or `@handle.xcr`), returning the normalized active profile slug.
+/// `"default"`, a profile slug, or `@handle.xcr`, including `.wallet.watch` profiles), returning
+/// the normalized active profile slug.
 pub fn switch_wallet_profile(layout: &Layout, name: &str) -> Result<String, String> {
-    let slug = normalize_profile_slug(name)?;
+    let cleaned = name
+        .trim()
+        .strip_suffix("[watch-only]")
+        .or_else(|| name.trim().strip_suffix("(watch-only)"))
+        .unwrap_or(name)
+        .trim();
+    let slug = normalize_profile_slug(cleaned)?;
     let target_path = profile_wallet_path(layout, &slug);
-    if fs::symlink_metadata(&target_path).is_err() {
+    if fs::symlink_metadata(&target_path).is_err()
+        && fs::symlink_metadata(crate::watch_only::watch_sidecar_path(&target_path)).is_err()
+    {
         return Err(format!(
             "Profile '{slug}' does not have a wallet yet. Create it first."
         ));
@@ -169,9 +192,18 @@ pub(crate) fn read_pending_handle_norm(wallet_path: &Path) -> Option<String> {
 }
 
 /// Reads the owned (`@handle.xcr`) or pending (`@handle.xcr (pending auto-claim)`) handle badge
-/// for the currently active wallet profile without unlocking Argon2id.
+/// for the currently active wallet profile without unlocking Argon2id (including watch-only profiles).
 pub fn active_handle_badge(layout: &Layout) -> Option<String> {
-    read_wallet_handle_display(&active_wallet_path(layout))
+    let path = active_wallet_path(layout);
+    read_wallet_handle_display(&path).or_else(|| {
+        crate::watch_only::is_wallet_path_watch_only(&path)
+            .then(|| {
+                crate::watch_only::load_watch_descriptor(&path)
+                    .ok()
+                    .and_then(|d| d.display_handle())
+            })
+            .flatten()
+    })
 }
 
 /// Reads the display string for any owned (`@handle.xcr`) or pending

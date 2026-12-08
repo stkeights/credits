@@ -1,0 +1,1053 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Multi-recipient heartbeat legacy splits. Living plans are never shown to beneficiaries.
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::guardian::authorize_vault_recovery_with_pubkey;
+use crate::node_rpc::rpc_call;
+use crate::payments::PaymentsCtx;
+use crate::pq_wallet::{
+    cli_pool_legacy_sweep, export_legacy_sweep_key_with_seed, pool_spending_key,
+};
+use crate::wallet_file::{WalletFile, load_wallet_seed};
+use crate::{cli_resolve_account_address, cli_sidecar_path, resolve_recipient_destination};
+use xcr_crypto::{PublicKey, SignatureScheme, StealthMetaAddress, os_random_16, os_random_32};
+use xcr_p2p::{
+    FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
+    LegacyStatusQueryWire, MAX_VAULT_OR_LEGACY_SIG_BYTES, NodeRpcRequest, NodeRpcResponse,
+    ProofOfLifeWire,
+};
+use xcr_primitives::{
+    Address, Amount, EpochId, Hash32, LEGACY_BPS_TOTAL, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
+    MIN_BASE_FEE_BITS,
+};
+use xcr_sdk::{
+    EncryptedActivityLog, HEARTBEAT_FUTURE_SLACK_EPOCHS, HEARTBEAT_PAST_WINDOW_EPOCHS,
+    MAX_LEGACY_NOTE_TEXT_BYTES, MAX_PRESIGNED_HEARTBEAT_BATCH, PreSignedHeartbeat,
+    build_direct_legacy_allocation, build_presigned_heartbeat_batch,
+    build_stealth_legacy_allocation, heartbeat_ping_digest, heir_escrow_claim_id, hex_decode,
+    legacy_cancel_claim_digest, legacy_set_policy_digest, legacy_status_query_digest,
+    scan_finalized_legacy_allocation, sign_held_payment_claim, sign_legacy_owner,
+};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Most waves of one estate share a scan claims (`heir_escrow_claim_id`): a payout tops up the
+/// first wave not yet claimed, so there is one more wave only for each earlier claim.
+const MAX_HEIR_ESCROW_WAVES: u32 = 256;
+
+fn bad_input(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+// ============================================================================
+// 2. Multi-Recipient Heartbeat Legacy Splits (`LegacySplitPolicy`)
+// ============================================================================
+
+/// Human-friendly specification of one Legacy beneficiary (spouse, child, friend, charity,
+/// foundation, or organisation) before stealth blinding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyRecipientSpec {
+    pub recipient: String,
+    /// Exact basis points (`1..=10_000`, where `10_000 == 100.00%`).
+    pub share_bps: u16,
+    /// Optional personal message (up to `512` UTF-8 bytes), encrypted exclusively for stealth
+    /// recipients using ML-KEM-768 + ChaCha20-Poly1305 (`540` constant bytes on-chain).
+    pub personal_note: String,
+}
+
+/// Parses a percentage string such as `"50"`, `"33.33"`, `"12.5%"`, or `"100.00"` into basis
+/// points (`1..=10_000`).
+pub fn parse_percent_to_bps(pct_str: &str) -> Result<u16, String> {
+    let clean = pct_str.trim().trim_end_matches('%').trim();
+    if clean.is_empty() {
+        return Err("missing recipient percentage".to_owned());
+    }
+    let (whole_s, frac_s) = match clean.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (clean, ""),
+    };
+    if frac_s.len() > 2 || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "percentage `{pct_str}` may have at most 2 decimal places (basis points, e.g. 33.33)"
+        ));
+    }
+    if whole_s.is_empty() || !whole_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid percentage `{pct_str}`"));
+    }
+    let whole: u32 = whole_s
+        .parse()
+        .map_err(|_| format!("invalid percentage `{pct_str}`"))?;
+    let frac: u32 = match frac_s.len() {
+        0 => 0,
+        1 => frac_s.parse::<u32>().unwrap() * 10,
+        2 => frac_s.parse::<u32>().unwrap(),
+        _ => unreachable!(),
+    };
+    let bps = whole.saturating_mul(100).saturating_add(frac);
+    if !(1..=LEGACY_BPS_TOTAL as u32).contains(&bps) {
+        return Err(format!(
+            "each recipient percentage must be between 0.01% and 100.00% (got `{pct_str}`)"
+        ));
+    }
+    Ok(bps as u16)
+}
+
+/// Splits one `recipient:percent[:note]` entry from the right so `address/private:…` recipients
+/// keep their colons.
+fn split_legacy_recipient_entry(entry: &str) -> Option<(&str, &str, &str)> {
+    let mut parts3 = entry.rsplitn(3, ':');
+    let last = parts3.next()?.trim();
+    let mid = parts3.next()?.trim();
+    if let Some(rec) = parts3.next().map(str::trim).filter(|s| !s.is_empty())
+        && parse_percent_to_bps(mid).is_ok()
+    {
+        return Some((rec, mid, last));
+    }
+    let mut parts2 = entry.rsplitn(2, ':');
+    let pct = parts2.next()?.trim();
+    let rec = parts2.next().map(str::trim).filter(|s| !s.is_empty())?;
+    parse_percent_to_bps(pct).ok()?;
+    Some((rec, pct, ""))
+}
+
+/// Parses semicolon- or newline-separated beneficiary entries of the form:
+/// `<recipient>:<percent>[:<optional personal message>]`
+///
+/// Example:
+/// `"address/private:...:50:All my love forever;address/private:...:30:Build the workshop;charity_hex:20"`
+pub fn parse_legacy_recipient_specs(raw: &str) -> Result<Vec<LegacyRecipientSpec>, String> {
+    let mut specs = Vec::new();
+    for entry in raw
+        .split([';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Recipients may contain `:` (`address/private:…`), so percent and note are split from
+        // the right and the percent token is checked before accepting a three-part split.
+        let (rec, pct_s, note) = split_legacy_recipient_entry(entry).ok_or_else(|| {
+            format!("entry `{entry}` must specify `<recipient>:<percent>[:<optional note>]`")
+        })?;
+        if note.len() > MAX_LEGACY_NOTE_TEXT_BYTES {
+            return Err(format!(
+                "personal message for `{rec}` is {} bytes (maximum is {MAX_LEGACY_NOTE_TEXT_BYTES} UTF-8 bytes)",
+                note.len()
+            ));
+        }
+        let share_bps = parse_percent_to_bps(pct_s)?;
+        specs.push(LegacyRecipientSpec {
+            recipient: rec.to_owned(),
+            share_bps,
+            personal_note: note.to_owned(),
+        });
+    }
+    if specs.is_empty() {
+        return Err("add at least one recipient".to_owned());
+    }
+    if specs.len() > MAX_LEGACY_RECIPIENTS {
+        return Err(format!(
+            "at most {MAX_LEGACY_RECIPIENTS} recipients are supported in one Legacy Split plan"
+        ));
+    }
+    let total_bps: u32 = specs.iter().map(|s| u32::from(s.share_bps)).sum();
+    if total_bps != u32::from(LEGACY_BPS_TOTAL) {
+        return Err(format!(
+            "recipient percentages must add up to exactly 100.00% (currently {}.{:02}%)",
+            total_bps / 100,
+            total_bps % 100
+        ));
+    }
+    Ok(specs)
+}
+
+/// Blinds each recipient into a [`LegacySplitPolicy`] and binds `pool_owner_commitment` from
+/// `seed`'s private STARK `pq_pool` key so shielded pool notes sweep into the exact same split.
+pub fn build_legacy_policy_from_specs(
+    seed: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    specs: &[LegacyRecipientSpec],
+    inactivity_epochs: u64,
+    grace_epochs: u64,
+    deeds_recipient_index: u8,
+    node: SocketAddr,
+) -> io::Result<LegacySplitPolicy> {
+    if specs.is_empty() || specs.len() > MAX_LEGACY_RECIPIENTS {
+        return Err(bad_input("invalid Legacy Split recipient count"));
+    }
+    let owner = xcr_sdk::account_keypair(seed).address();
+    let pool_owner_commitment = pool_spending_key(seed).legacy_pool_commitment();
+    let mut allocations = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let trimmed = spec.recipient.trim();
+        let maybe_stealth: Option<StealthMetaAddress> =
+            if let Some(meta) = StealthMetaAddress::from_uri(trimmed) {
+                Some(meta)
+            } else if trimmed.starts_with('@')
+                || trimmed.starts_with("xcrsid1_")
+                || trimmed.contains('@')
+            {
+                let (meta, _, _) = resolve_recipient_destination(wallet_path_opt, trimmed, node)?;
+                Some(meta)
+            } else {
+                None
+            };
+        if let Some(meta) = maybe_stealth {
+            let alloc = build_stealth_legacy_allocation(
+                &meta,
+                spec.share_bps,
+                &spec.personal_note,
+                &os_random_32(),
+            )
+            .ok_or_else(|| bad_input("invalid stealth allocation parameters or personal note"))?;
+            allocations.push(alloc);
+        } else {
+            if !spec.personal_note.is_empty() {
+                return Err(bad_input(format!(
+                    "recipient `{trimmed}` is a public Pocket address, not a stealth address (`address/private:...` or `@handle`): use their stealth address to attach an encrypted personal message"
+                )));
+            }
+            let addr = cli_resolve_account_address(trimmed, node)?;
+            let alloc = build_direct_legacy_allocation(addr, spec.share_bps)
+                .ok_or_else(|| bad_input("invalid direct allocation share_bps"))?;
+            allocations.push(alloc);
+        }
+    }
+    let policy = LegacySplitPolicy {
+        owner,
+        allocations,
+        inactivity_epochs,
+        grace_epochs,
+        deeds_recipient_index: deeds_recipient_index.min((specs.len() - 1) as u8),
+        pool_owner_commitment,
+    };
+    Ok(policy)
+}
+
+/// Saves or clears (`policy == None`) the owner's Heartbeat Legacy Split plan on-chain.
+pub fn set_legacy_policy_with_seed(
+    seed: &[u8; 32],
+    policy: Option<LegacySplitPolicy>,
+    fee: Amount,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let mut kp = xcr_sdk::account_keypair(seed);
+    let owner = kp.address();
+    let clear = policy.is_none();
+    let salt = os_random_16();
+    let tx_id = legacy_set_policy_digest(
+        &crate::cli_chain(),
+        &owner,
+        clear,
+        policy.as_ref(),
+        fee,
+        &salt,
+    );
+    let sig = sign_legacy_owner(&mut kp, &tx_id);
+    rpc_call(
+        node,
+        &NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
+            tx_id,
+            owner,
+            owner_pubkey: kp.public_key(),
+            clear,
+            policy,
+            fee,
+            salt,
+            sig,
+        }),
+        RPC_TIMEOUT,
+    )
+}
+
+/// The node's current epoch, which signed Legacy requests name.
+fn node_epoch(node: SocketAddr) -> io::Result<EpochId> {
+    match rpc_call(node, &NodeRpcRequest::GetStatus, RPC_TIMEOUT)? {
+        NodeRpcResponse::Status { epoch, .. } => Ok(epoch),
+        NodeRpcResponse::Error(e) => Err(io::Error::other(e)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected GetStatus response: {other:?}"),
+        )),
+    }
+}
+
+/// Fetches the metadata-only status of `seed`'s own Legacy Split plan (never recipient
+/// ciphertexts), with a query signed by the owner for the node's current epoch: a node tells
+/// nobody else whether a living account has a plan.
+pub fn fetch_legacy_owner_status_with_seed(
+    seed: &[u8; 32],
+    node: SocketAddr,
+) -> io::Result<LegacyOwnerStatusWire> {
+    let mut kp = xcr_sdk::account_keypair(seed);
+    let owner = kp.address();
+    let epoch = node_epoch(node)?;
+    let digest = legacy_status_query_digest(&crate::cli_chain(), &owner, epoch);
+    let sig = sign_legacy_owner(&mut kp, &digest);
+    match rpc_call(
+        node,
+        &NodeRpcRequest::GetOwnLegacyStatus(LegacyStatusQueryWire {
+            owner,
+            owner_pubkey: kp.public_key(),
+            epoch,
+            sig,
+        }),
+        RPC_TIMEOUT,
+    )? {
+        NodeRpcResponse::LegacyOwnerStatus(st) => Ok(st),
+        NodeRpcResponse::Error(e) => Err(io::Error::other(e)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected GetOwnLegacyStatus response: {other:?}"),
+        )),
+    }
+}
+
+/// The epoch at which `owner`'s plan finalized, or `None` while it hasn't (or there is no
+/// plan): read from the public list of finalized plans, the only thing a node tells anyone
+/// but the owner.
+pub fn fetch_finalized_legacy_epoch(owner: &Address, node: SocketAddr) -> io::Result<Option<u64>> {
+    Ok(fetch_finalized_legacies(node)?
+        .into_iter()
+        .find(|e| e.deceased_owner == *owner)
+        .map(|e| e.finalized_epoch))
+}
+
+/// Every finalized plan `node` lists, a page at a time (at most 4,096).
+fn fetch_finalized_legacies(node: SocketAddr) -> io::Result<Vec<FinalizedLegacyEntryWire>> {
+    let mut all_entries: Vec<FinalizedLegacyEntryWire> = Vec::new();
+    let mut cursor = 0u32;
+    loop {
+        match rpc_call(
+            node,
+            &NodeRpcRequest::GetFinalizedLegacies {
+                start_index: cursor,
+            },
+            RPC_TIMEOUT,
+        )? {
+            NodeRpcResponse::FinalizedLegacyPage {
+                total_finalized,
+                entries,
+                ..
+            } => {
+                if entries.is_empty() {
+                    break;
+                }
+                let page_len = entries.len();
+                cursor = cursor.saturating_add(page_len as u32);
+                all_entries.extend(entries);
+                // A page may hold fewer entries than the most a page can (the node also
+                // ends a page at a byte budget), so only the total says when to stop.
+                if cursor >= total_finalized || all_entries.len() >= 4_096 {
+                    break;
+                }
+            }
+            NodeRpcResponse::Error(e) => return Err(io::Error::other(e)),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected FinalizedLegacyPage response: {other:?}"),
+                ));
+            }
+        }
+    }
+    Ok(all_entries)
+}
+
+/// Sends a zero-fee signed `ProofOfLife` resetting `last_active_epoch` (and cancelling any
+/// pending claim).
+pub fn heartbeat_ping_with_seed(seed: &[u8; 32], node: SocketAddr) -> io::Result<NodeRpcResponse> {
+    let mut kp = xcr_sdk::account_keypair(seed);
+    let owner = kp.address();
+    let epoch = node_epoch(node)?;
+    let salt = os_random_16();
+    let tx_id = heartbeat_ping_digest(&crate::cli_chain(), &owner, epoch, &salt);
+    let sig = sign_legacy_owner(&mut kp, &tx_id);
+    rpc_call(
+        node,
+        &NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
+            tx_id,
+            owner,
+            owner_pubkey: kp.public_key(),
+            epoch,
+            salt,
+            sig,
+        }),
+        RPC_TIMEOUT,
+    )
+}
+
+/// 1-tap live owner (or WOTS+ Guardian) veto cancelling a pending Legacy claim during its grace
+/// window with zero network fee.
+pub fn cancel_legacy_claim_with_seed(
+    seed: &[u8; 32],
+    guardian_ctx: Option<&PaymentsCtx<'_>>,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let mut kp = xcr_sdk::account_keypair(seed);
+    let owner = kp.address();
+    let epoch = node_epoch(node)?;
+    let salt = os_random_16();
+    let is_guardian_wots = guardian_ctx.is_some();
+    let tx_id =
+        legacy_cancel_claim_digest(&crate::cli_chain(), &owner, is_guardian_wots, epoch, &salt);
+    let (actor_pubkey, sig) = if let Some(ctx) = guardian_ctx {
+        let (g_pk, g_sig) =
+            authorize_vault_recovery_with_pubkey(ctx, tx_id.as_bytes()).map_err(bad_input)?;
+        (g_pk, g_sig.to_bytes())
+    } else {
+        (kp.public_key(), sign_legacy_owner(&mut kp, &tx_id))
+    };
+    rpc_call(
+        node,
+        &NodeRpcRequest::CancelLegacyClaim(LegacyCancelClaimWire {
+            tx_id,
+            owner,
+            actor_pubkey,
+            is_guardian_wots,
+            epoch,
+            salt,
+            sig,
+        }),
+        RPC_TIMEOUT,
+    )
+}
+
+/// A finalized Legacy Split share addressed to this wallet, discovered *strictly after*
+/// its plan finalized at an epoch seal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredFinalizedLegacy {
+    pub deceased_owner: Address,
+    pub finalized_epoch: u64,
+    pub one_time_address: Address,
+    pub share_bps: u16,
+    pub personal_note: String,
+    pub claimed_amount: Amount,
+    pub claimed: bool,
+}
+
+/// Pages through **finalized** estates (`GetFinalizedLegacies { start_index }`),
+/// trial-decrypts stealth allocations addressed to `seed`'s `StealthKeypair`, opens any 512-byte
+/// encrypted personal message, and (when `claim_now == true`) claims any unclaimed stealth XCR
+/// directly into `seed`'s Account! A share left to `seed`'s Account address waits in a held
+/// payment while the heirs' claim window is open (`heir_escrow_claim_id`), and is claimed too.
+/// Claiming is how an heir shows they are alive: shares nobody claims within the window go to
+/// the heirs who did (`docs/LONG_TERM_SUSTAINABILITY.md` #19).
+pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
+    seed: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    claim_now: bool,
+    node: SocketAddr,
+) -> io::Result<Vec<DiscoveredFinalizedLegacy>> {
+    let account_kp = xcr_sdk::account_keypair(seed);
+    let account_addr = account_kp.address();
+    let stealth_kp = xcr_sdk::stealth_keypair(seed);
+
+    let all_entries = fetch_finalized_legacies(node)?;
+
+    let mut found = Vec::new();
+    for entry in &all_entries {
+        for (idx, alloc) in entry.allocations.iter().enumerate() {
+            if alloc.kem_ciphertext.is_empty() && alloc.destination == account_addr {
+                let mut claimed_amount = Amount::ZERO;
+                let mut claimed = false;
+                // Each wave in turn, until one that does not exist: one already claimed
+                // answers as done, with nothing more to pay.
+                for wave in 0..MAX_HEIR_ESCROW_WAVES {
+                    if !claim_now {
+                        break;
+                    }
+                    let claim_id = heir_escrow_claim_id(&entry.deceased_owner, idx, wave);
+                    let (actor, actor_pubkey, _, signature_bytes) =
+                        sign_held_payment_claim(&crate::cli_chain(), seed, &claim_id);
+                    let Ok(NodeRpcResponse::ContractReceipt {
+                        accepted: true,
+                        amount,
+                        ..
+                    }) = rpc_call(
+                        node,
+                        &NodeRpcRequest::ClaimOrReclaimHeldPayment {
+                            claim_id,
+                            actor,
+                            actor_pubkey,
+                            signature_bytes,
+                        },
+                        RPC_TIMEOUT,
+                    )
+                    else {
+                        break;
+                    };
+                    claimed_amount = claimed_amount.saturating_add(amount);
+                    claimed = true;
+                }
+                found.push(DiscoveredFinalizedLegacy {
+                    deceased_owner: entry.deceased_owner,
+                    finalized_epoch: entry.finalized_epoch,
+                    one_time_address: account_addr,
+                    share_bps: alloc.share_bps,
+                    personal_note: String::new(),
+                    claimed_amount,
+                    claimed,
+                });
+                continue;
+            }
+            if let Some((one_time_address, share_bps, stealth_tweak, personal_note)) =
+                scan_finalized_legacy_allocation(&stealth_kp, alloc)
+            {
+                let mut claimed_amount = Amount::ZERO;
+                let mut claimed = false;
+                if claim_now {
+                    let claim_sig = stealth_kp.sign_claim(
+                        &crate::cli_chain(),
+                        &one_time_address,
+                        &account_addr,
+                    );
+                    if let Ok(NodeRpcResponse::StealthClaimReceipt {
+                        accepted: true,
+                        claimed_amount: amt,
+                        ..
+                    }) = rpc_call(
+                        node,
+                        &NodeRpcRequest::ClaimStealthUtxo {
+                            one_time_address,
+                            claimant_account: account_addr,
+                            claimant_pubkey: account_kp.public_key(),
+                            spend_pub: stealth_kp.meta_address().spend_pub,
+                            stealth_tweak,
+                            claim_signature: claim_sig,
+                        },
+                        RPC_TIMEOUT,
+                    ) {
+                        claimed_amount = amt;
+                        claimed = true;
+                        if let Some(wp) = wallet_path_opt {
+                            let memo = if personal_note.is_empty() {
+                                format!("Legacy gift ({}.{:02}%)", share_bps / 100, share_bps % 100)
+                            } else {
+                                format!(
+                                    "Legacy gift ({}.{:02}%): {}",
+                                    share_bps / 100,
+                                    share_bps % 100,
+                                    personal_note
+                                )
+                            };
+                            EncryptedActivityLog::append_and_persist(
+                                &cli_sidecar_path(wp, "history"),
+                                seed,
+                                "received",
+                                amt,
+                                one_time_address.short_hex(),
+                                &memo,
+                            );
+                        }
+                    }
+                }
+                found.push(DiscoveredFinalizedLegacy {
+                    deceased_owner: entry.deceased_owner,
+                    finalized_epoch: entry.finalized_epoch,
+                    one_time_address,
+                    share_bps,
+                    personal_note,
+                    claimed_amount,
+                    claimed,
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Exports `(owner_account_address, xcrlegacy1_...)` so an estate executor or family lawyer can
+/// sweep private STARK shielded pool notes into the finalized `LegacySplitPolicy` router without
+/// ever holding spend authority (`ask`).
+pub fn export_executor_card(seed: &[u8; 32]) -> (Address, String) {
+    export_legacy_sweep_key_with_seed(seed)
+}
+
+/// Sweeps all unspent shielded pool notes covered by `legacy_key_uri` (`xcrlegacy1_...`) into
+/// `deceased_account`'s finalized `LegacySplitPolicy` percentage router.
+pub fn sweep_legacy_pool(
+    legacy_key_uri: &str,
+    deceased_account: Address,
+    node: SocketAddr,
+) -> io::Result<Vec<(Amount, NodeRpcResponse)>> {
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    cli_pool_legacy_sweep(legacy_key_uri, deceased_account, fee, node)
+}
+
+// ============================================================================
+// 3. Portable Watch-Only Pre-Signed `HeartbeatPing` Schedule (`IFR-14`)
+// ============================================================================
+
+/// Magic header (`XCRHBS01`) for portable watch-only pre-signed `ProofOfLife` schedules (`IFR-14`).
+/// Schedule files hold ONLY public [`PreSignedHeartbeat`] envelopes and zero secret key material.
+pub const PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC: [u8; 8] = *b"XCRHBS01";
+
+/// Serializes a slice of public [`PreSignedHeartbeat`] envelopes into a portable binary schedule
+/// prefixed with [`PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC`] (`XCRHBS01`, zero secret key material).
+pub fn encode_presigned_heartbeat_schedule(batch: &[PreSignedHeartbeat]) -> Vec<u8> {
+    const FIXED_RECORD_HEAD: usize = 32 + 1 + 32 + 8 + 16 + 32 + 4;
+    let total_sig_bytes: usize = batch.iter().map(|h| h.sig.len()).sum();
+    let mut out = Vec::with_capacity(8 + 4 + batch.len() * FIXED_RECORD_HEAD + total_sig_bytes);
+    out.extend_from_slice(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC);
+    out.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+    for item in batch {
+        out.extend_from_slice(item.owner.as_bytes());
+        out.push(item.owner_pubkey.scheme as u8);
+        out.extend_from_slice(item.owner_pubkey.merkle_root.as_bytes());
+        out.extend_from_slice(&item.target_epoch.0.to_le_bytes());
+        out.extend_from_slice(&item.salt);
+        out.extend_from_slice(item.tx_id.as_bytes());
+        out.extend_from_slice(&(item.sig.len() as u32).to_le_bytes());
+        out.extend_from_slice(&item.sig);
+    }
+    out
+}
+
+/// Decodes a portable watch-only [`PreSignedHeartbeat`] schedule (`XCRHBS01` binary or ASCII hex
+/// encoding of it), enforcing [`MAX_PRESIGNED_HEARTBEAT_BATCH`] and signature size bounds.
+pub fn decode_presigned_heartbeat_schedule(bytes: &[u8]) -> io::Result<Vec<PreSignedHeartbeat>> {
+    let hex_buf;
+    let raw: &[u8] = if bytes.starts_with(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC) {
+        bytes
+    } else if let Ok(s) = std::str::from_utf8(bytes)
+        && let trimmed = s.trim()
+        && trimmed.len() >= 24
+        && let Some(decoded) = hex_decode(trimmed)
+    {
+        hex_buf = decoded;
+        &hex_buf
+    } else {
+        bytes
+    };
+
+    if raw.len() < 12 || raw[..8] != PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pre-signed heartbeat schedule header (expected XCRHBS01)",
+        ));
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().expect("4-byte count")) as usize;
+    if count > MAX_PRESIGNED_HEARTBEAT_BATCH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "pre-signed heartbeat schedule count ({count}) exceeds maximum ({MAX_PRESIGNED_HEARTBEAT_BATCH})"
+            ),
+        ));
+    }
+
+    const MIN_RECORD_BYTES: usize = 32 + 1 + 32 + 8 + 16 + 32 + 4 + 1;
+    let rem_total = raw.len() - 12;
+    if count > rem_total / MIN_RECORD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated pre-signed heartbeat schedule",
+        ));
+    }
+
+    let mut pos = 12usize;
+    let mut batch = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(head) = raw.get(pos..pos.saturating_add(125)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated pre-signed heartbeat entry header",
+            ));
+        };
+        pos += 125;
+
+        let owner = Address::from_bytes(head[0..32].try_into().expect("32-byte owner"));
+        let scheme = SignatureScheme::from_u8(head[32]).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid signature scheme in pre-signed heartbeat schedule",
+            )
+        })?;
+        let merkle_root =
+            Hash32::from_bytes(head[33..65].try_into().expect("32-byte merkle_root"));
+        let owner_pubkey = PublicKey {
+            scheme,
+            merkle_root,
+        };
+        let target_epoch = EpochId(u64::from_le_bytes(
+            head[65..73].try_into().expect("8-byte epoch"),
+        ));
+        let salt: [u8; 16] = head[73..89].try_into().expect("16-byte salt");
+        let tx_id = Hash32::from_bytes(head[89..121].try_into().expect("32-byte tx_id"));
+        let sig_len = u32::from_le_bytes(head[121..125].try_into().expect("4-byte sig_len"))
+            as usize;
+        if sig_len == 0 || sig_len > MAX_VAULT_OR_LEGACY_SIG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid signature length in pre-signed heartbeat schedule",
+            ));
+        }
+        let Some(sig_slice) = raw.get(pos..pos.saturating_add(sig_len)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated signature in pre-signed heartbeat schedule",
+            ));
+        };
+        pos += sig_len;
+        batch.push(PreSignedHeartbeat {
+            owner,
+            owner_pubkey,
+            target_epoch,
+            salt,
+            tx_id,
+            sig: sig_slice.to_vec(),
+        });
+    }
+
+    if pos != raw.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes after pre-signed heartbeat schedule",
+        ));
+    }
+    Ok(batch)
+}
+
+/// Generates `count` (`1..=120`) epoch-gated [`PreSignedHeartbeat`] check-ins spaced
+/// `interval_epochs` (`>= 60`) apart starting at `first_target_epoch`, and writes the portable
+/// `XCRHBS01` schedule (owner-only permissions, **zero secret key material**) to `out_path` (`IFR-14`).
+pub fn cli_export_presigned_heartbeats(
+    wallet_path: &WalletFile,
+    first_target_epoch: EpochId,
+    interval_epochs: u64,
+    count: usize,
+    out_path: &Path,
+) -> io::Result<usize> {
+    let mut seed = load_wallet_seed(wallet_path)?;
+    let mut kp = xcr_sdk::account_keypair(&seed);
+    xcr_sdk::wipe_bytes(&mut seed);
+
+    let mut salt_seed = os_random_32();
+    let batch = build_presigned_heartbeat_batch(
+        &crate::cli_chain(),
+        &mut kp,
+        first_target_epoch,
+        interval_epochs,
+        count,
+        &salt_seed,
+    )
+    .map_err(bad_input)?;
+    xcr_sdk::wipe_bytes(&mut salt_seed);
+
+    let encoded = encode_presigned_heartbeat_schedule(&batch);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    xcr_sdk::owner_only::write_owner_only_file(out_path, &encoded)?;
+    Ok(batch.len())
+}
+
+/// Selects the latest due [`PreSignedHeartbeat`] from `batch` whose acceptance window
+/// `[target_epoch - HEARTBEAT_FUTURE_SLACK_EPOCHS ..= target_epoch + HEARTBEAT_PAST_WINDOW_EPOCHS]`
+/// contains `current_epoch`, or `None` when no entry is currently due (`IFR-14`).
+pub fn select_due_presigned_heartbeat(
+    batch: &[PreSignedHeartbeat],
+    current_epoch: EpochId,
+) -> Option<&PreSignedHeartbeat> {
+    batch
+        .iter()
+        .filter(|item| {
+            let min_ep = item
+                .target_epoch
+                .0
+                .saturating_sub(HEARTBEAT_FUTURE_SLACK_EPOCHS);
+            let max_ep = item
+                .target_epoch
+                .0
+                .saturating_add(HEARTBEAT_PAST_WINDOW_EPOCHS);
+            (min_ep..=max_ep).contains(&current_epoch.0)
+        })
+        .fold(None, |best: Option<&PreSignedHeartbeat>, item| match best {
+            Some(prev) if prev.target_epoch.0 > item.target_epoch.0 => Some(prev),
+            _ => Some(item),
+        })
+}
+
+/// Loads a watch-only `XCRHBS01` schedule from `schedule_path` (requiring **no wallet file and
+/// no secret seed**), queries `node_addr`'s live epoch, and submits the due `ProofOfLife` check-in
+/// if `current_epoch` falls inside an entry's valid acceptance window (`IFR-14`).
+pub fn cli_submit_due_presigned_heartbeat(
+    schedule_path: &Path,
+    node_addr: SocketAddr,
+) -> io::Result<Option<(EpochId, NodeRpcResponse)>> {
+    let raw = std::fs::read(schedule_path)?;
+    let batch = decode_presigned_heartbeat_schedule(&raw)?;
+    let current_epoch = node_epoch(node_addr)?;
+    let Some(due) = select_due_presigned_heartbeat(&batch, current_epoch) else {
+        return Ok(None);
+    };
+    let resp = rpc_call(
+        node_addr,
+        &NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
+            tx_id: due.tx_id,
+            owner: due.owner,
+            owner_pubkey: due.owner_pubkey,
+            epoch: due.target_epoch,
+            salt: due.salt,
+            sig: due.sig.clone(),
+        }),
+        RPC_TIMEOUT,
+    )?;
+    Ok(Some((due.target_epoch, resp)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_recipient_percentages_and_personal_messages() {
+        let specs = parse_legacy_recipient_specs(
+            "address/private:aaa:50:All my love forever; address/private:bbb:33.33:Build the workshop; 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:16.67%",
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].share_bps, 5_000);
+        assert_eq!(specs[0].personal_note, "All my love forever");
+        assert_eq!(specs[1].share_bps, 3_333);
+        assert_eq!(specs[1].personal_note, "Build the workshop");
+        assert_eq!(specs[2].share_bps, 1_667);
+        assert_eq!(specs[2].personal_note, "");
+
+        // Rejects splits that don't sum to 100.00%:
+        let err = parse_legacy_recipient_specs("address/private:aaa:60;address/private:bbb:30")
+            .unwrap_err();
+        assert!(err.contains("100.00%"), "{err}");
+    }
+
+    #[test]
+    fn presigned_heartbeat_12_month_export_round_trip_window_selection_and_zero_secret_leak() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, mpsc};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_presigned_hb_test_{}_{}",
+            std::process::id(),
+            xcr_sdk::hex_encode(&xcr_crypto::os_random_16()[..6])
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("cold_owner.wallet"));
+        let master_seed = xcr_sdk::new_master_seed();
+        crate::save_wallet_seed(&wallet, &master_seed).unwrap();
+
+        let net_seed = crate::cli_keys_seed(&master_seed);
+        let account_sk = xcr_sdk::account_secret(&net_seed);
+        let stealth_sk = xcr_crypto::domain_hash(xcr_sdk::STEALTH_KEY_TAG, &[&net_seed]).0;
+        let owner_kp = xcr_sdk::account_keypair(&net_seed);
+
+        let schedule_path = dir.join("watch_only_12m.hbs");
+        let first_epoch = EpochId(100_000);
+        let monthly_interval = 43_200u64; // 30 days of 1-minute epochs
+        let exported_count = cli_export_presigned_heartbeats(
+            &wallet,
+            first_epoch,
+            monthly_interval,
+            12,
+            &schedule_path,
+        )
+        .expect("export 12-month presigned heartbeat schedule");
+        assert_eq!(exported_count, 12);
+
+        let raw_file = std::fs::read(&schedule_path).expect("read exported schedule");
+        assert!(raw_file.starts_with(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC));
+
+        // Verify ZERO secret seed material (even any 8-byte contiguous fragment of master_seed,
+        // network_seed, account_secret, or stealth_secret) appears anywhere in the exported file!
+        let hex_file = xcr_sdk::hex_encode(&raw_file);
+        for secret in [&master_seed, &net_seed, &account_sk, &stealth_sk] {
+            for window in secret.windows(8) {
+                assert!(
+                    !raw_file.windows(8).any(|w| w == window),
+                    "exported watch-only schedule leaked binary secret window!"
+                );
+                let win_hex = xcr_sdk::hex_encode(window);
+                assert!(
+                    !hex_file.contains(&win_hex),
+                    "exported watch-only schedule leaked hex secret window!"
+                );
+            }
+        }
+
+        // Round-trips cleanly from both binary `XCRHBS01` and hex-armored `XCRHBS01`:
+        let batch = decode_presigned_heartbeat_schedule(&raw_file).expect("decode binary schedule");
+        assert_eq!(batch.len(), 12);
+        assert_eq!(encode_presigned_heartbeat_schedule(&batch), raw_file);
+        let batch_from_hex = decode_presigned_heartbeat_schedule(hex_file.as_bytes())
+            .expect("decode hex-armored schedule");
+        assert_eq!(batch_from_hex, batch);
+
+        // Rejects malformed headers, oversized counts, and trailing bytes:
+        assert!(decode_presigned_heartbeat_schedule(b"BADMAGIC0000").is_err());
+        let mut trailing = raw_file.clone();
+        trailing.push(0);
+        assert!(decode_presigned_heartbeat_schedule(&trailing).is_err());
+
+        // Every exported envelope verifies under owner's public key and covers its monthly window:
+        for (m, item) in batch.iter().enumerate() {
+            let target = first_epoch.0 + (m as u64) * monthly_interval;
+            assert_eq!(item.owner, owner_kp.address());
+            assert_eq!(item.owner_pubkey, owner_kp.public_key());
+            assert_eq!(item.target_epoch, EpochId(target));
+            assert!(xcr_sdk::verify_owner_sig(
+                &item.owner,
+                &item.owner_pubkey,
+                &item.tx_id,
+                &item.sig
+            ));
+
+            // Before `-HEARTBEAT_FUTURE_SLACK_EPOCHS` -> not due yet:
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target - HEARTBEAT_FUTURE_SLACK_EPOCHS - 1)
+                ),
+                None
+            );
+            // Inside `[target - 4 ..= target + 10,080]` -> selects month `m`:
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target - HEARTBEAT_FUTURE_SLACK_EPOCHS)
+                ),
+                Some(item)
+            );
+            assert_eq!(
+                select_due_presigned_heartbeat(&batch, EpochId(target)),
+                Some(item)
+            );
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target + HEARTBEAT_PAST_WINDOW_EPOCHS)
+                ),
+                Some(item)
+            );
+            // After `+HEARTBEAT_PAST_WINDOW_EPOCHS` (between months) -> None:
+            assert_eq!(
+                select_due_presigned_heartbeat(
+                    &batch,
+                    EpochId(target + HEARTBEAT_PAST_WINDOW_EPOCHS + 1)
+                ),
+                None
+            );
+        }
+
+        // Delete the wallet file completely to prove watch-only submission needs zero secret keys:
+        std::fs::remove_file(wallet.path()).unwrap();
+        assert!(!wallet.path().exists());
+
+        let mut node_ep = DatagramEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0x7711_0003,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let node_addr = node_ep.local_addr();
+        let mock_epoch = Arc::new(AtomicU64::new(
+            first_epoch.0 + 5 * monthly_interval + 1_500, // Month 5 + ~25 hours outage recovery
+        ));
+        let server_epoch = Arc::clone(&mock_epoch);
+        let (submitted_tx, submitted_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (src, pkt) = node_ep.recv_packet().unwrap();
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: EpochId(server_epoch.load(Ordering::SeqCst)),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 10,
+                        state_root: Hash32::from_bytes([0x66; 32]),
+                        validator_address: Address::ZERO,
+                    },
+                    NodeRpcRequest::ProofOfLife(wire) => {
+                        let _ = submitted_tx.send(wire.clone());
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: wire.tx_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::from_bytes([0x66; 32]),
+                            message: "heartbeat recorded".to_owned(),
+                        }
+                    }
+                    other => panic!("unexpected RPC request: {other:?}"),
+                };
+                node_ep
+                    .send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode())
+                    .unwrap();
+            }
+        });
+
+        // 1. At month 5 + 1,500 epochs -> submits month 5's pre-signed ProofOfLife:
+        let submitted = cli_submit_due_presigned_heartbeat(&schedule_path, node_addr)
+            .expect("watch-only submit succeeds")
+            .expect("month 5 heartbeat is due");
+        assert_eq!(submitted.0, batch[5].target_epoch);
+        assert!(matches!(
+            submitted.1,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ));
+        let wire = submitted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(wire.tx_id, batch[5].tx_id);
+        assert_eq!(wire.epoch, batch[5].target_epoch);
+        assert_eq!(wire.owner, owner_kp.address());
+
+        // 2. Between months (past +10,080 window) -> returns Ok(None) without submitting:
+        mock_epoch.store(
+            first_epoch.0 + 5 * monthly_interval + HEARTBEAT_PAST_WINDOW_EPOCHS + 50,
+            Ordering::SeqCst,
+        );
+        let none_due = cli_submit_due_presigned_heartbeat(&schedule_path, node_addr)
+            .expect("between-window check succeeds");
+        assert!(none_due.is_none());
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

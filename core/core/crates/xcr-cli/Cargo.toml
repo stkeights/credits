@@ -1,0 +1,26 @@
+[package]
+name = "xcr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Command-line Pocket & Vault wallet client for Credits (XCR) over UDP/QUIC."
+
+[dependencies]
+xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
+xcr-bulletproofs = { path = "../../../immutable/crates/proofs/xcr-bulletproofs" }
+xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
+xcr-p2p = { path = "../xcr-p2p" }
+xcr-ponc = { path = "../../../immutable/crates/consensus/xcr-ponc" }
+xcr-sdk = { path = "../xcr-sdk" }
+xcr-wallet = { path = "../xcr-wallet" }
+xcr-stark-circuits = { path = "../../../immutable/crates/proofs/xcr-stark-circuits" }
+
+[dev-dependencies]
+xcr-node = { path = "../xcr-node" }
+xcr-wal-store = { path = "../xcr-wal-store" }
+
+[lints]
+workspace = true

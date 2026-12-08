@@ -1,0 +1,23 @@
+[package]
+name = "xcr-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Wallet library for Credits (XCR): holds a wallet file and talks to a node over UDP. Shared by the apps, the gateway and xcr-cli."
+
+[dependencies]
+xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
+xcr-bulletproofs = { path = "../../../immutable/crates/proofs/xcr-bulletproofs" }
+xcr-state = { path = "../../../immutable/crates/ledger/xcr-state" }
+xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
+xcr-p2p = { path = "../xcr-p2p" }
+xcr-sdk = { path = "../xcr-sdk" }
+xcr-stark = { path = "../../../immutable/crates/proofs/xcr-stark" }
+xcr-stark-circuits = { path = "../../../immutable/crates/proofs/xcr-stark-circuits" }
+xcr-durable-fs = { path = "../xcr-durable-fs" }
+
+[lints]
+workspace = true

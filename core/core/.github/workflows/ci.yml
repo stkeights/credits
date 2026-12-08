@@ -1,0 +1,449 @@
+name: Credits (XCR) CI & Cross-Platform Verification
+
+on:
+  workflow_dispatch:
+
+# Jobs only read the repository; nothing here publishes, comments or uploads.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# A newer push to the same branch or pull request replaces the run still going for an older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 0 || 1 }}
+
+      # Commits that Claude or another AI agent makes for the maintainer name the maintainer as
+      # author and the agent as a Co-Authored-By trailer (CONTRIBUTING.md, "Commits made with an AI
+      # agent"). This fails if a pushed or proposed commit is authored by an agent's own identity.
+      - name: No commit is authored by an AI agent identity
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$BASE" ]; then
+            range="$BASE..$HEAD_SHA"
+          elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$HEAD_SHA"
+          else
+            range="--no-walk $HEAD_SHA"
+          fi
+          bad=$(git log --format='%h %an <%ae> %s' --author='noreply@anthropic\.com' $range)
+          if [ -n "$bad" ]; then
+            echo "These commits are authored by an AI agent identity. Author them as the maintainer"
+            echo "and keep the agent as a Co-Authored-By trailer (CONTRIBUTING.md):"
+            echo "$bad"
+            exit 1
+          fi
+          echo "Every commit in $range has a human author."
+
+      - name: Checkout the rules (pinned revision)
+        shell: bash
+        run: |
+          set -eu
+          rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
+          if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            git init ../xcr-immutable
+            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-immutable.git
+            git -C ../xcr-immutable fetch --depth 1 origin "$rev"
+            git -C ../xcr-immutable checkout --detach FETCH_HEAD
+            [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
+          elif [ "$rev" = "HEAD" ]; then
+            if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} must pin a 40-hex SHA in contrib/repro/xcr-immutable.rev"
+              exit 1
+            fi
+            git clone --depth 1 https://github.com/xcr-org/xcr-immutable.git ../xcr-immutable
+          else
+            echo "::error::Invalid revision '$rev' in contrib/repro/xcr-immutable.rev"
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Verify zero Clippy warnings in xcr-immutable
+        run: cargo clippy --manifest-path ../xcr-immutable/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run xcr-immutable unit and consensus test suite
+        run: cargo test --manifest-path ../xcr-immutable/Cargo.toml --workspace
+
+      - name: Verify zero Clippy warnings (#![forbid(unsafe_code)])
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The network and attack tests (crates/xcr-testnet) start networks of real nodes and
+      # take minutes, so they run in the network-tests job below, on merges to main.
+      - name: Run full unit, Byzantine fuzz, and multi-process P2P test suite
+        run: cargo test --workspace --exclude xcr-testnet
+        env:
+          # GitHub's Ubuntu runners have IPv6 loopback, so the IPv6 tests must run there, not
+          # skip (CLAIM-SAFE-07). Other hosts may lack it and skip them.
+          XCR_REQUIRE_IPV6: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+
+      # The Mainnet readiness gates (pinned Bitcoin genesis checkpoint, pinned release authority)
+      # can only pass shortly before launch. Here they are a warning on every run; release.yml
+      # runs the same tests as a hard gate and will not publish a Mainnet release while they fail.
+      - name: Mainnet readiness gates (warning until pinned)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          if ! cargo test -p xcr-node -p xcr-release --lib -- --ignored --exact \
+              btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned \
+              release_authority::tests::official_release_authority_is_pinned; then
+            echo "::warning title=Not ready for Mainnet::The Bitcoin genesis checkpoint or the release authority key is not pinned yet. A Mainnet release cannot be published until both are (docs/RELEASE_AND_OPERATIONS.md)."
+          fi
+
+      # The claims ledger (docs/CLAIMS.md) is checked by `cargo test` above. This prints the
+      # launch-readiness report and warns while claims required for launch are not active yet.
+      - name: Launch readiness (claims ledger)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          cargo run -q -p xcr-claims -- report --require-launch > launch-readiness.md || \
+            echo "::warning title=Not ready for Mainnet::Some claims required for launch are not active yet (docs/CLAIMS.md)."
+          cat launch-readiness.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run release-optimized build & smoke simulation
+        run: cargo run --release -p xcr-node --example genesis_simulation
+
+  # Testing layers 3 and 4 (docs/TESTING.md): scenarios and attack tests on a private network
+  # of real node processes (crates/xcr-testnet). Run on every merge to main; the long ones
+  # run nightly (nightly.yml).
+  network-tests:
+    name: Network and attack tests (Linux)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Checkout the rules (pinned revision)
+        shell: bash
+        run: |
+          set -eu
+          rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
+          if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            git init ../xcr-immutable
+            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-immutable.git
+            git -C ../xcr-immutable fetch --depth 1 origin "$rev"
+            git -C ../xcr-immutable checkout --detach FETCH_HEAD
+            [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
+          elif [ "$rev" = "HEAD" ]; then
+            if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} must pin a 40-hex SHA in contrib/repro/xcr-immutable.rev"
+              exit 1
+            fi
+            git clone --depth 1 https://github.com/xcr-org/xcr-immutable.git ../xcr-immutable
+          else
+            echo "::error::Invalid revision '$rev' in contrib/repro/xcr-immutable.rev"
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the node the tests start
+        run: cargo build -p xcr-testnet --bin xcr-testnet-node
+
+      - name: Network scenarios and attack tests
+        run: cargo test -p xcr-testnet
+
+  # Statistical constant-time tests (docs/TESTING.md, "Constant-time and differential tests"):
+  # dudect-style fixed-versus-random timing of the secret-handling code in xcr-crypto
+  # (crates/xcr-bench-fuzz/src/bin/ct_timing.rs). Shared runners are noisy, so a target fails
+  # only above |t| = 10 in two runs one after the other; the ML-KEM leak this found gave |t|
+  # near 70 at a third of these samples. Evidence of constant time, not a proof.
+  constant-time:
+    name: Constant-time timing tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Checkout the rules (pinned revision)
+        shell: bash
+        run: |
+          set -eu
+          rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
+          if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            git init ../xcr-immutable
+            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-immutable.git
+            git -C ../xcr-immutable fetch --depth 1 origin "$rev"
+            git -C ../xcr-immutable checkout --detach FETCH_HEAD
+            [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
+          elif [ "$rev" = "HEAD" ]; then
+            if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} must pin a 40-hex SHA in contrib/repro/xcr-immutable.rev"
+              exit 1
+            fi
+            git clone --depth 1 https://github.com/xcr-org/xcr-immutable.git ../xcr-immutable
+          else
+            echo "::error::Invalid revision '$rev' in contrib/repro/xcr-immutable.rev"
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Timing of secret-dependent operations
+        run: cargo run --release -p xcr-bench-fuzz --bin ct_timing -- --samples 50000 --threshold 10
+
+  # Differential tests (docs/TESTING.md): xcr-crypto against independent implementations
+  # (RustCrypto ml-kem, ml-dsa, sha2, sha3, blake2, chacha20poly1305, argon2; dalek) on random
+  # inputs and on the NIST ACVP key-generation vectors. tools/differential is its own Cargo
+  # workspace with its own Cargo.lock, so these crates never enter xcr-core's build.
+  differential:
+    name: Differential tests against reference crates (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Checkout the rules (pinned revision)
+        shell: bash
+        run: |
+          set -eu
+          rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
+          if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            git init ../xcr-immutable
+            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-immutable.git
+            git -C ../xcr-immutable fetch --depth 1 origin "$rev"
+            git -C ../xcr-immutable checkout --detach FETCH_HEAD
+            [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
+          elif [ "$rev" = "HEAD" ]; then
+            if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} must pin a 40-hex SHA in contrib/repro/xcr-immutable.rev"
+              exit 1
+            fi
+            git clone --depth 1 https://github.com/xcr-org/xcr-immutable.git ../xcr-immutable
+          else
+            echo "::error::Invalid revision '$rev' in contrib/repro/xcr-immutable.rev"
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/differential
+
+      - name: xcr-crypto agrees with the reference implementations
+        run: cargo run --release --locked --manifest-path tools/differential/Cargo.toml -- 300
+
+  # xcr-core takes no crates from outside the workspace. cargo-deny (rules in deny.toml) fails
+  # the build if one comes in from a registry or a git repository, and checks every crate's
+  # licence. A job of its own, so a supply-chain change shows up as this job failing.
+  supply-chain:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+          arguments: --locked
+
+  # Runs scripts/redeploy-testnet-node.sh the way a validator does, against a node archive packaged
+  # as xcr-console-linux-x86_64.tar.gz. The node it starts is a local
+  # devnet node on the loopback address (XCR_NODE_ARGS), never one that joins a public network.
+  # Also runs scripts/install.sh against a release made here (scripts/test-install-scripts.sh).
+  # Both are run as shipped (release key not pinned: checksum only, with a warning) and as a copy
+  # with a test release authority and verifier pinned (signed archive manifest required).
+  redeploy-script:
+    name: Install and redeploy scripts (Linux)
+    runs-on: ubuntu-22.04
+    env:
+      XCR_RELEASE_URL: file://${{ github.workspace }}/../release
+      XCR_RELEASES_DIR: ${{ github.workspace }}/../installed
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Checkout the rules (pinned revision)
+        shell: bash
+        run: |
+          set -eu
+          rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
+          if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            git init ../xcr-immutable
+            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-immutable.git
+            git -C ../xcr-immutable fetch --depth 1 origin "$rev"
+            git -C ../xcr-immutable checkout --detach FETCH_HEAD
+            [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
+          elif [ "$rev" = "HEAD" ]; then
+            if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} must pin a 40-hex SHA in contrib/repro/xcr-immutable.rev"
+              exit 1
+            fi
+            git clone --depth 1 https://github.com/xcr-org/xcr-immutable.git ../xcr-immutable
+          else
+            echo "::error::Invalid revision '$rev' in contrib/repro/xcr-immutable.rev"
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build CLI, verifier, and test node archive like a release
+        run: |
+          cargo build -p xcr-testnet -p xcr-cli -p xcr-release
+          mkdir -p ../release ../stage-node
+          install -m 0755 target/debug/xcr-testnet-node ../stage-node/xcr-console
+          install -m 0644 LICENSE ../stage-node/LICENSE
+          tar -C ../stage-node -czf ../release/xcr-console-linux-x86_64.tar.gz LICENSE xcr-console
+          (cd ../release && sha256sum xcr-console-linux-x86_64.tar.gz > xcr-console-linux-x86_64.tar.gz.sha256)
+          rm -rf ../stage-node
+
+      - name: install.sh installs a signed release and refuses a forged one
+        run: sh scripts/test-install-scripts.sh target/debug
+
+      - name: With no node running, it installs one and starts it with the given arguments
+        run: |
+          node_dir="$(cd .. && pwd)/node"
+          mkdir -p "$node_dir"
+          XCR_NODE_ARGS="peer --bind 127.0.0.1:9501 --data-dir $node_dir/data --threads 1 --no-gpu" \
+            sh scripts/redeploy-testnet-node.sh | tee out.txt
+          grep -q "checksum verified" out.txt
+          grep -q "Node is running" out.txt
+          pid="$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+          [ -n "$pid" ]
+          [ "$(readlink "/proc/$pid/exe")" = "$(realpath ../installed/*/xcr-console)" ]
+          tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q -- "--bind 127.0.0.1:9501 --data-dir $node_dir/data"
+          for i in $(seq 60); do
+            if [ -f "$node_dir/data/node_identity.bin" ]; then exit 0; fi
+            sleep 1
+          done
+          cat ~/xcr-console.log
+          exit 1
+
+      - name: The same build again leaves the node alone
+        run: |
+          before="$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+          sh scripts/redeploy-testnet-node.sh | tee out.txt
+          grep -q "already runs" out.txt
+          [ "$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')" = "$before" ]
+
+      - name: A download that fails its checksum is refused and changes nothing
+        run: |
+          cp -r ../release ../bad-release
+          echo garbage >> ../bad-release/xcr-console-linux-x86_64.tar.gz
+          before="$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+          if XCR_RELEASE_URL="file://$PWD/../bad-release" XCR_FORCE=1 sh scripts/redeploy-testnet-node.sh 2> err.txt; then
+            echo "the script accepted a corrupt download"; exit 1
+          fi
+          grep -q "SHA-256" err.txt
+          [ "$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')" = "$before" ]
+
+      - name: Before the key is pinned, a Mainnet channel or tag is refused and nothing changes
+        run: |
+          before="$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+          for setting in XCR_CHANNEL=mainnet XCR_RELEASE=v1.0.0; do
+            if env "$setting" XCR_FORCE=1 sh scripts/redeploy-testnet-node.sh 2> err.txt; then
+              echo "the unpinned script updated a node from $setting without a signature"; exit 1
+            fi
+            grep -q "a Mainnet node is installed or updated only when the authentication" err.txt
+            [ "$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')" = "$before" ]
+          done
+
+      - name: XCR_FORCE=1 backs up the data and restarts the node itself, not the runner's service
+        run: |
+          before="$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+          XCR_FORCE=1 sh scripts/redeploy-testnet-node.sh | tee out.txt
+          grep -q "Stopping pid $before" out.txt
+          if grep -q "Restarting .*\.service" out.txt; then echo "it restarted a systemd service"; exit 1; fi
+          grep -q "Node is running again" out.txt
+          ls ~/xcr-backups/data-*.tar.gz
+          # The backup holds the node identity and node wallet: owner-only.
+          [ "$(stat -c %a ~/xcr-backups)" = 700 ]
+          for b in ~/xcr-backups/data-*.tar.gz; do [ "$(stat -c %a "$b")" = 600 ]; done
+          after="$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+          [ -n "$after" ] && [ "$after" != "$before" ]
+
+      - name: With the release authority pinned, a signed release installs and a changed one is refused
+        run: |
+          bin="$PWD/target/debug"
+          "$bin/xcr-cli" release-keygen --wallet ../release.wallet </dev/null > ../release-keys.txt
+          classical="$(sed -n 's/^Authentication key : //p' ../release-keys.txt)"
+          authority="$(sed -n 's/^Key custodian authentication key : //p' ../release-keys.txt)"
+          "$bin/xcr-cli" release-archives-sign --wallet ../release.wallet --tag v0.0.1-testnet \
+            --channel testnet --archive node-linux-x86_64 ../release/xcr-console-linux-x86_64.tar.gz \
+            --out ../release/credits-archives.manifest
+          sed -e "s/^RELEASE_CLASSICAL_KEY=.*/RELEASE_CLASSICAL_KEY=\"$classical\"/" \
+              -e "s/^RELEASE_AUTHORITY_KEY=.*/RELEASE_AUTHORITY_KEY=\"$authority\"/" \
+              -e 's/^VERIFIER_TAG=.*/VERIFIER_TAG="test"/' \
+              -e "s/^VERIFIER_SHA256_X86_64=.*/VERIFIER_SHA256_X86_64=\"$(sha256sum "$bin/xcr-release-verify" | cut -d' ' -f1)\"/" \
+              scripts/redeploy-testnet-node.sh > ../redeploy-pinned.sh
+          grep -q "^RELEASE_AUTHORITY_KEY=\"$authority\"" ../redeploy-pinned.sh
+          export XCR_VERIFIER_URL="file://$bin/xcr-release-verify"
+
+          # A changed archive with a matching .sha256 next to it is refused, and nothing changes.
+          cp -r ../release ../tampered-release
+          echo garbage >> ../tampered-release/xcr-console-linux-x86_64.tar.gz
+          (cd ../tampered-release && sha256sum xcr-console-linux-x86_64.tar.gz > xcr-console-linux-x86_64.tar.gz.sha256)
+          before="$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+          if XCR_RELEASE_URL="file://$PWD/../tampered-release" XCR_FORCE=1 sh ../redeploy-pinned.sh 2> err.txt; then
+            echo "the pinned script accepted a changed archive"; exit 1
+          fi
+          grep -q "doesn't match the signed manifest" err.txt
+          [ "$(ss -Hulpn 'sport = :9501' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')" = "$before" ]
+
+          # The signed one installs.
+          XCR_FORCE=1 sh ../redeploy-pinned.sh | tee out.txt
+          grep -q "signature verified" out.txt
+          grep -q "Node is running again" out.txt
+
+      - name: XCR_RESET=1 sets the chain aside and keeps the node's identity and node wallet
+        run: |
+          cd ../node
+          identity="$(sha256sum data/node_identity.bin | cut -d' ' -f1)"
+          cd "$GITHUB_WORKSPACE"
+          XCR_RESET=1 sh scripts/redeploy-testnet-node.sh | tee out.txt
+          grep -q "starts the new run from epoch 0" out.txt
+          grep -q "Node is running again" out.txt
+          cd ../node
+          ls -d data-earlier-run-*/credit.wal
+          [ "$(sha256sum data/node_identity.bin | cut -d' ' -f1)" = "$identity" ]
+          [ -f data/node.wallet ]
+          for i in $(seq 30); do [ -f data/network.txt ] && break; sleep 1; done
+          grep -q "xcr-devnet-local run 1" data/network.txt

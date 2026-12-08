@@ -1,0 +1,17 @@
+[package]
+name = "xcr-csprng"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Zero-dependency operating-system CSPRNG, volatile memory wipe, and dual-stack UDP socket bridge"
+
+# Isolates the operating-system FFI calls (`BCryptGenRandom`, volatile memory wipes, and
+# `IPV6_V6ONLY` socket setup) inside this zero-dependency platform crate so every protocol,
+# wallet and node crate stays `#![forbid(unsafe_code)]`. Within this crate, `unsafe` is denied
+# by default and allowed only on the minimal OS-boundary items.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]

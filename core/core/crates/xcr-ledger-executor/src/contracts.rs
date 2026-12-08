@@ -1,0 +1,249 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Layer-1 **Zero-Custody Programmable Settlement Contracts** (`HTLC`, `PayChan`, `Check`, `SwapOffer`).
+//!
+//! Every node runs these handlers on the same operations, in the same order and at the same
+//! time: the order and the time come from the epoch's seal (`contract_ops`,
+//! `docs/CONSENSUS_PONC.md` §4.2.1). A handler must therefore decide everything from the
+//! request, the ledger and the `now_unix` it is given, and never from the node's own clock.
+//! Handlers do not change `AccountState::nonce`, so payment nonces never wait on a contract.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
+use xcr_primitives::ChainDomain;
+
+use xcr_consensus::ProtocolRules;
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+#[cfg(test)]
+use xcr_contracts::cheques::DigitalCheque;
+#[cfg(test)]
+use xcr_contracts::paychan::{PayChanVoucher, SubBitPayChanVoucher};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+#[cfg(test)]
+use xcr_primitives::{AccountState, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
+use xcr_wal_store::PersistentLedger;
+#[cfg(test)]
+use xcr_wal_store::WalRecord;
+
+/// Values each request handler may need, computed once per request.
+#[derive(Clone, Copy)]
+struct HandlerCtx {
+    now_unix: u64,
+}
+
+/// [`execute_contract_rpc_with_rules`] under the local devnet's genesis rules, for tests.
+#[cfg(test)]
+pub fn execute_contract_rpc(
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
+    unsettled_fee_bits: &mut i64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    execute_contract_rpc_with_rules(
+        &crate::test_chain(),
+        req,
+        ledger,
+        swap_offers,
+        unsettled_fee_bits,
+        &crate::test_genesis_rules(),
+    )
+}
+
+/// Applies a contract RPC under `rules` (the rules in force at the node's current epoch).
+/// Returns `(response, newly_mutated)`.
+pub fn execute_contract_rpc_with_rules(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
+    unsettled_fee_bits: &mut i64,
+    rules: &ProtocolRules,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    execute_contract_rpc_at(
+        chain,
+        req,
+        ledger,
+        swap_offers,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )
+}
+
+/// Applies a contract RPC at `now_unix`: the time of the seal that lists the operation, so
+/// every node judges expiries and deadlines at the same moment.
+pub fn execute_contract_rpc_at(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
+    unsettled_fee_bits: &mut i64,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+        execute_contract_rpc_unchecked(
+            chain,
+            req,
+            ledger,
+            swap_offers,
+            unsettled_fee_bits,
+            rules,
+            now_unix,
+        )
+    })
+}
+
+fn execute_contract_rpc_unchecked(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
+    unsettled_fee_bits: &mut i64,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let ctx = HandlerCtx { now_unix };
+    if let Some(outcome) = xcr_state_transition::execute(
+        chain,
+        req,
+        ledger,
+        &xcr_state_transition::Ctx::new(rules, now_unix),
+    ) {
+        return write_outcome(ledger, unsettled_fee_bits, outcome);
+    }
+    match req {
+        req @ NodeRpcRequest::PostSwapOffer { .. } => handle_post_swap_offer(
+            chain,
+            req,
+            ledger,
+            swap_offers,
+            unsettled_fee_bits,
+            rules,
+            &ctx,
+        ),
+
+        NodeRpcRequest::GetSwapOffers => {
+            let offers: Vec<Vec<u8>> = swap_offers
+                .values()
+                .filter(|(expiry_unix, _)| *expiry_unix > now_unix)
+                .take(20)
+                .map(|(_, raw)| raw.clone())
+                .collect();
+            Ok((NodeRpcResponse::SwapOfferList { offers }, false))
+        }
+
+        _ => crate::exchange::execute_exchange_rpc_at(
+            chain,
+            req,
+            ledger,
+            unsettled_fee_bits,
+            rules,
+            now_unix,
+        ),
+    }
+}
+
+mod cheques;
+mod swaps;
+
+use swaps::*;
+pub use xcr_state_transition::session_keys::limited_key_states;
+
+/// Pays out of every milestone pledge what has fallen due by `time_unix`, a seal's time, after
+/// the operations that seal lists (`xcr_state_transition::milestone_pledges::settle` decides), and returns
+/// how many pledges changed.
+pub fn settle_milestone_pledges(
+    ledger: &mut PersistentLedger,
+    time_unix: u64,
+) -> io::Result<usize> {
+    let records = xcr_state_transition::milestone_pledges::settle(ledger, time_unix);
+    let changed = records.len();
+    for record in records {
+        ledger.append_nosync(record)?;
+    }
+    if changed > 0 {
+        ledger.flush_wal()?;
+    }
+    Ok(changed)
+}
+
+/// Carries out what a sealed operation decided: writes its records to the log (which applies
+/// them), holds its unburned fees until the seal, and replies with the state root after the
+/// write. Returns `(response, newly_mutated)`.
+pub(crate) fn write_outcome(
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i64,
+    outcome: xcr_state_transition::Outcome,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    match outcome {
+        xcr_state_transition::Outcome::Answer(response) => Ok((response, false)),
+        xcr_state_transition::Outcome::Write(change) => {
+            for split in &change.fees {
+                crate::add_unsettled_fee(unsettled_fee_bits, split);
+            }
+            for record in change.records {
+                ledger.append_nosync(record)?;
+            }
+            ledger.flush_wal()?;
+            Ok((change.reply.into_response(ledger.state_merkle_root()), true))
+        }
+    }
+}
+
+fn reject(ledger: &PersistentLedger, id: Hash32, msg: &str) -> NodeRpcResponse {
+    NodeRpcResponse::ContractReceipt {
+        accepted: false,
+        contract_id: id,
+        amount: Amount::ZERO,
+        new_state_root: ledger.state_merkle_root(),
+        message: format!("rejected: {msg}"),
+    }
+}
+
+#[cfg(test)]
+mod metered_cheques_tests;
+#[cfg(test)]
+mod milestone_pledges_tests;
+#[cfg(test)]
+mod paychan_subbit_tests;
+#[cfg(test)]
+mod tests;

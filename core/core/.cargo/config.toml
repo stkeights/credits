@@ -1,0 +1,8 @@
+include = [
+    { path = "local-patch.toml", optional = true },
+]
+
+[env]
+# Protocol crates embed BUILD_NUMBER and the git commit from the repository root
+# (the parent of this core/ tree).
+XCR_CORE_ROOT = { value = "..", relative = true }

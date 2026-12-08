@@ -1,0 +1,4 @@
+[env]
+# xcr-primitives/build.rs embeds BUILD_NUMBER and the git commit from this
+# directory, including when the node crates are built from core/.
+XCR_CORE_ROOT = { value = ".", relative = true }

@@ -18,7 +18,9 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+# Keep this aligned with core/ and immutable/. Cargo applies this table to path
+# dependencies when the build is started from this directory.
+version = "0.5.7"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/xcr-org/xcr-console"
@@ -34,16 +36,18 @@ xcr-console-node = { path = "crates/xcr-console-node" }
 xcr-console-wallet = { path = "crates/xcr-console-wallet" }
 xcr-console-ui = { path = "crates/xcr-console-ui" }
 
-xcr-types = { package = "xcr-primitives", git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
-xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
-xcr-gpu-sys = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
+# Protocol and node crates live in this repository. core/ and immutable/ keep
+# their own Cargo workspaces; these paths are how the console links them.
+xcr-types = { package = "xcr-primitives", path = "immutable/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "immutable/crates/crypto/xcr-crypto" }
+xcr-consensus = { path = "immutable/crates/consensus/xcr-consensus" }
+xcr-p2p = { path = "core/crates/xcr-p2p" }
+xcr-secrets = { path = "core/crates/xcr-secrets" }
+xcr-sdk = { path = "core/crates/xcr-sdk" }
+xcr-wal-store = { path = "core/crates/xcr-wal-store" }
+xcr-gpu-sys = { path = "core/crates/xcr-gpu-sys" }
+xcr-wallet = { path = "core/crates/xcr-wallet" }
+xcr-node = { path = "core/crates/xcr-node" }
 
 # Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds
 # so cryptographic stack frames stay compact and unit tests finish in seconds.
@@ -57,6 +61,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.xcr-stark]
+opt-level = 2
+
+[profile.dev.package.xcr-stark-circuits]
 opt-level = 2
 
 [profile.release]

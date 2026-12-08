@@ -37,7 +37,9 @@ Data lives under `CREDITS_HOME` when set (with optional `CREDITS_NODE_DIR` overr
 
 ## Workspace layout
 
-Every crate lives under `crates/` and is named `xcr-console-*`, layered bottom-up (each crate only depends on the ones above it):
+This repository is the console and everything it links. `core/` is the node, wallet, and network crates (formerly `xcr-core`). `immutable/` is the protocol crates (formerly `xcr-immutable`). Both keep their own Cargo workspaces and are wired in with path dependencies, so a clone of this repo builds without fetching those git pins.
+
+Every console crate lives under `crates/` and is named `xcr-console-*`, layered bottom-up (each crate only depends on the ones above it):
 
 | Crate | Responsibility | `unsafe` |
 | --- | --- | --- |

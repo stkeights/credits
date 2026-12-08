@@ -70,14 +70,20 @@ pub fn create_wallet(layout: &Layout, pin: &str, replace: bool) -> Result<NewWal
     {
         xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
     }
-    if wallet_present(&path) {
+    let watch_path = crate::watch_only::watch_sidecar_path(&path);
+    if wallet_present(&path) || wallet_present(&watch_path) {
         if !replace {
             return Err(
                 "A wallet already exists. It was left as it is. Restore is not required."
                     .to_owned(),
             );
         }
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+        if wallet_present(&path) {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        if wallet_present(&watch_path) {
+            fs::remove_file(&watch_path).map_err(|e| e.to_string())?;
+        }
     }
     let mut seed = xcr_sdk::new_master_seed();
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
@@ -133,13 +139,19 @@ pub fn create_profile_wallet(
         xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
     }
 
-    if wallet_present(&path) {
+    let watch_path = crate::watch_only::watch_sidecar_path(&path);
+    if wallet_present(&path) || wallet_present(&watch_path) {
         if !replace {
             return Err(format!(
                 "A wallet already exists for profile '{slug}'. It was left as it is."
             ));
         }
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+        if wallet_present(&path) {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        if wallet_present(&watch_path) {
+            fs::remove_file(&watch_path).map_err(|e| e.to_string())?;
+        }
         let _ = fs::remove_file(pending_handle_path(&path));
         let _ = fs::remove_file(claimed_handle_path(&path));
     }
@@ -198,11 +210,17 @@ pub fn restore_wallet(
     {
         xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
     }
-    if wallet_present(&path) {
+    let watch_path = crate::watch_only::watch_sidecar_path(&path);
+    if wallet_present(&path) || wallet_present(&watch_path) {
         if !replace {
             return Err("A wallet already exists. It was left as it is.".to_owned());
         }
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+        if wallet_present(&path) {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        if wallet_present(&watch_path) {
+            fs::remove_file(&watch_path).map_err(|e| e.to_string())?;
+        }
     }
     let wallet =
         xcr_wallet::WalletFile::with_passphrase(&path, ZeroizingPassphrase::new(pin.to_owned()));
@@ -218,6 +236,31 @@ pub fn restore_wallet(
 /// any owned/pending `@handle.xcr`. Best-effort publishes the stealth short code to the local node
 /// directory when the node is running; works 100% offline otherwise.
 pub fn receive_address(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<ReceiveInfo, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        let desc = crate::watch_only::load_active_watch_descriptor(layout)?;
+        let address = xcr_crypto::format_payable_address(&desc.account_address);
+        let meta = desc.stealth_view_key.meta_address();
+        let short_code = Some(meta.short_code());
+        let stealth = Some(meta.to_uri());
+        if let Ok(addr) = xcr_console_node::local_rpc(layout) {
+            let _ = rpc_call_bounded_patience(
+                addr,
+                &NodeRpcRequest::PublishStealthAddress {
+                    meta_bytes: meta.to_bytes(),
+                },
+                Duration::from_millis(1_200),
+            );
+        }
+        let handle =
+            read_wallet_handle_display(&active_wallet_path(layout)).or_else(|| desc.display_handle());
+        return Ok(ReceiveInfo {
+            address,
+            stealth,
+            short_code,
+            handle,
+        });
+    }
+
     let wallet = open_wallet_for_layout(layout, pin)?;
     let master = ZeroizingSeed::new(
         xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?,
@@ -260,6 +303,13 @@ pub fn account_identity(
     layout: &Layout,
     pin: &ZeroizingPassphrase,
 ) -> Result<(String, Address), String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        let desc = crate::watch_only::load_active_watch_descriptor(layout)?;
+        return Ok((
+            xcr_crypto::format_payable_address(&desc.account_address),
+            desc.account_address,
+        ));
+    }
     let wallet = open_wallet_for_layout(layout, pin)?;
     let master = ZeroizingSeed::new(
         xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?,
@@ -277,6 +327,9 @@ pub fn account_identity(
 /// once the wallet holds sufficient balance (`>= 0.10 XCR` + base fee).
 pub fn balance_line(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<String, String> {
     let addr = require_node_for_wallet(layout)?;
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return crate::watch_only::watch_only_balance_line(layout, addr);
+    }
     let wallet = open_wallet_for_layout(layout, pin)?;
     let master = ZeroizingSeed::new(
         xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?,
@@ -340,6 +393,12 @@ pub fn send_payment(
     amount: &str,
     memo: &str,
 ) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
     if to.chars().any(char::is_control)
         || amount.chars().any(char::is_control)
         || memo.chars().any(char::is_control)
@@ -476,15 +535,19 @@ pub fn pay_this_wallet_with_override(
     pin: &ZeroizingPassphrase,
     force_owner: bool,
 ) -> Result<String, String> {
-    let wallet = open_wallet_for_layout(layout, pin)?;
-    let master = ZeroizingSeed::new(
-        xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?,
-    );
-    let keys = ZeroizingSeed::new(xcr_sdk::network_seed(
-        master.as_bytes(),
-        layout.network_profile(),
-    ));
-    let pk = xcr_sdk::account_keypair(keys.as_bytes()).public_key();
+    let pk = if crate::watch_only::is_active_profile_watch_only(layout) {
+        crate::watch_only::load_active_watch_descriptor(layout)?.account_pubkey
+    } else {
+        let wallet = open_wallet_for_layout(layout, pin)?;
+        let master = ZeroizingSeed::new(
+            xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?,
+        );
+        let keys = ZeroizingSeed::new(xcr_sdk::network_seed(
+            master.as_bytes(),
+            layout.network_profile(),
+        ));
+        xcr_sdk::account_keypair(keys.as_bytes()).public_key()
+    };
     let profile = active_profile_name(layout);
 
     if !force_owner {

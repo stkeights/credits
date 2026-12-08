@@ -1,0 +1,943 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Multi-process adversarial launch and recovery chaos soak (`IFR-16`).
+//!
+//! Drives a real UDP [`Testnet`] of 5 to 12 OS node processes through:
+//! 1. Genesis Epoch-0 unlock (`founders = 3`) and latecomer catch-up (`3..nodes`), opening two
+//!    user `Account`s (`alice`, `bob`) across distinct nodes funded purely from earned PoNC miner
+//!    rewards (zero synthetic supply injection).
+//! 2. `25%` UDP packet loss (`250,000 ppm`) with latency/jitter, asymmetric network partitioning,
+//!    live 1-RTT Bulletproof payments on the majority partition, epoch sealing under packet loss,
+//!    and partition healing without quorum deadlock.
+//! 3. Hard `SIGKILL` (`Testnet::kill`) mid-epoch write-ahead log (`XCRWAL01`) crashes on two
+//!    nodes, live payments and epoch advancement through surviving nodes, and on-disk WAL replay
+//!    recovery (`Testnet::restart`) back to the exact cluster `state_root`.
+//! 4. Staged self-update canary preflight (`--self-check`) and `--shadow-replay` write-ahead log
+//!    gate rehearsal, proving both that a healthy WAL passes shadow replay and that truncated or
+//!    corrupted WAL copies are deterministically rejected with a non-zero exit code.
+//! 5. Bit-exact quorum convergence (`wait_for_agreement`) and `GetSupplyAndContractsSummary`
+//!    conservation audit across every node (`accounts_total + stealth_utxos_total +
+//!    locked_contracts_total == circulating_supply`).
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use xcr_contracts::free_transfers::{FREE_TRANSFERS_PER_DAY, sign_free_transfer};
+use xcr_p2p::{CONTRACT_SEAL_PATIENCE, NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::WalletFile;
+use xcr_wallet::wallet_file::{cli_keys_seed, load_wallet_seed, save_wallet_seed};
+
+use crate::{Config, LinkConditions, NETWORK, Testnet, node_binary, recipient, wait_for};
+
+const WAL_MAGIC: &[u8; 8] = b"XCRWAL01";
+const WAL_FRAME_HEADER_BYTES: usize = 13;
+const WAL_FRAME_CHECKSUM_BYTES: usize = 16;
+
+static SOAK_RUNS: AtomicU32 = AtomicU32::new(0);
+
+/// Parameters for [`run_chaos_launch_soak`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChaosSoakConfig {
+    /// Total node processes in the test network (`5..=12`, default `5`).
+    pub nodes: usize,
+    /// Target epoch duration in milliseconds (default `1_500`).
+    pub epoch_ms: u64,
+    /// Simulated UDP packet drop rate in parts per million (default `250_000` = `25%` drop).
+    pub packet_loss_ppm: u32,
+    /// Simulated one-way link latency in milliseconds (default `15`).
+    pub latency_ms: u64,
+    /// Simulated per-packet jitter window in milliseconds (default `15`).
+    pub jitter_ms: u64,
+    /// Adversarial chaos rounds to execute against the cluster (default `1`; e.g. `120` for
+    /// multi-hour soak rehearsals).
+    pub rounds: usize,
+}
+
+impl Default for ChaosSoakConfig {
+    fn default() -> Self {
+        Self {
+            nodes: 5,
+            epoch_ms: 1_500,
+            packet_loss_ppm: 250_000,
+            latency_ms: 15,
+            jitter_ms: 15,
+            rounds: 1,
+        }
+    }
+}
+
+/// Verified outcome of [`run_chaos_launch_soak`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChaosSoakReport {
+    /// Settled epoch agreed across all nodes at completion.
+    pub final_epoch: u64,
+    /// Total finalized 1-RTT payments agreed across all nodes.
+    pub finalized_tx_count: u64,
+    /// Final authenticated ledger `state_root` shared by every node.
+    pub final_state_root: Hash32,
+    /// Final circulating `XCR` supply agreed across all nodes.
+    pub circulating_supply: Amount,
+    /// Cumulative permanently burned `XCR` fees agreed across all nodes.
+    pub total_burned: Amount,
+    /// Total UDP datagrams dropped by the impairment relay (random loss + partition cuts).
+    pub dropped_packets: u64,
+    /// Number of hard `SIGKILL` mid-epoch WAL crash-and-restart recoveries verified.
+    pub wal_crash_restarts: usize,
+    /// `true` once `--self-check`, healthy `--shadow-replay`, and corrupted-WAL rejection pass.
+    pub canary_shadow_replay_verified: bool,
+    /// `true` once every node reports `delta_conserved` and exact bit-for-bit supply equality.
+    pub supply_delta_conserved: bool,
+}
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        let path = env::temp_dir().join(format!(
+            "xcr-chaos-soak-{}-{}-{tag}",
+            std::process::id(),
+            SOAK_RUNS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create chaos soak scratch directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!(
+                "Chaos soak scratch files kept for inspection in {}",
+                self.path.display()
+            );
+        } else {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn xcr(credits: u64) -> Amount {
+    Amount::from_credits(credits).expect("valid whole-XCR test amount")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn phase_timeout_for(epoch_ms: u64) -> Duration {
+    Duration::from_millis(epoch_ms.saturating_mul(60).max(90_000))
+}
+
+/// Opens a zero-grant user `Account` on `via` backed by a local `WalletFile` in `scratch`, so
+/// every coin in the cluster originates strictly from PoNC epoch settlements.
+fn open_zero_grant_user_wallet(
+    net: &Testnet,
+    scratch: &ScratchDir,
+    name: &str,
+    master_seed: [u8; 32],
+    via: usize,
+) -> (WalletFile, Address) {
+    let wallet = WalletFile::new(scratch.path().join(format!("{name}.wallet")));
+    save_wallet_seed(&wallet, &master_seed).expect("write user wallet seed file");
+    let net_seed = cli_keys_seed(&master_seed);
+    let account = net.open_account(net_seed, Amount::ZERO, via);
+    (wallet, account.address)
+}
+
+/// Transfers `amount` from `miner_node`'s earned PoNC reward `Account` (`node.wallet`) to
+/// `recipient` with zero fee via `FreeDailyTransfer`, leaving at least `1 XCR` in the miner's
+/// `Account`.
+fn fund_user_from_miner_rewards(
+    net: &Testnet,
+    miner_node: usize,
+    recipient: Address,
+    amount: Amount,
+    via: usize,
+) {
+    let miner_seed =
+        load_wallet_seed(&net.node_wallet(miner_node)).expect("read miner node.wallet seed");
+    let utc_day = now_unix() / 86_400;
+    for slot in 0..FREE_TRANSFERS_PER_DAY {
+        let (sender, sender_pubkey, tx_id, signature_bytes) = sign_free_transfer(
+            &NETWORK.chain_domain(),
+            &miner_seed,
+            &recipient,
+            utc_day,
+            slot,
+            amount,
+        )
+        .expect("sign fee-free daily transfer from miner Account");
+        let resp = rpc_call(
+            net.addr(via),
+            &NodeRpcRequest::FreeDailyTransfer {
+                tx_id,
+                sender,
+                sender_pubkey,
+                recipient,
+                utc_day,
+                slot_index: slot,
+                amount,
+                signature_bytes,
+            },
+            CONTRACT_SEAL_PATIENCE,
+        )
+        .expect("node answers fee-free daily transfer");
+        if matches!(
+            resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ) {
+            return;
+        }
+    }
+    panic!(
+        "miner node {miner_node} could not fund {recipient} with {amount:?} via node {via} across free daily slots"
+    );
+}
+
+/// Picks two distinct miners whose earned PoNC reward balances exceed `min_balance`.
+fn wait_for_two_funded_miners(
+    net: &Testnet,
+    nodes: &[usize],
+    min_balance: Amount,
+    timeout: Duration,
+) -> (usize, usize) {
+    wait_for(
+        "two distinct miners earn enough PoNC rewards to fund user Accounts",
+        timeout,
+        || {
+            let funded: Vec<usize> = nodes
+                .iter()
+                .copied()
+                .filter(|&m| net.node_balance(m, m).is_some_and(|b| b >= min_balance))
+                .collect();
+            (funded.len() >= 2).then(|| (funded[0], funded[1]))
+        },
+    )
+}
+
+/// Submits a 1-RTT Bulletproof payment (`Testnet::pay`) with idempotent balance verification so
+/// heavy UDP packet loss (`25%` drop) cannot double-spend or flake if a quorum certificate lands
+/// just as an individual client wait expires.
+#[allow(clippy::too_many_arguments)]
+fn submit_1rtt_payment(
+    net: &Testnet,
+    wallet: &WalletFile,
+    sender_addr: &Address,
+    expected_before: Amount,
+    recipient_tag: &str,
+    amount: Amount,
+    fee: Amount,
+    via_candidates: &[usize],
+) -> Amount {
+    assert!(
+        !via_candidates.is_empty(),
+        "need at least one candidate node"
+    );
+    let debit = amount
+        .checked_add(fee)
+        .expect("payment amount + fee fits in Amount");
+    let expected_after = expected_before
+        .checked_sub(debit)
+        .expect("sender Account holds enough balance for chaos payment");
+    let target = recipient(recipient_tag);
+    let mut last_issue = String::new();
+
+    for attempt in 0..8usize {
+        if via_candidates
+            .iter()
+            .any(|&n| net.balance(sender_addr, n) == Some(expected_after))
+        {
+            return expected_after;
+        }
+        let via = via_candidates[attempt % via_candidates.len()];
+        match net.pay(wallet, &target, amount, fee, via) {
+            Ok(NodeRpcResponse::FastPayReceipt { accepted: true, .. }) => {
+                return expected_after;
+            }
+            Ok(other) => {
+                last_issue = format!("attempt {attempt} via node {via} returned {other:?}");
+            }
+            Err(err) => {
+                last_issue = format!("attempt {attempt} via node {via} errored: {err}");
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    if via_candidates
+        .iter()
+        .any(|&n| net.balance(sender_addr, n) == Some(expected_after))
+    {
+        return expected_after;
+    }
+    panic!("1-RTT payment to {recipient_tag} did not finalize: {last_issue}");
+}
+
+fn assert_wal_header_on_disk(wal_path: &Path) {
+    let raw = fs::read(wal_path)
+        .unwrap_or_else(|e| panic!("failed reading WAL {}: {e}", wal_path.display()));
+    assert!(
+        raw.len() >= WAL_MAGIC.len() && &raw[..WAL_MAGIC.len()] == WAL_MAGIC,
+        "WAL {} does not carry XCRWAL01 magic (len={})",
+        wal_path.display(),
+        raw.len()
+    );
+}
+
+/// Reads `node`'s live `credit.wal`, waiting one seal if an epoch-50 checkpoint compaction just
+/// replaced the file without an `OpenSeal` frame yet.
+fn snapshot_node_wal_for_shadow(net: &Testnet, node: usize, timeout: Duration) -> Vec<u8> {
+    let wal_path = net.data_dir(node).join("credit.wal");
+    for _ in 0..2 {
+        let raw = wait_for("read non-empty XCRWAL01 file", timeout, || {
+            let bytes = fs::read(&wal_path).ok()?;
+            (bytes.len() > WAL_MAGIC.len() + WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES
+                && &bytes[..WAL_MAGIC.len()] == WAL_MAGIC)
+                .then_some(bytes)
+        });
+        if wal_contains_multiple_frames(&raw) {
+            return raw;
+        }
+        let running = net.running();
+        net.wait_for_sealed_epochs(&running, 1, timeout);
+    }
+    fs::read(&wal_path).expect("read credit.wal after sealed epoch")
+}
+
+/// Returns the byte offset immediately after Frame 1 if `raw` holds `XCRWAL01` and at least two
+/// complete frames.
+fn first_frame_end(raw: &[u8]) -> Option<usize> {
+    if raw.len() < WAL_MAGIC.len() + WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES {
+        return None;
+    }
+    if &raw[..WAL_MAGIC.len()] != WAL_MAGIC {
+        return None;
+    }
+    let len_offset = WAL_MAGIC.len() + 8;
+    let payload_len =
+        u32::from_le_bytes(raw[len_offset..len_offset + 4].try_into().ok()?) as usize;
+    let end = WAL_MAGIC
+        .len()
+        .checked_add(WAL_FRAME_HEADER_BYTES)?
+        .checked_add(payload_len)?
+        .checked_add(WAL_FRAME_CHECKSUM_BYTES)?;
+    (end + WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES <= raw.len()).then_some(end)
+}
+
+fn wal_contains_multiple_frames(raw: &[u8]) -> bool {
+    first_frame_end(raw).is_some()
+}
+
+/// Exercises Phase 4:
+/// 1. `<bin> --self-check` exits `0` with `SELF_CHECK_OK`.
+/// 2. `<bin> --shadow-replay <healthy.wal> --network devnet --from-epoch 0` replays the real node
+///    WAL read-only and emits verified `SHADOW_CHECKPOINT v1` lines without error.
+/// 3. Both a truncated sequence-corrupted WAL copy and a truncated header-corrupted WAL copy are
+///    deterministically rejected by `--shadow-replay` with non-zero exit status and `SHADOW_FAILED`.
+fn rehearse_canary_self_check_and_shadow_replay(
+    net: &Testnet,
+    scratch: &ScratchDir,
+    round: usize,
+    timeout: Duration,
+) {
+    let bin = node_binary();
+
+    // 1. Canary preflight `--self-check`:
+    let self_check = Command::new(bin)
+        .arg("--self-check")
+        .stdin(Stdio::null())
+        .output()
+        .expect("invoke xcr-testnet-node --self-check");
+    let banner = String::from_utf8_lossy(&self_check.stdout);
+    assert!(
+        self_check.status.success() && banner.trim_start().starts_with("SELF_CHECK_OK "),
+        "--self-check failed ({}): stdout={banner:?}, stderr={:?}",
+        self_check.status,
+        String::from_utf8_lossy(&self_check.stderr)
+    );
+
+    // 2. Healthy WAL `--shadow-replay`:
+    let mut raw_wal = snapshot_node_wal_for_shadow(net, 0, timeout);
+    let healthy_wal = scratch.path().join(format!("shadow-healthy-r{round}.wal"));
+    fs::write(&healthy_wal, &raw_wal).expect("write temporary healthy WAL copy");
+
+    let mut healthy_passed = false;
+    for attempt in 0..2 {
+        let mut child = Command::new(bin)
+            .args([
+                "--shadow-replay",
+                &healthy_wal.display().to_string(),
+                "--network",
+                "devnet",
+                "--from-epoch",
+                "0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn --shadow-replay on healthy WAL copy");
+
+        let stdout = child.stdout.take().expect("capture shadow-replay stdout");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let wait_window = Duration::from_secs(6);
+        let deadline = Instant::now() + wait_window;
+        let mut saw_checkpoint = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    assert!(
+                        !line.starts_with("SHADOW_FAILED")
+                            && !line.starts_with("SHADOW_MONEY_RULE_BROKEN"),
+                        "healthy WAL rejected by --shadow-replay: {line}"
+                    );
+                    if line.starts_with("SHADOW_CHECKPOINT v1 ")
+                        && line.contains("epoch=")
+                        && line.contains("root=")
+                    {
+                        saw_checkpoint = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        panic!("healthy --shadow-replay exited unexpectedly with {status}");
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if saw_checkpoint {
+            assert!(
+                child.try_wait().expect("poll shadow child").is_none(),
+                "healthy --shadow-replay process exited prematurely"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            healthy_passed = true;
+            break;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if attempt == 0 {
+            // If node 0 had just compacted at an epoch-50 boundary without an OpenSeal yet,
+            // advance one epoch and re-snapshot.
+            let running = net.running();
+            net.wait_for_sealed_epochs(&running, 1, timeout);
+            raw_wal = snapshot_node_wal_for_shadow(net, 0, timeout);
+            fs::write(&healthy_wal, &raw_wal).expect("refresh healthy WAL copy");
+        }
+    }
+    assert!(
+        healthy_passed,
+        "healthy WAL copy did not emit SHADOW_CHECKPOINT during --shadow-replay"
+    );
+
+    // 3. Truncated / corrupted WAL copies must deterministically fail with non-zero exit status:
+    let frame1_end = first_frame_end(&raw_wal).expect("healthy WAL has at least two frames");
+    let mut truncated_seq_gap = Vec::with_capacity(raw_wal.len() - (frame1_end - WAL_MAGIC.len()));
+    truncated_seq_gap.extend_from_slice(WAL_MAGIC);
+    truncated_seq_gap.extend_from_slice(&raw_wal[frame1_end..]);
+    let seq_gap_path = scratch
+        .path()
+        .join(format!("shadow-truncated-seq-r{round}.wal"));
+    fs::write(&seq_gap_path, &truncated_seq_gap).expect("write truncated sequence-gap WAL");
+
+    let half_len = (raw_wal.len() / 2).max(WAL_MAGIC.len() + 8);
+    let mut truncated_corrupt_hdr = raw_wal[..half_len.min(raw_wal.len())].to_vec();
+    truncated_corrupt_hdr[4] ^= 0xFF;
+    let corrupt_hdr_path = scratch
+        .path()
+        .join(format!("shadow-truncated-hdr-r{round}.wal"));
+    fs::write(&corrupt_hdr_path, &truncated_corrupt_hdr)
+        .expect("write truncated corrupted-header WAL");
+
+    for damaged_path in [&seq_gap_path, &corrupt_hdr_path] {
+        let mut child = Command::new(bin)
+            .args([
+                "--shadow-replay",
+                &damaged_path.display().to_string(),
+                "--network",
+                "devnet",
+                "--from-epoch",
+                "0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn --shadow-replay on damaged WAL copy");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = child.try_wait().expect("poll damaged shadow-replay") {
+                break s;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "damaged WAL {} did not fail within 10s",
+                    damaged_path.display()
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let out = child
+            .wait_with_output()
+            .expect("collect damaged shadow-replay output");
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !status.success(),
+            "damaged WAL {} unexpectedly succeeded ({status}): {stdout_str}",
+            damaged_path.display()
+        );
+        assert!(
+            stdout_str.contains("SHADOW_FAILED")
+                || stdout_str.contains("SHADOW_MONEY_RULE_BROKEN"),
+            "damaged WAL {} exited {status} without failure marker: stdout={stdout_str:?}",
+            damaged_path.display()
+        );
+    }
+}
+
+/// Executes the 5-phase multi-process adversarial launch and recovery chaos soak.
+pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
+    assert!(
+        (5..=12).contains(&cfg.nodes),
+        "ChaosSoakConfig::nodes must be in 5..=12 (got {})",
+        cfg.nodes
+    );
+    assert!(
+        cfg.rounds >= 1,
+        "ChaosSoakConfig::rounds must be >= 1 (got {})",
+        cfg.rounds
+    );
+    assert!(
+        cfg.epoch_ms >= 200,
+        "ChaosSoakConfig::epoch_ms must be >= 200ms (got {})",
+        cfg.epoch_ms
+    );
+    assert!(
+        cfg.packet_loss_ppm < 1_000_000,
+        "ChaosSoakConfig::packet_loss_ppm must be < 1_000_000 (got {})",
+        cfg.packet_loss_ppm
+    );
+
+    let timeout = phase_timeout_for(cfg.epoch_ms);
+    let scratch = ScratchDir::new("wallets-and-shadow");
+
+    // =========================================================================
+    // Phase 1 — Genesis Epoch-0 unlock & latecomer catch-up
+    // =========================================================================
+    let mut net_cfg = Config::new("chaos-launch-soak", cfg.nodes);
+    net_cfg.founders = 3;
+    net_cfg.min_quorum_peers = 3;
+    net_cfg.epoch_ms = cfg.epoch_ms;
+
+    let mut net = Testnet::start(net_cfg);
+    let all = net.all();
+    let latecomers: Vec<usize> = (3..cfg.nodes).collect();
+    net.wait_for_epoch(&latecomers, 1, timeout);
+    let initial = net.wait_for_agreement(&all, timeout);
+    assert!(
+        initial.epoch.0 >= 1,
+        "latecomer nodes did not catch up to Epoch >= 1"
+    );
+    assert_ne!(initial.state_root, Hash32::ZERO);
+
+    // Open two user Accounts (`alice` via founder node 0, `bob` via latecomer node 3) with zero
+    // synthetic grant, then fund both from distinct miners' earned PoNC rewards so every single
+    // bit in circulation is accounted for by real epoch settlements.
+    let (alice_wallet, alice_addr) =
+        open_zero_grant_user_wallet(&net, &scratch, "alice", [0xA5; 32], 0);
+    let (bob_wallet, bob_addr) = open_zero_grant_user_wallet(&net, &scratch, "bob", [0xB6; 32], 3);
+
+    let user_funding = xcr(10);
+    let (miner_a, miner_b) = wait_for_two_funded_miners(&net, &all, xcr(12), timeout);
+    fund_user_from_miner_rewards(&net, miner_a, alice_addr, user_funding, 0);
+    fund_user_from_miner_rewards(&net, miner_b, bob_addr, user_funding, 3);
+
+    let mut alice_balance = user_funding;
+    let mut bob_balance = user_funding;
+    net.wait_for_balance(&alice_addr, alice_balance, &all, timeout);
+    net.wait_for_balance(&bob_addr, bob_balance, &all, timeout);
+
+    // Seal one clean epoch with all `cfg.nodes` active so latecomers are full members of the
+    // PoNC signing committee before link impairment and partitions begin.
+    net.wait_for_sealed_epochs(&all, 1, timeout);
+    let phase1_settled = net.wait_for_agreement(&all, timeout);
+
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let pay_step = Amount::from_bits(25_000); // 0.025000 XCR per payment
+    let mut expected_tx_count = phase1_settled.finalized_tx_count;
+    let mut wal_crash_restarts = 0usize;
+    let mut canary_shadow_replay_verified = false;
+
+    let minority_len = if cfg.nodes >= 10 { 2 } else { 1 };
+    let majority: Vec<usize> = (0..cfg.nodes - minority_len).collect();
+    let minority: Vec<usize> = (cfg.nodes - minority_len..cfg.nodes).collect();
+
+    for round in 0..cfg.rounds {
+        if round > 0 {
+            // Re-verify Phase 1 cluster alignment at the top of each soak round and replenish
+            // user Accounts from earned miner rewards if a long multi-hundred-round soak drains
+            // either Account below 1 XCR.
+            let round_start = net.wait_for_agreement(&all, timeout);
+            assert!(round_start.epoch.0 >= 1);
+            if alice_balance < xcr(1) || bob_balance < xcr(1) {
+                let (m_a, m_b) = wait_for_two_funded_miners(&net, &all, xcr(12), timeout);
+                if alice_balance < xcr(1) {
+                    fund_user_from_miner_rewards(&net, m_a, alice_addr, user_funding, 0);
+                    alice_balance = alice_balance.saturating_add(user_funding);
+                    expected_tx_count += 1;
+                    net.wait_for_balance(&alice_addr, alice_balance, &all, timeout);
+                }
+                if bob_balance < xcr(1) {
+                    fund_user_from_miner_rewards(&net, m_b, bob_addr, user_funding, 3);
+                    bob_balance = bob_balance.saturating_add(user_funding);
+                    expected_tx_count += 1;
+                    net.wait_for_balance(&bob_addr, bob_balance, &all, timeout);
+                }
+            }
+        }
+
+        // =====================================================================
+        // Phase 2 — 25% UDP packet loss + asymmetric partition & 1-RTT payments
+        // =====================================================================
+        let counts_before = net.relay().counts();
+        let epoch_at_impairment = majority
+            .iter()
+            .filter_map(|&i| net.epoch(i))
+            .max()
+            .expect("majority nodes answer local status before impairment");
+        net.set_conditions(LinkConditions {
+            latency: Duration::from_millis(cfg.latency_ms),
+            jitter: Duration::from_millis(cfg.jitter_ms),
+            loss_ppm: cfg.packet_loss_ppm,
+        });
+        net.partition(&[&majority, &minority]);
+        let isolated_epochs: Vec<u64> = minority
+            .iter()
+            .map(|&i| net.epoch(i).expect("isolated node answers local status"))
+            .collect();
+
+        // 1. Seal a full epoch across the majority partition under 25% UDP packet loss while the
+        //    minority partition remains isolated.
+        net.wait_for_epoch(&majority, epoch_at_impairment + 1, timeout);
+
+        for (idx, &iso) in minority.iter().enumerate() {
+            let now_epoch = net.epoch(iso).expect("isolated node still answers status");
+            assert!(
+                now_epoch <= isolated_epochs[idx] + 1,
+                "isolated minority node {iso} sealed epochs alone: {} -> {now_epoch}",
+                isolated_epochs[idx]
+            );
+        }
+
+        // 2. Execute a real 1-RTT Bulletproof payment (`Testnet::pay`) across the majority
+        //    committee while 25% UDP packet loss and the partition remain active.
+        alice_balance = submit_1rtt_payment(
+            &net,
+            &alice_wallet,
+            &alice_addr,
+            alice_balance,
+            &format!("chaos-phase2-r{round}"),
+            pay_step,
+            fee,
+            &majority,
+        );
+        expected_tx_count += 1;
+
+        if cfg.packet_loss_ppm > 0 {
+            wait_for("impairment relay drops packets under loss", timeout, || {
+                (net.relay().counts().lost > counts_before.lost).then_some(())
+            });
+        }
+        wait_for("impairment relay cuts partitioned packets", timeout, || {
+            (net.relay().counts().cut > counts_before.cut).then_some(())
+        });
+
+        net.heal();
+        net.set_conditions(LinkConditions::PERFECT);
+
+        net.wait_for_balance(&alice_addr, alice_balance, &all, timeout);
+        let healed = net.wait_for_agreement(&all, timeout);
+        assert_eq!(healed.finalized_tx_count, expected_tx_count);
+        // Seal one post-heal epoch so the previously isolated minority node re-enters the active
+        // committee with fresh PoNC shares before Phase 3 crashes begin.
+        net.wait_for_sealed_epochs(&all, 1, timeout);
+        net.wait_for_agreement(&all, timeout);
+
+        // =====================================================================
+        // Phase 3 — Hard SIGKILL mid-epoch WAL crash & restart
+        // =====================================================================
+        // Under strict `floor(2W / 3) + 1` BFT quorum thresholds, `>= 7` nodes tolerate two
+        // simultaneous hard crashes (`>= 5/7 = 71.4%` surviving), whereas `5..=6` nodes (`f = 1`)
+        // execute back-to-back mid-epoch hard crashes of node 0 and node 2 so each crash tests
+        // live 1-RTT payment finality, epoch sealing, and on-disk `XCRWAL01` replay recovery.
+        if cfg.nodes >= 7 {
+            net.kill(0);
+            net.kill(2);
+            let surviving = net.running();
+            bob_balance = submit_1rtt_payment(
+                &net,
+                &bob_wallet,
+                &bob_addr,
+                bob_balance,
+                &format!("chaos-phase3-simul-r{round}"),
+                pay_step,
+                fee,
+                &[1, 3],
+            );
+            expected_tx_count += 1;
+            net.wait_for_sealed_epochs(&surviving, 1, timeout);
+
+            assert_wal_header_on_disk(&net.data_dir(0).join("credit.wal"));
+            assert_wal_header_on_disk(&net.data_dir(2).join("credit.wal"));
+            net.restart(0);
+            net.restart(2);
+            wal_crash_restarts += 2;
+
+            let recovered = net.wait_for_agreement(&all, timeout);
+            assert_eq!(recovered.finalized_tx_count, expected_tx_count);
+            net.wait_for_balance(&bob_addr, bob_balance, &all, timeout);
+        } else {
+            for (crashed, via_survivor, tag_suffix) in [(0usize, 1usize, "a"), (2usize, 3usize, "b")]
+            {
+                net.kill(crashed);
+                let surviving = net.running();
+                bob_balance = submit_1rtt_payment(
+                    &net,
+                    &bob_wallet,
+                    &bob_addr,
+                    bob_balance,
+                    &format!("chaos-phase3-{tag_suffix}-r{round}"),
+                    pay_step,
+                    fee,
+                    &[via_survivor],
+                );
+                expected_tx_count += 1;
+                net.wait_for_sealed_epochs(&surviving, 1, timeout);
+
+                assert_wal_header_on_disk(&net.data_dir(crashed).join("credit.wal"));
+                net.restart(crashed);
+                wal_crash_restarts += 1;
+
+                let recovered = net.wait_for_agreement(&all, timeout);
+                assert_eq!(recovered.finalized_tx_count, expected_tx_count);
+                net.wait_for_balance(&bob_addr, bob_balance, &all, timeout);
+            }
+        }
+
+        // =====================================================================
+        // Phase 4 — Staged self-update canary & `--shadow-replay` WAL gate
+        // =====================================================================
+        rehearse_canary_self_check_and_shadow_replay(&net, &scratch, round, timeout);
+        canary_shadow_replay_verified = true;
+
+        // =====================================================================
+        // Phase 5 — Bit-exact quorum convergence & supply conservation audit
+        // =====================================================================
+        // Each 10-bit payment fee routes 2 bits into the SecurityEndurancePool at its epoch seal,
+        // which drips 1 bit per subsequent seal back to miner Accounts. Sealing 3 clean epochs
+        // drains the 2-3 bits of Endurance Pool inflow back to zero so live Account + stealth +
+        // locked-contract balances equal `circulating_supply` to the single bit.
+        net.wait_for_sealed_epochs(&all, 3, timeout);
+        assert_cluster_supply_conservation(&net, &all, expected_tx_count, timeout);
+    }
+
+    let (agreed, supply_delta_conserved) =
+        assert_cluster_supply_conservation(&net, &all, expected_tx_count, timeout);
+    let counts_end = net.relay().counts();
+    let dropped_packets = counts_end.lost.saturating_add(counts_end.cut);
+    if cfg.packet_loss_ppm > 0 {
+        assert!(
+            counts_end.lost > 0,
+            "expected random packet drops under loss_ppm={}",
+            cfg.packet_loss_ppm
+        );
+    }
+    assert!(
+        dropped_packets > 0,
+        "expected non-zero dropped packets across chaos soak"
+    );
+
+    ChaosSoakReport {
+        final_epoch: agreed.epoch.0,
+        finalized_tx_count: agreed.finalized_tx_count,
+        final_state_root: agreed.state_root,
+        circulating_supply: agreed.circulating_supply,
+        total_burned: agreed.total_burned,
+        dropped_packets,
+        wal_crash_restarts,
+        canary_shadow_replay_verified,
+        supply_delta_conserved,
+    }
+}
+
+/// Audits `GetSupplyAndContractsSummary` across every node at a single agreed `(epoch,
+/// finalized_tx_count, state_root)` snapshot, repeating if an epoch boundary occurs mid-sweep.
+fn assert_cluster_supply_conservation(
+    net: &Testnet,
+    all: &[usize],
+    expected_tx_count: u64,
+    timeout: Duration,
+) -> (crate::NodeStatus, bool) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let before = net.wait_for_agreement(all, timeout);
+        let mut summaries = Vec::with_capacity(all.len());
+        let mut all_answered = true;
+        for &i in all {
+            match rpc_call(
+                net.addr(i),
+                &NodeRpcRequest::GetSupplyAndContractsSummary,
+                Duration::from_secs(5),
+            ) {
+                Ok(resp @ NodeRpcResponse::SupplyAndContractsSummary { .. }) => {
+                    summaries.push((i, resp));
+                }
+                _ => {
+                    all_answered = false;
+                    break;
+                }
+            }
+        }
+        let after = net.wait_for_agreement(all, timeout);
+        if !all_answered || before != after {
+            assert!(
+                Instant::now() < deadline,
+                "timed out capturing an atomic cluster supply snapshot across {all:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        assert_eq!(
+            after.finalized_tx_count, expected_tx_count,
+            "cluster finalized_tx_count mismatch"
+        );
+        assert!(
+            !after.circulating_supply.is_zero(),
+            "circulating_supply must be non-zero after sealed PoNC epochs"
+        );
+        assert!(
+            !after.total_burned.is_zero(),
+            "total_burned must be non-zero after fee-bearing 1-RTT payments"
+        );
+
+        let mut endurance_still_dripping = false;
+        for (i, resp) in &summaries {
+            let NodeRpcResponse::SupplyAndContractsSummary {
+                accounts_total,
+                stealth_utxos_total,
+                locked_contracts_total,
+                circulating_supply,
+                total_burned,
+                delta_conserved,
+                ..
+            } = *resp
+            else {
+                unreachable!("filtered to SupplyAndContractsSummary");
+            };
+            assert!(
+                delta_conserved,
+                "node {i} reported delta_conserved == false"
+            );
+            assert_eq!(
+                circulating_supply, after.circulating_supply,
+                "node {i} circulating_supply disagrees with status"
+            );
+            assert_eq!(
+                total_burned, after.total_burned,
+                "node {i} total_burned disagrees with status"
+            );
+            let accounted = accounts_total
+                .checked_add(stealth_utxos_total)
+                .and_then(|s| s.checked_add(locked_contracts_total))
+                .expect("accounted supply totals fit in Amount");
+            if accounted != circulating_supply {
+                // If 1-2 bits are still in the SecurityEndurancePool waiting for the next seal's
+                // 1-bit drip, allow at most a couple of seals before failing hard.
+                let diff = circulating_supply.bits().abs_diff(accounted.bits());
+                if diff <= 4 && Instant::now() + Duration::from_secs(10) < deadline {
+                    endurance_still_dripping = true;
+                    break;
+                }
+                panic!(
+                    "node {i} bit-exact supply conservation failed at epoch {}: \
+                     accounts_total ({accounts_total:?}) + stealth_utxos_total ({stealth_utxos_total:?}) \
+                     + locked_contracts_total ({locked_contracts_total:?}) = {accounted:?} != \
+                     circulating_supply ({circulating_supply:?})",
+                    after.epoch.0
+                );
+            }
+        }
+
+        if endurance_still_dripping {
+            net.wait_for_sealed_epochs(all, 1, timeout);
+            continue;
+        }
+
+        return (after, true);
+    }
+}

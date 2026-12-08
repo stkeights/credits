@@ -1,0 +1,26 @@
+[package]
+name = "xcr-testnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Network tests for Credits (XCR): a private network of real node processes on one machine, with a relay that adds latency, loss and partitions (docs/TESTING.md §3 and §4)."
+
+[[bin]]
+name = "xcr-testnet-node"
+path = "src/bin/xcr-testnet-node.rs"
+
+[dependencies]
+xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
+xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
+xcr-contracts = { path = "../../../immutable/crates/contracts/xcr-contracts" }
+xcr-gpu-sys = { path = "../xcr-gpu-sys" }
+xcr-node = { path = "../xcr-node" }
+xcr-p2p = { path = "../xcr-p2p" }
+xcr-wallet = { path = "../xcr-wallet" }
+
+
+[lints]
+workspace = true

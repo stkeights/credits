@@ -32,6 +32,9 @@ Desktop & CLI commands:
   profiles            List wallet profiles on this machine
   profile use <name>  Switch active wallet profile (e.g. default or @sam.xcr)
   profile new [@name] Create & switch to a new handle-first wallet profile
+  export-watch-key    Export xcrwatch1:... watch-only descriptor for cold-treasury auditing
+  import-watch-key <profile> <uri>  Import xcrwatch1:... into a zero-seed .wallet.watch profile
+  watch-audit [--csv <path>]  Audit watched Account + Stealth treasury & decrypted memos
   pair-receive [@h]   Pair this computer from an existing wallet via ML-KEM-768 6-word code
   pair-approve <uri>  Approve a new computer's xcrpair1:... request after checking 6 words
   batch-pay <csv>     Pay 1..=8 recipients under 1 hybrid signature (@a.xcr=2.5,@b.xcr=1.0)
@@ -274,6 +277,28 @@ pub fn console_main() -> ExitCode {
             }
             cli_create_profile(handle)
         }
+        Some("export-watch-key") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_export_watch_key()
+        }
+        Some("import-watch-key") => {
+            let (Some(profile_name), Some(uri)) = (args.next(), args.next()) else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_import_watch_key(profile_name, uri)
+        }
+        Some("watch-audit") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(csv_path) = parse_watch_audit_args(&rest) else {
+                return print_usage();
+            };
+            cli_watch_audit(csv_path)
+        }
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -322,9 +347,13 @@ fn prompt_unlock_active(layout: &Layout) -> Result<xcr_sdk::ZeroizingPassphrase,
 
 fn cli_print_address() -> ExitCode {
     let layout = Layout::from_env();
-    let secret = match prompt_unlock_active(&layout) {
-        Ok(s) => s,
-        Err(code) => return code,
+    let secret = if wallet_ops::is_active_profile_watch_only(&layout) {
+        xcr_sdk::ZeroizingPassphrase::new(String::new())
+    } else {
+        match prompt_unlock_active(&layout) {
+            Ok(s) => s,
+            Err(code) => return code,
+        }
     };
     match wallet_ops::receive_address(&layout, &secret) {
         Ok(info) => {
@@ -342,9 +371,13 @@ fn cli_print_address() -> ExitCode {
 
 fn cli_print_balance() -> ExitCode {
     let layout = Layout::from_env();
-    let secret = match prompt_unlock_active(&layout) {
-        Ok(s) => s,
-        Err(code) => return code,
+    let secret = if wallet_ops::is_active_profile_watch_only(&layout) {
+        xcr_sdk::ZeroizingPassphrase::new(String::new())
+    } else {
+        match prompt_unlock_active(&layout) {
+            Ok(s) => s,
+            Err(code) => return code,
+        }
     };
     match wallet_ops::balance_line(&layout, &secret) {
         Ok(line) => {
@@ -360,6 +393,9 @@ fn cli_print_balance() -> ExitCode {
 
 fn cli_print_history(limit: usize) -> ExitCode {
     let layout = Layout::from_env();
+    if wallet_ops::is_active_profile_watch_only(&layout) {
+        return cli_watch_audit(None);
+    }
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
@@ -632,10 +668,15 @@ fn cli_list_profiles() -> ExitCode {
     } else {
         for p in profiles {
             let clean = wallet_ops::sanitize_terminal_text(&p);
-            if p == active {
-                println!("* {clean} (active)");
+            let watch_tag = if wallet_ops::is_profile_watch_only(&layout, &p) {
+                " [watch-only]"
             } else {
-                println!("  {clean}");
+                ""
+            };
+            if p == active {
+                println!("* {clean}{watch_tag} (active)");
+            } else {
+                println!("  {clean}{watch_tag}");
             }
         }
     }
@@ -707,6 +748,97 @@ fn cli_create_profile(desired_handle: Option<&str>) -> ExitCode {
     }
 }
 
+fn parse_watch_audit_args<'a>(args: &[&'a str]) -> Result<Option<&'a str>, ()> {
+    match args {
+        [] => Ok(None),
+        ["--csv", path] if !path.trim().is_empty() => Ok(Some(*path)),
+        [single] => match single.strip_prefix("--csv=") {
+            Some(path) if !path.trim().is_empty() => Ok(Some(path)),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
+
+fn cli_export_watch_key() -> ExitCode {
+    let layout = Layout::from_env();
+    if wallet_ops::is_active_profile_watch_only(&layout) {
+        eprintln!(
+            "Active profile is already watch-only and holds no spending seed to unlock."
+        );
+        return ExitCode::from(1);
+    }
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::export_active_watch_descriptor(&layout, secret.as_str()) {
+        Ok(uri) => {
+            println!("{}", wallet_ops::sanitize_terminal_text(&uri));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_import_watch_key(profile_name: &str, uri: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    match wallet_ops::import_watch_only_profile(&layout, profile_name, uri) {
+        Ok(summary) => {
+            println!("{}", wallet_ops::sanitize_terminal_text(&summary));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_watch_audit(csv_path: Option<&str>) -> ExitCode {
+    let layout = Layout::from_env();
+    let node_addr = match xcr_console_node::local_rpc(&layout) {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            return ExitCode::from(1);
+        }
+    };
+    match wallet_ops::watch_only_audit_lines(&layout, node_addr) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", wallet_ops::sanitize_terminal_text(&line));
+            }
+        }
+        Err(err) => {
+            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(out_path) = csv_path {
+        match wallet_ops::export_watch_only_tax_csv(
+            &layout,
+            std::path::Path::new(out_path),
+            node_addr,
+        ) {
+            Ok(rows) => {
+                println!(
+                    "Exported {rows} audit row(s) to {}",
+                    wallet_ops::sanitize_terminal_text(out_path)
+                );
+            }
+            Err(err) => {
+                eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+                return ExitCode::from(1);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +856,21 @@ mod tests {
         assert_eq!(lines[1], "xcrsid1_compact_ssh_code");
         assert_eq!(lines[2], "address:abcd1234");
         assert_eq!(lines[3], "address/private:long_ml_kem_768_uri");
+    }
+
+    #[test]
+    fn watch_audit_flag_parser_accepts_optional_csv_path_and_rejects_junk() {
+        assert_eq!(parse_watch_audit_args(&[]), Ok(None));
+        assert_eq!(
+            parse_watch_audit_args(&["--csv", "treasury.csv"]),
+            Ok(Some("treasury.csv"))
+        );
+        assert_eq!(
+            parse_watch_audit_args(&["--csv=treasury.csv"]),
+            Ok(Some("treasury.csv"))
+        );
+        assert!(parse_watch_audit_args(&["--csv"]).is_err());
+        assert!(parse_watch_audit_args(&["--csv", ""]).is_err());
+        assert!(parse_watch_audit_args(&["--unknown"]).is_err());
     }
 }

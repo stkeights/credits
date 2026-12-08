@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xcr-net-socket",
+    "crates/xcr-p2p",
+    "crates/xcr-wal-store",
+    "crates/xcr-release",
+    "crates/xcr-secrets",
+    "crates/xcr-durable-fs",
+    "crates/xcr-sdk",
+    "crates/xcr-gpu-sys",
+    "crates/xcr-node",
+    "crates/xcr-ledger-executor",
+    "crates/xcr-self-update",
+    "crates/xcr-wallet",
+    "crates/xcr-cli",
+    "crates/xcr-bench-fuzz",
+    "crates/xcr-claims",
+    "crates/xcr-sim",
+    "crates/xcr-testnet",
+]
+default-members = [
+    "crates/xcr-net-socket",
+    "crates/xcr-p2p",
+    "crates/xcr-wal-store",
+    "crates/xcr-release",
+    "crates/xcr-secrets",
+    "crates/xcr-durable-fs",
+    "crates/xcr-sdk",
+    "crates/xcr-gpu-sys",
+    "crates/xcr-node",
+    "crates/xcr-ledger-executor",
+    "crates/xcr-self-update",
+    "crates/xcr-wallet",
+    "crates/xcr-cli",
+    "crates/xcr-bench-fuzz",
+    "crates/xcr-claims",
+    "crates/xcr-sim",
+    "crates/xcr-testnet",
+]
+
+[workspace.package]
+version = "0.5.7"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/xcr-org/xcr-console"
+# Never published to crates.io: other repositories take these crates from git, by commit.
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Optimize finite-field, Curve25519, and Bulletproof IPA math in dev/test builds.
+[profile.dev.package.xcr-crypto]
+opt-level = 2
+
+[profile.dev.package.xcr-bulletproofs]
+opt-level = 2
+
+[profile.dev.package.xcr-ponc]
+opt-level = 2
+
+[profile.dev.package.xcr-stark]
+opt-level = 2
+
+[profile.dev.package.xcr-stark-circuits]
+opt-level = 2
+
+# The long-horizon simulations step through hundreds of millions of epochs in `cargo test`.
+[profile.dev.package.xcr-sim]
+opt-level = 3
+
+[profile.release]
+# Arithmetic overflow stops the program instead of wrapping silently, as in debug builds:
+# a wrapped amount or fee is worse than a crash.
+overflow-checks = true
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

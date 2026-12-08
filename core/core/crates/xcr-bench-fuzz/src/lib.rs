@@ -1,0 +1,412 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Stage-3 **Adversarial Decoder Fuzzing**, **Byzantine `< 1/3` Attacker Simulations**,
+//! and **Sharded Throughput Benchmarking** (`xcr-bench-fuzz`).
+//!
+//! Guarantees two critical production invariants across the workspace:
+//! 1. **Total Parser & Verifier Panic Freedom:** Feeds thousands of pseudo-random, truncated,
+//!    oversized, and bit-flipped byte payloads into every wire codec (`WireFrame`, `Xq02Header`,
+//!    `NodeRpcRequest`, `NodeRpcResponse`, `P2pHandshakePacket`, `P2pMessage`), cryptographic
+//!    decoder (`EdwardsPoint`, `Scalar`, `Signature`, `HandshakeInit`, `SessionCipher`), and ZK
+//!    verifier (`BulletproofRange64`, `EpochStateHeader`, `StateInclusionProof`).
+//! 2. **Byzantine Safety Under Active `f < N/3` Attack (`3f + 1 = 7, f = 2`):** Proves double-spend
+//!    equivocation fails, split-brain BFT DAG proposals cannot commit two histories, Sybil PoNC
+//!    floods gain zero weight, and a forged work spike cannot move the work rate by more than 1%.
+
+use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
+use xcr_consensus::{
+    BftDagEngine, ConsensusError, DagVertex, FastPathEngine, QuorumCommittee, QuorumMember,
+    ShardConfig, ShardedFastPathCluster, WorkPerCreditEma, assign_validators_to_shards,
+    tx_signing_digest,
+};
+use xcr_crypto::{
+    EdwardsPoint, HandshakeAuth, HandshakeInit, HandshakeResp, Keypair, PeerIdentity, Scalar,
+    SessionCipher, Signature, SignatureScheme, domain_hash,
+};
+use xcr_p2p::{
+    NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, WireFrame, Xq02Header,
+};
+use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig, WorkProof};
+use xcr_primitives::{
+    AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind,
+};
+use xcr_state::{EpochStateHeader, StateInclusionProof};
+
+/// Deterministic SplitMix64 PRNG for reproducible adversarial fuzzing without external crates.
+#[derive(Clone, Debug)]
+pub struct DeterministicRng {
+    state: u64,
+}
+
+impl DeterministicRng {
+    pub const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn fill_bytes(&mut self, buf: &mut [u8]) {
+        for chunk in buf.chunks_mut(8) {
+            let bytes = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+
+    pub fn random_vec(&mut self, max_len: usize) -> Vec<u8> {
+        let len = (self.next_u64() as usize) % (max_len + 1);
+        let mut v = vec![0u8; len];
+        self.fill_bytes(&mut v);
+        v
+    }
+}
+
+/// Fuzzes every wire, crypto, and zero-knowledge deserializer across `iterations` random and
+/// boundary-length payloads. Any panic or out-of-bounds slice access fails immediately.
+pub fn run_all_decoder_fuzz_campaigns(seed: u64, iterations: usize) -> usize {
+    let mut rng = DeterministicRng::new(seed);
+    let mut cipher = SessionCipher::new(Hash32::from_bytes([0x42; 32]), [1; 32], [2; 32]);
+    let sample_commit = PedersenCommitment::commit(Amount::from_bits(500), Scalar::from_u64(9));
+    let mut exercised = 0usize;
+
+    for i in 0..iterations {
+        // Test boundary sizes (0, 1, 17, 18, 28, 29, 32, 64, 129, 188, 672) + arbitrary lengths:
+        let payload = match i % 12 {
+            0 => Vec::new(),
+            1 => vec![0xff],
+            2 => rng.random_vec(32),
+            3 => {
+                let mut exact = vec![0u8; 129];
+                rng.fill_bytes(&mut exact);
+                exact
+            }
+            4 => {
+                let mut exact = vec![0u8; 188];
+                rng.fill_bytes(&mut exact);
+                exact
+            }
+            5 => {
+                let mut exact = vec![0u8; 672];
+                rng.fill_bytes(&mut exact);
+                exact
+            }
+            // The exact lengths of the transport handshake flights, with the current version
+            // byte in front, so their parsers are exercised past the length check.
+            6..=8 => {
+                let len = [
+                    HandshakeInit::WIRE_LEN,
+                    HandshakeResp::WIRE_LEN,
+                    HandshakeAuth::WIRE_LEN,
+                ][i % 12 - 6];
+                let mut exact = vec![0u8; len];
+                rng.fill_bytes(&mut exact);
+                exact[0] = xcr_crypto::HANDSHAKE_VERSION;
+                exact
+            }
+            _ => rng.random_vec(1_200),
+        };
+
+        let _ = WireFrame::decode(&payload);
+        let _ = Xq02Header::decode(&payload);
+        let _ = NodeRpcRequest::decode(&payload);
+        let _ = NodeRpcResponse::decode(&payload);
+        let _ = P2pHandshakePacket::decode(&payload);
+        let _ = P2pMessage::decode(&payload);
+        let _ = HandshakeInit::from_bytes(&payload);
+        let _ = HandshakeResp::from_bytes(&payload);
+        let _ = HandshakeAuth::from_bytes(&payload);
+        // The same bytes under each handshake packet tag, retired ones included.
+        for tag in 1u8..=8 {
+            let mut tagged = Vec::with_capacity(1 + payload.len());
+            tagged.push(tag);
+            tagged.extend_from_slice(&payload);
+            let _ = P2pHandshakePacket::decode(&tagged);
+        }
+        let _ = Signature::from_bytes(&payload);
+        let _ = cipher.open(&payload);
+        let _ = EpochStateHeader::from_bytes(&payload);
+        let _ = StateInclusionProof::from_bytes(&payload);
+
+        if let Some(bp) = BulletproofRange64::from_bytes(&payload, 64) {
+            assert!(!bp.verify(&sample_commit, 64));
+        }
+        if payload.len() == 32 {
+            let arr: [u8; 32] = payload.as_slice().try_into().unwrap();
+            let _ = EdwardsPoint::from_bytes(&arr);
+            let _ = Scalar::from_canonical_bytes(&arr);
+        }
+        exercised += 1;
+    }
+
+    // Differential mutation fuzzing: encode valid packets, flip random bits, assert clean rejection!
+    let peer = PeerIdentity::from_seed([0x33; 32]);
+    let valid_req = NodeRpcRequest::GetLightAccountProof {
+        address: peer.address(),
+    };
+    let valid_wire = WireFrame {
+        channel: xcr_p2p::ChannelTag::ClientRpcRequest,
+        payload: valid_req.encode(),
+    }
+    .encode();
+    for bit_idx in 0..(valid_wire.len() * 8) {
+        let mut corrupted = valid_wire.clone();
+        corrupted[bit_idx / 8] ^= 1u8 << (bit_idx % 8);
+        assert!(
+            WireFrame::decode(&corrupted).is_none(),
+            "single-bit corruption at bit {bit_idx} must fail XCR1 SHA-256 tag"
+        );
+    }
+
+    exercised
+}
+
+/// Report summarizing a `3f + 1 = 7` (`f = 2` Byzantine) adversarial network simulation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ByzantineAuditReport {
+    pub double_spend_blocked: bool,
+    pub minority_collusion_blocked: bool,
+    pub split_brain_dag_blocked: bool,
+    pub sybil_share_flood_blocked: bool,
+    pub rate_spike_clamped: bool,
+}
+
+/// Simulates a 7-validator network (`700` total weight, quorum threshold `467`) where `2` Byzantine
+/// validators (`200` weight = `28.5%`) actively collude to attack every protocol layer.
+pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
+    let mut vals: Vec<Keypair> = (1u8..=7)
+        .map(|s| Keypair::from_seed(SignatureScheme::Ed25519, [s; 32]))
+        .collect();
+    let members: Vec<QuorumMember> = vals
+        .iter()
+        .map(|kp| QuorumMember {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            weight: 100,
+            wan_rtt_ms: 165,
+        })
+        .collect();
+    let committee = QuorumCommittee::new(EpochId(1), members);
+    assert_eq!(committee.total_weight(), 700);
+    assert_eq!(committee.quorum_threshold(), 467);
+
+    let chain = xcr_consensus::NetworkProfile::LocalDevnet.chain_domain();
+
+    // 1. Minority Collusion Attack: 2 Byzantine validators (`200 < 467`) try to finalize alone:
+    let mut engine = FastPathEngine::new(committee.clone(), chain);
+    let mut mallory = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x99; 32]);
+    let mallory_addr = engine.register_account(
+        mallory.public_key(),
+        AccountState::new(
+            Amount::from_credits(20).unwrap(),
+            Amount::from_credits(25).unwrap(),
+        ),
+    );
+
+    let tx_a_kind = TransactionKind::FastTransfer {
+        from: mallory_addr,
+        to_stealth: Address::from_bytes([0xa1; 32]),
+        stealth_view_tag: 1,
+        amount: Amount::from_credits(15).unwrap(),
+        fee: Amount::from_bits(500),
+        nonce: 0,
+        commitment: Hash32::from_bytes([0x11; 32]),
+        innocence_nullifier: None,
+    };
+    let tx_a_id = tx_signing_digest(&chain, &tx_a_kind);
+    let tx_a_sig = mallory.sign(tx_a_id.as_bytes()).to_bytes();
+    let tx_a = Transaction {
+        id: tx_a_id,
+        kind: tx_a_kind,
+        signature_bytes: tx_a_sig,
+    };
+
+    let mut only_byzantine: Vec<(Address, Keypair)> = vals[5..7]
+        .iter()
+        .cloned()
+        .map(|k| (k.address(), k))
+        .collect();
+    let minority_collusion_blocked = matches!(
+        engine.execute_1rtt_transfer(&tx_a, &mut only_byzantine, 1),
+        Err(ConsensusError::InsufficientQuorumWeight { .. })
+    );
+
+    // 2. Honest quorum (`5` honest validators = `500 >= 467`) settles `tx_a`, then Mallory + 2 Byzantine
+    //    validators attempt an equivocating double-spend `tx_b` at the same `nonce = 0`:
+    let mut honest_signers: Vec<(Address, Keypair)> = vals[0..5]
+        .iter()
+        .cloned()
+        .map(|k| (k.address(), k))
+        .collect();
+    assert!(
+        engine
+            .execute_1rtt_transfer(&tx_a, &mut honest_signers, 1)
+            .is_ok()
+    );
+
+    let tx_b_kind = TransactionKind::FastTransfer {
+        from: mallory_addr,
+        to_stealth: Address::from_bytes([0xb2; 32]),
+        stealth_view_tag: 2,
+        amount: Amount::from_credits(15).unwrap(),
+        fee: Amount::from_bits(500),
+        nonce: 0,
+        commitment: Hash32::from_bytes([0x22; 32]),
+        innocence_nullifier: None,
+    };
+    let tx_b_id = tx_signing_digest(&chain, &tx_b_kind);
+    let tx_b_sig = mallory.sign(tx_b_id.as_bytes()).to_bytes();
+    let tx_b = Transaction {
+        id: tx_b_id,
+        kind: tx_b_kind,
+        signature_bytes: tx_b_sig,
+    };
+    let mut all_signers: Vec<(Address, Keypair)> =
+        vals.iter_mut().map(|k| (k.address(), k.clone())).collect();
+    let double_spend_blocked = matches!(
+        engine.execute_1rtt_transfer(&tx_b, &mut all_signers, 1),
+        Err(ConsensusError::EquivocationDetected { .. })
+    );
+
+    // 3. Split-Brain BFT DAG Attack: Byzantine validator proposes a conflicting round-0 anchor backed
+    //    only by the 2 Byzantine nodes (`200 < 467`) while honest quorum backs canonical `anchor_honest`:
+    let dag_epoch = committee.epoch;
+    let mut dag = BftDagEngine::new(committee.clone(), chain);
+    let anchor_honest =
+        DagVertex::sign(chain, dag_epoch, 0, &mut vals[0], vec![], vec![tx_a_id]).unwrap();
+    let anchor_evil =
+        DagVertex::sign(chain, dag_epoch, 0, &mut vals[5], vec![], vec![tx_b_id]).unwrap();
+    dag.insert_vertex(anchor_honest.clone());
+    dag.insert_vertex(anchor_evil.clone());
+
+    let mut r1_honest_ids = Vec::new();
+    for v in &mut vals[0..5] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, vec![anchor_honest.id], vec![]).unwrap();
+        r1_honest_ids.push(vtx.id);
+        dag.insert_vertex(vtx);
+    }
+    for v in &mut vals[0..5] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 2, v, r1_honest_ids.clone(), vec![]).unwrap();
+        dag.insert_vertex(vtx);
+    }
+
+    // Evil fork only gets the 2 Byzantine validators (`weight = 200 < 467`):
+    let mut r1_evil_ids = Vec::new();
+    for v in &mut vals[5..7] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, vec![anchor_evil.id], vec![]).unwrap();
+        r1_evil_ids.push(vtx.id);
+        dag.insert_vertex(vtx);
+    }
+    for v in &mut vals[5..7] {
+        let vtx = DagVertex::sign(chain, dag_epoch, 2, v, r1_evil_ids.clone(), vec![]).unwrap();
+        dag.insert_vertex(vtx);
+    }
+    let split_brain_dag_blocked =
+        dag.is_committed_3round(&anchor_honest.id) && !dag.is_committed_3round(&anchor_evil.id);
+
+    // 4. Sybil Forged PoNC Share Flood: 50 forged shares with fake digests/unknown parents -> 0 accepted!
+    let seed = domain_hash("BYZ.SEED", &[b"epoch-0"]);
+    let mut share_dag = EpochShareDag::new(EpochId(0), seed, 4, PoncVmConfig::devnet_profile());
+    let mut forged_accepted = 0usize;
+    for fake_nonce in 0..50u64 {
+        let forged = ComputeShare {
+            id: Hash32::from_bytes([fake_nonce as u8; 32]),
+            epoch: EpochId(0),
+            author: vals[5].address(),
+            parents: vec![],
+            work: WorkProof::CpuVm {
+                nonce: fake_nonce,
+                digest: Hash32::ZERO, // Forged all-zero hash not matching `execute_ponc_vm`!
+            },
+            verified_weight: 999_999,
+            signal_bits: 0,
+            reward: None,
+        };
+        if share_dag.submit_share(forged).is_ok() {
+            forged_accepted += 1;
+        }
+    }
+    let sybil_share_flood_blocked = forged_accepted == 0;
+
+    // 5. A forged mountain of work cannot move the sealed rate by more than 1% in one epoch.
+    let mut rate = WorkPerCreditEma::new(1_000_000);
+    let spiked = rate.observe_epoch(u128::MAX / 4, Amount::from_bits(1));
+    let rate_spike_clamped = spiked > 1_000_000 && spiked <= 1_010_000;
+
+    let _ = ShardConfig::new(0);
+    let _ = ShardedFastPathCluster::new;
+    let _ = assign_validators_to_shards;
+
+    ByzantineAuditReport {
+        double_spend_blocked,
+        minority_collusion_blocked,
+        split_brain_dag_blocked,
+        sybil_share_flood_blocked,
+        rate_spike_clamped,
+    }
+}
+
+mod release_probe;
+pub use release_probe::release_probe;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_all_wire_crypto_and_zk_decoders_zero_panics() {
+        let count = run_all_decoder_fuzz_campaigns(0xc0ff_ee20_2611_2701, 2_500);
+        assert_eq!(count, 2_500);
+    }
+
+    #[test]
+    fn byzantine_two_of_seven_adversary_attacks_all_defeated() {
+        let report = run_byzantine_adversary_simulation();
+        assert_eq!(
+            report,
+            ByzantineAuditReport {
+                double_spend_blocked: true,
+                minority_collusion_blocked: true,
+                split_brain_dag_blocked: true,
+                sybil_share_flood_blocked: true,
+                rate_spike_clamped: true,
+            }
+        );
+    }
+}
