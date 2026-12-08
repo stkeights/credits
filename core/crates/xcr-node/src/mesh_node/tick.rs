@@ -325,6 +325,10 @@ impl NodeState {
                 self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
                 self.last_epoch_difficulty_q8 = None;
             }
+            if self.last_reward_policy_check.elapsed() >= Duration::from_millis(500) {
+                self.last_reward_policy_check = Instant::now();
+                self.refresh_reward_pubkey();
+            }
             self.check_peer_versions();
             self.dial_peers()?;
             self.drive_sync()?;
@@ -474,6 +478,7 @@ impl NodeState {
                 false
             }
         });
+        self.poll_seed_dns_refresh();
         let targets: Vec<SocketAddr> = self.known_targets.iter().copied().collect();
         for target_addr in targets {
             if self.sessions.contains_key(&target_addr) {

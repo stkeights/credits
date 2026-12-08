@@ -211,3 +211,165 @@ pub(super) fn send_encrypted(
     }
     Ok(())
 }
+
+/// Minimum interval between background non-blocking seed DNS re-resolutions when isolated (`connected_peers == 0`).
+pub const SEED_DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+const SEED_DNS_WORKER_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
+    if !matches!(
+        network,
+        NetworkProfile::TestnetBeta | NetworkProfile::Mainnet
+    ) {
+        return Vec::new();
+    }
+    let mut specs: Vec<String> = network
+        .seed_nodes()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    if let Ok(extra) = std::env::var("XCR_SEED_PEERS") {
+        for item in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !specs.iter().any(|existing| existing == item) {
+                specs.push(item.to_owned());
+            }
+        }
+    }
+    specs
+}
+
+pub(super) fn spawn_nonblocking_seed_dns_refresh(
+    specs: Vec<String>,
+    timeout: Duration,
+) -> mpsc::Receiver<Vec<SocketAddr>> {
+    use std::net::ToSocketAddrs;
+
+    let (outer_tx, outer_rx) = mpsc::channel::<Vec<SocketAddr>>();
+    let _ = thread::Builder::new()
+        .name("xcr-seed-dns".to_owned())
+        .spawn(move || {
+            let mut literal_or_resolved = Vec::new();
+            let mut dns_specs = Vec::new();
+            for spec in specs {
+                if let Ok(addr) = spec.parse::<SocketAddr>() {
+                    if !literal_or_resolved.contains(&addr) {
+                        literal_or_resolved.push(addr);
+                    }
+                } else {
+                    dns_specs.push(spec);
+                }
+            }
+            if !dns_specs.is_empty() {
+                let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
+                let pending = dns_specs.len();
+                for (idx, host_spec) in dns_specs.into_iter().enumerate() {
+                    let worker_tx = tx.clone();
+                    let _ = thread::spawn(move || {
+                        if let Ok(iter) = host_spec.to_socket_addrs() {
+                            let _ = worker_tx.send((idx, iter.collect()));
+                        } else {
+                            let _ = worker_tx.send((idx, Vec::new()));
+                        }
+                    });
+                }
+                drop(tx);
+                let deadline = Instant::now() + timeout;
+                let mut slots: Vec<Option<Vec<SocketAddr>>> = vec![None; pending];
+                let mut received = 0usize;
+                while received < pending {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match rx.recv_timeout(deadline - now) {
+                        Ok((idx, addrs)) => {
+                            if idx < slots.len() {
+                                slots[idx] = Some(addrs);
+                            }
+                            received += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for addrs in slots.into_iter().flatten() {
+                    for addr in addrs {
+                        if !literal_or_resolved.contains(&addr) {
+                            literal_or_resolved.push(addr);
+                        }
+                    }
+                }
+            }
+            let _ = outer_tx.send(literal_or_resolved);
+        });
+    outer_rx
+}
+
+impl NodeState {
+    /// Merges newly resolved seed `SocketAddr`s into `self.cfg.seed_peers` and `self.known_targets`,
+    /// returning how many new canonical seed addresses were added.
+    pub(super) fn absorb_resolved_seeds(&mut self, resolved: &[SocketAddr]) -> usize {
+        let mut added = 0usize;
+        for &addr in resolved {
+            let canonical = xcr_p2p::canonical_peer_addr(addr);
+            if canonical == self.actual_bind || canonical.port() == 0 {
+                continue;
+            }
+            let already_seed = self
+                .cfg
+                .seed_peers
+                .iter()
+                .any(|&s| xcr_p2p::canonical_peer_addr(s) == canonical);
+            if !already_seed {
+                self.cfg.seed_peers.push(addr);
+                added += 1;
+            }
+            if self.known_targets.contains(&canonical)
+                || self.known_targets.len() < MAX_KNOWN_TARGETS
+            {
+                self.known_targets.insert(canonical);
+            }
+        }
+        added
+    }
+
+    /// Polls any in-flight background seed DNS resolution and, when `connected_peers == 0` on
+    /// `TestnetBeta` or `Mainnet`, triggers a fresh non-blocking DNS refresh at most once every 30s.
+    pub(super) fn poll_seed_dns_refresh(&mut self) {
+        if let Some(rx) = &self.seed_dns_rx {
+            match rx.try_recv() {
+                Ok(resolved) => {
+                    self.seed_dns_rx = None;
+                    self.absorb_resolved_seeds(&resolved);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.seed_dns_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        if !matches!(
+            self.cfg.network,
+            NetworkProfile::TestnetBeta | NetworkProfile::Mainnet
+        ) {
+            return;
+        }
+        if peers_heard_within(&self.sessions, PEER_ONLINE_WINDOW) > 0 {
+            return;
+        }
+        if self
+            .last_seed_dns_refresh
+            .is_some_and(|t| t.elapsed() < SEED_DNS_REFRESH_INTERVAL)
+        {
+            return;
+        }
+        let specs = seed_specs_for_network(self.cfg.network);
+        self.last_seed_dns_refresh = Some(Instant::now());
+        if !specs.is_empty() {
+            self.seed_dns_rx = Some(spawn_nonblocking_seed_dns_refresh(
+                specs,
+                SEED_DNS_WORKER_TIMEOUT,
+            ));
+        }
+    }
+}

@@ -624,6 +624,7 @@ impl NodeState {
         );
         self.share_meta.clear();
         self.has_mined_current_epoch = false;
+        self.refresh_reward_pubkey();
         self.epoch_started_at = Instant::now();
         Ok(())
     }

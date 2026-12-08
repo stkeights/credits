@@ -117,7 +117,12 @@ mod gossip_outbox;
 mod gpu_prover;
 mod handovers;
 mod identity;
-pub use identity::{PAY_TO_FILE, pay_to_bytes, pay_to_pubkey};
+pub use identity::{
+    MAX_REWARD_POLICY_TARGETS, PAY_TO_FILE, PAY_TO_POLICY_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
+    RewardTargetSpec, SignedRewardPolicy, load_node_wallet_seed, load_reward_policy_from_dir,
+    pay_to_bytes, pay_to_handle_bytes, pay_to_pubkey, pay_to_target, read_pay_to_target,
+    resolve_epoch_reward_pubkey, reward_policy_digest, save_reward_policy_to_dir,
+};
 mod compute;
 mod dandelion_relay;
 mod fast_path_coordinator;
@@ -261,8 +266,12 @@ struct NodeState {
     last_wal_flush: Instant,
     ledger: PersistentLedger,
     local_address: Address,
+    fallback_node_pubkey: PublicKey,
     local_reward_pk: PublicKey,
     local_val_pk: PublicKey,
+    last_reward_policy_check: Instant,
+    last_seed_dns_refresh: Option<Instant>,
+    seed_dns_rx: Option<mpsc::Receiver<Vec<SocketAddr>>>,
     main_loop_mine_epoch: EpochId,
     main_loop_mine_nonce: u64,
     nat_detector: NatDetector,
@@ -339,6 +348,26 @@ pub(super) const fn effective_legacy_floor_bps(rules: &ProtocolRules) -> u16 {
 }
 
 impl NodeState {
+    /// Re-evaluates `pay_to.policy` and `pay_to.pub` against `self.ledger` for `self.active_epoch`
+    /// whenever this epoch has not yet committed a local share into `self.share_dag`.
+    pub(super) fn refresh_reward_pubkey(&mut self) -> bool {
+        if self.has_mined_current_epoch || self.share_meta.contains_key(&self.local_address) {
+            return false;
+        }
+        let resolved = resolve_epoch_reward_pubkey(
+            &self.cfg.data_dir,
+            self.active_epoch,
+            &self.ledger,
+            &self.fallback_node_pubkey,
+        );
+        if resolved != self.local_reward_pk {
+            self.local_reward_pk = resolved;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn fast_pay_min_fee_bits(&self) -> u64 {
         let r = self.rules.rules_at(self.active_epoch);
         if r.elastic_fee_rooms {

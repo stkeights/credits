@@ -64,6 +64,7 @@ pub mod free_transfers;
 pub mod group_pledges;
 pub mod group_tabs;
 pub mod guardian;
+pub mod handle_onboarding;
 pub mod handles;
 pub mod held_payments;
 mod helpers;
@@ -227,6 +228,7 @@ pub use drops::{
 pub use endorsements::*;
 pub use free_transfers::*;
 pub use group_pledges::*;
+pub use handle_onboarding::*;
 pub use handles::*;
 pub use held_payments::*;
 pub use htlc::*;

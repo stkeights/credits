@@ -173,6 +173,12 @@ impl NodeState {
             // Drain stronger PoNC shares discovered by background multi-core CPU worker threads:
             while let Ok(upgraded_share) = self.bg_ponc_pool.rx.try_recv() {
                 if upgraded_share.epoch == self.active_epoch
+                    && xcr_epoch_kernel::epoch::share_reward_key_allowed(
+                        active_rules,
+                        &upgraded_share,
+                        &self.local_val_pk,
+                        &self.local_reward_pk,
+                    )
                     && self.share_dag.upsert_best_cpu_share(upgraded_share.clone()) == Ok(true)
                 {
                     self.share_meta.insert(
@@ -200,6 +206,12 @@ impl NodeState {
             // Drain Tier-2 GPU `RecursiveZkState` shares produced when real epoch transactions flow:
             while let Ok(zk_share) = self.bg_gpu_zk_pool.rx.try_recv() {
                 if zk_share.epoch == self.active_epoch
+                    && xcr_epoch_kernel::epoch::share_reward_key_allowed(
+                        active_rules,
+                        &zk_share,
+                        &self.local_val_pk,
+                        &self.local_reward_pk,
+                    )
                     && self.share_dag.upsert_best_zk_share(zk_share.clone()) == Ok(true)
                 {
                     self.share_meta.insert(

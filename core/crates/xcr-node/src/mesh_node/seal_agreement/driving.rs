@@ -275,6 +275,7 @@ impl NodeState {
             &mut self.epoch_started_at,
             &mut self.has_mined_current_epoch,
         )?;
+        self.refresh_reward_pubkey();
         self.last_epoch_difficulty_q8 = Some(sealed_epoch_q8);
         let next_bounded_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
             self.rules.rules_at(self.active_epoch),

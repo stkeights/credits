@@ -92,7 +92,7 @@ pub fn resolve_recipient_destination(
     node_addr: SocketAddr,
 ) -> io::Result<(StealthMetaAddress, Option<Amount>, Option<String>)> {
     let contacts = wallet_path.map(|wp| LocalHandleBook::load(&cli_sidecar_path(wp, "aliases")));
-    let mut lookup = |name: &str| lookup_onchain_handle(name, node_addr);
+    let mut lookup = |name: &str| lookup_onchain_handle_with_pins(wallet_path, name, node_addr);
     let t = resolve_stealth_target(recipient_str, contacts.as_ref(), &mut lookup)?;
     Ok((t.meta, t.amount, t.memo))
 }
@@ -101,6 +101,16 @@ pub fn resolve_recipient_destination(
 /// short code (`xcrsid1_`) names. Both short codes and `@handle` replies are validated before
 /// returning `HandleLookup::Found`.
 pub fn lookup_onchain_handle(name: &str, node_addr: SocketAddr) -> io::Result<HandleLookup> {
+    lookup_onchain_handle_with_pins(None, name, node_addr)
+}
+
+/// [`lookup_onchain_handle`] with Trust-On-First-Use (`TOFU`) `@handle.xcr` key pinning against
+/// `<wallet>.handlepins` whenever `wallet_path_opt` is supplied.
+pub fn lookup_onchain_handle_with_pins(
+    wallet_path_opt: Option<&Path>,
+    name: &str,
+    node_addr: SocketAddr,
+) -> io::Result<HandleLookup> {
     if let Some(id) = xcr_crypto::parse_stealth_short_code(name) {
         return lookup_stealth_short_code(id, node_addr);
     }
@@ -120,9 +130,22 @@ pub fn lookup_onchain_handle(name: &str, node_addr: SocketAddr) -> io::Result<Ha
     match crate::handles::validate_handle_resolution_response(&canon, resp)? {
         NodeRpcResponse::HandleResolution {
             found: true,
+            owner,
             stealth_uri,
+            owner_since_epoch,
             ..
-        } => Ok(HandleLookup::Found { stealth_uri }),
+        } => {
+            if let Some(wp) = wallet_path_opt {
+                crate::handles::check_or_record_handle_tofu_pin(
+                    wp,
+                    &canon,
+                    &owner,
+                    &stealth_uri,
+                    owner_since_epoch,
+                )?;
+            }
+            Ok(HandleLookup::Found { stealth_uri })
+        }
         NodeRpcResponse::HandleResolution { .. } => Ok(HandleLookup::NotFound),
         other => Err(io::Error::other(format!("unexpected reply: {other:?}"))),
     }

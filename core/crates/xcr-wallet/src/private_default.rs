@@ -50,17 +50,22 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{Amount, EpochId, Hash32};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, sign_parallel_lane_pay};
 use xcr_stark_circuits::pool_tx::SHIELDED_ADDRESS_PREFIX;
 
+use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::pq_wallet::{
     build_spend_tx, cli_pool_scan, cli_pool_shield, consolidate_until_covered, submit,
 };
-use crate::{WalletFile, cli_get_balance, cli_get_status, cli_network, load_wallet_seed};
+use crate::{
+    WalletFile, cli_free_transfer_with_seed, cli_get_balance, cli_get_status, cli_network,
+    cli_sidecar_path, load_wallet_seed,
+};
 
 /// Said once, before a payment that goes public because the pool does not take deposits yet.
 pub const PUBLIC_UNTIL_POOL_OPENS: &str = "Public: the shielded pool does not take deposits on \
@@ -276,6 +281,140 @@ pub struct PaySent {
     pub confirmed_in: Duration,
 }
 
+/// Parses a direct payable `Account` destination (`address:...`, raw 64-hex, or an `xcr:` payment
+/// request wrapping one), returning `(target_addr, canonical_text, final_amount, final_memo)`.
+fn parse_public_account_target<'a>(
+    to: &'a str,
+    fallback_amount: Amount,
+    explicit_memo: &'a str,
+) -> Option<(Address, String, Amount, String)> {
+    let trimmed = to.trim();
+    if let Some(addr) = xcr_crypto::parse_payable_address(trimmed) {
+        return Some((
+            addr,
+            trimmed.to_owned(),
+            fallback_amount,
+            explicit_memo.trim().to_owned(),
+        ));
+    }
+    let req = PaymentRequestUri::parse(trimmed)?;
+    let rcpt = req.recipient.trim();
+    let addr = xcr_crypto::parse_payable_address(rcpt)?;
+    let final_amount = req
+        .amount
+        .filter(|a| !a.is_zero())
+        .unwrap_or(fallback_amount);
+    let final_memo = if !explicit_memo.trim().is_empty() {
+        explicit_memo.trim().to_owned()
+    } else {
+        match (req.invoice, req.memo) {
+            (Some(i), Some(m)) => format!("{i}: {m}"),
+            (i, m) => i.or(m).unwrap_or_default(),
+        }
+    };
+    Some((addr, rcpt.to_owned(), final_amount, final_memo))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pay_public_account_direct(
+    wallet_path: &WalletFile,
+    seed: &[u8; 32],
+    recipient_text: &str,
+    target_addr: Address,
+    shield_to: &crate::recipient_shield::ShieldTo<'_>,
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let free_resp = cli_free_transfer_with_seed(seed, recipient_text, amount, now_unix, node_addr)?;
+    match &free_resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            contract_id,
+            ..
+        } => {
+            crate::recipient_shield::remember_paid(seed, shield_to);
+            EncryptedActivityLog::append_and_persist(
+                &cli_sidecar_path(wallet_path, "history"),
+                seed,
+                "sent",
+                amount,
+                contract_id.to_hex(),
+                memo,
+            );
+            return Ok(free_resp);
+        }
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            message,
+            ..
+        } if message.contains("pay the normal fee") && !fee.is_zero() => {}
+        _ => return Ok(free_resp),
+    }
+
+    // All daily free transfers are used (or the transfer dips into the last 1.000000 XCR):
+    // settle directly between Accounts on lane 1 paying the fee.
+    let owner = xcr_sdk::account_keypair(seed).address();
+    let NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. } = rpc_call(
+        node_addr,
+        &NodeRpcRequest::GetDeedsAndEndorsements {
+            owner_or_subject: Some(owner),
+            lane_id: 1,
+        },
+        DEFAULT_RPC_TIMEOUT,
+    )?
+    else {
+        return Ok(free_resp);
+    };
+    let lane_fee = Amount::from_bits(fee.bits().max(MIN_BASE_FEE_BITS));
+    let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
+        &crate::cli_chain(),
+        seed,
+        &target_addr,
+        1,
+        next_lane_seq,
+        amount,
+        lane_fee,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let lane_resp = rpc_call(
+        node_addr,
+        &NodeRpcRequest::ParallelLanePay {
+            tx_id,
+            sender,
+            sender_pubkey,
+            recipient: target_addr,
+            lane_id: 1,
+            lane_seq: next_lane_seq,
+            amount,
+            fee: lane_fee,
+            signature_bytes,
+        },
+        DEFAULT_RPC_TIMEOUT,
+    )?;
+    if let NodeRpcResponse::ContractReceipt {
+        accepted: true,
+        contract_id,
+        ..
+    } = &lane_resp
+    {
+        crate::recipient_shield::remember_paid(seed, shield_to);
+        EncryptedActivityLog::append_and_persist(
+            &cli_sidecar_path(wallet_path, "history"),
+            seed,
+            "sent",
+            amount,
+            contract_id.to_hex(),
+            memo,
+        );
+    }
+    Ok(lane_resp)
+}
+
 /// Pays `amount` to `to` the way `choice` and the network's rules say (see [`route_payment`]):
 /// privately through the pool, after an auto-shield, or publicly from the Account.
 pub fn cli_pay(
@@ -290,6 +429,35 @@ pub fn cli_pay(
     let route = route_payment(to, choice, cli_pool_deposits_open(node_addr)?)
         .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
     if let PayRoute::Public { .. } = route {
+        if let Some((target_addr, rcpt_text, final_amount, final_memo)) =
+            parse_public_account_target(to, amount, memo)
+        {
+            let seed = load_wallet_seed(wallet_path)?;
+            let shield_to = crate::recipient_shield::ShieldTo {
+                text: Some(to.trim()),
+                private: None,
+                address: Some(target_addr),
+            };
+            crate::recipient_shield::gate(&seed, &shield_to, final_amount)?;
+            let started = Instant::now();
+            let answer = pay_public_account_direct(
+                wallet_path,
+                &seed,
+                &rcpt_text,
+                target_addr,
+                &shield_to,
+                final_amount,
+                fee,
+                &final_memo,
+                node_addr,
+            )?;
+            return Ok(PaySent {
+                route,
+                shield: None,
+                answer,
+                confirmed_in: started.elapsed(),
+            });
+        }
         let started = Instant::now();
         let answer = crate::cli_send_bulletproof_payment_with_memo(
             wallet_path,
@@ -426,5 +594,145 @@ mod tests {
         assert_eq!(load_pool_target(&wallet).unwrap(), Some(Amount::ZERO));
         assert_eq!(pool_target_path(&wallet), dir.join("w.wallet.pooltarget"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cli_pay_public_routes_payable_address_directly_and_stealth_via_bulletproof() {
+        use std::thread;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!("xcr-cli-pay-route-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let wallet = WalletFile::new(dir.join("payer.wallet"));
+        crate::save_wallet_seed(&wallet, &[0x21; 32]).unwrap();
+
+        let target_account = Address::from_bytes([0x7b; 32]);
+        let payable_text = xcr_crypto::format_payable_address(&target_account);
+        let stealth_uri = xcr_sdk::stealth_keypair(&[0x39; 32])
+            .meta_address()
+            .to_uri();
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xa101, Duration::from_millis(400)).unwrap();
+        let server_addr = server.local_addr();
+
+        let expected_account = target_account;
+        let server_thread = thread::spawn(move || {
+            let mut saw_free_transfer = false;
+            let mut saw_bulletproof = false;
+            while !(saw_free_transfer && saw_bulletproof) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: EpochId(0),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 1,
+                        state_root: Hash32::from_bytes([0x11; 32]),
+                        validator_address: Address::from_bytes([0x01; 32]),
+                    },
+                    NodeRpcRequest::FreeDailyTransfer {
+                        tx_id,
+                        recipient,
+                        amount,
+                        ..
+                    } => {
+                        assert_eq!(recipient, expected_account);
+                        saw_free_transfer = true;
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: tx_id,
+                            amount,
+                            new_state_root: Hash32::from_bytes([0x12; 32]),
+                            message: "settled free transfer".to_owned(),
+                        }
+                    }
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: true,
+                        balance: Amount::from_credits(100).unwrap(),
+                        nonce: 0,
+                        daily_limit: Amount::from_credits(250).unwrap(),
+                    },
+                    NodeRpcRequest::SubmitBulletproofFastPay { tx, .. } => {
+                        saw_bulletproof = true;
+                        NodeRpcResponse::FastPayReceipt {
+                            accepted: true,
+                            tx_id: tx.id,
+                            finality_latency_ms: 12,
+                            fee_worker: Amount::from_bits(425),
+                            fee_burned: Amount::from_bits(75),
+                            new_state_root: Hash32::from_bytes([0x13; 32]),
+                            message: "accepted".to_owned(),
+                        }
+                    }
+                    NodeRpcRequest::AnnounceStealthOutputV2 { .. } => {
+                        NodeRpcResponse::AckStealthAnnounce
+                    }
+                    other => panic!("unexpected RPC in cli_pay routing test: {other:?}"),
+                };
+                server
+                    .send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode())
+                    .unwrap();
+            }
+            // Drain optional stealth memo announcement if it arrives after FastPayReceipt:
+            if let Ok((src, pkt)) = server.recv_packet()
+                && matches!(
+                    NodeRpcRequest::decode(&pkt.frame.payload),
+                    Some(NodeRpcRequest::AnnounceStealthOutputV2 { .. })
+                )
+            {
+                let _ = server.send_1rtt_raw(
+                    src,
+                    ChannelTag::ClientRpcResponse,
+                    &NodeRpcResponse::AckStealthAnnounce.encode(),
+                );
+            }
+        });
+
+        // 1. Public route (`--public` works on every network profile) to `address:...` dispatches
+        // directly to the Account (`FreeDailyTransfer` -> `ContractReceipt`):
+        let sent_public = cli_pay(
+            &wallet,
+            &payable_text,
+            Amount::from_credits(5).unwrap(),
+            "invoice-1",
+            Amount::from_bits(500),
+            server_addr,
+            PayChoice::Public,
+        )
+        .unwrap();
+        assert_eq!(sent_public.route, PayRoute::Public { why: None });
+        assert!(sent_public.shield.is_none());
+        assert!(matches!(
+            sent_public.answer,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ));
+
+        // 2. Public route (`--public`) to a stealth URI (`address/private:...`) continues using
+        // `cli_send_bulletproof_payment_with_memo` (`FastPayReceipt`):
+        let sent_stealth = cli_pay(
+            &wallet,
+            &stealth_uri,
+            Amount::from_credits(3).unwrap(),
+            "coffee",
+            Amount::from_bits(500),
+            server_addr,
+            PayChoice::Public,
+        )
+        .unwrap();
+        assert_eq!(sent_stealth.route, PayRoute::Public { why: None });
+        assert!(sent_stealth.shield.is_none());
+        assert!(matches!(
+            sent_stealth.answer,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ));
+
+        server_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

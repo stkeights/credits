@@ -61,14 +61,23 @@ pub use self_update::{
 };
 
 pub use mesh_node::{
-    GpuWorkerLimits, GpuWorkerProver, GpuZkBatchProver, MeshPeerConfig, NETWORK_FILE, PAY_TO_FILE,
-    PEERS_FILE, check_data_folder_network, current_ponc_miner_threads, gpu_zk_device_name,
-    is_gpu_zk_boost_enabled, local_gpu_zk_evals_per_sec, local_ponc_epoch_weight,
-    local_ponc_hashrate_hps, pay_to_bytes, pay_to_pubkey, register_gpu_zk_prover, run_mesh_peer,
-    run_mesh_peer_with_reward_pubkey, set_aside_refused_data_folder, set_gpu_zk_boost_enabled,
-    set_ponc_miner_threads, start_gpu_worker,
+    GpuWorkerLimits, GpuWorkerProver, GpuZkBatchProver, MAX_REWARD_POLICY_TARGETS, MeshPeerConfig,
+    NETWORK_FILE, PAY_TO_FILE, PAY_TO_POLICY_FILE, PEERS_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
+    RewardTargetSpec, SEED_DNS_REFRESH_INTERVAL, SignedRewardPolicy, check_data_folder_network,
+    current_ponc_miner_threads, gpu_zk_device_name, is_gpu_zk_boost_enabled, load_node_wallet_seed,
+    load_reward_policy_from_dir, local_gpu_zk_evals_per_sec, local_ponc_epoch_weight,
+    local_ponc_hashrate_hps, pay_to_bytes, pay_to_handle_bytes, pay_to_pubkey, pay_to_target,
+    read_pay_to_target, register_gpu_zk_prover, resolve_epoch_reward_pubkey, reward_policy_digest,
+    run_mesh_peer, run_mesh_peer_with_reward_pubkey, save_reward_policy_to_dir,
+    set_aside_refused_data_folder, set_gpu_zk_boost_enabled, set_ponc_miner_threads,
+    start_gpu_worker,
 };
 pub use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
+pub use xcr_crypto::format_payable_address as format_node_payable_address;
+pub use xcr_primitives::{
+    Address as NodeAddress, Amount as NodeAmount, EpochId as NodeEpochId,
+    hex_encode as node_hex_encode,
+};
 
 /// The local devnet's genesis rules, which unit tests run contract handlers under.
 #[cfg(test)]

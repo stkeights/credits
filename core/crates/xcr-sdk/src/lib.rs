@@ -48,6 +48,7 @@ pub mod bundle_plans;
 pub mod cash_links;
 pub mod cold_sign;
 pub mod deeds;
+pub mod device_pairing;
 pub mod duress_policy;
 pub mod endorsements;
 pub mod estate_seal;
@@ -175,6 +176,11 @@ pub use deposit_filter::{deposit_filter_digest, sign_deposit_filter, verify_shie
 pub use desktop_update::{
     DesktopUpdateManifest, ReleaseProtocol, UPDATE_MANIFEST_FORMAT, decode_hex_32, decode_hex_64,
     derive_hybrid_release_keypair, derive_release_signing_keypair,
+};
+pub use device_pairing::{
+    DevicePairingReceiver, MAX_PAIRING_HANDLE_HINT_BYTES, PAIRING_BUNDLE_PREFIX,
+    PAIRING_REQUEST_PREFIX, PAIRING_WORD_COUNT, approve_device_pairing,
+    derive_pairing_verification_words, verify_pairing_words_ct,
 };
 pub use drops::{
     SignedDrop, SignedDropClaim, decode_drop_uri, drop_claim_digest, drop_claim_key_root,

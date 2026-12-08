@@ -36,17 +36,26 @@
 //! proofs, supply, admin requests and the Mainnet genesis unlock.
 
 use crate::wallet_file::WalletFile;
+use std::fs;
 use std::io;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use xcr_consensus::NetworkProfile;
+use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
+use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_state::{StateInclusionProof, StateLeaf};
 
-use crate::wallet_file::{cli_read_activity_history, load_wallet_seed};
+use crate::wallet_file::{
+    cli_network, cli_read_activity_history, load_wallet_seed, network_file_name,
+};
 
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(8);
+const ROOT_PIN_MAGIC: [u8; 8] = *b"XCRRPIN1";
+const MAX_ROOT_PIN_ENTRIES: usize = 64;
 
 /// Sends one request to a node and waits for its answer: [`xcr_p2p::rpc_call`], and the one
 /// place every request this crate makes goes through. A wallet opened with its duress PIN
@@ -119,6 +128,214 @@ pub fn cli_get_telemetry(node_addr: SocketAddr) -> io::Result<NodeRpcResponse> {
     cli_get_status(node_addr)
 }
 
+/// Sidecar path (`<wallet>.rootpin`) holding AEAD-sealed monotonic `(epoch, state_root)` pins
+/// for non-loopback remote RPC nodes keyed by `(network, node_ip_class)`.
+pub fn root_pin_path(wallet_path: &Path) -> PathBuf {
+    let mut name = wallet_path.as_os_str().to_owned();
+    name.push(".rootpin");
+    PathBuf::from(name)
+}
+
+/// Classifies `node_addr` into `"public"` or `"lan"` for monotonic root pinning, or `None` for
+/// loopback nodes (`127.0.0.1` / `::1`) so ephemeral local dev/test nodes can restart freely.
+pub fn node_ip_class(node_addr: SocketAddr) -> Option<&'static str> {
+    let canon = xcr_p2p::canonical_peer_addr(node_addr);
+    if canon.ip().is_loopback() {
+        None
+    } else if xcr_p2p::is_public_ip(&canon.ip()) {
+        Some("public")
+    } else {
+        Some("lan")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootPinEntry {
+    network: String,
+    ip_class: String,
+    highest_epoch: u64,
+    state_root: Hash32,
+}
+
+fn load_root_pins(pin_path: &Path, seed: &[u8; 32]) -> io::Result<Vec<RootPinEntry>> {
+    let raw = match fs::read(pin_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    if raw.len() < 8 + 12 + 4 + 16 || raw[..8] != ROOT_PIN_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: malformed <wallet>.rootpin header",
+        ));
+    }
+    let nonce: [u8; 12] = raw[8..20].try_into().expect("12-byte nonce");
+    let tag_start = raw.len() - 16;
+    let tag: [u8; 16] = raw[tag_start..].try_into().expect("16-byte tag");
+    let mut data = raw[20..tag_start].to_vec();
+    let mut key = domain_hash("XCR.WALLET.ROOTPIN_KEY.V1", &[seed]).0;
+    let ok = open_in_place(&key, &nonce, &ROOT_PIN_MAGIC, &mut data, &tag);
+    zeroize_bytes(&mut key);
+    if !ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: <wallet>.rootpin failed AEAD authentication tag check",
+        ));
+    }
+    let mut pos = 0usize;
+    let take_u32 = |buf: &[u8], p: &mut usize| -> Option<u32> {
+        let s = buf.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let take_str = |buf: &[u8], p: &mut usize| -> Option<String> {
+        let len = take_u32(buf, p)? as usize;
+        if len > 64 {
+            return None;
+        }
+        let s = buf.get(*p..*p + len)?;
+        *p += len;
+        String::from_utf8(s.to_vec()).ok()
+    };
+    let Some(count) = take_u32(&data, &mut pos) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated <wallet>.rootpin entry count",
+        ));
+    };
+    if count as usize > MAX_ROOT_PIN_ENTRIES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "<wallet>.rootpin exceeded entry bound",
+        ));
+    }
+    let mut entries = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (Some(network), Some(ip_class)) =
+            (take_str(&data, &mut pos), take_str(&data, &mut pos))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed <wallet>.rootpin entry key",
+            ));
+        };
+        let Some(ep_bytes) = data.get(pos..pos + 8) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated <wallet>.rootpin epoch",
+            ));
+        };
+        pos += 8;
+        let highest_epoch = u64::from_le_bytes(ep_bytes.try_into().expect("8 bytes"));
+        let Some(root_bytes) = data.get(pos..pos + 32) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated <wallet>.rootpin state_root",
+            ));
+        };
+        pos += 32;
+        let state_root = Hash32::from_bytes(root_bytes.try_into().expect("32 bytes"));
+        entries.push(RootPinEntry {
+            network,
+            ip_class,
+            highest_epoch,
+            state_root,
+        });
+    }
+    Ok(entries)
+}
+
+fn save_root_pins(pin_path: &Path, seed: &[u8; 32], entries: &[RootPinEntry]) -> io::Result<()> {
+    let mut pt = Vec::with_capacity(4 + entries.len() * 64);
+    pt.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        pt.extend_from_slice(&(e.network.len() as u32).to_le_bytes());
+        pt.extend_from_slice(e.network.as_bytes());
+        pt.extend_from_slice(&(e.ip_class.len() as u32).to_le_bytes());
+        pt.extend_from_slice(e.ip_class.as_bytes());
+        pt.extend_from_slice(&e.highest_epoch.to_le_bytes());
+        pt.extend_from_slice(e.state_root.as_bytes());
+    }
+    let mut nonce = [0u8; 12];
+    os_random_fill(&mut nonce);
+    let mut key = domain_hash("XCR.WALLET.ROOTPIN_KEY.V1", &[seed]).0;
+    let tag = seal_in_place(&key, &nonce, &ROOT_PIN_MAGIC, &mut pt);
+    zeroize_bytes(&mut key);
+
+    let mut out = Vec::with_capacity(8 + 12 + pt.len() + 16);
+    out.extend_from_slice(&ROOT_PIN_MAGIC);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&pt);
+    out.extend_from_slice(&tag);
+    xcr_sdk::owner_only::write_owner_only_file(pin_path, &out)
+}
+
+/// Enforces and records monotonic `(highest_epoch, state_root)` pinning in `<wallet>.rootpin`
+/// when querying a non-loopback remote node (`!node_addr.ip().is_loopback()`).
+///
+/// Rejects any reply whose `epoch < highest_epoch` (rollback attack) or whose same-epoch
+/// `state_root != pinned_root` (equivocation attack).
+pub fn enforce_monotonic_root_pin(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    network: NetworkProfile,
+    node_addr: SocketAddr,
+    epoch: EpochId,
+    state_root: Hash32,
+) -> io::Result<()> {
+    let Some(ip_class) = node_ip_class(node_addr) else {
+        return Ok(());
+    };
+    if state_root == Hash32::ZERO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: refusing to pin all-zero state_root",
+        ));
+    }
+    let net_name = network_file_name(network);
+    let pin_path = root_pin_path(wallet_path);
+    let mut entries = load_root_pins(&pin_path, seed)?;
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.network == net_name && e.ip_class == ip_class)
+    {
+        if epoch.0 < existing.highest_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SECURITY ALERT: remote node {node_addr} rolled back epoch from {} to {}!",
+                    existing.highest_epoch, epoch.0
+                ),
+            ));
+        }
+        if epoch.0 == existing.highest_epoch {
+            if state_root != existing.state_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SECURITY ALERT: remote node {node_addr} equivocated state_root at epoch {} (got {state_root}, pinned {})!",
+                        epoch.0, existing.state_root
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        existing.highest_epoch = epoch.0;
+        existing.state_root = state_root;
+    } else {
+        if entries.len() >= MAX_ROOT_PIN_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push(RootPinEntry {
+            network: net_name.to_owned(),
+            ip_class: ip_class.to_owned(),
+            highest_epoch: epoch.0,
+            state_root,
+        });
+    }
+    save_root_pins(&pin_path, seed, &entries)
+}
+
 /// Queries and cryptographically verifies a `<256-byte` Merkle `StateInclusionProof`
 /// against a caller-pinned `expected_state_root` (such as `MobileLightClient::latest_state_root`
 /// or a peer-corroborated `AuthenticatedStateTree` root).
@@ -139,12 +356,33 @@ pub fn cli_verify_light_balance_against_root(
     verify_light_account_for_address(address, node_addr, Some(expected_state_root))
 }
 
+/// Verifies the wallet's `Account` Merkle `StateInclusionProof` directly against a quorum-certified
+/// [`xcr_sdk::MobileLightClient`] header root and circulating supply bound.
+pub fn cli_verify_light_balance_with_light_client(
+    wallet_path: &WalletFile,
+    node_addr: SocketAddr,
+    light_client: &xcr_sdk::MobileLightClient,
+) -> io::Result<(Address, Amount, u64, usize, Hash32)> {
+    let verified = cli_verify_light_balance_against_root(
+        wallet_path,
+        node_addr,
+        light_client.latest_state_root,
+    )?;
+    if verified.1 > light_client.circulating_supply {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: LightAccountProof balance exceeds certified MobileLightClient circulating_supply!",
+        ));
+    }
+    Ok(verified)
+}
+
 /// Queries and cryptographically verifies a `<256-byte` Merkle `StateInclusionProof`
 /// so a lightweight wallet never blindly trusts an RPC node's reported balance.
 ///
-/// Cross-checks that `GetStatus` exposes a live non-zero `state_root` and bounds the reported
-/// balance against `circulating_supply`, while rejecting any `Hash32::ZERO` `authenticated_root`.
-/// Call [`cli_verify_light_balance_against_root`] when pinning to a quorum-certified header root.
+/// Binds `GetLightAccountProof`'s `authenticated_root` strictly to `GetStatus`'s `state_root`
+/// (retrying once across an epoch boundary), bounds the reported balance against
+/// `circulating_supply`, and enforces local monotonic `(epoch, state_root)` pinning on remote nodes.
 pub fn cli_verify_light_balance(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
@@ -152,47 +390,231 @@ pub fn cli_verify_light_balance(
     let master = load_wallet_seed(wallet_path)?;
     let kp = xcr_sdk::account_keypair(&master);
     let address = kp.address();
+    let network = cli_network();
 
-    let (status_root, mut max_supply) = query_live_status_root_and_supply(node_addr)?;
+    let (status_epoch, status_root, max_supply) =
+        query_live_status_epoch_root_and_supply(node_addr)?;
     if status_root == Hash32::ZERO {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SECURITY ALERT: node GetStatus returned an uninitialized all-zero state_root",
         ));
     }
+    enforce_monotonic_root_pin(
+        wallet_path.path(),
+        &master,
+        network,
+        node_addr,
+        status_epoch,
+        status_root,
+    )?;
 
-    let verified = verify_light_account_for_address(address, node_addr, None)?;
+    match verify_light_account_for_address(address, node_addr, Some(status_root)) {
+        Ok(verified) if verified.1 <= max_supply => Ok(verified),
+        Ok(_) | Err(_) => {
+            // An epoch seal may have landed between `GetStatus` and `GetLightAccountProof`:
+            // re-fetch status once and require strict root + supply agreement on the retry.
+            let (retry_epoch, retry_root, retry_supply) =
+                query_live_status_epoch_root_and_supply(node_addr)?;
+            if retry_root == Hash32::ZERO {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SECURITY ALERT: node GetStatus returned an uninitialized all-zero state_root",
+                ));
+            }
+            if retry_epoch.0 < status_epoch.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SECURITY ALERT: node {node_addr} rolled back epoch from {} to {} during verification!",
+                        status_epoch.0, retry_epoch.0
+                    ),
+                ));
+            }
+            enforce_monotonic_root_pin(
+                wallet_path.path(),
+                &master,
+                network,
+                node_addr,
+                retry_epoch,
+                retry_root,
+            )?;
+            let verified = verify_light_account_for_address(address, node_addr, Some(retry_root))?;
+            if verified.1 > retry_supply {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SECURITY ALERT: LightAccountProof balance exceeds node GetStatus circulating_supply!",
+                ));
+            }
+            Ok(verified)
+        }
+    }
+}
+
+/// Multi-peer corroborated light-client balance verification: queries `GetStatus` from
+/// `witness_peers`, requires every reachable witness at the same epoch to agree on `state_root`,
+/// and verifies the Merkle `StateInclusionProof` from `primary_node` against that corroborated root.
+pub fn cli_verify_light_balance_corroborated(
+    wallet_path: &WalletFile,
+    primary_node: SocketAddr,
+    witness_peers: &[SocketAddr],
+) -> io::Result<(Address, Amount, u64, usize, Hash32)> {
+    let primary_canon = xcr_p2p::canonical_peer_addr(primary_node);
+    let mut distinct_witnesses: Vec<SocketAddr> = Vec::with_capacity(witness_peers.len());
+    for &peer in witness_peers {
+        let canon = xcr_p2p::canonical_peer_addr(peer);
+        if canon != primary_canon
+            && !distinct_witnesses
+                .iter()
+                .any(|p| xcr_p2p::canonical_peer_addr(*p) == canon)
+        {
+            distinct_witnesses.push(peer);
+        }
+    }
+    if distinct_witnesses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "light balance corroboration requires at least one witness peer distinct from primary_node",
+        ));
+    }
+
+    let master = load_wallet_seed(wallet_path)?;
+    let address = xcr_sdk::account_keypair(&master).address();
+    let network = cli_network();
+
+    let (mut primary_epoch, mut primary_root, mut max_supply) =
+        query_live_status_epoch_root_and_supply(primary_node)?;
+    if primary_root == Hash32::ZERO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: primary node returned an uninitialized all-zero state_root",
+        ));
+    }
+    enforce_monotonic_root_pin(
+        wallet_path.path(),
+        &master,
+        network,
+        primary_node,
+        primary_epoch,
+        primary_root,
+    )?;
+
+    let mut witness_observations: Vec<(SocketAddr, EpochId, Hash32, Amount)> =
+        Vec::with_capacity(distinct_witnesses.len());
+    for &witness in &distinct_witnesses {
+        let Ok((w_epoch, w_root, w_supply)) = query_live_status_epoch_root_and_supply(witness)
+        else {
+            continue;
+        };
+        if w_root == Hash32::ZERO {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SECURITY ALERT: witness peer {witness} returned an uninitialized all-zero state_root"
+                ),
+            ));
+        }
+        enforce_monotonic_root_pin(
+            wallet_path.path(),
+            &master,
+            network,
+            witness,
+            w_epoch,
+            w_root,
+        )?;
+        witness_observations.push((witness, w_epoch, w_root, w_supply));
+    }
+
+    if witness_observations.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "no witness peers were reachable to corroborate state_root",
+        ));
+    }
+
+    // If an epoch boundary crossed right after reading `primary_node` so witnesses are already
+    // on the next epoch, refresh `primary_node` once before checking same-epoch unanimity.
+    if !witness_observations
+        .iter()
+        .any(|(_, ep, _, _)| *ep == primary_epoch)
+        && witness_observations
+            .iter()
+            .any(|(_, ep, _, _)| ep.0 > primary_epoch.0)
+    {
+        let (re_epoch, re_root, re_supply) = query_live_status_epoch_root_and_supply(primary_node)?;
+        if re_root == Hash32::ZERO || re_epoch.0 < primary_epoch.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SECURITY ALERT: primary node returned invalid status on epoch refresh",
+            ));
+        }
+        enforce_monotonic_root_pin(
+            wallet_path.path(),
+            &master,
+            network,
+            primary_node,
+            re_epoch,
+            re_root,
+        )?;
+        primary_epoch = re_epoch;
+        primary_root = re_root;
+        max_supply = re_supply;
+    }
+
+    let mut corroborated_count = 0usize;
+    for &(witness, w_epoch, w_root, w_supply) in &witness_observations {
+        if w_epoch == primary_epoch {
+            if w_root != primary_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SECURITY ALERT: witness peer {witness} disagreed on state_root at epoch {} (witness {w_root}, primary {primary_root})!",
+                        primary_epoch.0
+                    ),
+                ));
+            }
+            corroborated_count += 1;
+            if w_supply < max_supply {
+                max_supply = w_supply;
+            }
+        }
+    }
+    if corroborated_count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!(
+                "no reachable witness peer at epoch {} corroborated primary node's state_root",
+                primary_epoch.0
+            ),
+        ));
+    }
+
+    let verified = verify_light_account_for_address(address, primary_node, Some(primary_root))?;
     if verified.1 > max_supply {
-        let (retry_root, retry_supply) = query_live_status_root_and_supply(node_addr)?;
-        if retry_root == Hash32::ZERO {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "SECURITY ALERT: node GetStatus returned an uninitialized all-zero state_root",
-            ));
-        }
-        max_supply = retry_supply;
-        if verified.1 > max_supply {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "SECURITY ALERT: LightAccountProof balance exceeds node GetStatus circulating_supply!",
-            ));
-        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: LightAccountProof balance exceeds corroborated circulating_supply!",
+        ));
     }
     Ok(verified)
 }
 
-fn query_live_status_root_and_supply(node_addr: SocketAddr) -> io::Result<(Hash32, Amount)> {
+fn query_live_status_epoch_root_and_supply(
+    node_addr: SocketAddr,
+) -> io::Result<(EpochId, Hash32, Amount)> {
     match cli_get_status(node_addr)? {
         NodeRpcResponse::Status {
+            epoch,
             state_root,
             circulating_supply,
             ..
         }
         | NodeRpcResponse::NetworkTelemetry {
+            epoch,
             state_root,
             circulating_supply,
             ..
-        } => Ok((state_root, circulating_supply)),
+        } => Ok((epoch, state_root, circulating_supply)),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unexpected GetStatus reply: {other:?}"),
@@ -462,5 +884,321 @@ mod tests {
             inclusion_proof_bytes: branch.to_bytes(),
         };
         assert!(verify_light_account_proof_response(addr, zero_root_resp, None).is_err());
+    }
+
+    #[test]
+    fn monotonic_root_pin_blocks_remote_rollback_equivocation_and_disk_tampering() {
+        let dir = std::env::temp_dir().join(format!("xcr-rootpin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("client.wallet");
+        let seed = [0x44; 32];
+
+        let loopback: SocketAddr = "127.0.0.1:9400".parse().unwrap();
+        let remote_pub_a: SocketAddr = "198.51.100.10:9400".parse().unwrap(); // documentation IP -> "lan"
+        let remote_wan_1: SocketAddr = "8.8.8.8:9400".parse().unwrap(); // public IP -> "public"
+        let remote_wan_2: SocketAddr = "1.1.1.1:9400".parse().unwrap(); // public IP -> "public"
+
+        assert_eq!(node_ip_class(loopback), None);
+        assert_eq!(node_ip_class(remote_pub_a), Some("lan"));
+        assert_eq!(node_ip_class(remote_wan_1), Some("public"));
+
+        let r5 = Hash32::from_bytes([0x51; 32]);
+        let r5_forged = Hash32::from_bytes([0x52; 32]);
+        let r6 = Hash32::from_bytes([0x61; 32]);
+
+        // Loopback never writes a rootpin:
+        enforce_monotonic_root_pin(
+            &wallet_path,
+            &seed,
+            NetworkProfile::Mainnet,
+            loopback,
+            EpochId(10),
+            r5,
+        )
+        .unwrap();
+        assert!(!root_pin_path(&wallet_path).exists());
+
+        // First observation on public WAN at epoch 5 pins (5, r5):
+        enforce_monotonic_root_pin(
+            &wallet_path,
+            &seed,
+            NetworkProfile::Mainnet,
+            remote_wan_1,
+            EpochId(5),
+            r5,
+        )
+        .unwrap();
+        assert!(root_pin_path(&wallet_path).exists());
+
+        // Same epoch & same root from another public WAN peer succeeds:
+        enforce_monotonic_root_pin(
+            &wallet_path,
+            &seed,
+            NetworkProfile::Mainnet,
+            remote_wan_2,
+            EpochId(5),
+            r5,
+        )
+        .unwrap();
+
+        // Equivocation at same epoch (5, r5_forged != r5) is rejected!
+        let eq_err = enforce_monotonic_root_pin(
+            &wallet_path,
+            &seed,
+            NetworkProfile::Mainnet,
+            remote_wan_2,
+            EpochId(5),
+            r5_forged,
+        )
+        .unwrap_err();
+        assert!(eq_err.to_string().contains("equivocated state_root"));
+
+        // Rollback to epoch 4 is rejected!
+        let rb_err = enforce_monotonic_root_pin(
+            &wallet_path,
+            &seed,
+            NetworkProfile::Mainnet,
+            remote_wan_2,
+            EpochId(4),
+            r5,
+        )
+        .unwrap_err();
+        assert!(rb_err.to_string().contains("rolled back epoch"));
+
+        // Forward advance to epoch 6 updates the pin:
+        enforce_monotonic_root_pin(
+            &wallet_path,
+            &seed,
+            NetworkProfile::Mainnet,
+            remote_wan_1,
+            EpochId(6),
+            r6,
+        )
+        .unwrap();
+        assert!(
+            enforce_monotonic_root_pin(
+                &wallet_path,
+                &seed,
+                NetworkProfile::Mainnet,
+                remote_wan_2,
+                EpochId(5),
+                r5,
+            )
+            .is_err()
+        );
+
+        // Tampering with `<wallet>.rootpin` on disk fails AEAD tag check:
+        let pin_file = root_pin_path(&wallet_path);
+        let mut raw = fs::read(&pin_file).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        fs::write(&pin_file, &raw).unwrap();
+        let tamper_err = enforce_monotonic_root_pin(
+            &wallet_path,
+            &seed,
+            NetworkProfile::Mainnet,
+            remote_wan_1,
+            EpochId(7),
+            Hash32::from_bytes([0x71; 32]),
+        )
+        .unwrap_err();
+        assert!(tamper_err.to_string().contains("AEAD"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_verify_light_balance_detects_status_root_mismatch_and_corroborates_witnesses() {
+        use std::thread;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!("xcr-light-corr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let wallet = WalletFile::new(dir.join("light.wallet"));
+        crate::save_wallet_seed(&wallet, &[0x35; 32]).unwrap();
+        let wallet_seed = load_wallet_seed(&wallet).unwrap();
+        let addr = xcr_sdk::account_keypair(&wallet_seed).address();
+
+        let honest_leaf = StateLeaf {
+            address: addr,
+            balance: Amount::from_credits(42).unwrap(),
+            nonce: 2,
+            daily_limit: Amount::from_credits(250).unwrap(),
+            daily_spent: Amount::ZERO,
+            current_day: 0,
+        };
+        let honest_tree = AuthenticatedStateTree::build(vec![honest_leaf]);
+        let (_, honest_branch) = honest_tree.prove(&addr).unwrap();
+        let honest_root = honest_tree.root();
+
+        let rogue_leaf = StateLeaf {
+            balance: Amount::from_credits(999).unwrap(),
+            ..honest_leaf
+        };
+        let rogue_tree = AuthenticatedStateTree::build(vec![rogue_leaf]);
+        let (_, rogue_branch) = rogue_tree.prove(&addr).unwrap();
+        let rogue_root = rogue_tree.root();
+
+        // 1. Rogue node returning honest `status_root` in `GetStatus` but a self-consistent
+        // `rogue_root` in `GetLightAccountProof` must be caught by `cli_verify_light_balance`:
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop_rogue = Arc::new(AtomicBool::new(false));
+        let stop_rogue_srv = Arc::clone(&stop_rogue);
+        let mut rogue_ep =
+            DatagramEndpoint::bind_loopback(0xa201, Duration::from_millis(200)).unwrap();
+        let rogue_addr = rogue_ep.local_addr();
+        let rogue_proof_bytes = rogue_branch.to_bytes();
+        let rogue_handle = thread::spawn(move || {
+            while !stop_rogue_srv.load(Ordering::SeqCst) {
+                let Ok((src, pkt)) = rogue_ep.recv_packet() else {
+                    continue;
+                };
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: EpochId(3),
+                        circulating_supply: Amount::from_credits(5_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 10,
+                        state_root: honest_root,
+                        validator_address: Address::from_bytes([0x01; 32]),
+                    },
+                    NodeRpcRequest::GetLightAccountProof { .. } => {
+                        NodeRpcResponse::LightAccountProof {
+                            found: true,
+                            authenticated_root: rogue_root,
+                            balance: rogue_leaf.balance,
+                            nonce: rogue_leaf.nonce,
+                            daily_limit: rogue_leaf.daily_limit,
+                            daily_spent: rogue_leaf.daily_spent,
+                            current_day: rogue_leaf.current_day,
+                            inclusion_proof_bytes: rogue_proof_bytes.clone(),
+                        }
+                    }
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                let _ = rogue_ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let mismatch_err = cli_verify_light_balance(&wallet, rogue_addr).unwrap_err();
+        assert!(mismatch_err.to_string().contains("authenticated_root"));
+        stop_rogue.store(true, Ordering::SeqCst);
+        rogue_handle.join().unwrap();
+
+        // 2. Witness corroboration succeeds when witnesses agree on `honest_root`, and fails when
+        // any witness at the same epoch reports a conflicting root:
+        let stop_corr = Arc::new(AtomicBool::new(false));
+        let mut primary_ep =
+            DatagramEndpoint::bind_loopback(0xa202, Duration::from_millis(200)).unwrap();
+        let primary_addr = primary_ep.local_addr();
+        let mut witness_ok_ep =
+            DatagramEndpoint::bind_loopback(0xa203, Duration::from_millis(200)).unwrap();
+        let witness_ok_addr = witness_ok_ep.local_addr();
+        let mut witness_bad_ep =
+            DatagramEndpoint::bind_loopback(0xa204, Duration::from_millis(200)).unwrap();
+        let witness_bad_addr = witness_bad_ep.local_addr();
+
+        let honest_proof_bytes = honest_branch.to_bytes();
+        let sc1 = Arc::clone(&stop_corr);
+        let p_thread = thread::spawn(move || {
+            while !sc1.load(Ordering::SeqCst) {
+                let Ok((src, pkt)) = primary_ep.recv_packet() else {
+                    continue;
+                };
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: EpochId(8),
+                        circulating_supply: Amount::from_credits(5_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 20,
+                        state_root: honest_root,
+                        validator_address: Address::from_bytes([0x02; 32]),
+                    },
+                    NodeRpcRequest::GetLightAccountProof { .. } => {
+                        NodeRpcResponse::LightAccountProof {
+                            found: true,
+                            authenticated_root: honest_root,
+                            balance: honest_leaf.balance,
+                            nonce: honest_leaf.nonce,
+                            daily_limit: honest_leaf.daily_limit,
+                            daily_spent: honest_leaf.daily_spent,
+                            current_day: honest_leaf.current_day,
+                            inclusion_proof_bytes: honest_proof_bytes.clone(),
+                        }
+                    }
+                    other => panic!("unexpected primary req: {other:?}"),
+                };
+                let _ =
+                    primary_ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let sc2 = Arc::clone(&stop_corr);
+        let w_ok_thread = thread::spawn(move || {
+            while !sc2.load(Ordering::SeqCst) {
+                let Ok((src, pkt)) = witness_ok_ep.recv_packet() else {
+                    continue;
+                };
+                let _ = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                let resp = NodeRpcResponse::Status {
+                    epoch: EpochId(8),
+                    circulating_supply: Amount::from_credits(5_000).unwrap(),
+                    total_burned: Amount::ZERO,
+                    finalized_tx_count: 20,
+                    state_root: honest_root,
+                    validator_address: Address::from_bytes([0x03; 32]),
+                };
+                let _ =
+                    witness_ok_ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let sc3 = Arc::clone(&stop_corr);
+        let w_bad_thread = thread::spawn(move || {
+            while !sc3.load(Ordering::SeqCst) {
+                if let Ok((src, pkt)) = witness_bad_ep.recv_packet() {
+                    let _ = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                    let resp = NodeRpcResponse::Status {
+                        epoch: EpochId(8),
+                        circulating_supply: Amount::from_credits(5_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 20,
+                        state_root: rogue_root,
+                        validator_address: Address::from_bytes([0x04; 32]),
+                    };
+                    let _ = witness_bad_ep.send_1rtt_raw(
+                        src,
+                        ChannelTag::ClientRpcResponse,
+                        &resp.encode(),
+                    );
+                }
+            }
+        });
+
+        let (got_addr, got_bal, got_nonce, _, got_root) =
+            cli_verify_light_balance_corroborated(&wallet, primary_addr, &[witness_ok_addr])
+                .unwrap();
+        assert_eq!(got_addr, addr);
+        assert_eq!(got_bal, honest_leaf.balance);
+        assert_eq!(got_nonce, 2);
+        assert_eq!(got_root, honest_root);
+
+        // Adding a conflicting witness at the same epoch causes immediate rejection:
+        let corr_err = cli_verify_light_balance_corroborated(
+            &wallet,
+            primary_addr,
+            &[witness_ok_addr, witness_bad_addr],
+        )
+        .unwrap_err();
+        assert!(corr_err.to_string().contains("disagreed on state_root"));
+
+        stop_corr.store(true, Ordering::SeqCst);
+        p_thread.join().unwrap();
+        w_ok_thread.join().unwrap();
+        w_bad_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -55,17 +55,35 @@ pub fn run_mesh_peer(cfg: MeshPeerConfig) -> io::Result<()> {
 }
 
 /// Runs a live distributed P2P Credits node crediting epoch rewards to `reward_pubkey_override`
-/// (allowing `xcr-desktop` to mine directly into an `XCRENC01`-encrypted user wallet).
+/// (allowing `xcr-desktop` to route directly into an `XCRENC01`-encrypted user wallet).
 pub fn run_mesh_peer_with_reward_pubkey(
     cfg: MeshPeerConfig,
     reward_pubkey_override: Option<PublicKey>,
 ) -> io::Result<()> {
+    let mut node = build_mesh_node_state(cfg, reward_pubkey_override)?;
+    loop {
+        match node.step()? {
+            Flow::Continue => {}
+            Flow::Stop => return Ok(()),
+            Flow::UpgradeRestart(new_exe) => {
+                // Drop `node` first so `endpoint` closes `bind_addr` and worker pools stop cleanly!
+                drop(node);
+                return crate::self_update::exec_or_spawn_updated_node(&new_exe);
+            }
+        }
+    }
+}
+
+pub(super) fn build_mesh_node_state(
+    cfg: MeshPeerConfig,
+    reward_pubkey_override: Option<PublicKey>,
+) -> io::Result<NodeState> {
     fs::create_dir_all(&cfg.data_dir)?;
     check_data_folder_network(&cfg.data_dir, cfg.network)?;
     let identity = load_or_create_node_identity(&cfg.data_dir)?;
     let local_address = identity.address();
     let local_val_pk = identity.validator_public_key();
-    let local_reward_pk = match reward_pubkey_override {
+    let fallback_node_pubkey = match reward_pubkey_override {
         Some(pk) => pk,
         None => load_or_create_node_wallet_pubkey(&cfg.data_dir, cfg.network)?,
     };
@@ -158,6 +176,8 @@ pub fn run_mesh_peer_with_reward_pubkey(
     } else {
         EpochId(ledger.latest_epoch.0 + 1)
     };
+    let local_reward_pk =
+        resolve_epoch_reward_pubkey(&cfg.data_dir, active_epoch, &ledger, &fallback_node_pubkey);
     let mut active_epoch_seed = derive_epoch_seed(cfg.network, active_epoch, &Hash32::ZERO);
     let mut standby_locked = cfg.network == NetworkProfile::Mainnet
         && ledger.circulating_supply.is_zero()
@@ -467,6 +487,7 @@ pub fn run_mesh_peer_with_reward_pubkey(
         )?;
     }
 
+    let initial_last_seed_dns = (!cfg.seed_peers.is_empty()).then(Instant::now);
     let mut node = NodeState {
         active_epoch,
         active_epoch_seed,
@@ -534,8 +555,12 @@ pub fn run_mesh_peer_with_reward_pubkey(
         last_wal_flush,
         ledger,
         local_address,
+        fallback_node_pubkey,
         local_reward_pk,
         local_val_pk,
+        last_reward_policy_check: Instant::now(),
+        last_seed_dns_refresh: initial_last_seed_dns,
+        seed_dns_rx: None,
         main_loop_mine_epoch: active_epoch,
         main_loop_mine_nonce: active_epoch.0.wrapping_mul(131).wrapping_add(1),
         nat_detector,
@@ -586,15 +611,5 @@ pub fn run_mesh_peer_with_reward_pubkey(
         wan_sync,
     };
     node.restore_payment_guards();
-    loop {
-        match node.step()? {
-            Flow::Continue => {}
-            Flow::Stop => return Ok(()),
-            Flow::UpgradeRestart(new_exe) => {
-                // Drop `node` first so `endpoint` closes `bind_addr` and worker pools stop cleanly!
-                drop(node);
-                return crate::self_update::exec_or_spawn_updated_node(&new_exe);
-            }
-        }
-    }
+    Ok(node)
 }
