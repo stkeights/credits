@@ -49,7 +49,7 @@ fn main() {
         args.first().map(String::as_str),
         Some("--version" | "-V" | "version")
     ) {
-        println!("xcr-explorer {}", xcr_types::FULL_VERSION);
+        println!("xcr-explorer {}", xcr_primitives::FULL_VERSION);
         return;
     }
 
@@ -131,7 +131,7 @@ fn main() {
         "  Credits (∀ / XCR) — Keyless Public Network Explorer ({})",
         network.chain_id()
     );
-    println!("  Explorer Build : {}", xcr_types::FULL_VERSION);
+    println!("  Explorer Build : {}", xcr_primitives::FULL_VERSION);
     println!("  Listening on   : {browser_url}");
     println!("==========================================================================");
     if open_browser {

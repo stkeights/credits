@@ -51,10 +51,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xcr_consensus::{
     GenesisStandbyStatus, MAINNET_GENESIS_ISO8601, NetworkProfile, VerifiableGenesisBeacon,
 };
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, is_public_ip, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, is_public_ip, rpc_call};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{QrCode, format_pay_button_json};
-use xcr_types::{Amount, Hash32};
-use xcr_zk::{StateInclusionProof, StateLeaf};
+use xcr_state::{StateInclusionProof, StateLeaf};
 
 use xcr_http_kit::jsonrpc::handle_jsonrpc_post;
 use xcr_http_kit::{Incoming, Intake, json_escape, percent_decode, query_param};
