@@ -41,9 +41,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{StealthMetaAddress, domain_hash, os_random_16, os_random_32};
-use xcr_sdk::checkout::json_string_field;
+use xcr_primitives::{Amount, Hash32};
+use xcr_sdk::http_client::json_string_field;
 use xcr_sdk::{WalletNotebook, hex_encode, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32};
 
 use super::LiveWalletGateway;
 use crate::agent_pay::Http402Credential;

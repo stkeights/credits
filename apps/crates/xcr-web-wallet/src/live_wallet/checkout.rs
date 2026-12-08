@@ -36,8 +36,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_primitives::Amount;
 use xcr_sdk::EncryptedActivityLog;
-use xcr_types::Amount;
 
 use super::LiveWalletGateway;
 use crate::json_escape;
@@ -252,7 +252,7 @@ impl LiveWalletGateway {
         };
         let chain = seed.chain_domain();
         let seed = *seed.as_bytes();
-        let Some(req) = xcr_sdk::checkout::FeeCoverRequest::from_code(&chain, code) else {
+        let Some(req) = xcr_sdk::merchant_checkout::FeeCoverRequest::from_code(&chain, code) else {
             return fail("That isn't a covered-fee request.");
         };
         let Some(account_addr) = self.account_addr else {
@@ -324,8 +324,8 @@ pub(super) fn memo_names_reference(memo: &str, reference: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{CLAIM_FEE_KIND, checkout_answer, memo_names_reference, paid_towards_reference};
+    use xcr_primitives::Amount;
     use xcr_sdk::EncryptedActivityLog;
-    use xcr_types::Amount;
 
     #[test]
     fn a_payment_counts_for_what_the_payer_paid_and_not_a_bit_more() {

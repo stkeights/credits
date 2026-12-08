@@ -37,13 +37,13 @@
 
 use std::time::Duration;
 
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo,
 };
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Amount, FeeSplit, Transaction, TransactionKind};
 use xcr_sdk::{EncryptedActivityLog, parse_decimal_xcr};
-use xcr_types::{Amount, FeeSplit, Transaction, TransactionKind};
-use xcr_zk::BulletproofRange64;
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;

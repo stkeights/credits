@@ -159,8 +159,8 @@ mod tests {
     use std::path::PathBuf;
 
     use xcr_consensus::NetworkProfile;
+    use xcr_primitives::{Address, Amount};
     use xcr_sdk::{ColdTransferRequest, stealth_keypair};
-    use xcr_types::{Address, Amount};
 
     use super::*;
 
@@ -168,7 +168,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "xcr-gw-cold-{tag}-{}-{}",
             std::process::id(),
-            &xcr_types::Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+            &xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let node: SocketAddr = "127.0.0.1:1".parse().unwrap();

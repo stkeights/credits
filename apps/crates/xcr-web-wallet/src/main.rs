@@ -177,7 +177,7 @@ fn main() {
         args.first().map(String::as_str),
         Some("--version" | "-V" | "version")
     ) {
-        println!("xcr-web-wallet {}", xcr_types::FULL_VERSION);
+        println!("xcr-web-wallet {}", xcr_primitives::FULL_VERSION);
         return;
     }
 

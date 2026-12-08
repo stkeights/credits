@@ -51,9 +51,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
-use xcr_sdk::checkout::{json_escape, json_string_field};
+use xcr_p2p::NodeRpcResponse;
+use xcr_sdk::http_client::{json_escape, json_string_field};
 use xcr_wallet::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_web_wallet::GatewayListeners;
 use xcr_web_wallet::http_exchange;

@@ -41,13 +41,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
 use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::owner_only::write_owner_only_file;
 use xcr_sdk::{
     AtomicSwapOffer, LimitedKeyGrant, PayChanVoucher, TokenIssue, generate_htlc_secret,
     hex_decode_array, hex_encode, sign_htlc_lock, sign_paychan_open,
 };
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;

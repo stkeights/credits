@@ -43,12 +43,12 @@ use std::path::Path;
 
 use xcr_consensus::EpochLifecycleEngine;
 use xcr_crypto::Keypair;
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{
     CreditWallet, PaymentRequestUri, QrCode, encode_mnemonic_24, format_well_known_pay_json,
     parse_decimal_xcr,
 };
-use xcr_storage::PersistentLedger;
-use xcr_types::{Address, Amount};
+use xcr_wal_store::PersistentLedger;
 
 use crate::http_guard::{self, Endpoint};
 use crate::operator::OperatorToken;
@@ -66,7 +66,7 @@ struct GatewayRuntime {
     wallet: CreditWallet,
     merchant: CreditWallet,
     /// The network every signature in this process is made for.
-    chain: xcr_types::ChainDomain,
+    chain: xcr_primitives::ChainDomain,
 }
 
 /// Starts the zero-dependency HTTP/1.1 Consumer Wallet & Merchant POS server on `listeners`

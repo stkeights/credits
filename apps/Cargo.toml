@@ -17,13 +17,16 @@ unsafe_code = "forbid"
 [profile.dev.package.xcr-crypto]
 opt-level = 2
 
-[profile.dev.package.xcr-zk]
+[profile.dev.package.xcr-bulletproofs]
 opt-level = 2
 
 [profile.dev.package.xcr-ponc]
 opt-level = 2
 
 [profile.dev.package.xcr-stark]
+opt-level = 2
+
+[profile.dev.package.xcr-stark-circuits]
 opt-level = 2
 
 [profile.release]

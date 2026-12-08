@@ -37,8 +37,8 @@
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{StealthOutput, open_stealth_memo};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
-use xcr_types::Amount;
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
+use xcr_primitives::Amount;
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
@@ -68,7 +68,7 @@ impl LiveWalletGateway {
         let account_kp = xcr_sdk::account_keypair(&master_seed);
         let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
 
-        let outputs: Vec<StealthOutputRecordV2> = match xcr_net_link::fetch_all_stealth_outputs(
+        let outputs: Vec<StealthOutputRecordV2> = match xcr_p2p::fetch_all_stealth_outputs(
             self.node_addr,
             Duration::from_millis(2_500),
         ) {

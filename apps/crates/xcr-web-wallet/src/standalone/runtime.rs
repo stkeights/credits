@@ -38,16 +38,17 @@
 use std::io;
 use std::path::Path;
 
+use xcr_bulletproofs::{BulletproofRange64, Iso20022Memo};
 use xcr_consensus::{
     EpochLifecycleEngine, FastPathEngine, MAINNET_GENESIS_UNIX, NetworkProfile,
     VerifiableGenesisBeacon,
 };
 use xcr_crypto::{Keypair, Scalar, SignatureScheme, domain_hash};
 use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MonetaryPhase};
 use xcr_sdk::CreditWallet;
-use xcr_storage::{PersistentLedger, WalRecord};
-use xcr_types::{Address, Amount, EpochId, Hash32, MonetaryPhase};
-use xcr_zk::{AuthenticatedStateTree, BulletproofRange64, Iso20022Memo, StateLeaf};
+use xcr_state::{AuthenticatedStateTree, StateLeaf};
+use xcr_wal_store::{PersistentLedger, WalRecord};
 
 use super::GatewayRuntime;
 use crate::json_escape;

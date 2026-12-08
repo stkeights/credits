@@ -952,7 +952,7 @@ fn shamir_split_export_mnemonic_and_recover_protect_encrypted_wallets_and_rate_l
         r#"{"password":"vault-pass-99"}"#,
     );
     assert_eq!(ok_exp.code, 200, "{}", ok_exp.body);
-    let mnemonic = xcr_sdk::checkout::json_string_field(&ok_exp.body, "mnemonic").unwrap();
+    let mnemonic = xcr_sdk::http_client::json_string_field(&ok_exp.body, "mnemonic").unwrap();
     assert_eq!(mnemonic.split_whitespace().count(), 24);
 
     // 2. Recover & Shamir combine refuse to silently downgrade an encrypted wallet file to plaintext:

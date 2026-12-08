@@ -34,15 +34,15 @@
 
 //! Reading parameters out of a request: form or JSON body fields, the `Host:` header, and amounts.
 
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 
 use crate::{percent_decode, query_param};
 
 pub(super) fn body_string_param(body: &str, key: &str) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.starts_with('{') {
-        xcr_sdk::checkout::json_string_field(trimmed, key)
+        xcr_sdk::http_client::json_string_field(trimmed, key)
     } else {
         query_param(trimmed, key).map(percent_decode)
     }

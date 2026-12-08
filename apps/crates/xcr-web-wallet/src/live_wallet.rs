@@ -51,10 +51,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::StealthMetaAddress;
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
 use xcr_sdk::{
     PaymentRequestUri, QrCode, UnlockedSeed, format_pay_button_json, format_well_known_pay_json,
 };
-use xcr_types::{Address, Amount, Hash32, VaultState};
 
 use self::request::{body_string_param, body_u8_param, parse_amount_or_chips, request_host};
 use crate::http_guard::Endpoint;
@@ -887,7 +887,7 @@ pub fn serve_live_wallet_gateway_with_options(
                             .and_then(crate::merchant::validated_callback_authority)
                         {
                             Some((authority, scheme)) if cover => {
-                                xcr_sdk::checkout::with_fee_cover(
+                                xcr_sdk::merchant_checkout::with_fee_cover(
                                     &req.to_uri(),
                                     &format!("{scheme}://{authority}/api/cover-fee"),
                                 )

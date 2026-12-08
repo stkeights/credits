@@ -36,8 +36,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_primitives::Amount;
 use xcr_sdk::SubscriptionBook;
-use xcr_types::Amount;
 
 use super::LiveWalletGateway;
 use crate::json_escape;

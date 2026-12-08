@@ -44,12 +44,12 @@ use std::{fs, io};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, domain_hash};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, Hash32, VaultState};
 use xcr_sdk::{
     KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, is_encrypted_wallet_bytes,
     is_paired_wallet_bytes, open_and_pair, open_any_wallet, reseal_slot, seal_paired_wallet,
 };
-use xcr_types::{Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, Hash32, VaultState};
 use xcr_wallet::duress_pin::{read_wallet_file, unlock_and_pair};
 use xcr_wallet::open_wallet_file;
 

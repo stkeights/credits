@@ -38,10 +38,10 @@
 use std::path::PathBuf;
 
 use xcr_crypto::StealthMetaAddress;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Amount, EpochId, Hash32};
 use xcr_sdk::{EncryptedActivityLog, LocalHandleBook};
-use xcr_types::{Amount, EpochId, Hash32};
-use xcr_zk::{StateInclusionProof, StateLeaf};
+use xcr_state::{StateInclusionProof, StateLeaf};
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
