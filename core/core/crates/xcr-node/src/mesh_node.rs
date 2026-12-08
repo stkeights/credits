@@ -117,6 +117,7 @@ mod gossip_outbox;
 mod gpu_prover;
 mod handovers;
 mod identity;
+pub use genesis::set_devnet_genesis_standby_rehearsal;
 pub use identity::{
     MAX_REWARD_POLICY_TARGETS, PAY_TO_FILE, PAY_TO_POLICY_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
     RewardTargetSpec, SignedRewardPolicy, load_node_wallet_seed, load_reward_policy_from_dir,
@@ -138,6 +139,7 @@ mod rate_limits;
 mod seal_agreement;
 mod seal_apply;
 mod seal_chain_store;
+pub use seal_chain_store::retained_seal_epochs;
 mod seal_snapshot_store;
 mod share_gossip;
 mod side_log;

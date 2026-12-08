@@ -179,18 +179,39 @@ pub(super) fn build_mesh_node_state(
     let local_reward_pk =
         resolve_epoch_reward_pubkey(&cfg.data_dir, active_epoch, &ledger, &fallback_node_pubkey);
     let mut active_epoch_seed = derive_epoch_seed(cfg.network, active_epoch, &Hash32::ZERO);
-    let mut standby_locked = cfg.network == NetworkProfile::Mainnet
+    let rehearse = genesis::devnet_genesis_standby_rehearsal(cfg.network);
+    let mut standby_locked = (cfg.network == NetworkProfile::Mainnet || rehearse)
         && ledger.circulating_supply.is_zero()
         && ledger.latest_epoch == EpochId(0);
     // Mainnet leaves standby in exactly one way: a Bitcoin header chain that
     // `VerifiableGenesisBeacon::from_mainnet_bitcoin_chain` accepts against the checkpoint
     // compiled into this release. A proof kept from an earlier run is checked again like any
     // other; a bare block hash (the old `genesis_beacon.txt` and `--genesis-beacon`) unlocks
-    // nothing.
+    // nothing. The local-devnet rehearsal uses a separate easy checkpoint and never this path.
     let mut genesis_proof: Option<GenesisUnlock> = None;
     let beacon_file = cfg.data_dir.join("genesis_beacon.txt");
     let genesis_headers_file = cfg.data_dir.join("genesis_headers.bin");
-    if cfg.network == NetworkProfile::Mainnet
+    if rehearse
+        && let Ok(raw_hdrs) = fs::read(&genesis_headers_file)
+        && let Some(proof) = BitcoinGenesisChainProof::from_bytes(&raw_hdrs)
+        && let Ok((b, crossing)) =
+            VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(
+                current_unix_secs(),
+                &proof,
+            )
+    {
+        if standby_locked {
+            active_epoch_seed = b.derive_epoch0_seed();
+            standby_locked = false;
+            println!(
+                "[GENESIS] devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"
+            );
+        }
+        genesis_proof = Some(GenesisUnlock {
+            proof: proof.canonical(&crossing),
+            crossing_hash: crossing.block_hash,
+        });
+    } else if cfg.network == NetworkProfile::Mainnet
         && let Ok(raw_hdrs) = fs::read(&genesis_headers_file)
         && let Some(proof) = BitcoinGenesisChainProof::from_bytes(&raw_hdrs)
         && let Ok((b, crossing)) =
@@ -205,6 +226,11 @@ pub(super) fn build_mesh_node_state(
             proof: proof.canonical(&crossing),
             crossing_hash: crossing.block_hash,
         });
+    }
+    if rehearse && standby_locked {
+        println!(
+            "[GENESIS] devnet rehearsal standby: Epoch 0 is locked until the rehearsal Bitcoin header chain verifies"
+        );
     }
     let btc_proof_rx = if standby_locked && MAINNET_BTC_GENESIS_CHECKPOINT.is_some() {
         let (tx, rx) = mpsc::channel::<BitcoinGenesisChainProof>();

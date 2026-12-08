@@ -209,6 +209,25 @@ fn decode_record(bytes: &[u8], pos: &mut usize) -> Option<(Entry, Vec<HybridKeyB
     Some((entry, bundles))
 }
 
+/// Epochs whose seals `data_dir`'s `seal_chain.bin` still holds, in file order.
+///
+/// Interior seals of a handed-over checkpoint interval are absent once [`SealChainStore::prune`]
+/// has rewritten the file.
+pub fn retained_seal_epochs(data_dir: &Path) -> Vec<u64> {
+    let bytes = fs::read(data_dir.join(SEAL_CHAIN_FILE)).unwrap_or_default();
+    if bytes.get(..SEAL_CHAIN_MAGIC.len()) != Some(&SEAL_CHAIN_MAGIC[..]) {
+        return Vec::new();
+    }
+    let mut pos = SEAL_CHAIN_MAGIC.len();
+    let mut epochs = Vec::new();
+    while let Some((entry, _)) = decode_record(&bytes, &mut pos) {
+        if let Entry::Link(link) = entry {
+            epochs.push(link.header.epoch.0);
+        }
+    }
+    epochs
+}
+
 impl SealChainStore {
     /// Opens the chain in `data_dir`, keeping only seals before `active_epoch` (the epoch the
     /// ledger resumes in): a seal recorded just before a crash that kept it from the ledger is
