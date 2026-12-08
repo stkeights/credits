@@ -10,7 +10,9 @@ use xcr_console_wallet as wallet_ops;
 use xcr_sdk::ZeroizingPassphrase;
 
 use crate::actions::{execute_wallet_action, paint_working_banner, receive_lines};
-use crate::state::{ActiveModal, AppState, WorkerCmd, wipe_string};
+use crate::state::{
+    ActiveModal, AppState, PendingWalletAction, WorkerCmd, open_identity_label, wipe_string,
+};
 
 pub(crate) struct OwnedInput {
     pub(crate) label: String,
@@ -62,8 +64,33 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 footer_hint: "[Enter] Unlock  ·  [Esc] Leave locked".to_owned(),
             }
         }
+        ActiveModal::ChooseHandle { buf, error } => {
+            let mut lines = vec![
+                DialogLine::Muted(
+                    "Claim a memorable @handle.xcr (auto-registers once balance reaches 0.10 XCR), or leave blank for a standard wallet."
+                        .to_owned(),
+                ),
+            ];
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Warning, err.clone()));
+            }
+            OwnedModal {
+                title: "New Wallet · Optional @handle.xcr".to_owned(),
+                tone: Tone::Primary,
+                lines,
+                input: Some(OwnedInput {
+                    label: "@handle.xcr".to_owned(),
+                    value: buf.clone(),
+                    secret: false,
+                    placeholder: "e.g. @sam.xcr (or press Enter to skip)".to_owned(),
+                }),
+                footer_hint: "[Enter] Continue  ·  [Esc] Cancel".to_owned(),
+            }
+        }
         ActiveModal::ConfirmReplace {
             buf,
+            desired_handle,
             for_restore_words,
         } => {
             let title = if for_restore_words.is_some() {
@@ -71,17 +98,21 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
             } else {
                 "Replace Existing Wallet?"
             };
+            let target_desc = match desired_handle {
+                Some(h) => format!("profile '@{h}.xcr'"),
+                None => "the active profile".to_owned(),
+            };
             OwnedModal {
                 title: title.to_owned(),
                 tone: Tone::Warning,
                 lines: vec![
                     DialogLine::Chip(
                         Tone::Warning,
-                        "A sealed wallet file already exists on this computer.".to_owned(),
+                        format!("A sealed wallet file already exists for {target_desc}."),
                     ),
                     DialogLine::Blank,
                     DialogLine::Text(
-                        "Replacing it overwrites wallet.xcr permanently. Make sure you have its 24 recovery words backed up."
+                        "Replacing it overwrites that wallet file permanently. Make sure you have its 24 recovery words backed up."
                             .to_owned(),
                     ),
                 ],
@@ -94,11 +125,24 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 footer_hint: "[Enter] Confirm  ·  [Esc] Cancel".to_owned(),
             }
         }
-        ActiveModal::NewPinFirst { buf, error, .. } => {
-            let mut lines = vec![DialogLine::Muted(format!(
+        ActiveModal::NewPinFirst {
+            buf,
+            error,
+            desired_handle,
+            ..
+        } => {
+            let mut lines = Vec::new();
+            if let Some(h) = desired_handle {
+                lines.push(DialogLine::Chip(
+                    Tone::Primary,
+                    format!("Profile: @{h}.xcr (pending auto-claim)"),
+                ));
+                lines.push(DialogLine::Blank);
+            }
+            lines.push(DialogLine::Muted(format!(
                 "Choose a strong passphrase (at least {} characters) to seal your wallet on disk.",
                 wallet_ops::MIN_PASSPHRASE_CHARS
-            ))];
+            )));
             if let Some(err) = error {
                 lines.push(DialogLine::Blank);
                 lines.push(DialogLine::Chip(Tone::Warning, err.clone()));
@@ -144,11 +188,19 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 DialogLine::Code(created.card.clone()),
                 DialogLine::Text(created.words.clone()),
                 DialogLine::Blank,
-                DialogLine::Address(created.address.clone()),
             ];
-            if let Some(stealth) = &created.stealth {
-                lines.push(DialogLine::Address(stealth.clone()));
+            if let Some(handle) = &created.handle {
+                lines.push(DialogLine::Chip(
+                    Tone::Primary,
+                    format!("Handle: {}", wallet_ops::sanitize_terminal_text(handle)),
+                ));
             }
+            if let Some(short_code) = &created.short_code {
+                lines.push(DialogLine::Code(wallet_ops::sanitize_terminal_text(
+                    short_code,
+                )));
+            }
+            lines.push(DialogLine::Address(created.address.clone()));
             lines.push(DialogLine::Muted(created.note.clone()));
             if *reminded {
                 lines.push(DialogLine::Chip(
@@ -190,9 +242,81 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 footer_hint: "[Enter] Continue  ·  [Esc] Cancel".to_owned(),
             }
         }
+        ActiveModal::Profiles {
+            profiles,
+            active,
+            buf,
+            error,
+        } => {
+            let mut lines = vec![
+                DialogLine::KeyVal("Active".to_owned(), active.clone()),
+                DialogLine::Blank,
+            ];
+            if profiles.is_empty() {
+                lines.push(DialogLine::Muted(
+                    "No profiles created yet. Type a new @handle.xcr below to create one."
+                        .to_owned(),
+                ));
+            } else {
+                lines.push(DialogLine::Muted(
+                    "Type a profile number/name to switch, or a new @handle.xcr to create:"
+                        .to_owned(),
+                ));
+                for (i, p) in profiles.iter().enumerate() {
+                    let marker = if p == active { " (active)" } else { "" };
+                    lines.push(DialogLine::Text(format!(
+                        "[{}] {}{}",
+                        i + 1,
+                        wallet_ops::sanitize_terminal_text(p),
+                        marker
+                    )));
+                }
+            }
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Warning, err.clone()));
+            }
+            OwnedModal {
+                title: "Wallet Profiles & @handle.xcr".to_owned(),
+                tone: Tone::Primary,
+                lines,
+                input: Some(OwnedInput {
+                    label: "Profile / @handle".to_owned(),
+                    value: buf.clone(),
+                    secret: false,
+                    placeholder: "number, profile slug, or new @handle.xcr".to_owned(),
+                }),
+                footer_hint: "[Enter] Switch or Create  ·  [Esc] Cancel".to_owned(),
+            }
+        }
+        ActiveModal::VerifyBackup { buf, error } => {
+            let mut lines = vec![
+                DialogLine::Muted(
+                    "Dry-run backup check: derives keys strictly in RAM (zero disk writes) and checks if your 24 words or RS(44,36) plate match this wallet."
+                        .to_owned(),
+                ),
+            ];
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Danger, err.clone()));
+            }
+            OwnedModal {
+                title: "Verify Paper / Century Backup (Dry-Run)".to_owned(),
+                tone: Tone::Primary,
+                lines,
+                input: Some(OwnedInput {
+                    label: "Backup phrase / plate".to_owned(),
+                    value: buf.clone(),
+                    secret: false,
+                    placeholder: "24 words or xcrcentury1_... / RS(44,36) groups".to_owned(),
+                }),
+                footer_hint: "[Enter] Verify in RAM  ·  [Esc] Cancel".to_owned(),
+            }
+        }
         ActiveModal::SendRecipient { buf, error } => {
             let mut lines = vec![DialogLine::Muted(
-                "Enter or paste the recipient's payable address or private stealth URI.".to_owned(),
+                "Enter or paste the recipient's @handle.xcr, xcrsid1_... short code, payable address, or stealth URI."
+                    .to_owned(),
             )];
             if let Some(err) = error {
                 lines.push(DialogLine::Blank);
@@ -206,7 +330,7 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                     label: "Recipient".to_owned(),
                     value: buf.clone(),
                     secret: false,
-                    placeholder: "address:... or stealth URI".to_owned(),
+                    placeholder: "@handle.xcr, xcrsid1_..., or address:...".to_owned(),
                 }),
                 footer_hint: "[Enter] Next  ·  [Esc] Cancel".to_owned(),
             }
@@ -370,10 +494,10 @@ pub(crate) fn handle_modal_key(
                 app.modal = Some(match layout.set_network_name(net) {
                     Ok(()) => {
                         if let Some(pin) = app.pin.as_ref()
-                            && let Ok((text, addr)) = wallet_ops::account_identity(layout, pin)
+                            && let Ok((text, addr)) = open_identity_label(layout, pin)
                         {
                             app.who = Identity::Open { text };
-                            let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(addr)));
+                            let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((addr, pin.clone()))));
                         } else {
                             let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
                         }
@@ -441,11 +565,11 @@ pub(crate) fn handle_modal_key(
                     rain,
                     mode,
                 );
-                match wallet_ops::account_identity(layout, &candidate) {
+                match open_identity_label(layout, &candidate) {
                     Ok((text, address)) => {
                         app.who = Identity::Open { text };
-                        app.pin = Some(candidate);
-                        let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(address)));
+                        app.pin = Some(candidate.clone());
+                        let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((address, candidate))));
                         let _ = cmd_tx.send(WorkerCmd::Refresh);
                         execute_wallet_action(
                             next_action,
@@ -470,8 +594,192 @@ pub(crate) fn handle_modal_key(
             }
             app.modal = Some(modal);
         }
+        ActiveModal::ChooseHandle { buf, error } => {
+            if key == Key::Esc {
+                return;
+            }
+            if edit_text_buffer(buf, key, 64) {
+                *error = None;
+                app.modal = Some(modal);
+                return;
+            }
+            if key == Key::Enter {
+                let raw = buf.trim();
+                if raw.is_empty() {
+                    if wallet_ops::has_active_wallet(layout) {
+                        app.modal = Some(ActiveModal::ConfirmReplace {
+                            buf: String::new(),
+                            desired_handle: None,
+                            for_restore_words: None,
+                        });
+                    } else {
+                        app.modal = Some(ActiveModal::NewPinFirst {
+                            buf: String::new(),
+                            error: None,
+                            replace: false,
+                            desired_handle: None,
+                            restore_words: None,
+                        });
+                    }
+                    return;
+                }
+                let Some(norm) = xcr_sdk::normalize_xcr_handle(raw) else {
+                    *error = Some(
+                        "Invalid @handle.xcr. Use lowercase letters, digits, hyphens, or underscores."
+                            .to_owned(),
+                    );
+                    app.modal = Some(modal);
+                    return;
+                };
+                let existing = wallet_ops::list_wallet_profiles(layout);
+                if existing.iter().any(|p| p == &norm) {
+                    app.modal = Some(ActiveModal::ConfirmReplace {
+                        buf: String::new(),
+                        desired_handle: Some(norm),
+                        for_restore_words: None,
+                    });
+                } else {
+                    app.modal = Some(ActiveModal::NewPinFirst {
+                        buf: String::new(),
+                        error: None,
+                        replace: false,
+                        desired_handle: Some(norm),
+                        restore_words: None,
+                    });
+                }
+                return;
+            }
+            app.modal = Some(modal);
+        }
+        ActiveModal::Profiles {
+            profiles,
+            buf,
+            error,
+            ..
+        } => {
+            if key == Key::Esc {
+                return;
+            }
+            if edit_text_buffer(buf, key, 64) {
+                *error = None;
+                app.modal = Some(modal);
+                return;
+            }
+            if key == Key::Enter {
+                let entered = buf.trim().to_owned();
+                if entered.is_empty() {
+                    return;
+                }
+                let target = if let Ok(num) = entered.parse::<usize>()
+                    && (1..=profiles.len()).contains(&num)
+                {
+                    profiles[num - 1].clone()
+                } else {
+                    entered
+                };
+
+                if let Ok(switched) = wallet_ops::switch_wallet_profile(layout, &target) {
+                    app.pin = None;
+                    app.who = if wallet_ops::has_active_wallet(layout) {
+                        Identity::Locked
+                    } else {
+                        Identity::Missing
+                    };
+                    let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
+                    let _ = cmd_tx.send(WorkerCmd::Refresh);
+                    app.modal = Some(ActiveModal::Unlock {
+                        buf: String::new(),
+                        error: Some(format!("Switched to profile '{switched}'. Unlock to continue.")),
+                        after: PendingWalletAction::None,
+                    });
+                    return;
+                }
+
+                if let Some(norm) = xcr_sdk::normalize_xcr_handle(&target) {
+                    app.modal = Some(ActiveModal::NewPinFirst {
+                        buf: String::new(),
+                        error: None,
+                        replace: false,
+                        desired_handle: Some(norm),
+                        restore_words: None,
+                    });
+                    return;
+                }
+
+                *error = Some(
+                    "Enter an existing profile number/name to switch, or a valid new @handle.xcr."
+                        .to_owned(),
+                );
+                app.modal = Some(modal);
+                return;
+            }
+            app.modal = Some(modal);
+        }
+        ActiveModal::VerifyBackup { buf, error } => {
+            if key == Key::Esc {
+                return;
+            }
+            if edit_text_buffer(buf, key, 1024) {
+                *error = None;
+                app.modal = Some(modal);
+                return;
+            }
+            if key == Key::Enter {
+                let mut phrase = buf.trim().to_owned();
+                if phrase.is_empty() {
+                    *error = Some(
+                        "Paste your 24 recovery words or RS(44,36) Century Backup plate.".to_owned(),
+                    );
+                    app.modal = Some(modal);
+                    return;
+                }
+                let check = wallet_ops::verify_backup_dry_run(layout, app.pin.as_ref(), &phrase);
+                wipe_string(&mut phrase);
+                match check {
+                    Ok(report) => {
+                        wipe_string(buf);
+                        let tone = match report.matches_active {
+                            Some(true) => Tone::Success,
+                            Some(false) => Tone::Warning,
+                            None => Tone::Primary,
+                        };
+                        let title = match report.matches_active {
+                            Some(true) => "Backup Verified — Exact Match",
+                            Some(false) => "Backup Mismatch — Different Wallet!",
+                            None => "Backup Checksum Valid (Dry-Run)",
+                        };
+                        app.modal = Some(ActiveModal::Message {
+                            title: title.to_owned(),
+                            tone,
+                            lines: vec![
+                                DialogLine::Chip(
+                                    tone,
+                                    wallet_ops::sanitize_terminal_text(&report.summary),
+                                ),
+                                DialogLine::Blank,
+                                DialogLine::Muted("Derived stealth short code:".to_owned()),
+                                DialogLine::Code(wallet_ops::sanitize_terminal_text(
+                                    &report.short_code,
+                                )),
+                                DialogLine::Muted("Derived payable address:".to_owned()),
+                                DialogLine::Address(wallet_ops::sanitize_terminal_text(
+                                    &report.derived_address,
+                                )),
+                            ],
+                        });
+                    }
+                    Err(err) => {
+                        *error = Some(wallet_ops::sanitize_terminal_text(&err));
+                        app.modal = Some(modal);
+                    }
+                }
+                return;
+            }
+            app.modal = Some(modal);
+        }
         ActiveModal::ConfirmReplace {
             buf,
+            desired_handle,
             for_restore_words,
         } => {
             if key == Key::Esc {
@@ -484,10 +792,12 @@ pub(crate) fn handle_modal_key(
             if key == Key::Enter {
                 if buf.trim().eq_ignore_ascii_case("yes") {
                     let words = for_restore_words.take();
+                    let handle = desired_handle.take();
                     app.modal = Some(ActiveModal::NewPinFirst {
                         buf: String::new(),
                         error: None,
                         replace: true,
+                        desired_handle: handle,
                         restore_words: words,
                     });
                 } else {
@@ -507,6 +817,7 @@ pub(crate) fn handle_modal_key(
             buf,
             error,
             replace,
+            desired_handle,
             restore_words,
         } => {
             if key == Key::Esc {
@@ -528,11 +839,13 @@ pub(crate) fn handle_modal_key(
                     return;
                 }
                 let rep = *replace;
+                let handle = desired_handle.take();
                 let words = restore_words.take();
                 app.modal = Some(ActiveModal::NewPinConfirm {
                     first: ZeroizingPassphrase::new(candidate),
                     buf: String::new(),
                     replace: rep,
+                    desired_handle: handle,
                     restore_words: words,
                 });
                 return;
@@ -543,6 +856,7 @@ pub(crate) fn handle_modal_key(
             first,
             buf,
             replace,
+            desired_handle,
             restore_words,
         } => {
             if key == Key::Esc {
@@ -557,23 +871,26 @@ pub(crate) fn handle_modal_key(
                 wipe_string(buf);
                 if first.as_str() != second.as_str() {
                     let rep = *replace;
+                    let handle = desired_handle.take();
                     let words = restore_words.take();
                     app.modal = Some(ActiveModal::NewPinFirst {
                         buf: String::new(),
                         error: Some("Passphrases did not match. Try again.".to_owned()),
                         replace: rep,
+                        desired_handle: handle,
                         restore_words: words,
                     });
                     return;
                 }
                 let rep = *replace;
+                let handle_opt = desired_handle.take();
                 let words_opt = restore_words.take();
                 let chosen = ZeroizingPassphrase::new(first.as_str().to_owned());
 
                 if let Some(mut words_phrase) = words_opt {
                     paint_working_banner(
                         "Restoring Wallet",
-                        "Deriving post-quantum keys & sealing wallet.xcr…",
+                        "Deriving post-quantum keys & sealing wallet…",
                         app,
                         snap,
                         cols,
@@ -588,10 +905,10 @@ pub(crate) fn handle_modal_key(
                     wipe_string(&mut words_phrase);
                     match res {
                         Ok(info) => {
-                            if let Ok((text, addr)) = wallet_ops::account_identity(layout, &chosen)
-                            {
+                            if let Ok((text, addr)) = open_identity_label(layout, &chosen) {
                                 app.who = Identity::Open { text };
-                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(addr)));
+                                let _ = cmd_tx
+                                    .send(WorkerCmd::ResetWallet(Some((addr, chosen.clone()))));
                             }
                             app.pin = Some(chosen);
                             let _ = cmd_tx.send(WorkerCmd::Refresh);
@@ -622,7 +939,7 @@ pub(crate) fn handle_modal_key(
                 } else {
                     paint_working_banner(
                         "Creating Wallet",
-                        "Generating 24-word seed & sealing wallet.xcr…",
+                        "Generating 24-word seed & sealing wallet…",
                         app,
                         snap,
                         cols,
@@ -632,12 +949,22 @@ pub(crate) fn handle_modal_key(
                         rain,
                         mode,
                     );
-                    match wallet_ops::create_wallet(layout, chosen.as_str(), rep) {
+                    let created_res = if handle_opt.is_some() {
+                        wallet_ops::create_profile_wallet(
+                            layout,
+                            handle_opt.as_deref(),
+                            chosen.as_str(),
+                            rep,
+                        )
+                    } else {
+                        wallet_ops::create_wallet(layout, chosen.as_str(), rep)
+                    };
+                    match created_res {
                         Ok(created) => {
-                            if let Ok((text, addr)) = wallet_ops::account_identity(layout, &chosen)
-                            {
+                            if let Ok((text, addr)) = open_identity_label(layout, &chosen) {
                                 app.who = Identity::Open { text };
-                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(addr)));
+                                let _ = cmd_tx
+                                    .send(WorkerCmd::ResetWallet(Some((addr, chosen.clone()))));
                             }
                             app.pin = Some(chosen);
                             let _ = cmd_tx.send(WorkerCmd::Refresh);
@@ -688,9 +1015,10 @@ pub(crate) fn handle_modal_key(
                     return;
                 }
                 wipe_string(buf);
-                if layout.wallet_file().exists() {
+                if wallet_ops::has_active_wallet(layout) {
                     app.modal = Some(ActiveModal::ConfirmReplace {
                         buf: String::new(),
+                        desired_handle: None,
                         for_restore_words: Some(words),
                     });
                 } else {
@@ -698,6 +1026,7 @@ pub(crate) fn handle_modal_key(
                         buf: String::new(),
                         error: None,
                         replace: false,
+                        desired_handle: None,
                         restore_words: Some(words),
                     });
                 }
@@ -709,7 +1038,7 @@ pub(crate) fn handle_modal_key(
             if key == Key::Esc {
                 return;
             }
-            if edit_text_buffer(buf, key, 512) {
+            if edit_text_buffer(buf, key, 4096) {
                 *error = None;
                 app.modal = Some(modal);
                 return;
@@ -717,7 +1046,10 @@ pub(crate) fn handle_modal_key(
             if key == Key::Enter {
                 let to = buf.trim().to_owned();
                 if to.is_empty() {
-                    *error = Some("Enter a recipient address or stealth URI.".to_owned());
+                    *error = Some(
+                        "Enter a recipient @handle.xcr, xcrsid1_... short code, or address."
+                            .to_owned(),
+                    );
                     app.modal = Some(modal);
                     return;
                 }
@@ -850,6 +1182,7 @@ pub(crate) fn handle_modal_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_console_node::TempLayout;
 
     #[test]
     fn text_buffer_handles_typing_and_backspace_cleanly() {
@@ -859,5 +1192,39 @@ mod tests {
         assert!(edit_text_buffer(&mut buf, Key::Backspace, 4));
         assert_eq!(buf, "a");
         assert!(!edit_text_buffer(&mut buf, Key::Char('\x07'), 4));
+    }
+
+    #[test]
+    fn profiles_verify_backup_modals_and_open_identity_badge_work() {
+        let tmp = TempLayout::new("modal-profiles");
+        let created = wallet_ops::create_profile_wallet(
+            &tmp.layout,
+            Some("@sam.xcr"),
+            "modal-passphrase1",
+            false,
+        )
+        .unwrap();
+        let pin = ZeroizingPassphrase::new("modal-passphrase1".to_owned());
+        let (label, _) = open_identity_label(&tmp.layout, &pin).unwrap();
+        assert!(label.starts_with("@sam.xcr (pending auto-claim) · profile: sam\n"));
+        assert!(label.ends_with(&created.address));
+
+        let prof_modal = ActiveModal::Profiles {
+            profiles: wallet_ops::list_wallet_profiles(&tmp.layout),
+            active: wallet_ops::active_profile_name(&tmp.layout),
+            buf: String::new(),
+            error: None,
+        };
+        let built_prof = build_modal_view(&prof_modal);
+        assert!(built_prof.title.contains("Profiles"));
+        assert!(built_prof.input.is_some());
+
+        let verify_modal = ActiveModal::VerifyBackup {
+            buf: created.words,
+            error: None,
+        };
+        let built_verify = build_modal_view(&verify_modal);
+        assert!(built_verify.title.contains("Verify"));
+        assert!(built_verify.input.is_some());
     }
 }

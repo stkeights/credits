@@ -14,9 +14,8 @@ use xcr_consensus::{
 };
 use xcr_node::{
     AutoUpdateMode, MeshPeerConfig, check_startup_boot_watchdog, current_ponc_miner_threads,
-    execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer,
-    run_mesh_peer_with_reward_pubkey, run_node_daemon, set_gpu_zk_boost_enabled,
-    set_node_auto_update_mode, set_ponc_miner_threads,
+    execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer, run_node_daemon,
+    set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_miner_threads,
 };
 
 use crate::wal::{run_compact_wal_cmd, run_repair_wal_cmd};
@@ -50,19 +49,14 @@ pub fn configure_runtime_and_watchdog(
     network: NetworkProfile,
     explicit_update_mode: Option<AutoUpdateMode>,
 ) -> Result<(), ExitCode> {
+    let mut specs_to_resolve: Vec<String> = Vec::new();
     if let Ok(env_seeds) = env::var("XCR_SEED_PEERS") {
         for entry in env_seeds
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(addrs) = resolve_peer_endpoint(entry) {
-                for addr in addrs {
-                    if addr != bind_addr && !seed_peers.contains(&addr) {
-                        seed_peers.push(addr);
-                    }
-                }
-            }
+            specs_to_resolve.push(entry.to_owned());
         }
     }
 
@@ -72,11 +66,17 @@ pub fn configure_runtime_and_watchdog(
         NetworkProfile::LocalDevnet => &[],
     };
     for &seed in builtin_seeds {
-        if let Ok(addrs) = resolve_peer_endpoint(seed) {
-            for addr in addrs {
-                if addr != bind_addr && !seed_peers.contains(&addr) {
-                    seed_peers.push(addr);
-                }
+        if !specs_to_resolve.iter().any(|s| s == seed) {
+            specs_to_resolve.push(seed.to_owned());
+        }
+    }
+    if !specs_to_resolve.is_empty() {
+        let refs: Vec<&str> = specs_to_resolve.iter().map(String::as_str).collect();
+        for addr in
+            crate::lifecycle::resolve_seed_specs_bounded(&refs, crate::lifecycle::SEED_DNS_TIMEOUT)
+        {
+            if addr != bind_addr && !seed_peers.contains(&addr) {
+                seed_peers.push(addr);
             }
         }
     }
@@ -446,11 +446,8 @@ fn run_peer_cmd(args: &[String]) -> ExitCode {
         return code;
     }
 
-    let pay_to = fs::read(parsed.data_dir.join(xcr_node::PAY_TO_FILE))
-        .ok()
-        .and_then(|bytes| xcr_node::pay_to_pubkey(&bytes));
     let mesh = MeshPeerConfig {
-        network: parsed.network,
+        network: crate::lifecycle::to_node_network(parsed.network),
         bind_addr: parsed.bind_addr,
         data_dir: parsed.data_dir,
         seed_peers: parsed.seed_peers,
@@ -458,12 +455,7 @@ fn run_peer_cmd(args: &[String]) -> ExitCode {
         epoch_interval: Duration::from_millis(parsed.epoch_ms.max(100)),
         rules: None,
     };
-    let result = if let Some(pk) = pay_to {
-        run_mesh_peer_with_reward_pubkey(mesh, Some(pk))
-    } else {
-        run_mesh_peer(mesh)
-    };
-    if let Err(err) = result {
+    if let Err(err) = run_mesh_peer(mesh) {
         eprintln!("xcr-console peer exited with error: {err}");
         return ExitCode::from(1);
     }

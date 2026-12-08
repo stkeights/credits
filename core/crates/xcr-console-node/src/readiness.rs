@@ -1,0 +1,614 @@
+//! Launch-Night pre-flight readiness checks (`check_readiness`) for a local Credits node.
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use xcr_consensus::{
+    GenesisStandbyStatus, MAINNET_GENESIS_ISO8601, NetworkProfile, VerifiableGenesisBeacon,
+};
+use xcr_console_sys::sanitize_terminal_text;
+use xcr_p2p::{DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_wal_store::{MAX_WAL_PAYLOAD_LEN, WAL_MAGIC, WalRecord, record_checksum_16};
+
+use crate::layout::Layout;
+use crate::lifecycle::{describe_reward_routing, select_bind_addr, status_at};
+
+/// `2026-01-01T00:00:00Z` Unix timestamp floor for local UTC clock sanity.
+const MIN_SANE_UTC_UNIX_2026: u64 = 1_767_225_600;
+const WAL_FRAME_HEADER_BYTES: usize = 13;
+const WAL_FRAME_CHECKSUM_BYTES: usize = 16;
+
+/// Result of one pre-flight check in [`ReadinessReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadinessCheck {
+    pub label: &'static str,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Complete Launch-Night readiness audit for a [`Layout`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadinessReport {
+    pub network: String,
+    pub all_ready: bool,
+    pub checks: Vec<ReadinessCheck>,
+}
+
+impl ReadinessReport {
+    /// Renders a sanitized multi-line plain-text report for CLI output and terminal panels.
+    pub fn format_plain(&self) -> String {
+        let mut out = String::new();
+        let net = sanitize_terminal_text(&self.network);
+        let net_label = if net.is_empty() { "testnet" } else { &net };
+        let summary = if self.all_ready {
+            "READY"
+        } else {
+            "ACTION NEEDED"
+        };
+        let _ = writeln!(out, "Credits Node Readiness ({net_label}) — {summary}");
+        for check in &self.checks {
+            let status_tag = if check.ok { "[OK]  " } else { "[WARN]" };
+            let detail = sanitize_terminal_text(&check.detail);
+            let _ = writeln!(out, "  {status_tag} {}: {detail}", check.label);
+        }
+        out
+    }
+}
+
+/// Runs all 6 non-destructive Launch-Night readiness checks against `layout`.
+pub fn check_readiness(layout: &Layout) -> ReadinessReport {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    check_readiness_at(layout, now_unix)
+}
+
+fn check_readiness_at(layout: &Layout, now_unix: u64) -> ReadinessReport {
+    let network_name = layout.network_name();
+    let network = layout.network_profile();
+    let node_status = status_at(layout);
+
+    let checks = vec![
+        check_directory_permissions(layout),
+        check_reward_routing(layout, network),
+        check_release_authority(network),
+        check_udp_and_rpc(&node_status, network),
+        check_system_clock(now_unix, network, &layout.node_dir()),
+        check_wal_health(&layout.node_dir().join("credit.wal"), node_status.running),
+    ];
+    let all_ready = checks.iter().all(|c| c.ok);
+    ReadinessReport {
+        network: network_name,
+        all_ready,
+        checks,
+    }
+}
+
+fn check_directory_permissions(layout: &Layout) -> ReadinessCheck {
+    const LABEL: &str = "Directory permissions";
+    let node_dir = layout.node_dir();
+    if !layout.root.exists() || !node_dir.exists() {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: "Wallet or node data directory does not exist yet (initialized on first start)."
+                .to_owned(),
+        };
+    }
+    if !xcr_secrets::is_owner_only(&layout.root) {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!(
+                "{} is readable by other local users; run ensure_dirs to restrict permissions.",
+                layout.root.display()
+            ),
+        };
+    }
+    if !xcr_secrets::is_owner_only(&node_dir) {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!(
+                "{} is readable by other local users; run ensure_dirs to restrict permissions.",
+                node_dir.display()
+            ),
+        };
+    }
+    let wallets_dir = layout.wallets_dir();
+    if wallets_dir.exists() && !xcr_secrets::is_owner_only(&wallets_dir) {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!(
+                "{} is readable by other local users.",
+                wallets_dir.display()
+            ),
+        };
+    }
+    let wallet_file = layout.wallet_file();
+    if wallet_file.exists() && !xcr_secrets::is_owner_only(&wallet_file) {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!(
+                "{} is readable by other local users.",
+                wallet_file.display()
+            ),
+        };
+    }
+    ReadinessCheck {
+        label: LABEL,
+        ok: true,
+        detail: "Owner-only permissions verified on wallet and node directories.".to_owned(),
+    }
+}
+
+fn check_reward_routing(layout: &Layout, network: NetworkProfile) -> ReadinessCheck {
+    const LABEL: &str = "Reward routing";
+    let node_dir = layout.node_dir();
+    let policy_path = node_dir.join(xcr_node::PAY_TO_POLICY_FILE);
+    if policy_path.exists() {
+        return match xcr_node::load_reward_policy_from_dir(&node_dir) {
+            Ok(Some(_)) => ReadinessCheck {
+                label: LABEL,
+                ok: true,
+                detail: describe_reward_routing(&node_dir),
+            },
+            Ok(None) => ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: "pay_to.policy could not be loaded.".to_owned(),
+            },
+            Err(err) => ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!("pay_to.policy failed signature verification: {err}"),
+            },
+        };
+    }
+    if xcr_node::read_pay_to_target(&node_dir).is_some() {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: true,
+            detail: describe_reward_routing(&node_dir),
+        };
+    }
+    if node_dir.join(xcr_node::PAY_TO_FILE).exists() {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: "pay_to.pub could not be parsed as a 33-byte public key or @handle.xcr."
+                .to_owned(),
+        };
+    }
+    if network == NetworkProfile::Mainnet {
+        ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: "Warning: no pay_to.policy or pay_to target set; Mainnet rewards would route to unsealed node.wallet."
+                .to_owned(),
+        }
+    } else {
+        ReadinessCheck {
+            label: LABEL,
+            ok: true,
+            detail: "Rewards go to the node's own wallet (set pay_to or pay_to.policy before Mainnet)."
+                .to_owned(),
+        }
+    }
+}
+
+fn check_release_authority(network: NetworkProfile) -> ReadinessCheck {
+    const LABEL: &str = "Release authority";
+    match xcr_node::release_authority_for_network(crate::lifecycle::to_node_network(network)) {
+        Ok(Some(authority)) => {
+            let fp = xcr_node::node_hex_encode(&authority.classical_pubkey()[..8]);
+            ReadinessCheck {
+                label: LABEL,
+                ok: true,
+                detail: format!("Pinned hybrid release authority active (fingerprint {fp}…)."),
+            }
+        }
+        Ok(None) => ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: "Mainnet threshold release authority is not yet pinned in this build (automatic updates disabled)."
+                .to_owned(),
+        },
+        Err(err) => ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: err,
+        },
+    }
+}
+
+fn check_udp_and_rpc(
+    node_status: &crate::lifecycle::NodeStatus,
+    network: NetworkProfile,
+) -> ReadinessCheck {
+    const LABEL: &str = "Node UDP / RPC";
+    if let Some(rpc_addr) = node_status.rpc {
+        return match rpc_call(
+            rpc_addr,
+            &NodeRpcRequest::GetNetworkTelemetry,
+            Duration::from_millis(600),
+        ) {
+            Ok(NodeRpcResponse::NetworkTelemetry {
+                epoch,
+                connected_peers,
+                active_miners,
+                ..
+            }) => {
+                let peers_ok = network == NetworkProfile::LocalDevnet || connected_peers > 0;
+                if peers_ok {
+                    ReadinessCheck {
+                        label: LABEL,
+                        ok: true,
+                        detail: format!(
+                            "Live RPC at {rpc_addr} (epoch {}, {connected_peers} connected peers, {active_miners} active participants).",
+                            epoch.0
+                        ),
+                    }
+                } else {
+                    ReadinessCheck {
+                        label: LABEL,
+                        ok: false,
+                        detail: format!(
+                            "Live RPC at {rpc_addr} (epoch {}), awaiting peer handshakes (0 connected peers).",
+                            epoch.0
+                        ),
+                    }
+                }
+            }
+            Ok(_) => ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!("Node RPC at {rpc_addr} returned an unexpected telemetry reply."),
+            },
+            Err(err) => ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!("Node RPC at {rpc_addr} did not answer GetNetworkTelemetry: {err}"),
+            },
+        };
+    }
+
+    let candidate = select_bind_addr(9501);
+    match DatagramEndpoint::bind(candidate, 0, Duration::from_millis(1)) {
+        Ok(ep) => {
+            let bound = ep.local_addr();
+            let stack = if bound.is_ipv6() {
+                "dual-stack IPv6/IPv4"
+            } else {
+                "IPv4"
+            };
+            ReadinessCheck {
+                label: LABEL,
+                ok: true,
+                detail: format!("Node stopped; {stack} UDP bind probe ready on {bound}."),
+            }
+        }
+        Err(err) => ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!("Node stopped and UDP bind probe failed: {err}"),
+        },
+    }
+}
+
+fn check_system_clock(now_unix: u64, network: NetworkProfile, node_dir: &Path) -> ReadinessCheck {
+    const LABEL: &str = "System UTC clock";
+    if now_unix < MIN_SANE_UTC_UNIX_2026 {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!(
+                "System UTC clock ({now_unix}s) is behind 2026-01-01; synchronize system time via NTP."
+            ),
+        };
+    }
+    match VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None) {
+        GenesisStandbyStatus::StandbyCountdown {
+            seconds_remaining, ..
+        } => {
+            let days = seconds_remaining / 86_400;
+            let hours = (seconds_remaining % 86_400) / 3_600;
+            let mins = (seconds_remaining % 3_600) / 60;
+            ReadinessCheck {
+                label: LABEL,
+                ok: true,
+                detail: format!(
+                    "UTC clock sane (Unix {now_unix}); Mainnet Genesis countdown {days}d {hours}h {mins}m until {MAINNET_GENESIS_ISO8601}."
+                ),
+            }
+        }
+        GenesisStandbyStatus::AwaitingPublicBeacon { .. }
+        | GenesisStandbyStatus::ReadyToLaunch(_) => {
+            let detail = if network == NetworkProfile::Mainnet {
+                if node_dir.join("genesis_headers.bin").is_file() {
+                    format!(
+                        "UTC clock sane (Unix {now_unix}); Mainnet Genesis active (genesis_headers.bin present)."
+                    )
+                } else {
+                    format!(
+                        "UTC clock sane (Unix {now_unix}); Mainnet Genesis window open since {MAINNET_GENESIS_ISO8601} (awaiting Bitcoin header beacon)."
+                    )
+                }
+            } else {
+                format!(
+                    "UTC clock sane (Unix {now_unix}); Genesis window active (target {MAINNET_GENESIS_ISO8601})."
+                )
+            };
+            ReadinessCheck {
+                label: LABEL,
+                ok: true,
+                detail,
+            }
+        }
+    }
+}
+
+fn read_exact_or_eof(reader: &mut impl Read, mut dst: &mut [u8]) -> io::Result<usize> {
+    let total = dst.len();
+    while !dst.is_empty() {
+        match reader.read(dst) {
+            Ok(0) => return Ok(total - dst.len()),
+            Ok(n) => dst = &mut dst[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
+    const LABEL: &str = "Ledger WAL health";
+    if !wal_path.exists() {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: true,
+            detail: "No credit.wal yet (fresh data folder; created on first node start)."
+                .to_owned(),
+        };
+    }
+    let file = match File::open(wal_path) {
+        Ok(f) => f,
+        Err(err) => {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!("Could not open credit.wal: {err}"),
+            };
+        }
+    };
+    let file_len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(err) => {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!("Could not stat credit.wal: {err}"),
+            };
+        }
+    };
+    if file_len < WAL_MAGIC.len() as u64 {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!("credit.wal is truncated ({file_len} bytes < 8-byte XCRWAL01 header)."),
+        };
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut magic = [0u8; 8];
+    if read_exact_or_eof(&mut reader, &mut magic).ok() != Some(8) || magic != WAL_MAGIC {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: "credit.wal has an invalid XCRWAL01 header magic.".to_owned(),
+        };
+    }
+
+    let mut offset = WAL_MAGIC.len() as u64;
+    let mut expected_seq = 1u64;
+    let mut verified_records = 0u64;
+    let mut hdr = [0u8; WAL_FRAME_HEADER_BYTES];
+    let mut checksum = [0u8; WAL_FRAME_CHECKSUM_BYTES];
+    let mut payload = Vec::with_capacity(512);
+    let min_frame = (WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES) as u64;
+
+    while offset < file_len {
+        let got_hdr = match read_exact_or_eof(&mut reader, &mut hdr) {
+            Ok(n) => n,
+            Err(err) => {
+                return ReadinessCheck {
+                    label: LABEL,
+                    ok: false,
+                    detail: format!("Read error in credit.wal at byte offset {offset}: {err}"),
+                };
+            }
+        };
+        if got_hdr < WAL_FRAME_HEADER_BYTES {
+            if node_running {
+                break;
+            }
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "credit.wal has a torn trailing frame header at byte offset {offset} ({verified_records} intact records before it)."
+                ),
+            };
+        }
+        let seq = u64::from_le_bytes(hdr[0..8].try_into().unwrap_or([0; 8]));
+        let payload_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4])) as usize;
+        let tag = hdr[12];
+        if payload_len > MAX_WAL_PAYLOAD_LEN {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "credit.wal frame at byte offset {offset} exceeds maximum payload size ({payload_len} bytes)."
+                ),
+            };
+        }
+        if offset + min_frame + payload_len as u64 > file_len {
+            if node_running {
+                break;
+            }
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "credit.wal has an incomplete trailing frame at byte offset {offset} ({verified_records} intact records before it)."
+                ),
+            };
+        }
+        payload.resize(payload_len, 0);
+        if read_exact_or_eof(&mut reader, &mut payload).ok() != Some(payload_len)
+            || read_exact_or_eof(&mut reader, &mut checksum).ok() != Some(WAL_FRAME_CHECKSUM_BYTES)
+        {
+            if node_running {
+                break;
+            }
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!("credit.wal truncated inside frame at byte offset {offset}."),
+            };
+        }
+        if checksum != record_checksum_16(seq, tag, &payload) {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "credit.wal checksum mismatch at byte offset {offset} (seq {seq}); run `xcr-console repair-wal` or restore from backup."
+                ),
+            };
+        }
+        if seq != expected_seq {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "credit.wal sequence gap at byte offset {offset} (expected seq {expected_seq}, found {seq})."
+                ),
+            };
+        }
+        if WalRecord::decode(tag, &payload).is_none() {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "credit.wal record seq {seq} (tag {tag}) at byte offset {offset} could not be decoded by this build."
+                ),
+            };
+        }
+        offset += min_frame + payload_len as u64;
+        expected_seq += 1;
+        verified_records += 1;
+    }
+
+    ReadinessCheck {
+        label: LABEL,
+        ok: true,
+        detail: format!(
+            "credit.wal verified ({verified_records} records, {file_len} bytes)."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::layout::TempLayout;
+    use xcr_node::{NodeAmount, NodeEpochId};
+    use xcr_wal_store::PersistentLedger;
+
+    #[test]
+    fn check_readiness_passes_on_prepared_testnet_and_formats_plain_output() {
+        let tmp = TempLayout::new("readiness-ok");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+        layout.set_network_name("testnet").unwrap();
+
+        let policy = xcr_node::SignedRewardPolicy::sign(
+            &[0x33; 32],
+            1,
+            vec![xcr_node::RewardTargetSpec::handle("@alice.xcr", 1).unwrap()],
+        )
+        .unwrap();
+        xcr_node::save_reward_policy_to_dir(&layout.node_dir(), &policy).unwrap();
+
+        // Create a real verified WAL with 1 record:
+        {
+            let mut ledger =
+                PersistentLedger::open(layout.node_dir().join("credit.wal")).unwrap();
+            ledger
+                .append(WalRecord::RecordEpochSettlement {
+                    epoch: NodeEpochId(0),
+                    minted_emission: NodeAmount::from_credits(100).unwrap(),
+                    worker_fees: NodeAmount::ZERO,
+                    burned_fees: NodeAmount::ZERO,
+                    payouts: Vec::new(),
+                })
+                .unwrap();
+        }
+
+        let report = check_readiness(layout);
+        assert_eq!(report.network, "testnet");
+        assert_eq!(report.checks.len(), 6);
+        assert!(
+            report.all_ready,
+            "expected all testnet checks ready, got:\n{}",
+            report.format_plain()
+        );
+        let formatted = report.format_plain();
+        assert!(formatted.contains("Credits Node Readiness (testnet) — READY"));
+        assert!(formatted.contains("[OK]   Directory permissions:"));
+        assert!(formatted.contains("[OK]   Reward routing: Rewards go to @alice.xcr"));
+        assert!(formatted.contains("[OK]   Ledger WAL health: credit.wal verified (1 records"));
+    }
+
+    #[test]
+    fn check_readiness_flags_mainnet_unrouted_rewards_bad_clock_and_damaged_wal() {
+        let tmp = TempLayout::new("readiness-warn");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+        layout.set_network_name("mainnet").unwrap();
+
+        // Corrupt `credit.wal`:
+        fs::write(layout.node_dir().join("credit.wal"), b"NOT_A_VALID_WAL!").unwrap();
+
+        // Pre-2026 clock (`1_700_000_000` = Nov 2023):
+        let report = check_readiness_at(layout, 1_700_000_000);
+        assert!(!report.all_ready);
+        assert_eq!(report.network, "mainnet");
+
+        let by_label = |label: &str| {
+            report
+                .checks
+                .iter()
+                .find(|c| c.label == label)
+                .expect("named check exists")
+        };
+        assert!(by_label("Directory permissions").ok);
+        assert!(!by_label("Reward routing").ok);
+        assert!(by_label("Reward routing").detail.contains("node.wallet"));
+        assert!(!by_label("System UTC clock").ok);
+        assert!(!by_label("Ledger WAL health").ok);
+
+        let plain = report.format_plain();
+        assert!(plain.contains("ACTION NEEDED"));
+        assert!(plain.contains("[WARN] Reward routing:"));
+        assert!(plain.contains("[WARN] System UTC clock:"));
+        assert!(plain.contains("[WARN] Ledger WAL health:"));
+    }
+}

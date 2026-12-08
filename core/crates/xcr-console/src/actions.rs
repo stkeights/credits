@@ -189,19 +189,10 @@ fn trigger_action_code(
             );
         }
         (AppTab::Wallet, "3") => {
-            if layout.wallet_file().exists() {
-                app.modal = Some(ActiveModal::ConfirmReplace {
-                    buf: String::new(),
-                    for_restore_words: None,
-                });
-            } else {
-                app.modal = Some(ActiveModal::NewPinFirst {
-                    buf: String::new(),
-                    error: None,
-                    replace: false,
-                    restore_words: None,
-                });
-            }
+            app.modal = Some(ActiveModal::ChooseHandle {
+                buf: String::new(),
+                error: None,
+            });
         }
         (AppTab::Wallet, "4") => {
             app.modal = Some(ActiveModal::RestoreWords {
@@ -224,16 +215,76 @@ fn trigger_action_code(
                 cmd_tx,
             );
         }
+        (AppTab::Wallet, "h") => {
+            require_unlocked_or_prompt(
+                PendingWalletAction::History,
+                app,
+                layout,
+                snap,
+                cols,
+                rows,
+                painter,
+                backdrop_cache,
+                rain,
+                mode,
+                cmd_tx,
+            );
+        }
+        (AppTab::Wallet, "p") => {
+            app.modal = Some(ActiveModal::Profiles {
+                profiles: wallet_ops::list_wallet_profiles(layout),
+                active: wallet_ops::active_profile_name(layout),
+                buf: String::new(),
+                error: None,
+            });
+        }
+        (AppTab::Wallet, "v") => {
+            if wallet_ops::has_active_wallet(layout) && app.pin.is_none() {
+                require_unlocked_or_prompt(
+                    PendingWalletAction::VerifyBackup,
+                    app,
+                    layout,
+                    snap,
+                    cols,
+                    rows,
+                    painter,
+                    backdrop_cache,
+                    rain,
+                    mode,
+                    cmd_tx,
+                );
+            } else {
+                app.modal = Some(ActiveModal::VerifyBackup {
+                    buf: String::new(),
+                    error: None,
+                });
+            }
+        }
+        (AppTab::Wallet, "s") => {
+            require_unlocked_or_prompt(
+                PendingWalletAction::SweepNodeWallet,
+                app,
+                layout,
+                snap,
+                cols,
+                rows,
+                painter,
+                backdrop_cache,
+                rain,
+                mode,
+                cmd_tx,
+            );
+        }
         (AppTab::Wallet, "u") => {
             if app.pin.is_some() {
                 app.pin = None;
-                app.who = if layout.wallet_file().exists() {
+                app.who = if wallet_ops::has_active_wallet(layout) {
                     Identity::Locked
                 } else {
                     Identity::Missing
                 };
                 let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
-            } else if layout.wallet_file().exists() {
+            } else if wallet_ops::has_active_wallet(layout) {
                 app.modal = Some(ActiveModal::Unlock {
                     buf: String::new(),
                     error: None,
@@ -244,7 +295,7 @@ fn trigger_action_code(
                     title: "No Wallet Yet".to_owned(),
                     tone: Tone::Neutral,
                     lines: vec![DialogLine::Text(
-                        "No wallet file exists yet. Press [3] New wallet or [4] Restore."
+                        "No wallet file exists for this profile yet. Press [3] New wallet, [4] Restore, or [p] Profiles."
                             .to_owned(),
                     )],
                 });
@@ -337,12 +388,13 @@ fn require_unlocked_or_prompt(
     mode: Mode,
     cmd_tx: &Sender<WorkerCmd>,
 ) {
-    if !layout.wallet_file().exists() {
+    if !wallet_ops::has_active_wallet(layout) {
         app.modal = Some(ActiveModal::Message {
             title: "No Wallet Yet".to_owned(),
             tone: Tone::Neutral,
             lines: vec![DialogLine::Text(
-                "Create a wallet with [3] New wallet or restore one with [4] Restore.".to_owned(),
+                "Create a wallet with [3] New wallet, restore one with [4] Restore, or switch with [p] Profiles."
+                    .to_owned(),
             )],
         });
         return;
@@ -392,7 +444,7 @@ pub(crate) fn execute_wallet_action(
         PendingWalletAction::Receive => {
             paint_working_banner(
                 "Receive Credits",
-                "Deriving payable & private stealth addresses…",
+                "Deriving @handle, compact stealth ID & payable address…",
                 app,
                 snap,
                 cols,
@@ -452,15 +504,121 @@ pub(crate) fn execute_wallet_action(
                 },
             });
         }
+        PendingWalletAction::History => {
+            paint_working_banner(
+                "Wallet Activity",
+                "Decrypting local activity log & stealth memos…",
+                app,
+                snap,
+                cols,
+                rows,
+                painter,
+                backdrop_cache,
+                rain,
+                mode,
+            );
+            app.modal = Some(match wallet_ops::recent_activity_lines(layout, pin, 16) {
+                Ok(entries) => {
+                    let mut lines = Vec::new();
+                    if entries.is_empty() {
+                        lines.push(DialogLine::Muted(
+                            "No payments or stealth memos recorded yet for this wallet.".to_owned(),
+                        ));
+                    } else {
+                        for item in entries {
+                            lines.push(DialogLine::Code(wallet_ops::sanitize_terminal_text(&item)));
+                        }
+                    }
+                    ActiveModal::Message {
+                        title: "Recent Wallet Activity".to_owned(),
+                        tone: Tone::Primary,
+                        lines,
+                    }
+                }
+                Err(err) => ActiveModal::Message {
+                    title: "Recent Wallet Activity".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(wallet_ops::sanitize_terminal_text(&err))],
+                },
+            });
+        }
+        PendingWalletAction::VerifyBackup => {
+            app.modal = Some(ActiveModal::VerifyBackup {
+                buf: String::new(),
+                error: None,
+            });
+        }
+        PendingWalletAction::SweepNodeWallet => {
+            paint_working_banner(
+                "Sweep Node Wallet",
+                "Checking node.wallet balance & transferring available funds…",
+                app,
+                snap,
+                cols,
+                rows,
+                painter,
+                backdrop_cache,
+                rain,
+                mode,
+            );
+            let res = wallet_ops::sweep_node_wallet(layout, pin);
+            let _ = cmd_tx.send(WorkerCmd::Refresh);
+            app.modal = Some(match res {
+                Ok(msg) => {
+                    let tone = if msg.starts_with("Swept ") {
+                        Tone::Success
+                    } else {
+                        Tone::Neutral
+                    };
+                    ActiveModal::Message {
+                        title: "Sweep Node Wallet".to_owned(),
+                        tone,
+                        lines: vec![DialogLine::Chip(
+                            tone,
+                            wallet_ops::sanitize_terminal_text(&msg),
+                        )],
+                    }
+                }
+                Err(err) => ActiveModal::Message {
+                    title: "Sweep Node Wallet".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(wallet_ops::sanitize_terminal_text(&err))],
+                },
+            });
+        }
     }
 }
 
 pub(crate) fn receive_lines(info: &ReceiveInfo) -> Vec<DialogLine> {
-    let mut lines = vec![
-        DialogLine::Muted("Payable address (first & last 4-char groups highlighted):".to_owned()),
-        DialogLine::Address(wallet_ops::sanitize_terminal_text(&info.address)),
-    ];
-    if let Some(stealth) = &info.stealth {
+    let mut lines = Vec::new();
+    if let Some(handle) = &info.handle {
+        let clean = wallet_ops::sanitize_terminal_text(handle);
+        let tone = if clean.contains("pending") {
+            Tone::Warning
+        } else {
+            Tone::Success
+        };
+        lines.push(DialogLine::Chip(tone, format!("Handle: {clean}")));
+        lines.push(DialogLine::Blank);
+    }
+    if let Some(short_code) = &info.short_code {
+        lines.push(DialogLine::Muted(
+            "Private stealth short code (compact SSH-friendly receive ID):".to_owned(),
+        ));
+        lines.push(DialogLine::Code(wallet_ops::sanitize_terminal_text(
+            short_code,
+        )));
+        lines.push(DialogLine::Blank);
+    }
+    lines.push(DialogLine::Muted(
+        "Payable address (first & last 4-char groups highlighted):".to_owned(),
+    ));
+    lines.push(DialogLine::Address(wallet_ops::sanitize_terminal_text(
+        &info.address,
+    )));
+    if info.short_code.is_none()
+        && let Some(stealth) = &info.stealth
+    {
         lines.push(DialogLine::Blank);
         lines.push(DialogLine::Muted(
             "Private stealth URI (unlinked one-time destination per payment):".to_owned(),
@@ -468,6 +626,41 @@ pub(crate) fn receive_lines(info: &ReceiveInfo) -> Vec<DialogLine> {
         lines.push(DialogLine::Address(wallet_ops::sanitize_terminal_text(
             stealth,
         )));
+    } else if info.stealth.is_some() {
+        lines.push(DialogLine::Blank);
+        lines.push(DialogLine::Muted(
+            "Run `xcr-console address` in your shell if an offline peer needs the full ML-KEM-768 URI."
+                .to_owned(),
+        ));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_lines_surfaces_handle_and_compact_short_code_without_dumping_huge_uri() {
+        let huge_uri = format!("address/private:{}", "ab".repeat(1200));
+        let info = ReceiveInfo {
+            address: "address:1234abcd5678ef90".to_owned(),
+            stealth: Some(huge_uri.clone()),
+            short_code: Some("xcrsid1_ssh_compact_code".to_owned()),
+            handle: Some("@sam.xcr (pending auto-claim)".to_owned()),
+        };
+        let lines = receive_lines(&info);
+        assert!(lines.iter().any(|l| matches!(
+            l,
+            DialogLine::Chip(Tone::Warning, s) if s == "Handle: @sam.xcr (pending auto-claim)"
+        )));
+        assert!(lines.iter().any(|l| matches!(
+            l,
+            DialogLine::Code(s) if s == "xcrsid1_ssh_compact_code"
+        )));
+        assert!(!lines.iter().any(|l| matches!(
+            l,
+            DialogLine::Address(s) if s == &huge_uri
+        )));
+    }
 }

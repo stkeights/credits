@@ -12,7 +12,7 @@ use xcr_console_sys::{Event, Key, RawSession};
 use xcr_console_ui::{
     AppTab, DialogLine, Identity, ModalInput, ModalView, build_dashboard_canvas, overlay_modal,
 };
-use xcr_console_wallet::NewWallet;
+use xcr_console_wallet::{self as wallet_ops, NewWallet};
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_types::Address;
 
@@ -24,7 +24,7 @@ const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(crate) enum WorkerCmd {
     Refresh,
-    ResetWallet(Option<Address>),
+    ResetWallet(Option<(Address, ZeroizingPassphrase)>),
     Stop,
 }
 
@@ -34,6 +34,9 @@ pub(crate) enum PendingWalletAction {
     Receive,
     Send,
     PayThisWallet,
+    History,
+    VerifyBackup,
+    SweepNodeWallet,
 }
 
 pub(crate) enum ActiveModal {
@@ -47,20 +50,27 @@ pub(crate) enum ActiveModal {
         error: Option<String>,
         after: PendingWalletAction,
     },
+    ChooseHandle {
+        buf: String,
+        error: Option<String>,
+    },
     ConfirmReplace {
         buf: String,
+        desired_handle: Option<String>,
         for_restore_words: Option<String>,
     },
     NewPinFirst {
         buf: String,
         error: Option<String>,
         replace: bool,
+        desired_handle: Option<String>,
         restore_words: Option<String>,
     },
     NewPinConfirm {
         first: ZeroizingPassphrase,
         buf: String,
         replace: bool,
+        desired_handle: Option<String>,
         restore_words: Option<String>,
     },
     BackupWords {
@@ -69,6 +79,16 @@ pub(crate) enum ActiveModal {
         reminded: bool,
     },
     RestoreWords {
+        buf: String,
+        error: Option<String>,
+    },
+    Profiles {
+        profiles: Vec<String>,
+        active: String,
+        buf: String,
+        error: Option<String>,
+    },
+    VerifyBackup {
         buf: String,
         error: Option<String>,
     },
@@ -104,7 +124,8 @@ impl ActiveModal {
             Self::Unlock { buf, .. }
             | Self::NewPinFirst { buf, .. }
             | Self::NewPinConfirm { buf, .. }
-            | Self::RestoreWords { buf, .. } => wipe_string(buf),
+            | Self::RestoreWords { buf, .. }
+            | Self::VerifyBackup { buf, .. } => wipe_string(buf),
             _ => {}
         }
         if let Self::NewPinFirst {
@@ -136,6 +157,33 @@ pub(crate) fn wipe_string(s: &mut String) {
     xcr_secrets::wipe_vec(&mut bytes);
 }
 
+/// Formats the unlocked dashboard `Identity::Open { text }` string, attaching any owned/pending
+/// `@handle.xcr` or non-default profile badge on the header line above `address:...`.
+pub(crate) fn open_identity_label(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<(String, Address), String> {
+    let (payable_addr, address) = wallet_ops::account_identity(layout, pin)?;
+    let profile = wallet_ops::active_profile_name(layout);
+    let label = if let Some(handle) = wallet_ops::active_handle_badge(layout) {
+        format!(
+            "{} · profile: {}\n{}",
+            wallet_ops::sanitize_terminal_text(&handle),
+            wallet_ops::sanitize_terminal_text(&profile),
+            payable_addr
+        )
+    } else if profile != wallet_ops::DEFAULT_PROFILE {
+        format!(
+            "Profile: {}\n{}",
+            wallet_ops::sanitize_terminal_text(&profile),
+            payable_addr
+        )
+    } else {
+        payable_addr
+    };
+    Ok((label, address))
+}
+
 pub(crate) struct AppState {
     pub(crate) tab: AppTab,
     pub(crate) selected_action: usize,
@@ -147,7 +195,7 @@ pub(crate) struct AppState {
 
 impl AppState {
     pub(crate) fn new(layout: &Layout, initial_tab: AppTab) -> Self {
-        let has_wallet = layout.wallet_file().exists();
+        let has_wallet = wallet_ops::has_active_wallet(layout);
         let who = if has_wallet {
             Identity::Locked
         } else {
@@ -204,18 +252,29 @@ pub fn run_tui(initial_tab: AppTab) -> ExitCode {
             let shared_ref = &shared;
             let layout_ref = &layout;
             scope.spawn(move || {
-                let mut tracked_addr: Option<Address> = None;
+                let mut tracked_wallet: Option<(Address, ZeroizingPassphrase)> = None;
+                let mut claim_tick = 0usize;
                 loop {
-                    let data = fetch_snapshot(layout_ref, tracked_addr.as_ref());
+                    if let Some((_, ref pin)) = tracked_wallet {
+                        if claim_tick == 0 && xcr_console_node::local_rpc(layout_ref).is_ok() {
+                            let _ = wallet_ops::balance_line(layout_ref, pin);
+                        }
+                        claim_tick = (claim_tick + 1) % 15;
+                    }
+                    let tracked_addr = tracked_wallet.as_ref().map(|(a, _)| a);
+                    let data = fetch_snapshot(layout_ref, tracked_addr);
                     {
                         let mut guard = shared_ref.lock().unwrap_or_else(|p| p.into_inner());
                         guard.apply(data);
                     }
                     match cmd_rx.recv_timeout(TELEMETRY_INTERVAL) {
                         Ok(WorkerCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        Ok(WorkerCmd::Refresh) => {}
-                        Ok(WorkerCmd::ResetWallet(addr)) => {
-                            tracked_addr = addr;
+                        Ok(WorkerCmd::Refresh) => {
+                            claim_tick = 0;
+                        }
+                        Ok(WorkerCmd::ResetWallet(wallet_pair)) => {
+                            tracked_wallet = wallet_pair;
+                            claim_tick = 0;
                             let mut guard = shared_ref.lock().unwrap_or_else(|p| p.into_inner());
                             guard.reset_wallet_tracking();
                         }
@@ -224,9 +283,12 @@ pub fn run_tui(initial_tab: AppTab) -> ExitCode {
                     while let Ok(extra) = cmd_rx.try_recv() {
                         match extra {
                             WorkerCmd::Stop => return,
-                            WorkerCmd::Refresh => {}
-                            WorkerCmd::ResetWallet(addr) => {
-                                tracked_addr = addr;
+                            WorkerCmd::Refresh => {
+                                claim_tick = 0;
+                            }
+                            WorkerCmd::ResetWallet(wallet_pair) => {
+                                tracked_wallet = wallet_pair;
+                                claim_tick = 0;
                                 let mut guard =
                                     shared_ref.lock().unwrap_or_else(|p| p.into_inner());
                                 guard.reset_wallet_tracking();
@@ -341,7 +403,7 @@ fn run_plain_snapshot(layout: &Layout, tab: AppTab) -> ExitCode {
     let data = fetch_snapshot(layout, None);
     let mut snap = LiveSnapshot::empty(layout.network_name());
     snap.apply(data);
-    let who = if layout.wallet_file().exists() {
+    let who = if wallet_ops::has_active_wallet(layout) {
         Identity::Locked
     } else {
         Identity::Missing

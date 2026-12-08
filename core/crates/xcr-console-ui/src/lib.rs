@@ -234,4 +234,30 @@ mod tests {
         assert!(plain.contains("•••••••••••"));
         assert!(!plain.contains("supersecret"));
     }
+
+    #[test]
+    fn wallet_tab_renders_handle_badge_and_new_action_shortcuts() {
+        let snap = sample_snapshot();
+        let mut cache = BackdropCache::new();
+        let id = Identity::Open {
+            text: format!("@sam.xcr · profile: sam\naddress:{}", "cd34".repeat(16)),
+        };
+        let plain = build_dashboard_canvas(
+            AppTab::Wallet,
+            "testnet",
+            &id,
+            &snap,
+            0,
+            100,
+            30,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+        assert!(plain.contains("@sam.xcr · profile: sam"), "{plain}");
+        assert!(plain.contains("[h] History"), "{plain}");
+        assert!(plain.contains("[p] Profiles"), "{plain}");
+        assert!(plain.contains("[v] Verify backup"), "{plain}");
+        assert!(plain.contains("[s] Sweep node"), "{plain}");
+    }
 }

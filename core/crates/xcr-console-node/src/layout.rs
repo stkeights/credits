@@ -1,6 +1,7 @@
 //! Where the wallet and the node keep their files (`CREDITS_HOME`, `CREDITS_NODE_DIR`,
 //! and automatic `/root/testnet-peer` detection on cloud seed servers).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -43,7 +44,111 @@ impl Layout {
     }
 
     pub fn wallet_file(&self) -> PathBuf {
+        if let Some(slug) = self.active_profile()
+            && slug != "default"
+        {
+            return self.wallets_dir().join(format!("{slug}.wallet"));
+        }
         self.root.join("wallet.xcr")
+    }
+
+    pub fn wallets_dir(&self) -> PathBuf {
+        self.root.join("wallets")
+    }
+
+    pub fn active_profile_file(&self) -> PathBuf {
+        self.root.join("active_profile.txt")
+    }
+
+    /// Normalizes a profile slug or `@handle.xcr` into lowercase `[a-z0-9_-]{3,24}`,
+    /// stripping an optional leading `@` and trailing `.xcr`.
+    pub fn normalize_profile_name(raw: &str) -> Option<String> {
+        let mut s = raw.trim().to_ascii_lowercase();
+        if let Some(stripped) = s.strip_prefix('@') {
+            s = stripped.to_owned();
+        }
+        if let Some(stripped) = s.strip_suffix(".xcr") {
+            s = stripped.to_owned();
+        }
+        if !(3..=24).contains(&s.len()) {
+            return None;
+        }
+        if !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        Some(s)
+    }
+
+    /// Resolves the wallet file path for `profile` (`"default"` maps to legacy `wallet.xcr`;
+    /// named profiles map to `wallets/<slug>.wallet`).
+    pub fn profile_wallet_file(&self, profile: &str) -> Result<PathBuf, String> {
+        let slug = Self::normalize_profile_name(profile).ok_or_else(|| {
+            "Profile name must be 3 to 24 characters of a-z, 0-9, _, or - (for example @alice.xcr)."
+                .to_owned()
+        })?;
+        if slug == "default" {
+            Ok(self.root.join("wallet.xcr"))
+        } else {
+            Ok(self.wallets_dir().join(format!("{slug}.wallet")))
+        }
+    }
+
+    /// Currently selected profile slug from `active_profile.txt`, if valid.
+    pub fn active_profile(&self) -> Option<String> {
+        let text = fs::read_to_string(self.active_profile_file()).ok()?;
+        Self::normalize_profile_name(&text)
+    }
+
+    /// Selects `Some(profile)` (persisted owner-only in `active_profile.txt`) or clears back to
+    /// the default `wallet.xcr` when `profile` is `None`.
+    pub fn set_active_profile(&self, profile: Option<&str>) -> Result<(), String> {
+        match profile.map(str::trim) {
+            None | Some("") => match fs::remove_file(self.active_profile_file()) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+            Some(raw) => {
+                let slug = Self::normalize_profile_name(raw).ok_or_else(|| {
+                    "Profile name must be 3 to 24 characters of a-z, 0-9, _, or - (for example @alice.xcr)."
+                        .to_owned()
+                })?;
+                self.ensure_dirs().map_err(|e| e.to_string())?;
+                xcr_secrets::write_owner_only_file(
+                    &self.active_profile_file(),
+                    format!("{slug}\n").as_bytes(),
+                )
+                .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// Lists available wallet profiles on disk (`"default"` when `wallet.xcr` exists, followed by
+    /// sorted slugs from `wallets/<slug>.wallet`).
+    pub fn list_profiles(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.root.join("wallet.xcr").is_file() {
+            out.push("default".to_owned());
+        }
+        let mut named = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(self.wallets_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().and_then(|e| e.to_str()) == Some("wallet")
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && let Some(slug) = Self::normalize_profile_name(stem)
+                    && slug != "default"
+                {
+                    named.insert(slug);
+                }
+            }
+        }
+        out.extend(named);
+        out
     }
 
     pub fn node_dir(&self) -> PathBuf {
@@ -64,10 +169,11 @@ impl Layout {
         self.root.join("network.txt")
     }
 
-    /// Creates the root directory and the node data directory with owner-only permissions
+    /// Creates the root, wallets, and node data directories with owner-only permissions
     /// (refusing symbolic links via `xcr_secrets::ensure_owner_only_dir`).
     pub fn ensure_dirs(&self) -> io::Result<()> {
         xcr_secrets::ensure_owner_only_dir(&self.root)?;
+        xcr_secrets::ensure_owner_only_dir(&self.wallets_dir())?;
         xcr_secrets::ensure_owner_only_dir(&self.node_dir())?;
         Ok(())
     }
@@ -270,5 +376,63 @@ mod tests {
         layout.clear_pid().unwrap();
         assert_eq!(layout.read_pid(), None);
         layout.clear_pid().unwrap();
+    }
+
+    #[test]
+    fn multi_profile_switching_and_legacy_wallet_xcr_compatibility() {
+        let tmp = TempLayout::new("profiles");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+
+        // Legacy default when no active profile is set:
+        assert_eq!(layout.active_profile(), None);
+        assert_eq!(layout.wallet_file(), layout.root.join("wallet.xcr"));
+        assert!(layout.list_profiles().is_empty());
+
+        // Normalization strips `@` and `.xcr` and rejects invalid/traversal strings:
+        assert_eq!(
+            Layout::normalize_profile_name("  @Alice_2027.XCR "),
+            Some("alice_2027".to_owned())
+        );
+        assert_eq!(Layout::normalize_profile_name("ab"), None);
+        assert_eq!(Layout::normalize_profile_name("../evil"), None);
+        assert_eq!(Layout::normalize_profile_name("bad/name"), None);
+        assert!(layout.profile_wallet_file("../evil").is_err());
+
+        // Switch to `@alice.xcr`:
+        layout.set_active_profile(Some("@Alice.xcr")).unwrap();
+        assert_eq!(layout.active_profile(), Some("alice".to_owned()));
+        assert_eq!(
+            layout.wallet_file(),
+            layout.wallets_dir().join("alice.wallet")
+        );
+        assert_eq!(
+            layout.profile_wallet_file("@Alice.XCR").unwrap(),
+            layout.wallets_dir().join("alice.wallet")
+        );
+
+        // Create legacy `wallet.xcr` and two named profile files and check `list_profiles`:
+        xcr_secrets::write_owner_only_file(&layout.root.join("wallet.xcr"), b"legacy").unwrap();
+        xcr_secrets::write_owner_only_file(&layout.wallets_dir().join("bob.wallet"), b"bob")
+            .unwrap();
+        xcr_secrets::write_owner_only_file(&layout.wallets_dir().join("alice.wallet"), b"alice")
+            .unwrap();
+        assert_eq!(
+            layout.list_profiles(),
+            vec!["default".to_owned(), "alice".to_owned(), "bob".to_owned()]
+        );
+
+        // Switching to `"default"` or `None` routes `wallet_file()` back to legacy `wallet.xcr`:
+        layout.set_active_profile(Some("default")).unwrap();
+        assert_eq!(layout.active_profile(), Some("default".to_owned()));
+        assert_eq!(layout.wallet_file(), layout.root.join("wallet.xcr"));
+        assert_eq!(
+            layout.profile_wallet_file("default").unwrap(),
+            layout.root.join("wallet.xcr")
+        );
+
+        layout.set_active_profile(None).unwrap();
+        assert_eq!(layout.active_profile(), None);
+        assert_eq!(layout.wallet_file(), layout.root.join("wallet.xcr"));
     }
 }

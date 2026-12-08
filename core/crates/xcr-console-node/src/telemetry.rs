@@ -219,7 +219,7 @@ pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
             match rpc_call(
                 addr,
                 &NodeRpcRequest::GetAccount {
-                    address: *target_addr,
+                    address: xcr_node::NodeAddress::from_bytes(*target_addr.as_bytes()),
                 },
                 RPC_TIMEOUT,
             ) {

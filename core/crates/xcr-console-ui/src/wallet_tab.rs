@@ -288,7 +288,21 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
     let y_limit = rect.y + 1 + max_rows;
     match who {
         Identity::Open { text } => {
-            if max_rows >= 4 {
+            let (header_opt, addr_text) = match text.split_once('\n') {
+                Some((hdr, rest)) if !hdr.trim().is_empty() => (Some(hdr.trim()), rest.trim()),
+                _ => (None, text.as_str()),
+            };
+            if let Some(hdr) = header_opt
+                && row_y < y_limit
+            {
+                canvas.put_spans(
+                    rect.x + 2,
+                    row_y,
+                    inner_w,
+                    &[Span::chip(Tone::Primary, hdr)],
+                );
+                row_y += 1;
+            } else if max_rows >= 4 {
                 canvas.put_str(
                     rect.x + 2,
                     row_y,
@@ -299,7 +313,7 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
                 );
                 row_y += 1;
             }
-            let addr_rows = address_span_rows(text, inner_w.saturating_sub(2));
+            let addr_rows = address_span_rows(addr_text, inner_w.saturating_sub(2));
             let box_rows = addr_rows.len().min(y_limit.saturating_sub(row_y));
             if box_rows > 0 {
                 canvas.fill_surface(
@@ -317,7 +331,7 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
                     rect.x + 2,
                     y_limit - 1,
                     inner_w,
-                    "Press [1] for full receive & stealth URI, [2] to send, [u] to lock.",
+                    "Press [1] @handle & short ID, [2] send, [h] history, [p] profiles, [u] lock.",
                     MUTED,
                     false,
                 );
@@ -335,7 +349,7 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
             );
             if row_y + 2 <= y_limit {
                 for (i, line) in wrap_words(
-                    "Your keys stay encrypted on disk. Press [u], [1] Receive, or [2] Send to unlock with your passphrase or PIN.",
+                    "Your keys stay encrypted on disk. Press [u] to unlock, [p] to switch @handle profiles, or [v] to verify a backup.",
                     inner_w,
                 )
                 .iter()
@@ -358,7 +372,7 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
             );
             if row_y + 2 <= y_limit {
                 for (i, line) in wrap_words(
-                    "Credits generates your 24-word key locally on this device — free, private, and with no sign-up.",
+                    "Credits generates your 24-word key locally on this device — press [3] New wallet (optional @handle.xcr), [4] Restore, or [p] Profiles.",
                     inner_w,
                 )
                 .iter()

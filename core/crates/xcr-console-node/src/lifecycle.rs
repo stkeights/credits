@@ -2,14 +2,14 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::PublicKey;
-use xcr_node::MeshPeerConfig;
+use xcr_node::{MeshPeerConfig, RewardTarget};
 
 use crate::headless;
 use crate::layout::{self, Layout};
@@ -28,14 +28,20 @@ pub struct NodeStatus {
     pub rpc: Option<SocketAddr>,
 }
 
-struct RewardTarget {
-    pubkey: Option<PublicKey>,
-    line: String,
-}
+/// Maximum total wall-clock wait when resolving DNS seed hostnames at startup.
+pub const SEED_DNS_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Entrypoint for `xcr-console run`. Blocks until shut down or terminated.
 pub fn run_blocking() -> Result<(), String> {
     run_at(&Layout::from_env())
+}
+
+pub(crate) const fn to_node_network(network: NetworkProfile) -> xcr_node::NetworkProfile {
+    match network {
+        NetworkProfile::Mainnet => xcr_node::NetworkProfile::Mainnet,
+        NetworkProfile::TestnetBeta => xcr_node::NetworkProfile::TestnetBeta,
+        NetworkProfile::LocalDevnet => xcr_node::NetworkProfile::LocalDevnet,
+    }
 }
 
 pub fn run_at(layout: &Layout) -> Result<(), String> {
@@ -44,7 +50,7 @@ pub fn run_at(layout: &Layout) -> Result<(), String> {
         &prepared.cfg.mesh.data_dir,
         &mut prepared.cfg.mesh.seed_peers,
         prepared.cfg.mesh.bind_addr,
-        prepared.cfg.mesh.network,
+        layout.network_profile(),
         None,
     )
     .is_err()
@@ -54,17 +60,11 @@ pub fn run_at(layout: &Layout) -> Result<(), String> {
     println!("xcr-console is running on {}.", prepared.cfg.network_name);
     println!("{}", prepared.reward_line);
     let _ = io::stdout().flush();
-    let result = if let Some(pk) = prepared.reward_pubkey {
-        xcr_node::run_mesh_peer_with_reward_pubkey(prepared.cfg.mesh, Some(pk))
-    } else {
-        xcr_node::run_mesh_peer(prepared.cfg.mesh)
-    };
-    result.map_err(|e| e.to_string())
+    xcr_node::run_mesh_peer(prepared.cfg.mesh).map_err(|e| e.to_string())
 }
 
 struct Prepared {
     cfg: PreparedConfig,
-    reward_pubkey: Option<PublicKey>,
     reward_line: String,
 }
 
@@ -77,12 +77,12 @@ fn prepare(layout: &Layout) -> Result<Prepared, String> {
     layout.ensure_dirs().map_err(|e| e.to_string())?;
     let network = layout.network_profile();
     let devnet = network == NetworkProfile::LocalDevnet;
-    let reward = reward_target(layout);
+    let reward_line = reward_target_line(layout);
     Ok(Prepared {
         cfg: PreparedConfig {
             mesh: MeshPeerConfig {
-                network,
-                bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9501)),
+                network: to_node_network(network),
+                bind_addr: select_bind_addr(9501),
                 data_dir: layout.node_dir(),
                 seed_peers: seed_peers(network),
                 min_quorum_peers: if devnet { 1 } else { 3 },
@@ -91,9 +91,57 @@ fn prepare(layout: &Layout) -> Result<Prepared, String> {
             },
             network_name: layout.network_name(),
         },
-        reward_pubkey: reward.pubkey,
-        reward_line: reward.line,
+        reward_line,
     })
+}
+
+fn probe_v4_bind(port: u16) -> bool {
+    std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).is_ok()
+}
+
+fn probe_v6_dual_stack_bind(port: u16) -> bool {
+    xcr_p2p::DatagramEndpoint::bind(
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+        0,
+        Duration::from_millis(1),
+    )
+    .is_ok()
+}
+
+/// Selects a UDP bind address preferring dual-stack IPv6 `[::]:preferred_port`, falling back to
+/// IPv4 `0.0.0.0:preferred_port` on IPv4-only hosts, then ports `9502..=9510` (or `+1..=+9`) when
+/// `preferred_port` is occupied on either IPv6 or IPv4, and finally ephemeral port `0`.
+pub fn select_bind_addr(preferred_port: u16) -> SocketAddr {
+    let v6_supported = probe_v6_dual_stack_bind(0);
+    if preferred_port > 0 {
+        let mut candidates = Vec::with_capacity(10);
+        candidates.push(preferred_port);
+        if preferred_port == 9501 {
+            candidates.extend(9502..=9510);
+        } else {
+            for delta in 1..=9u16 {
+                if let Some(next_port) = preferred_port.checked_add(delta) {
+                    candidates.push(next_port);
+                }
+            }
+        }
+        for port in candidates {
+            if v6_supported {
+                // Verify both `0.0.0.0:port` and `[::]:port` are unoccupied because Winsock allows
+                // `AF_INET` and `AF_INET6` wildcard binds on the same port without `SO_EXCLUSIVEADDRUSE`.
+                if probe_v4_bind(port) && probe_v6_dual_stack_bind(port) {
+                    return SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+                }
+            } else if probe_v4_bind(port) {
+                return SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+            }
+        }
+    }
+    if v6_supported {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    }
 }
 
 pub fn seed_peers(network: NetworkProfile) -> Vec<SocketAddr> {
@@ -102,33 +150,127 @@ pub fn seed_peers(network: NetworkProfile) -> Vec<SocketAddr> {
         NetworkProfile::Mainnet => xcr_consensus::MAINNET_SEED_NODES,
         NetworkProfile::LocalDevnet => &[],
     };
+    resolve_seed_specs_bounded(specs, SEED_DNS_TIMEOUT)
+}
+
+pub(crate) fn resolve_seed_specs_bounded(specs: &[&str], timeout: Duration) -> Vec<SocketAddr> {
+    resolve_seed_specs_with(specs, timeout, |spec| {
+        spec.to_socket_addrs()
+            .map(Iterator::collect)
+            .unwrap_or_default()
+    })
+}
+
+fn resolve_seed_specs_with<F>(specs: &[&str], timeout: Duration, resolver: F) -> Vec<SocketAddr>
+where
+    F: Fn(&str) -> Vec<SocketAddr> + Send + Sync + Clone + 'static,
+{
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let mut slots: Vec<Option<Vec<SocketAddr>>> = vec![None; specs.len()];
+    let mut dns_jobs: Vec<(usize, String)> = Vec::new();
+    for (idx, &raw) in specs.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            slots[idx] = Some(Vec::new());
+        } else if let Ok(literal) = trimmed.parse::<SocketAddr>() {
+            slots[idx] = Some(vec![literal]);
+        } else {
+            dns_jobs.push((idx, trimmed.to_owned()));
+        }
+    }
+    if !dns_jobs.is_empty() {
+        let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
+        let pending = dns_jobs.len();
+        for (idx, host_spec) in dns_jobs {
+            let worker_tx = tx.clone();
+            let worker_resolver = resolver.clone();
+            let _ = std::thread::spawn(move || {
+                let resolved = worker_resolver(&host_spec);
+                let _ = worker_tx.send((idx, resolved));
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + timeout;
+        let mut done = 0usize;
+        while done < pending {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok((idx, addrs)) => {
+                    if idx < slots.len() {
+                        slots[idx] = Some(addrs);
+                    }
+                    done += 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
     let mut peers = Vec::new();
-    for spec in specs {
-        if let Ok(addrs) = (*spec).to_socket_addrs() {
-            peers.extend(addrs);
+    for resolved in slots.into_iter().flatten() {
+        for addr in resolved {
+            if !peers.contains(&addr) {
+                peers.push(addr);
+            }
         }
     }
     peers
 }
 
-fn reward_target(layout: &Layout) -> RewardTarget {
-    let path = layout.node_dir().join(xcr_node::PAY_TO_FILE);
-    let pubkey = fs::read(&path)
-        .ok()
-        .and_then(|bytes| xcr_node::pay_to_pubkey(&bytes));
-    match pubkey {
-        Some(pk) => {
-            let address = xcr_crypto::format_payable_address(&pk.to_address());
-            RewardTarget {
-                pubkey: Some(pk),
-                line: format!("Rewards go to the wallet {address}."),
-            }
-        }
-        None => RewardTarget {
-            pubkey: None,
-            line: "Rewards go to the node's own wallet.".to_owned(),
-        },
+fn format_reward_target_label(target: &RewardTarget) -> String {
+    match target {
+        RewardTarget::Handle(h) => format!("@{h}.xcr"),
+        RewardTarget::Pubkey(pk) => xcr_node::format_node_payable_address(&pk.to_address()),
     }
+}
+
+pub(crate) fn describe_reward_routing(node_dir: &Path) -> String {
+    if let Ok(Some(policy)) = xcr_node::load_reward_policy_from_dir(node_dir) {
+        if policy.targets.len() == 1 {
+            return match &policy.targets[0].target {
+                RewardTarget::Handle(h) => {
+                    format!("Rewards go to @{h}.xcr (signed policy).")
+                }
+                RewardTarget::Pubkey(pk) => {
+                    let address = xcr_node::format_node_payable_address(&pk.to_address());
+                    format!("Rewards go to the wallet {address} (signed policy).")
+                }
+            };
+        }
+        let total_weight: u64 = policy.targets.iter().map(|t| u64::from(t.weight)).sum();
+        if total_weight > 0 {
+            let parts: Vec<String> = policy
+                .targets
+                .iter()
+                .map(|spec| {
+                    let label = format_reward_target_label(&spec.target);
+                    let bps = (u64::from(spec.weight) * 10_000 + total_weight / 2) / total_weight;
+                    if bps % 100 == 0 {
+                        format!("{label} ({}%)", bps / 100)
+                    } else {
+                        format!("{label} ({}.{:02}%)", bps / 100, bps % 100)
+                    }
+                })
+                .collect();
+            return format!("Rewards split across {}.", parts.join(", "));
+        }
+    }
+    match xcr_node::read_pay_to_target(node_dir) {
+        Some(RewardTarget::Handle(h)) => format!("Rewards go to @{h}.xcr."),
+        Some(RewardTarget::Pubkey(pk)) => {
+            let address = xcr_node::format_node_payable_address(&pk.to_address());
+            format!("Rewards go to the wallet {address}.")
+        }
+        None => "Rewards go to the node's own wallet.".to_owned(),
+    }
+}
+
+fn reward_target_line(layout: &Layout) -> String {
+    describe_reward_routing(&layout.node_dir())
 }
 
 /// Spawns `xcr-console run` detached. Returns an existing live pid without starting a duplicate.
@@ -327,7 +469,7 @@ fn status_at_with(layout: &Layout, check_alive: impl Fn(u32) -> bool) -> NodeSta
         running,
         pid,
         network: layout.network_name(),
-        reward_line: reward_target(layout).line,
+        reward_line: reward_target_line(layout),
         rpc,
     }
 }
@@ -424,9 +566,15 @@ mod tests {
         assert_eq!(prepared.cfg.mesh.epoch_interval, Duration::from_secs(1));
         assert!(prepared.cfg.mesh.seed_peers.is_empty());
         assert!(prepared.cfg.mesh.rules.is_none());
-        assert_eq!(prepared.cfg.mesh.bind_addr, "0.0.0.0:9501".parse().unwrap());
-        assert_eq!(prepared.cfg.mesh.network, NetworkProfile::LocalDevnet);
-        assert!(prepared.reward_pubkey.is_none());
+        assert!(prepared.cfg.mesh.bind_addr.ip().is_unspecified());
+        assert!(
+            (9501..=9510).contains(&prepared.cfg.mesh.bind_addr.port())
+                || prepared.cfg.mesh.bind_addr.port() == 0
+        );
+        assert_eq!(
+            prepared.cfg.mesh.network,
+            xcr_node::NetworkProfile::LocalDevnet
+        );
         assert!(prepared.reward_line.contains("node's own wallet"));
 
         tmp.layout.set_network_name("mainnet").unwrap();
@@ -434,7 +582,7 @@ mod tests {
         assert_eq!(prepared.cfg.mesh.min_quorum_peers, 3);
         assert_eq!(prepared.cfg.mesh.epoch_interval, Duration::from_secs(60));
         assert!(!prepared.cfg.mesh.seed_peers.is_empty());
-        assert_eq!(prepared.cfg.mesh.network, NetworkProfile::Mainnet);
+        assert_eq!(prepared.cfg.mesh.network, xcr_node::NetworkProfile::Mainnet);
     }
 
     #[test]
@@ -493,5 +641,117 @@ mod tests {
         let err = start_detached_at(&tmp.layout, Path::new("xcr-console-is-not-here")).unwrap_err();
         assert!(!err.is_empty());
         assert_eq!(tmp.layout.read_pid(), None);
+    }
+
+    #[test]
+    fn select_bind_addr_prefers_dual_stack_ipv6_and_falls_back_when_port_is_busy() {
+        // Bind an ephemeral dual-stack port to discover a guaranteed occupied port `busy_port`:
+        let blocker = xcr_p2p::DatagramEndpoint::bind(
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            0,
+            Duration::from_millis(1),
+        )
+        .or_else(|_| {
+            xcr_p2p::DatagramEndpoint::bind(
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                0,
+                Duration::from_millis(1),
+            )
+        })
+        .expect("bind ephemeral blocker");
+        let busy_port = blocker.local_addr().port();
+
+        let chosen = select_bind_addr(busy_port);
+        assert!(chosen.ip().is_unspecified());
+        assert_ne!(
+            chosen.port(),
+            busy_port,
+            "busy port {busy_port} must fall back to a free port"
+        );
+        let verified_ep =
+            xcr_p2p::DatagramEndpoint::bind(chosen, 0, Duration::from_millis(1)).unwrap();
+        drop(verified_ep);
+        drop(blocker);
+
+        let reopened = select_bind_addr(busy_port);
+        assert!(reopened.ip().is_unspecified());
+        // On dual-stack hosts, `[::]` is chosen once `busy_port` is free again.
+        if probe_v6_dual_stack_bind(0) {
+            assert!(reopened.is_ipv6());
+        }
+
+        // Also verify an IPv4-only listener on `0.0.0.0:v4_busy` triggers port fallback:
+        let v4_blocker =
+            std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).unwrap();
+        let v4_busy = v4_blocker.local_addr().unwrap().port();
+        let after_v4 = select_bind_addr(v4_busy);
+        assert_ne!(after_v4.port(), v4_busy);
+    }
+
+    #[test]
+    fn bounded_seed_resolution_returns_fast_peers_without_blocking_on_stalled_dns() {
+        let start = Instant::now();
+        let specs = [
+            "167.172.203.11:9501",
+            "stalled-seed.invalid:9501",
+            "fast-dns-seed.example:9501",
+        ];
+        let peers = resolve_seed_specs_with(&specs, Duration::from_millis(120), |host| {
+            if host.starts_with("stalled-") {
+                std::thread::sleep(Duration::from_secs(3));
+                vec!["198.51.100.99:9501".parse().unwrap()]
+            } else {
+                vec!["203.0.113.7:9501".parse().unwrap()]
+            }
+        });
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "bounded seed resolution took {elapsed:?} instead of timing out promptly"
+        );
+        assert_eq!(
+            peers,
+            vec![
+                "167.172.203.11:9501".parse().unwrap(),
+                "203.0.113.7:9501".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn status_reward_line_describes_signed_split_policy_and_handle_routing() {
+        let tmp = TempLayout::new("reward-lines");
+        tmp.layout.ensure_dirs().unwrap();
+        let node_dir = tmp.layout.node_dir();
+
+        assert_eq!(
+            status_at(&tmp.layout).reward_line,
+            "Rewards go to the node's own wallet."
+        );
+
+        fs::write(
+            node_dir.join(xcr_node::PAY_TO_FILE),
+            xcr_node::pay_to_handle_bytes("@alice.xcr").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            status_at(&tmp.layout).reward_line,
+            "Rewards go to @alice.xcr."
+        );
+
+        let split = xcr_node::SignedRewardPolicy::sign(
+            &[0x42; 32],
+            1,
+            vec![
+                xcr_node::RewardTargetSpec::handle("@alice.xcr", 1).unwrap(),
+                xcr_node::RewardTargetSpec::handle("@bob.xcr", 1).unwrap(),
+            ],
+        )
+        .unwrap();
+        xcr_node::save_reward_policy_to_dir(&node_dir, &split).unwrap();
+        assert_eq!(
+            status_at(&tmp.layout).reward_line,
+            "Rewards split across @alice.xcr (50%), @bob.xcr (50%)."
+        );
     }
 }
