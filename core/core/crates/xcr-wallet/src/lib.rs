@@ -70,6 +70,7 @@ pub mod handles;
 pub mod held_payments;
 mod helpers;
 pub mod htlc;
+pub mod swap_schedule;
 pub mod inheritance;
 pub mod invoices;
 pub mod key_change;
@@ -235,6 +236,7 @@ pub use handle_onboarding::*;
 pub use handles::*;
 pub use held_payments::*;
 pub use htlc::*;
+pub use swap_schedule::{CounterLock, SwapChain, refuse_unsafe_counter_lock};
 pub use inheritance::{
     PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC, cli_export_presigned_heartbeats,
     cli_submit_due_presigned_heartbeat, decode_presigned_heartbeat_schedule,

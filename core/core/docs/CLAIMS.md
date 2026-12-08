@@ -312,10 +312,11 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 
 ## CLAIM-SWAP-01: Client wallets refuse to counter-lock a cross-chain HTLC swap whose timeout margin falls below the chain's safe inclusion gap or whose funding lock lacks finality
 
-- status: 🟡 planned
+- status: 🟢 active
 - launch: 🔶 required
 - proof: ⬜ unit
-- doc: docs/BITCOIN_ETHEREUM_XRP.md | "**Current Enforcement Boundary:**" | "planned"
+- doc: docs/BITCOIN_ETHEREUM_XRP.md | "**Current Enforcement Boundary:**" | "refuses a counter-lock"
+- test: crates/xcr-wallet/src/swap_schedule.rs::a_counter_lock_below_the_chain_gap_or_without_finality_is_refused
 
 ## CLAIM-SWAP-02: Mainnet rejects cross-chain swap offers requiring the Solidity EVM swap contract until its independent external audit completes, while keeping Bitcoin, Litecoin and Lightning script swaps open
 

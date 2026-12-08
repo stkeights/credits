@@ -66,6 +66,10 @@ pub(crate) fn cmd_htlc_lock(opts: &CliOpts) {
         hashlock_hex,
         timelock_secs,
         now_unix,
+        counter_lock,
+        their_expiry_unix,
+        their_confirmations,
+        counter_asset,
         ..
     } = opts.clone();
     let resolved_amount = || -> Amount {
@@ -78,6 +82,19 @@ pub(crate) fn cmd_htlc_lock(opts: &CliOpts) {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
         let exp = now_unix.saturating_add(timelock_secs);
+        if counter_lock {
+            let chain = xcr_wallet::SwapChain::from_asset(&counter_asset);
+            if let Err(why) = xcr_wallet::refuse_unsafe_counter_lock(
+                chain,
+                xcr_wallet::CounterLock {
+                    our_expiry_unix: exp,
+                    their_expiry_unix,
+                    their_confirmations,
+                },
+            ) {
+                fail(&format!("htlc-lock refused: {why}"));
+            }
+        }
         match cli_htlc_lock(
             &wallet_path,
             &recipient,

@@ -123,6 +123,12 @@ struct CliOpts {
     preimage_hex: String,
     contract_id_hex: String,
     timelock_secs: u64,
+    /// `htlc-lock --counter-lock`: this lock answers someone else's funding lock.
+    counter_lock: bool,
+    /// `htlc-lock --their-expiry`: unix time the initiator's lock can be refunded.
+    their_expiry_unix: u64,
+    /// `htlc-lock --confirmations`: confirmations the initiator's funding lock already has.
+    their_confirmations: u32,
     check_uri: String,
     reading_uri: String,
     tranche_specs: Vec<String>,
@@ -328,6 +334,9 @@ fn main() {
     let mut preimage_hex = String::new();
     let mut contract_id_hex = String::new();
     let mut timelock_secs: u64 = 3_600;
+    let mut counter_lock = false;
+    let mut their_expiry_unix: u64 = 0;
+    let mut their_confirmations: u32 = 0;
     let mut check_uri = String::new();
     let mut reading_uri = String::new();
     let mut tranche_specs: Vec<String> = Vec::new();
@@ -675,6 +684,18 @@ fn main() {
             }
             "--timelock-secs" if i + 1 < args.len() => {
                 timelock_secs = args[i + 1].parse().unwrap_or(3_600);
+                i += 2;
+            }
+            "--counter-lock" => {
+                counter_lock = true;
+                i += 1;
+            }
+            "--their-expiry" if i + 1 < args.len() => {
+                their_expiry_unix = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--confirmations" if i + 1 < args.len() => {
+                their_confirmations = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
             "--check" if i + 1 < args.len() => {
@@ -1056,6 +1077,9 @@ fn main() {
         preimage_hex: preimage_hex.clone(),
         contract_id_hex: contract_id_hex.clone(),
         timelock_secs,
+        counter_lock,
+        their_expiry_unix,
+        their_confirmations,
         check_uri: check_uri.clone(),
         reading_uri: reading_uri.clone(),
         tranche_specs: tranche_specs.clone(),
