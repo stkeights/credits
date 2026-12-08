@@ -78,8 +78,9 @@ pub use seal_bft::{
 pub use bft_median_clock::{ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample};
 pub use epoch_state_machine::{EpochLifecycleEngine, EpochTransitionReport};
 pub use genesis_beacon::{
-    BOOTSTRAP_INTRODUCER_HINTS_MAINNET, BOOTSTRAP_INTRODUCER_HINTS_TESTNET, GenesisStandbyStatus,
-    MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX, MAINNET_SEED_NODES, NetworkProfile,
+    BOOTSTRAP_INTRODUCER_HINTS_MAINNET, BOOTSTRAP_INTRODUCER_HINTS_TESTNET,
+    DEVNET_REHEARSAL_GENESIS_UNIX, GenesisStandbyStatus, MAINNET_GENESIS_ISO8601,
+    MAINNET_GENESIS_UNIX, MAINNET_SEED_NODES, NetworkProfile,
     PRACTICE_NETWORK_RUN, SEED_NODE_REGIONS, TESTNET_SEED_NODES, VerifiableGenesisBeacon,
 };
 pub use governance::{
