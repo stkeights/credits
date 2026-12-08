@@ -103,7 +103,7 @@ pub fn format_shielded_address(pool_bytes: &[u8]) -> String {
 pub fn parse_address_text(word: &str, text: &str) -> Option<Vec<u8>> {
     let t = text.trim();
     let rest = strip_word_prefix(word, t)?;
-    if rest.len() < CHECKSUM_HEX_LEN + 2 || (rest.len() % 2) != 0 {
+    if !rest.is_ascii() || rest.len() < CHECKSUM_HEX_LEN + 2 || (rest.len() % 2) != 0 {
         return None;
     }
     let value_hex_len = rest.len() - CHECKSUM_HEX_LEN;
@@ -118,7 +118,7 @@ pub fn parse_address_text(word: &str, text: &str) -> Option<Vec<u8>> {
 pub fn is_node_address_text(text: &str) -> bool {
     let t = text.trim();
     strip_word_prefix(WORD_NODE, t).is_some()
-        || (t.len() >= 5 && t[..5].eq_ignore_ascii_case("node_"))
+        || t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("node_"))
 }
 
 /// Parses a public payable address: `address:…checksum`, or raw 64 hex (existing product form).
@@ -237,5 +237,21 @@ mod tests {
         let flipped = if last == '0' { '1' } else { '0' };
         text.push(flipped);
         assert!(parse_payable_address(&text).is_none());
+    }
+
+    #[test]
+    fn non_ascii_untrusted_inputs_return_none_or_false_without_panicking() {
+        for input in [
+            "@may\u{200b}a.xcr",
+            "node\u{200b}_deadbeef",
+            "address:0011223344\u{200b}556677",
+            "address:001122\u{1f600}3344",
+        ] {
+            assert!(!is_node_address_text(input));
+            assert!(parse_payable_address(input).is_none());
+            assert!(parse_node_address(input).is_none());
+            assert!(parse_address_text(WORD_PRIVATE, input).is_none());
+            assert!(parse_address_text(WORD_SHIELDED, input).is_none());
+        }
     }
 }
