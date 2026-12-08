@@ -138,7 +138,28 @@ pub fn verify_ungrindable_epoch_seed(
     cur == proof.output_seed
 }
 
-#[cfg(test)]
+/// Output of a full sequential delay bound to the outgoing certificate and the sorted Share-DAG root.
+///
+/// `None` when `proof.iterations` is not [`DEFAULT_SEED_VDF_ITERATIONS`] or
+/// [`verify_ungrindable_epoch_seed`] rejects the proof. Verification recomputes every step and
+/// checks the checkpoint saved every [`SEED_VDF_CHECKPOINT_STRIDE`] steps. A shorter proof,
+/// including a zero-step proof, is a skipped delay: its output is fixed as soon as the share
+/// set is, so withholding a share could grind the next committee seed.
+pub fn committed_seed_after_delay(
+    prev_seed: &Hash32,
+    quorum_cert_digest: &Hash32,
+    sorted_share_root: &Hash32,
+    proof: &VdfSeedProof,
+) -> Option<Hash32> {
+    if proof.iterations != DEFAULT_SEED_VDF_ITERATIONS {
+        return None;
+    }
+    if !verify_ungrindable_epoch_seed(prev_seed, quorum_cert_digest, sorted_share_root, proof) {
+        return None;
+    }
+    Some(proof.output_seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +182,65 @@ mod tests {
         let mut bad = proof;
         bad.checkpoints[3].0[0] ^= 1;
         assert!(!verify_ungrindable_epoch_seed(&prev, &qc, &shares, &bad));
+    }
+
+    /// Two full delay proofs commit two seeds. A proof that skips the iteration, a proof
+    /// checked against the other share root, and a tampered checkpoint do not commit the
+    /// undelayed output. The same inputs always commit the same seed.
+    #[test]
+    fn sequential_seed_two_delay_proofs_cannot_skip_the_delay() {
+        let prev = Hash32::from_bytes([0x11; 32]);
+        let qc = Hash32::from_bytes([0x22; 32]);
+        let shares_a = Hash32::from_bytes([0x33; 32]);
+        let shares_b = Hash32::from_bytes([0x44; 32]);
+        let epoch = EpochId(7);
+        let proof_a =
+            prove_ungrindable_epoch_seed(&prev, epoch, &qc, &shares_a, DEFAULT_SEED_VDF_ITERATIONS);
+        let proof_a_again =
+            prove_ungrindable_epoch_seed(&prev, epoch, &qc, &shares_a, DEFAULT_SEED_VDF_ITERATIONS);
+        let proof_b =
+            prove_ungrindable_epoch_seed(&prev, epoch, &qc, &shares_b, DEFAULT_SEED_VDF_ITERATIONS);
+        let seed_a = committed_seed_after_delay(&prev, &qc, &shares_a, &proof_a)
+            .expect("a full delay proof commits a seed");
+        let seed_a_again = committed_seed_after_delay(&prev, &qc, &shares_a, &proof_a_again)
+            .expect("the same delay inputs commit the same seed");
+        let seed_b = committed_seed_after_delay(&prev, &qc, &shares_b, &proof_b)
+            .expect("a second full delay proof commits a seed");
+        assert_eq!(seed_a, seed_a_again);
+        assert_eq!(seed_a, proof_a.output_seed);
+        assert_eq!(
+            committed_seed_after_delay(&prev, &qc, &shares_a, &proof_a),
+            Some(seed_a)
+        );
+        assert_ne!(seed_a, seed_b);
+        assert_ne!(seed_a, proof_a.pre_delay_seed);
+        assert_ne!(seed_b, proof_b.pre_delay_seed);
+        assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &proof_b).is_none());
+        assert!(committed_seed_after_delay(&prev, &qc, &shares_b, &proof_a).is_none());
+
+        let skipped = prove_ungrindable_epoch_seed(&prev, epoch, &qc, &shares_a, 0);
+        assert!(verify_ungrindable_epoch_seed(
+            &prev, &qc, &shares_a, &skipped
+        ));
+        assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &skipped).is_none());
+        assert_ne!(seed_a, skipped.output_seed);
+
+        let short = prove_ungrindable_epoch_seed(
+            &prev,
+            epoch,
+            &qc,
+            &shares_a,
+            SEED_VDF_CHECKPOINT_STRIDE + 1,
+        );
+        assert!(verify_ungrindable_epoch_seed(&prev, &qc, &shares_a, &short));
+        assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &short).is_none());
+        assert_ne!(seed_a, short.output_seed);
+
+        let mut tampered = proof_a;
+        tampered.checkpoints[3].0[0] ^= 1;
+        assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &tampered).is_none());
+        tampered.checkpoints = proof_a_again.checkpoints.clone();
+        tampered.output_seed.0[0] ^= 1;
+        assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &tampered).is_none());
     }
 }
