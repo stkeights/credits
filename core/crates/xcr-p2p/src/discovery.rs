@@ -53,7 +53,7 @@ use std::net::{
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::kademlia_table::PeerDescriptor;
 use crate::nat_detector::{NatDetector, NatTopology};

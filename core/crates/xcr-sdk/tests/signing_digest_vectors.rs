@@ -43,7 +43,7 @@
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::PublicKey;
-use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32, TransactionKind};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, TransactionKind};
 
 fn addr(n: u8) -> Address {
     Address([n; 32])

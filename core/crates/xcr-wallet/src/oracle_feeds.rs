@@ -40,8 +40,8 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{sign_local_currency_payment, sign_price_report};
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::cli_resolve_account_address;

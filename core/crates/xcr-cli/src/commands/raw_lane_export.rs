@@ -35,7 +35,7 @@
 //! Raw signed parallel-lane export command (`raw-lane-hex`).
 
 use xcr_cli::cli_export_signed_raw_lane_hex;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 

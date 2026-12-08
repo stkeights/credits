@@ -65,13 +65,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::domain_hash;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::cancellable_sends::{CancellableStatus, SignedCancellableSend, window_label};
 use xcr_sdk::co_pilot::{
     ChangeOutcome, CoPilot, CoPilotBook, CoPilotMemo, ReceivedNote, ShieldDecision, ShieldPolicy,
     ShieldReason, ShieldedSend, UndoCode, clamp_window,
 };
 use xcr_sdk::{EncryptedActivityLog, hex_encode};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::cancellable::{
     cancel_send_with_seed, cancellable_recipient, list_pending, receipt_message,

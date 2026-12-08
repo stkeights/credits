@@ -220,7 +220,7 @@ pub(crate) fn cmd_endorse_revoke(opts: &CliOpts) {
 pub(crate) fn note_deed_in_journal(
     wallet_path: &xcr_cli::WalletFile,
     kind: &str,
-    id: &xcr_types::Hash32,
+    id: &xcr_primitives::Hash32,
     who: &str,
 ) {
     if let Ok(seed) = xcr_cli::load_wallet_seed(wallet_path) {
@@ -247,11 +247,11 @@ pub(crate) fn cmd_deed_show(opts: &CliOpts) {
             println!("Deed ID    : {}", d.id);
             println!(
                 "Issued by  : {}",
-                xcr_types::hex_encode(d.issuer.as_bytes())
+                xcr_primitives::hex_encode(d.issuer.as_bytes())
             );
             println!(
                 "Held by    : {}",
-                xcr_types::hex_encode(d.holder.as_bytes())
+                xcr_primitives::hex_encode(d.holder.as_bytes())
             );
             println!("Content    : {}", d.content_hash);
             if !opts.memo.is_empty() {
@@ -289,11 +289,11 @@ pub(crate) fn cmd_endorse_verify(opts: &CliOpts) {
             println!("Endorsement : [{}] {}", c.endorsement.schema, c.claim);
             println!(
                 "Endorser    : {}",
-                xcr_types::hex_encode(c.endorsement.endorser.as_bytes())
+                xcr_primitives::hex_encode(c.endorsement.endorser.as_bytes())
             );
             println!(
                 "About       : {}",
-                xcr_types::hex_encode(c.endorsement.subject.as_bytes())
+                xcr_primitives::hex_encode(c.endorsement.subject.as_bytes())
             );
             println!("Verdict     : {}", c.verdict.describe());
             if c.verdict != xcr_sdk::EndorsementVerdict::Valid {

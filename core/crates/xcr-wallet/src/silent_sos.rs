@@ -82,6 +82,7 @@ use xcr_crypto::{
     StealthMetaAddress, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo, os_random_32,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, VaultCancelWire};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::silent_sos::{
     AlertState, GuardianBook, GuardianPack, SosAlert, SosGuardian, SosKit, SosMessage, SosReason,
     SosVerdict, Ward, sos_courier_seed,
@@ -90,7 +91,6 @@ use xcr_sdk::{
     EncryptedActivityLog, SOS_KIT_FILE_LEN, is_paired_wallet_bytes, open_paired_wallet,
     sos_cover_bytes,
 };
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 use crate::stealth::cli_scan_and_claim_stealth_v2_with_seed;
 use crate::transfers::send_bulletproof_payment_with_memo_inner;
@@ -101,11 +101,11 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// What the payment that carries an SOS moves: one chip (0.01 XCR), an everyday sum. The
 /// guardian keeps it. (Anything not above the 10-bit claim fee could never be claimed.)
-pub const SOS_CARRIER_AMOUNT: Amount = Amount::from_bits(xcr_types::BITS_PER_CHIP);
+pub const SOS_CARRIER_AMOUNT: Amount = Amount::from_bits(xcr_primitives::BITS_PER_CHIP);
 
 /// What [`fund_courier`] puts in the courier unless told otherwise: 0.30 XCR, enough for
 /// about 29 SOS payments.
-pub const SOS_COURIER_FLOAT: Amount = Amount::from_bits(30 * xcr_types::BITS_PER_CHIP);
+pub const SOS_COURIER_FLOAT: Amount = Amount::from_bits(30 * xcr_primitives::BITS_PER_CHIP);
 
 /// A guardian cancels at once when this little of the cooling time is left, whatever delay
 /// they asked for.
@@ -780,7 +780,7 @@ fn coerced(request: &NodeRpcRequest, owner: &Address) -> Option<Coerced> {
         NodeRpcRequest::SubmitBulletproofFastPay { tx, .. } => match &tx.kind {
             // Another account's payment sent by this program (the courier's own SOS payments
             // among them) is not this wallet's.
-            xcr_types::TransactionKind::FastTransfer { from, amount, .. } => (from == owner)
+            xcr_primitives::TransactionKind::FastTransfer { from, amount, .. } => (from == owner)
                 .then_some(Coerced::Transfer {
                     amount: Some(*amount),
                 }),
@@ -1576,16 +1576,16 @@ mod tests {
 
     fn fast_pay(from: Address, amount: Amount) -> NodeRpcRequest {
         NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: xcr_types::Transaction {
-                id: xcr_types::Hash32([1; 32]),
-                kind: xcr_types::TransactionKind::FastTransfer {
+            tx: xcr_primitives::Transaction {
+                id: xcr_primitives::Hash32([1; 32]),
+                kind: xcr_primitives::TransactionKind::FastTransfer {
                     from,
                     to_stealth: Address([2; 32]),
                     stealth_view_tag: 0,
                     amount,
                     fee: sos_carrier_fee(),
                     nonce: 0,
-                    commitment: xcr_types::Hash32([3; 32]),
+                    commitment: xcr_primitives::Hash32([3; 32]),
                     innocence_nullifier: None,
                 },
                 signature_bytes: vec![0; 5_000],
@@ -1598,7 +1598,7 @@ mod tests {
     fn queue(owner: Address, destination: Address, amount: Amount) -> NodeRpcRequest {
         let kp = xcr_sdk::account_keypair(&[9u8; 32]);
         NodeRpcRequest::VaultQueueWithdrawal(xcr_p2p::VaultQueueWire {
-            tx_id: xcr_types::Hash32([1; 32]),
+            tx_id: xcr_primitives::Hash32([1; 32]),
             owner,
             owner_pubkey: kp.public_key(),
             destination,
@@ -1641,7 +1641,7 @@ mod tests {
         assert_eq!(coerced(&fast_pay(other, five), &me), None);
         // Covered by name alone.
         let refund = NodeRpcRequest::RefundHtlc {
-            escrow_id: xcr_types::Hash32([1; 32]),
+            escrow_id: xcr_primitives::Hash32([1; 32]),
         };
         assert_eq!(coerced(&refund, &me), None);
         for read in [
@@ -1666,9 +1666,9 @@ mod tests {
         // Only a plain refusal stops the alarm.
         let receipt = |accepted| NodeRpcResponse::ContractReceipt {
             accepted,
-            contract_id: xcr_types::Hash32([0; 32]),
+            contract_id: xcr_primitives::Hash32([0; 32]),
             amount: Amount::ZERO,
-            new_state_root: xcr_types::Hash32([0; 32]),
+            new_state_root: xcr_primitives::Hash32([0; 32]),
             message: String::new(),
         };
         assert!(accepted(&receipt(true)));
@@ -1753,9 +1753,9 @@ mod tests {
         // never raises another.
         let taken = NodeRpcResponse::ContractReceipt {
             accepted: true,
-            contract_id: xcr_types::Hash32([0; 32]),
+            contract_id: xcr_primitives::Hash32([0; 32]),
             amount: Amount::ZERO,
-            new_state_root: xcr_types::Hash32([0; 32]),
+            new_state_root: xcr_primitives::Hash32([0; 32]),
             message: String::new(),
         };
         let forced = fast_pay(armed.owner, Amount::from_credits(5).unwrap());

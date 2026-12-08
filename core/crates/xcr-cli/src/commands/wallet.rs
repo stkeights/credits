@@ -424,7 +424,7 @@ pub(crate) fn cmd_account_id(opts: &CliOpts) {
     let CliOpts { wallet_path, .. } = opts.clone();
     match cli_export_account_identity(&wallet_path) {
         Ok((addr, pk_hex66)) => {
-            println!("Pocket Address : {}", xcr_types::Hash32(addr.0));
+            println!("Pocket Address : {}", xcr_primitives::Hash32(addr.0));
             println!("Short Pocket   : {}", addr.short_hex());
             println!("PubKey (66-hex): {pk_hex66}");
         }

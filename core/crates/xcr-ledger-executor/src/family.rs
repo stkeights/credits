@@ -34,19 +34,19 @@
 
 //! Family Accounts (RPC tags 122-123).
 //!
-//! The requests are sealed operations (`xcr_request_handlers::family`), run through the
+//! The requests are sealed operations (`xcr_state_transition::family`), run through the
 //! node's contract dispatch. The read-only answer and the limit a spend is checked against
 //! are re-exported here for the rest of the node.
 
-pub use xcr_request_handlers::family::{MAX_LIMITED_KEY_LIFETIME_SECS, family_account_record};
-pub use xcr_request_handlers::limited_keys::effective_limits;
+pub use xcr_state_transition::family::{MAX_LIMITED_KEY_LIFETIME_SECS, family_account_record};
+pub use xcr_state_transition::session_keys::effective_limits;
 
 #[cfg(test)]
-use xcr_contracts::limited_keys::LimitedKeyGrant;
+use xcr_contracts::session_keys::LimitedKeyGrant;
 #[cfg(test)]
 use xcr_p2p::{FamilyAccountWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 #[cfg(test)]
 use xcr_wal_store::{PersistentLedger, WalRecord};
 
@@ -65,5 +65,5 @@ mod tests;
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(deprecated)]
-pub use xcr_request_handlers::family::family_pocket_record;
+pub use xcr_state_transition::family::family_pocket_record;
 // xcr-rename: keep-end

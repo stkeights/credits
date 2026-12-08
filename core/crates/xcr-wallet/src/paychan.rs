@@ -40,11 +40,11 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PayChanWireRecord};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher, sign_paychan_open,
     sign_paychan_reclaim,
 };
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;

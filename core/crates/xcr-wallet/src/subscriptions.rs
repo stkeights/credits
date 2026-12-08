@@ -39,8 +39,8 @@ use std::io;
 use std::net::SocketAddr;
 
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{SubscriptionBook, SubscriptionMandate};
-use xcr_types::{Amount, Hash32};
 
 use crate::transfers::cli_send_bulletproof_payment_with_memo;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};

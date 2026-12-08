@@ -53,13 +53,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{CancellableSendWireRecord, NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::cancellable_sends::{
     CancellableStatus, DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS, SignedCancellableSend,
     cancellable_send_cancel_id, cancellable_send_settle_id, offer_window_by_default,
     sign_cancellable_send, sign_cancellable_send_cancel,
 };
 use xcr_sdk::{EncryptedActivityLog, hex_decode_array, hex_encode};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::DEFAULT_RPC_TIMEOUT;
 use crate::community::{held_payment_recipient, is_on_chain};

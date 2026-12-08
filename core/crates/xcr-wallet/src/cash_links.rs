@@ -57,11 +57,11 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     CashLink, CashLinkError, held_payment_claim_digest, sign_cash_link_claim,
     sign_cash_link_create, sign_cash_link_sweep,
 };
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::DEFAULT_RPC_TIMEOUT;
 use crate::community::{

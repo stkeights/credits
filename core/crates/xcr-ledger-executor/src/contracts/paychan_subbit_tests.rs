@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use xcr_contracts::paychan::{
     PICO_PER_BIT, paychan_reclaim_opens_at, sign_paychan_open, sign_paychan_reclaim,
 };
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 const ALICE: [u8; 32] = [0xA7; 32];
 const BOB: [u8; 32] = [0xB7; 32];
@@ -92,7 +92,7 @@ fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u64) {
     let mut ledger = PersistentLedger::open(&path).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: Amount::from_credits(70).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,

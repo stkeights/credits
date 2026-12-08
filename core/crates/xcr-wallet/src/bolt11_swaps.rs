@@ -39,8 +39,8 @@ use std::io;
 use std::net::SocketAddr;
 
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{Bolt11Invoice, build_bitcoin_p2wsh_htlc, generate_htlc_secret, hex_encode};
-use xcr_types::{Amount, Hash32};
 
 use crate::helpers::{decode_hex32_cli, decode_hex33_cli};
 use crate::htlc::cli_htlc_lock;

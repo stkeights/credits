@@ -60,7 +60,7 @@ use xcr_crypto::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, StealthViewKey, domain_hash, one_time_address_for,
     verify_stealth_claim,
 };
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use super::ColdSignError;
 use crate::hex::{hex_decode, hex_encode};

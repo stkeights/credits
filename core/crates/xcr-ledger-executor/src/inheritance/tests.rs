@@ -36,12 +36,12 @@ use std::collections::BTreeSet;
 
 use super::*;
 use xcr_consensus::NetworkProfile;
-use xcr_contracts::legacy::{
+use xcr_contracts::inheritance::{
     build_direct_legacy_allocation, build_stealth_legacy_allocation, open_legacy_note_512,
     scan_finalized_legacy_allocation,
 };
 use xcr_crypto::{Keypair, SignatureScheme, StealthKeypair};
-use xcr_types::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
+use xcr_primitives::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 use xcr_wal_store::{StoredAccount, StoredToken};
 
 fn temp_ledger(tag: &str) -> (std::path::PathBuf, PersistentLedger) {
@@ -53,7 +53,7 @@ fn temp_ledger(tag: &str) -> (std::path::PathBuf, PersistentLedger) {
 }
 
 fn sign_hybrid(kp: &mut Keypair, digest: &Hash32) -> Vec<u8> {
-    xcr_contracts::legacy::sign_legacy_owner(kp, digest)
+    xcr_contracts::inheritance::sign_legacy_owner(kp, digest)
 }
 
 #[test]
@@ -465,13 +465,13 @@ fn finalized_legacy_pages_fit_one_packet_and_reach_every_estate() {
         finalized_epoch: u64::from(n),
         pool_owner_commitment: Hash32::from_bytes([n; 32]),
         allocations: vec![
-            xcr_types::LegacyAllocation {
+            xcr_primitives::LegacyAllocation {
                 destination: Address::from_bytes([n; 32]),
                 share_bps: 100,
                 ephemeral_pub: [n; 32],
                 view_tag: n,
-                kem_ciphertext: vec![n; xcr_types::LEGACY_KEM_CT_BYTES],
-                sealed_note: [n; xcr_types::LEGACY_NOTE_SEALED_BYTES],
+                kem_ciphertext: vec![n; xcr_primitives::LEGACY_KEM_CT_BYTES],
+                sealed_note: [n; xcr_primitives::LEGACY_NOTE_SEALED_BYTES],
             };
             recipients
         ],

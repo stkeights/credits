@@ -34,12 +34,12 @@
 
 //! Free daily transfers (`FreeDailyTransfer`).
 //!
-//! The sealed rules live in `xcr_request_handlers::free_transfers`.
+//! The sealed rules live in `xcr_state_transition::free_transfers`.
 
 use std::io;
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 use xcr_wal_store::PersistentLedger;
 
 /// Whether `req` is a free daily transfer request.
@@ -59,11 +59,11 @@ pub fn execute_free_transfers_rpc_at(
     if !is_free_transfer_request(req) {
         return Ok(None);
     }
-    let Some(outcome) = xcr_request_handlers::execute(
+    let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
         ledger,
-        &xcr_request_handlers::Ctx::new(rules, now_unix),
+        &xcr_state_transition::Ctx::new(rules, now_unix),
     ) else {
         return Ok(None);
     };

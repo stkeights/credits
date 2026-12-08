@@ -142,7 +142,7 @@ pub(super) fn pay_stealth_share(
         fee_worker: Amount::ZERO,
         fee_burned: Amount::ZERO,
         nullifier: None,
-        epoch: xcr_types::EpochId(0),
+        epoch: xcr_primitives::EpochId(0),
     })?;
     let ann = (
         alloc.ephemeral_pub,
@@ -473,8 +473,8 @@ pub fn advance_legacy_policies_at_epoch(
         .map(|(&owner, _)| owner)
         .collect();
     for owner in due_claims {
-        if let xcr_request_handlers::Outcome::Write(change) =
-            xcr_request_handlers::legacy_policy::begin_claim(&owner, ledger, next_epoch)
+        if let xcr_state_transition::Outcome::Write(change) =
+            xcr_state_transition::inheritance::begin_claim(&owner, ledger, next_epoch)
         {
             for record in change.records {
                 ledger.append_nosync(record)?;

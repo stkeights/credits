@@ -73,12 +73,12 @@ pub use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 /// The local devnet's genesis rules, which unit tests run contract handlers under.
 #[cfg(test)]
 pub(crate) fn test_genesis_rules() -> ProtocolRules {
-    *RuleSchedule::for_network(NetworkProfile::LocalDevnet).rules_at(xcr_types::EpochId(0))
+    *RuleSchedule::for_network(NetworkProfile::LocalDevnet).rules_at(xcr_primitives::EpochId(0))
 }
 
 /// The network unit tests sign for: the local devnet's.
 #[cfg(test)]
-pub(crate) fn test_chain() -> xcr_types::ChainDomain {
+pub(crate) fn test_chain() -> xcr_primitives::ChainDomain {
     NetworkProfile::LocalDevnet.chain_domain()
 }
 
@@ -102,7 +102,7 @@ pub fn run_node_daemon(bind_addr: SocketAddr, data_dir: &std::path::Path) -> std
     })
 }
 
-pub use xcr_request_handlers::account_ops::{
+pub use xcr_state_transition::account_ops::{
     MAX_TESTNET_STARTING_GRANT_XCR, capped_starting_grant,
 };
 
@@ -113,9 +113,9 @@ use std::time::Duration;
 
 use xcr_crypto::format_payable_address;
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
+use xcr_state::{AuthenticatedStateTree, StateLeaf};
 use xcr_wal_store::PersistentLedger;
-use xcr_zk::{AuthenticatedStateTree, StateLeaf};
 
 const MAX_CACHED_STATE_TREES: usize = 8;
 type StateTreeCacheKey = (usize, EpochId, Hash32);
@@ -183,7 +183,7 @@ pub fn build_light_account_proof(ledger: &PersistentLedger, address: &Address) -
 
 fn light_account_proof_reply(
     authenticated_root: Hash32,
-    proof: Option<(StateLeaf, xcr_zk::StateInclusionProof)>,
+    proof: Option<(StateLeaf, xcr_state::StateInclusionProof)>,
 ) -> NodeRpcResponse {
     let (found, leaf, branch) = match proof {
         Some((leaf, branch)) => (true, Some(leaf), branch.to_bytes()),
@@ -302,7 +302,7 @@ pub fn handle_inspect_query(
     active_epoch: EpochId,
     raw_query: &str,
 ) -> NodeRpcResponse {
-    if let Some(norm) = xcr_contracts::onchain_names::normalize_xcr_handle(raw_query)
+    if let Some(norm) = xcr_contracts::handles::normalize_xcr_handle(raw_query)
         && let Some(h) = ledger.handles.get(&norm)
         && let Some(result) = account_inspect_result(
             ledger,

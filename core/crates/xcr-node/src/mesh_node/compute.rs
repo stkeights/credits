@@ -67,7 +67,7 @@ impl NodeState {
         }
         let active_rules = self.rules.rules_at(self.active_epoch);
         let raw_epoch_q8 = derive_epoch_difficulty_q8(active_rules, &self.last_seal_shares);
-        let bounded_epoch_q8 = xcr_net_operator::derive_epoch_difficulty_bounded_q8(
+        let bounded_epoch_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
             active_rules,
             self.last_epoch_difficulty_q8,
             &self.last_seal_shares,
@@ -88,7 +88,7 @@ impl NodeState {
                 self.cfg.epoch_interval.as_secs().max(1),
                 round,
             );
-            xcr_net_operator::epoch::derive_decayed_difficulty_bounded_q8(
+            xcr_epoch_kernel::epoch::derive_decayed_difficulty_bounded_q8(
                 active_rules,
                 self.last_epoch_difficulty_q8,
                 &self.last_seal_shares,

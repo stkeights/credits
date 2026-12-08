@@ -61,12 +61,12 @@ use std::path::Path;
 use xcr_wallet::WalletFile;
 
 use xcr_crypto::{MultisigPolicy, PublicKey};
+use xcr_primitives::Hash32;
 use xcr_sdk::{
     DesktopUpdateManifest, MAX_RELEASE_POLICY_THRESHOLD, MultisigShare, NodeReleaseManifest,
     OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, ReleaseArchiveManifest, ReleaseAuthority,
     ReleasePolicyRotation, derive_hybrid_release_keypair, policy_from_uri, policy_to_uri,
 };
-use xcr_types::Hash32;
 
 use xcr_wallet::load_master_seed;
 

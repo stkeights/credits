@@ -43,7 +43,7 @@ use std::path::Path;
 use std::env;
 use xcr_crypto::Keypair;
 use xcr_crypto::{PublicKey, SignatureScheme, domain_hash};
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 
 /// A catch-up import keeps every spent nullifier, even when there are more of them than
 /// payment records to carry them (private-pool spends have none), and keeps them after a
@@ -324,7 +324,7 @@ fn wal_persists_replays_and_recovers_from_torn_crash_write() {
                 fee_worker: Amount::from_bits(350),
                 fee_burned: Amount::from_bits(150),
                 nullifier: Some(Hash32::from_bytes([0x77; 32])),
-                epoch: xcr_types::EpochId(0),
+                epoch: xcr_primitives::EpochId(0),
             })
             .unwrap();
         expected_root = ledger.state_merkle_root();
@@ -722,7 +722,7 @@ fn wal_compact_checkpoint_preserves_exact_state_root_and_shrinks_file() {
                 fee_worker: Amount::from_bits(350),
                 fee_burned: Amount::from_bits(150),
                 nullifier,
-                epoch: xcr_types::EpochId(0),
+                epoch: xcr_primitives::EpochId(0),
             })
             .unwrap();
     }
@@ -1050,7 +1050,7 @@ fn incremental_o1_totals_and_cached_root_match_full_scans_across_mutations() {
                 fee_worker: Amount::from_bits(350),
                 fee_burned: Amount::from_bits(150),
                 nullifier: None,
-                epoch: xcr_types::EpochId(0),
+                epoch: xcr_primitives::EpochId(0),
             })
             .unwrap();
         assert_incremental_matches_full_scan(&ledger);
@@ -1367,7 +1367,7 @@ fn compact_checkpoint_preserves_exact_finalized_txs_with_3000_extra_nullifiers()
                 fee_worker: Amount::ZERO,
                 fee_burned: Amount::ZERO,
                 nullifier: Some(nf),
-                epoch: xcr_types::EpochId(0),
+                epoch: xcr_primitives::EpochId(0),
             })
             .unwrap();
     }

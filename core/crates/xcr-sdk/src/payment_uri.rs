@@ -43,8 +43,8 @@ use xcr_crypto::{
     StealthKeypair, StealthMetaAddress, StealthOutput, derive_stealth_output,
     derive_stealth_output_with_memo_key, domain_hash,
 };
-use xcr_types::ChainDomain;
-use xcr_types::{Address, Amount};
+use xcr_primitives::ChainDomain;
+use xcr_primitives::{Address, Amount};
 
 use crate::hex::{hex_decode_array, hex_encode_into, hex_encode_percent_upper, hex_nibble};
 use crate::qr::{QrCode, QrError};

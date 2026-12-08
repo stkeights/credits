@@ -71,6 +71,7 @@ use crate::node_rpc::rpc_call;
 use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 use xcr_crypto::PublicKey;
 use xcr_p2p::{MAX_OFFLINE_ALLOWANCE_QUERY, NodeRpcRequest, NodeRpcResponse, OfflineAllowanceWire};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::offline_allowance::{
     MAX_OFFLINE_PAY_WINDOW_SECS, MIN_OFFLINE_PAY_WINDOW_SECS, OFFLINE_CLOCK_SLACK_SECS,
@@ -84,7 +85,6 @@ use xcr_sdk::{
     PaymentRequestUri, hex_decode_array, hex_encode, parallel_lane_pay_digest,
     sign_parallel_lane_pay, verify_lane_sig,
 };
-use xcr_types::{Address, Amount, EpochId, Hash32};
 
 /// Prefix of a relayed payment's code.
 pub const RELAY_PREFIX: &str = "xcrrelay1_";

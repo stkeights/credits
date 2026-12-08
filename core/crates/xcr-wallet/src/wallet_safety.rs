@@ -44,11 +44,11 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     AlertSettings, KnownRecipient, RecipientCheck, WalletNotebook, check_recipient,
     encode_mnemonic_24,
 };
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 /// Alerts kept in the list; the oldest go first.
 pub const MAX_ALERTS: usize = 50;

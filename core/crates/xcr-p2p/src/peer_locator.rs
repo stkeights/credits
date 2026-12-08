@@ -34,7 +34,7 @@
 
 //! **Transport-Agnostic Multi-Locator Peer Descriptors** (`docs/LONG_TERM_SUSTAINABILITY.md` #7).
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 pub const MAX_DTN_ENDPOINT_LEN: usize = 128;
 pub const MAX_LOCATORS_PER_PEER: usize = 8;

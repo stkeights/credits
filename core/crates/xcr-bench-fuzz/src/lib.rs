@@ -45,6 +45,7 @@
 //!    equivocation fails, split-brain BFT DAG proposals cannot commit two histories, Sybil PoNC
 //!    floods gain zero weight, and a forged work spike cannot move the work rate by more than 1%.
 
+use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
 use xcr_consensus::{
     BftDagEngine, ConsensusError, DagVertex, FastPathEngine, QuorumCommittee, QuorumMember,
     ShardConfig, ShardedFastPathCluster, WorkPerCreditEma, assign_validators_to_shards,
@@ -58,8 +59,10 @@ use xcr_p2p::{
     NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, WireFrame, Xq02Header,
 };
 use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig, WorkProof};
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind};
-use xcr_zk::{BulletproofRange64, EpochStateHeader, PedersenCommitment, StateInclusionProof};
+use xcr_primitives::{
+    AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind,
+};
+use xcr_state::{EpochStateHeader, StateInclusionProof};
 
 /// Deterministic SplitMix64 PRNG for reproducible adversarial fuzzing without external crates.
 #[derive(Clone, Debug)]

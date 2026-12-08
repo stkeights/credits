@@ -94,7 +94,7 @@ pub(super) fn run_contract_request(
     // contract operation, which could spend a nullifier the committee certified for another.
     if rules_now.fast_pool_spends
         && let NodeRpcRequest::PqPoolTransact { tx_bytes } = req
-        && xcr_stark::pool_tx::PoolTx::from_bytes(tx_bytes)
+        && xcr_stark_circuits::pool_tx::PoolTx::from_bytes(tx_bytes)
             .is_some_and(|tx| crate::mesh_node::is_fast_spend(&tx))
     {
         return Ok((

@@ -40,7 +40,7 @@ use xcr_cli::cancellable::{
 };
 use xcr_cli::community::parse_id;
 use xcr_cli::load_wallet_seed;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use super::{CliOpts, fail};
 

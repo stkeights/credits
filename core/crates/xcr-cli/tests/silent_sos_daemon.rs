@@ -66,9 +66,9 @@ use xcr_cli::{
 };
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::silent_sos::{AlertState, SOS_FRESHNESS_SECS, SosMessage, SosReason};
 use xcr_sdk::{SOS_KIT_FILE_LEN, SOS_PACK_PREFIX};
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_SILENT_SOS_DAEMON_DATADIR";
 const PASSWORD: &str = "correct horse";

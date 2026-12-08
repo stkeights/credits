@@ -37,14 +37,14 @@
 use super::*;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use xcr_types::FeeSplit;
+use xcr_primitives::FeeSplit;
 
+use xcr_primitives::Address;
 use xcr_sdk::metered_checks::{
     MeterReading, MeteredCheque, meter_keypair, meter_reading_digest, metered_cash_digest,
     sign_metered_cancel,
 };
 use xcr_sdk::{sign_check_cancel, sign_check_cash, sign_self_contained};
-use xcr_types::Address;
 
 const ALICE: [u8; 32] = [0xA8; 32];
 const BOB: [u8; 32] = [0xB8; 32];
@@ -118,7 +118,7 @@ fn ledger(name: &str) -> (PersistentLedger, PathBuf) {
     let mut ledger = PersistentLedger::open(&path).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: xcr(70),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,

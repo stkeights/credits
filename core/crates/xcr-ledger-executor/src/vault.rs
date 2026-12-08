@@ -38,11 +38,11 @@
 //! [`crate::btc_genesis_fetch`].
 
 use std::io;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::{Address, EpochId};
+use xcr_primitives::{Address, EpochId};
 use xcr_wal_store::PersistentLedger;
 
 use crate::StealthAnnouncement;
@@ -56,7 +56,7 @@ use xcr_contracts::vault::{
 use xcr_p2p::{VaultCancelWire, VaultDepositWire, VaultQueueWire};
 
 pub use crate::btc_genesis_fetch::*;
-pub use xcr_request_handlers::vault::{
+pub use xcr_state_transition::vault::{
     MAX_VAULT_TIMELOCK_MS, MIN_LOCAL_VAULT_TIMELOCK_MS, MIN_PUBLIC_VAULT_TIMELOCK_MS,
     active_guardian_root_at,
 };
@@ -97,8 +97,8 @@ pub fn execute_vault_rpc(
         return Ok(None);
     }
     crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
-        let ctx = xcr_request_handlers::Ctx::new(rules, now_unix);
-        let Some(outcome) = xcr_request_handlers::legacy_policy::execute_at_epoch(
+        let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+        let Some(outcome) = xcr_state_transition::inheritance::execute_at_epoch(
             chain,
             req,
             ledger,
@@ -113,12 +113,12 @@ pub fn execute_vault_rpc(
 }
 
 /// Releases any queued Safety Vault withdrawals whose cooling window has elapsed
-/// (`xcr_request_handlers::vault::settle_matured`), and returns how many it paid into an Account.
+/// (`xcr_state_transition::vault::settle_matured`), and returns how many it paid into an Account.
 pub fn settle_matured_vault_withdrawals(
     ledger: &mut PersistentLedger,
     now_ms: u64,
 ) -> io::Result<usize> {
-    let (records, released) = xcr_request_handlers::vault::settle_matured(ledger, now_ms);
+    let (records, released) = xcr_state_transition::vault::settle_matured(ledger, now_ms);
     for record in records {
         ledger.append_nosync(record)?;
     }

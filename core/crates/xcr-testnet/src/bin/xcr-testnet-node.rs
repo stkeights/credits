@@ -78,7 +78,7 @@ fn main() {
         args.first().map(String::as_str),
         Some("--version" | "-V" | "version")
     ) {
-        println!("xcr-testnet-node {}", xcr_types::FULL_VERSION);
+        println!("xcr-testnet-node {}", xcr_primitives::FULL_VERSION);
         return;
     }
     if matches!(

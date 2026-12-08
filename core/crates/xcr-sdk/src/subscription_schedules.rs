@@ -37,7 +37,7 @@
 //! Signs and verifies consecutive [`PresignedTransferV2`] schedules on a dedicated payment lane,
 //! cancellable at any time via a lane sequence advance.
 
-use xcr_types::{Address, Amount, ChainDomain};
+use xcr_primitives::{Address, Amount, ChainDomain};
 
 use crate::lanes::{MAX_LANE_ADVANCE_SEQ, MAX_LANE_ID};
 use crate::presigned_transfers::{PresignedTransferV2, SignedPresignedTransferV2};

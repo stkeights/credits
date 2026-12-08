@@ -46,7 +46,7 @@ use std::io;
 use std::path::Path;
 
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::address_check::{KnownRecipient, canonical_address};
 use crate::history::utc_date_string;

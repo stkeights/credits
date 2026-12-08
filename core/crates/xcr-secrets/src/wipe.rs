@@ -43,7 +43,7 @@
 //! The primitive itself lives in `xcr-os-rng`, the platform crate already allowed `unsafe`, so
 //! that `xcr-crypto`'s own key types wipe the same way and this crate needs no `unsafe` for it.
 
-pub use xcr_os_rng::{
+pub use xcr_csprng::{
     wipe_bytes, wipe_bytes as zeroize_bytes, wipe_slice, wipe_slice as zeroize_slice, wipe_vec,
     wipe_vec as zeroize_vec,
 };

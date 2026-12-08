@@ -56,7 +56,7 @@ use xcr_cli::{cli_held_payment_claim_with_seed, cli_init_wallet, cli_shutdown_da
 use xcr_consensus::NetworkProfile;
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_TOGETHER_DAEMON_DATADIR";
 

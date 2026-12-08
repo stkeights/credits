@@ -36,10 +36,10 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::cancellable_sends::{execute_cancellable_send_rpc, settle_due_cancellable_sends};
-use xcr_contracts::cancel_copilot::{sign_copilot_cancel, sign_copilot_register};
 use xcr_contracts::cancellable_sends::{sign_cancellable_send, sign_cancellable_send_cancel};
+use xcr_contracts::cosigner_cancel::{sign_copilot_cancel, sign_copilot_register};
 use xcr_crypto::PublicKey;
-use xcr_types::{AccountState, EpochId, Hash32};
+use xcr_primitives::{AccountState, EpochId, Hash32};
 use xcr_wal_store::CANCELLABLE_PENDING;
 
 const ALICE: [u8; 32] = [0xA1; 32];

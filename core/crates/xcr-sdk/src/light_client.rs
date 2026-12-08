@@ -39,8 +39,8 @@
 
 use xcr_consensus::QuorumCommittee;
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_types::{Address, Amount, EpochId, Hash32};
-use xcr_zk::{EpochStateHeader, StateInclusionProof, StateLeaf, SuccinctEpochProof};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
+use xcr_state::{EpochStateHeader, StateInclusionProof, StateLeaf, SuccinctEpochProof};
 
 /// Verification failures raised by `MobileLightClient`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,7 +182,7 @@ mod tests {
     use super::*;
     use xcr_consensus::QuorumMember;
     use xcr_crypto::{Keypair, Scalar, SignatureScheme};
-    use xcr_zk::AuthenticatedStateTree;
+    use xcr_state::AuthenticatedStateTree;
 
     #[test]
     fn mobile_light_client_syncs_in_188_bytes_and_rejects_lying_rpc() {

@@ -70,11 +70,11 @@ use xcr_consensus::{
 use xcr_p2p::MAX_SEAL_SHARES_WIRE_BYTES;
 
 #[cfg(test)]
-use xcr_net_operator::seal::SEAL_TIME_MAX_BEHIND_SECS;
+use xcr_epoch_kernel::seal::SEAL_TIME_MAX_BEHIND_SECS;
 #[cfg(test)]
-pub(crate) use xcr_net_operator::seal::seal_body_digest;
-use xcr_net_operator::seal::{SEAL_TIME_MAX_AHEAD_SECS, SealShares};
-pub(crate) use xcr_net_operator::seal::{seal_body_digest_for_epoch, seal_header_id};
+pub(crate) use xcr_epoch_kernel::seal::seal_body_digest;
+use xcr_epoch_kernel::seal::{SEAL_TIME_MAX_AHEAD_SECS, SealShares};
+pub(crate) use xcr_epoch_kernel::seal::{seal_body_digest_for_epoch, seal_header_id};
 
 /// Where a validator keeps what it has voted for in the epoch being sealed.
 const SEAL_VOTES_FILE: &str = "seal_votes.bin";

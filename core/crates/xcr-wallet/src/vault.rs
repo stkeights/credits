@@ -51,11 +51,11 @@ use xcr_p2p::{
     NodeRpcRequest, NodeRpcResponse, VaultCancelWire, VaultDepositWire, VaultInfoWire,
     VaultQueueWire,
 };
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     DEFAULT_SAFETY_VAULT_TIMELOCK_MS, EncryptedActivityLog, hex_decode, sign_vault_owner,
     vault_deposit_digest, vault_emergency_cancel_digest, vault_queue_withdrawal_digest,
 };
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 

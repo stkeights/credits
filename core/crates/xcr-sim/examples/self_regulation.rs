@@ -16,7 +16,7 @@ use std::thread;
 use std::time::Instant;
 
 use xcr_ponc::EpochShareDag;
-use xcr_types::{
+use xcr_primitives::{
     Amount, BITS_PER_CREDIT, ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS, EpochId,
     FEE_ENDURANCE_SHARE_BPS, FEE_WORKER_SHARE_BPS, FeeSplit,
 };

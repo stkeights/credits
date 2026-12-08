@@ -35,8 +35,8 @@
 //! Automated market-maker liquidity pools (`PoolLiquidity`, `BestPriceSwap`, `GetPoolsAndPrices`).
 //!
 //! Reference-price reports and local-currency payments live in [`crate::oracle_feeds`].
-//! The sealed rules live in `xcr_request_handlers::liquidity_pools` and
-//! `xcr_request_handlers::best_price_swap`.
+//! The sealed rules live in `xcr_state_transition::amm_pools` and
+//! `xcr_state_transition::smart_order_router`.
 
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -45,7 +45,7 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 use xcr_wal_store::PersistentLedger;
 
 #[cfg(test)]
@@ -55,7 +55,7 @@ use xcr_contracts::restricted_keys::{
     KEY_ROLE_POLL_ONLY, KEY_ROLE_TRADE_ONLY, TradeKeyBand, TradeKeyUsage,
 };
 #[cfg(test)]
-use xcr_types::{AccountState, Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{AccountState, Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 #[cfg(test)]
 use xcr_wal_store::WalRecord;
 
@@ -82,11 +82,11 @@ pub fn execute_amm_pools_rpc_at(
     if !is_amm_pool_request(req) {
         return Ok(None);
     }
-    let Some(outcome) = xcr_request_handlers::execute(
+    let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
         ledger,
-        &xcr_request_handlers::Ctx::new(rules, now_unix),
+        &xcr_state_transition::Ctx::new(rules, now_unix),
     ) else {
         return Ok(None);
     };

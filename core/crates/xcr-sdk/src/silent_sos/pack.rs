@@ -36,7 +36,7 @@
 //! them.
 
 use super::*;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 /// The vault owner's signed cancellation of one withdrawal number, made before that withdrawal
 /// exists. Whoever holds it can cancel that one withdrawal while it is queued, and nothing else.

@@ -34,12 +34,12 @@
 
 //! `cancellable_sends` through the ledger store.
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_state::WalRecord;
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{AccountState, EpochId};
+use xcr_primitives::{AccountState, EpochId};
 
 fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()

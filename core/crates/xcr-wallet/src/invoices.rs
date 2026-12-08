@@ -38,8 +38,8 @@ use crate::wallet_file::WalletFile;
 use std::io;
 use std::net::SocketAddr;
 
+use xcr_primitives::Amount;
 use xcr_sdk::PaymentRequestUri;
-use xcr_types::Amount;
 
 use crate::stealth::{cli_publish_stealth_address, cli_stealth_address};
 

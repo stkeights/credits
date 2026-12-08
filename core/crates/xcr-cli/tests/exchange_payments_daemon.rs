@@ -55,8 +55,8 @@ use xcr_cli::{
 };
 use xcr_node::run_node_daemon;
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{BookLevel, BundleStep, DraftToken, StepKind, TokenIssue, check_bundle, draft_step};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_EXCHANGE_PAYMENTS_DATADIR";
 

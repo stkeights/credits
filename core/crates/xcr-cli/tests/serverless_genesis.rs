@@ -194,7 +194,7 @@ fn bitcoin_header_chain_genesis_proof_and_pre_2027_mainnet_standby_gate() {
     assert!(VerifiableGenesisBeacon::from_mainnet_bitcoin_chain(later, &proof).is_err());
 
     // The command-line parser refuses the old 320-character header pair before any network use:
-    let old_pair_hex = xcr_types::hex_encode(&proof.to_bytes()[..160]);
+    let old_pair_hex = xcr_primitives::hex_encode(&proof.to_bytes()[..160]);
     let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
     assert_eq!(
         unlock_genesis_with_headers_hex(&old_pair_hex, nowhere)
@@ -231,7 +231,7 @@ fn bitcoin_header_chain_genesis_proof_and_pre_2027_mainnet_standby_gate() {
             };
         // The same chain as hexadecimal, and a bare Bitcoin block hash: both refused, and the
         // node's seed is the same afterwards.
-        let combined_hex = xcr_types::hex_encode(&proof.to_bytes());
+        let combined_hex = xcr_primitives::hex_encode(&proof.to_bytes());
         let replies = [
             unlock_genesis_with_headers_hex(&combined_hex, peer.addr).unwrap(),
             cli_unlock_mainnet_genesis(

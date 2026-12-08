@@ -52,8 +52,8 @@
 
 use super::*;
 use xcr_contracts::held_payments::held_payment_claim_digest;
-pub use xcr_contracts::legacy::heir_escrow_claim_id;
-use xcr_types::LegacySplitPolicy;
+pub use xcr_contracts::inheritance::heir_escrow_claim_id;
+use xcr_primitives::LegacySplitPolicy;
 use xcr_wal_store::CascadingEstateEscrow;
 
 fn is_stealth(alloc: &LegacyAllocation) -> bool {

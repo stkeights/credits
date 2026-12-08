@@ -55,7 +55,7 @@ use xcr_cli::WalletFile;
 use xcr_cli::{cli_check_cash, cli_check_issue, cli_init_wallet, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::{Address, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_METERED_CHECKS_DAEMON_DATADIR";
 

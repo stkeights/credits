@@ -91,7 +91,7 @@ use xcr_crypto::{
     SignatureScheme, StealthKeypair, StealthMetaAddress, StealthOutput, ct_eq_slice,
     derive_stealth_output_with_memo_key, domain_hash, os_random_fill,
 };
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::multipart_qr::{b64url_decode, b64url_encode};
 use crate::vault::{sign_vault_owner, vault_emergency_cancel_digest, verify_owner_sig};

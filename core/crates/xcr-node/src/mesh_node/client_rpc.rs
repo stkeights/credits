@@ -344,15 +344,15 @@ impl NodeState {
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 NodeRpcRequest::ListOfflineAllowances { owner } => {
-                    let ids = xcr_request_handlers::offline_allowance::allowances_of(
+                    let ids = xcr_state_transition::offline_allowance::allowances_of(
                         &self.ledger,
                         &owner,
                     );
-                    let resp = xcr_request_handlers::offline_allowance::states(&self.ledger, &ids);
+                    let resp = xcr_state_transition::offline_allowance::states(&self.ledger, &ids);
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 NodeRpcRequest::GetOfflineAllowances { allowance_ids } => {
-                    let resp = xcr_request_handlers::offline_allowance::states(
+                    let resp = xcr_state_transition::offline_allowance::states(
                         &self.ledger,
                         &allowance_ids,
                     );

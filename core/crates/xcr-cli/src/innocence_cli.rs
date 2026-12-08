@@ -59,10 +59,10 @@ use std::path::PathBuf;
 
 use xcr_cli::WalletFile;
 use xcr_cli::pq_wallet::{cli_pool_accept_innocent, cli_pool_carry_forward, cli_pool_pay_innocent};
+use xcr_primitives::Amount;
 use xcr_sdk::{hex_decode_array, hex_encode, parse_decimal_xcr};
-use xcr_stark::pool::digest_bytes;
-use xcr_stark::pool_innocence::CleanSet;
-use xcr_types::Amount;
+use xcr_stark_circuits::association_set_proof::CleanSet;
+use xcr_stark_circuits::pool::digest_bytes;
 
 use crate::passphrase_input::PassphraseInput;
 

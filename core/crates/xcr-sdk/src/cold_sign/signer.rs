@@ -36,7 +36,7 @@
 //! does in plain words ([`ColdReview`]), and signing it.
 
 use xcr_crypto::StealthMetaAddress;
-use xcr_types::{Address, Amount, ChainDomain};
+use xcr_primitives::{Address, Amount, ChainDomain};
 
 use super::{
     ColdClaimRequest, ColdSignError, ColdTransferRequest, SignedColdClaims, SignedColdTransfer,

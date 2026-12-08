@@ -41,12 +41,12 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     KEY_ROLE_POLL_ONLY, KEY_ROLE_REVOKE, KEY_ROLE_TRADE_ONLY, TradeKeyBand,
     sign_restricted_key_bind, sign_restricted_key_use, sign_restricted_key_use_with_fee,
     sign_trade_key_bind,
 };
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::{decode_hex32_cli, decode_hex33_cli};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;

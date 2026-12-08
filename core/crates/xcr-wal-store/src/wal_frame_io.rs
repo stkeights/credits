@@ -41,7 +41,7 @@ use std::path::Path;
 
 use crate::wal_record::WalRecord;
 
-pub use xcr_state::wal_codec::*;
+pub use xcr_state::wal_header::*;
 
 pub(crate) fn read_exact_or_torn(reader: &mut impl Read, mut dst: &mut [u8]) -> io::Result<bool> {
     while !dst.is_empty() {

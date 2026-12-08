@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 use super::*;
-use xcr_types::FeeSplit;
+use xcr_primitives::FeeSplit;
 
 const CHAIN: &ChainDomain = &ChainDomain::new("xcr-vote-test", Hash32([0x5a; 32]));
 

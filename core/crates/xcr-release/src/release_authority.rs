@@ -53,7 +53,7 @@ use xcr_crypto::{
     EdwardsPoint, MAX_MULTISIG_SIGNATURE_BYTES, MultisigPolicy, PublicKey, Signature,
     SignatureScheme, schnorr_verify,
 };
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::desktop_update::{derive_hybrid_release_keypair, derive_release_signing_keypair};
 use xcr_codec::hex::{hex_decode_array, hex_encode};

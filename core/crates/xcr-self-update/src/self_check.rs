@@ -75,8 +75,8 @@ pub fn execute_local_self_check() -> Result<String, String> {
 
     Ok(format!(
         "SELF_CHECK_OK {} {}",
-        xcr_types::FULL_VERSION,
-        xcr_types::BUILD_NUMBER
+        xcr_primitives::FULL_VERSION,
+        xcr_primitives::BUILD_NUMBER
     ))
 }
 

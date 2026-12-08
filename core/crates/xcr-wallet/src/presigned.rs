@@ -41,8 +41,8 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{PresignedTransfer, PresignedTransferV2, hex_decode, hex_encode};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex33_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;

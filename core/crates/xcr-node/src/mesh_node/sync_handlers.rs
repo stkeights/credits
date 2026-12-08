@@ -35,8 +35,8 @@
 //! Serving and receiving ledger sync chunks.
 
 use super::*;
-use xcr_net_operator::seal::seal_body_digest_after_apply;
-use xcr_net_operator::seal_chain::{
+use xcr_epoch_kernel::seal::seal_body_digest_after_apply;
+use xcr_epoch_kernel::seal_chain::{
     ChainRejected, ChainTip, backs_rival_genesis, check_certified_snapshot,
 };
 
@@ -314,7 +314,7 @@ impl NodeState {
         if sync.links.is_empty() {
             return Err(SyncRefused::Invalid("missing certified seal chain"));
         }
-        let tips = xcr_net_operator::seal_chain::check_seal_chain(
+        let tips = xcr_epoch_kernel::seal_chain::check_seal_chain(
             &self.chain,
             &self.rules,
             self.cfg.min_quorum_peers,
@@ -347,7 +347,7 @@ impl NodeState {
     }
 
     /// Checks a complete snapshot and adopts it if, and only if, certified seals prove it
-    /// (`xcr_net_operator::seal_chain::check_certified_snapshot`): the chain of seals it comes with
+    /// (`xcr_epoch_kernel::seal_chain::check_certified_snapshot`): the chain of seals it comes with
     /// must lead, certificate by certificate, from the last seal this node trusts (its own
     /// latest, or Epoch 0) to the seal after the snapshot's; the snapshot's state must have the
     /// root that seal's certificate attests; and the seal the snapshot was taken after must

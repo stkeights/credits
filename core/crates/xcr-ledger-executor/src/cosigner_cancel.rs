@@ -34,13 +34,13 @@
 
 //! **A registered co-pilot for cancellable sends**, on the node
 //! (`xcr_sdk::cancel_copilot` has the rules; `xcr_wal_store::cancel_copilots` the record;
-//! `xcr_request_handlers::cancel_copilot` runs the registration and the cancel, and answers `GetCopilot`).
+//! `xcr_state_transition::cosigner_cancel` runs the registration and the cancel, and answers `GetCopilot`).
 //!
 //! An owner may register one other key as their co-pilot. That key can cancel the owner's
 //! cancellable sends while their window is open, and do nothing else. The node:
 //!
 //! 1. **Registers** (`RegisterCopilot`, a sealed operation:
-//!    `xcr_request_handlers::cancel_copilot::register`) a co-pilot, a replacement or a
+//!    `xcr_state_transition::cosigner_cancel::register`) a co-pilot, a replacement or a
 //!    removal with the owner's signature, and takes the ordinary fee from the owner. Adding a
 //!    co-pilot where there is none takes effect at the seal that runs the registration.
 //!    Removing or replacing the one in force waits for the network's longest cancel window
@@ -49,7 +49,7 @@
 //! 2. **Fixes the co-pilot on each send** when the send is created
 //!    (`crate::cancellable_sends`): the key in force at that seal's time is stored on the send
 //!    and never changes.
-//! 3. **Cancels** (`CopilotCancelSend`, a sealed operation: `xcr_request_handlers::cancel_copilot::cancel`)
+//! 3. **Cancels** (`CopilotCancelSend`, a sealed operation: `xcr_state_transition::cosigner_cancel::cancel`)
 //!    a send with the signature of the key
 //!    stored on it, before the send's deadline. The money goes back to the sender through the
 //!    same code as the sender's own cancel (`refund_to_sender`). The request names no place
@@ -71,17 +71,17 @@
 #[cfg(test)]
 use xcr_consensus::ProtocolRules;
 #[cfg(test)]
-use xcr_contracts::cancel_copilot::{
+use xcr_contracts::cosigner_cancel::{
     CopilotChange, copilot_cancel_digest, copilot_register_digest, effective_copilot,
 };
 #[cfg(test)]
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 #[cfg(test)]
 use xcr_wal_store::{CANCELLABLE_CANCELLED, PersistentLedger, WalRecord};
 
-pub use xcr_request_handlers::cancel_copilot::copilot_status_reply;
+pub use xcr_state_transition::cosigner_cancel::copilot_status_reply;
 
 #[cfg(test)]
 mod tests;

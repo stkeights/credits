@@ -67,12 +67,12 @@ pub(crate) fn cmd_release_sign(opts: &CliOpts) {
         .collect();
     {
         let ver = if param_key == "min_relay_fee_bits" {
-            xcr_types::FULL_VERSION
+            xcr_primitives::FULL_VERSION
         } else {
             param_key.as_str()
         };
         let bnum = if param_value == 500 {
-            xcr_types::BUILD_NUMBER
+            xcr_primitives::BUILD_NUMBER
         } else {
             param_value
         };
@@ -390,12 +390,12 @@ pub(crate) fn cmd_node_release_sign(opts: &CliOpts) {
         ..
     } = opts.clone();
     let ver = if param_key == "min_relay_fee_bits" {
-        xcr_types::FULL_VERSION
+        xcr_primitives::FULL_VERSION
     } else {
         param_key.as_str()
     };
     let bnum = if param_value == 500 {
-        xcr_types::BUILD_NUMBER
+        xcr_primitives::BUILD_NUMBER
     } else {
         param_value
     };

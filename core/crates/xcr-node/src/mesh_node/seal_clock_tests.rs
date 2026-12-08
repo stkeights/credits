@@ -41,8 +41,8 @@ use super::*;
 use std::fs;
 
 use xcr_contracts::free_transfers::sign_free_transfer;
-use xcr_contracts::legacy::build_direct_legacy_allocation;
-use xcr_types::LegacySplitPolicy;
+use xcr_contracts::inheritance::build_direct_legacy_allocation;
+use xcr_primitives::LegacySplitPolicy;
 use xcr_wal_store::StoredLegacyState;
 
 const ALICE: [u8; 32] = [0xA1; 32];
@@ -105,7 +105,7 @@ fn bob_payment() -> Transaction {
         to_stealth: Address::from_bytes([7; 32]),
         stealth_view_tag: 0,
         amount: xcr(1),
-        fee: Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS),
+        fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
         nonce: 0,
         commitment: Hash32::ZERO,
         innocence_nullifier: None,

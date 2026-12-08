@@ -38,9 +38,9 @@
 
 use super::*;
 
-use xcr_net_operator::seal::Verdict as SealVerdict;
+use xcr_epoch_kernel::seal::Verdict as SealVerdict;
 use xcr_p2p::{MAX_REQUESTED_POOL_SPENDS, SealPoolSpendList};
-use xcr_stark::pool_tx::note_bytes;
+use xcr_stark_circuits::pool_tx::note_bytes;
 
 /// A pool spend this node is collecting votes for.
 pub(super) struct PendingPoolSpend {
@@ -148,7 +148,8 @@ impl NodeState {
     /// as a contract operation.
     pub(super) fn takes_fast_pool_spend(&self, tx_bytes: &[u8]) -> bool {
         self.fast_pool_spends()
-            && xcr_stark::pool_tx::PoolTx::from_bytes(tx_bytes).is_some_and(|tx| is_fast_spend(&tx))
+            && xcr_stark_circuits::pool_tx::PoolTx::from_bytes(tx_bytes)
+                .is_some_and(|tx| is_fast_spend(&tx))
     }
 
     fn is_pool_source_quarantined(&mut self, src: SocketAddr) -> bool {

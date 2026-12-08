@@ -38,7 +38,7 @@
 //!
 //! A restarted node resumes from the last seal recorded here, and a node serving catch-up hands
 //! joiners a chain of seals they check from a point they already trust
-//! (`xcr_net_operator::seal_chain`). A seal is recorded, on disk, before its effects reach the ledger,
+//! (`xcr_epoch_kernel::seal_chain`). A seal is recorded, on disk, before its effects reach the ledger,
 //! so the record is never behind the ledger; a record ahead of it after a crash is dropped on
 //! the next start.
 //!
@@ -52,7 +52,7 @@
 
 use super::*;
 use xcr_consensus::HandoverCertificate;
-use xcr_net_operator::seal_chain::{
+use xcr_epoch_kernel::seal_chain::{
     ChainTip, SealLink, SealProof, checkpoint_interval, is_checkpoint,
 };
 
@@ -310,7 +310,7 @@ impl SealChainStore {
         }
     }
 
-    /// The points this node trusts, latest first, for `xcr_net_operator::seal_chain::check_seal_chain`:
+    /// The points this node trusts, latest first, for `xcr_epoch_kernel::seal_chain::check_seal_chain`:
     /// its last seal, its last checkpoint seal, and Epoch 0.
     pub(super) fn trusted_tips(&self, chain: &ChainDomain, epoch0_seed: Hash32) -> Vec<ChainTip> {
         let mut tips = Vec::with_capacity(3);

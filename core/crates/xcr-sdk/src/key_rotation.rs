@@ -45,7 +45,7 @@ pub use xcr_contracts::key_rotation::*;
 
 use xcr_contracts::keys::account_keypair;
 use xcr_crypto::{KeyRotationCert, PublicKey};
-use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 
 /// Signs the change of `account`'s key from the key of the wallet seed `current_seed` to the key
 /// of `new_seed`, for the seal of `epoch`. `record` is the account's key record as the network

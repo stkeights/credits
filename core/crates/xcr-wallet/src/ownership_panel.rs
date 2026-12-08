@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::deposit_filter::{
     DepositFilterView, clear_deposit_filter_with_seed, get_deposit_filter,
@@ -244,7 +244,7 @@ pub fn run(cmd: OwnershipCommand, ctx: &OwnershipCtx<'_>) -> OwnershipUpdate {
                 node,
             )) {
                 Ok((id, _)) => {
-                    let to_self = recipient.trim() == xcr_types::hex_encode(me.as_bytes());
+                    let to_self = recipient.trim() == xcr_primitives::hex_encode(me.as_bytes());
                     if !to_self {
                         let note = format!("to {}", recipient.trim());
                         xcr_sdk::journal_record(journal, seed, xcr_sdk::DEED_ISSUED, &id, &note);

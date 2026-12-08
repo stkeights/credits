@@ -37,7 +37,7 @@
 use xcr_cli::{cli_paychan_close, cli_paychan_list, cli_paychan_open, cli_paychan_reclaim};
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 

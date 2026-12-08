@@ -50,7 +50,7 @@
 //! full hybrid signature; a Schnorr-only key can't be a member, sign a share or be read from one.
 
 use xcr_crypto::{MultisigPolicy, Signature};
-use xcr_types::{ChainDomain, Hash32};
+use xcr_primitives::{ChainDomain, Hash32};
 
 use crate::cold_sign::{
     ColdReview, ColdSignError, ColdSignRequest, SignedColdTransfer, UnsignedColdTransfer,
@@ -179,7 +179,7 @@ mod tests {
     use super::*;
     use crate::cold_sign::{ColdReplyCollector, ColdReplyProgress};
     use crate::wallet_keys::account_keypair;
-    use xcr_types::{Address, Amount};
+    use xcr_primitives::{Address, Amount};
 
     fn unsigned_from(from: Address) -> UnsignedColdTransfer {
         UnsignedColdTransfer {

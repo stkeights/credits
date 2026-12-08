@@ -36,8 +36,8 @@ use super::*;
 use std::env;
 use std::fs;
 
-use xcr_contracts::checks::sign_check_cash;
-use xcr_contracts::htlc_offers::{generate_htlc_secret, sign_htlc_lock};
+use xcr_contracts::cheques::sign_check_cash;
+use xcr_contracts::htlc::{generate_htlc_secret, sign_htlc_lock};
 use xcr_contracts::paychan::sign_paychan_open;
 
 /// A closed channel is cleared from the ledger in time. The signed request that opened it
@@ -54,7 +54,7 @@ fn a_closed_channel_cannot_be_reopened_by_sending_its_request_again() {
     let mut ledger = PersistentLedger::open(&wal_path).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: Amount::from_credits(60).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -159,7 +159,7 @@ fn htlc_paychan_check_and_swap_offer_end_to_end_wal_persistence() {
     let mut ledger = PersistentLedger::open(&wal_path).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: Amount::from_credits(100).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -528,7 +528,10 @@ fn cashing_a_cheque_opens_the_payees_account_in_the_same_record() {
     assert_eq!(ledger.record_count(), records_before + 1);
     let opened = &ledger.accounts[&payee].state;
     assert_eq!(opened.balance, amount);
-    assert_eq!(opened.daily_limit, xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT);
+    assert_eq!(
+        opened.daily_limit,
+        xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT
+    );
     // And the log replays to the same ledger.
     let root = ledger.state_merkle_root();
     drop(ledger);
@@ -568,7 +571,7 @@ fn mainnet_lists_bitcoin_and_lightning_swaps() {
         (xcr_consensus::NetworkProfile::TestnetBeta, "ETH", true),
     ] {
         let chain = network.chain_domain();
-        let offer = xcr_contracts::htlc_offers::AtomicSwapOffer::sign_new(
+        let offer = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
             &chain,
             &[0x33; 32],
             Amount::from_credits(10).unwrap(),
@@ -627,7 +630,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     let (_, hl3) = generate_htlc_secret(&[0x33; 32]);
 
     // 1. Unregistered/unfunded maker Account is refused:
-    let unfunded_offer = xcr_contracts::htlc_offers::AtomicSwapOffer::sign_new(
+    let unfunded_offer = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
         &chain,
         &[0x91; 32],
         Amount::from_credits(10).unwrap(),
@@ -676,7 +679,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
         .unwrap();
 
     // 2. Expiry > 7 days (`MAX_SWAP_OFFER_TTL_SECS`) is refused:
-    let over_ttl = xcr_contracts::htlc_offers::AtomicSwapOffer::sign_new(
+    let over_ttl = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
         &chain,
         &maker_seed,
         Amount::from_credits(5).unwrap(),
@@ -709,7 +712,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     ));
 
     // 3. First 10 XCR offer succeeds and debits `min_fee` from maker's Account:
-    let offer1 = xcr_contracts::htlc_offers::AtomicSwapOffer::sign_new(
+    let offer1 = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
         &chain,
         &maker_seed,
         Amount::from_credits(10).unwrap(),
@@ -760,7 +763,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     assert_eq!(ledger.accounts[&maker_addr].state.balance, bal_after_first);
 
     // 4. An unbacked 20 XCR offer (`20 XCR + fee > ~15 XCR` Account balance) is refused!
-    let offer2 = xcr_contracts::htlc_offers::AtomicSwapOffer::sign_new(
+    let offer2 = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
         &chain,
         &maker_seed,
         Amount::from_credits(20).unwrap(),
@@ -805,7 +808,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     let mut restarted_offers = BTreeMap::new();
     let mut restarted_fees = fees;
 
-    let offer3 = xcr_contracts::htlc_offers::AtomicSwapOffer::sign_new(
+    let offer3 = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
         &chain,
         &maker_seed,
         Amount::from_credits(10).unwrap(),

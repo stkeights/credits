@@ -57,12 +57,12 @@ use crate::cli_post_swap_offer_with_seed;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, domain_hash};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     AtomicSwapOffer, CredScript, CredWitnessItem, compute_claim_commitment, decode_hex_32,
     encode_witness_stack, hex_decode_array, hex_encode, random_salt16, script_vault_spend_digest,
     sign_endorsement_issue, sign_script_vault_lock,
 };
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 /// Endorsement schema recorded for a buyer after each completed fiat trade.
 pub const P2P_REPUTATION_SCHEMA: &str = "P2P-TRADE-OK-V1";

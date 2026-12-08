@@ -67,6 +67,7 @@ use std::path::{Path, PathBuf};
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::NodeRpcRequest;
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::group_tabs::{
     Balance, Countersignature, Expense, ExpenseKind, GROUP_EXPENSE_PREFIX, GROUP_INVITE_PREFIX,
     GROUP_SIGNATURE_PREFIX, Group, GroupTab, GroupTabBook, Recorded, SettlementBundle,
@@ -74,7 +75,6 @@ use xcr_sdk::group_tabs::{
     settlement_bundles,
 };
 use xcr_sdk::{account_keypair, parse_decimal_xcr, random_salt16};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::DEFAULT_RPC_TIMEOUT;
 use crate::community::{is_on_chain, receipt_result};

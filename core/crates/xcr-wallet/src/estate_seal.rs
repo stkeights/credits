@@ -57,11 +57,11 @@ use std::path::{Path, PathBuf};
 
 use xcr_crypto::{domain_hash, os_random_32};
 use xcr_p2p::{LegacyOwnerStatusWire, NodeRpcResponse};
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::estate_seal::{
     EstateCard, EstateKit, combine_estate_cards, read_estate_cards, split_estate_kit,
 };
-use xcr_stark::pool::LegacySweepKey;
-use xcr_types::{Address, Amount};
+use xcr_stark_circuits::pool::LegacySweepKey;
 
 use crate::inheritance::{fetch_finalized_legacy_epoch, sweep_legacy_pool};
 use crate::load_wallet_seed;

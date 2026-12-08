@@ -47,8 +47,8 @@ use xcr_crypto::{
     Keypair, StealthKeypair, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2};
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::EncryptedActivityLog;
-use xcr_types::{Address, Amount};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};

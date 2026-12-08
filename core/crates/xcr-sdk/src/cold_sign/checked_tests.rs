@@ -41,11 +41,11 @@ use crate::multisig::{
     multisig_combine_cold_transfer, multisig_sign_cold_request, policy_from_uri, policy_to_uri,
 };
 use crate::wallet_keys::{account_keypair, stealth_keypair, stealth_view_key};
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     MultisigPolicy, StealthMetaAddress, StealthOutput, derive_stealth_output, open_stealth_memo,
     verify_stealth_claim,
 };
-use xcr_zk::BulletproofRange64;
 
 const COLD_SEED: [u8; 32] = [0x81; 32];
 const SHOP_SEED: [u8; 32] = [0x5B; 32];

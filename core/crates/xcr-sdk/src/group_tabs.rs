@@ -117,7 +117,7 @@ use std::io;
 use std::path::Path;
 
 use xcr_crypto::{HYBRID_SIGNATURE_WITH_KEY_BYTES, PublicKey, SignatureScheme, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::bundle_plans::MAX_BUNDLE_STEPS;
 use crate::bundles::{

@@ -341,7 +341,7 @@ pub fn cli_node_release_signal(
     source_tree_root_hex: &str,
     toolchain_digest_hex: &str,
     built_binary: Option<&Path>,
-) -> io::Result<(xcr_sdk::ReleaseBuildSignal, xcr_types::Address)> {
+) -> io::Result<(xcr_sdk::ReleaseBuildSignal, xcr_primitives::Address)> {
     let invalid = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
     let manifest_text = fs::read_to_string(manifest_path)?;
     let manifest = NodeReleaseManifest::from_manifest_text(&manifest_text).ok_or_else(|| {
@@ -352,12 +352,14 @@ pub fn cli_node_release_signal(
     })?;
     let hash = |name: &str, hex: &str| {
         xcr_sdk::decode_hex_32(hex.trim())
-            .map(xcr_types::Hash32)
+            .map(xcr_primitives::Hash32)
             .ok_or_else(|| invalid(format!("{name} must be 64 hex characters")))
     };
     let source_tree_root = hash("--source-tree-root", source_tree_root_hex)?;
     let toolchain_digest = hash("--toolchain-digest", toolchain_digest_hex)?;
-    if source_tree_root == xcr_types::Hash32::ZERO || toolchain_digest == xcr_types::Hash32::ZERO {
+    if source_tree_root == xcr_primitives::Hash32::ZERO
+        || toolchain_digest == xcr_primitives::Hash32::ZERO
+    {
         return Err(invalid(
             "a signal has to name the source tree and the toolchain that produced the binary"
                 .to_owned(),

@@ -60,7 +60,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::{OneTimeLeafStore, WOTS_MAX_SIGNATURES};
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 const LEAF_FILE_MAGIC: &str = "XCR_WOTS_NEXT_LEAF_V1";
 const LOCK_MAX_ATTEMPTS: u32 = 400;

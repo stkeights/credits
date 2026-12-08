@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 /// Largest UDP payload sent as a single datagram: fits the IPv6 minimum MTU (1,280 bytes) after
 /// IP and UDP headers, and common VPN and tunnel overheads.
 pub const MAX_DATAGRAM_BYTES: usize = 1_200;
-pub use xcr_net_protocol::MAX_FRAGMENTED_PACKET_BYTES;
+pub use xcr_wire_protocol::MAX_FRAGMENTED_PACKET_BYTES;
 
 /// `XQF2`: fragments with cookies. `XQF1`, without them, is retired.
 pub(crate) const FRAG_MAGIC: [u8; 4] = *b"XQF2";

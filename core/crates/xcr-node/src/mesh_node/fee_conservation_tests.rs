@@ -39,9 +39,9 @@
 
 use super::*;
 use std::fs;
-use xcr_types::FeeSplit;
+use xcr_primitives::FeeSplit;
 
-use xcr_contracts::onchain_names::sign_handle_register;
+use xcr_contracts::handles::sign_handle_register;
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
@@ -128,7 +128,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     assert_eq!(start.supply + xcr(1_000).bits() as u128, start.held);
 
     // An instant payment, applied and counted as a node applies a certified one.
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS * 3 + 7);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 3 + 7);
     let tx = bob_payment(fee);
     assert!(
         apply_finalized_tx_to_wal(&tx, EpochId(0), 20_000, 0, &mut l, &mut BTreeMap::new())
@@ -210,7 +210,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
             &xcr_contracts::keys::account_keypair(&BOB).address(),
             xcr(5),
             SEAL_TIME + 600,
-            Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS + 3),
+            Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS + 3),
             [salt; 16],
         )
         .unwrap();

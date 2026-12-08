@@ -53,8 +53,8 @@ use xcr_cli::{
     cli_paychan_tick_offline, cli_paychan_tick_subbit_offline, cli_presigned_sign_offline,
     cli_release_keygen,
 };
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 
 use commands::{
     bolt11_swaps::*, bundles::*, burn_receipts::*, cheques::*, cold_signing::*, credscript::*,
@@ -243,7 +243,7 @@ fn main() {
         process::exit(2);
     };
     if matches!(cmd, "--version" | "-V" | "version") {
-        println!("xcr-cli {}", xcr_types::FULL_VERSION);
+        println!("xcr-cli {}", xcr_primitives::FULL_VERSION);
         return;
     }
     // One network per run, chosen before anything opens a wallet: it decides which of the

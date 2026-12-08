@@ -54,11 +54,11 @@ use xcr_cli::{
 };
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::Amount;
 use xcr_sdk::{
     ColdSignRequest, ColdTransferRequest, RECIPIENT_NOT_CHECKED, SignedColdTransfer, hex_encode,
     legacy_account_keypair,
 };
-use xcr_types::Amount;
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_COLD_SIGN_DAEMON_DATADIR";
 

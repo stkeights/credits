@@ -45,6 +45,7 @@ use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use xcr_bulletproofs::{BulletproofRange64, ConfidentialTransferProof, Iso20022Memo};
 use xcr_consensus::{
     BftDagEngine, DagVertex, FastPathEngine, FinalityCertificate, ProposalState, QuorumCommittee,
     ShardConfig, ShardedFastPathCluster, UpgradeGovernanceEngine, WorkPerCreditEma,
@@ -53,16 +54,13 @@ use xcr_consensus::{
 use xcr_crypto::{Keypair, Scalar, Signature, SignatureScheme, domain_hash};
 use xcr_p2p::{ChannelTag, DatagramEndpoint};
 use xcr_ponc::{ComputeShare, EpochSettlement, EpochShareDag, PoncVmConfig};
-use xcr_sdk::{CreditWallet, MobileLightClient};
-use xcr_types::{
+use xcr_primitives::{
     AccountState, Address, Amount, CredchipStatus, EpochId, Hash32, MonetaryPhase, Transaction,
     TransactionKind,
 };
+use xcr_sdk::{CreditWallet, MobileLightClient};
+use xcr_state::{AuthenticatedStateTree, EpochStateHeader, StateLeaf, SuccinctEpochProof};
 use xcr_wal_store::{PersistentLedger, WalRecord};
-use xcr_zk::{
-    AuthenticatedStateTree, BulletproofRange64, ConfidentialTransferProof, EpochStateHeader,
-    Iso20022Memo, StateLeaf, SuccinctEpochProof,
-};
 
 /// Summary produced by an end-to-end Genesis + Live UDP + Confidential ZK + Phase-2 simulation.
 #[derive(Clone, Debug)]
@@ -504,7 +502,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
             address: w_addr,
             balance: Amount::from_bits(17_999_500),
             nonce: 1,
-            daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+            daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             daily_spent: Amount::ZERO,
             current_day: 0,
         });
@@ -707,12 +705,14 @@ fn main() {
 /// A shielded-pool payment from a note in a published clean-deposit set, with the STARK
 /// clean-origin proof bound to the note it spends, as the merchant verifies it.
 fn pool_payment_proof_of_innocence_verifies() -> bool {
-    use xcr_stark::pool::{NoteTree, SpendingKey, create_note};
-    use xcr_stark::pool_air::SpendInput;
-    use xcr_stark::pool_innocence::{CleanSet, prove_pool_innocence, verify_pool_innocence};
-    use xcr_stark::pool_tx::build_pool_tx;
+    use xcr_stark_circuits::association_set_proof::{
+        CleanSet, prove_pool_innocence, verify_pool_innocence,
+    };
+    use xcr_stark_circuits::pool::{NoteTree, SpendingKey, create_note};
+    use xcr_stark_circuits::pool_air::SpendInput;
+    use xcr_stark_circuits::pool_tx::build_pool_tx;
 
-    let chain = xcr_types::ChainDomain::new("xcr-genesis-simulation", Hash32([0x5e; 32]));
+    let chain = xcr_primitives::ChainDomain::new("xcr-genesis-simulation", Hash32([0x5e; 32]));
     let alice = SpendingKey::from_seed(&[0x33; 32]);
     let merchant = SpendingKey::from_seed(&[0x34; 32]);
     let (note, enc) =

@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::{ct_eq_slice, domain_hash};
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 const HISTORY_MAGIC: [u8; 8] = *b"XCRHIST1";
 

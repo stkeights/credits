@@ -8,15 +8,15 @@ repository.workspace = true
 description = "The node's update daemon: the release swarm, the executable swap, and the rollback."
 
 [dependencies]
-xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
 xcr-p2p = { path = "../xcr-p2p" }
-xcr-net-operator = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
 xcr-release = { path = "../xcr-release" }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-zk = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }

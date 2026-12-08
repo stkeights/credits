@@ -67,7 +67,10 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
     let external: Vec<&str> = lock
         .lines()
         .filter(|l| l.starts_with("source ="))
-        .filter(|l| !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-immutable.git"))
+        .filter(|l| {
+            !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-immutable.git")
+                && !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+        })
         .collect();
     assert!(
         external.is_empty(),
@@ -85,19 +88,20 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
     let members = members();
     let local_patch_active = root().join(".cargo/local-patch.toml").is_file();
     const IMMUTABLE_CRATES: &[&str] = &[
-        "xcr-types",
+        "xcr-primitives",
         "xcr-codec",
-        "xcr-net-protocol",
-        "xcr-os-rng",
+        "xcr-csprng",
         "xcr-crypto",
-        "xcr-zk",
+        "xcr-bulletproofs",
         "xcr-stark",
+        "xcr-stark-circuits",
         "xcr-ponc",
         "xcr-consensus",
-        "xcr-net-operator",
+        "xcr-epoch-kernel",
         "xcr-state",
+        "xcr-wire-protocol",
         "xcr-contracts",
-        "xcr-request-handlers",
+        "xcr-state-transition",
     ];
     if local_patch_active {
         for &pkg in &local_names {

@@ -59,7 +59,7 @@ use xcr_crypto::{
     MAX_MULTISIG_SIGNATURE_BYTES, Signature, SignatureScheme, ct_eq_slice, domain_hash,
     schnorr_sign, sha256,
 };
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::desktop_update::{
     decode_hex_32, decode_hex_64, derive_hybrid_release_keypair, derive_release_signing_keypair,

@@ -35,8 +35,8 @@
 //! Long-horizon simulations of the money (`docs/TESTING.md` §5): 1,000 years of epochs under each
 //! fee scenario, every epoch checked for conservation and overflow.
 
+use xcr_primitives::BITS_PER_CREDIT;
 use xcr_sim::{EPOCHS_PER_YEAR, Scenario, run, run_with_supply_floor};
-use xcr_types::BITS_PER_CREDIT;
 
 const XCR: u128 = BITS_PER_CREDIT as u128;
 

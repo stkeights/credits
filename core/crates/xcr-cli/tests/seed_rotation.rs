@@ -42,8 +42,8 @@ use xcr_cli::{
     WalletFile, cli_check_seed, cli_move_to_new_wallet_with_seeds, cli_move_wallet,
     cli_release_keygen, load_wallet_seed_with_password, save_wallet_seed,
 };
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{ZeroizingPassphrase, is_current_seed, new_master_seed, seal_legacy_xcrenc03};
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xcr-seeds-{name}-{}", std::process::id()));

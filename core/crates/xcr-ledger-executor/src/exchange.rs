@@ -41,11 +41,11 @@
 //! ([`release_abandoned_handles_at_epoch`]).
 
 use std::io;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 use xcr_wal_store::{PersistentLedger, WalRecord};
 
 mod handles;
@@ -57,7 +57,7 @@ use xcr_contracts::{
     bundles::BundleOp, onchain_names::registration_fee_for_handle, order_book::LimitOrder,
 };
 #[cfg(test)]
-use xcr_types::{Address, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Hash32, MIN_BASE_FEE_BITS};
 
 pub use handles::{HANDLE_SWEEP_EVERY_EPOCHS, release_abandoned_handles_at_epoch};
 
@@ -120,11 +120,11 @@ pub fn execute_exchange_rpc_at(
             now_unix,
         );
     }
-    if let Some(outcome) = xcr_request_handlers::execute(
+    if let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
         ledger,
-        &xcr_request_handlers::Ctx::new(rules, now_unix),
+        &xcr_state_transition::Ctx::new(rules, now_unix),
     ) {
         return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);
     }

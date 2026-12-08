@@ -48,16 +48,16 @@ use std::time::Duration;
 use std::{fs, io};
 
 use crate::node_rpc::rpc_call;
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{PublicKey, SignatureScheme, seal_stealth_memo};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, Transaction};
 use xcr_sdk::{
     ColdReplyCollector, ColdReplyProgress, ColdRequestCollector, ColdRequestProgress, ColdReview,
     ColdReviewRecipient, ColdSignError, ColdSignRequest, ColdTransferRequest, LocalHandleBook,
     UnsignedColdTransfer, hex_decode, hex_decode_array, hex_encode_into,
     require_quantum_safe_account,
 };
-use xcr_types::{Address, Amount, Hash32, Transaction};
-use xcr_zk::BulletproofRange64;
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::resolve_recipient_destination;

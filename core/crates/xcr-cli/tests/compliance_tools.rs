@@ -38,8 +38,8 @@ use std::path::PathBuf;
 
 use xcr_cli::WalletFile;
 use xcr_cli::{cli_prove_address, cli_tax_export, save_wallet_seed};
+use xcr_primitives::Amount;
 use xcr_sdk::{EncryptedActivityLog, verify_ownership, wallet_keys::account_keypair};
-use xcr_types::Amount;
 
 fn temp_wallet(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xcr-cli-{name}-{}", std::process::id()));

@@ -37,7 +37,7 @@
 use xcr_cli::{cli_create_group_pledge, cli_finalize_group_pledge, cli_join_group_pledge};
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 

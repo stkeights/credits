@@ -40,11 +40,11 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     CredScript, CredWitnessItem, encode_witness_stack, script_vault_spend_digest,
     sign_script_vault_lock,
 };
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::cold_signing::parse_watch_pubkey_hex;
 use crate::helpers::decode_hex32_cli;

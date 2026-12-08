@@ -44,16 +44,16 @@
 
 use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_stark::clean_origin::{CleanOriginWitness, prove_clean_origin};
-use xcr_stark::pool::{NoteTree, SpendingKey, create_note, nullifier};
-use xcr_stark::pool_air::SpendInput;
-use xcr_stark::pool_innocence::{
+use xcr_primitives::{AccountState, Amount, ChainDomain};
+use xcr_stark::rpo::Digest;
+use xcr_stark_circuits::association_set_air::{CleanOriginWitness, prove_clean_origin};
+use xcr_stark_circuits::association_set_proof::{
     CarryError, CleanLeaf, CleanSet, InnocenceError, PoolInnocence, prove_pool_innocence,
     verify_pool_innocence,
 };
-use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx, note_from_bytes};
-use xcr_stark::rpo::Digest;
-use xcr_types::{AccountState, Amount, ChainDomain};
+use xcr_stark_circuits::pool::{NoteTree, SpendingKey, create_note, nullifier};
+use xcr_stark_circuits::pool_air::SpendInput;
+use xcr_stark_circuits::pool_tx::{Deposit, PoolTx, build_pool_tx, note_from_bytes};
 use xcr_wal_store::{PersistentLedger, WalRecord};
 
 use crate::pq_pool::execute_pq_pool_rpc;

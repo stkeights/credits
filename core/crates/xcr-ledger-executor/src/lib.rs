@@ -82,7 +82,7 @@ pub fn execute_pools_rpc(
 }
 
 pub fn execute_pools_rpc_with_rules(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i64,
@@ -96,7 +96,7 @@ pub fn execute_pools_rpc_with_rules(
 
 /// Runs an AMM pool, swap or oracle price-feed request at `now_unix`, or hands it to onboarding.
 pub fn execute_pools_rpc_at(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i64,
@@ -147,7 +147,7 @@ pub fn execute_onboarding_rpc(
 }
 
 pub fn execute_onboarding_rpc_with_rules(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i64,
@@ -162,7 +162,7 @@ pub fn execute_onboarding_rpc_with_rules(
 /// Runs an onboarding request (`free_transfers`, `held_payments`, `drops`, `burn_receipts`,
 /// `restricted_keys`) at `now_unix`, or hands anything else to the quantum-safe pool.
 pub fn execute_onboarding_rpc_at(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i64,
@@ -331,7 +331,7 @@ pub fn is_valid_stealth_announcement(ephemeral_pub: &[u8; 32], kem_ciphertext: &
 /// node event loop can coalesce disk flushes via [`sync_stealth_announcements_file`] (`NODE-03`).
 pub fn append_stealth_announcement_nosync(
     data_dir: &Path,
-    one_time_address: &xcr_types::Address,
+    one_time_address: &xcr_primitives::Address,
     ephemeral_pub: &[u8; 32],
     view_tag: u8,
     kem_ciphertext: &[u8],
@@ -361,7 +361,7 @@ pub fn sync_stealth_announcements_file(data_dir: &Path) {
 /// Appends one announcement to the node's stealth file and syncs it.
 pub fn append_stealth_announcement(
     data_dir: &Path,
-    one_time_address: &xcr_types::Address,
+    one_time_address: &xcr_primitives::Address,
     ephemeral_pub: &[u8; 32],
     view_tag: u8,
     kem_ciphertext: &[u8],
@@ -380,15 +380,15 @@ pub fn append_stealth_announcement(
 }
 
 /// How a fee is split when it is charged: one rule for every handler, kept with the sealed
-/// operations (`xcr_request_handlers::charge_split`).
-pub use xcr_request_handlers::charge_split;
+/// operations (`xcr_state_transition::charge_split`).
+pub use xcr_state_transition::charge_split;
 
 /// Counts a fee that a ledger record has just charged, split by [`charge_split`]. The record
 /// burned the fee's burned share (its `fee_burned`, zero where the seal takes the burn); the
-/// rest waits here until the epoch's seal settles it (`xcr_net_operator::seal::seal_outcome`). Every
+/// rest waits here until the epoch's seal settles it (`xcr_epoch_kernel::seal::seal_outcome`). Every
 /// fee a handler charges goes through here, so the seal settles exactly what the fees left
 /// unburned and supply is conserved to the bit.
-pub fn add_unsettled_fee(unsettled_fee_bits: &mut i64, split: &xcr_types::FeeSplit) {
+pub fn add_unsettled_fee(unsettled_fee_bits: &mut i64, split: &xcr_primitives::FeeSplit) {
     *unsettled_fee_bits = unsettled_fee_bits.saturating_add(split.unburned().bits() as i64);
 }
 
@@ -431,11 +431,11 @@ pub fn conserving<T>(
 /// The local devnet's genesis rules, which unit tests run contract handlers under.
 #[cfg(test)]
 pub(crate) fn test_genesis_rules() -> ProtocolRules {
-    *RuleSchedule::for_network(NetworkProfile::LocalDevnet).rules_at(xcr_types::EpochId(0))
+    *RuleSchedule::for_network(NetworkProfile::LocalDevnet).rules_at(xcr_primitives::EpochId(0))
 }
 
 /// The network unit tests sign for: the local devnet's.
 #[cfg(test)]
-pub(crate) fn test_chain() -> xcr_types::ChainDomain {
+pub(crate) fn test_chain() -> xcr_primitives::ChainDomain {
     NetworkProfile::LocalDevnet.chain_domain()
 }

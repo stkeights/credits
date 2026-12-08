@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use xcr_crypto::{PublicKey, SignatureScheme};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::Recipient;
-use xcr_types::{Address, Amount, Hash32};
 
 const SEED: [u8; 32] = [0x7A; 32];
 
@@ -266,7 +266,7 @@ fn deeds_and_polls() -> String {
 }
 
 fn deposit_filter() -> Result<String, String> {
-    let marker = xcr_types::DEPOSIT_FILTER_REFUSAL;
+    let marker = xcr_primitives::DEPOSIT_FILTER_REFUSAL;
     let explained =
         crate::deposit_filter::explain_refusal(&format!("stopped {marker}"), "ada", None);
     if explained.is_none() {

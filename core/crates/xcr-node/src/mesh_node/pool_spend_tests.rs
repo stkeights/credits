@@ -40,10 +40,10 @@ use super::*;
 
 use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_p2p::SealPoolSpendList;
-use xcr_stark::pool::{Note, NoteTree, SpendingKey, create_note};
-use xcr_stark::pool_air::SpendInput;
-use xcr_stark::pool_tx::{Deposit, PoolTx, build_pool_tx, note_from_bytes};
-use xcr_types::AccountState;
+use xcr_primitives::AccountState;
+use xcr_stark_circuits::pool::{Note, NoteTree, SpendingKey, create_note};
+use xcr_stark_circuits::pool_air::SpendInput;
+use xcr_stark_circuits::pool_tx::{Deposit, PoolTx, build_pool_tx, note_from_bytes};
 use xcr_wal_store::pq_nullifier_key;
 
 pub(super) const FEE: u64 = 10;
@@ -340,7 +340,7 @@ fn a_certified_pool_spend_is_final_and_the_seal_applies_it() {
                 .tx
                 .outputs
                 .iter()
-                .map(xcr_stark::pool_tx::note_bytes)
+                .map(xcr_stark_circuits::pool_tx::note_bytes)
                 .collect()
         )
     );

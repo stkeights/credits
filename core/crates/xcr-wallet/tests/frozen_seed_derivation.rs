@@ -49,13 +49,13 @@
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{format_payable_address, sha256};
+use xcr_primitives::{Amount, hex_encode};
 use xcr_sdk::key_rotation::{ESCAPE_KEY_TAG, escape_keypair};
 use xcr_sdk::{
     ACCOUNT_KEY_TAG, CreditWallet, NETWORK_SEED_TAG, PQ_GUARDIAN_TAG, STEALTH_KEY_TAG,
     account_keypair, decode_mnemonic_24, encode_mnemonic_24, legacy_account_keypair, network_seed,
     stealth_keypair, stealth_view_key, view_key_to_uri, word_at,
 };
-use xcr_types::{Amount, hex_encode};
 use xcr_wallet::pq_wallet::{POOL_KEYS_TAG, pool_spending_key};
 
 const LOSES_FUNDS: &str = "this would lose users' funds; add a new versioned derivation instead";
@@ -108,7 +108,9 @@ fn derive_all(master: &[u8; 32], network: NetworkProfile) -> Vec<(&'static str, 
         ),
         (
             "shielded address sha256",
-            sha(&xcr_stark::pool_tx::address_to_uri(&pool.address())),
+            sha(&xcr_stark_circuits::pool_tx::address_to_uri(
+                &pool.address(),
+            )),
         ),
         (
             "shielded incoming viewing key sha256",

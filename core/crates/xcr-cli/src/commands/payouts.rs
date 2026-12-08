@@ -35,7 +35,7 @@
 //! Multi-payout and split-bill commands.
 
 use xcr_cli::{cli_send_multi_payout, cli_split_bill_invoices};
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 

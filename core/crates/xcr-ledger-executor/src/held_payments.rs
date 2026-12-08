@@ -34,12 +34,12 @@
 
 //! Held payments (`CreateHeldPayment`, `ClaimOrReclaimHeldPayment`) and expired-payment refunds.
 //!
-//! The sealed rules live in `xcr_request_handlers::held_payments`.
+//! The sealed rules live in `xcr_state_transition::held_payments`.
 
 use std::io;
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 use xcr_wal_store::PersistentLedger;
 
 /// Whether `req` is a held-payment request.
@@ -62,11 +62,11 @@ pub fn execute_held_payments_rpc_at(
     if !is_held_payment_request(req) {
         return Ok(None);
     }
-    let Some(outcome) = xcr_request_handlers::execute(
+    let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
         ledger,
-        &xcr_request_handlers::Ctx::new(rules, now_unix),
+        &xcr_state_transition::Ctx::new(rules, now_unix),
     ) else {
         return Ok(None);
     };
@@ -74,13 +74,13 @@ pub fn execute_held_payments_rpc_at(
 }
 
 /// Returns every held payment that has expired unclaimed by `time_unix` to its sender
-/// (`xcr_request_handlers::held_payments::refund_expired`), and returns how many it refunded.
+/// (`xcr_state_transition::held_payments::refund_expired`), and returns how many it refunded.
 pub fn refund_expired_held_payments(
     chain: &ChainDomain,
     ledger: &mut PersistentLedger,
     time_unix: u64,
 ) -> io::Result<usize> {
-    let records = xcr_request_handlers::held_payments::refund_expired(chain, ledger, time_unix);
+    let records = xcr_state_transition::held_payments::refund_expired(chain, ledger, time_unix);
     let refunded = records.len();
     for record in records {
         ledger.append_nosync(record)?;

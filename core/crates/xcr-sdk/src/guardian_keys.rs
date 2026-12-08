@@ -66,7 +66,7 @@ use std::path::{Path, PathBuf};
 use xcr_crypto::{
     Keypair, OneTimeLeafStore, OneTimeSignError, PublicKey, Signature, SignatureScheme, domain_hash,
 };
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::hex::{hex_decode_array, hex_encode};
 

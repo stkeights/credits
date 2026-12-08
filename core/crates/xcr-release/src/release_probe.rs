@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use xcr_crypto::{Keypair, MultisigPolicy, SignatureScheme, schnorr_sign, sha256};
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::{
     ArchiveCheckError, ArchiveExpectation, BinaryChunkTree, CanaryWave, ComputeAttestedRelease,

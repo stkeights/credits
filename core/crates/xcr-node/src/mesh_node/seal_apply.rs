@@ -36,8 +36,8 @@
 
 use super::*;
 
-pub(crate) use xcr_net_operator::seal::VerifiedSeal;
-use xcr_net_operator::seal::{SealOutcome, SupplyBeforeSeal, seal_outcome_with_context};
+pub(crate) use xcr_epoch_kernel::seal::VerifiedSeal;
+use xcr_epoch_kernel::seal::{SealOutcome, SupplyBeforeSeal, seal_outcome_with_context};
 
 /// The money supply `ledger` holds, as the next seal finds it before its operations run
 /// ([`SupplyBeforeSeal`]).
@@ -57,7 +57,7 @@ pub(crate) fn proven_miners_of(ledger: &PersistentLedger) -> BTreeSet<Address> {
     ledger.miner_balances.keys().copied().collect()
 }
 
-/// Checks every share of a seal for `sealing_epoch` (`xcr_net_operator::seal::verify_seal_shares`).
+/// Checks every share of a seal for `sealing_epoch` (`xcr_epoch_kernel::seal::verify_seal_shares`).
 /// Changes nothing.
 pub(crate) fn verify_seal_shares(
     rules: &RuleSchedule,
@@ -85,7 +85,7 @@ pub(crate) fn verify_seal_shares_with_decay(
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
     max_silent_intervals: u64,
 ) -> io::Result<VerifiedSeal> {
-    xcr_net_operator::seal::verify_seal_shares_with_decay(
+    xcr_epoch_kernel::seal::verify_seal_shares_with_decay(
         rules,
         sealing_epoch,
         epoch_seed,
@@ -231,9 +231,9 @@ pub(crate) fn apply_verified_seal(
     // The money rules (`docs/UPGRADES.md` §12): a settlement that would mint more than its
     // epoch's emission, mint twice for one epoch or, on Mainnet, take supply above the
     // schedule stops the node before anything is written.
-    xcr_net_operator::money::check_settlement_mint(
+    xcr_epoch_kernel::money::check_settlement_mint(
         rules.network(),
-        xcr_net_operator::money::IssuedBefore {
+        xcr_epoch_kernel::money::IssuedBefore {
             issued_bits: ledger.circulating_supply.bits() as u128
                 + ledger.total_burned.bits() as u128,
             latest_epoch: ledger.latest_epoch,
@@ -287,7 +287,7 @@ pub(crate) fn apply_verified_seal(
     // The signalling tally is part of the same batch as the seal it counts, and only once a
     // window has begun (`docs/UPGRADES.md` §9). A release with no signalled deployment writes
     // nothing here, so its state root is unchanged.
-    xcr_net_operator::seal::record_seal_signals(rules, sealing_epoch, sealed_shares);
+    xcr_epoch_kernel::seal::record_seal_signals(rules, sealing_epoch, sealed_shares);
     if let Some(record) = signal_tally_record(rules, ledger) {
         batch_records.push(record);
     }
@@ -381,7 +381,8 @@ pub(super) fn reward_upserts(
     payouts: &[(Address, Amount, u64)],
     reward_pks: &BTreeMap<Address, PublicKey>,
 ) -> io::Result<Vec<WalRecord>> {
-    let mut credited: BTreeMap<Address, (PublicKey, xcr_types::AccountState)> = BTreeMap::new();
+    let mut credited: BTreeMap<Address, (PublicKey, xcr_primitives::AccountState)> =
+        BTreeMap::new();
     for &(validator_addr, reward_amt, _) in payouts {
         if reward_amt.is_zero() {
             continue;
@@ -400,9 +401,9 @@ pub(super) fn reward_upserts(
         let entry = credited.entry(rew_addr).or_insert_with(|| {
             let state = ledger.accounts.get(&rew_addr).map_or_else(
                 || {
-                    xcr_types::AccountState::new(
+                    xcr_primitives::AccountState::new(
                         Amount::ZERO,
-                        xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                        xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
                     )
                 },
                 |sp| sp.state.clone(),

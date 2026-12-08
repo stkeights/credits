@@ -52,7 +52,7 @@ use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 pub fn cli_multisig_create(
     threshold: u8,
     members_csv: &str,
-) -> io::Result<(String, String, xcr_types::Address)> {
+) -> io::Result<(String, String, xcr_primitives::Address)> {
     let members = csv_items(members_csv)
         .map(|hex| {
             parse_watch_pubkey_hex(hex)

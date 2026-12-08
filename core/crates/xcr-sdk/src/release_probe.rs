@@ -5,8 +5,8 @@ use std::path::Path;
 
 use xcr_consensus::QuorumCommittee;
 use xcr_crypto::Scalar;
-use xcr_types::{Address, Amount, ChainDomain, EpochId, Hash32};
-use xcr_zk::{EpochStateHeader, SuccinctEpochProof};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
+use xcr_state::{EpochStateHeader, SuccinctEpochProof};
 
 use crate::guardian_keys::DeviceGuardianKey;
 use crate::{

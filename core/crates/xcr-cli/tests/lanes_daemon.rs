@@ -50,8 +50,8 @@ use xcr_cli::{
 };
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{PresignedTransferV2, SubscriptionTerms, presign_subscription_schedule};
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_LANES_DAEMON_DATADIR";
 const TEST_NAME: &str = "lanes_on_a_real_daemon";

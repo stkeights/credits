@@ -40,7 +40,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::wal_frame_io::{WalFrame, undecodable_wal_frame};
 use crate::wal_record::{WAL_MAGIC, WalRecord};

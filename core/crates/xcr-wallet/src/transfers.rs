@@ -41,13 +41,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, Transaction, TransactionKind};
 use xcr_sdk::{EncryptedActivityLog, HandleLookup, LocalHandleBook, resolve_stealth_target};
-use xcr_types::{Address, Amount, Hash32, Transaction, TransactionKind};
-use xcr_zk::BulletproofRange64;
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};

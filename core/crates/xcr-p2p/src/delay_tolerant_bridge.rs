@@ -35,7 +35,7 @@
 //! **Asynchronous Delay-Tolerant Locality Bridge Commits** (`docs/LONG_TERM_SUSTAINABILITY.md` #7).
 
 use xcr_crypto::domain_hash;
-use xcr_types::{Amount, EpochId, Hash32};
+use xcr_primitives::{Amount, EpochId, Hash32};
 
 /// Asynchronous conservation-checked locality bridge bundle between two latency-isolated meshes
 /// (e.g. Earth <-> Lunar / Mars habitats or severed continents, `docs/LONG_TERM_SUSTAINABILITY.md` #7).

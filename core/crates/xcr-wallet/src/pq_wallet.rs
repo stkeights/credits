@@ -56,20 +56,20 @@ use std::time::{Duration, Instant};
 use crate::node_rpc::rpc_call;
 use xcr_crypto::domain_hash;
 use xcr_p2p::{MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse};
-use xcr_stark::pool::{
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_stark::rpo::Digest;
+use xcr_stark_circuits::association_set_proof::{
+    CleanLeaf, CleanSet, PoolInnocence, prove_pool_innocence, verify_pool_innocence,
+};
+use xcr_stark_circuits::pool::{
     EncryptedNote, FullViewingKey, IncomingViewingKey, LegacySweepKey, Note, NoteTree, SpendingKey,
     create_note, digest_bytes, digest_from_bytes, nullifier,
 };
-use xcr_stark::pool_air::{LegacySweepInput, SpendInput};
-use xcr_stark::pool_innocence::{
-    CleanLeaf, CleanSet, PoolInnocence, prove_pool_innocence, verify_pool_innocence,
-};
-use xcr_stark::pool_tx::{
+use xcr_stark_circuits::pool_air::{LegacySweepInput, SpendInput};
+use xcr_stark_circuits::pool_tx::{
     Deposit, PoolTx, Withdrawal, address_from_uri, address_to_uri, build_legacy_sweep_pool_tx,
     build_pool_tx, note_from_bytes,
 };
-use xcr_stark::rpo::Digest;
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::{WalletFile, load_wallet_seed};
 
@@ -605,7 +605,7 @@ pub fn cli_pool_received(
 }
 
 fn new_note(
-    to: &xcr_stark::pool::ShieldedAddress,
+    to: &xcr_stark_circuits::pool::ShieldedAddress,
     value: u64,
     memo: &[u8],
 ) -> io::Result<(Note, EncryptedNote)> {
@@ -1295,7 +1295,7 @@ mod scan_cache_tests {
 #[cfg(test)]
 mod innocence_tests {
     use super::*;
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     const CHAIN: ChainDomain = ChainDomain::new("xcr-wallet-poi-test", Hash32([0x4e; 32]));
 
@@ -1475,7 +1475,7 @@ mod innocence_tests {
 #[cfg(test)]
 mod disclosure_tests {
     use super::*;
-    use xcr_stark::pool_tx::note_bytes;
+    use xcr_stark_circuits::pool_tx::note_bytes;
 
     /// Proves CLAIM-PRIV-12.
     #[test]

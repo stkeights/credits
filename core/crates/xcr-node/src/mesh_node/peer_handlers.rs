@@ -363,7 +363,7 @@ impl NodeState {
             chain_id_hash: hello_chain_id_hash(self.cfg.network.chain_id(), self.cfg.network.run()),
             protocol_version: self.rules.rules_at(self.active_epoch).version,
             max_known_version: self.rules.max_known_version(),
-            build_number: xcr_types::BUILD_NUMBER,
+            build_number: xcr_primitives::BUILD_NUMBER,
             feature_bits: 0,
         };
         let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &hello);
@@ -470,7 +470,7 @@ impl NodeState {
             "[upgrade] UPGRADE REQUIRED: {} of {} peers run protocol version {highest} (build {newest_build}); this node knows up to version {ours} (build {}). Update before the upgrade activates or this node will stop following the network. See docs/UPGRADES.md.",
             newer.len(),
             announced.len(),
-            xcr_types::BUILD_NUMBER,
+            xcr_primitives::BUILD_NUMBER,
         );
         self.last_upgrade_warning = Some(Instant::now());
     }

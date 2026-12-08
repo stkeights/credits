@@ -43,11 +43,11 @@ use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
 use xcr_p2p::{EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
     EndorsementProof, EndorsementVerdict, MAX_CLAIM_BYTES, check_endorsement_proof,
     compute_claim_commitment, sign_endorsement_issue, sign_endorsement_revoke,
 };
-use xcr_types::{Address, Amount, Hash32};
 
 /// An endorsement as the chain holds it: no claim text, only its commitment.
 #[derive(Clone, Debug, PartialEq, Eq)]

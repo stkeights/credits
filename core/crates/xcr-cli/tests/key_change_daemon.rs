@@ -48,7 +48,7 @@ use xcr_cli::WalletFile;
 use xcr_cli::{cli_init_wallet, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_KEY_CHANGE_DAEMON_DATADIR";
 

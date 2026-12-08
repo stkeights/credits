@@ -116,7 +116,7 @@ impl AnchorSet {
             };
             let (Ok(addr), Some(identity)) = (
                 addr.parse::<SocketAddr>(),
-                xcr_types::decode_hex_array::<32>(identity),
+                xcr_primitives::decode_hex_array::<32>(identity),
             ) else {
                 continue;
             };
@@ -144,7 +144,7 @@ impl AnchorSet {
                 format!(
                     "{} {}\n",
                     a.addr,
-                    xcr_types::hex_encode(a.identity.as_bytes())
+                    xcr_primitives::hex_encode(a.identity.as_bytes())
                 )
             })
             .collect()

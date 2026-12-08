@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::{Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_wallet::WalletFile;
 
 /// The network every test network runs: the development network's profile.

@@ -56,8 +56,8 @@ use xcr_cli::{cli_init_wallet, cli_shutdown_daemon};
 use xcr_consensus::CancelWindowRules;
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::cancellable_sends::CancellableStatus;
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_CANCELLABLE_DAEMON_DATADIR";
 const GRACE: u64 = CancelWindowRules::LOCAL.settle_grace_secs;

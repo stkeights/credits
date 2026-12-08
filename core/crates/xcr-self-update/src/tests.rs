@@ -208,10 +208,10 @@ fn a_binary_that_reports_another_build_than_its_manifest_is_not_staged() {
         .into_bytes()
     };
     let script = |reports: u64| script_with(reports, &report);
-    let signed = xcr_types::BUILD_NUMBER + 10;
+    let signed = xcr_primitives::BUILD_NUMBER + 10;
 
     // Signed as build +10, but the binary says it is the build already running.
-    let stale = script(xcr_types::BUILD_NUMBER);
+    let stale = script(xcr_primitives::BUILD_NUMBER);
     let art = NodeBinaryArtifact::from_binary(target, &stale, None).unwrap();
     let err = updater
         .finalize_assembled_binary(signed, target, &art, stale)

@@ -132,7 +132,7 @@ impl NodeSwarmUpdater {
         Self {
             data_dir,
             local_address,
-            current_build: xcr_types::BUILD_NUMBER,
+            current_build: xcr_primitives::BUILD_NUMBER,
             mode,
             chain: ReleaseAuthorityChain::new(authority),
             handover_rules: ReleaseHandoverRules::PHASE2,

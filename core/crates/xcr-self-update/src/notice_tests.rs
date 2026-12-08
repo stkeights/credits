@@ -45,7 +45,7 @@ fn no_release_installs_without_its_notice_and_the_countdown_is_public() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let rel_seed = [0x6d; 32];
-    let build = xcr_types::BUILD_NUMBER + 5;
+    let build = xcr_primitives::BUILD_NUMBER + 5;
     let art = NodeBinaryArtifact::from_binary(PlatformTarget::MacosX86_64, &[0x2b; 40_000], None)
         .unwrap();
     let (manifest, _) = NodeReleaseManifest::sign(

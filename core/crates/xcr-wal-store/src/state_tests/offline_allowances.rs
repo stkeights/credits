@@ -35,9 +35,9 @@
 //! `offline_allowances` through the ledger store.
 
 use xcr_crypto::PublicKey;
+use xcr_primitives::{AccountState, Address, Amount, Hash32};
 use xcr_state::WalRecord;
 use xcr_state::offline_allowances::*;
-use xcr_types::{AccountState, Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::SignatureScheme;

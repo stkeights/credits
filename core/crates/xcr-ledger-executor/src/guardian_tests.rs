@@ -38,8 +38,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 use xcr_contracts::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, sign_guardian_registration};
+use xcr_primitives::AccountState;
 use xcr_sdk::guardian_keys::DeviceGuardianKey;
-use xcr_types::AccountState;
 
 fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()

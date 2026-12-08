@@ -40,11 +40,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{Scalar, domain_hash, seal_stealth_memo};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Transaction, TransactionKind};
 use xcr_sdk::{BearerVoucher, EncryptedActivityLog};
-use xcr_types::{Address, Amount, Transaction, TransactionKind};
-use xcr_zk::BulletproofRange64;
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{cli_keys_seed, cli_sidecar_path, load_wallet_seed, save_wallet_seed};

@@ -37,7 +37,7 @@
 use xcr_cli::{cli_create_poll, cli_list_polls, cli_poll_delegate, cli_poll_vote};
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 

@@ -136,7 +136,7 @@ fn rotation_signed_by(
 
 /// The next build after the one running.
 fn build(n: u64) -> u64 {
-    xcr_types::BUILD_NUMBER + n
+    xcr_primitives::BUILD_NUMBER + n
 }
 
 /// Proves CLAIM-REL-01.

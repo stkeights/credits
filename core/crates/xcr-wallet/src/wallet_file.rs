@@ -55,7 +55,7 @@ use crate::duress_pin::{
     forget_migration_backups, keystore_io_err as keystore_err, migrate_wallet_file,
     read_wallet_file,
 };
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::safe_send::{SafeSendError, cli_move_to_new_wallet_with_seeds};
@@ -347,7 +347,7 @@ pub fn cli_network() -> NetworkProfile {
 
 /// What every signature this run makes commits to: its network and that network's genesis
 /// ([`NetworkProfile::chain_domain`]). A signature made on one network is refused on any other.
-pub fn cli_chain() -> xcr_types::ChainDomain {
+pub fn cli_chain() -> xcr_primitives::ChainDomain {
     cli_network().chain_domain()
 }
 
@@ -675,7 +675,7 @@ pub fn cli_init_wallet(
 ) -> io::Result<(Address, NodeRpcResponse)> {
     save_wallet_seed(wallet_path, &seed_entropy)?;
     let grant_from_miner = Amount::from_credits(20).unwrap();
-    let daily_limit = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
+    let daily_limit = xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
     let (address, public_key, signature) = xcr_sdk::sign_account_registration(
         &cli_chain(),
         &cli_keys_seed(&seed_entropy),

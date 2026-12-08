@@ -41,7 +41,7 @@
 //!   accepts it, used individually or in [`crate::subscription_schedules`].
 
 use xcr_crypto::PublicKey;
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::hex::{hex_decode_array, hex_encode_into};
 use crate::lanes::{

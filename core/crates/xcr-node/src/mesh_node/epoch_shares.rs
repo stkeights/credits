@@ -33,13 +33,13 @@
 // ============================================================================================== //
 
 //! The saved shares of the last seal. The rules of an epoch's work (its seed and difficulty,
-//! which shares a node takes and where their rewards go) are in `xcr_net_operator::epoch`.
+//! which shares a node takes and where their rewards go) are in `xcr_epoch_kernel::epoch`.
 
 use super::*;
 
 #[cfg(test)]
-pub(super) use xcr_net_operator::epoch::share_reward_key_allowed;
-pub(super) use xcr_net_operator::epoch::{
+pub(super) use xcr_epoch_kernel::epoch::share_reward_key_allowed;
+pub(super) use xcr_epoch_kernel::epoch::{
     consensus_silence_intervals, derive_decayed_difficulty_q8, derive_epoch_difficulty_q8,
     derive_epoch_seed, new_share_dag, new_share_dag_with_history, own_share_reward,
     take_peer_share,

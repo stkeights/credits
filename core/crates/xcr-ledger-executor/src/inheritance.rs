@@ -41,12 +41,12 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
 use xcr_crypto::{STEALTH_KEM_CT_BYTES, domain_hash};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::{
+use xcr_primitives::{
     Address, Amount, EpochId, Hash32, LegacyAllocation, VaultState, split_bits_by_bps,
 };
 use xcr_wal_store::{PersistentLedger, StoredHeldPayment, WalRecord};
@@ -54,7 +54,7 @@ use xcr_wal_store::{PersistentLedger, StoredHeldPayment, WalRecord};
 use crate::{StealthAnnouncement, append_stealth_announcement};
 
 #[cfg(test)]
-use xcr_contracts::legacy::{
+use xcr_contracts::inheritance::{
     legacy_cancel_claim_digest, legacy_set_policy_digest, legacy_status_query_digest,
 };
 #[cfg(test)]
@@ -70,7 +70,7 @@ use xcr_p2p::{
     MAX_FINALIZED_LEGACY_PAGE, VaultCancelWire, VaultDepositWire, VaultQueueWire,
 };
 #[cfg(test)]
-use xcr_request_handlers::legacy_policy::{
+use xcr_state_transition::inheritance::{
     finalized_legacies as handle_get_finalized_legacies, finalized_legacy_page,
     own_status as handle_get_own_legacy_status,
 };
@@ -111,7 +111,7 @@ pub type VaultLegacyRpcOutcome = (NodeRpcResponse, bool, Vec<(Address, StealthAn
 /// Runs an inheritance-plan request, or a key change, at `(active_epoch, now_unix)`.
 ///
 /// A Safety Vault request is also accepted here: the sealed rules for both live in
-/// `xcr_request_handlers::legacy_policy::execute_at_epoch`. Returns `None` for anything else.
+/// `xcr_state_transition::inheritance::execute_at_epoch`. Returns `None` for anything else.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_legacy_rpc(
     chain: &ChainDomain,
@@ -123,8 +123,8 @@ pub fn execute_legacy_rpc(
     rules: &ProtocolRules,
 ) -> io::Result<Option<VaultLegacyRpcOutcome>> {
     crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
-        let ctx = xcr_request_handlers::Ctx::new(rules, now_unix);
-        let Some(outcome) = xcr_request_handlers::legacy_policy::execute_at_epoch(
+        let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+        let Some(outcome) = xcr_state_transition::inheritance::execute_at_epoch(
             chain,
             req,
             ledger,
@@ -132,7 +132,7 @@ pub fn execute_legacy_rpc(
             active_epoch,
         )
         .or_else(|| {
-            xcr_request_handlers::key_rotation::execute_at_epoch(
+            xcr_state_transition::key_rotation::execute_at_epoch(
                 chain,
                 req,
                 ledger,

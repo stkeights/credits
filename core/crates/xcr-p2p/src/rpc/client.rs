@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use crate::{ChannelTag, DatagramEndpoint};
 
-use xcr_net_protocol::rpc::{
+use xcr_wire_protocol::rpc::{
     NodeRpcRequest, NodeRpcResponse, STEALTH_OUTPUTS_PER_PAGE, StealthOutputRecordV2,
     contract_op_id,
 };
@@ -216,7 +216,7 @@ pub fn fetch_all_stealth_outputs(
     let mut channel = PersistentRpcChannel::connect(node)?;
     let mut all = Vec::new();
     let mut req = NodeRpcRequest::GetStealthOutputsV2;
-    let mut prev_cursor: Option<xcr_types::Address> = None;
+    let mut prev_cursor: Option<xcr_primitives::Address> = None;
     for _ in 0..MAX_STEALTH_OUTPUT_PAGES {
         let NodeRpcResponse::StealthOutputsV2 { outputs } = channel.call(&req, timeout)? else {
             return Err(io::Error::new(
@@ -391,7 +391,7 @@ mod tests {
     use super::*;
     use std::thread;
     use xcr_crypto::STEALTH_KEM_CT_BYTES;
-    use xcr_types::Address;
+    use xcr_primitives::Address;
 
     #[test]
     fn stealth_pagination_rejects_stagnant_cursor_and_retries_cookie_node_16() {
@@ -426,7 +426,7 @@ mod tests {
             let poisoned_page = vec![
                 (
                     Address::from_bytes([2u8; 32]),
-                    xcr_types::Amount::from_bits(1_000),
+                    xcr_primitives::Amount::from_bits(1_000),
                     [0x11u8; 32],
                     7u8,
                     Vec::new(),
@@ -434,7 +434,7 @@ mod tests {
                 ),
                 (
                     Address::from_bytes([1u8; 32]),
-                    xcr_types::Amount::from_bits(2_000),
+                    xcr_primitives::Amount::from_bits(2_000),
                     [0x22u8; 32],
                     8u8,
                     Vec::new(),

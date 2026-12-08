@@ -54,12 +54,12 @@ use std::path::{Path, PathBuf};
 
 use xcr_crypto::{os_random_16, os_random_32};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::hex::{hex_decode_array, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::metered_checks::{
     MeterReading, MeteredCheque, meter_keypair, sign_metered_cancel, sign_metered_cash,
 };
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::transfers::cli_resolve_account_address;

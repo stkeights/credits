@@ -62,8 +62,8 @@
 //! is quantum-safe from the start.
 
 use xcr_crypto::{Keypair, PublicKey, Signature, domain_hash};
-use xcr_types::ChainDomain;
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::ChainDomain;
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::hex::{hex_decode, hex_encode};
 pub use crate::session_keys::{

@@ -41,13 +41,13 @@ use xcr_contracts::deposit_filter::sign_deposit_filter;
 use xcr_contracts::endorsements::{
     compute_claim_commitment, sign_endorsement_issue, sign_endorsement_revoke,
 };
+use xcr_contracts::handles::sign_handle_register;
 use xcr_contracts::lanes::sign_parallel_lane_pay;
-use xcr_contracts::onchain_names::sign_handle_register;
 use xcr_contracts::order_book::{sign_converting_payment, sign_token_fee_transfer};
 use xcr_contracts::polls::{sign_poll_create, sign_poll_delegate, sign_poll_vote};
 use xcr_contracts::tokens::TokenIssue;
 use xcr_crypto::domain_hash;
-use xcr_types::AccountState;
+use xcr_primitives::AccountState;
 
 #[test]
 fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
@@ -67,7 +67,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
     let mut ledger = PersistentLedger::open(&wal_path).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: Amount::from_credits(100).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -522,7 +522,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
     // Mainnet has no polls: the same valid poll is refused and changes nothing.
     let mainnet_rules =
         *xcr_consensus::RuleSchedule::for_network(xcr_consensus::NetworkProfile::Mainnet)
-            .rules_at(xcr_types::EpochId(0));
+            .rules_at(xcr_primitives::EpochId(0));
     let fees_before = unsettled_fees;
     let (main_resp, main_mut) = execute_exchange_rpc_with_rules(
         &crate::test_chain(),
@@ -631,7 +631,7 @@ fn lane_ledger(name: &str) -> (PersistentLedger, std::path::PathBuf) {
     let mut ledger = PersistentLedger::open(dir.join("lanes.wal")).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: Amount::from_credits(100).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -1075,7 +1075,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     );
     assert_eq!(
         fees - fees_before,
-        xcr_types::FeeSplit::compute(fee).unburned().bits() as i64
+        xcr_primitives::FeeSplit::compute(fee).unburned().bits() as i64
     );
 
     // The two payments below the new number can never be made, however late it is.

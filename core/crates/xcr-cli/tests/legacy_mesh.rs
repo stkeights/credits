@@ -62,8 +62,8 @@ use xcr_cli::{
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::new_master_seed;
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 const ENV_MESH_DIR: &str = "XCR_TEST_C4_MESH_DIR";
 const ENV_MESH_SEED: &str = "XCR_TEST_C4_MESH_SEED";

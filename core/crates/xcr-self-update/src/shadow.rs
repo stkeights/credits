@@ -106,16 +106,16 @@ fn money_rule_broken(
             minted_emission,
             ..
         } => {
-            let before = xcr_net_operator::money::IssuedBefore {
+            let before = xcr_epoch_kernel::money::IssuedBefore {
                 issued_bits: u128::from(state.circulating_supply.bits())
                     + u128::from(state.total_burned.bits()),
                 latest_epoch: state.latest_epoch,
             };
             // On an empty ledger the first settlement restates a compacted or synced log.
             let checked = if before.is_empty() {
-                xcr_net_operator::money::check_restated_issuance(network, *epoch, *minted_emission)
+                xcr_epoch_kernel::money::check_restated_issuance(network, *epoch, *minted_emission)
             } else {
-                xcr_net_operator::money::check_settlement_mint(
+                xcr_epoch_kernel::money::check_settlement_mint(
                     network,
                     before,
                     *epoch,
@@ -220,14 +220,14 @@ pub fn shadow_replay_command(args: &[String]) -> i32 {
 
 /// The network named on the command line of a shadow run.
 pub fn network_from_name(name: &str) -> Option<NetworkProfile> {
-    xcr_net_operator::constitution::NETWORKS
+    xcr_epoch_kernel::constitution::NETWORKS
         .iter()
         .find(|(_, n)| *n == name)
         .map(|(network, _)| *network)
 }
 
 fn network_name(network: NetworkProfile) -> &'static str {
-    xcr_net_operator::constitution::NETWORKS
+    xcr_epoch_kernel::constitution::NETWORKS
         .iter()
         .find(|(n, _)| *n == network)
         .map_or("devnet", |(_, name)| name)
@@ -598,7 +598,7 @@ mod tests {
             burned_fees: Amount::ZERO,
             payouts: Vec::new(),
         };
-        let emission = xcr_net_operator::money::epoch_emission(EpochId(1)).bits();
+        let emission = xcr_epoch_kernel::money::epoch_emission(EpochId(1)).bits();
         node.append(settle(1, emission)).unwrap();
         let expected = shadow_checkpoint_line(2, &node);
         node.append(WalRecord::OpenSeal {

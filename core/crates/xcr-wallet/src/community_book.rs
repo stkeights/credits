@@ -43,8 +43,8 @@ use crate::community::{
     held_payment_status, list_group_pledges, list_polls, polls_allowed,
 };
 use xcr_consensus::NetworkProfile;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{EncryptedActivityLog, hex_decode_array, hex_encode};
-use xcr_types::{Address, Amount, Hash32};
 
 const KIND_HELD: &str = "held_payment";
 const KIND_PLEDGE: &str = "group_pledge";

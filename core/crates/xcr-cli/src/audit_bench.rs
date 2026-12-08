@@ -42,13 +42,13 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Keypair, Scalar, SignatureScheme, StealthKeypair, StealthMetaAddress,
     derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PersistentRpcChannel, rpc_call};
-use xcr_types::{Address, Amount, Transaction, TransactionKind};
-use xcr_zk::BulletproofRange64;
+use xcr_primitives::{Address, Amount, Transaction, TransactionKind};
 
 use crate::{cli_get_status, cli_shutdown_daemon};
 

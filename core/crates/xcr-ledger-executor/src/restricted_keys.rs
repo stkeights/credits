@@ -35,12 +35,12 @@
 //! Restricted poll-only and bounded trade-only delegated keys (`BindOrUseRestrictedKey`,
 //! `BindTradeKey`, `GetRestrictedKey`).
 //!
-//! The sealed rules live in `xcr_request_handlers::restricted_keys`.
+//! The sealed rules live in `xcr_state_transition::restricted_keys`.
 
 use std::io;
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 use xcr_wal_store::PersistentLedger;
 
 /// Whether `req` is a restricted-key request.
@@ -65,11 +65,11 @@ pub fn execute_restricted_keys_rpc_at(
     if !is_restricted_key_request(req) {
         return Ok(None);
     }
-    let Some(outcome) = xcr_request_handlers::execute(
+    let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
         ledger,
-        &xcr_request_handlers::Ctx::new(rules, now_unix),
+        &xcr_state_transition::Ctx::new(rules, now_unix),
     ) else {
         return Ok(None);
     };

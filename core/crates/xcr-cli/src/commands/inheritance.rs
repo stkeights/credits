@@ -35,7 +35,7 @@
 //! Legacy-split and estate-seal commands.
 
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 
@@ -59,7 +59,7 @@ pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
         opts.node_addr,
     )
     .unwrap_or_else(|e| fail(&format!("legacy-set failed building policy: {e}")));
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     match xcr_cli::inheritance::set_legacy_policy_with_seed(
         &seed,
         Some(policy),
@@ -88,7 +88,7 @@ pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
 pub(crate) fn cmd_legacy_clear(opts: &CliOpts) {
     let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
         .unwrap_or_else(|e| fail(&format!("legacy-clear failed loading wallet: {e}")));
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     match xcr_cli::inheritance::set_legacy_policy_with_seed(&seed, None, fee, opts.node_addr) {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,

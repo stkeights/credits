@@ -57,7 +57,7 @@ use xcr_crypto::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, PublicKey, Signature, SignatureScheme, ct_eq_slice,
     domain_hash, schnorr_sign, sha256,
 };
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::desktop_update::{
     DEFAULT_PROTOCOL_VERSION, ReleaseProtocol, decode_hex_32, decode_hex_64,

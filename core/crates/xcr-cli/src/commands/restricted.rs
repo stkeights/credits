@@ -41,8 +41,8 @@ use xcr_cli::{
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{KEY_ROLE_TRADE_ONLY, TradeKeyBand};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::{CliOpts, fail};
 

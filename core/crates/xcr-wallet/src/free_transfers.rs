@@ -40,8 +40,8 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::Amount;
 use xcr_sdk::{FREE_TRANSFERS_PER_DAY, sign_free_transfer};
-use xcr_types::Amount;
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::cli_resolve_account_address;
@@ -103,7 +103,7 @@ pub fn cli_free_transfer_with_seed(
             // The recipient's own filter refused it; another slot won't change that, and
             // trying one would report "all free transfers used" instead of the real reason.
             NodeRpcResponse::ContractReceipt { message, .. }
-                if message.contains(xcr_types::DEPOSIT_FILTER_REFUSAL) =>
+                if message.contains(xcr_primitives::DEPOSIT_FILTER_REFUSAL) =>
             {
                 return Ok(resp);
             }

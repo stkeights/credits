@@ -53,12 +53,12 @@
 
 use std::fmt;
 
+use xcr_bulletproofs::Iso20022Memo;
 use xcr_crypto::{
     StealthKeypair, StealthMetaAddress, StealthOutput, derive_stealth_output,
     derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo,
 };
-use xcr_types::{Address, Amount, ChainDomain, Hash32, TransactionKind};
-use xcr_zk::Iso20022Memo;
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32, TransactionKind};
 
 use crate::hex::{hex_decode, hex_encode};
 use crate::merchant_checkout::link_param;

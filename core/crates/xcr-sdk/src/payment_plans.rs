@@ -43,7 +43,7 @@
 //! The book walks ([`bid_proceeds`], [`ask_cost`] and the rest) are also used to plan bundles.
 //! Nothing here touches the network or changes a consensus format.
 
-use xcr_types::{Amount, BITS_PER_CREDIT, group_thousands};
+use xcr_primitives::{Amount, BITS_PER_CREDIT, group_thousands};
 
 use crate::{BookLevel, LimitOrder};
 

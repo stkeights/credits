@@ -40,8 +40,8 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{BundleOp, parse_decimal_xcr, sign_bundle};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::{decode_hex32_cli, invalid_input};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;

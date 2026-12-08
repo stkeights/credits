@@ -43,8 +43,8 @@ use std::path::PathBuf;
 use xcr_contracts::key_rotation::{KeyRecord, key_record_commitment};
 use xcr_contracts::keys::account_keypair;
 use xcr_crypto::{HybridKeyBundle, Keypair, PublicKey, domain_hash};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 use xcr_state::{StoredOnchainHandle, WalRecord};
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::*;
 

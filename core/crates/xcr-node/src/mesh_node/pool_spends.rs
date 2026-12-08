@@ -45,8 +45,8 @@
 use super::*;
 
 use xcr_p2p::{MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS, SealPoolSpendList};
-use xcr_stark::pool::{NoteFrontier, anchor_key, digest_bytes};
-use xcr_stark::pool_tx::{PoolTx, note_bytes};
+use xcr_stark_circuits::pool::{NoteFrontier, anchor_key, digest_bytes};
+use xcr_stark_circuits::pool_tx::{PoolTx, note_bytes};
 use xcr_wal_store::{PqPoolFastState, pq_nullifier_key};
 
 /// Seals whose note-tree roots a pool spend may prove against.

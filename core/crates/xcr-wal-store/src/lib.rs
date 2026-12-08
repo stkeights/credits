@@ -55,10 +55,9 @@ pub mod wal_frame_io;
 pub mod wal_raid6_ecc;
 
 pub use xcr_state::{
-    LedgerState, account_spending, archival, cancel_copilots as cosigner_cancel, cancellable_sends,
-    ledger_apply, ledger_queries, legacy_splits as inheritance, milestone_pledges,
-    offline_allowances, pq_pool_check, radix_merkle, records, state_leaves, state_root, trade_keys,
-    wal_record,
+    LedgerState, account_spending, archival, cancellable_sends, cosigner_cancel, inheritance,
+    ledger_apply, ledger_queries, milestone_pledges, offline_allowances, pq_pool_check,
+    radix_merkle, records, state_leaves, state_root, trade_keys, wal_record,
 };
 
 pub use cosigner_cancel::StoredCopilot;

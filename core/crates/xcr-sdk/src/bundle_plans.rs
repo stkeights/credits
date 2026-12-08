@@ -43,7 +43,7 @@
 //!
 //! Nothing here touches the network or changes a consensus format.
 
-use xcr_types::{Address, Amount, Hash32, group_thousands};
+use xcr_primitives::{Address, Amount, Hash32, group_thousands};
 
 use crate::payment_plans::{ask_cost, bid_fill, slip};
 use crate::{BookLevel, BundleOp, LimitOrder};

@@ -41,8 +41,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::{Address, Amount, Hash32};
-use xcr_zk::{StateInclusionProof, StateLeaf};
+use xcr_primitives::{Address, Amount, Hash32};
+use xcr_state::{StateInclusionProof, StateLeaf};
 
 use crate::wallet_file::{cli_read_activity_history, load_wallet_seed};
 
@@ -394,8 +394,8 @@ pub fn cli_unlock_mainnet_genesis(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_types::EpochId;
-    use xcr_zk::AuthenticatedStateTree;
+    use xcr_primitives::EpochId;
+    use xcr_state::AuthenticatedStateTree;
 
     #[test]
     fn inspect_kind_2_is_unverified_and_light_proof_enforces_pinned_non_zero_root() {

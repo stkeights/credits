@@ -240,7 +240,7 @@ impl NodeSwarmUpdater {
         }));
 
         NodeUpdateStatusWire {
-            current_version: xcr_types::FULL_VERSION.to_owned(),
+            current_version: xcr_primitives::FULL_VERSION.to_owned(),
             current_build: self.current_build,
             protocol_version: cur_proto,
             max_known_version: max_proto,

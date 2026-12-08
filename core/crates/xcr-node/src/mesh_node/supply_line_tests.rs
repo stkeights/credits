@@ -40,7 +40,7 @@
 
 use super::*;
 use std::fs;
-use xcr_types::FeeSplit;
+use xcr_primitives::FeeSplit;
 
 const ALICE: [u8; 32] = [0xA7; 32];
 const BOB: [u8; 32] = [0xB7; 32];
@@ -112,7 +112,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
     let start = held_and_burned(&l, fees, &pool);
 
     // An instant payment, applied as a node applies a certified one of Epoch 0.
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS * 3 + 7);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 3 + 7);
     let kind = TransactionKind::FastTransfer {
         from: xcr_contracts::keys::account_keypair(&BOB).address(),
         to_stealth: Address::from_bytes([7; 32]),
@@ -149,7 +149,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
         &xcr_contracts::keys::account_keypair(&BOB).address(),
         xcr(5),
         SEAL_TIME + 600,
-        Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS + 3),
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS + 3),
         [9; 16],
     )
     .unwrap();
@@ -282,7 +282,7 @@ struct Charge {
 /// node's contract router under `rules`, and reports what each charge burned and left for the
 /// seal. Money is conserved at every step.
 fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
-    use xcr_contracts::legacy::legacy_set_policy_digest;
+    use xcr_contracts::inheritance::legacy_set_policy_digest;
     use xcr_contracts::vault::{
         DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_vault_owner, vault_deposit_digest,
         vault_queue_withdrawal_digest,
@@ -293,7 +293,7 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
     let (mut l, dir) = world(name, 0);
     let mut owner = xcr_contracts::keys::account_keypair(&ALICE);
     let bob = xcr_contracts::keys::account_keypair(&BOB).address();
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS * 3 + 7);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 3 + 7);
 
     let dep_salt = [1u8; 16];
     let dep_id = vault_deposit_digest(
@@ -339,7 +339,7 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
         sig: sign_vault_owner(&mut owner, &p_id),
     });
     let (handle, actor, actor_pk, handle_fee, h_id, h_sig) =
-        xcr_contracts::onchain_names::sign_handle_register(
+        xcr_contracts::handles::sign_handle_register(
             &chain,
             &ALICE,
             "@alice.xcr",
@@ -358,8 +358,8 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
         salt: [0u8; 16],
         signature_bytes: h_sig,
     };
-    let (_, hashlock) = xcr_contracts::htlc_offers::generate_htlc_secret(&[0x55; 32]);
-    let (snd, snd_pk, escrow_id, lock_sig) = xcr_contracts::htlc_offers::sign_htlc_lock(
+    let (_, hashlock) = xcr_contracts::htlc::generate_htlc_secret(&[0x55; 32]);
+    let (snd, snd_pk, escrow_id, lock_sig) = xcr_contracts::htlc::sign_htlc_lock(
         &chain,
         &ALICE,
         &bob,
@@ -449,7 +449,7 @@ fn every_charge_path_leaves_its_whole_fee_for_the_seal_under_a_supply_floor() {
     }
 }
 
-/// No handler splits a fee by hand: outside the one rule (`xcr_request_handlers::charge_split`), nothing in
+/// No handler splits a fee by hand: outside the one rule (`xcr_state_transition::charge_split`), nothing in
 /// the node or the sealed operations calls `FeeSplit::compute`, which would burn at once on a
 /// network with a supply floor.
 #[test]
@@ -473,8 +473,15 @@ fn no_handler_splits_a_fee_outside_charge_split() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let node_src = manifest_dir.join("src");
     let core_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let handlers = crate::key_rotation_inventory_tests::locate_immutable_crates(core_root)
-        .join("contracts/xcr-request-handlers/src");
+    let immutable_crates = crate::key_rotation_inventory_tests::locate_immutable_crates(core_root);
+    let handlers = {
+        let renamed = immutable_crates.join("contracts/xcr-state-transition/src");
+        if renamed.is_dir() {
+            renamed
+        } else {
+            immutable_crates.join("contracts/xcr-request-handlers/src")
+        }
+    };
     let mut found = Vec::new();
     scan(&node_src, &mut found);
     scan(&handlers, &mut found);
@@ -482,9 +489,9 @@ fn no_handler_splits_a_fee_outside_charge_split() {
     // `read_dir` on Windows keeps a `/` from the joined prefix and a `\` after it.
     found.retain(|f| {
         let path = f.rsplit_once(':').map(|(p, _)| p).unwrap_or(f.as_str());
-        !path
-            .replace('\\', "/")
-            .ends_with("xcr-request-handlers/src/lib.rs")
+        let norm = path.replace('\\', "/");
+        !norm.ends_with("xcr-state-transition/src/lib.rs")
+            && !norm.ends_with("xcr-request-handlers/src/lib.rs")
     });
     assert!(
         found.is_empty(),

@@ -58,7 +58,7 @@ use xcr_cli::WalletFile;
 use xcr_cli::{cli_init_wallet, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::{Address, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_MILESTONE_PLEDGES_DAEMON_DATADIR";
 const FEE: u64 = MIN_BASE_FEE_BITS;
@@ -341,12 +341,12 @@ fn a_majority_veto_refunds_what_a_milestone_pledge_has_not_released() {
     assert_eq!(out.matches("[not released]").count(), 2, "{out}");
     assert!(
         field(&out, "A Veto Would Refund: ")
-            .starts_with(&xcr_types::Amount::from_bits(bits("4.5")).format_symbolic()),
+            .starts_with(&xcr_primitives::Amount::from_bits(bits("4.5")).format_symbolic()),
         "{out}"
     );
     assert_eq!(
         field(&out, "Your Veto Refund  : "),
-        xcr_types::Amount::from_bits(bits("1.5")).format_symbolic()
+        xcr_primitives::Amount::from_bits(bits("1.5")).format_symbolic()
     );
     // A funded pledge takes no more money, and nobody can close it by hand.
     let out = join(&alice_w, "1");

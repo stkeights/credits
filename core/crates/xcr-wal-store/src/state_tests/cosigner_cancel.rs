@@ -35,14 +35,14 @@
 //! `cancel_copilots` through the ledger store.
 
 use crate::cosigner_cancel::*;
-use xcr_contracts::cancel_copilot::{CopilotChange, CopilotRecord};
+use xcr_contracts::cosigner_cancel::{CopilotChange, CopilotRecord};
 use xcr_crypto::PublicKey;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_state::WalRecord;
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{AccountState, EpochId};
+use xcr_primitives::{AccountState, EpochId};
 
 fn key(seed: u8) -> PublicKey {
     Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [seed; 32]).public_key()

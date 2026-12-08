@@ -40,7 +40,7 @@
 //! node sees is as good as any other.
 
 use xcr_consensus::{BitcoinGenesisChainProof, GenesisCrossing, VerifiableGenesisBeacon};
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 /// The proof a node unlocked `Epoch 0` with, kept to hand to peers still in standby.
 #[derive(Clone, Debug, PartialEq, Eq)]

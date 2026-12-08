@@ -49,8 +49,8 @@ use xcr_cli::payments::{KeyStatus, PaymentsAction, PaymentsCtx, PaymentsView, ru
 use xcr_cli::{cli_get_balance, cli_init_wallet, cli_session_spend, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::checkout::FeeCoverRequest;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_PAYMENTS_DAEMON_DATADIR";
 
@@ -147,7 +147,7 @@ fn now() -> u64 {
 }
 
 fn hex(a: &Address) -> String {
-    xcr_types::Hash32(a.0).to_hex()
+    xcr_primitives::Hash32(a.0).to_hex()
 }
 
 #[test]

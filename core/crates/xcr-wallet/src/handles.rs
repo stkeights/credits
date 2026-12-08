@@ -41,11 +41,11 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::StealthMetaAddress;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     format_xcr_handle, normalize_xcr_handle, sign_handle_register, sign_handle_release,
     sign_handle_transfer,
 };
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::cli_resolve_account_address;

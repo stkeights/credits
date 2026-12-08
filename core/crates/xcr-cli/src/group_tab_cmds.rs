@@ -46,8 +46,8 @@ use xcr_cli::group_tabs::{
     read_code_argument, settle_tab, settlement_fee, view_tab,
 };
 use xcr_cli::load_wallet_seed;
+use xcr_primitives::Amount;
 use xcr_sdk::group_tabs::{Group, Recorded, SettlementMethod, SignedExpense};
-use xcr_types::Amount;
 
 use super::{CliOpts, fail};
 

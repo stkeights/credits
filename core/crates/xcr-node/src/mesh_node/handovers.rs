@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Handovers between checkpoint seals: signing this node's own, gathering the committee's into
-//! a certificate, and passing both on (`xcr_net_operator::seal_chain`, `docs/CONSENSUS_PONC.md`
+//! a certificate, and passing both on (`xcr_epoch_kernel::seal_chain`, `docs/CONSENSUS_PONC.md`
 //! §4.2.3).
 //!
 //! When a node applies a checkpoint seal, every member of the committee that the previous
@@ -44,7 +44,7 @@
 
 use super::*;
 use xcr_consensus::{HandoverCertificate, HandoverVote, seal_handover_message};
-use xcr_net_operator::seal_chain::{checkpoint_interval, is_checkpoint};
+use xcr_epoch_kernel::seal_chain::{checkpoint_interval, is_checkpoint};
 
 /// Checkpoints whose handovers a node gathers at once.
 const HANDOVERS_GATHERED: usize = 4;

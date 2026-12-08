@@ -58,11 +58,11 @@ mod release_probe;
 
 pub use release_probe::release_probe;
 #[cfg(test)]
-use xcr_net_protocol::wire_test_kit;
+use xcr_wire_protocol::wire_test_kit;
 
-pub use xcr_net_protocol::{
-    ChannelTag, RelayReceipt, WIRE_MAGIC, WIRE_VERSION, WireFrame, p2p, rpc_family_guardian,
-    rpc_key_rotation, rpc_legacy, rpc_node_update, rpc_vault,
+pub use xcr_wire_protocol::{
+    ChannelTag, RelayReceipt, WIRE_MAGIC, WIRE_VERSION, WireFrame, p2p, rpc_family, rpc_guardian,
+    rpc_inheritance, rpc_key_rotation, rpc_node_update, rpc_vault,
 };
 
 pub use delay_tolerant_bridge::LocalityBridgeCommit;
@@ -160,11 +160,13 @@ pub mod serverless_bootstrap {
     pub use super::discovery::*;
 }
 #[allow(deprecated)]
-pub use rpc_family_guardian::FamilyPocketWire;
+pub use rpc_family::FamilyPocketWire;
 #[allow(deprecated)]
-pub use rpc_family_guardian::MAX_FAMILY_POCKET_SPENDS;
+pub use rpc_family::MAX_FAMILY_POCKET_SPENDS;
 #[allow(deprecated)]
-pub use rpc_legacy::HeartbeatPingWire;
+pub use rpc_inheritance::HeartbeatPingWire;
 #[allow(deprecated)]
 pub use transport::{QuicPacket, UdpQuicEndpoint};
+#[allow(deprecated)]
+pub use xcr_wire_protocol::{rpc_family_guardian, rpc_legacy};
 // xcr-rename: keep-end

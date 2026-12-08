@@ -54,8 +54,8 @@ use std::time::{Duration, Instant};
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_p2p::NodeRpcResponse;
-use xcr_stark::pool_tx::SHIELDED_ADDRESS_PREFIX;
-use xcr_types::{Amount, EpochId, Hash32};
+use xcr_primitives::{Amount, EpochId, Hash32};
+use xcr_stark_circuits::pool_tx::SHIELDED_ADDRESS_PREFIX;
 
 use crate::pq_wallet::{
     build_spend_tx, cli_pool_scan, cli_pool_shield, consolidate_until_covered, submit,

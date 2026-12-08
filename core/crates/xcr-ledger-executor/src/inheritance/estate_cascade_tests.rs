@@ -40,13 +40,13 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::held_payments::sign_held_payment_claim;
-use xcr_contracts::keys::account_keypair;
-use xcr_contracts::legacy::{
+use xcr_contracts::inheritance::{
     build_direct_legacy_allocation, build_stealth_legacy_allocation,
     scan_finalized_legacy_allocation,
 };
+use xcr_contracts::keys::account_keypair;
 use xcr_crypto::{Keypair, SignatureScheme, StealthKeypair};
-use xcr_types::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
+use xcr_primitives::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 
 const WINDOW: u64 = 10;
 

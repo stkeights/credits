@@ -44,11 +44,11 @@ use std::{fs, io};
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{PublicKey, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2};
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{
     ColdClaim, ColdClaimReplyCollector, ColdClaimReplyProgress, ColdClaimRequest, MAX_COLD_CLAIMS,
     VerifiedColdClaim, hex_decode_array, hex_encode_into, view_key_from_uri, view_key_to_uri,
 };
-use xcr_types::{Address, Amount};
 
 use super::{account_key_hex, parse_watch_pubkey_hex};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;

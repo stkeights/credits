@@ -54,11 +54,11 @@ use xcr_cli::community::{HeldPaymentView, HeldStatus, held_payment_status, recei
 use xcr_cli::{cli_init_wallet, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     CASH_LINK_DEFAULT_KDF_ROUNDS, CashLinkError, cash_link_address, held_payment_claim_digest,
     sign_cash_link_claim, sign_self_contained,
 };
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_CASH_LINKS_DAEMON_DATADIR";
 
@@ -412,7 +412,7 @@ fn cash_links_on_a_real_daemon() {
 
     // --- A link whose payment this network never saw. ---
     let mut unknown = lost_link.clone();
-    unknown.claim_id = xcr_types::Hash32::from_bytes([0xee; 32]);
+    unknown.claim_id = xcr_primitives::Hash32::from_bytes([0xee; 32]);
     assert_eq!(
         cash_link_state(&unknown, None, node).unwrap(),
         CashLinkState::NotFound

@@ -49,7 +49,7 @@
 //! - **An Epoch 0 is provisional until a certificate follows it.** A node that sealed or
 //!   followed an Epoch 0 that the rest of the network did not leaves it for the other chain
 //!   once members of its own committee holding more than a third of its weight have signed
-//!   that chain's seals (`xcr_net_operator::seal_chain::backs_rival_genesis`), and syncs to it through
+//!   that chain's seals (`xcr_epoch_kernel::seal_chain::backs_rival_genesis`), and syncs to it through
 //!   certified seals as any node that falls behind does.
 
 use super::*;

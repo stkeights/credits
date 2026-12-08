@@ -34,8 +34,8 @@
 
 //! Guardian keys through the ledger store.
 
+use xcr_primitives::{Address, Hash32};
 use xcr_state::WalRecord;
-use xcr_types::{Address, Hash32};
 
 use crate::*;
 

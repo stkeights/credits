@@ -40,16 +40,16 @@
 use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule, SHIELDED_DEPOSITS_CLOSED};
 use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_stark::pool::{NoteTree, SpendingKey, create_note};
-use xcr_stark::pool_air::SpendInput;
-use xcr_stark::pool_tx::{Deposit, PoolTx, Withdrawal, build_pool_tx, note_from_bytes};
-use xcr_types::{AccountState, Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, ChainDomain, Hash32};
+use xcr_stark_circuits::pool::{NoteTree, SpendingKey, create_note};
+use xcr_stark_circuits::pool_air::SpendInput;
+use xcr_stark_circuits::pool_tx::{Deposit, PoolTx, Withdrawal, build_pool_tx, note_from_bytes};
 use xcr_wal_store::{PersistentLedger, WalRecord};
 
 use crate::pq_pool::execute_pq_pool_rpc;
 
 const FEE: u64 = 10;
-const START_BITS: u64 = 100 * xcr_types::BITS_PER_CREDIT;
+const START_BITS: u64 = 100 * xcr_primitives::BITS_PER_CREDIT;
 
 /// One node: its ledger and the fees its seal has yet to settle.
 struct Node {
@@ -277,7 +277,7 @@ fn a_withdrawal_the_pool_cannot_cover_is_refused_by_every_node() {
             !n.ledger
                 .spent_nullifiers
                 .contains(&xcr_wal_store::pq_nullifier_key(
-                    &xcr_stark::pool::digest_bytes(&tx.nullifiers[0])
+                    &xcr_stark_circuits::pool::digest_bytes(&tx.nullifiers[0])
                 ))
         );
     }
@@ -431,7 +431,7 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
 #[test]
 fn a_deposit_before_the_pool_opens_is_refused_but_spends_and_withdrawals_are_not() {
     let mainnet =
-        *RuleSchedule::for_network(NetworkProfile::Mainnet).rules_at(xcr_types::EpochId(0));
+        *RuleSchedule::for_network(NetworkProfile::Mainnet).rules_at(xcr_primitives::EpochId(0));
     assert!(!mainnet.shielded_pool_deposits);
     let open = crate::test_genesis_rules();
     assert!(open.shielded_pool_deposits);

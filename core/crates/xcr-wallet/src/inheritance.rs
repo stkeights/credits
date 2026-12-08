@@ -51,15 +51,15 @@ use xcr_p2p::{
     FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
     LegacyStatusQueryWire, NodeRpcRequest, NodeRpcResponse, ProofOfLifeWire,
 };
+use xcr_primitives::{
+    Address, Amount, EpochId, LEGACY_BPS_TOTAL, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
+    MIN_BASE_FEE_BITS,
+};
 use xcr_sdk::{
     EncryptedActivityLog, MAX_LEGACY_NOTE_TEXT_BYTES, build_direct_legacy_allocation,
     build_stealth_legacy_allocation, heartbeat_ping_digest, heir_escrow_claim_id,
     legacy_cancel_claim_digest, legacy_set_policy_digest, legacy_status_query_digest,
     scan_finalized_legacy_allocation, sign_held_payment_claim, sign_legacy_owner,
-};
-use xcr_types::{
-    Address, Amount, EpochId, LEGACY_BPS_TOTAL, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
-    MIN_BASE_FEE_BITS,
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);

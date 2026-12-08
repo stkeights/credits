@@ -54,7 +54,7 @@ use xcr_cli::{
 };
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 
 const ENV_DIR: &str = "XCR_TEST_ORDER_MESH_DATADIR";
 const ENV_SEED: &str = "XCR_TEST_ORDER_MESH_SEED";

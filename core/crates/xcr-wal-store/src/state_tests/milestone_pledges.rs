@@ -36,13 +36,13 @@
 
 use xcr_contracts::milestone_pledges::Tranche;
 use xcr_contracts::wire::Codec;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_state::WalRecord;
 use xcr_state::milestone_pledges::*;
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{AccountState, EpochId};
+use xcr_primitives::{AccountState, EpochId};
 
 const DEADLINE: u64 = 1_900_000_000;
 

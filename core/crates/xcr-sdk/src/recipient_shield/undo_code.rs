@@ -35,7 +35,7 @@
 //! The short code a co-pilot reads out to undo a send.
 
 use super::*;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 /// The owner's signed cancel of one cancellable send, made in advance (`xcrundo1_…`).
 ///

@@ -40,12 +40,12 @@ use super::*;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use xcr_primitives::{Address, EpochId};
 use xcr_sdk::milestone_pledges::{
     MAX_PLEDGE_BACKERS, Tranche, pro_rata_refund, sign_group_pledge_veto,
     sign_milestone_pledge_create, tranche_amounts,
 };
 use xcr_sdk::{sign_group_pledge_create, sign_group_pledge_join};
-use xcr_types::{Address, EpochId};
 use xcr_wal_store::{
     ArchivedBatch, MILESTONE_COMPLETED, MILESTONE_FUNDED, MILESTONE_OPEN, MILESTONE_REFUNDED,
     MILESTONE_VETOED, StoredMilestonePledge,

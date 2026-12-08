@@ -48,10 +48,10 @@ use xcr_cli::recipient_shield::{
     request_undo, set_co_pilot, set_shield, shield_route_with_window, sync, trust_recipient,
     undo_code_for, undo_with_code, untrust_recipient, watched_sends,
 };
+use xcr_primitives::Amount;
 use xcr_sdk::co_pilot::{
     ChangeOutcome, DEFAULT_SHIELD_WINDOW_SECS, ShieldPolicy, network_window_limits,
 };
-use xcr_types::Amount;
 
 use super::{CliOpts, fail};
 

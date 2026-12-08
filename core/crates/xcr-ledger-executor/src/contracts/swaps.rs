@@ -50,7 +50,7 @@
 //!    [`MAX_OPEN_SWAP_OFFERS`], the soonest-expiring cached entry is rotated out locally.
 
 use super::*;
-use xcr_types::{ChainDomain, MIN_BASE_FEE_BITS};
+use xcr_primitives::{ChainDomain, MIN_BASE_FEE_BITS};
 use xcr_wal_store::WalRecord;
 
 /// Maximum simultaneous live (unexpired) swap offers retained in a node's local offer cache.
@@ -63,7 +63,7 @@ pub const MAX_SWAP_OFFER_TTL_SECS: u64 = 7 * 86_400;
 /// Total XCR currently locked by `maker` in open, unexpired `StoredHtlc`s matching `hashlock`.
 fn active_htlc_locked_amount(
     ledger: &PersistentLedger,
-    maker: &xcr_types::Address,
+    maker: &xcr_primitives::Address,
     hashlock: &Hash32,
     now_unix: u64,
 ) -> Amount {
@@ -100,7 +100,7 @@ pub(super) fn handle_post_swap_offer(
         ));
     };
 
-    let req_ctx = xcr_request_handlers::Ctx::new(rules, now_unix);
+    let req_ctx = xcr_state_transition::Ctx::new(rules, now_unix);
     if req_ctx.hybrid_accounts_only && !offer.maker_pubkey.scheme.is_quantum_safe_account() {
         return Ok((
             reject(
@@ -113,13 +113,13 @@ pub(super) fn handle_post_swap_offer(
     }
 
     if chain.chain_id == xcr_consensus::NetworkProfile::Mainnet.chain_id()
-        && !xcr_contracts::htlc_offers::swap_offer_open_on_mainnet(&offer.counter_asset)
+        && !xcr_contracts::atomic_swap_offers::swap_offer_open_on_mainnet(&offer.counter_asset)
     {
         return Ok((
             reject(
                 ledger,
                 offer.offer_id,
-                xcr_contracts::htlc_offers::EVM_SWAPS_CLOSED_ON_MAINNET,
+                xcr_contracts::atomic_swap_offers::EVM_SWAPS_CLOSED_ON_MAINNET,
             ),
             false,
         ));

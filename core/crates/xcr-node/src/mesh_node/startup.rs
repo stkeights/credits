@@ -74,7 +74,7 @@ pub fn run_mesh_peer_with_reward_pubkey(
     let ledger = PersistentLedger::open(&wal_path)?;
     // The money rules (`docs/UPGRADES.md` §12): a ledger holding more than the emission
     // schedule allows is never run on.
-    xcr_net_operator::money::check_issued_within_schedule(
+    xcr_epoch_kernel::money::check_issued_within_schedule(
         cfg.network,
         u128::from(ledger.circulating_supply.bits()) + u128::from(ledger.total_burned.bits()),
         ledger.latest_epoch,
@@ -363,7 +363,7 @@ pub fn run_mesh_peer_with_reward_pubkey(
     }
     let saved_epoch_state: Option<EpochStateSnapshot> = None;
     let epoch_state_writer = EpochStateWriter::spawn(cfg.data_dir.clone())?;
-    let fee_rooms = xcr_types::LaneFeeMarket::new_for_rules(
+    let fee_rooms = xcr_primitives::LaneFeeMarket::new_for_rules(
         rules.rules_at(active_epoch).min_base_fee_bits,
         rules.rules_at(active_epoch).elastic_fee_rooms,
     );
@@ -489,7 +489,7 @@ pub fn run_mesh_peer_with_reward_pubkey(
             let init_mtp_unix = seal_chain.last().map_or(last_seal_time_unix, |l| {
                 l.header.time_unix.max(last_seal_time_unix)
             });
-            let mut clk = xcr_consensus::consensus_clock::ConsensusClock::new(init_mtp_unix);
+            let mut clk = xcr_consensus::bft_median_clock::ConsensusClock::new(init_mtp_unix);
             if active_epoch.0 > 0 {
                 clk.last_epoch = EpochId(active_epoch.0 - 1);
             }

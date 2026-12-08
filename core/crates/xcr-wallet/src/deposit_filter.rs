@@ -46,11 +46,11 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_sdk::sign_deposit_filter;
-use xcr_types::{
+use xcr_primitives::{
     Address, Amount, DEPOSIT_FILTER_BELOW_MINIMUM, DEPOSIT_FILTER_NOT_APPROVED,
     DEPOSIT_FILTER_REFUSAL,
 };
+use xcr_sdk::sign_deposit_filter;
 
 use crate::wallet_file::{WalletFile, load_wallet_seed};
 use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_account_address};

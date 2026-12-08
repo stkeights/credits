@@ -46,12 +46,12 @@
 //! an `xcrunsigned1_` request for the same transfer, so nodes, replies and multisig shares are
 //! exactly as before.
 
+use xcr_bulletproofs::PedersenCommitment;
 use xcr_crypto::{
     MAX_STEALTH_MEMO_BYTES, STEALTH_META_ADDRESS_BYTES, Scalar, StealthMetaAddress, StealthOutput,
     derive_stealth_output_with_memo_key, domain_hash,
 };
-use xcr_types::{Address, Amount, ChainDomain};
-use xcr_zk::PedersenCommitment;
+use xcr_primitives::{Address, Amount, ChainDomain};
 
 use super::{ColdSignError, SignedColdTransfer, UnsignedColdTransfer};
 use crate::multipart_qr::{QR_PART_CHARS, b64url_decode, b64url_encode, split_into_parts};

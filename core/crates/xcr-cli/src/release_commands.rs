@@ -41,7 +41,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 use xcr_wallet::{load_master_seed, save_wallet_seed};
 
 use crate::release_cli::{self, invalid_input};

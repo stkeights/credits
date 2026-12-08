@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 use super::*;
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 const HOUR: u64 = 3_600;
 const NOW: u64 = 1_800_000_000;

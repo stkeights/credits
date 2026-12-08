@@ -37,10 +37,10 @@
 
 use super::*;
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::legacy::build_direct_legacy_allocation;
+use xcr_contracts::inheritance::build_direct_legacy_allocation;
 use xcr_crypto::{Keypair, SignatureScheme};
+use xcr_primitives::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 use xcr_sdk::guardian_keys::StatelessGuardianKey;
-use xcr_types::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 use xcr_wal_store::StoredGuardianKey;
 
 const GUARDIAN_SEED: [u8; 32] = [0x5A; 32];
@@ -155,7 +155,7 @@ fn vault_with_two_withdrawals(f: &mut Fixture, rules: &ProtocolRules) {
         fee,
         &salt,
     );
-    let sig = xcr_contracts::legacy::sign_legacy_owner(&mut f.owner, &tx_id);
+    let sig = xcr_contracts::inheritance::sign_legacy_owner(&mut f.owner, &tx_id);
     let req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
         tx_id,
         owner,
@@ -172,7 +172,7 @@ fn vault_with_two_withdrawals(f: &mut Fixture, rules: &ProtocolRules) {
         let amount = Amount::from_credits(100).unwrap();
         let tx_id =
             vault_queue_withdrawal_digest(&crate::test_chain(), &owner, &owner, amount, fee, &salt);
-        let sig = xcr_contracts::legacy::sign_legacy_owner(&mut f.owner, &tx_id);
+        let sig = xcr_contracts::inheritance::sign_legacy_owner(&mut f.owner, &tx_id);
         let req = NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
             tx_id,
             owner,

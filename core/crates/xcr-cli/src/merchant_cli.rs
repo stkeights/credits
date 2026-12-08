@@ -62,9 +62,9 @@ use xcr_cli::merchant::{
 use xcr_cli::{WalletFile, load_wallet_seed};
 
 use crate::passphrase_input::PassphraseInput;
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_sdk::payment_receipts::{TravelRuleData, TravelRuleParty};
-use xcr_types::Amount;
 
 const COMMANDS: [&str; 6] = [
     "reserves-build",

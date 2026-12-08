@@ -37,12 +37,12 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 /// Maximum peers retained per Kademlia prefix bucket (`k = 16`).
 pub const K_BUCKET_SIZE: usize = 16;
 
-pub use xcr_net_protocol::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
+pub use xcr_wire_protocol::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
 
 /// Computes the 256-bit Kademlia XOR distance `a ^ b`.
 pub fn xor_distance(a: &Address, b: &Address) -> [u8; 32] {

@@ -36,7 +36,7 @@
 //!
 //! Unifies `Spending Account` instant payments, X25519 Stealth Addresses, opt-in encrypted
 //! ISO-20022 invoices, and wrench-attack-resistant `Savings Vault` controls. The zero-knowledge
-//! Proof of Innocence for shielded-pool payments is `xcr_stark::pool_innocence`, which the
+//! Proof of Innocence for shielded-pool payments is `xcr_stark_circuits::association_set_proof`, which the
 //! wallet library (`xcr-wallet`, `pq_wallet`) attaches and verifies.
 //!
 //! **Licence:** `Apache-2.0`. Brand and ticker marks remain governed by `TRADEMARK.md`.
@@ -88,14 +88,11 @@ pub mod wots_leaf_store;
 
 pub use xcr_codec::hex;
 pub use xcr_contracts::{
-    account_registration, bundles, burn_receipts, cancel_copilot as cosigner_cancel,
-    cancellable_sends, checks as cheques, credscript, deposit_filter, drops, free_transfers,
-    group_pledges, held_payments, htlc_offers as atomic_swap_offers, htlc_offers as htlc, lanes,
-    legacy as inheritance, limited_keys as fee_sponsorship, limited_keys as session_keys,
-    liquidity_pools as amm_pools, liquidity_pools as smart_order_router,
-    metered_checks as metered_cheques, milestone_pledges, offline_allowance, order_book,
-    order_book as token_payments, paychan, polls, price_feeds as fiat_indexed_pay,
-    price_feeds as oracle_feeds, tokens, vault,
+    account_registration, amm_pools, atomic_swap_offers, bundles, burn_receipts, cancellable_sends,
+    cheques, cosigner_cancel, credscript, deposit_filter, drops, fee_sponsorship, fiat_indexed_pay,
+    free_transfers, group_pledges, held_payments, htlc, inheritance, lanes, metered_cheques,
+    milestone_pledges, offline_allowance, oracle_feeds, order_book, paychan, polls, session_keys,
+    smart_order_router, token_payments, tokens, vault,
 };
 pub use xcr_release::{desktop_update, node_update};
 pub use xcr_secrets::admin_cookie;
@@ -123,9 +120,12 @@ pub use admin_cookie::{
     register_local_admin_token, resolve_admin_token_for_node, set_explicit_admin_cookie_path,
 };
 pub use amm_pools::{
-    BestPriceQuote, BookLevel, SwapVenue, best_price_swap_digest, isqrt_u128,
-    pool_liquidity_digest, pool_matching_units, pool_swap_out, quote_best_price_swap,
-    reference_mid_price, sign_best_price_swap, sign_pool_liquidity, verify_pool_sig,
+    isqrt_u128, pool_liquidity_digest, pool_matching_units, pool_swap_out, sign_pool_liquidity,
+    verify_pool_sig,
+};
+pub use atomic_swap_offers::{
+    AtomicSwapOffer, EVM_SWAP_CONTRACT_AUDITED, EVM_SWAPS_CLOSED_ON_MAINNET,
+    counter_asset_is_script_htlc, swap_offer_open_on_mainnet,
 };
 pub use bolt11_swap::{Bolt11Invoice, bech32_decode, bech32_encode, build_bitcoin_p2wsh_htlc};
 pub use bundle_plans::{
@@ -195,6 +195,8 @@ pub use estate_seal::{
     MAX_ESTATE_KEY_BYTES, MAX_ESTATE_LETTER_BYTES, combine_estate_cards, read_estate_cards,
     split_estate_kit,
 };
+pub use fee_sponsorship::{covered_fee_digest, sign_covered_fee};
+pub use fiat_indexed_pay::{local_currency_pay_digest, sign_local_currency_payment};
 pub use free_transfers::{
     FREE_TRANSFER_MIN_BALANCE_BITS, FREE_TRANSFERS_PER_DAY, free_transfer_digest,
     sign_free_transfer, verify_free_transfer_sig,
@@ -233,9 +235,7 @@ pub use history::{
     current_utc_year, format_utc_minute, kind_for_private_payment, tax_csv, utc_date_string,
 };
 pub use htlc::{
-    AtomicSwapOffer, EVM_SWAP_CONTRACT_AUDITED, EVM_SWAPS_CLOSED_ON_MAINNET,
-    counter_asset_is_script_htlc, generate_htlc_secret, htlc_lock_signing_digest, sign_htlc_lock,
-    swap_offer_open_on_mainnet, verify_htlc_preimage,
+    generate_htlc_secret, htlc_lock_signing_digest, sign_htlc_lock, verify_htlc_preimage,
 };
 pub use inheritance::{
     DEFAULT_LEGACY_GRACE_EPOCHS, DEFAULT_LEGACY_INACTIVITY_EPOCHS, MAX_LEGACY_NOTE_TEXT_BYTES,
@@ -290,13 +290,10 @@ pub use node_update::{
     verify_binary_chunk, verify_release_authority_at_epoch,
 };
 pub use oracle_feeds::{
-    compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, local_currency_pay_digest,
-    price_report_digest, sign_local_currency_payment, sign_price_report, verify_price_sig,
+    compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, price_report_digest,
+    sign_price_report, verify_price_sig,
 };
-pub use order_book::{
-    LimitOrder, converting_payment_digest, order_cancel_digest, sign_converting_payment,
-    sign_order_cancel, sign_token_fee_transfer, token_fee_transfer_digest,
-};
+pub use order_book::{LimitOrder, order_cancel_digest, sign_order_cancel};
 pub use ownership::{
     OWNERSHIP_PROOF_PREFIX, OwnershipError, VerifiedOwnership, prove_account_ownership,
     prove_ownership, read_ownership_proof, verify_ownership,
@@ -356,8 +353,7 @@ pub use seed_version::{
     MOVE_TO_NEW_WALLET_MEMO, SEED_MARK, is_current_seed, keystore_leaks_seed, new_master_seed,
 };
 pub use session_keys::{
-    LimitedKeyGrant, covered_fee_digest, limited_key_revoke_digest, limited_key_spend_digest,
-    sign_covered_fee, sign_limited_key_revoke,
+    LimitedKeyGrant, limited_key_revoke_digest, limited_key_spend_digest, sign_limited_key_revoke,
 };
 pub use shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
 pub use silent_sos::{
@@ -366,11 +362,19 @@ pub use silent_sos::{
     SosGuardian, SosKit, SosMessage, SosReason, SosVerdict, Ward as SosWard, looks_like_sos_memo,
     sos_courier_seed, sos_cover_bytes, sos_vault_tag,
 };
+pub use smart_order_router::{
+    BestPriceQuote, BookLevel, SwapVenue, best_price_swap_digest, quote_best_price_swap,
+    reference_mid_price, sign_best_price_swap,
+};
 pub use subscription_schedules::{
     MAX_SCHEDULE_PAYMENTS, SubscriptionSchedule, SubscriptionTerms, format_pay_button_json,
     presign_subscription_schedule, verify_subscription_schedule,
 };
 pub use subscriptions::{SubscriptionBook, SubscriptionMandate};
+pub use token_payments::{
+    converting_payment_digest, sign_converting_payment, sign_token_fee_transfer,
+    token_fee_transfer_digest,
+};
 pub use tokens::{TokenIssue, sign_token_send, token_send_digest};
 pub use vault::{
     DEFAULT_SAFETY_VAULT_TIMELOCK_MS, sign_guardian_cancel, sign_vault_owner, vault_deposit_digest,
@@ -410,21 +414,21 @@ pub use xcr_secrets::{
 
 use std::sync::OnceLock;
 
+use xcr_bulletproofs::{BlindedCommitment, EncryptedIso20022Receipt, Iso20022Memo};
 use xcr_crypto::{
     Keypair, PublicKey, Signature, SignatureScheme, StealthKeypair, StealthMetaAddress,
     StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
 };
-use xcr_types::{
+use xcr_primitives::{
     AccountError, AccountState, Address, Amount, ChainDomain, CredchipStatus, Hash32, Transaction,
     TransactionKind, VaultState,
 };
-use xcr_zk::{BlindedCommitment, EncryptedIso20022Receipt, Iso20022Memo};
 
 /// Bundle returned when building a private or regulated-commerce 1-RTT payment.
 ///
 /// A public fast-path payment carries no Proof of Innocence: its funds come from a public
 /// Account, not from shielded notes, so there is no note whose clean origin a proof could be bound
-/// to. Proofs of Innocence are for shielded-pool payments (`xcr_stark::pool_innocence`).
+/// to. Proofs of Innocence are for shielded-pool payments (`xcr_stark_circuits::association_set_proof`).
 #[derive(Clone, Debug)]
 pub struct PreparedPayment {
     pub transaction: Transaction,
@@ -797,7 +801,7 @@ pub mod liquidity_pools {
     note = "merged into `handles` (docs/NAMING_MIGRATION.md)"
 )]
 pub mod onchain_names {
-    pub use xcr_contracts::onchain_names::*;
+    pub use xcr_contracts::handles::*;
 }
 #[allow(dead_code, deprecated, unused_imports, clippy::too_many_arguments)]
 #[deprecated(

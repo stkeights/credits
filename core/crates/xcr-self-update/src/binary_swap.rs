@@ -95,7 +95,7 @@ pub fn mark_boot_healthy(data_dir: &Path) {
         let _ = fs::remove_file(&guard_path);
         eprintln!(
             "[self-update] Build {} verified healthy in live mesh; boot watchdog disarmed.",
-            xcr_types::BUILD_NUMBER
+            xcr_primitives::BUILD_NUMBER
         );
     }
 }
@@ -263,7 +263,7 @@ pub fn stage_atomic_binary_swap(
     manifest: &NodeReleaseManifest,
 ) -> io::Result<PathBuf> {
     // 0. The staged file again, in full, against the signed manifest, before anything changes.
-    let bytes = verified_staged_binary(staged_bin, manifest, xcr_types::BUILD_NUMBER)?;
+    let bytes = verified_staged_binary(staged_bin, manifest, xcr_primitives::BUILD_NUMBER)?;
 
     // 1. Practice-network run auto-migration (NEVER on Mainnet!):
     if network == NetworkProfile::TestnetBeta && manifest.practice_network_run > network.run() {

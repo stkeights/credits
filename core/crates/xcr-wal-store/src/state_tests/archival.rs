@@ -35,8 +35,8 @@
 //! `archival` through the ledger store.
 
 use xcr_crypto::SignatureScheme;
+use xcr_primitives::{AccountState, Amount, EpochId, Hash32};
 use xcr_state::WalRecord;
-use xcr_types::{AccountState, Amount, EpochId, Hash32};
 
 use crate::*;
 use std::env;

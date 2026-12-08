@@ -50,8 +50,8 @@ use xcr_p2p::{
     ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage,
     SealReserves, SyncItem, hello_chain_id_hash, rpc_call,
 };
+use xcr_primitives::{AccountState, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_testnet::{Account, Config, NETWORK, Testnet, wait_for};
-use xcr_types::{AccountState, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 
 const WAIT: Duration = Duration::from_secs(90);
 /// How long to listen for an answer that must not come.

@@ -238,7 +238,7 @@ impl NodeState {
         } else {
             0
         };
-        let sealed_epoch_q8 = xcr_net_operator::derive_epoch_difficulty_bounded_q8(
+        let sealed_epoch_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
             self.rules.rules_at(epoch),
             self.last_epoch_difficulty_q8,
             &self.last_seal_shares,
@@ -276,7 +276,7 @@ impl NodeState {
             &mut self.has_mined_current_epoch,
         )?;
         self.last_epoch_difficulty_q8 = Some(sealed_epoch_q8);
-        let next_bounded_q8 = xcr_net_operator::derive_epoch_difficulty_bounded_q8(
+        let next_bounded_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
             self.rules.rules_at(self.active_epoch),
             self.last_epoch_difficulty_q8,
             &self.last_seal_shares,
@@ -293,7 +293,7 @@ impl NodeState {
         debug_assert!(
             self.committee
                 .as_ref()
-                .is_some_and(|c| xcr_net_operator::seal::committee_root(c) == elects),
+                .is_some_and(|c| xcr_epoch_kernel::seal::committee_root(c) == elects),
             "a seal elected another committee than its id commits to"
         );
         let _ = elects;
@@ -314,12 +314,12 @@ impl NodeState {
         self.seal.round = None;
         self.seal.last_seal_time_unix = time_unix;
         if self.consensus_clock.current_mtp_unix == 0 {
-            self.consensus_clock = xcr_consensus::consensus_clock::ConsensusClock {
+            self.consensus_clock = xcr_consensus::bft_median_clock::ConsensusClock {
                 current_mtp_unix: time_unix,
                 last_epoch: epoch,
             };
         } else if self.cfg.epoch_interval >= Duration::from_secs(1) {
-            let sample = xcr_consensus::consensus_clock::ValidatorTimeSample {
+            let sample = xcr_consensus::bft_median_clock::ValidatorTimeSample {
                 validator: self.local_address,
                 weight: 1,
                 reported_unix: time_unix,

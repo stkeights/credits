@@ -56,6 +56,7 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 #[cfg(test)]
 use xcr_sdk::hex_encode;
 use xcr_sdk::{
@@ -63,7 +64,6 @@ use xcr_sdk::{
     sign_group_pledge_join, sign_held_payment_create, sign_poll_create, sign_poll_delegate,
     sign_poll_vote,
 };
-use xcr_types::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_account_address};
 

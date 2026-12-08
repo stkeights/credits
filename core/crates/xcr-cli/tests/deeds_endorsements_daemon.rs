@@ -56,8 +56,8 @@ use xcr_cli::{
 };
 use xcr_node::run_node_daemon;
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Address, Amount, DEPOSIT_FILTER_BELOW_MINIMUM, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{EndorsementProof, EndorsementVerdict, Recipient};
-use xcr_types::{Address, Amount, DEPOSIT_FILTER_BELOW_MINIMUM, Hash32, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_DEEDS_DAEMON_DATADIR";
 const ALICE_WALLET: [u8; 32] = [0xA7; 32];
@@ -126,7 +126,7 @@ fn addr(seed: &[u8; 32]) -> Address {
 }
 
 fn hex(a: Address) -> String {
-    xcr_types::hex_encode(a.as_bytes())
+    xcr_primitives::hex_encode(a.as_bytes())
 }
 
 /// The receipt's message if accepted; panics otherwise.

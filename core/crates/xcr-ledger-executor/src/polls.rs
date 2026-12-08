@@ -34,16 +34,16 @@
 
 //! Advisory polls (practice network only). Deposit filters live in [`crate::deposit_filter`].
 //!
-//! The sealed rules are `xcr_request_handlers::polls`.
+//! The sealed rules are `xcr_state_transition::polls`.
 
 use std::io;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_wal_store::PersistentLedger;
 
-pub use xcr_request_handlers::polls::POLLS_NOT_ON_THIS_NETWORK;
+pub use xcr_state_transition::polls::POLLS_NOT_ON_THIS_NETWORK;
 
 /// [`execute_polls_rpc_with_rules`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
@@ -84,11 +84,11 @@ pub fn execute_polls_rpc_at(
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     if is_poll_only_request(req)
-        && let Some(outcome) = xcr_request_handlers::execute(
+        && let Some(outcome) = xcr_state_transition::execute(
             chain,
             req,
             ledger,
-            &xcr_request_handlers::Ctx::new(rules, now_unix),
+            &xcr_state_transition::Ctx::new(rules, now_unix),
         )
     {
         return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);

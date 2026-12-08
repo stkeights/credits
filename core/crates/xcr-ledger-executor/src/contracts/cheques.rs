@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Signed checks are sealed operations (`xcr_request_handlers::checks`).
+//! Signed checks are sealed operations (`xcr_state_transition::cheques`).
 //!
 //! This node does not keep a side book of checks. Cashing and cancelling one is a
 //! ledger record written by the sealed handler.

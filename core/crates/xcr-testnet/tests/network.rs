@@ -40,8 +40,8 @@
 use std::time::Duration;
 
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::Amount;
 use xcr_testnet::{Config, LinkConditions, Testnet, recipient, wait_for};
-use xcr_types::Amount;
 use xcr_wallet::pq_wallet::{
     cli_pool_audit, cli_pool_keys, cli_pool_received, wait_pool_spend_settled,
 };

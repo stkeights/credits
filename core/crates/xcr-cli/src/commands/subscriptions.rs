@@ -38,7 +38,7 @@ use xcr_cli::{
     cli_add_subscription, cli_cancel_subscription, cli_list_subscriptions,
     cli_run_due_subscriptions,
 };
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 

@@ -55,7 +55,7 @@ use xcr_crypto::{
     AuthenticatedPeer, HandshakeAuth, HandshakeAuthError, HandshakeInit, HandshakeResp,
     PeerIdentity, ResponderHandshake, SessionCipher, domain_hash,
 };
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 /// Most inbound handshakes waiting for their flight 3 at once (about 1.3 KB each).
 pub const MAX_INBOUND_HANDSHAKES: usize = 1_024;

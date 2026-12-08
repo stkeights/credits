@@ -62,8 +62,8 @@ use xcr_cli::{
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, EpochId};
 use xcr_sdk::new_master_seed;
-use xcr_types::{Amount, EpochId};
 
 const ENV_SWARM_DIR: &str = "XCR_TEST_SWARM_UPD_DIR";
 const ENV_SWARM_SEED: &str = "XCR_TEST_SWARM_UPD_SEED";
@@ -232,7 +232,7 @@ fn compile_mock_upgraded_node_binary(
     };
     let out_path = work_dir.join(bin_name);
     let runner = env::current_exe().unwrap();
-    // `xcr_net_operator::constitution::REPORT_MAGIC`, the first line of every report.
+    // `xcr_epoch_kernel::constitution::REPORT_MAGIC`, the first line of every report.
     let magic = "XCR_MONEY_CONSTITUTION_V1";
     let src = format!(
         r#"use std::env;
@@ -498,8 +498,8 @@ fn p2p_merkle_swarm_distributes_multi_chunk_release_and_executes_live_binary_swa
         authority.classical_pubkey_hex(),
         authority.authority_key_hex()
     );
-    let broken_build = xcr_types::BUILD_NUMBER + 1;
-    let good_build = xcr_types::BUILD_NUMBER + 2;
+    let broken_build = xcr_primitives::BUILD_NUMBER + 1;
+    let good_build = xcr_primitives::BUILD_NUMBER + 2;
 
     let broken_bin = compile_mock_upgraded_node_binary(&root, "broken_node", broken_build, false);
     let good_bin = compile_mock_upgraded_node_binary(&root, "good_node", good_build, true);

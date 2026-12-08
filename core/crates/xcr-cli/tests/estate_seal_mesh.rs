@@ -70,9 +70,9 @@ use xcr_cli::{
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS, split_bits_by_bps};
 use xcr_sdk::new_master_seed;
-use xcr_stark::pool::LegacySweepKey;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS, split_bits_by_bps};
+use xcr_stark_circuits::pool::LegacySweepKey;
 
 const ENV_MESH_DIR: &str = "XCR_TEST_ESTATE_SEAL_MESH_DIR";
 const ENV_MESH_SEED: &str = "XCR_TEST_ESTATE_SEAL_MESH_SEED";

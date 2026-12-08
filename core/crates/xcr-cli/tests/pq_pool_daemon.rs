@@ -51,7 +51,7 @@ use xcr_cli::pq_wallet::{
 use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_PQ_POOL_DAEMON_DATADIR";
 const FEE: u64 = 500;

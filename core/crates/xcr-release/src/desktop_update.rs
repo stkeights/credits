@@ -57,7 +57,7 @@ use xcr_crypto::{
     EdwardsPoint, Keypair, MAX_MULTISIG_SIGNATURE_BYTES, Scalar, Signature, SignatureScheme,
     ct_eq_slice, domain_hash, schnorr_sign, sha256,
 };
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use crate::release_authority::ReleaseAuthority;
 

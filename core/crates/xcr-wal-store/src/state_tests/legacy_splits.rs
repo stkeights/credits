@@ -34,13 +34,13 @@
 
 //! `legacy_splits` through the ledger store.
 
+use xcr_primitives::{Address, Hash32, LEGACY_KEM_CT_BYTES, LegacyAllocation, LegacySplitPolicy};
 use xcr_state::WalRecord;
-use xcr_types::{Address, Hash32, LEGACY_KEM_CT_BYTES, LegacyAllocation, LegacySplitPolicy};
 
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{AccountState, Amount, EpochId, LEGACY_NOTE_SEALED_BYTES};
+use xcr_primitives::{AccountState, Amount, EpochId, LEGACY_NOTE_SEALED_BYTES};
 
 fn temp_wal(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("xcr_legacy_splits_{tag}_{}", std::process::id()));
@@ -301,16 +301,16 @@ fn cascading_estate_escrow_redistributes_predeceased_heir_shares_with_exact_cons
         vec![5_000, 3_000, 2_000], // Heir A: 50%, Heir B: 30% (pre-deceased), Heir C: 20%
     )
     .unwrap();
-    let total_estate = xcr_types::Amount::from_credits(100).unwrap();
+    let total_estate = xcr_primitives::Amount::from_credits(100).unwrap();
 
     // Living heirs A (0) and C (2) prove liveness and claim their initial allocations:
     assert_eq!(
         escrow.claim_initial_share(0, total_estate),
-        Some(xcr_types::Amount::from_credits(50).unwrap())
+        Some(xcr_primitives::Amount::from_credits(50).unwrap())
     );
     assert_eq!(
         escrow.claim_initial_share(2, total_estate),
-        Some(xcr_types::Amount::from_credits(20).unwrap())
+        Some(xcr_primitives::Amount::from_credits(20).unwrap())
     );
     // Double claim rejected:
     assert_eq!(escrow.claim_initial_share(0, total_estate), None);
@@ -333,6 +333,6 @@ fn cascading_estate_escrow_redistributes_predeceased_heir_shares_with_exact_cons
     let cascaded_sum: u64 = payouts.iter().map(|(_, a)| a.bits()).sum();
     assert_eq!(
         cascaded_sum,
-        xcr_types::Amount::from_credits(30).unwrap().bits()
+        xcr_primitives::Amount::from_credits(30).unwrap().bits()
     );
 }

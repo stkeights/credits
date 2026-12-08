@@ -52,9 +52,9 @@ use std::time::Duration;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::Signature;
 use xcr_p2p::{GuardianRegistrationWire, NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::Address;
 use xcr_sdk::FileLeafStore;
 use xcr_sdk::guardian_keys::{DeviceGuardianKey, GuardianRecord, sign_guardian_registration};
-use xcr_types::Address;
 
 use crate::payments::PaymentsCtx;
 

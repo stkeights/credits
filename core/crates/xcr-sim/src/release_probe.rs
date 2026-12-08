@@ -4,7 +4,7 @@
 //! not conserved. A public demand cannot force that while the rules hold, so a `Violation`
 //! here is the probe failing that decision.
 
-use xcr_types::BITS_PER_CREDIT;
+use xcr_primitives::BITS_PER_CREDIT;
 
 use crate::{
     EPOCHS_PER_YEAR, Economy, Scenario, YearRow, run, run_with_supply_floor, to_csv, to_svg,

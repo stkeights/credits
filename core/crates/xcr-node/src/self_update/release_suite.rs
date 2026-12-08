@@ -5,7 +5,7 @@
 //! does not match them, so it cannot be signed. A case with no pin is not covered. The shadow
 //! run still happens later, on each node's own ledger.
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use xcr_self_update::constitution::node_money_report;
 
@@ -22,7 +22,7 @@ fn money_lines() -> String {
 /// `RELEASE_SUITE_OK`.
 pub fn run_release_suite() -> Result<String, String> {
     super::execute_local_self_check()?;
-    let (rpc, p2p) = xcr_net_protocol::check_pinned_messages()?;
+    let (rpc, p2p) = xcr_wire_protocol::check_pinned_messages()?;
     let (records, refused, leaves) = xcr_state::check_release_suite()?;
     let money = money_lines();
     let money_pin = include_str!("release_suite_money.txt");

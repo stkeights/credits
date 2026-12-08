@@ -37,12 +37,12 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use xcr_contracts::limited_keys::sign_limited_key_adjust;
+use xcr_contracts::session_keys::sign_limited_key_adjust;
+use xcr_primitives::{AccountState, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     family_accounts::ChildKey, family_accounts::issue_family_grant,
     family_accounts::sign_family_spend,
 };
-use xcr_types::{AccountState, MIN_BASE_FEE_BITS};
 
 fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
@@ -216,7 +216,7 @@ fn a_family_account_spends_within_its_cap_and_the_parent_changes_or_ends_it() {
     assert!(!run(&mut ledger, &tiny).0);
 
     // Ended: revoked, and it can't be changed any more.
-    let (_, owner_pk, sig) = xcr_contracts::limited_keys::sign_limited_key_revoke(
+    let (_, owner_pk, sig) = xcr_contracts::session_keys::sign_limited_key_revoke(
         &crate::test_chain(),
         &parent,
         &grant.session_id,

@@ -42,7 +42,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use xcr_crypto::{HybridKeyBundle, domain_hash};
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger::PersistentLedger;
 use crate::ledger_queries::key_bundle_matches;
@@ -137,7 +137,7 @@ impl PersistentLedger {
                     fee_worker: Amount::ZERO,
                     fee_burned: Amount::ZERO,
                     nullifier: null_iter.next(),
-                    epoch: xcr_types::EpochId(0),
+                    epoch: xcr_primitives::EpochId(0),
                 };
                 write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
                 seq += 1;
@@ -155,7 +155,7 @@ impl PersistentLedger {
                     fee_worker: Amount::ZERO,
                     fee_burned: Amount::ZERO,
                     nullifier: null_iter.next(),
-                    epoch: xcr_types::EpochId(0),
+                    epoch: xcr_primitives::EpochId(0),
                 };
                 write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
                 seq += 1;
@@ -714,7 +714,7 @@ impl PersistentLedger {
                     fee_worker: Amount::ZERO,
                     fee_burned: Amount::ZERO,
                     nullifier: null_iter.next(),
-                    epoch: xcr_types::EpochId(0),
+                    epoch: xcr_primitives::EpochId(0),
                 };
                 write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
                 seq += 1;

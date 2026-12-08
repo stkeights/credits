@@ -35,7 +35,7 @@
 //! Seals for peers that missed them, and asking for the ones this node missed.
 
 use super::*;
-use xcr_net_operator::seal_chain::{ChainTip, check_seal_link};
+use xcr_epoch_kernel::seal_chain::{ChainTip, check_seal_link};
 
 impl NodeState {
     /// A peer asks for a seal it missed: the decision and what was decided, if this node still

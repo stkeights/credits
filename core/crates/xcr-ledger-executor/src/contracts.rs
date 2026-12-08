@@ -43,18 +43,18 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 #[cfg(test)]
-use xcr_contracts::checks::DigitalCheque;
-use xcr_contracts::htlc_offers::AtomicSwapOffer;
+use xcr_contracts::cheques::DigitalCheque;
 #[cfg(test)]
 use xcr_contracts::paychan::{PayChanVoucher, SubBitPayChanVoucher};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
-use xcr_types::{AccountState, MIN_BASE_FEE_BITS};
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{AccountState, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_wal_store::PersistentLedger;
 #[cfg(test)]
 use xcr_wal_store::WalRecord;
@@ -142,11 +142,11 @@ fn execute_contract_rpc_unchecked(
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     let ctx = HandlerCtx { now_unix };
-    if let Some(outcome) = xcr_request_handlers::execute(
+    if let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
         ledger,
-        &xcr_request_handlers::Ctx::new(rules, now_unix),
+        &xcr_state_transition::Ctx::new(rules, now_unix),
     ) {
         return write_outcome(ledger, unsettled_fee_bits, outcome);
     }
@@ -186,16 +186,16 @@ mod cheques;
 mod swaps;
 
 use swaps::*;
-pub use xcr_request_handlers::limited_keys::limited_key_states;
+pub use xcr_state_transition::session_keys::limited_key_states;
 
 /// Pays out of every milestone pledge what has fallen due by `time_unix`, a seal's time, after
-/// the operations that seal lists (`xcr_request_handlers::milestone_pledges::settle` decides), and returns
+/// the operations that seal lists (`xcr_state_transition::milestone_pledges::settle` decides), and returns
 /// how many pledges changed.
 pub fn settle_milestone_pledges(
     ledger: &mut PersistentLedger,
     time_unix: u64,
 ) -> io::Result<usize> {
-    let records = xcr_request_handlers::milestone_pledges::settle(ledger, time_unix);
+    let records = xcr_state_transition::milestone_pledges::settle(ledger, time_unix);
     let changed = records.len();
     for record in records {
         ledger.append_nosync(record)?;
@@ -212,11 +212,11 @@ pub fn settle_milestone_pledges(
 pub(crate) fn write_outcome(
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i64,
-    outcome: xcr_request_handlers::Outcome,
+    outcome: xcr_state_transition::Outcome,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     match outcome {
-        xcr_request_handlers::Outcome::Answer(response) => Ok((response, false)),
-        xcr_request_handlers::Outcome::Write(change) => {
+        xcr_state_transition::Outcome::Answer(response) => Ok((response, false)),
+        xcr_state_transition::Outcome::Write(change) => {
             for split in &change.fees {
                 crate::add_unsettled_fee(unsettled_fee_bits, split);
             }

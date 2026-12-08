@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use xcr_cli::cli_set_deposit_filter;
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 
@@ -106,7 +106,10 @@ pub(crate) fn cmd_deposit_filter_show(opts: &CliOpts) {
                 println!("Minimum        : {}", f.min_deposit.format_display());
             }
             for a in &f.allowlist {
-                println!("Approved       : {}", xcr_types::hex_encode(a.as_bytes()));
+                println!(
+                    "Approved       : {}",
+                    xcr_primitives::hex_encode(a.as_bytes())
+                );
             }
         }
         Err(e) => fail(&format!("deposit-filter-show failed: {e}")),

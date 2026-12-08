@@ -32,10 +32,10 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The client <-> daemon RPC: the message formats from `xcr_net_protocol::rpc`, and the client that
+//! The client <-> daemon RPC: the message formats from `xcr_wire_protocol::rpc`, and the client that
 //! sends them over `DatagramEndpoint` (`XQ02` + `XCR1` framing).
 
 mod client;
 
 pub use client::*;
-pub use xcr_net_protocol::rpc::*;
+pub use xcr_wire_protocol::rpc::*;

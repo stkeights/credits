@@ -55,7 +55,7 @@ use xcr_crypto::{
     StealthMetaAddress, format_payable_address, is_node_address_text, parse_payable_address,
     parse_stealth_short_code,
 };
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::handles::normalize_xcr_handle;
 use crate::payment_uri::PaymentRequestUri;
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn a_node_address_is_refused_as_a_payment() {
-        let addr = xcr_types::Address::from_bytes([0xab; 32]);
+        let addr = xcr_primitives::Address::from_bytes([0xab; 32]);
         let node = format_node_address(&addr);
         assert_eq!(parse_recipient(&node), Err(RecipientError::NodeAddress));
         assert_eq!(
@@ -427,7 +427,7 @@ mod tests {
             parse_recipient(&s).unwrap().recipient,
             Recipient::Stealth(s.clone())
         );
-        let addr = xcr_types::Address::from_bytes([0xcd; 32]);
+        let addr = xcr_primitives::Address::from_bytes([0xcd; 32]);
         let labeled = format_payable_address(&addr);
         assert_eq!(
             parse_recipient(&format!(" {labeled} ")).unwrap().recipient,
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn unwraps_payment_requests() {
-        let addr = xcr_types::Address::from_bytes([0x12; 32]);
+        let addr = xcr_primitives::Address::from_bytes([0x12; 32]);
         let labeled = format_payable_address(&addr);
         let p = parse_recipient(&format!("xcr:{labeled}?bits=2500000&memo=coffee")).unwrap();
         assert_eq!(p.recipient, Recipient::Account(labeled));
@@ -508,7 +508,7 @@ mod tests {
             err("@broken"),
             ResolveError::HandleWithoutPrivateAddress(_)
         ));
-        let pay = format_payable_address(&xcr_types::Address::from_bytes([0x44; 32]));
+        let pay = format_payable_address(&xcr_primitives::Address::from_bytes([0x44; 32]));
         assert!(matches!(err(&pay), ResolveError::PublicAccount(_)));
         assert!(matches!(err("xcr:bob"), ResolveError::Unrecognized(_)));
     }

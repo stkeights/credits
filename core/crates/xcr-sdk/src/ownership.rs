@@ -48,7 +48,7 @@ use xcr_crypto::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, PublicKey, Signature, SignatureScheme,
     chain_domain_hash,
 };
-use xcr_types::{Address, ChainDomain};
+use xcr_primitives::{Address, ChainDomain};
 
 use crate::hex::{hex_decode, hex_encode};
 

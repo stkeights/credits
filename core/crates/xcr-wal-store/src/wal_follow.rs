@@ -220,7 +220,7 @@ impl WalFollower {
 mod tests {
     use super::*;
     use crate::ledger::PersistentLedger;
-    use xcr_types::{Amount, EpochId};
+    use xcr_primitives::{Amount, EpochId};
 
     fn settle(epoch: u64, minted: u64) -> WalRecord {
         WalRecord::RecordEpochSettlement {

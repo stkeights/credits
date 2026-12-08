@@ -38,8 +38,8 @@
 //! key with a price band and daily caps ([`sign_trade_key_bind`], rules in
 //! `xcr_contracts::restricted_keys`).
 use xcr_crypto::PublicKey;
-use xcr_types::ChainDomain;
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::ChainDomain;
+use xcr_primitives::{Address, Amount, Hash32};
 
 pub use xcr_contracts::restricted_keys::{
     KEY_ROLE_POLL_ONLY, KEY_ROLE_REVOKE, KEY_ROLE_TRADE_ONLY, TRADE_KEY_DAY_SECS, TradeKeyBand,
@@ -80,7 +80,7 @@ pub fn sign_restricted_key_bind(
         owner_seed,
         proxy_pubkey,
         role,
-        Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS),
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
         salt,
     )
 }
@@ -135,7 +135,7 @@ pub fn sign_restricted_key_use(
     let default_fee = if role == KEY_ROLE_POLL_ONLY {
         Amount::ZERO
     } else {
-        Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
     };
     sign_restricted_key_use_with_fee(
         chain,

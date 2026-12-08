@@ -236,8 +236,8 @@ fn a_certificate_replayed_on_another_network_or_genesis_proves_nothing() {
 /// Proves CLAIM-PRIV-11.
 #[test]
 fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
-    use xcr_stark::pool::create_note;
-    use xcr_stark::pool_tx::{Deposit, build_pool_tx};
+    use xcr_stark_circuits::pool::create_note;
+    use xcr_stark_circuits::pool_tx::{Deposit, build_pool_tx};
 
     let mut w = world("deposit_bypass");
     let c = chain();

@@ -51,11 +51,11 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::milestone_pledges::{
     MAX_TRANCHES, MIN_TRANCHES, Tranche, UNLOCKS_WHEN_FUNDED, sign_group_pledge_veto,
     sign_milestone_pledge_create, validate_schedule,
 };
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;

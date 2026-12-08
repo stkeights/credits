@@ -60,6 +60,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
 use xcr_consensus::{
     BatchVote, BitcoinGenesisChainProof, COMMITTEE_DECODE_BOUND, GENESIS_CROSSING_CONFIRMATIONS,
     InclusionProof, MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX, MAX_VOTE_BATCH,
@@ -72,7 +73,7 @@ use xcr_crypto::{
     SpendSignatureError, StealthMetaAddress, domain_hash, handshake_network_id, stealth_address_id,
     verify_account_spend,
 };
-use xcr_net_operator::seal_chain::{SealLink, SealProof};
+use xcr_epoch_kernel::seal_chain::{SealLink, SealProof};
 #[cfg(test)]
 use xcr_p2p::MAX_EPOCH_SEAL_SHARES;
 use xcr_p2p::SealReserves;
@@ -91,13 +92,12 @@ use xcr_ponc::{
     canonical_cpu_share_weight_at_q8, execute_ponc_vm, share_worker, zk_fold_context_hash,
 };
 #[cfg(test)]
-use xcr_types::AccountState;
-use xcr_types::{
+use xcr_primitives::AccountState;
+use xcr_primitives::{
     AccountError, Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool,
     Transaction, TransactionKind,
 };
 use xcr_wal_store::{PersistentLedger, StoredAccount, WalRecord};
-use xcr_zk::{BulletproofRange64, PedersenCommitment};
 
 use crate::build_light_account_proof;
 use crate::genesis_unlock::{GenesisProofVerdict, GenesisUnlock, judge_genesis_proof};
@@ -205,7 +205,7 @@ struct NodeState {
     commit_tracker: CommitTracker,
     committee: Option<QuorumCommittee>,
     committee_history: VecDeque<QuorumCommittee>,
-    consensus_clock: xcr_consensus::consensus_clock::ConsensusClock,
+    consensus_clock: xcr_consensus::bft_median_clock::ConsensusClock,
     dht: KademliaRoutingTable,
     dial_failures: BTreeMap<SocketAddr, (u32, Instant)>,
     endpoint: DatagramEndpoint,
@@ -213,7 +213,7 @@ struct NodeState {
     epoch_start_tx_count: usize,
     epoch_started_at: Instant,
     epoch_state_writer: EpochStateWriter,
-    fee_rooms: xcr_types::LaneFeeMarket,
+    fee_rooms: xcr_primitives::LaneFeeMarket,
     failed_sync_peers: BTreeMap<SocketAddr, Instant>,
     genesis_headers_file: PathBuf,
     /// The proof this node unlocked `Epoch 0` with, in its shortest form, kept to hand to peers
@@ -374,7 +374,7 @@ impl NodeState {
             let mtp_floor = self.consensus_clock.current_mtp_unix.saturating_add(1);
             if self.cfg.epoch_interval >= Duration::from_secs(1)
                 || mtp_floor
-                    <= now.saturating_add(xcr_net_operator::seal::SEAL_TIME_MAX_AHEAD_SECS / 2)
+                    <= now.saturating_add(xcr_epoch_kernel::seal::SEAL_TIME_MAX_AHEAD_SECS / 2)
             {
                 now.max(mtp_floor)
             } else {
@@ -383,7 +383,7 @@ impl NodeState {
         } else {
             now
         };
-        xcr_net_operator::seal::proposed_seal_time(
+        xcr_epoch_kernel::seal::proposed_seal_time(
             effective_now,
             self.seal.last_seal_time_unix,
             self.seal_time_cap_epoch()

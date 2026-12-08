@@ -34,8 +34,8 @@
 
 //! Family Account limits and spend notes through the ledger store.
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_state::WalRecord;
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::*;
 

@@ -71,8 +71,8 @@ use xcr_crypto::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, MAX_MULTISIG_SIGNATURE_BYTES, PublicKey, Signature,
     domain_hash, verify_account_spend,
 };
-use xcr_types::ChainDomain;
-use xcr_types::{Address, Amount, Hash32, Transaction, TransactionKind};
+use xcr_primitives::ChainDomain;
+use xcr_primitives::{Address, Amount, Hash32, Transaction, TransactionKind};
 
 use crate::hex::{hex_decode, hex_encode};
 use crate::multipart_qr::{

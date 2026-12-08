@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::EpochId;
+use xcr_primitives::EpochId;
 
 const ENV_PEER_DATADIR: &str = "XCR_TEST_NO_WALLET_MINING_DATADIR";
 

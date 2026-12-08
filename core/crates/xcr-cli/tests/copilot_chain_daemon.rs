@@ -59,8 +59,8 @@ use xcr_cli::cosigner_cancel::{copilot_status, my_copilot_key_code};
 use xcr_cli::{cli_init_wallet, cli_shutdown_daemon, load_wallet_seed};
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::cancellable_sends::CancellableStatus;
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_COPILOT_CHAIN_DAEMON_DATADIR";
 

@@ -71,7 +71,7 @@ use core::fmt;
 
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
 use xcr_crypto::domain_hash;
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::hex::hex_encode;
 use crate::multipart_qr::{

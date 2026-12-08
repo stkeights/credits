@@ -35,12 +35,12 @@
 //! Oracle price-feed reports and local-currency payments (`SubmitPriceReport`,
 //! `LocalCurrencyPayment`).
 //!
-//! The sealed rules live in `xcr_request_handlers::prices`.
+//! The sealed rules live in `xcr_state_transition::prices`.
 
 use std::io;
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 use xcr_wal_store::PersistentLedger;
 
 /// Whether `req` is a reference-price report or local-currency payment request.
@@ -64,11 +64,11 @@ pub fn execute_oracle_feeds_rpc_at(
     if !is_oracle_feed_request(req) {
         return Ok(None);
     }
-    let Some(outcome) = xcr_request_handlers::execute(
+    let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
         ledger,
-        &xcr_request_handlers::Ctx::new(rules, now_unix),
+        &xcr_state_transition::Ctx::new(rules, now_unix),
     ) else {
         return Ok(None);
     };

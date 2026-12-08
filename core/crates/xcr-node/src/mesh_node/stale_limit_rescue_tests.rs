@@ -95,7 +95,7 @@ fn world(name: &str) -> (PersistentLedger, std::path::PathBuf) {
 /// A deposit of `amount` into `vault_owner`'s Safety Vault, signed with `signer`'s key.
 fn deposit(signer: &[u8; 32], vault_owner: Address, amount: Amount) -> NodeRpcRequest {
     let mut kp = keypair(signer);
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     let salt = [0x5A; 16];
     let tx_id = vault_deposit_digest(
         &crate::test_chain(),
@@ -170,7 +170,7 @@ fn a_stale_daily_limit_sweeps_to_the_owners_own_vault_and_nowhere_else() {
     // Allowed: she sweeps 99 XCR into her own vault, whatever her limit says.
     assert!(run_op(&mut ledger, &deposit(&ALICE, alice, xcr(99))).unwrap());
     assert_eq!(ledger.vaults[&alice].balance, xcr(99));
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     assert_eq!(
         ledger.accounts[&alice].state.balance,
         xcr(1).checked_sub(fee).unwrap()

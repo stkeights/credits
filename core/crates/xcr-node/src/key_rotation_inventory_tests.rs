@@ -75,27 +75,27 @@ const STATELESS_CALLS: &[&str] = &[
 /// for this account": `(file under crates/, the whole line, trimmed, reason)`.
 const EXCEPTIONS: &[(&str, &str, &str)] = &[
     (
-        "xcr-request-handlers/src/cosigner_cancel.rs",
+        "xcr-state-transition/src/cosigner_cancel.rs",
         "let cancel_id = copilot_cancel_digest(chain, send_id, sender, &copilot_pubkey.to_address());",
         "the co-pilot is a delegated key, registered and checked as a key, not as an account",
     ),
     (
-        "xcr-request-handlers/src/restricted_keys.rs",
+        "xcr-state-transition/src/restricted_keys.rs",
         "let delegate = proxy_pubkey.to_address();",
         "looks up or stores a delegated key under its own hash",
     ),
     (
-        "xcr-request-handlers/src/restricted_keys.rs",
+        "xcr-state-transition/src/restricted_keys.rs",
         "proxy_pubkey.to_address().short_hex(),",
         "names a delegated key in a message",
     ),
     (
-        "xcr-request-handlers/src/restricted_keys.rs",
+        "xcr-state-transition/src/restricted_keys.rs",
         "proxy_pubkey.to_address().short_hex()",
         "names a delegated key in a message",
     ),
     (
-        "xcr-request-handlers/src/restricted_keys.rs",
+        "xcr-state-transition/src/restricted_keys.rs",
         "let delegate = actor_pubkey.to_address();",
         "looks up a delegated key, which is stored under its own hash",
     ),
@@ -118,6 +118,21 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "xcr-node/src/mesh_node/seal_apply.rs",
         "let rew_addr = rew_pk.to_address();",
         "a reward address is the hash of the reward key; the credit keeps a key record's key",
+    ),
+    (
+        "xcr-node/src/mesh_node/identity.rs",
+        "let owner_addr = self.owner_pubkey.to_address();",
+        "local pay_to.policy file signature is self-contained and verified against owner_pubkey on disk before ledger load",
+    ),
+    (
+        "xcr-node/src/mesh_node/identity.rs",
+        "xcr_contracts::handles::verify_handle_sig(",
+        "verifies self-contained hybrid signature of local pay_to.policy against owner_pubkey",
+    ),
+    (
+        "xcr-node/src/mesh_node/identity.rs",
+        "let addr = pk.to_address();",
+        "looks up the account and key_records entry for a configured reward key so rotated spend keys are followed",
     ),
     (
         "xcr-node/src/mesh_node/share_gossip.rs",
@@ -145,7 +160,7 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "a seal proposal's committee signature, not an account's",
     ),
     (
-        "xcr-request-handlers/src/session_keys.rs",
+        "xcr-state-transition/src/session_keys.rs",
         "|| !actor_pubkey.verify(expected_spend.as_bytes(), &actor_sig)",
         "a limited key's spend: the session key is delegated and compared with the grant",
     ),
@@ -242,8 +257,8 @@ fn node_source_lines() -> Vec<(String, usize, String)> {
     let rules = locate_immutable_crates(core_root);
     let roots = [
         (
-            "xcr-request-handlers/src",
-            rules.join("contracts/xcr-request-handlers/src"),
+            "xcr-state-transition/src",
+            rules.join("contracts/xcr-state-transition/src"),
         ),
         ("xcr-node/src", crates.join("xcr-node/src")),
         ("xcr-state/src", rules.join("ledger/xcr-state/src")),
@@ -318,7 +333,7 @@ fn problems_on(file: &str, line: &str, may_act_near: bool, used: &mut [bool]) ->
         }
     }
     // A handler that checks a raw signature by an actor's key asks `may_act` right next to it.
-    if file.starts_with("xcr-request-handlers/")
+    if file.starts_with("xcr-state-transition/")
         && (code.contains("pubkey.verify(") || code.contains("sp_pk.verify("))
         && !may_act_near
     {
@@ -371,7 +386,7 @@ fn no_node_handler_matches_an_account_to_a_key_by_hashing_the_key() {
 #[test]
 fn the_inventory_scan_catches_a_hashed_key_comparison() {
     let mut used = vec![false; EXCEPTIONS.len()];
-    let htlc = "xcr-request-handlers/src/htlc.rs";
+    let htlc = "xcr-state-transition/src/htlc.rs";
     let hashed = "    if sender_pubkey.to_address() != *sender {";
     assert_eq!(problems_on(htlc, hashed, true, &mut used).len(), 1);
     let stateless = "    if !verify_pocket_sig(&d.public_key, &d.from, &id, &d.signature) {";
@@ -385,7 +400,7 @@ fn the_inventory_scan_catches_a_hashed_key_comparison() {
     let delegate = "let delegate = actor_pubkey.to_address();";
     assert!(
         problems_on(
-            "xcr-request-handlers/src/restricted_keys.rs",
+            "xcr-state-transition/src/restricted_keys.rs",
             delegate,
             false,
             &mut used
@@ -395,5 +410,5 @@ fn the_inventory_scan_catches_a_hashed_key_comparison() {
     assert_eq!(problems_on(htlc, delegate, false, &mut used).len(), 1);
     assert!(is_test_source("xcr-node/src/key_rotation_tests.rs"));
     assert!(is_test_source("xcr-node/src/mesh_node/tests/seal.rs"));
-    assert!(!is_test_source("xcr-request-handlers/src/htlc.rs"));
+    assert!(!is_test_source("xcr-state-transition/src/htlc.rs"));
 }

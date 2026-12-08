@@ -33,25 +33,25 @@
 // ============================================================================================== //
 
 //! **Cancellable sends** on the node. The operations are sealed rules
-//! (`xcr_request_handlers::cancellable_sends`, with the co-pilot's cancel in `xcr_request_handlers::cancel_copilot`);
+//! (`xcr_state_transition::cancellable_sends`, with the co-pilot's cancel in `xcr_state_transition::cosigner_cancel`);
 //! this module runs them for the contract dispatch, settles the sends that have fallen due at
 //! each seal, and answers `GetCancellableSends`.
 
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
 #[cfg(test)]
 use xcr_contracts::cancellable_sends::cancellable_send_settle_id;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_wal_store::PersistentLedger;
 #[cfg(test)]
 use xcr_wal_store::{CANCELLABLE_CANCELLED, CANCELLABLE_SETTLED, WalRecord};
 
-pub use xcr_request_handlers::cancellable_sends::cancellable_sends_reply;
+pub use xcr_state_transition::cancellable_sends::cancellable_sends_reply;
 
 /// Seconds since 1970 by this node's clock.
 pub fn unix_now_secs() -> u64 {
@@ -77,11 +77,11 @@ pub fn execute_cancellable_send_rpc(
         | NodeRpcRequest::CancelCancellableSend { .. }
         | NodeRpcRequest::RegisterCopilot { .. }
         | NodeRpcRequest::CopilotCancelSend { .. } => {
-            match xcr_request_handlers::execute(
+            match xcr_state_transition::execute(
                 chain,
                 req,
                 ledger,
-                &xcr_request_handlers::Ctx::new(rules, now_unix),
+                &xcr_state_transition::Ctx::new(rules, now_unix),
             ) {
                 Some(outcome) => {
                     crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
@@ -97,14 +97,14 @@ pub fn execute_cancellable_send_rpc(
 }
 
 /// Settles every pending send whose deadline and grace have passed at `now_unix`, a seal's
-/// time (`xcr_request_handlers::cancellable_sends::settle_due` decides): the recipient gets the amount and
+/// time (`xcr_state_transition::cancellable_sends::settle_due` decides): the recipient gets the amount and
 /// it is final. Returns how many settled.
 pub fn settle_due_cancellable_sends(
     ledger: &mut PersistentLedger,
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<usize> {
-    let records = xcr_request_handlers::cancellable_sends::settle_due(
+    let records = xcr_state_transition::cancellable_sends::settle_due(
         ledger,
         rules.cancel_window.settle_grace_secs,
         now_unix,
@@ -125,7 +125,7 @@ mod tests {
     use std::path::PathBuf;
 
     use xcr_contracts::cancellable_sends::{sign_cancellable_send, sign_cancellable_send_cancel};
-    use xcr_types::{AccountState, EpochId};
+    use xcr_primitives::{AccountState, EpochId};
 
     const ALICE: [u8; 32] = [0xA1; 32];
     const BOB: [u8; 32] = [0xB0; 32];

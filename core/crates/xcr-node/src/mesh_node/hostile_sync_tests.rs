@@ -38,7 +38,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_wal_store::WalRecord;
 
 use super::state_sync_client::parse_synced_contracts;
@@ -57,7 +57,7 @@ fn samples() -> Vec<WalRecord> {
             fee_worker: Amount::from_bits(9),
             fee_burned: Amount::from_bits(10),
             nullifier: Some(Hash32::from_bytes([11; 32])),
-            epoch: xcr_types::EpochId(0),
+            epoch: xcr_primitives::EpochId(0),
         },
         WalRecord::RecordEpochSettlement {
             epoch: EpochId(4),

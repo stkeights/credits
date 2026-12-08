@@ -35,8 +35,8 @@
 use super::*;
 use xcr_contracts::vault::sign_guardian_cancel;
 use xcr_crypto::{EphemeralLeafStore, Keypair, SignatureScheme};
-use xcr_types::{AccountState, MIN_BASE_FEE_BITS};
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{AccountState, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_wal_store::StoredGuardianKey;
 use xcr_wal_store::WalRecord;
 

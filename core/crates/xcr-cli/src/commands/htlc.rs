@@ -40,7 +40,7 @@ use xcr_cli::{
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use crate::{CliOpts, fail};
 
@@ -169,7 +169,7 @@ pub(crate) fn cmd_htlc_list(opts: &CliOpts) {
                     _ => "REFUNDED",
                 };
                 let pre_str = pre
-                    .map(|p| format!(" | preimage={}", xcr_types::Hash32(p)))
+                    .map(|p| format!(" | preimage={}", xcr_primitives::Hash32(p)))
                     .unwrap_or_default();
                 println!(
                     "  [{st_lbl:<8}] id={id} | {} | {snd} -> {rcv} | hashlock={hl} | exp={exp}{pre_str}",

@@ -56,11 +56,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
     seal_stealth_memo,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
 use xcr_sdk::checkout::{http_request, http_request_limited, json_bool_field, json_string_field};
 use xcr_sdk::payment_receipts::{
     PaymentEvidence, PaymentReceipt, ReturnAddress, TravelRuleData, TravelRuleParty,
@@ -72,8 +74,6 @@ use xcr_sdk::reserves::{
     parse_liabilities_csv, verify_reserves,
 };
 use xcr_sdk::{PaymentRequestUri, Recipient, hex_decode, parse_recipient};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
-use xcr_zk::BulletproofRange64;
 
 use crate::{cli_free_transfer_with_seed, cli_resolve_account_address, lookup_onchain_handle};
 

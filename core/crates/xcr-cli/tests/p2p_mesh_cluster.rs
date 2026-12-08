@@ -77,7 +77,7 @@ fn merchant(tag: &str) -> String {
         .to_uri()
 }
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
-use xcr_types::{Amount, EpochId, Hash32};
+use xcr_primitives::{Amount, EpochId, Hash32};
 
 const ENV_PEER_DATADIR: &str = "XCR_TEST_MESH_DATADIR";
 const ENV_PEER_SEED: &str = "XCR_TEST_MESH_SEED";
@@ -382,7 +382,7 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
             found: true,
             balance: Amount::from_bits(12_499_000), // 20.000000 - 7.500000 - 0.001000 XCR
             nonce: 1,
-            daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+            daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
         }
     );
 

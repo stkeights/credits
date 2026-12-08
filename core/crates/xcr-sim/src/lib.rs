@@ -50,7 +50,7 @@
 //! they are built.
 
 use xcr_ponc::EpochShareDag;
-use xcr_types::{Amount, BITS_PER_CREDIT, EpochId, FeeSplit, SecurityEndurancePool};
+use xcr_primitives::{Amount, BITS_PER_CREDIT, EpochId, FeeSplit, SecurityEndurancePool};
 
 /// Epochs in a year of one-minute epochs.
 pub const EPOCHS_PER_YEAR: u64 = 525_600;

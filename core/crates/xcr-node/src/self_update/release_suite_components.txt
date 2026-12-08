@@ -1,4 +1,4 @@
-component xcr-types amounts_0_1_overflow fee_conserved settle_unburned charged_for_seal supply_guard endurance_drip
+component xcr-primitives amounts_0_1_overflow fee_conserved settle_unburned charged_for_seal supply_guard endurance_drip
 types.amount checked_arith saturating_max display_keeps_one_bit
 types.fee 0_1_max guard_below guard_at_floor guard_above
 types.endurance empty_zero nonempty_at_least_one
@@ -9,7 +9,7 @@ component xcr-codec hex_both_cases odd_refused bad_digit_refused len_mismatch_re
 codec.hex lower_upper_mixed empty
 codec.b64 canonical stray_low_bits
 codec.wire ints flags bytes text lists opt unique sampler tables
-component xcr-os-rng wiped_bytes wiped_slice wiped_vec empty_fill fills_differ random_32_differ
+component xcr-csprng wiped_bytes wiped_slice wiped_vec empty_fill fills_differ random_32_differ
 component xcr-crypto hybrid=accept address=accept stealth=round_trip
 crypto.address payable=accept truncated=refuse checksum=refuse raw64=accept node=separated
 crypto.hash sha256=separated blake2b=separated keccak=separated argon2=gated
@@ -26,13 +26,12 @@ ponc.difficulty zero_digest_q8=65536 ff_digest_q8=0 cap_q8=64000 silence=emergen
 ponc.vm devnet=stable nonce=changes signal=changes rounds=0-and-1
 ponc.weights zero_digest=high ff_digest=low zk_tx=0-refused cap=10000
 ponc.share mine=accept weight=nonzero id-flip=refuse low-difficulty=refuse earn-only=refuse edge=refuse zk=accept
-component xcr-zk bulletproof=accept commitment-flip=refuse width=gated
+component xcr-bulletproofs bulletproof=accept commitment-flip=refuse width=gated
 zk.commit open=accept wrong=refuse pedersen=torsion-gated
 zk.range width=1-and-64 accept illegal=none flipped=refuse
 zk.bulletproof prove=accept flipped=refuse illegal-width=none batch=accept
 zk.transfer conserve=accept mismatch=none fee-flip=refuse
 zk.memo round-trip=accept truncated=refuse wrong-key=refuse
-zk.light tree=accept missing=none epoch=accept quorum=gated
 component xcr-consensus work_credit rules holder_consent btc_genesis governance seal_vote clock lifecycle committee vote_batch bft_dag fast_path sharding signing
 consensus.work_credit stays_at_zero_work stays_at_zero_credits moves step_le_1pct unit_step=2
 consensus.rules mainnet_supply_floor=5000 mainnet_shielded_deposits=false testnet_supply_floor=0_to_5000_at_1000000 testnet_shielded_deposits=true signal_lock=accept signal_fail=refuse
@@ -49,8 +48,9 @@ consensus.fast_path vault=refuse fee=refuse unknown=refuse signature=refuse nonc
 consensus.sharding prefix=0_to_8 empty_root=zero wave=accept vault=refuse
 consensus.signing same=stable nonce=differs kind=differs
 component xcr-p2p loopback_private unspecified_refused link_local_refused public_accepted empty_krpc_refused krpc_round_trip truncated_krpc_refused peer_one garbage_refused
-component xcr-net-protocol frame_round_trip bad_magic_refused short_refused bad_version_refused unknown_channel_refused bad_checksum_refused length_overclaim_refused rpc_round_trip rpc_unknown_tag_refused rpc_truncated_refused rpc_length_overclaim_refused rpc_bound_refused p2p_round_trip p2p_unknown_tag_refused p2p_truncated_refused p2p_length_overclaim_refused p2p_rule_refused hello_trailing_kept handshake_exact retired_refused socket_family_refused
+component xcr-wire-protocol frame_round_trip bad_magic_refused short_refused bad_version_refused unknown_channel_refused bad_checksum_refused length_overclaim_refused rpc_round_trip rpc_unknown_tag_refused rpc_truncated_refused rpc_length_overclaim_refused rpc_bound_refused p2p_round_trip p2p_unknown_tag_refused p2p_truncated_refused p2p_length_overclaim_refused p2p_rule_refused hello_trailing_kept handshake_exact retired_refused socket_family_refused
 component xcr-state empty_refused bad_tag_refused truncated_refused length_overclaim_refused noncanonical_count_refused sample_round_trip leaf_stable limit_boundary vault_exempt free_transfer_day merkle_proof
+zk.light tree=accept missing=none epoch=accept quorum=gated
 component xcr-wal-store daily_limit_named other_error_not reopened_same bad_magic_refused truncated_header_refused torn_tail_cut intact_bad_payload_refused middle_damage_refused parity_healed parity_over_two_refused group_commit pending_restored
 component xcr-contracts modules=28 accept=1 refuse=1
 contracts.cancel_copilot register=accept sig_flip=refuse window=expired no_copilot=refuse
@@ -87,24 +87,25 @@ secrets.network stable_three_networks
 secrets.seed zero_refused fresh_marked
 secrets.key_file current_ok newer_err foreign_none
 secrets.owner missing_fails written_private
-component xcr-stark full_prove_not_in_suite field merkle fri poly transcript pool pool_tx holder_signal clean_origin verifier
+component xcr-stark full_prove_not_in_suite field merkle fri poly transcript verifier
 stark.field p_reduces canonical=both_sides inv_zero=zero batch_inv=accept
 stark.merkle empty=refuse one_leaf=accept tampered=refuse
 stark.fri fold=depends_on_input empty=empty stark.poly eval=boundary ntt=roundtrip
 stark.transcript pow=both_sides stark.layout accept=small refuse=bad_params stark.verifier malformed=refuse full_prove_not_in_suite
+component xcr-stark-circuits full_prove_not_in_suite pool pool_tx holder_signal clean_origin pq_reserves
 stark.pool note=max_accept note=over_refuse decrypt=both_sides tree=accept tampered=refuse era=boundary
 stark.pool_tx empty=refuse short=refuse well_formed=accept uri=both_sides balance=boundary proof=refuse
 stark.holder_signal choice=both_sides path=refuse stark.clean_origin path=refuse root=refuse empty_proof=malformed full_prove_not_in_suite
 stark.pool_air shape=refuse empty_proof=malformed stark.pool_innocence count=refuse stark.pq_reserves tree=both_sides full_prove_not_in_suite
 component xcr-gpu-sys zero_batch_refused batch_clamped kernel_present protocol_round_trip malformed_refused no_device_without_probe
-component xcr-net-operator money_epochs=1051201 seal_chain_cases=11
+component xcr-epoch-kernel money_epochs=1051201 seal_chain_cases=11
 kernel.money cap_matches_emission empty_and_issued zero_mint_ok exact_ok over_emission_refused twice_refused mainnet_schedule_refused other_networks_ok restated_ok
 kernel.epoch seed_fixed_then_follows reward_four_ways share_refused_then_taken difficulty_floor=768 difficulty_raised=65472
 kernel.shares order_by_work_then_address caps_leave_the_rest_out orphan_dropped keys_required
 kernel.seal time_bounded shares_checked verdicts_both_ways both_fee_splits signals_once body_and_id_change
 kernel.seal_chain checkpoints unreachable_refused empty_ok cases=11
 kernel.constitution same_ok challenge_refused dropped_refused rules_shrink_refused fees_conserved new_entries restart_skips_rules
-component xcr-request-handlers modules=36 accept=1 refuse=1
+component xcr-state-transition modules=36 accept=1 refuse=1
 ops.account_ops register=accept+empty_sig_refuse claim_stealth=reserved+zero_reserved_refuse
 ops.best_price_swap swap=buy_accept+zero_in_refuse
 ops.burns burn_with_receipt=xcr_accept+zero_refuse

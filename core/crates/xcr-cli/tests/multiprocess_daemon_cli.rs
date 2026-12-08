@@ -63,7 +63,7 @@ fn merchant(tag: &str) -> String {
         .to_uri()
 }
 use xcr_node::run_node_daemon;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_CHILD_DAEMON_DATADIR";
 
@@ -213,7 +213,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
                 found: true,
                 balance: Amount::from_bits(15_049_500), // 20.000000 - 4.950000 - 0.000500 XCR
                 nonce: 1,
-                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             }
         );
 
@@ -271,7 +271,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
                 found: true,
                 balance: Amount::from_bits(15_049_500),
                 nonce: 1,
-                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             }
         );
 

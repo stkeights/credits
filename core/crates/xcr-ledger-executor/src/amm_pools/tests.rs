@@ -36,15 +36,17 @@ use super::*;
 use std::env;
 use std::fs;
 
+use xcr_contracts::amm_pools::sign_pool_liquidity;
 use xcr_contracts::burn_receipts::sign_burn_receipt;
 use xcr_contracts::drops::{
     SignedDropClaim, decode_drop_uri, sign_drop_claim, sign_drop_create, sign_drop_reclaim,
 };
+use xcr_contracts::fiat_indexed_pay::sign_local_currency_payment;
 use xcr_contracts::free_transfers::sign_free_transfer;
 use xcr_contracts::held_payments::{sign_held_payment_claim, sign_held_payment_create};
-use xcr_contracts::liquidity_pools::{sign_best_price_swap, sign_pool_liquidity};
+use xcr_contracts::oracle_feeds::sign_price_report;
 use xcr_contracts::polls::sign_poll_create;
-use xcr_contracts::price_feeds::{sign_local_currency_payment, sign_price_report};
+use xcr_contracts::smart_order_router::sign_best_price_swap;
 use xcr_contracts::tokens::TokenIssue;
 use xcr_sdk::{sign_restricted_key_bind, sign_restricted_key_use};
 
@@ -71,7 +73,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
     let total_minted = Amount::from_credits(300).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: total_minted,
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -535,7 +537,7 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
     let xcr = |n: u64| Amount::from_credits(n).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: xcr(100),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -744,7 +746,7 @@ fn a_drop_claim_cannot_be_redirected_and_only_its_creator_reclaims_it_after_expi
     let xcr = |n: u64| Amount::from_credits(n).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: xcr(100),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -948,7 +950,7 @@ fn trade_key_world(name: &str) -> TradeKeyWorld {
     let mut ledger = PersistentLedger::open(dir.join("trade_keys.wal")).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: xcr_types::EpochId(1),
+            epoch: xcr_primitives::EpochId(1),
             minted_emission: Amount::from_credits(200).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,

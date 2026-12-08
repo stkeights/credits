@@ -34,17 +34,17 @@
 
 //! Guardian key registrations (RPC tags 120-121).
 //!
-//! The requests are sealed operations (`xcr_request_handlers::guardian`), run through the
+//! The requests are sealed operations (`xcr_state_transition::guardian`), run through the
 //! node's contract dispatch. The read-only answer is re-exported here for the rest of the node.
 
-pub use xcr_request_handlers::guardian::{guardian_key_record, to_record};
+pub use xcr_state_transition::guardian::{guardian_key_record, to_record};
 
 #[cfg(test)]
 use xcr_contracts::guardian_keys::{GuardianRecord, guardian_register_digest};
 #[cfg(test)]
 use xcr_p2p::{GuardianKeyWire, GuardianRegistrationWire, NodeRpcRequest, NodeRpcResponse};
 #[cfg(test)]
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 #[cfg(test)]
 use xcr_wal_store::{PersistentLedger, WalRecord};
 

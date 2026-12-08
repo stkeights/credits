@@ -53,7 +53,9 @@
 //! ([`VaultLedgerRead::LegacyPlainText`]): the app must then write [`seal_vault_ledger`]'s bytes
 //! over it at once, so the clear-text file is gone after the first unlock.
 
-use xcr_types::{Address, Amount, MAX_PENDING_VAULT_WITHDRAWALS, PendingWithdrawal, VaultState};
+use xcr_primitives::{
+    Address, Amount, MAX_PENDING_VAULT_WITHDRAWALS, PendingWithdrawal, VaultState,
+};
 
 /// Version byte of the sealed ledger's plain body.
 const SEALED_VERSION: u8 = 1;
@@ -218,7 +220,7 @@ pub fn apply_vault_ledger(vault: &mut VaultState, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     #[test]
     fn ledger_round_trips() {

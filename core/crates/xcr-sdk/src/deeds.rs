@@ -35,7 +35,7 @@
 //! sockets, clocks or randomness. They are re-exported here so wallet code keeps one import path.
 //!
 //! The journal below is this wallet's own record of the deeds it issued, sent and received.
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 
 pub use xcr_contracts::deeds::*;
 // ---------------------------------------------------------------------------------------------

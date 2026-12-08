@@ -175,7 +175,7 @@ pub(super) fn contract_op_fee_bits(req: &NodeRpcRequest) -> u64 {
         | NodeRpcRequest::PollAction { kind: 0, .. }
         | NodeRpcRequest::RegisterGuardianKey(_)
         | NodeRpcRequest::AdjustLimitedKey(_)
-        | NodeRpcRequest::RotateAccountKey(_) => xcr_types::MIN_BASE_FEE_BITS,
+        | NodeRpcRequest::RotateAccountKey(_) => xcr_primitives::MIN_BASE_FEE_BITS,
         _ => 0,
     }
 }
@@ -643,7 +643,7 @@ pub(super) fn explicit_operation_spenders(
             sponsor,
             ..
         } => {
-            if let Some(grant) = xcr_contracts::limited_keys::LimitedKeyGrant::from_bytes_in(
+            if let Some(grant) = xcr_contracts::session_keys::LimitedKeyGrant::from_bytes_in(
                 &**ledger,
                 chain,
                 grant_bytes,
@@ -678,7 +678,7 @@ pub(super) fn explicit_operation_spenders(
         NodeRpcRequest::SubmitPriceReport { reporter, .. } => mark(reporter),
         NodeRpcRequest::BurnWithReceipt { burner, .. } => mark(burner),
         NodeRpcRequest::PostSwapOffer { offer_bytes } => {
-            if let Some(offer) = xcr_contracts::htlc_offers::AtomicSwapOffer::from_bytes_in(
+            if let Some(offer) = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::from_bytes_in(
                 &**ledger,
                 chain,
                 offer_bytes,
@@ -693,7 +693,7 @@ pub(super) fn explicit_operation_spenders(
         NodeRpcRequest::RotateAccountKey(w) => mark(&w.account),
         NodeRpcRequest::RegisterGuardianKey(w) => mark(&w.owner),
         NodeRpcRequest::AdjustLimitedKey(w) => {
-            if let Some(grant) = xcr_contracts::limited_keys::LimitedKeyGrant::from_bytes_in(
+            if let Some(grant) = xcr_contracts::session_keys::LimitedKeyGrant::from_bytes_in(
                 &**ledger,
                 chain,
                 &w.grant_bytes,
@@ -735,7 +735,7 @@ impl NodeState {
             if rules_now.elastic_fee_rooms {
                 let base_fee = Amount::from_bits(self.contract_min_fee_bits());
                 rules_now.min_base_fee_bits =
-                    xcr_request_handlers::minimum_fee_for_weight(base_fee, req, encoded_len).bits();
+                    xcr_state_transition::minimum_fee_for_weight(base_fee, req, encoded_len).bits();
             } else {
                 rules_now.min_base_fee_bits = self.contract_min_fee_bits();
             }

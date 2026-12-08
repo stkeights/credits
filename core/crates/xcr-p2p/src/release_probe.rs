@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{InitiatorHandshake, PeerIdentity, handshake_network_id};
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::delay_tolerant_bridge::LocalityBridgeCommit;
 use crate::discovery::{

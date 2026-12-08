@@ -114,11 +114,11 @@
 //! the amount the node actually paid.
 
 use core::fmt;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use xcr_codec::base64url::{b64url_decode, b64url_encode};
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::keystore_v6::ZeroizingSeed;
 
@@ -686,7 +686,7 @@ mod tests {
         verify_gift_or_burn_sig,
     };
 
-    const FEE: Amount = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    const FEE: Amount = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     /// One round keeps the tests quick; the round count's own effect is tested separately.
     const ROUNDS: u8 = 1;
 

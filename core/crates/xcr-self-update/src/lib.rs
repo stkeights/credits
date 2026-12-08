@@ -66,17 +66,17 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_consensus::{NetworkProfile, RuleSchedule, SignalledDeploymentStatus};
 use xcr_crypto::{Keypair, Scalar, SignatureScheme};
 use xcr_p2p::{NodeUpdateStatusWire, P2pMessage, SeedNodeReleaseChunkWire};
 use xcr_ponc::{ComputeShare, PoncVmConfig};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_release::{
     BinaryChunkTree, CanaryWave, NODE_RELEASE_CHUNK_BYTES, NodeBinaryArtifact, NodeReleaseManifest,
     PlatformTarget, ReleaseAuthority, ReleaseAuthorityChain, ReleaseAuthorityPhase,
     ReleaseHandoverRules, ReleaseSignalTally, SealedComputeWindow, verify_binary_chunk,
 };
-use xcr_types::{Address, Amount, EpochId, Hash32};
-use xcr_zk::BulletproofRange64;
 
 /// Max concurrent `32 KiB` chunks requested in flight across P2P peers (`3 * 33 KiB = 99 KiB`),
 /// sized below Linux's default `net.core.rmem_default = 212992` (`~106 KiB` after `sk_buff`

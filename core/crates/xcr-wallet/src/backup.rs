@@ -37,12 +37,12 @@
 use crate::wallet_file::WalletFile;
 use std::io;
 
+use xcr_primitives::Address;
 use xcr_sdk::{
     ShamirShare, combine_secret_shamir, decode_mnemonic_24, encode_century_backup_uri,
     encode_mnemonic_24, format_backup_card_24, format_century_backup_plate, recover_century_backup,
     split_secret_shamir,
 };
-use xcr_types::Address;
 
 use crate::stealth::cli_stealth_address;
 use crate::wallet_file::{load_master_seed, save_wallet_seed};

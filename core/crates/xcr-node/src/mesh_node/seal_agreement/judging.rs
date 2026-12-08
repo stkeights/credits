@@ -33,13 +33,13 @@
 // ============================================================================================== //
 
 //! A proposed seal as a validator holds it, and its verdict on it (the rules are
-//! `xcr_net_operator::seal::judge_seal`).
+//! `xcr_epoch_kernel::seal::judge_seal`).
 
 use super::*;
 
-pub(in crate::mesh_node) use xcr_net_operator::seal::SupplyBeforeSeal;
-pub(super) use xcr_net_operator::seal::Verdict;
-use xcr_net_operator::seal::{SealToJudge, ValidatorView, seal_header, seal_outcome_with_context};
+pub(in crate::mesh_node) use xcr_epoch_kernel::seal::SupplyBeforeSeal;
+pub(super) use xcr_epoch_kernel::seal::Verdict;
+use xcr_epoch_kernel::seal::{SealToJudge, ValidatorView, seal_header, seal_outcome_with_context};
 
 /// A proposed seal whose shares have all been verified.
 pub(super) struct SealBody {
@@ -141,7 +141,7 @@ pub(in crate::mesh_node) fn epoch_interval_ms(epoch_interval: Duration) -> u64 {
     u64::try_from(epoch_interval.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// A validator's verdict on a seal whose shares already verified (`xcr_net_operator::seal::judge_seal`).
+/// A validator's verdict on a seal whose shares already verified (`xcr_epoch_kernel::seal::judge_seal`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn judge_seal(
     body: &SealBody,
@@ -175,7 +175,7 @@ pub(super) fn judge_seal(
         0
     };
     let matured_fee_floor = u64::from(unsettled_fee_bits > 0);
-    xcr_net_operator::seal::judge_seal_with_ops(
+    xcr_epoch_kernel::seal::judge_seal_with_ops(
         &seal,
         first_proposal,
         &view,
@@ -225,5 +225,5 @@ pub(super) fn judge_genesis_seal(
         share_meta,
         unsettled_fee_bits: 0,
     };
-    xcr_net_operator::seal::judge_seal(&seal, true, &view)
+    xcr_epoch_kernel::seal::judge_seal(&seal, true, &view)
 }

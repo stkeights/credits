@@ -106,8 +106,8 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 - test: crates/xcr-ledger-executor/src/pq_pool_innocence_attack_tests.rs::a_proof_about_clean_note_a_cannot_vouch_for_a_spend_of_note_b
 - test: crates/xcr-ledger-executor/src/pq_pool_innocence_attack_tests.rs::a_proof_of_innocence_cannot_be_replayed_or_reused
 - test: crates/xcr-wallet/src/pq_wallet.rs::the_wallet_attaches_the_clean_origin_proof_and_the_recipient_verifies_it
-- test: crates/xcr-stark/tests/pool_innocence.rs::the_recipient_learns_no_leaf_path_or_commitment
-- test: crates/xcr-stark/src/clean_origin.rs::the_proof_is_bound_to_the_spend_nullifier_of_the_proven_note
+- test: crates/xcr-stark-circuits/tests/association_set_proof.rs::the_recipient_learns_no_leaf_path_or_commitment
+- test: crates/xcr-stark-circuits/src/association_set_air.rs::the_proof_is_bound_to_the_spend_nullifier_of_the_proven_note
 - note: Each proof binds cryptographically to the shielded-pool spend nullifier of the note it vouches for (ZK_COMPLIANCE.md §4). Verified at the edge by recipients rather than consensus validators; transparent Public Account transfers carry no proof. Direct output-extension of clean sets is not yet built.
 
 ## CLAIM-PRIV-03: Proofs of Innocence compose forward: a clean-set publisher admits the outputs of any transfer whose inputs all proved membership against its set, learning nothing beyond public chain data
@@ -118,7 +118,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 - doc: docs/ZK_COMPLIANCE.md | "**Carry-forward.**" | "Active"
 - test: crates/xcr-ledger-executor/src/pq_pool_innocence_attack_tests.rs::a_publisher_carries_a_proven_payment_forward_to_its_outputs
 - test: crates/xcr-ledger-executor/src/pq_pool_innocence_attack_tests.rs::a_publisher_refuses_foreign_partial_replayed_and_duplicated_proofs
-- test: crates/xcr-stark/src/clean_origin.rs::a_clean_leaf_names_a_note_at_its_pool_position
+- test: crates/xcr-stark-circuits/src/association_set_air.rs::a_clean_leaf_names_a_note_at_its_pool_position
 - note: Per ZK_COMPLIANCE.md §4 items 1 and 6, each leaf commits to a note at its exact pool index, H(cm, position); publishers verify proofs against their own published roots, network finality of the spend, and unambiguous output positions without requiring consensus changes.
 
 ## CLAIM-PRIV-04: Mainnet shielded-pool deposits remain closed from genesis until a signed, compute-signalled upgrade activates them at a scheduled epoch following an external ZK audit
@@ -287,8 +287,8 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - proof: 🟥 attack
 - doc: docs/CONSENSUS_PONC.md | "**The one exception: a provisional Epoch 0**"
 - test: crates/xcr-testnet/tests/attacks.rs::a_minority_that_seals_its_own_epoch_0_cannot_pull_honest_nodes_onto_it
-- test: crates/xcr-net-operator/src/seal_chain_tests.rs::a_minority_epoch_0_cannot_pull_a_node_off_its_own
-- test: crates/xcr-net-operator/src/seal_chain_tests.rs::handover_signatures_of_the_own_committee_back_a_rival_epoch_0
+- test: crates/xcr-epoch-kernel/src/seal_chain_tests.rs::a_minority_epoch_0_cannot_pull_a_node_off_its_own
+- test: crates/xcr-epoch-kernel/src/seal_chain_tests.rs::handover_signatures_of_the_own_committee_back_a_rival_epoch_0
 
 # Wallets
 
@@ -431,7 +431,7 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - proof: 🟦 wiring
 - doc: docs/UPGRADES.md | "**What every node checks before it installs a release.**"
 - doc: docs/UPGRADES.md | "| Upgrades that can't touch the money (§12)"
-- test: crates/xcr-net-operator/src/constitution.rs::a_release_that_changes_the_money_rules_is_refused
+- test: crates/xcr-epoch-kernel/src/constitution.rs::a_release_that_changes_the_money_rules_is_refused
 - test: crates/xcr-self-update/src/tests.rs::a_binary_that_reports_another_build_than_its_manifest_is_not_staged
 - note: Specified in UPGRADES.md §12 (`self_update/safeguards.rs`), executing `--constitution-report` against the staged binary immediately following its self-check.
 
@@ -469,7 +469,7 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - proof: 🟦 wiring
 - doc: docs/UPGRADES.md | "### 5. A notice period with a public countdown"
 - test: crates/xcr-self-update/src/notice_tests.rs::no_release_installs_without_its_notice_and_the_countdown_is_public
-- test: crates/xcr-net-operator/src/constitution.rs::a_release_that_changes_the_money_rules_is_refused
+- test: crates/xcr-epoch-kernel/src/constitution.rs::a_release_that_changes_the_money_rules_is_refused
 - note: Specified in UPGRADES.md §12.
 
 ## CLAIM-UPG-06: Consensus runtime and WAL startup checks strictly enforce the emission schedule, rejecting any over-issuance seal, duplicate epoch payout, or above-schedule Mainnet ledger
@@ -478,8 +478,8 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - launch: 🔶 required
 - proof: ⬜ unit
 - doc: docs/UPGRADES.md | "**Every node guards the money while it runs.**"
-- test: crates/xcr-net-operator/src/money.rs::a_settlement_never_mints_more_than_the_schedule_or_twice
-- test: crates/xcr-net-operator/src/money.rs::a_restated_ledger_is_held_to_the_schedule
+- test: crates/xcr-epoch-kernel/src/money.rs::a_settlement_never_mints_more_than_the_schedule_or_twice
+- test: crates/xcr-epoch-kernel/src/money.rs::a_restated_ledger_is_held_to_the_schedule
 - note: Specified in UPGRADES.md §12; enforced live inside `mesh_node/seal_apply.rs` prior to epoch settlement and inside `mesh_node/startup.rs` upon opening the WAL.
 
 # Long-horizon safeguards
@@ -618,7 +618,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 - launch: 🔶 required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **11** | Governance |"
-- test: crates/xcr-net-operator/tests/signal_tally.rs::stale_releases_are_discounted_in_the_signalling_tally_and_recent_ones_are_not
+- test: crates/xcr-epoch-kernel/tests/signal_tally.rs::stale_releases_are_discounted_in_the_signalling_tally_and_recent_ones_are_not
 
 ## CLAIM-SAFE-12: Epochs seal strictly under committee quorum, and unresponsive validators rotate out automatically at the next seal
 
@@ -668,7 +668,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **17** | Shielded pool |" | "active"
 - test: crates/xcr-ledger-executor/src/pq_pool.rs::a_full_note_tree_starts_a_new_era_whose_notes_are_spendable
 - test: crates/xcr-ledger-executor/src/pq_pool.rs::a_spend_claiming_a_later_era_for_an_era_0_root_is_refused
-- test: crates/xcr-stark/tests/pool_tx.rs::the_same_commitment_at_the_same_index_in_two_eras_is_two_notes
+- test: crates/xcr-stark-circuits/tests/pool_tx.rs::the_same_commitment_at_the_same_index_in_two_eras_is_two_notes
 - note: Governed by `pool_note_eras` (active from genesis on Mainnet and from `PRACTICE_RULES_V2_EPOCH` on testnet). Nullifiers and clean-origin leaves bind to global coordinates `era * 2^32 + index`, keeping Era 0 bit-identical. Multi-era wallet scanning is tracked separately as planned client work.
 
 ## CLAIM-SAFE-17b: Wallets bypass trial decryption on unrelated shielded notes via a lightweight 1-byte view tag
@@ -719,7 +719,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 - launch: 🔶 required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **21** | Work balance |"
-- test: crates/xcr-net-operator/tests/rules_in_force.rs::mainnet_caps_proving_work_at_thirty_percent_from_genesis
+- test: crates/xcr-epoch-kernel/tests/rules_in_force.rs::mainnet_caps_proving_work_at_thirty_percent_from_genesis
 
 ## CLAIM-SAFE-22: Embedded RAID-6 parity blocks detect and self-heal dual-sector storage bit rot inside the write-ahead log
 

@@ -410,7 +410,7 @@ impl NodeState {
     }
 
     pub(super) fn on_post_epoch_sealed(&mut self, sealed_epoch: EpochId) {
-        xcr_net_operator::seal::record_seal_signals(
+        xcr_epoch_kernel::seal::record_seal_signals(
             &mut self.rules,
             sealed_epoch,
             &self.last_seal_shares,

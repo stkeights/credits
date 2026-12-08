@@ -49,7 +49,7 @@
 //! wallet posts the request: `xcr:<shop address>?amount=4.95&memo=Coffee&cover=http://shop/api/cover-fee`.
 
 use xcr_crypto::{Signature, domain_hash};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::hex::{hex_decode, hex_encode};
 use crate::http_client::{json_escape, json_string_field, json_string_pairs};
@@ -538,7 +538,8 @@ mod tests {
 
     #[test]
     fn links_carry_the_cover_url() {
-        let pay = xcr_crypto::format_payable_address(&xcr_types::Address::from_bytes([0x01; 32]));
+        let pay =
+            xcr_crypto::format_payable_address(&xcr_primitives::Address::from_bytes([0x01; 32]));
         let link = format!("xcr:{pay}?amount=4.95&memo=Coffee");
         assert_eq!(fee_cover_url(&link), None);
         let covered = with_fee_cover(&link, "http://shop.example:8080/api/cover-fee");

@@ -37,7 +37,7 @@
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{Keypair, StealthKeypair, StealthViewKey, domain_hash};
-use xcr_types::{ChainDomain, Hash32, TransactionKind};
+use xcr_primitives::{ChainDomain, Hash32, TransactionKind};
 
 pub use xcr_contracts::keys::*;
 pub use xcr_secrets::network_seed::*;
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn credit_wallet_uses_the_same_keys_as_every_other_wallet() {
-        use xcr_types::Amount;
+        use xcr_primitives::Amount;
         let seed = [7u8; 32];
         let w = crate::CreditWallet::from_master_seed(
             seed,

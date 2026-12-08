@@ -54,11 +54,11 @@
 //! anything from the shop beyond the report, plus a node to read the accounts' balances.
 
 use std::fmt;
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
+use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
 use xcr_crypto::{EdwardsPoint, Scalar, domain_hash};
-use xcr_types::{Address, Amount, Hash32};
-use xcr_zk::{BulletproofRange64, PedersenCommitment};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::hex::{hex_decode, hex_encode};
 use crate::ownership::{prove_account_ownership, verify_ownership};

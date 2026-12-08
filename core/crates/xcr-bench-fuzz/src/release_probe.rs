@@ -3,6 +3,7 @@
 //! The campaign itself is one iteration, not a loop over a budget. The Byzantine
 //! simulation runs once. Nothing here opens a socket.
 
+use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     EdwardsPoint, HANDSHAKE_VERSION, HandshakeAuth, HandshakeInit, HandshakeResp,
     InitiatorHandshake, Keypair, PeerIdentity, Scalar, SessionCipher, Signature, SignatureScheme,
@@ -11,8 +12,8 @@ use xcr_p2p::{
     ChannelTag, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage, WireFrame,
     Xq02Header,
 };
-use xcr_types::{Address, Amount, EpochId, Hash32};
-use xcr_zk::{BulletproofRange64, EpochStateHeader, StateInclusionProof};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
+use xcr_state::{EpochStateHeader, StateInclusionProof};
 
 use crate::{DeterministicRng, run_all_decoder_fuzz_campaigns, run_byzantine_adversary_simulation};
 

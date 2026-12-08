@@ -48,7 +48,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::{ct_eq_slice, domain_hash};
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 const SUBS_MAGIC: [u8; 8] = *b"XCRSUBS1";
 

@@ -37,8 +37,8 @@
 use std::io;
 
 use xcr_crypto::HybridKeyBundle;
+use xcr_primitives::{Address, EpochId, Hash32};
 use xcr_state::SealClock;
-use xcr_types::{Address, EpochId, Hash32};
 
 use crate::inheritance::StoredLegacyState;
 use crate::ledger::PersistentLedger;

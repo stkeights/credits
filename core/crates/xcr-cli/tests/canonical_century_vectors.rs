@@ -42,10 +42,10 @@ use xcr_crypto::{ForsFewTimeKeypair, Keypair, SignatureScheme, domain_hash};
 use xcr_ponc::{
     PoncVmConfig, canonical_cpu_share_weight_at_q8, digest_difficulty_q8, execute_ponc_vm,
 };
+use xcr_primitives::{Address, Amount, EpochId, FeeSplit, Hash32, StateCommitment};
 use xcr_sdk::{
     encode_century_rs_codeword, format_century_backup_plate, hex_encode, recover_century_backup,
 };
-use xcr_types::{Address, Amount, EpochId, FeeSplit, Hash32, StateCommitment};
 use xcr_wal_store::{RadixMerkleSet, smt_branch_hash, smt_leaf_hash};
 
 const CANONICAL_SEED_32: [u8; 32] = [

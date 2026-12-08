@@ -53,7 +53,7 @@ use xcr_codec::hex::{hex_decode, hex_encode};
 use xcr_crypto::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, PublicKey, Signature, SignatureScheme, domain_hash,
 };
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use crate::desktop_update::decode_hex_32;
 use crate::node_update::REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS;

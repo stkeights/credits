@@ -70,11 +70,11 @@ use xcr_cli::community::{
 use xcr_cli::{WalletFile, cli_sidecar_path, load_wallet_seed};
 
 use crate::passphrase_input::PassphraseInput;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     CASH_LINK_DEFAULT_EXPIRY_SECS, CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS,
     format_utc_minute, parse_decimal_xcr,
 };
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 const COMMANDS: [&str; 5] = [
     "cash-link-create",

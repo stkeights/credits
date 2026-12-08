@@ -42,8 +42,8 @@ use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
 use xcr_p2p::{DeedWireRecord, EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{deed_content_hash, sign_deed_issue, sign_deed_transfer};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 /// A deed as the chain holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ pub fn check_deed_fields(collection: &str, title: &str, content: &str) -> Result
 
 /// Reads a 64-hex deed or endorsement id.
 pub fn parse_id(text: &str) -> Result<Hash32, String> {
-    xcr_types::decode_hex_array::<32>(text.trim())
+    xcr_primitives::decode_hex_array::<32>(text.trim())
         .map(Hash32::from_bytes)
         .ok_or_else(|| String::from("An id is 64 characters of 0-9 and a-f."))
 }

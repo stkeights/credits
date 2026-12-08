@@ -38,15 +38,15 @@
 //! The running node asks the downloaded binary, in a separate process, for its money-rule
 //! report on a fresh random challenge (`<bin> --constitution-report <challenge>`), computes its
 //! own report for the same challenge, and refuses the release if they disagree
-//! ([`xcr_net_operator::constitution::check_successor_report`]). The report is the rules layer's
-//! ([`xcr_net_operator::constitution::money_report`]) plus the ledger's own pool check, which lives
+//! ([`xcr_epoch_kernel::constitution::check_successor_report`]). The report is the rules layer's
+//! ([`xcr_epoch_kernel::constitution::money_report`]) plus the ledger's own pool check, which lives
 //! outside the kernel.
 
 use super::*;
 use std::io::Read;
 use std::process::Stdio;
 
-use xcr_net_operator::constitution::{check_successor_report, money_report};
+use xcr_epoch_kernel::constitution::{check_successor_report, money_report};
 use xcr_wal_store::{LedgerState, WalRecord};
 
 /// How long a release may take to answer the challenge.
@@ -91,7 +91,7 @@ pub fn node_money_report(challenge: &Hash32) -> Vec<String> {
 
 /// Answers `--constitution-report <hex>`: the report, one line each, or an error.
 pub fn print_money_report(challenge_hex: &str) -> Result<(), String> {
-    let challenge = xcr_types::decode_hex_array::<32>(challenge_hex.trim())
+    let challenge = xcr_primitives::decode_hex_array::<32>(challenge_hex.trim())
         .ok_or_else(|| "the challenge must be 32 bytes of hex".to_owned())?;
     for line in node_money_report(&Hash32(challenge)) {
         println!("{line}");
@@ -185,7 +185,7 @@ pub fn run_constitution_check(
     first_seen_epoch: u64,
 ) -> Result<Option<u64>, String> {
     let challenge = fresh_challenge();
-    let hex = xcr_types::hex_encode(challenge.as_bytes());
+    let hex = xcr_primitives::hex_encode(challenge.as_bytes());
     let printed = run_bounded(staged_bin, &["--constitution-report", &hex], REPORT_TIMEOUT)?;
     let theirs: Vec<String> = printed.lines().map(str::to_owned).collect();
     if theirs.last().map(String::as_str) != Some(REPORT_END) {
@@ -194,7 +194,7 @@ pub fn run_constitution_check(
     let own = node_money_report(&challenge);
     check_successor_report(&own, &theirs, network, first_seen_epoch)
         .map_err(|violation| format!("money rules broken: {violation}"))?;
-    Ok(xcr_net_operator::constitution::first_new_rule_epoch(
+    Ok(xcr_epoch_kernel::constitution::first_new_rule_epoch(
         &own, &theirs, network,
     ))
 }

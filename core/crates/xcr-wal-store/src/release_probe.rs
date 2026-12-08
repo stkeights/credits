@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{AccountState, Address, Amount, EpochId, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::ledger::{PreflightStop, group_pending_path};
 use crate::wal_frame_io::{WalFrame, record_checksum_16};

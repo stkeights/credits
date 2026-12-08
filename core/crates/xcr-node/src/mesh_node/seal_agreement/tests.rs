@@ -641,7 +641,7 @@ fn a_validator_checks_the_time_a_seal_carries() {
 /// Proves CLAIM-SAFE-10.
 #[test]
 fn consensus_time_moves_at_least_a_second_and_at_most_three_epochs_per_seal() {
-    use xcr_net_operator::seal::{proposed_seal_time, seal_time_cap_secs};
+    use xcr_epoch_kernel::seal::{proposed_seal_time, seal_time_cap_secs};
     let b = bench(2);
     let known = settled_knowledge(&b);
     let shares = select_seal_shares(&b.dag, &b.meta);

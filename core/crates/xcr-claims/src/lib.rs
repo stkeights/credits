@@ -161,6 +161,7 @@ impl Proof {
                     || test_path.starts_with("crates/xcr-node-ledger/")
                     || test_path.starts_with("crates/xcr-node-update-daemon/")
                     || test_path.starts_with("crates/xcr-net-operator/")
+                    || test_path.starts_with("crates/xcr-epoch-kernel/")
                     || test_path.starts_with("crates/xcr-seal-kernel/")
             }
             Self::Network => test_path.starts_with("crates/xcr-testnet/"),

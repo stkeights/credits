@@ -54,7 +54,7 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
 fn anchors_line() -> String {
     let now = Instant::now();
     let bad = AnchorSet::from_text("not an anchor", now);
-    let identity = xcr_types::hex_encode(&[0x11; 32]);
+    let identity = xcr_primitives::hex_encode(&[0x11; 32]);
     let good = AnchorSet::from_text(&format!("1.1.1.1:9730 {identity}"), now);
     format!(
         "mesh.anchors bad={} good={}",

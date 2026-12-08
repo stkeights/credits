@@ -38,10 +38,8 @@
 use super::*;
 use std::fs;
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::onchain_names::{
-    sign_handle_register, sign_handle_release, sign_handle_transfer,
-};
-use xcr_types::{AccountState, EpochId};
+use xcr_contracts::handles::{sign_handle_register, sign_handle_release, sign_handle_transfer};
+use xcr_primitives::{AccountState, EpochId};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB2; 32];
@@ -234,11 +232,11 @@ fn a_funded_dormant_wallet_keeps_its_handle_and_an_empty_one_frees_it_after_five
     let r = rules();
     assert_eq!(
         r.handle_expiry.dormancy_epochs,
-        xcr_contracts::onchain_names::DEFAULT_HANDLE_LEASE_EPOCHS
+        xcr_contracts::handles::DEFAULT_HANDLE_LEASE_EPOCHS
     );
     assert_eq!(
         r.handle_expiry.grace_epochs,
-        xcr_contracts::onchain_names::DEFAULT_HANDLE_GRACE_EPOCHS
+        xcr_contracts::handles::DEFAULT_HANDLE_GRACE_EPOCHS
     );
     assert!(
         run(

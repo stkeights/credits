@@ -41,8 +41,8 @@ use std::path::Path;
 
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_request_handlers::pq_pool::CorruptFrontier;
-use xcr_types::{Address, ChainDomain};
+use xcr_primitives::{Address, ChainDomain};
+use xcr_state_transition::pq_pool::CorruptFrontier;
 use xcr_wal_store::PersistentLedger;
 
 use crate::StealthAnnouncement;
@@ -50,9 +50,9 @@ use crate::inheritance::pay_estate;
 
 // For the tests, which `use super::*`.
 #[cfg(test)]
-use xcr_stark::pool_tx::PoolTx;
+use xcr_primitives::{Amount, Hash32};
 #[cfg(test)]
-use xcr_types::{Amount, Hash32};
+use xcr_stark_circuits::pool_tx::PoolTx;
 #[cfg(test)]
 use xcr_wal_store::WalRecord;
 
@@ -85,7 +85,7 @@ pub fn execute_pq_pool_rpc(
 /// Outcome of an RPC that may mutate ledger state and emit new stealth announcements.
 pub type PoolRpcOutcome = (NodeRpcResponse, bool, Vec<(Address, StealthAnnouncement)>);
 
-/// Full quantum-safe pool RPC handler (the rules are `xcr_request_handlers::pq_pool`), supporting Branch-B
+/// Full quantum-safe pool RPC handler (the rules are `xcr_state_transition::pq_pool`), supporting Branch-B
 /// `LegacyPoolSweep` stealth announcements: a legacy sweep's estate is paid out here, after
 /// the pool record and before the reply.
 #[allow(clippy::too_many_arguments)]
@@ -108,7 +108,7 @@ pub fn execute_pq_pool_rpc_full(
             unsettled_fee_bits,
             // The pool's rules read no clock (a deposit's daily limit is the ledger's), so the
             // context's time is never used here.
-            &xcr_request_handlers::Ctx::new(rules, 0),
+            &xcr_state_transition::Ctx::new(rules, 0),
         )
     })
 }
@@ -120,20 +120,20 @@ fn execute_pq_pool_rpc_full_unchecked(
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
     unsettled_fee_bits: &mut i64,
-    ctx: &xcr_request_handlers::Ctx,
+    ctx: &xcr_state_transition::Ctx,
 ) -> io::Result<Option<PoolRpcOutcome>> {
     let (outcome, estate) = match req {
         NodeRpcRequest::PqPoolTransact { tx_bytes } => {
-            let t = xcr_request_handlers::pq_pool::transact(chain, tx_bytes, ledger, ctx)
+            let t = xcr_state_transition::pq_pool::transact(chain, tx_bytes, ledger, ctx)
                 .map_err(corrupt)?;
             (t.outcome, t.estate)
         }
         NodeRpcRequest::GetPqPoolNotes { start_index } => (
-            xcr_request_handlers::pq_pool::notes(*start_index, ledger).map_err(corrupt)?,
+            xcr_state_transition::pq_pool::notes(*start_index, ledger).map_err(corrupt)?,
             None,
         ),
         NodeRpcRequest::CheckPqNullifiers { nullifiers } => (
-            xcr_request_handlers::pq_pool::nullifier_status(nullifiers, ledger),
+            xcr_state_transition::pq_pool::nullifier_status(nullifiers, ledger),
             None,
         ),
         _ => return Ok(None),
@@ -149,16 +149,16 @@ fn execute_pq_pool_rpc_full_unchecked(
     .map(Some)
 }
 
-pub use xcr_request_handlers::pq_pool::RootCheck;
+pub use xcr_state_transition::pq_pool::RootCheck;
 
-/// Applies a decoded pool transaction: every check of the pool's rules (`xcr_request_handlers::pq_pool`),
+/// Applies a decoded pool transaction: every check of the pool's rules (`xcr_state_transition::pq_pool`),
 /// the deposit gate included, with the roots `roots` allows. `proof_verified` skips verifying
 /// the proof a second time when the caller has just verified it against the same transaction.
 /// The caller wraps it in [`crate::conserving`].
 #[allow(clippy::too_many_arguments)]
 pub fn apply_decoded_pool_tx(
     chain: &ChainDomain,
-    tx: &xcr_stark::pool_tx::PoolTx,
+    tx: &xcr_stark_circuits::pool_tx::PoolTx,
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
@@ -167,8 +167,8 @@ pub fn apply_decoded_pool_tx(
     roots: RootCheck<'_>,
     proof_verified: bool,
 ) -> io::Result<PoolRpcOutcome> {
-    let ctx = xcr_request_handlers::Ctx::new(rules, 0);
-    let t = xcr_request_handlers::pq_pool::transact_decoded(
+    let ctx = xcr_state_transition::Ctx::new(rules, 0);
+    let t = xcr_state_transition::pq_pool::transact_decoded(
         chain,
         tx,
         ledger,
@@ -189,18 +189,18 @@ pub fn apply_decoded_pool_tx(
 
 /// Writes what the pool's rules decided, pays a legacy sweep's estate, and returns the reply.
 fn write_outcome(
-    outcome: xcr_request_handlers::Outcome,
-    estate: Option<xcr_request_handlers::pq_pool::EstatePayout>,
+    outcome: xcr_state_transition::Outcome,
+    estate: Option<xcr_state_transition::pq_pool::EstatePayout>,
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
     unsettled_fee_bits: &mut i64,
 ) -> io::Result<PoolRpcOutcome> {
     let change = match outcome {
-        xcr_request_handlers::Outcome::Answer(response) => {
+        xcr_state_transition::Outcome::Answer(response) => {
             return Ok((response, false, Vec::new()));
         }
-        xcr_request_handlers::Outcome::Write(change) => change,
+        xcr_state_transition::Outcome::Write(change) => change,
     };
     for split in &change.fees {
         crate::add_unsettled_fee(unsettled_fee_bits, split);
@@ -234,10 +234,10 @@ fn write_outcome(
 mod tests {
     use super::*;
     use xcr_crypto::{Keypair, SignatureScheme};
-    use xcr_stark::pool::{NoteFrontier, NoteTree, SpendingKey, anchor_key, create_note};
-    use xcr_stark::pool_air::SpendInput;
-    use xcr_stark::pool_tx::{Deposit, build_pool_tx, build_pool_tx_in_era};
-    use xcr_types::AccountState;
+    use xcr_primitives::AccountState;
+    use xcr_stark_circuits::pool::{NoteFrontier, NoteTree, SpendingKey, anchor_key, create_note};
+    use xcr_stark_circuits::pool_air::SpendInput;
+    use xcr_stark_circuits::pool_tx::{Deposit, build_pool_tx, build_pool_tx_in_era};
 
     const FEE: u64 = 10;
 
@@ -357,8 +357,8 @@ mod tests {
     }
 
     /// The encrypted note at `pos`, as the node serves it.
-    fn note_from_ledger(w: &World, pos: u32) -> xcr_stark::pool::EncryptedNote {
-        xcr_stark::pool_tx::note_from_bytes(&w.ledger.pq_pool_notes[pos as usize]).unwrap()
+    fn note_from_ledger(w: &World, pos: u32) -> xcr_stark_circuits::pool::EncryptedNote {
+        xcr_stark_circuits::pool_tx::note_from_bytes(&w.ledger.pq_pool_notes[pos as usize]).unwrap()
     }
 
     fn accept_deposit(w: &mut World, amount: u64, seed: u8) -> u32 {
@@ -373,7 +373,7 @@ mod tests {
         w: &mut World,
         amount: u64,
         seed: u8,
-    ) -> (PoolTx, Vec<xcr_stark::pool::Note>) {
+    ) -> (PoolTx, Vec<xcr_stark_circuits::pool::Note>) {
         let chain = crate::test_chain();
         let half = (amount - FEE) / 2;
         let a = create_note(&w.alice.address(), half, b"", &[seed; 32]).unwrap();
@@ -438,7 +438,10 @@ mod tests {
         let mut w = world("note_eras");
         // A note tree one note short of full (`2^32 - 1` notes), as the ledger would hold it.
         let mut almost_full = ((1u64 << 32) - 1).to_le_bytes().to_vec();
-        almost_full.extend(std::iter::repeat_n(0u8, 32 * xcr_stark::pool::TREE_DEPTH));
+        almost_full.extend(std::iter::repeat_n(
+            0u8,
+            32 * xcr_stark_circuits::pool::TREE_DEPTH,
+        ));
         let start = NoteFrontier::from_bytes(&almost_full).unwrap();
         w.ledger
             .append(WalRecord::UpsertPqPool {

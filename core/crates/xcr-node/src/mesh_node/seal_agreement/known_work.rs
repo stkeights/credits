@@ -33,11 +33,11 @@
 // ============================================================================================== //
 
 //! The work a validator expects a seal to credit: each author's weight as this node has seen
-//! it, and since when. Which shares a seal holds is decided by `xcr_net_operator::seal_shares`.
+//! it, and since when. Which shares a seal holds is decided by `xcr_epoch_kernel::seal_shares`.
 
 use super::*;
 
-pub(super) use xcr_net_operator::seal_shares::*;
+pub(super) use xcr_epoch_kernel::seal_shares::*;
 
 /// How long a validator must have known of an author's work before it insists a seal credits
 /// it: long enough for gossip to have carried that work to an honest proposer.

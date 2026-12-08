@@ -39,7 +39,7 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-use xcr_types::{Address, Amount, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger::PersistentLedger;
 use crate::wal_damage::cut_wal_at_damage;

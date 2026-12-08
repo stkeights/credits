@@ -37,8 +37,8 @@ use std::io;
 use std::net::SocketAddr;
 
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::sign_lane_advance;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::wallet_file::{WalletFile, load_wallet_seed};

@@ -46,7 +46,7 @@
 //!    atomic swaps.
 
 use xcr_crypto::{ct_eq_slice, sha256};
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 

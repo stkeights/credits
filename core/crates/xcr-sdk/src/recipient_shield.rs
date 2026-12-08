@@ -84,7 +84,7 @@ use std::path::Path;
 
 use xcr_consensus::{CancelWindowRules, NetworkProfile};
 use xcr_crypto::{PublicKey, SignatureScheme, ct_eq_slice, domain_hash, os_random_fill};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::address_check::{KnownRecipient, RecipientCheck, canonical_address, check_recipient};
 use crate::cancellable_sends::{

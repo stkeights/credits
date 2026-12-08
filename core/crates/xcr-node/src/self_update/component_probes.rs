@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_crypto::{Keypair, SignatureScheme};
-use xcr_types::{Amount, EpochId, Hash32};
+use xcr_primitives::{Amount, EpochId, Hash32};
 use xcr_wal_store::PersistentLedger;
 
 use xcr_self_update::auto_update_mode_from_env_value;
@@ -18,24 +18,25 @@ use xcr_self_update::{AutoUpdateMode, is_release_side_document};
 
 pub(super) fn component_lines() -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
-    lines.extend(xcr_types::release_probe()?);
+    lines.extend(xcr_primitives::release_probe()?);
     lines.extend(xcr_codec::release_probe()?);
-    lines.extend(xcr_os_rng::release_probe()?);
+    lines.extend(xcr_csprng::release_probe()?);
     lines.extend(xcr_crypto::release_probe()?);
     lines.extend(xcr_ponc::release_probe()?);
-    lines.extend(xcr_zk::release_probe()?);
+    lines.extend(xcr_bulletproofs::release_probe()?);
     lines.extend(xcr_consensus::release_probe()?);
     lines.extend(xcr_p2p::release_probe()?);
-    lines.extend(xcr_net_protocol::release_probe()?);
+    lines.extend(xcr_wire_protocol::release_probe()?);
     lines.extend(xcr_state::release_probe()?);
     lines.extend(xcr_wal_store::release_probe()?);
     lines.extend(xcr_contracts::release_probe()?);
     lines.extend(xcr_release::release_probe()?);
     lines.extend(xcr_secrets::release_probe()?);
     lines.extend(xcr_stark::release_probe()?);
+    lines.extend(xcr_stark_circuits::release_probe()?);
     lines.extend(xcr_gpu_sys::release_probe()?);
     lines.extend(kernel_lines()?);
-    lines.extend(xcr_request_handlers::release_probe()?);
+    lines.extend(xcr_state_transition::release_probe()?);
     lines.extend(xcr_durable_fs::release_probe()?);
     lines.extend(node_lines()?);
     lines.extend(crate::mesh_node::mesh_component_lines()?);
@@ -43,7 +44,7 @@ pub(super) fn component_lines() -> Result<Vec<String>, String> {
 }
 
 fn kernel_lines() -> Result<Vec<String>, String> {
-    xcr_net_operator::release_probe()
+    xcr_epoch_kernel::release_probe()
 }
 
 fn node_lines() -> Result<Vec<String>, String> {
@@ -203,7 +204,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     lines.push("node.genesis_unlock empty_refused verifier_refused".to_owned());
 
     let grant = limited_grant();
-    let (spend, expiry) = xcr_request_handlers::limited_keys::effective_limits(&ledger, &grant);
+    let (spend, expiry) = xcr_state_transition::session_keys::effective_limits(&ledger, &grant);
     if spend != grant.max_spend || expiry != grant.expiry_unix {
         return Err(
             "node.guardian_and_family ignored a grant that is not on the ledger".to_owned(),
@@ -218,7 +219,7 @@ fn node_lines() -> Result<Vec<String>, String> {
             version: 1,
         },
     );
-    let (spend, _) = xcr_request_handlers::limited_keys::effective_limits(&ledger, &grant);
+    let (spend, _) = xcr_state_transition::session_keys::effective_limits(&ledger, &grant);
     if spend != Amount::from_bits(1) {
         return Err("node.guardian_and_family ignored the limit stored for a grant".to_owned());
     }
@@ -403,10 +404,10 @@ fn node_lines() -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn limited_grant() -> xcr_contracts::limited_keys::LimitedKeyGrant {
+fn limited_grant() -> xcr_contracts::session_keys::LimitedKeyGrant {
     let owner = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x71; 32]);
     let session = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x72; 32]);
-    xcr_contracts::limited_keys::LimitedKeyGrant {
+    xcr_contracts::session_keys::LimitedKeyGrant {
         session_id: Hash32([0x73; 32]),
         owner: owner.address(),
         owner_pubkey: owner.public_key(),
