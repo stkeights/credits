@@ -70,19 +70,3 @@ jobs:
         with:
           command: check advisories bans licenses sources
           arguments: --locked
-
-  swap-contract:
-    name: Swap contract (solc + EVM tests)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - name: Install solc and the test EVM
-        working-directory: swaps
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Compile and test CreditAtomicSwap.sol
-        working-directory: swaps
-        run: |
-          node --version
-          npm test

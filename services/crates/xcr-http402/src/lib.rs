@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Credits
+
+//! Native `HTTP 402 Payment Required`, Model Context Protocol (`MCP`) scoped AI-agent spending
+//! guardrails, metered payment-channel streaming, and `<xcr-micropass>` capability.
+
+#![forbid(unsafe_code)]
+
+pub mod agent_allowance;
+pub mod channel_accounting;
+pub mod http402_auth;
+pub mod mcp_jsonrpc;
+pub mod micropass;
+pub mod stream_client;
+pub mod stream_persistence;
+pub mod stream_server;
+pub mod unit_framer;
+
+#[allow(deprecated)]
+pub use agent_allowance::{
+    AGENT_CHANNEL_EXTRA_SECS, APPROVAL_TTL_SECS, AgentStreamChannel, ApprovalState,
+    MAX_AGENT_STREAM_CHANNELS, MAX_PENDING_APPROVALS, PendingApproval, ScopedAgentAccount,
+    ScopedAgentPocket, ScopedAgentPolicy, agent_overview_json, policy_from_query,
+};
+pub use channel_accounting::{
+    ChannelState, SETTLE_MARGIN_SECS, STREAM_CHALLENGE_TTL_SECS, STREAM_SCHEME, StreamChallenge,
+    StreamIncome, StreamOpenRequest, StreamResource, StreamTerms, VoucherError,
+};
+pub use http402_auth::{DEFAULT_402_TTL_SECS, Http402Challenge, Http402Credential, Http402Gate};
+pub use mcp_jsonrpc::{
+    handle_mcp_jsonrpc, handle_mcp_jsonrpc_opt_gate, handle_mcp_jsonrpc_with_streams,
+};
+pub use stream_server::{
+    Allowance, MAX_PENDING_SETTLEMENTS, MAX_STREAM_SESSIONS, StreamHub, now_unix, serve_stream,
+};
+pub use unit_framer::{MAX_UNIT_BYTES, StreamUnit, UnitFramer};

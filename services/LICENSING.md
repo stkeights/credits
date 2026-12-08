@@ -20,14 +20,16 @@ Everything in this repository is free and open-source software, licensed under t
 
 ## Third-party code
 
-This repository builds `xcr-gateway` with zero external crates.io dependencies (`Cargo.lock`
-contains only `xcr-gateway` and the pinned workspace crates of
-[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)). The Node.js packages under `swaps/`
-(`solc` and the in-process EVM test runner, pinned in `swaps/package-lock.json`) are used only to
-compile and test `swaps/CreditAtomicSwap.sol` during development and CI; nothing shipped in
-`xcr-gateway` links against or distributes them. Third-party UI and platform libraries used by
-Credits Desktop and Credits Mobile are documented in
+This repository builds `xcr-gateway` and its workspace crates (`xcr-http-kit`,
+`xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) with zero external
+crates.io dependencies (`Cargo.lock` contains only the gateway crates and the pinned workspace
+crates of [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and
+[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)). The loopback browser wallet lives in
+[`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet), the keyless network
+explorer in [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer), and the Solidity
+atomic-swap contract and its Node.js test tooling in
+[`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps).
+Third-party UI and platform libraries used by Credits Desktop and Credits Mobile are documented in
 [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop),
 [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios),
 [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android), and

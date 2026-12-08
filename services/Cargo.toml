@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/xcr-http-kit",
+    "crates/xcr-tx-broadcaster",
+    "crates/xcr-merchant-pos",
+    "crates/xcr-http402",
     "crates/xcr-gateway",
 ]
 
