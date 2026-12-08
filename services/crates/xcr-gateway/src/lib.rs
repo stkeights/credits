@@ -31,6 +31,12 @@ pub use xcr_http_kit::{
     operator, percent_decode, query_param, server, write_http_response,
 };
 pub use xcr_http402::micropass;
+pub use xcr_http402::reverse_proxy::{
+    self, DEFAULT_MAX_PROXY_RESPONSE_BYTES, DEFAULT_PROXY_MOUNT_PREFIX, DEFAULT_PROXY_PRICE_BITS,
+    DEFAULT_PROXY_TIMEOUT, HEADER_PAID_BITS, HEADER_PAYMENT_ID, HEADER_PAYMENT_MODE,
+    HEADER_STREAM_VOUCHER, PaidProxyConfig, PaymentMode, ProxiedHttpResponse, ProxyError,
+    UpstreamTarget, forward_paid_request,
+};
 pub use xcr_merchant_pos::{hmac, merchant};
 pub use xcr_tx_broadcaster::tx_broadcaster;
 pub use xcr_tx_broadcaster::tx_broadcaster as relay;

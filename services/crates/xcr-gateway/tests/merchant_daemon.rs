@@ -389,7 +389,7 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_account() 
     }
     let dir = temp_dir("travel_rule");
     let d = spawn_daemon(
-        "exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket",
+        "exchange_receives_travel_rule_details_with_a_deposit_to_its_public_account",
         &dir,
     );
     let node = d.addr;

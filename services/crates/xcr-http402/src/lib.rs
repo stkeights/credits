@@ -11,6 +11,7 @@ pub mod channel_accounting;
 pub mod http402_auth;
 pub mod mcp_jsonrpc;
 pub mod micropass;
+pub mod reverse_proxy;
 pub mod stream_client;
 pub mod stream_persistence;
 pub mod stream_server;
@@ -29,6 +30,13 @@ pub use channel_accounting::{
 pub use http402_auth::{DEFAULT_402_TTL_SECS, Http402Challenge, Http402Credential, Http402Gate};
 pub use mcp_jsonrpc::{
     handle_mcp_jsonrpc, handle_mcp_jsonrpc_opt_gate, handle_mcp_jsonrpc_with_streams,
+};
+pub use reverse_proxy::{
+    DEFAULT_MAX_PROXY_RESPONSE_BYTES, DEFAULT_PROXY_MOUNT_PREFIX, DEFAULT_PROXY_PRICE_BITS,
+    DEFAULT_PROXY_TIMEOUT, HEADER_PAID_BITS, HEADER_PAYMENT_ID, HEADER_PAYMENT_MODE,
+    HEADER_STREAM_VOUCHER, PaidProxyConfig, PaymentMode, ProxiedHttpResponse, ProxyError,
+    UpstreamTarget, extract_raw_headers, forward_paid_request, split_and_validate_target,
+    validate_upstream_ip,
 };
 pub use stream_server::{
     Allowance, MAX_PENDING_SETTLEMENTS, MAX_STREAM_SESSIONS, StreamHub, now_unix, serve_stream,

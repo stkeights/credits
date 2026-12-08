@@ -17,8 +17,8 @@ use xcr_crypto::{
 };
 use xcr_http_kit::{UnlockRateLimiter, json_escape, percent_decode, query_param};
 use xcr_http402::{
-    Http402Gate, ScopedAgentAccount, ScopedAgentPolicy, StreamChallenge, StreamHub,
-    StreamOpenRequest, StreamResource, VoucherError, now_unix as stream_now_unix,
+    Http402Gate, PaidProxyConfig, ScopedAgentAccount, ScopedAgentPolicy, StreamChallenge,
+    StreamHub, StreamOpenRequest, StreamResource, VoucherError, now_unix as stream_now_unix,
 };
 use xcr_merchant_pos::outbox::WebhookOutbox;
 use xcr_merchant_pos::{
@@ -65,6 +65,7 @@ pub struct HeadlessGateway {
     pub agent_account: ScopedAgentAccount,
     pub stream_resources: Vec<StreamResource>,
     pub stream_hub: Option<Arc<StreamHub>>,
+    pub paid_proxy: Option<PaidProxyConfig>,
 }
 
 fn now_unix() -> u64 {
@@ -186,6 +187,7 @@ impl HeadlessGateway {
                     ),
                     stream_resources: Vec::new(),
                     stream_hub: None,
+                    paid_proxy: None,
                 }),
                 Err(e) => Err(e),
             }
@@ -315,6 +317,7 @@ impl HeadlessGateway {
             agent_account,
             stream_resources: Vec::new(),
             stream_hub: None,
+            paid_proxy: None,
         })
     }
 
@@ -693,6 +696,37 @@ impl HeadlessGateway {
             hub.spawn_housekeeping();
             self.stream_hub = Some(hub);
         }
+        if self.stream_resources.is_empty()
+            && !self.sidecar_path("stream-vouchers").is_dir()
+            && self
+                .stream_hub
+                .as_ref()
+                .is_some_and(|h| h.pending_settlements() == 0 && h.channels_awaiting_expiry() == 0)
+        {
+            return None;
+        }
+        self.stream_hub.clone()
+    }
+
+    /// Returns (or initializes on demand) the gateway's [`StreamHub`] for verifying
+    /// `X-Credits-Stream-Voucher` headers on paid reverse-proxy routes, even when no `--stream`
+    /// resources were configured.
+    pub fn proxy_stream_hub(&mut self) -> Option<Arc<StreamHub>> {
+        if self.stream_hub.is_none()
+            && self.unlocked_seed.is_some()
+            && let Some(account_addr) = self.account_addr
+        {
+            let store = self.sidecar_path("stream-vouchers");
+            let hub = StreamHub::new(
+                self.stream_resources.clone(),
+                account_addr,
+                self.network.chain_domain(),
+                self.node_addr,
+                Some(store),
+            );
+            hub.spawn_housekeeping();
+            self.stream_hub = Some(hub);
+        }
         self.stream_hub.clone()
     }
 
@@ -700,7 +734,12 @@ impl HeadlessGateway {
         let Some(seed) = self.unlocked_seed.as_ref().map(|s| *s.as_bytes()) else {
             return;
         };
-        let Some(hub) = self.stream_hub() else {
+        let hub = if self.stream_hub.is_some() {
+            self.stream_hub.clone()
+        } else {
+            self.stream_hub()
+        };
+        let Some(hub) = hub else {
             return;
         };
         let mut income = Vec::new();

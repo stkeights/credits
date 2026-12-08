@@ -17,8 +17,8 @@ use xcr_sdk::{PayChanVoucher, hex_encode, paychan_reclaim_opens_at};
 use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::channel_accounting::{
-    ChannelState, OpenChannel, STREAM_CHALLENGE_TTL_SECS, StreamChallenge, StreamIncome,
-    StreamOpenRequest, StreamResource, VoucherError,
+    ChannelState, OpenChannel, SETTLE_MARGIN_SECS, STREAM_CHALLENGE_TTL_SECS, StreamChallenge,
+    StreamIncome, StreamOpenRequest, StreamResource, VoucherError,
 };
 use crate::stream_persistence::StreamStore;
 use crate::unit_framer::{MAX_UNIT_BYTES, StreamUnit, UnitFramer};
@@ -102,6 +102,9 @@ struct HubState {
     ended: VecDeque<EndedSession>,
     /// Highest vouchers of finished sessions, not yet settled on chain.
     pending: BTreeMap<Hash32, PayChanVoucher>,
+    /// Highest vouchers accepted on per-request reverse-proxy calls (`X-Credits-Stream-Voucher`),
+    /// held open for subsequent 0-RTT calls until settlement margin or gateway shutdown.
+    proxy_vouchers: BTreeMap<Hash32, (PayChanVoucher, u64)>,
     channels: BTreeMap<Hash32, KnownChannel>,
     /// Channels sessions were opened on, until their payers may reclaim them.
     open_channels: BTreeMap<Hash32, OpenChannel>,
@@ -152,6 +155,7 @@ impl StreamHub {
                 sessions: BTreeMap::new(),
                 ended: VecDeque::new(),
                 pending,
+                proxy_vouchers: BTreeMap::new(),
                 channels: BTreeMap::new(),
                 open_channels,
                 income,
@@ -184,7 +188,18 @@ impl StreamHub {
     /// One round of housekeeping: see [`Self::spawn_housekeeping`].
     pub fn housekeeping(&self, now: u64) {
         let (expired, pending): (Vec<String>, Vec<Hash32>) = {
-            let st = self.lock();
+            let mut st = self.lock();
+            let due_proxy: Vec<Hash32> = st
+                .proxy_vouchers
+                .iter()
+                .filter(|(_, (_, exp))| now.saturating_add(SETTLE_MARGIN_SECS) >= *exp)
+                .map(|(cid, _)| *cid)
+                .collect();
+            for cid in due_proxy {
+                if let Some((v, _)) = st.proxy_vouchers.remove(&cid) {
+                    st.pending.insert(cid, v);
+                }
+            }
             (
                 st.sessions
                     .iter()
@@ -203,6 +218,181 @@ impl StreamHub {
         self.forget_reclaimable_channels(now);
     }
 
+    /// Settles all accumulated per-request reverse-proxy vouchers (`X-Credits-Stream-Voucher`).
+    pub fn flush_proxy_vouchers(&self) {
+        let channel_ids: Vec<Hash32> = {
+            let mut st = self.lock();
+            let drained = std::mem::take(&mut st.proxy_vouchers);
+            let mut ids = Vec::with_capacity(drained.len());
+            for (cid, (v, _)) in drained {
+                st.pending.insert(cid, v);
+                ids.push(cid);
+            }
+            ids
+        };
+        for cid in channel_ids {
+            self.settle(&cid);
+        }
+    }
+
+    /// Verifies and deducts `required_bits` from a funded payment-channel voucher presented via
+    /// `X-Credits-Stream-Voucher` on a paid reverse-proxy HTTP request. Returns
+    /// `(channel_id, paid_delta_bits)`.
+    pub fn redeem_proxy_voucher(
+        &self,
+        voucher_uri: &str,
+        required_bits: u64,
+        resource: &str,
+        now: u64,
+    ) -> Result<(Hash32, u64), String> {
+        let v = PayChanVoucher::from_uri(voucher_uri.trim())
+            .ok_or_else(|| "malformed xcrchan1_ payment-channel voucher".to_owned())?;
+        let need_lookup = {
+            let st = self.lock();
+            if st
+                .sessions
+                .values()
+                .any(|s| s.channel.channel_id == v.channel_id)
+            {
+                return Err(
+                    "payment channel is currently bound to an active stream session".into(),
+                );
+            }
+            if st.pending.len() >= MAX_PENDING_SETTLEMENTS {
+                return Err("settlement backlog is full; try again later".into());
+            }
+            !st.channels.contains_key(&v.channel_id)
+        };
+
+        if need_lookup {
+            let listed =
+                match rpc_call(self.node_addr, &NodeRpcRequest::GetPayChannels, RPC_TIMEOUT) {
+                    Ok(NodeRpcResponse::PayChannelList { channels }) => {
+                        channels.into_iter().find(|c| c.0 == v.channel_id)
+                    }
+                    Err(e) => return Err(format!("node unreachable for channel lookup: {e}")),
+                    Ok(_) => return Err("unexpected reply from node during channel lookup".into()),
+                };
+            let Some((_, _, payer_pubkey, payee, left, expiry_unix, closed, settled)) = listed
+            else {
+                return Err("payment channel not found on node".into());
+            };
+            if closed {
+                return Err("payment channel is already closed".into());
+            }
+            if payee != self.payee {
+                return Err("payment channel payee does not match this gateway".into());
+            }
+            let chan_state = ChannelState {
+                channel_id: v.channel_id,
+                payer_pubkey,
+                base_bits: settled.bits(),
+                capacity_bits: settled.bits().saturating_add(left.bits()),
+                expiry_unix,
+            };
+            self.remember_channel(&chan_state, resource);
+            let mut st = self.lock();
+            if st.channels.len() >= MAX_KNOWN_CHANNELS {
+                st.channels.retain(|_, k| k.expiry_unix > now);
+                if st.channels.len() >= MAX_KNOWN_CHANNELS {
+                    st.channels.pop_first();
+                }
+            }
+            st.channels.entry(v.channel_id).or_insert(KnownChannel {
+                payer_pubkey,
+                capacity_bits: chan_state.capacity_bits,
+                settled_bits: chan_state.base_bits,
+                expiry_unix,
+            });
+        }
+
+        let (known, floor_bits) = {
+            let st = self.lock();
+            let k = *st
+                .channels
+                .get(&v.channel_id)
+                .ok_or_else(|| "payment channel state unavailable".to_owned())?;
+            let floor = k
+                .settled_bits
+                .max(
+                    st.pending
+                        .get(&v.channel_id)
+                        .map_or(0, |pv| pv.cumulative_amount.bits()),
+                )
+                .max(
+                    st.proxy_vouchers
+                        .get(&v.channel_id)
+                        .map_or(0, |(pv, _)| pv.cumulative_amount.bits()),
+                );
+            (k, floor)
+        };
+
+        if now.saturating_add(SETTLE_MARGIN_SECS) > known.expiry_unix {
+            return Err("payment channel expires too soon to accept off-ledger voucher".into());
+        }
+        let cum_bits = v.cumulative_amount.bits();
+        if cum_bits <= floor_bits {
+            return Err(
+                "payment-channel voucher does not exceed previously redeemed balance (replay rejected)"
+                    .into(),
+            );
+        }
+        if cum_bits > known.capacity_bits {
+            return Err("payment-channel voucher exceeds channel deposit".into());
+        }
+        let min_required = required_bits.max(1);
+        let delta_bits = cum_bits - floor_bits;
+        if delta_bits < min_required {
+            return Err(format!(
+                "payment-channel voucher increment ({delta_bits} bits) is below required route price ({min_required} bits)"
+            ));
+        }
+        if !v.verify_offchain(
+            &self.chain,
+            &v.channel_id,
+            &known.payer_pubkey,
+            Amount::from_bits(known.capacity_bits),
+            Amount::from_bits(floor_bits),
+        ) {
+            return Err("invalid payment-channel voucher signature".into());
+        }
+
+        let mut st = self.lock();
+        if st
+            .sessions
+            .values()
+            .any(|s| s.channel.channel_id == v.channel_id)
+        {
+            return Err("payment channel is currently bound to an active stream session".into());
+        }
+        let latest_floor = known
+            .settled_bits
+            .max(
+                st.pending
+                    .get(&v.channel_id)
+                    .map_or(0, |pv| pv.cumulative_amount.bits()),
+            )
+            .max(
+                st.proxy_vouchers
+                    .get(&v.channel_id)
+                    .map_or(0, |(pv, _)| pv.cumulative_amount.bits()),
+            );
+        if latest_floor != floor_bits || cum_bits - latest_floor < min_required {
+            return Err(
+                "payment-channel voucher superseded by concurrent redemption (replay rejected)"
+                    .into(),
+            );
+        }
+        self.store_voucher(&v)
+            .map_err(|_| "voucher could not be persisted; try again".to_owned())?;
+        if let Some(rec) = st.open_channels.get_mut(&v.channel_id) {
+            rec.resource = resource.to_owned();
+        }
+        st.proxy_vouchers
+            .insert(v.channel_id, (v.clone(), known.expiry_unix));
+        Ok((v.channel_id, cum_bits - latest_floor))
+    }
+
     fn forget_reclaimable_channels(&self, now: u64) {
         let done: Vec<Hash32> = {
             let st = self.lock();
@@ -211,6 +401,7 @@ impl StreamHub {
                 .filter(|(id, ch)| {
                     now >= paychan_reclaim_opens_at(ch.expiry_unix)
                         && !st.pending.contains_key(*id)
+                        && !st.proxy_vouchers.contains_key(*id)
                         && !st.sessions.values().any(|s| s.channel.channel_id == **id)
                 })
                 .map(|(id, _)| *id)
@@ -465,6 +656,7 @@ impl StreamHub {
             .sessions
             .values()
             .any(|s| s.channel.channel_id == channel.channel_id)
+            || st.proxy_vouchers.contains_key(&channel.channel_id)
         {
             return Err("that channel already has an open stream session");
         }

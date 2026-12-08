@@ -10,9 +10,12 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process;
 
-use xcr_gateway::GatewayListeners;
 use xcr_gateway::headless_gateway::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::operator::{OperatorToken, agent_token_path_for_wallet, token_path_for_wallet};
+use xcr_gateway::{
+    DEFAULT_PROXY_MOUNT_PREFIX, DEFAULT_PROXY_PRICE_BITS, GatewayListeners, PaidProxyConfig,
+    UpstreamTarget,
+};
 
 fn secret_flag_refused(flag: &str) -> String {
     let instead = if flag == "--password" {
@@ -130,6 +133,52 @@ fn print_listeners(
     token
 }
 
+fn usage_text() -> &'static str {
+    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--admin-http 127.0.0.1:8081] \
+[--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] \
+[--password-file FILE | --password-stdin] [--webhook https://HOST/PATH] \
+[--webhook-secret-file FILE] \
+[--proxy-upstream http://127.0.0.1:8000[/BASE]] [--price-bits BITS] \
+[--proxy-prefix /PREFIX] [--proxy-route /PATH=BITS]... \
+[--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... \
+[--relay] [--data-dir PATH]\n\
+\n\
+Paid HTTP-402 Reverse Proxy Options:\n\
+  --proxy-upstream URL   Turnkey HTTP/1.1 upstream API to monetize (e.g. http://127.0.0.1:8000)\n\
+  --price-bits BITS      Default per-request price in bits (default: 100)\n\
+  --proxy-prefix PREFIX  Public mount prefix (default: /proxy, or /v1 for AI inference servers)\n\
+  --proxy-route P=BITS   Repeatable per-endpoint pricing override (e.g. /v1/chat=500)"
+}
+
+fn build_paid_proxy_config(
+    upstream_url: Option<&str>,
+    price_bits: Option<u64>,
+    prefix: Option<&str>,
+    routes: Vec<(String, xcr_types::Amount)>,
+) -> Result<Option<PaidProxyConfig>, String> {
+    let Some(raw_url) = upstream_url else {
+        if price_bits.is_some() || prefix.is_some() || !routes.is_empty() {
+            return Err(
+                "--price-bits, --proxy-prefix, and --proxy-route require --proxy-upstream http://HOST:PORT[/BASE]"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    };
+    let bits = price_bits.unwrap_or(DEFAULT_PROXY_PRICE_BITS);
+    if bits == 0 {
+        return Err("--price-bits must be at least 1".into());
+    }
+    let upstream = UpstreamTarget::parse(raw_url)
+        .map_err(|e| format!("invalid --proxy-upstream '{raw_url}': {e}"))?;
+    let mut cfg = PaidProxyConfig::new(upstream, xcr_types::Amount::from_bits(bits))
+        .with_mount_prefix(prefix.unwrap_or(DEFAULT_PROXY_MOUNT_PREFIX));
+    cfg.route_prices = routes;
+    cfg.validate()
+        .map_err(|e| format!("invalid paid reverse proxy configuration: {e}"))?;
+    Ok(Some(cfg))
+}
+
 fn main() {
     let mut public_bind: Option<String> = None;
     let mut admin_bind: Option<String> = None;
@@ -147,6 +196,10 @@ fn main() {
     let mut network = xcr_consensus::NetworkProfile::Mainnet;
     let mut explicit_network: Option<xcr_consensus::NetworkProfile> = None;
     let mut stream_resources = Vec::new();
+    let mut proxy_upstream: Option<String> = None;
+    let mut proxy_price_bits: Option<u64> = None;
+    let mut proxy_prefix: Option<String> = None;
+    let mut proxy_routes: Vec<(String, xcr_types::Amount)> = Vec::new();
 
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
@@ -154,6 +207,10 @@ fn main() {
         Some("--version" | "-V" | "version")
     ) {
         println!("xcr-gateway {}", xcr_types::FULL_VERSION);
+        return;
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        println!("{}", usage_text());
         return;
     }
 
@@ -238,6 +295,39 @@ fn main() {
                 }
                 i += 2;
             }
+            "--proxy-upstream" if i + 1 < args.len() => {
+                proxy_upstream = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--price-bits" if i + 1 < args.len() => {
+                let parsed: u64 = args[i + 1].parse().unwrap_or_else(|e| {
+                    eprintln!("invalid --price-bits '{}': {e}", args[i + 1]);
+                    process::exit(2);
+                });
+                if parsed == 0 {
+                    eprintln!("--price-bits must be at least 1");
+                    process::exit(2);
+                }
+                proxy_price_bits = Some(parsed);
+                i += 2;
+            }
+            "--proxy-prefix" if i + 1 < args.len() => {
+                proxy_prefix = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--proxy-route" if i + 1 < args.len() => {
+                match PaidProxyConfig::parse_route_price(&args[i + 1]) {
+                    Ok(entry) => proxy_routes.push(entry),
+                    Err(e) => {
+                        eprintln!(
+                            "invalid --proxy-route '{}': {e}\nExample: --proxy-route /v1/chat=500",
+                            args[i + 1]
+                        );
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--relay" => {
                 relay_mode = true;
                 i += 1;
@@ -256,13 +346,24 @@ fn main() {
                 process::exit(2);
             }
             other => {
-                eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--admin-http 127.0.0.1:8081] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password-file FILE | --password-stdin] [--webhook https://HOST/PATH] [--webhook-secret-file FILE] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--relay] [--data-dir PATH] (got '{other}')"
-                );
+                eprintln!("{}\n(got '{other}')", usage_text());
                 process::exit(2);
             }
         }
     }
+
+    let paid_proxy = match build_paid_proxy_config(
+        proxy_upstream.as_deref(),
+        proxy_price_bits,
+        proxy_prefix.as_deref(),
+        proxy_routes,
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(2);
+        }
+    };
 
     const MAKE_ONE: &str = "Use a long random value that your server also knows, for example the output of `openssl rand -hex 32`, and keep it private.";
     if let Some(url) = &webhook_url
@@ -292,6 +393,12 @@ fn main() {
         if admin_bind.is_some() {
             eprintln!(
                 "--admin-http / --wallet-http does not go with --relay: the relay holds no wallet. Use --http."
+            );
+            process::exit(2);
+        }
+        if paid_proxy.is_some() {
+            eprintln!(
+                "--proxy-upstream does not go with --relay: the keyless relay holds no wallet to issue HTTP 402 challenges."
             );
             process::exit(2);
         }
@@ -363,6 +470,15 @@ fn main() {
             res.terms.credit_units
         );
     }
+    if let Some(ref proxy) = paid_proxy {
+        println!(
+            "  Paid 402 proxy : {} -> {} (default {} bits, {} route overrides)",
+            proxy.mount_prefix,
+            proxy.upstream,
+            proxy.default_price.bits(),
+            proxy.route_prices.len()
+        );
+    }
     if let Err(err) = serve_live_wallet_gateway_with_options(
         listeners,
         &w_path,
@@ -376,6 +492,7 @@ fn main() {
             stream_resources,
             http402_prices: Vec::new(),
             operator_token,
+            paid_proxy,
         },
     ) {
         eprintln!("headless gateway error: {err}");
@@ -450,5 +567,40 @@ mod tests {
             "correct horse battery staple"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn paid_proxy_cli_flags_validate_and_default_cleanly() {
+        assert!(usage_text().contains("--proxy-upstream"));
+        assert!(usage_text().contains("--price-bits"));
+        assert!(usage_text().contains("--proxy-prefix"));
+        assert!(usage_text().contains("--proxy-route"));
+
+        assert_eq!(
+            build_paid_proxy_config(None, None, None, Vec::new()).unwrap(),
+            None
+        );
+        assert!(build_paid_proxy_config(None, Some(250), None, Vec::new()).is_err());
+        assert!(build_paid_proxy_config(None, None, Some("/v1"), Vec::new()).is_err());
+
+        let default_cfg = build_paid_proxy_config(
+            Some("http://127.0.0.1:8000"),
+            None,
+            None,
+            vec![PaidProxyConfig::parse_route_price("/v1/chat=500").unwrap()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(default_cfg.default_price.bits(), 100);
+        assert_eq!(default_cfg.mount_prefix, "/proxy");
+        assert_eq!(
+            default_cfg.price_for_path("/proxy/v1/chat"),
+            Some(xcr_types::Amount::from_bits(500))
+        );
+
+        assert!(
+            build_paid_proxy_config(Some("http://169.254.169.254:80"), None, None, Vec::new())
+                .is_err()
+        );
     }
 }
