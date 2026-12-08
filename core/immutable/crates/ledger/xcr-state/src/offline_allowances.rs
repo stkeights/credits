@@ -383,3 +383,271 @@ pub fn merge_partitioned_allowances(
     }
     Some(merged)
 }
+
+/// Network cap on one offline allowance at genesis: 100 XCR.
+///
+/// The same number as `xcr_consensus::rules::MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS`. This crate
+/// does not depend on `xcr-consensus`. A merge never accepts a total above this, even when both
+/// sides name a larger allowance.
+pub const MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS: u64 = 100 * xcr_primitives::BITS_PER_CREDIT;
+
+/// One offline spend observed on one side of a partition.
+///
+/// `nonce` is the payment counter. `payment_id` is that payment's id, so the same spend can be
+/// recognised on both sides, and two different payments that reused the counter cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OfflineAllowanceSpend {
+    pub nonce: u32,
+    pub payment_id: Hash32,
+    pub amount_bits: u64,
+}
+
+/// The spends one side of a partition recorded against one allowance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineAllowancePartition {
+    /// The allowance both sides must name, in bits. The merge enforces this or
+    /// [`MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS`], whichever is smaller.
+    pub allowance_bits: u64,
+    pub spends: Vec<OfflineAllowanceSpend>,
+}
+
+/// Spends both sides can keep after a long partition heals.
+///
+/// `spends` is sorted by nonce. Each nonce appears once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedOfflineAllowances {
+    /// The bound that was enforced.
+    pub allowance_bits: u64,
+    pub spends: Vec<OfflineAllowanceSpend>,
+    pub spent_bits: u64,
+}
+
+/// Why two partitioned offline spend sets cannot be merged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfflineAllowanceMergeReject {
+    /// The two sides did not lock the same allowance, so there is no single bound.
+    AllowanceMismatch,
+    /// A side, or the two sides together, spent more than the allowance.
+    OverAllowance,
+    /// One nonce was used for two different spends.
+    NonceReuse,
+}
+
+/// Merge the offline spends two sides of a long partition recorded for one allowance
+/// (`docs/LONG_TERM_SUSTAINABILITY.md` #26).
+///
+/// Accepts when both sides name the same allowance, each side's spends fit in it, and every
+/// nonce was used for only one spend. The same spend (same nonce, payment id and amount) may
+/// appear on both sides, or twice on one side: it is counted once, not dropped and not treated
+/// as a second payment. A nonce used for two different spends is rejected, and so is a total
+/// above the allowance. The allowance cannot exceed [`MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS`].
+///
+/// Spends are sorted by nonce before they are compared, so the same inputs always produce the
+/// same output, whichever side is listed first and whatever order equal nonces were given in.
+/// This does not credit accounts. [`merge_partitioned_allowances`] still flags a conflict and
+/// keeps the claims; this function is the rule that refuses the merge instead.
+pub fn merge_offline_allowances(
+    local: &OfflineAllowancePartition,
+    remote: &OfflineAllowancePartition,
+) -> Result<MergedOfflineAllowances, OfflineAllowanceMergeReject> {
+    if local.allowance_bits != remote.allowance_bits {
+        return Err(OfflineAllowanceMergeReject::AllowanceMismatch);
+    }
+    let allowance_bits = local
+        .allowance_bits
+        .min(MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS);
+    let (local_spends, local_spent) = canonical_spends(&local.spends)?;
+    let (remote_spends, remote_spent) = canonical_spends(&remote.spends)?;
+    if local_spent > u128::from(allowance_bits) || remote_spent > u128::from(allowance_bits) {
+        return Err(OfflineAllowanceMergeReject::OverAllowance);
+    }
+    let mut combined = local_spends;
+    combined.extend(remote_spends);
+    let (spends, spent) = canonical_spends(&combined)?;
+    let Ok(spent_bits) = u64::try_from(spent) else {
+        return Err(OfflineAllowanceMergeReject::OverAllowance);
+    };
+    if spent_bits > allowance_bits {
+        return Err(OfflineAllowanceMergeReject::OverAllowance);
+    }
+    Ok(MergedOfflineAllowances {
+        allowance_bits,
+        spends,
+        spent_bits,
+    })
+}
+
+/// Sort spends by nonce, count a repeated identical spend once, and reject a nonce that was
+/// used for two different spends. The sort makes the result independent of input order.
+fn canonical_spends(
+    spends: &[OfflineAllowanceSpend],
+) -> Result<(Vec<OfflineAllowanceSpend>, u128), OfflineAllowanceMergeReject> {
+    let mut ordered = spends.to_vec();
+    ordered.sort();
+    let mut unique: Vec<OfflineAllowanceSpend> = Vec::with_capacity(ordered.len());
+    let mut spent = 0u128;
+    for spend in ordered {
+        if let Some(prev) = unique.last()
+            && prev.nonce == spend.nonce
+        {
+            if prev.payment_id == spend.payment_id && prev.amount_bits == spend.amount_bits {
+                continue;
+            }
+            return Err(OfflineAllowanceMergeReject::NonceReuse);
+        }
+        spent = spent.saturating_add(u128::from(spend.amount_bits));
+        unique.push(spend);
+    }
+    Ok((unique, spent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spend(nonce: u32, amount_bits: u64, payment: u8) -> OfflineAllowanceSpend {
+        OfflineAllowanceSpend {
+            nonce,
+            payment_id: Hash32::from_bytes([payment; 32]),
+            amount_bits,
+        }
+    }
+
+    fn side(allowance_bits: u64, spends: &[OfflineAllowanceSpend]) -> OfflineAllowancePartition {
+        OfflineAllowancePartition {
+            allowance_bits,
+            spends: spends.to_vec(),
+        }
+    }
+
+    #[test]
+    fn disjoint_spends_under_the_cap_merge() {
+        let cap = 100u64;
+        let local = side(cap, &[spend(2, 10, 2), spend(1, 40, 1)]);
+        let remote = side(cap, &[spend(3, 50, 3)]);
+        let merged = merge_offline_allowances(&local, &remote).unwrap();
+        assert_eq!(merged.allowance_bits, cap);
+        assert_eq!(merged.spent_bits, 100);
+        assert_eq!(
+            merged.spends,
+            vec![spend(1, 40, 1), spend(2, 10, 2), spend(3, 50, 3)]
+        );
+        // Filling the allowance exactly is still inside the bound.
+        assert_eq!(
+            merge_offline_allowances(&side(cap, &[spend(1, cap, 1)]), &side(cap, &[])).unwrap(),
+            MergedOfflineAllowances {
+                allowance_bits: cap,
+                spends: vec![spend(1, cap, 1)],
+                spent_bits: cap,
+            }
+        );
+    }
+
+    #[test]
+    fn overlapping_nonce_rejects() {
+        let cap = 100u64;
+        // Same nonce, same amount, different payments: two people were given that counter.
+        let cross = merge_offline_allowances(
+            &side(cap, &[spend(1, 10, 1)]),
+            &side(cap, &[spend(1, 10, 2)]),
+        );
+        assert_eq!(cross, Err(OfflineAllowanceMergeReject::NonceReuse));
+        // The conflict can sit entirely on one side.
+        let within = merge_offline_allowances(
+            &side(cap, &[spend(4, 10, 4), spend(4, 12, 5)]),
+            &side(cap, &[]),
+        );
+        assert_eq!(within, Err(OfflineAllowanceMergeReject::NonceReuse));
+        // Same nonce and different amounts, listed from either side.
+        assert_eq!(
+            merge_offline_allowances(&side(cap, &[spend(7, 3, 7)]), &side(cap, &[spend(7, 4, 8)])),
+            Err(OfflineAllowanceMergeReject::NonceReuse)
+        );
+    }
+
+    #[test]
+    fn over_allowance_rejects() {
+        let cap = 100u64;
+        // Each side is inside the allowance; together they are not.
+        assert_eq!(
+            merge_offline_allowances(
+                &side(cap, &[spend(1, 60, 1)]),
+                &side(cap, &[spend(2, 50, 2)])
+            ),
+            Err(OfflineAllowanceMergeReject::OverAllowance)
+        );
+        // One side already spent more than the allowance it locked.
+        assert_eq!(
+            merge_offline_allowances(&side(cap, &[spend(1, 101, 1)]), &side(cap, &[])),
+            Err(OfflineAllowanceMergeReject::OverAllowance)
+        );
+        // A smaller locked allowance binds, not only the genesis cap.
+        assert_eq!(
+            merge_offline_allowances(&side(30, &[spend(1, 20, 1)]), &side(30, &[spend(2, 15, 2)])),
+            Err(OfflineAllowanceMergeReject::OverAllowance)
+        );
+        // Naming an allowance above the genesis cap does not raise it.
+        let genesis = MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS;
+        assert_eq!(genesis, 100 * xcr_primitives::BITS_PER_CREDIT);
+        assert_eq!(
+            merge_offline_allowances(
+                &side(u64::MAX, &[spend(1, genesis, 1)]),
+                &side(u64::MAX, &[spend(2, 1, 2)]),
+            ),
+            Err(OfflineAllowanceMergeReject::OverAllowance)
+        );
+        assert_eq!(
+            merge_offline_allowances(
+                &side(u64::MAX, &[spend(1, genesis.saturating_add(1), 1)]),
+                &side(u64::MAX, &[]),
+            ),
+            Err(OfflineAllowanceMergeReject::OverAllowance)
+        );
+    }
+
+    #[test]
+    fn merge_is_independent_of_order() {
+        let cap = 100u64;
+        let local = [spend(2, 10, 2), spend(1, 20, 1)];
+        let remote = [spend(4, 5, 4), spend(3, 7, 3)];
+        let forward = merge_offline_allowances(&side(cap, &local), &side(cap, &remote)).unwrap();
+        let backward = merge_offline_allowances(&side(cap, &remote), &side(cap, &local)).unwrap();
+        assert_eq!(forward, backward);
+        let local_reversed = [spend(1, 20, 1), spend(2, 10, 2)];
+        assert_eq!(
+            merge_offline_allowances(&side(cap, &local_reversed), &side(cap, &remote)).unwrap(),
+            forward
+        );
+        assert_eq!(
+            forward.spends.iter().map(|s| s.nonce).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(forward.spent_bits, 42);
+
+        // The same spend repeated, in either order and on either side, is one spend.
+        let repeated = [spend(5, 7, 9), spend(5, 7, 9)];
+        let once = [spend(5, 7, 9)];
+        let counted = merge_offline_allowances(&side(cap, &repeated), &side(cap, &once)).unwrap();
+        let counted_swapped =
+            merge_offline_allowances(&side(cap, &once), &side(cap, &repeated)).unwrap();
+        assert_eq!(counted, counted_swapped);
+        assert_eq!(counted.spends, vec![spend(5, 7, 9)]);
+        assert_eq!(counted.spent_bits, 7);
+
+        // Equal nonces that are different spends reject the same way in every order.
+        let low_high = [spend(5, 7, 1), spend(5, 8, 2)];
+        let high_low = [spend(5, 8, 2), spend(5, 7, 1)];
+        assert_eq!(
+            merge_offline_allowances(&side(cap, &low_high), &side(cap, &[])),
+            merge_offline_allowances(&side(cap, &high_low), &side(cap, &[]))
+        );
+        assert_eq!(
+            merge_offline_allowances(&side(cap, &low_high), &side(cap, &[])),
+            Err(OfflineAllowanceMergeReject::NonceReuse)
+        );
+        assert_eq!(
+            merge_offline_allowances(&side(cap, &[spend(5, 7, 1)]), &side(cap, &[spend(5, 8, 2)])),
+            merge_offline_allowances(&side(cap, &[spend(5, 8, 2)]), &side(cap, &[spend(5, 7, 1)]))
+        );
+    }
+}

@@ -75,6 +75,7 @@ pub mod metered_cheques;
 pub mod milestone_pledges;
 pub mod offline_allowance;
 pub mod orders;
+pub mod partition_heal;
 pub mod paychan;
 pub mod polls;
 pub mod pq_pool;
