@@ -49,7 +49,7 @@ use xcr_primitives::{Address, EpochId, Hash32};
 /// The seed of `epoch`: fixed for Epoch 0, and otherwise drawn from the state root the previous
 /// seal left.
 ///
-/// Live callers keep this hash. A node that holds a delay proof uses
+/// Callers without a delay proof keep this hash. A seal on a `supply_line` network uses
 /// [`derive_epoch_seed_with_delay_proof`] so the same domain is taken from the proof's output.
 pub fn derive_epoch_seed(
     network: NetworkProfile,

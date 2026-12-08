@@ -39,10 +39,8 @@
 //! one allowance. It returns the allowance record both sides can keep. It does not credit an
 //! account, burn a fee, or write the ledger. Short partitions are not handled here.
 
-use xcr_primitives::Amount;
 use xcr_state::offline_allowances::{
-    MAX_STORED_OFFLINE_CLAIMS, OfflineAllowanceMergeReject, OfflineAllowancePartition,
-    OfflineAllowanceSpend, StoredOfflineAllowance, StoredOfflineClaim, merge_offline_allowances,
+    OfflineAllowanceMergeReject, StoredOfflineAllowance, StoredOfflineClaim,
 };
 
 const _: () = assert!(
@@ -59,83 +57,7 @@ pub fn apply_partition_heal(
     local: &StoredOfflineAllowance,
     remote: &StoredOfflineAllowance,
 ) -> Result<StoredOfflineAllowance, OfflineAllowanceMergeReject> {
-    if local.allowance_id != remote.allowance_id
-        || local.owner != remote.owner
-        || local.owner_pubkey != remote.owner_pubkey
-        || local.amount != remote.amount
-        || local.pay_until_unix != remote.pay_until_unix
-        || local.claims_until_unix != remote.claims_until_unix
-        || local.closed != remote.closed
-    {
-        return Err(OfflineAllowanceMergeReject::AllowanceMismatch);
-    }
-    let merged = merge_offline_allowances(&partition_of(local), &partition_of(remote))?;
-    let claims = union_claims(&local.claims, &remote.claims)?;
-    let mut paid = 0u128;
-    let mut spent = 0u128;
-    for claim in &claims {
-        paid = paid.saturating_add(u128::from(claim.paid.bits()));
-        spent = spent.saturating_add(u128::from(claim.amount.bits()));
-    }
-    let Ok(paid_bits) = u64::try_from(paid) else {
-        return Err(OfflineAllowanceMergeReject::OverAllowance);
-    };
-    if spent != u128::from(merged.spent_bits) || paid_bits > local.amount.bits() {
-        return Err(OfflineAllowanceMergeReject::OverAllowance);
-    }
-    Ok(StoredOfflineAllowance {
-        allowance_id: local.allowance_id,
-        owner: local.owner,
-        owner_pubkey: local.owner_pubkey,
-        amount: local.amount,
-        pay_until_unix: local.pay_until_unix,
-        claims_until_unix: local.claims_until_unix,
-        paid_out: Amount::from_bits(paid_bits),
-        double_spent: local.double_spent || remote.double_spent,
-        closed: local.closed,
-        claims,
-    })
-}
-
-fn partition_of(allowance: &StoredOfflineAllowance) -> OfflineAllowancePartition {
-    OfflineAllowancePartition {
-        allowance_bits: allowance.amount.bits(),
-        spends: allowance
-            .claims
-            .iter()
-            .map(|claim| OfflineAllowanceSpend {
-                nonce: claim.counter,
-                payment_id: claim.payment_id,
-                amount_bits: claim.amount.bits(),
-            })
-            .collect(),
-    }
-}
-
-/// Distinct claims, sorted by payment id. The same claim on both sides is kept once. The same
-/// payment id with different fields is a nonce reused for a different spend.
-fn union_claims(
-    local: &[StoredOfflineClaim],
-    remote: &[StoredOfflineClaim],
-) -> Result<Vec<StoredOfflineClaim>, OfflineAllowanceMergeReject> {
-    let mut all: Vec<StoredOfflineClaim> = local.iter().chain(remote.iter()).cloned().collect();
-    all.sort_by_key(|claim| claim.payment_id);
-    let mut out: Vec<StoredOfflineClaim> = Vec::with_capacity(all.len());
-    for claim in all {
-        if let Some(prev) = out.last()
-            && prev.payment_id == claim.payment_id
-        {
-            if prev == &claim {
-                continue;
-            }
-            return Err(OfflineAllowanceMergeReject::NonceReuse);
-        }
-        out.push(claim);
-    }
-    if out.len() > MAX_STORED_OFFLINE_CLAIMS {
-        return Err(OfflineAllowanceMergeReject::OverAllowance);
-    }
-    Ok(out)
+    xcr_state::heal_allowance_replicas(local, remote)
 }
 
 #[cfg(test)]

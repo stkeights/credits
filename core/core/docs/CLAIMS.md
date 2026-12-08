@@ -682,10 +682,11 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 
 ## CLAIM-SAFE-18: Next-epoch randomness seeds bind to a sequential-delay proof so share withholding cannot bias committee election
 
-- status: 🟡 planned
+- status: 🟢 active
 - launch: 🔶 required
 - proof: 🟦 wiring
-- doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **18** | Seed grinding |"
+- doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **18** | Seed grinding |" | "active"
+- test: crates/xcr-epoch-kernel/src/seal.rs::supply_line_sequential_seed_delay_and_bounded_difficulty_verification
 
 ## CLAIM-SAFE-19a: Mainnet on-chain inheritance plans support configurable owner inactivity windows of up to 25 years
 
@@ -756,10 +757,11 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 
 ## CLAIM-SAFE-26: Extended network partitions reconcile deterministically upon healing by merging bounded offline payment allowances
 
-- status: 🟡 planned
+- status: 🟢 active
 - launch: 🔶 required
 - proof: 🟦 wiring
-- doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **26** | Network partition |"
+- doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **26** | Network partition |" | "active"
+- test: crates/xcr-node/src/offline_partition_heal_tests.rs::divergent_offline_allowances_merge_when_the_ledger_applies_them
 
 ## CLAIM-SAFE-27: Hybrid signature generation mixes fresh OS entropy with deterministic secret hedging so VM snapshot rollbacks never reuse nonces
 

@@ -249,6 +249,11 @@ impl LedgerState {
             self.upsert_account_mem(addr, StoredAccount { public_key, state }, update_acc);
         }
         let id = allowance.allowance_id;
+        let allowance = if let Some(old) = self.offline_allowances.get(&id) {
+            reconcile_applied_allowance(old, allowance)
+        } else {
+            allowance
+        };
         let new_locked = allowance.locked().bits() as u128;
         let new_leaf = allowance.leaf_hash();
         let old = self.offline_allowances.insert(id, allowance);
@@ -499,6 +504,129 @@ fn canonical_spends(
         unique.push(spend);
     }
     Ok((unique, spent))
+}
+
+fn same_allowance_replica(a: &StoredOfflineAllowance, b: &StoredOfflineAllowance) -> bool {
+    a.allowance_id == b.allowance_id
+        && a.owner == b.owner
+        && a.owner_pubkey == b.owner_pubkey
+        && a.amount == b.amount
+        && a.pay_until_unix == b.pay_until_unix
+        && a.claims_until_unix == b.claims_until_unix
+        && a.closed == b.closed
+}
+
+fn claim_only_on(left: &[StoredOfflineClaim], right: &[StoredOfflineClaim]) -> bool {
+    left.iter()
+        .any(|c| right.iter().all(|o| o.payment_id != c.payment_id))
+}
+
+/// The allowance a ledger keeps when `incoming` is applied over `old`.
+///
+/// A later record from the same history replaces `old` when its claims include every claim
+/// already stored. A stale replica that only repeats a subset is ignored. Two replicas that
+/// each recorded spends the other has not seen are healed with [`heal_allowance_replicas`].
+pub fn reconcile_applied_allowance(
+    old: &StoredOfflineAllowance,
+    incoming: StoredOfflineAllowance,
+) -> StoredOfflineAllowance {
+    if !same_allowance_replica(old, &incoming) {
+        return incoming;
+    }
+    let old_has_new = claim_only_on(&old.claims, &incoming.claims);
+    let new_has_old = claim_only_on(&incoming.claims, &old.claims);
+    if !old_has_new {
+        return incoming;
+    }
+    if !new_has_old {
+        return old.clone();
+    }
+    match heal_allowance_replicas(old, &incoming) {
+        Ok(merged) => merged,
+        Err(_) => merge_partitioned_allowances(old, &incoming).unwrap_or(incoming),
+    }
+}
+
+/// The allowance both sides of a long partition can keep.
+///
+/// On success the claims are the distinct spends. Account balances are left untouched.
+pub fn heal_allowance_replicas(
+    local: &StoredOfflineAllowance,
+    remote: &StoredOfflineAllowance,
+) -> Result<StoredOfflineAllowance, OfflineAllowanceMergeReject> {
+    if !same_allowance_replica(local, remote) {
+        return Err(OfflineAllowanceMergeReject::AllowanceMismatch);
+    }
+    let local_part = OfflineAllowancePartition {
+        allowance_bits: local.amount.bits(),
+        spends: spends_of(local),
+    };
+    let remote_part = OfflineAllowancePartition {
+        allowance_bits: remote.amount.bits(),
+        spends: spends_of(remote),
+    };
+    let merged = merge_offline_allowances(&local_part, &remote_part)?;
+    let claims = union_replica_claims(&local.claims, &remote.claims)?;
+    let mut paid = 0u128;
+    let mut spent = 0u128;
+    for claim in &claims {
+        paid = paid.saturating_add(u128::from(claim.paid.bits()));
+        spent = spent.saturating_add(u128::from(claim.amount.bits()));
+    }
+    let Ok(paid_bits) = u64::try_from(paid) else {
+        return Err(OfflineAllowanceMergeReject::OverAllowance);
+    };
+    if spent != u128::from(merged.spent_bits) || paid_bits > local.amount.bits() {
+        return Err(OfflineAllowanceMergeReject::OverAllowance);
+    }
+    Ok(StoredOfflineAllowance {
+        allowance_id: local.allowance_id,
+        owner: local.owner,
+        owner_pubkey: local.owner_pubkey,
+        amount: local.amount,
+        pay_until_unix: local.pay_until_unix,
+        claims_until_unix: local.claims_until_unix,
+        paid_out: Amount::from_bits(paid_bits),
+        double_spent: local.double_spent || remote.double_spent,
+        closed: local.closed,
+        claims,
+    })
+}
+
+fn spends_of(allowance: &StoredOfflineAllowance) -> Vec<OfflineAllowanceSpend> {
+    allowance
+        .claims
+        .iter()
+        .map(|claim| OfflineAllowanceSpend {
+            nonce: claim.counter,
+            payment_id: claim.payment_id,
+            amount_bits: claim.amount.bits(),
+        })
+        .collect()
+}
+
+fn union_replica_claims(
+    local: &[StoredOfflineClaim],
+    remote: &[StoredOfflineClaim],
+) -> Result<Vec<StoredOfflineClaim>, OfflineAllowanceMergeReject> {
+    let mut all: Vec<StoredOfflineClaim> = local.iter().chain(remote.iter()).cloned().collect();
+    all.sort_by_key(|claim| claim.payment_id);
+    let mut out: Vec<StoredOfflineClaim> = Vec::with_capacity(all.len());
+    for claim in all {
+        if let Some(prev) = out.last()
+            && prev.payment_id == claim.payment_id
+        {
+            if prev == &claim {
+                continue;
+            }
+            return Err(OfflineAllowanceMergeReject::NonceReuse);
+        }
+        out.push(claim);
+    }
+    if out.len() > MAX_STORED_OFFLINE_CLAIMS {
+        return Err(OfflineAllowanceMergeReject::OverAllowance);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
