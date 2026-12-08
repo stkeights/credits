@@ -348,10 +348,9 @@ impl NodeState {
                 }
             }
         }
-        if state.relayed.insert((proposal.round, id)) && !decided_on_it {
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+        let relay = state.relayed.insert((proposal.round, id)) && !decided_on_it;
+        if relay {
+            self.relay_seal(
                 Some(src),
                 &P2pMessage::SealProposal {
                     proposal: proposal.clone(),
@@ -401,19 +400,22 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         self.ensure_seal_round();
-        let Some(state) = self.seal.round.as_mut() else {
-            return Ok(Flow::Continue);
+        // A vote this node already holds was checked once. Gossip sends it again; checking the
+        // post-quantum signature again is what stops a large committee finishing the round.
+        let (actions, stored) = {
+            let Some(state) = self.seal.round.as_mut() else {
+                return Ok(Flow::Continue);
+            };
+            if state.engine.holds_vote(&vote) {
+                return Ok(Flow::Continue);
+            }
+            let actions = state.engine.on_vote(vote.clone());
+            let stored = state.engine.holds_vote(&vote);
+            (actions, stored)
         };
-        let held = state.engine.holds_vote(&vote);
-        let actions = state.engine.on_vote(vote.clone());
-        if !held && state.engine.holds_vote(&vote) {
+        if stored {
             // New here, so pass it on: votes must reach every member.
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                Some(src),
-                &P2pMessage::SealVote { vote },
-            );
+            self.relay_seal(Some(src), &P2pMessage::SealVote { vote });
         }
         self.run_seal_actions(actions, Some(src))?;
         Ok(Flow::Continue)

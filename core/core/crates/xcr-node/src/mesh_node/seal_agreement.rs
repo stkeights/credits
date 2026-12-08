@@ -97,14 +97,39 @@ const CATCH_UP_ASKED_KEPT: usize = 64;
 /// The shortest gap between two answers to one peer's requests for a seal.
 const SEAL_REPLY_EVERY: Duration = Duration::from_millis(200);
 
-/// The round timeouts for an epoch of length `epoch_interval`. They only matter when a round
-/// fails (a proposer is offline, say): a round that goes well moves on as soon as the votes are
-/// in.
-fn seal_timeouts(epoch_interval: Duration) -> SealTimeouts {
+/// Committees no bigger than this keep the short timeouts of a small epoch, and a mesh no bigger
+/// than this still hands every seal vote straight to every peer.
+const SEAL_DIRECT_MESH: usize = 8;
+/// Peers one relay reaches on a wider mesh before the window moves on.
+const SEAL_RELAY_FANOUT: usize = 6;
+/// Extra round time per committee member past [`SEAL_TIMEOUT_FREE_MEMBERS`].
+/// Enough for one hybrid vote check and its copies, on a debug build sharing the machine.
+const SEAL_TIMEOUT_PER_MEMBER_MS: u64 = 250;
+/// Where that extra wait stops, so a large committee still replaces a silent proposer.
+const SEAL_TIMEOUT_MEMBER_CAP_MS: u64 = 8_000;
+/// Members at or below this add no extra wait. Four is the mesh a small epoch already serves.
+const SEAL_TIMEOUT_FREE_MEMBERS: usize = 4;
+
+/// The round timeouts for an epoch of length `epoch_interval` and a committee of `members`.
+///
+/// They only matter when a round fails (a proposer is offline, say): a round that goes well
+/// moves on as soon as the votes are in. A committee of a few members keeps the short timeouts
+/// a small epoch already uses. Each further member adds a little time, because checking that
+/// member's post-quantum vote and passing it on takes real time when the whole committee shares
+/// one machine, and the addition stops at [`SEAL_TIMEOUT_MEMBER_CAP_MS`].
+fn seal_timeouts(epoch_interval: Duration, members: usize) -> SealTimeouts {
     let ms = epoch_interval.as_millis().min(u128::from(u64::MAX)) as u64;
     let vote_ms = (ms / 60).clamp(150, 1_000);
+    let propose_ms = (ms / 20).clamp(400, 3_000);
+    let extra_members =
+        u64::try_from(members.saturating_sub(SEAL_TIMEOUT_FREE_MEMBERS)).unwrap_or(u64::MAX);
+    let extra = extra_members
+        .saturating_mul(SEAL_TIMEOUT_PER_MEMBER_MS)
+        .min(SEAL_TIMEOUT_MEMBER_CAP_MS);
+    let vote_ms = vote_ms.saturating_add(extra);
+    let propose_ms = propose_ms.saturating_add(extra);
     SealTimeouts {
-        propose_ms: (ms / 20).clamp(400, 3_000),
+        propose_ms,
         prevote_ms: vote_ms,
         precommit_ms: vote_ms,
         round_delta_ms: vote_ms / 2,
@@ -150,6 +175,9 @@ pub(in crate::mesh_node) struct SealRound {
     /// firing. The packet read happens after this pass, so firing immediately would time out a
     /// round whose votes are already in the socket (`CLAIM-NET-07`).
     timeout_hold_until: Option<Instant>,
+    /// Start of the next relay window on a wide mesh. Each relay covers a few peers, then the
+    /// window moves, so a seal vote still reaches every peer without a copy for every peer.
+    relay_cursor: usize,
     last_gossip: Instant,
     /// The committee's decision, held until the seal it names, and every contract operation
     /// that seal lists, has arrived.

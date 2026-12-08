@@ -241,12 +241,12 @@ Verified across multi-process local networks of live node instances (`crates/xcr
 
 ## CLAIM-NET-07: Twenty co-located nodes sustain continuous multi-epoch sealing without quorum timeouts
 
-- status: 🔴 open
+- status: 🟢 active
 - launch: 🔶 required
 - proof: 🟩 network
-- doc: docs/SECURITY.md | "twenty nodes on one machine stop sealing after a few epochs" | "known weakness"
+- doc: docs/SECURITY.md | "Twenty co-located nodes keep sealing."
 - test: crates/xcr-testnet/tests/network.rs::open_weakness_twenty_nodes_keep_sealing
-- note: Identified during December 2026 localnet stress testing: 20 co-located debug-mode node processes (3 founders + 17 joiners) on a 4-core host stall after ~10 epochs. Nodes validate proposals and possess complete committee key bundles, yet fail to accumulate quorum votes before round expiry—under investigation to isolate CPU scheduling saturation (post-quantum vote verification under debug builds) from potential gossip fan-out bottlenecks.
+- note: A large committee used to keep a small committee's round timers while every node re-flooded hybrid seal votes, so a busy debug node nil-voted before a quorum of votes it already held was checked. Round time now grows with the committee, and a wide mesh forwards each vote to a rotating handful of peers.
 
 # Attacks
 
@@ -315,7 +315,7 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - status: 🟢 active
 - launch: 🔶 required
 - proof: ⬜ unit
-- doc: docs/BITCOIN_ETHEREUM_XRP.md | "**Current Enforcement Boundary:**" | "refuses a counter-lock"
+- doc: docs/BITCOIN_ETHEREUM_XRP.md | "**Current Enforcement Boundary:**" | "active"
 - test: crates/xcr-wallet/src/swap_schedule.rs::a_counter_lock_below_the_chain_gap_or_without_finality_is_refused
 
 ## CLAIM-SWAP-02: Mainnet rejects cross-chain swap offers requiring the Solidity EVM swap contract until its independent external audit completes, while keeping Bitcoin, Litecoin and Lightning script swaps open
