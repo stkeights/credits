@@ -5,8 +5,8 @@
 //! single-call and metered streaming AI-agent payments.
 
 use xcr_http_kit::{extract_json_id, extract_json_str, extract_json_u64, json_escape};
+use xcr_primitives::{Address, Hash32};
 use xcr_sdk::hex_decode_array;
-use xcr_types::{Address, Hash32};
 
 use crate::agent_allowance::ScopedAgentAccount;
 use crate::channel_accounting::StreamChallenge;
@@ -51,7 +51,7 @@ pub fn handle_mcp_jsonrpc_opt_gate(
     match method.as_str() {
         "initialize" => format!(
             r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"protocolVersion":"2025-03-26","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"xcr-gateway-mcp","version":"{}"}}}}}}"#,
-            xcr_types::FULL_VERSION
+            xcr_primitives::FULL_VERSION
         ),
         "notifications/initialized" | "ping" => {
             format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#)
@@ -317,7 +317,7 @@ mod tests {
     use crate::agent_allowance::ScopedAgentPolicy;
     use std::collections::BTreeSet;
     use xcr_consensus::NetworkProfile;
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     #[test]
     fn mcp_server_enforces_per_call_and_daily_agent_caps() {

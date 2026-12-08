@@ -48,13 +48,13 @@ use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::operator::{OperatorToken, operator_request, token_path_for_wallet};
 use xcr_gateway::webhook::CheckoutIntent;
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
-use xcr_sdk::checkout::{http_request as wallet_http, json_bool_field, json_string_field};
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
+use xcr_sdk::http_client::{http_request as wallet_http, json_bool_field, json_string_field};
 use xcr_sdk::payment_receipts::{
     TravelRuleData, TravelRuleParty, asks_travel_rule, receipt_key, receipt_url,
 };
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::merchant::{
     MerchantAction, MerchantCtx, MerchantView, check_reserves, run as run_merchant,
 };
@@ -642,7 +642,7 @@ fn reserves_report_is_checked_against_live_balances() {
     let other_addr = xcr_sdk::account_keypair(&xcr_wallet::cli_keys_seed(&[0xF2; 32])).address();
     xcr_wallet::cli_free_transfer_with_seed(
         &exchange_seed,
-        &xcr_types::Hash32(other_addr.0).to_hex(),
+        &xcr_primitives::Hash32(other_addr.0).to_hex(),
         xcr("10"),
         now(),
         node,

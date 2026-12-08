@@ -349,7 +349,7 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     fn event() -> PaymentEvent {
         PaymentEvent {

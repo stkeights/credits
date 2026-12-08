@@ -10,9 +10,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use xcr_http_kit::{HttpResponseStream, extract_json_u64, http_exchange};
-use xcr_sdk::checkout::json_string_field;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::hex_decode_array;
-use xcr_types::{Address, Amount, Hash32};
+use xcr_sdk::http_client::json_string_field;
 
 use crate::agent_allowance::ScopedAgentAccount;
 use crate::channel_accounting::{StreamChallenge, StreamOpenRequest};

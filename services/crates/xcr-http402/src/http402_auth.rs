@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_16, os_random_32};
 use xcr_http_kit::json_escape;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 /// Maximum redeemed challenge / tx IDs kept in the anti-replay window before FIFO eviction.
 pub const MAX_REDEEMED_CHALLENGES: usize = 8_192;

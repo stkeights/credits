@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::ct_eq_slice;
 use xcr_http_kit::json_escape;
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 
 use crate::hmac::hmac_sha256_parts;
 use crate::outbox;
@@ -238,7 +238,7 @@ pub const MIN_WEBHOOK_SECRET_LEN: usize = 16;
 pub fn generate_webhook_secret() -> String {
     format!(
         "whsec_{}",
-        xcr_types::Hash32(xcr_crypto::os_random_32()).to_hex()
+        xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex()
     )
 }
 

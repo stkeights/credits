@@ -6,8 +6,8 @@
 
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_http_kit::{json_escape, parse_http_url};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_sdk::{PICO_PER_BIT, hex_decode, hex_encode, paychan_open_signing_digest};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::http402_auth::{escape_attr, parse_kv_attributes};
 use crate::unit_framer::StreamUnit;
@@ -339,7 +339,7 @@ impl StreamOpenRequest {
     }
 
     pub fn from_json(body: &str) -> Option<Self> {
-        let field = |k: &str| xcr_sdk::checkout::json_string_field(body, k);
+        let field = |k: &str| xcr_sdk::http_client::json_string_field(body, k);
         let pk = hex_decode(&field("payer_pubkey")?)?;
         if pk.len() != 33 {
             return None;

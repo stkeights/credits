@@ -7,10 +7,10 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Hash32};
 use xcr_sdk::{CredEvalContext, CredScript, decode_witness_stack, hex_decode, hex_encode};
-use xcr_types::{Address, Hash32};
-use xcr_zk::{StateInclusionProof, StateLeaf};
+use xcr_state::{StateInclusionProof, StateLeaf};
 
 use crate::json::json_escape;
 

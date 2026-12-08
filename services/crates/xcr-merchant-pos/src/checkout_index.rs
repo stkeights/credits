@@ -108,7 +108,7 @@ impl CheckoutIndex {
 mod tests {
     use super::*;
     use crate::cover_fee::paid_towards_reference;
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     #[test]
     fn the_index_counts_exactly_what_the_history_does() {

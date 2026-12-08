@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use xcr_primitives::Hash32;
 use xcr_sdk::PayChanVoucher;
-use xcr_types::Hash32;
 
 use crate::channel_accounting::{OpenChannel, StreamIncome};
 use crate::stream_server::{MAX_KNOWN_CHANNELS, MAX_PENDING_SETTLEMENTS, MAX_QUEUED_INCOME};

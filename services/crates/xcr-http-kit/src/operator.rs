@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, os_random_32};
+use xcr_primitives::Hash32;
 use xcr_sdk::owner_only::{read_owner_only_file, write_owner_only_file};
-use xcr_types::Hash32;
 
 /// Network-scoped sidecar path alongside `wallet`, matching `xcr_wallet::sidecar_path_for_network`
 /// without pulling `xcr-wallet` into keyless crates.

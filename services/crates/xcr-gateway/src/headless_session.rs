@@ -25,13 +25,13 @@ use xcr_merchant_pos::{
     CLAIM_FEE_KIND, CheckoutIndex, CheckoutIntent, Invoices, PaymentEvent, ReceiptDesk,
     checkout_answer, reference_of,
 };
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
+use xcr_primitives::{Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_sdk::{
     EncryptedActivityLog, KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed,
     is_encrypted_wallet_bytes, is_paired_wallet_bytes, open_and_pair, open_any_wallet,
     parse_decimal_xcr, reseal_slot, seal_paired_wallet,
 };
-use xcr_types::{Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_wallet::duress_pin::{read_wallet_file, unlock_and_pair, write_wallet_file};
 use xcr_wallet::open_wallet_file;
 
@@ -78,7 +78,7 @@ fn now_unix() -> u64 {
 pub fn body_string_param(body: &str, key: &str) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.starts_with('{') {
-        xcr_sdk::checkout::json_string_field(trimmed, key)
+        xcr_sdk::http_client::json_string_field(trimmed, key)
     } else {
         query_param(trimmed, key).map(percent_decode)
     }
@@ -564,7 +564,7 @@ impl HeadlessGateway {
         let account_kp = xcr_sdk::account_keypair(&master_seed);
         let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
 
-        let outputs: Vec<StealthOutputRecordV2> = match xcr_net_link::fetch_all_stealth_outputs(
+        let outputs: Vec<StealthOutputRecordV2> = match xcr_p2p::fetch_all_stealth_outputs(
             self.node_addr,
             Duration::from_millis(2_500),
         ) {

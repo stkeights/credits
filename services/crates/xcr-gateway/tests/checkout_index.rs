@@ -48,8 +48,8 @@ use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::operator::{OperatorToken, operator_request, token_path_for_wallet};
 use xcr_gateway::webhook::CheckoutIntent;
+use xcr_primitives::Amount;
 use xcr_sdk::EncryptedActivityLog;
-use xcr_types::Amount;
 
 const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
 const SECRET: &str = "whsec_checkout_index_test_secret";

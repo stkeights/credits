@@ -154,7 +154,7 @@ fn build_paid_proxy_config(
     upstream_url: Option<&str>,
     price_bits: Option<u64>,
     prefix: Option<&str>,
-    routes: Vec<(String, xcr_types::Amount)>,
+    routes: Vec<(String, xcr_primitives::Amount)>,
 ) -> Result<Option<PaidProxyConfig>, String> {
     let Some(raw_url) = upstream_url else {
         if price_bits.is_some() || prefix.is_some() || !routes.is_empty() {
@@ -171,7 +171,7 @@ fn build_paid_proxy_config(
     }
     let upstream = UpstreamTarget::parse(raw_url)
         .map_err(|e| format!("invalid --proxy-upstream '{raw_url}': {e}"))?;
-    let mut cfg = PaidProxyConfig::new(upstream, xcr_types::Amount::from_bits(bits))
+    let mut cfg = PaidProxyConfig::new(upstream, xcr_primitives::Amount::from_bits(bits))
         .with_mount_prefix(prefix.unwrap_or(DEFAULT_PROXY_MOUNT_PREFIX));
     cfg.route_prices = routes;
     cfg.validate()
@@ -199,14 +199,14 @@ fn main() {
     let mut proxy_upstream: Option<String> = None;
     let mut proxy_price_bits: Option<u64> = None;
     let mut proxy_prefix: Option<String> = None;
-    let mut proxy_routes: Vec<(String, xcr_types::Amount)> = Vec::new();
+    let mut proxy_routes: Vec<(String, xcr_primitives::Amount)> = Vec::new();
 
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
         args.first().map(String::as_str),
         Some("--version" | "-V" | "version")
     ) {
-        println!("xcr-gateway {}", xcr_types::FULL_VERSION);
+        println!("xcr-gateway {}", xcr_primitives::FULL_VERSION);
         return;
     }
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(default_cfg.mount_prefix, "/proxy");
         assert_eq!(
             default_cfg.price_for_path("/proxy/v1/chat"),
-            Some(xcr_types::Amount::from_bits(500))
+            Some(xcr_primitives::Amount::from_bits(500))
         );
 
         assert!(

@@ -7,8 +7,8 @@ use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_http_kit::json_escape;
+use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_sdk::EncryptedActivityLog;
-use xcr_types::{Address, Amount, ChainDomain};
 
 use crate::checkout_index::CLAIM_FEE_KIND;
 use crate::invoices::{is_valid_invoice_token, memo_invoice_token};
@@ -51,7 +51,7 @@ pub fn sponsor_covered_payment(
     let (Some(seed), Some(chain)) = (seed, chain) else {
         return fail("The shop's wallet is locked. Ask the shop to unlock it.");
     };
-    let Some(req) = xcr_sdk::checkout::FeeCoverRequest::from_code(&chain, code) else {
+    let Some(req) = xcr_sdk::merchant_checkout::FeeCoverRequest::from_code(&chain, code) else {
         return fail("That isn't a covered-fee request.");
     };
     let Some(account_addr) = shop_addr else {

@@ -47,10 +47,11 @@ use std::process::{Child, Command, Stdio};
 use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::webhook::CheckoutIntent;
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
-use xcr_sdk::checkout::{fee_cover_url, json_string_field};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::http_client::json_string_field;
+use xcr_sdk::merchant_checkout::fee_cover_url;
 use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, PaymentsView, run};
 use xcr_wallet::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 
@@ -290,7 +291,7 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     let customer_start = customer_start.checked_sub(cent).unwrap();
 
     // The shop won't cover a payment to someone else, and nothing is spent.
-    let elsewhere = xcr_sdk::checkout::with_fee_cover(
+    let elsewhere = xcr_sdk::merchant_checkout::with_fee_cover(
         &format!("xcr:{}?amount=1", Hash32(other_addr.0).to_hex()),
         &format!("http://{gw}/api/cover-fee"),
     );

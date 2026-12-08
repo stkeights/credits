@@ -46,10 +46,10 @@ use std::thread;
 
 use xcr_gateway::http_request;
 use xcr_gateway::relay::{DeskResult, RelayDesk, serve_relay};
-use xcr_net_link::NodeRpcResponse;
 use xcr_node::run_node_daemon;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::Amount;
 use xcr_sdk::url_encode;
-use xcr_types::Amount;
 use xcr_wallet::offline::{OfflineAction, OfflineCtx, OfflineView, offline_receive_link, run};
 use xcr_wallet::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 

@@ -54,11 +54,11 @@ use xcr_gateway::agent_stream::{StreamResource, StreamTerms, StreamUnit, UnitFra
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::{HttpResponseStream, http_exchange};
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::run_node_daemon;
-use xcr_sdk::checkout::json_string_field;
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::http_client::json_string_field;
 use xcr_sdk::{PayChanVoucher, ZeroizingSeed};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::{WalletFile, cli_init_wallet, cli_shutdown_daemon};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_STREAM_DAEMON_DATADIR";
@@ -296,7 +296,7 @@ fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentAccount, Addres
     let kp = xcr_sdk::account_keypair(&seed);
     let address = kp.address();
     let grant_from_miner = Amount::from_credits(20).unwrap();
-    let daily_limit = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
+    let daily_limit = xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
     let (_, public_key, signature) = xcr_sdk::sign_account_registration(
         &DEVNET.chain_domain(),
         &seed,
@@ -566,7 +566,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         assert!(tools.contains(tool), "{tool} missing from {tools}");
     }
     let challenge = fetch_challenge(gw, "v1/lines").unwrap();
-    let hdr = xcr_sdk::checkout::json_escape(&challenge.to_www_authenticate_header());
+    let hdr = xcr_sdk::http_client::json_escape(&challenge.to_www_authenticate_header());
     let parsed = mcp(
         "xcr_stream_parse_challenge",
         &format!(r#"{{"www_authenticate":"{hdr}","deposit_xcr":"0.0005"}}"#),

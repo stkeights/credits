@@ -12,12 +12,12 @@ use std::time::Duration;
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{domain_hash, os_random_16};
 use xcr_http_kit::{json_escape, percent_decode, query_param};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
     PayChanVoucher, ZeroizingSeed, hex_decode_array, paychan_reclaim_opens_at, sign_paychan_open,
     sign_paychan_reclaim,
 };
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::channel_accounting::{StreamChallenge, StreamOpenRequest, StreamTerms};
 use crate::http402_auth::{Http402Challenge, Http402Credential};
@@ -477,7 +477,7 @@ impl ScopedAgentAccount {
             return Err("no scoped agent key loaded".to_owned());
         };
         xcr_wallet::set_cli_network(self.network);
-        let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS.max(100));
+        let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS.max(100));
         let parsed_recipient = xcr_sdk::parse_recipient(&challenge.recipient)
             .map_err(|e| e.to_string())?
             .recipient;
@@ -528,7 +528,7 @@ impl ScopedAgentAccount {
     }
 
     pub fn stream_open_fee() -> Amount {
-        Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
     }
 
     pub fn check_stream_challenge(

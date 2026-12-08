@@ -36,9 +36,9 @@ use xcr_merchant_pos::{
     EMBED_CHECKOUT_JS, ReceiptDesk, check_webhook_secret, check_webhook_url,
     sponsor_covered_payment,
 };
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{PaymentRequestUri, QrCode, format_pay_button_json, format_well_known_pay_json};
 use xcr_tx_broadcaster::{RelayDesk, handle as handle_relay, spawn_retry_thread};
-use xcr_types::{Amount, Hash32};
 
 use crate::headless_session::{
     HeadlessGateway, body_string_param, parse_amount_or_chips, request_host,
@@ -318,9 +318,7 @@ pub fn serve_live_wallet_gateway_with_options(
             }
         }
 
-        if is_paid_proxy_route
-            && let Some(proxy_cfg) = gw.paid_proxy.clone()
-        {
+        if is_paid_proxy_route && let Some(proxy_cfg) = gw.paid_proxy.clone() {
             handle_paid_proxy_request(
                 &mut gw,
                 &mut receipt_desk,
@@ -591,7 +589,7 @@ pub fn serve_live_wallet_gateway_with_options(
                             .and_then(crate::merchant::validated_callback_authority)
                         {
                             Some((authority, scheme)) if cover => {
-                                xcr_sdk::checkout::with_fee_cover(
+                                xcr_sdk::merchant_checkout::with_fee_cover(
                                     &req.to_uri(),
                                     &format!("{scheme}://{authority}/api/cover-fee"),
                                 )
@@ -1076,7 +1074,8 @@ fn handle_paid_proxy_request(
     let base_hdrs = http_guard::response_headers(surface, kind);
 
     // Answer browser CORS preflight without requiring a 402 payment.
-    if method == "OPTIONS" && http_guard::header(req_text, "access-control-request-method").is_some()
+    if method == "OPTIONS"
+        && http_guard::header(req_text, "access-control-request-method").is_some()
     {
         let cors_hdrs = format!(
             "{base_hdrs}Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-XCR-Payment, {HEADER_STREAM_VOUCHER}\r\nAccess-Control-Expose-Headers: WWW-Authenticate\r\n"
@@ -1088,15 +1087,31 @@ fn handle_paid_proxy_request(
     // Validate request target and incoming header structure before issuing challenges or
     // redeeming single-use credentials so traversal/smuggling attempts fail with 400 immediately.
     if let Err(err) = proxy_cfg.upstream_target_for(full_target) {
-        let json = format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&err.to_string()));
-        conn.respond(err.http_status(), "application/json", base_hdrs, json.as_bytes());
+        let json = format!(
+            r#"{{"ok":false,"error":"{}"}}"#,
+            json_escape(&err.to_string())
+        );
+        conn.respond(
+            err.http_status(),
+            "application/json",
+            base_hdrs,
+            json.as_bytes(),
+        );
         return;
     }
     let raw_headers = match extract_raw_headers(req_text) {
         Ok(h) => h,
         Err(err) => {
-            let json = format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&err.to_string()));
-            conn.respond(err.http_status(), "application/json", base_hdrs, json.as_bytes());
+            let json = format!(
+                r#"{{"ok":false,"error":"{}"}}"#,
+                json_escape(&err.to_string())
+            );
+            conn.respond(
+                err.http_status(),
+                "application/json",
+                base_hdrs,
+                json.as_bytes(),
+            );
             return;
         }
     };
@@ -1252,8 +1267,16 @@ fn handle_paid_proxy_request(
             );
         }
         Err(err) => {
-            let json = format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&err.to_string()));
-            conn.respond(err.http_status(), "application/json", base_hdrs, json.as_bytes());
+            let json = format!(
+                r#"{{"ok":false,"error":"{}"}}"#,
+                json_escape(&err.to_string())
+            );
+            conn.respond(
+                err.http_status(),
+                "application/json",
+                base_hdrs,
+                json.as_bytes(),
+            );
         }
     }
 }
@@ -1641,10 +1664,10 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use xcr_http_kit::extract_json_u64;
         use xcr_http402::{ScopedAgentAccount, ScopedAgentPolicy, UpstreamTarget};
-        use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-        use xcr_sdk::checkout::json_string_field;
+        use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+        use xcr_primitives::MIN_BASE_FEE_BITS;
+        use xcr_sdk::http_client::json_string_field;
         use xcr_sdk::{PayChanVoucher, ZeroizingSeed, sign_paychan_open};
-        use xcr_types::MIN_BASE_FEE_BITS;
         use xcr_wallet::{WalletFile, cli_init_wallet};
 
         if let Ok(dir) = std::env::var(PROXY_DAEMON_ENV) {
@@ -1707,8 +1730,14 @@ mod tests {
                     let lower = head.to_ascii_lowercase();
 
                     // Client spoofing & credential headers MUST never reach the upstream backend:
-                    assert!(!lower.contains("authorization:"), "leaked Authorization: {head}");
-                    assert!(!lower.contains("x-xcr-payment:"), "leaked X-XCR-Payment: {head}");
+                    assert!(
+                        !lower.contains("authorization:"),
+                        "leaked Authorization: {head}"
+                    );
+                    assert!(
+                        !lower.contains("x-xcr-payment:"),
+                        "leaked X-XCR-Payment: {head}"
+                    );
                     assert!(
                         !lower.contains("x-credits-stream-voucher:"),
                         "leaked voucher header: {head}"
@@ -1767,7 +1796,7 @@ mod tests {
         let buyer_kp = xcr_sdk::account_keypair(&buyer_seed);
         let buyer_addr = buyer_kp.address();
         let grant = Amount::from_credits(20).unwrap();
-        let limit = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
+        let limit = xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
         let (_, buyer_pk, reg_sig) = xcr_sdk::sign_account_registration(
             &NetworkProfile::LocalDevnet.chain_domain(),
             &buyer_seed,
@@ -1861,7 +1890,10 @@ mod tests {
         let ch = Http402Challenge::parse_header(&www_auth).expect("valid XCR-402 challenge");
         assert_eq!(ch.amount, chat_price);
         assert_eq!(ch.resource, "/proxy/v1/chat");
-        assert_eq!(extract_json_u64(&body402, "price_bits"), Some(chat_price.bits()));
+        assert_eq!(
+            extract_json_u64(&body402, "price_bits"),
+            Some(chat_price.bits())
+        );
         assert_eq!(
             json_string_field(&body402, "resource").as_deref(),
             Some("/proxy/v1/chat")
@@ -2083,7 +2115,13 @@ mod tests {
 
         // Shutting down flushes and settles the highest channel voucher (70,000 bits) on the node:
         stop_test_gw(owner, &token, dir);
-        match rpc_call(node, &NodeRpcRequest::GetPayChannels, Duration::from_secs(8)).unwrap() {
+        match rpc_call(
+            node,
+            &NodeRpcRequest::GetPayChannels,
+            Duration::from_secs(8),
+        )
+        .unwrap()
+        {
             NodeRpcResponse::PayChannelList { channels } => {
                 let (_, _, _, _, left, _, closed, settled) = channels
                     .into_iter()

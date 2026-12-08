@@ -21,10 +21,10 @@ use xcr_consensus::NetworkProfile;
 use xcr_contracts::offline_allowance::OfflinePayment;
 use xcr_crypto::Signature;
 use xcr_http_kit::{Incoming, Intake, json_escape, percent_decode, query_param};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::Hash32;
+use xcr_sdk::multipart_qr::{PartCollector, PartProgress, parse_part};
 use xcr_sdk::parallel_lane_pay_digest;
-use xcr_sdk::text_parts::{PartCollector, PartProgress, parse_part};
-use xcr_types::Hash32;
 
 /// Maximum whitespace-separated relay items (codes or parts) accepted in one `POST /api/relay`.
 pub const MAX_RELAY_BATCH_ITEMS: usize = 4;
@@ -857,7 +857,7 @@ pub fn serve_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     fn make_signed_relay_code(
         sender_seed: &[u8; 32],
@@ -905,7 +905,7 @@ mod tests {
     fn junk_is_refused_and_parts_wait_for_the_rest() {
         let mut d = RelayDesk::new("127.0.0.1:9".parse().unwrap(), None);
         assert!(matches!(d.post("hello")[0], DeskResult::Invalid(_)));
-        let parts = xcr_sdk::text_parts::split_into_parts(&"A".repeat(1_000), 300).unwrap();
+        let parts = xcr_sdk::multipart_qr::split_into_parts(&"A".repeat(1_000), 300).unwrap();
         assert_eq!(
             d.post(&parts[1]),
             vec![DeskResult::WaitingForParts { have: 1, of: 4 }]

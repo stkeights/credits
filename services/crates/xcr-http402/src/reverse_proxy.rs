@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs}
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 /// Default upstream connection and response read deadline (`15s`).
 pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -514,7 +514,9 @@ pub fn forward_paid_request(
     wire_req.extend_from_slice(body);
 
     write_all_until(&mut stream, &wire_req, deadline)?;
-    stream.flush().map_err(|e| map_io_err(e, "upstream flush"))?;
+    stream
+        .flush()
+        .map_err(|e| map_io_err(e, "upstream flush"))?;
 
     read_upstream_response(stream, method, config.max_response_bytes, deadline)
 }
@@ -634,10 +636,7 @@ fn validate_dns_hostname(host: &str) -> Result<(), ProxyError> {
 }
 
 fn is_localhost_hostname(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .to_ascii_lowercase()
-            .ends_with(".localhost")
+    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
 }
 
 /// Enforces SSRF IP rules on canonicalized IPv4 / IPv6 addresses.
@@ -796,7 +795,12 @@ fn sanitize_path_segments(raw_path: &str) -> Result<String, ProxyError> {
         normalized.push('/');
         normalized.push_str(seg);
     }
-    if raw_path[1..].trim_end_matches('/').split('/').any(str::is_empty) && normalized != "/" {
+    if raw_path[1..]
+        .trim_end_matches('/')
+        .split('/')
+        .any(str::is_empty)
+        && normalized != "/"
+    {
         return Err(ProxyError::PathTraversal(
             "consecutive slashes (`//`) in path are not permitted".into(),
         ));
@@ -865,15 +869,11 @@ fn is_token_byte(b: u8) -> bool {
 }
 
 fn is_valid_header_value(val: &str) -> bool {
-    val.bytes()
-        .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+    val.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
 }
 
 fn validate_http_method(method: &str) -> Result<(), ProxyError> {
-    if method.is_empty()
-        || method.len() > 16
-        || !method.bytes().all(|b| b.is_ascii_uppercase())
-    {
+    if method.is_empty() || method.len() > 16 || !method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(ProxyError::InvalidRequest(format!(
             "invalid HTTP method `{method}`"
         )));
@@ -1077,7 +1077,12 @@ fn read_upstream_response(
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut head_bytes = 0usize;
 
-    let status_line = read_crlf_line(&mut reader, &mut head_bytes, MAX_UPSTREAM_HEAD_BYTES, deadline)?;
+    let status_line = read_crlf_line(
+        &mut reader,
+        &mut head_bytes,
+        MAX_UPSTREAM_HEAD_BYTES,
+        deadline,
+    )?;
     let (status_code, reason) = parse_status_line(&status_line)?;
 
     let mut raw_headers: Vec<(String, String)> = Vec::new();
@@ -1087,7 +1092,12 @@ fn read_upstream_response(
                 "upstream sent too many response headers".into(),
             ));
         }
-        let line = read_crlf_line(&mut reader, &mut head_bytes, MAX_UPSTREAM_HEAD_BYTES, deadline)?;
+        let line = read_crlf_line(
+            &mut reader,
+            &mut head_bytes,
+            MAX_UPSTREAM_HEAD_BYTES,
+            deadline,
+        )?;
         if line.is_empty() {
             break;
         }
@@ -1162,7 +1172,10 @@ fn read_upstream_response(
     for (name, val) in raw_headers {
         let lower = name.to_ascii_lowercase();
         if is_hop_by_hop_header(&lower)
-            || matches!(lower.as_str(), "content-length" | "content-type" | "set-cookie")
+            || matches!(
+                lower.as_str(),
+                "content-length" | "content-type" | "set-cookie"
+            )
             || connection_tokens.iter().any(|t| t == &lower)
         {
             continue;
@@ -1233,9 +1246,8 @@ fn read_crlf_line(
             "bare CR or NUL in upstream HTTP header".into(),
         ));
     }
-    String::from_utf8(line).map_err(|_| {
-        ProxyError::MalformedUpstreamResponse("non-UTF-8 upstream HTTP header".into())
-    })
+    String::from_utf8(line)
+        .map_err(|_| ProxyError::MalformedUpstreamResponse("non-UTF-8 upstream HTTP header".into()))
 }
 
 fn parse_status_line(line: &str) -> Result<(u16, String), ProxyError> {
@@ -1667,7 +1679,8 @@ mod tests {
                     raw.extend_from_slice(&buf[..n]);
                 }
                 let head = String::from_utf8_lossy(&raw[..head_end - 4]).into_owned();
-                let body = String::from_utf8_lossy(&raw[head_end..head_end + body_len]).into_owned();
+                let body =
+                    String::from_utf8_lossy(&raw[head_end..head_end + body_len]).into_owned();
                 let first = head.lines().next().unwrap();
 
                 // Verify spoofed headers, Authorization, and hop-by-hop headers were stripped:
@@ -1730,16 +1743,25 @@ mod tests {
             .with_max_response_bytes(1024);
 
         let attack_headers = vec![
-            ("Authorization".to_owned(), "XCR-402 secret_token".to_owned()),
+            (
+                "Authorization".to_owned(),
+                "XCR-402 secret_token".to_owned(),
+            ),
             ("X-Credits-Paid-Bits".to_owned(), "999999999".to_owned()),
             ("X-Credits-Payment-Id".to_owned(), "forged_id".to_owned()),
-            ("X-Credits-Payment-Mode".to_owned(), "forged_mode".to_owned()),
+            (
+                "X-Credits-Payment-Mode".to_owned(),
+                "forged_mode".to_owned(),
+            ),
             ("X-Credits-Spoofed".to_owned(), "evil".to_owned()),
             (
                 "X-Credits-Stream-Voucher".to_owned(),
                 "xcrchan1_secret".to_owned(),
             ),
-            ("Connection".to_owned(), "keep-alive, X-Hop-Secret".to_owned()),
+            (
+                "Connection".to_owned(),
+                "keep-alive, X-Hop-Secret".to_owned(),
+            ),
             ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
             ("X-Hop-Secret".to_owned(), "strip-me".to_owned()),
             ("Accept".to_owned(), "application/json".to_owned()),

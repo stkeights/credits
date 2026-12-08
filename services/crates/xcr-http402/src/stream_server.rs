@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::{PublicKey, Signature, ct_eq_slice, domain_hash, os_random_16, os_random_32};
 use xcr_http_kit::{ChunkedResponse, HttpResponseStream, json_escape, write_http_response};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_sdk::{PayChanVoucher, hex_encode, paychan_reclaim_opens_at};
-use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::channel_accounting::{
     ChannelState, OpenChannel, SETTLE_MARGIN_SECS, STREAM_CHALLENGE_TTL_SECS, StreamChallenge,

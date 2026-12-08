@@ -9,9 +9,9 @@ use std::{fs, io};
 
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
 use xcr_crypto::{domain_hash, os_random_fill};
-use xcr_sdk::checkout::json_string_field;
+use xcr_primitives::Amount;
+use xcr_sdk::http_client::json_string_field;
 use xcr_sdk::{WalletNotebook, hex_decode_array, hex_encode};
-use xcr_types::Amount;
 
 /// The script a website embeds: defines the `<xcr-micropass>` element.
 pub const EMBED_MICROPASS_JS: &str = include_str!("../web/xcr-micropass.js");
