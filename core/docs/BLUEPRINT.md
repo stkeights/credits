@@ -88,46 +88,46 @@ flowchart TD
 
 Credits is organised across [`github.com/xcr-org`](https://github.com/xcr-org) (see [Release and operations](RELEASE_AND_OPERATIONS.md) for the release order and update tiers):
 
-- **`xcr-immutable`**: 13 deterministic protocol-rules crates (`xcr-types`, `xcr-codec`, `xcr-os-rng`, `xcr-crypto`, `xcr-ponc`, `xcr-zk`, `xcr-stark`, `xcr-consensus`, `xcr-contracts`, `xcr-net-protocol`, `xcr-net-operator`, `xcr-state`, `xcr-request-handlers`) with **zero external dependencies**.
-- **`xcr-core`** *(this repository)*: 18 Rust crates with **zero external dependencies**, protocol documentation, and node and CLI installers.
-- **`xcr-tui`**, **`xcr-tui-linux`**, **`xcr-tui-windows`**: Shared terminal interface (`xcr-tui`) and source-built Linux and Windows packages for the launch text wallet (`xcr-tui-wallet`) and text node (`xcr-tui-node`).
-- **`xcr-keys`**: Air-gapped key-ceremony utility for custodian release keys and Shamir backups.
-- **`xcr-gateway`**: Zero-dependency HTTP/JSON-RPC merchant POS, live browser wallet, explorer snapshotter, HTTP 402 / MCP agent payments, and `swaps/CreditAtomicSwap.sol`.
-- **`xcr-ui`**: Shared `#![forbid(unsafe_code)]` `egui` design system (`xcr-ui`), platform-independent mobile wallet engine (`xcr-mobile`), and Bitcoin + Litecoin multi-chain library (`xcr-multichain`).
+- **`xcr-protocol`**: 14 deterministic protocol-rules crates (`xcr-primitives`, `xcr-codec`, `xcr-csprng`, `xcr-crypto`, `xcr-ponc`, `xcr-bulletproofs`, `xcr-stark`, `xcr-stark-circuits`, `xcr-consensus`, `xcr-epoch-kernel`, `xcr-state`, `xcr-wire-protocol`, `xcr-contracts`, `xcr-state-transition`) with **zero external dependencies** and zero network sockets.
+- **`xcr-core`** *(this repository)*: 17 Rust crates with **zero external dependencies**, protocol documentation, and CLI and validator installers.
+- **`xcr-console`**: Unified zero-third-party-dependency 60-FPS terminal application (`xcr-console`) combining the Wallet tab, Miner & Node tab, background node lifecycle, and full headless server mode (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), with `install.sh` and `install.ps1` source installers.
+- **`xcr-operator-keys`**: Air-gapped key-ceremony utility (`crates/xcr-operator-keys`) for custodian release keys and Shamir backups.
+- **`xcr-gateway`**, **`xcr-web-wallet`**, **`xcr-explorer`**, **`xcr-evm-swaps`**: Zero-dependency headless HTTP/JSON-RPC payment gateway workspace (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`), plus dedicated repositories for the loopback browser wallet (`xcr-web-wallet`), public status snapshotter (`xcr-explorer`), and immutable Solidity EVM atomic-swap contract (`xcr-evm-swaps/CreditAtomicSwap.sol`).
+- **`xcr-client-shared`**: Shared `#![forbid(unsafe_code)]` `egui` design system (`xcr-ui`), platform-independent mobile wallet engine (`xcr-mobile`), and unified feature-gated multi-chain library (`xcr-multichain`).
 - **`xcr-desktop`**: Credits Desktop for Linux and Windows (published after the text-app launch; macOS later), with `wgpu` prover, embedded background node, Safety Vault, built-in exchange, Bitcoin & Litecoin swaps, and signed updater.
 - **`xcr-android`**: Credits Mobile for Android (after Desktop; `NativeActivity`, Hardware Keystore JNI, NDK Camera2 QR scanner, 16 KB ELF page alignment).
 - **`xcr-ios`**: Credits Mobile for iPhone & iPad (with macOS after Android; UIKit, Keychain + Face ID/Touch ID, AVFoundation QR scanner).
-- **`xcr-websites`**: Static websites (`xcr-credits.com`, `.org`, `.dev`, `.net`), brand kit, and source-generated reference checkers (`scripts/dev-site.rs`).
+- **`xcr-web`**: Static websites (`xcr-credits.com`, `.org`, `.dev`, `.net`), brand kit, and source-generated reference checkers (`scripts/dev-site.rs`).
 
 ### `xcr-core` workspace layout (zero external crates)
 
-The crates are kept in three layers: rules (`xcr-immutable`), node and client (`xcr-core`). A crate may depend on the layers above it and never on one below ([Upgrades](UPGRADES.md), section 10).
+The crates are kept in three layers: rules (`xcr-protocol`), node and client (`xcr-core`). A crate may depend on the layers above it and never on one below ([Upgrades](UPGRADES.md), section 10).
 
 ```text
 xcr-core/
 ├── assets/brand/                   Shield mark, Double-Bar V symbol and PNG exports
 ├── docs/                           Specifications, security guide, upgrade policy and operations runbook
 ├── scripts/
-│   ├── enable-local-patch.{sh,ps1} Point Cargo at a sibling ../xcr-immutable checkout for offline work
-│   ├── install.sh, install.ps1     Installers for xcr-headless-node and xcr-cli (signed archive manifest)
+│   ├── enable-local-patch.{sh,ps1} Point Cargo at a sibling ../xcr-protocol checkout for offline work
+│   ├── install.sh, install.ps1     Installers for xcr-cli (signed archive manifest)
 │   ├── mainnet-genesis-watcher.py  Optional Bitcoin genesis header-chain helper
-│   ├── package-node.sh             Packages standalone validator archives
 │   ├── pin-release-authority.sh    Pins the 3-of-5 release authority commitment after the ceremony
-│   ├── pin-revs.sh, pin-revs.ps1   Updates pinned xcr-immutable / xcr-core commit revs across repos
+│   ├── pin-revs.sh, pin-revs.ps1   Updates pinned xcr-protocol / xcr-core commit revs across repos
 │   ├── publish-node-release.sh     Signs and publishes a release's archive manifest (key machine)
 │   ├── redeploy-testnet-node.sh    Installs or updates a practice-network Linux validator
 │   └── test-install-scripts.sh     CI check of install.sh against a release made locally
 ├── crates/
 │   │                               Node: how a node talks, stores and updates itself
-│   ├── xcr-net-link/               XQ02 UDP transport, Kademlia DHT, NAT traversal, mesh handshake and RPC client
+│   ├── xcr-net-socket/             Dual-stack IPv4/IPv6 UDP socket configuration (dual_stack_udp)
+│   ├── xcr-p2p/                    XQ02 UDP datagram transport, Kademlia DHT, NAT traversal, mesh handshake and RPC client
 │   ├── xcr-durable-fs/             Crash-safe file replacement (temporary file, fsync, rename, folder fsync)
-│   ├── xcr-storage/                Crash-safe write-ahead log of the ledger records, replay, compaction and snapshots
+│   ├── xcr-wal-store/              Crash-safe write-ahead log (wal_frame_io, wal_raid6_ecc), replay, compaction and snapshots
 │   ├── xcr-release/                Release manifests for nodes and apps, and who may sign them
 │   ├── xcr-secrets/                Master seed, per-network seed and the node's admin token
 │   ├── xcr-gpu-sys/                Optional OpenCL bridge for headless Linux servers
-│   ├── xcr-node-ledger/            In-memory ledger adapter and shielded-pool execution for the node
-│   ├── xcr-node-update-daemon/     Canary rollout, chunk verification and P2P swarm self-updater
-│   ├── xcr-node/                   Mesh node (`peer`) and single-node development daemon (`xcr-headless-node`)
+│   ├── xcr-ledger-executor/        In-memory ledger executor and shielded-pool execution for the node
+│   ├── xcr-self-update/            Canary rollout, chunk verification and P2P swarm self-updater
+│   ├── xcr-node/                   Pure node library: fast-path coordinator, batched votes, gossip, Dandelion++ relay and sync
 │   │                               Client: wallets and tools
 │   ├── xcr-sdk/                    Self-custody wallet SDK: two-slot Argon2id XCRENC06 keystore (duress PIN), QR codes, swaps
 │   ├── xcr-wallet/                 Wallet library shared by the apps, the gateway and xcr-cli

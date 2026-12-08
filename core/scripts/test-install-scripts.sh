@@ -42,7 +42,7 @@
 #     archive, a manifest signed by another key, a manifest for another channel or release,
 #     and a verifier that isn't the pinned one. Nothing is installed when it refuses.
 #
-# Usage: scripts/test-install-scripts.sh <dir holding xcr-headless-node, xcr-cli and xcr-release-verify>
+# Usage: scripts/test-install-scripts.sh <dir holding xcr-cli and xcr-release-verify>
 # CI runs it (.github/workflows/ci.yml); it needs no network.
 set -eu
 
@@ -56,10 +56,10 @@ STAGE="credits-$TAG-linux-x86_64"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok: $*"; }
 
-# A release of the two binaries, laid out as release.yml publishes it.
+# A release archive laid out as release.yml publishes it.
 REL="$WORK/release"
 mkdir -p "$REL" "$WORK/$STAGE"
-cp "$BIN/xcr-headless-node" "$BIN/xcr-cli" "$WORK/$STAGE/"
+cp "$BIN/xcr-cli" "$WORK/$STAGE/"
 tar -czf "$REL/$STAGE.tar.gz" -C "$WORK" "$STAGE"
 (cd "$REL" && sha256sum "$STAGE.tar.gz" > "$STAGE.tar.gz.sha256")
 
@@ -100,8 +100,8 @@ run() { # script release-dir [NAME=value...]
     env XCR_RELEASE_URL="file://$rel" XCR_VERIFIER_URL="file://$BIN/xcr-release-verify" \
         XCR_INSTALL_DIR="$WORK/installed" "$@" sh "$script" >"$WORK/out.txt" 2>&1
 }
-installed() { [ -x "$WORK/installed/xcr-headless-node" ] && [ -x "$WORK/installed/xcr-cli" ]; }
-nothing_installed() { [ ! -e "$WORK/installed/xcr-headless-node" ]; }
+installed() { [ -x "$WORK/installed/xcr-cli" ]; }
+nothing_installed() { [ ! -e "$WORK/installed/xcr-cli" ]; }
 
 # 1. As shipped (key not pinned): a warning, and the .sha256 check.
 run "$ROOT/scripts/install.sh" "$REL" XCR_VERSION="$TAG" || { cat "$WORK/out.txt"; fail "unpinned install"; }
@@ -136,7 +136,7 @@ run "$WORK/install-pinned.sh" "$REL" || { cat "$WORK/out.txt"; fail "pinned inst
 grep -q "Verified: the authentication key and the release key match" "$WORK/out.txt" || fail "pinned install didn't say it verified"
 if grep -q WARNING "$WORK/out.txt"; then fail "pinned install warned"; fi
 installed || fail "pinned install installed nothing"
-cmp -s "$WORK/installed/xcr-headless-node" "$BIN/xcr-headless-node" || fail "installed a different xcr-headless-node"
+cmp -s "$WORK/installed/xcr-cli" "$BIN/xcr-cli" || fail "installed a different xcr-cli"
 pass "pinned: a signed release installs from the channel manifest"
 
 run "$WORK/install-pinned.sh" "$REL" XCR_VERSION="$TAG" || fail "pinned install by tag"
@@ -184,7 +184,7 @@ MTAG="v0.0.1"
 MSTAGE="credits-$MTAG-linux-x86_64"
 MREL="$WORK/mainnet-release"
 mkdir -p "$MREL" "$WORK/$MSTAGE"
-cp "$BIN/xcr-headless-node" "$BIN/xcr-cli" "$WORK/$MSTAGE/"
+cp "$BIN/xcr-cli" "$WORK/$MSTAGE/"
 tar -czf "$MREL/$MSTAGE.tar.gz" -C "$WORK" "$MSTAGE"
 (cd "$MREL" && sha256sum "$MSTAGE.tar.gz" > "$MSTAGE.tar.gz.sha256")
 "$BIN/xcr-cli" release-archives-sign --wallet "$WORK/release.wallet" --tag "$MTAG" --channel mainnet \

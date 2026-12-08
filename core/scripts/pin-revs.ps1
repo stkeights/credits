@@ -1,6 +1,6 @@
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
 # to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
-# `xcr-client-shared` (fallback `xcr-ui`), `xcr-operator-keys` (fallback `xcr-keys`), and `xcr-tui`.
+# `xcr-client-shared` (fallback `xcr-ui`), `xcr-operator-keys` (fallback `xcr-keys`), and `xcr-console`.
 
 $ErrorActionPreference = "Stop"
 $CoreRoot = Split-Path -Parent $PSScriptRoot
@@ -45,7 +45,7 @@ $ProtoSha = Get-PreferredHead "xcr-protocol" "xcr-immutable"
 $CoreSha = Get-RepoHead "xcr-core"
 $SharedSha = Get-PreferredHead "xcr-client-shared" "xcr-ui"
 $KeysSha = Get-PreferredHead "xcr-operator-keys" "xcr-keys"
-$TuiSha = Get-RepoHead "xcr-tui"
+$ConsoleSha = Get-RepoHead "xcr-console"
 
 $Revs = [ordered]@{
     "https://github.com/xcr-org/xcr-protocol.git"      = $ProtoSha
@@ -55,11 +55,11 @@ $Revs = [ordered]@{
     "https://github.com/xcr-org/xcr-ui.git"            = $SharedSha
     "https://github.com/xcr-org/xcr-operator-keys.git" = $KeysSha
     "https://github.com/xcr-org/xcr-keys.git"          = $KeysSha
-    "https://github.com/xcr-org/xcr-tui.git"           = $TuiSha
+    "https://github.com/xcr-org/xcr-console.git"       = $ConsoleSha
 }
 
 $Repos = @(
-    "xcr-core", "xcr-gateway", "xcr-operator-keys", "xcr-keys", "xcr-tui",
+    "xcr-core", "xcr-gateway", "xcr-operator-keys", "xcr-keys", "xcr-console",
     "xcr-client-shared", "xcr-ui", "xcr-desktop", "xcr-android", "xcr-ios",
     "xcr-web-wallet", "xcr-explorer"
 )

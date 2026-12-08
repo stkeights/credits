@@ -48,8 +48,8 @@
 #    and that all of them signed the same SHA256SUMS. Any disagreement stops everything: it
 #    means someone got different bytes from the same source, and that has to be understood first.
 # 3. With --release-files <dir> (the release's downloaded files), checks each one against the
-#    agreed list: the Linux archives byte for byte, and every Windows executable after its
-#    Authenticode signature is removed (strip-authenticode.py). All four archives must be there.
+#    agreed list: the Linux archive byte for byte, and every Windows executable after its
+#    Authenticode signature is removed (strip-authenticode.py). Both release archives must be there.
 #
 # Exits 0 only if everything matched. --write saves the agreed SHA256SUMS.
 set -eu
@@ -139,9 +139,6 @@ check() { # <file> <path in SHA256SUMS> <plain|strip>
     echo "    $(basename "$1") = $2"
 }
 for arch in x86_64 aarch64; do
-    f="$FILES/xcr-headless-node-linux-$arch.tar.gz"
-    [ -f "$f" ] || die "the updated version has no xcr-headless-node-linux-$arch.tar.gz"
-    check "$f" "xcr-headless-node-linux-$arch.tar.gz" plain
     f="$FILES/xcr-release-verify-linux-$arch"
     [ ! -f "$f" ] || check "$f" "linux-$arch/xcr-release-verify" plain
 done
@@ -152,7 +149,7 @@ f="$FILES/credits-$TAG-windows-x86_64.tar.gz"
 [ -f "$f" ] || die "the updated version has no credits-$TAG-windows-x86_64.tar.gz"
 mkdir -p "$WORK/win"
 tar -xzf "$f" -C "$WORK/win"
-for exe in xcr-headless-node.exe xcr-cli.exe; do
+for exe in xcr-cli.exe; do
     [ -f "$WORK/win/credits-$TAG-windows-x86_64/$exe" ] || die "the Windows archive has no $exe"
     check "$WORK/win/credits-$TAG-windows-x86_64/$exe" "windows-x86_64/$exe" strip
 done

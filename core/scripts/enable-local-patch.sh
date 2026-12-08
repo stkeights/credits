@@ -88,7 +88,6 @@ xcr-durable-fs = { path = "../xcr-core/crates/xcr-durable-fs" }
 xcr-sdk = { path = "../xcr-core/crates/xcr-sdk" }
 xcr-gpu-sys = { path = "../xcr-core/crates/xcr-gpu-sys" }
 xcr-node = { path = "../xcr-core/crates/xcr-node" }
-xcr-headless-node = { path = "../xcr-core/crates/xcr-headless-node" }
 xcr-ledger-executor = { path = "../xcr-core/crates/xcr-ledger-executor" }
 xcr-self-update = { path = "../xcr-core/crates/xcr-self-update" }
 xcr-wallet = { path = "../xcr-core/crates/xcr-wallet" }
@@ -106,15 +105,6 @@ $SHARED_REPO = { path = "../$SHARED_REPO/crates/$SHARED_REPO" }
 xcr-mobile = { path = "../$SHARED_REPO/crates/xcr-mobile" }
 xcr-multichain = { path = "../$SHARED_REPO/crates/xcr-multichain" }
 EOF
-    fi
-}
-
-write_tui_entries() {
-    entries="$(discover_entries xcr-tui || true)"
-    if [ -n "$entries" ]; then
-        printf '%s\n' "$entries"
-    else
-        echo 'xcr-tui = { path = "../xcr-tui" }'
     fi
 }
 
@@ -142,7 +132,7 @@ apply_repo() {
         return 0
     fi
     case "$repo" in
-        xcr-tui-linux|xcr-tui-windows|xcr-chain-review) return 0 ;;
+        xcr-chain-review) return 0 ;;
     esac
 
     tmp_body="$(mktemp)"
@@ -174,14 +164,6 @@ apply_repo() {
                     fi
                 done
                 ;;
-            tui)
-                url="https://github.com/xcr-org/xcr-tui.git"
-                if repo_uses_url "$repo_dir" "$url"; then
-                    printf '[patch."%s"]\n' "$url" >> "$tmp_body"
-                    write_tui_entries >> "$tmp_body"
-                    echo "" >> "$tmp_body"
-                fi
-                ;;
         esac
     done
 
@@ -204,7 +186,7 @@ apply_repo xcr-core "proto"
 apply_repo xcr-gateway "proto core"
 apply_repo xcr-operator-keys "proto core"
 apply_repo xcr-keys "proto core"
-apply_repo xcr-tui "proto core"
+apply_repo xcr-console "proto core"
 apply_repo xcr-client-shared "proto core"
 apply_repo xcr-ui "proto core"
 apply_repo xcr-desktop "proto core shared"
@@ -212,6 +194,4 @@ apply_repo xcr-android "proto core shared"
 apply_repo xcr-ios "proto core shared"
 apply_repo xcr-web-wallet "proto core shared"
 apply_repo xcr-explorer "proto core shared"
-apply_repo xcr-tui-linux "proto core tui"
-apply_repo xcr-tui-windows "proto core tui"
 apply_repo xcr-chain-review "proto core"

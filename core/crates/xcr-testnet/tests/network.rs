@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Network scenarios (`docs/TESTING.md` §3): a private network of real `xcr-headless-node` processes,
+//! Network scenarios (`docs/TESTING.md` §3): a private network of real node processes,
 //! driven from start to finish through the wallet requests and peer traffic of the real
 //! network. Each test proves how the network behaves as a whole (`docs/CLAIMS.md`, proof
 //! `network`).

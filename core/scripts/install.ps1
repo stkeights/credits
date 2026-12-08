@@ -37,8 +37,9 @@
 #   Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/xcr-org/xcr-core/<tag>/scripts/install.ps1 -OutFile install.ps1
 #   $env:XCR_VERSION = "<tag>"; powershell -ExecutionPolicy Bypass -File .\install.ps1
 #
-# Installs xcr-headless-node and xcr-cli from an updated version of xcr-core: the newest updated version on a channel
+# Installs xcr-cli.exe from an updated version of xcr-core: the newest updated version on a channel
 # ($env:XCR_CHANNEL, default testnet), or the updated version named in $env:XCR_VERSION (a tag).
+# For the live 60-FPS terminal wallet, miner, and server node (`xcr-console.exe`), see https://github.com/xcr-org/xcr-console.
 #
 # What it checks. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1): every archive's
 # name and SHA-256, the tag and the channel, approved with the authentication key and the release key.
@@ -184,10 +185,10 @@ try {
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     & tar.exe -xzf $ArchivePath -C $TmpDir
-    if (-not (Test-Path (Join-Path (Join-Path $TmpDir $Stage) "xcr-headless-node.exe"))) {
-        throw "$Archive has no $Stage\xcr-headless-node.exe; nothing was installed."
+    if (-not (Test-Path (Join-Path (Join-Path $TmpDir $Stage) "xcr-cli.exe"))) {
+        throw "$Archive has no $Stage\xcr-cli.exe; nothing was installed."
     }
-    foreach ($bin in @("xcr-headless-node.exe", "xcr-cli.exe")) {
+    foreach ($bin in @("xcr-cli.exe")) {
         $SrcBin = Join-Path (Join-Path $TmpDir $Stage) $bin
         if (Test-Path $SrcBin) {
             Copy-Item -Force $SrcBin (Join-Path $InstallDir $bin)
@@ -206,16 +207,16 @@ try {
 
     Write-Host ""
     Write-Host "=========================================================================="
-    Write-Host "  Credits (∀ / XCR) $ResolvedTag installed to $InstallDir"
+    Write-Host "  Credits (∀ / XCR) $ResolvedTag CLI installed to $InstallDir"
     Write-Host "=========================================================================="
     Write-Host "  1. Check an updated version's manifest yourself, offline:"
     Write-Host "     xcr-cli release-verify --manifest credits-archives.manifest"
     Write-Host ""
-    Write-Host "  2. Join the Live Global Public Testnet (solo PoNC rewards every 60s):"
-    Write-Host "     xcr-headless-node peer --testnet --bind 0.0.0.0:9501 --data-dir .\my-testnet-node"
+    Write-Host "  2. Install Credits Console (TUI wallet, miner & server node):"
+    Write-Host "     git clone https://github.com/xcr-org/xcr-console; cd xcr-console; .\install.ps1"
     Write-Host ""
-    Write-Host "  3. Pre-join the 2027-01-01T00:00:00Z Mainnet Live Standby Mesh:"
-    Write-Host "     xcr-headless-node peer --mainnet --bind 0.0.0.0:9500 --data-dir .\my-mainnet-node"
+    Write-Host "  3. Join the Live Global Public Testnet with xcr-console:"
+    Write-Host "     xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir .\my-testnet-node"
     Write-Host "=========================================================================="
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue

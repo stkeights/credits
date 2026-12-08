@@ -193,9 +193,9 @@ impl NodeSwarmUpdater {
 
     pub(super) fn binary_file_name(target: PlatformTarget) -> String {
         if target == PlatformTarget::WindowsX86_64 {
-            format!("xcr-headless-node-{}.exe", target.as_str())
+            format!("xcr-console-{}.exe", target.as_str())
         } else {
-            format!("xcr-headless-node-{}", target.as_str())
+            format!("xcr-console-{}", target.as_str())
         }
     }
 

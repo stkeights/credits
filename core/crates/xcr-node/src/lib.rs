@@ -34,10 +34,10 @@
 
 //! The node: peers, the epoch loop, payments, epoch seals, and the node's own wallet.
 //!
-//! A Linux server runs this as the `xcr-headless-node` program. The requests a seal applies
+//! Credits Desktop and Credits Console (`xcr-console`, both interactive TUI and headless server
+//! mode) link this library directly. The requests a seal applies
 //! live in `xcr-ledger-executor`. The release swarm, the executable swap, and the rollback live in
-//! `xcr-self-update`. Desktop and the text node link this library and do not ship the
-//! headless program.
+//! `xcr-self-update`.
 
 pub mod mesh_node;
 pub mod self_update;
@@ -82,7 +82,7 @@ pub(crate) fn test_chain() -> xcr_types::ChainDomain {
     NetworkProfile::LocalDevnet.chain_domain()
 }
 
-/// Runs a single-node development network (`xcr-headless-node daemon`).
+/// Runs a single-node development network (`xcr-console daemon`).
 ///
 /// This is a mesh node with no seed peers and a quorum of one, so it runs exactly the same
 /// request handling, validation and storage code as a full network node. (It used to be a

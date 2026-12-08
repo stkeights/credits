@@ -32,9 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The real `xcr-headless-node gpu-worker` process: it speaks the worker protocol on its pipes, says so
-//! and exits cleanly when the machine has no OpenCL GPU, and otherwise answers work that the CPU
-//! can check.
+//! The real `gpu-worker` child process: it speaks the worker protocol on its pipes, says so and
+//! exits cleanly when the machine has no OpenCL GPU, and otherwise answers work that the CPU can
+//! check.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -44,7 +44,7 @@ use xcr_gpu_sys::worker::{
 };
 use xcr_node::{GpuWorkerLimits, GpuWorkerProver, GpuZkBatchProver};
 
-const XCR_NODE: &str = env!("CARGO_BIN_EXE_xcr-headless-node");
+const XCR_NODE: &str = env!("CARGO_BIN_EXE_xcr-testnet-node");
 
 #[test]
 fn the_node_binary_runs_the_gpu_worker_protocol() {
@@ -55,7 +55,7 @@ fn the_node_binary_runs_the_gpu_worker_protocol() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("start xcr-headless-node gpu-worker");
+        .expect("start xcr-testnet-node gpu-worker");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     match read_message(&mut stdout).expect("a well-formed first frame") {

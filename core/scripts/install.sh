@@ -38,8 +38,9 @@
 #   curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/xcr-org/xcr-core/<tag>/scripts/install.sh
 #   XCR_VERSION=<tag> sh install.sh
 #
-# Installs xcr-headless-node and xcr-cli from an updated version of xcr-core: the newest updated version on a channel
+# Installs xcr-cli from an updated version of xcr-core: the newest updated version on a channel
 # (XCR_CHANNEL, default testnet), or the updated version named in XCR_VERSION (a tag).
+# For the live 60-FPS terminal wallet, miner, and server node (`xcr-console`), see https://github.com/xcr-org/xcr-console.
 #
 # What it checks. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1): every archive's
 # name and SHA-256, the tag and the channel, approved with the authentication key and the release key.
@@ -230,11 +231,11 @@ STAGE="${ARCHIVE%.tar.gz}"
 
 mkdir -p "$INSTALL_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-if [ ! -f "${TMP_DIR}/${STAGE}/xcr-headless-node" ]; then
-  echo "error: ${ARCHIVE} has no ${STAGE}/xcr-headless-node; nothing was installed" >&2
+if [ ! -f "${TMP_DIR}/${STAGE}/xcr-cli" ]; then
+  echo "error: ${ARCHIVE} has no ${STAGE}/xcr-cli; nothing was installed" >&2
   exit 1
 fi
-for bin in xcr-headless-node xcr-cli; do
+for bin in xcr-cli; do
   if [ -f "${TMP_DIR}/${STAGE}/${bin}" ]; then
     install -m 0755 "${TMP_DIR}/${STAGE}/${bin}" "${INSTALL_DIR}/${bin}"
   fi
@@ -242,14 +243,14 @@ done
 
 echo ""
 echo "=========================================================================="
-echo "  Credits (∀ / XCR) ${RESOLVED_TAG} installed to ${INSTALL_DIR}"
+echo "  Credits (∀ / XCR) ${RESOLVED_TAG} CLI installed to ${INSTALL_DIR}"
 echo "=========================================================================="
 echo "  1. Ensure ${INSTALL_DIR} is on your PATH:"
 echo "     export PATH=\"${INSTALL_DIR}:\$PATH\""
 echo ""
-echo "  2. Join the Live Global Public Testnet (earns solo PoNC rewards every 60s):"
-echo "     xcr-headless-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node"
+echo "  2. Install Credits Console (TUI wallet, miner & server node):"
+echo "     git clone https://github.com/xcr-org/xcr-console && cd xcr-console && sh install.sh"
 echo ""
-echo "  3. Pre-join the 2027-01-01T00:00:00Z Mainnet Live Standby Mesh:"
-echo "     xcr-headless-node peer --mainnet --bind 0.0.0.0:9500 --data-dir ./my-mainnet-node"
+echo "  3. Join the Live Global Public Testnet with xcr-console:"
+echo "     xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node"
 echo "=========================================================================="

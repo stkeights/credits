@@ -102,7 +102,6 @@ $CoreEntries = @(
     'xcr-sdk = { path = "../xcr-core/crates/xcr-sdk" }',
     'xcr-gpu-sys = { path = "../xcr-core/crates/xcr-gpu-sys" }',
     'xcr-node = { path = "../xcr-core/crates/xcr-node" }',
-    'xcr-headless-node = { path = "../xcr-core/crates/xcr-headless-node" }',
     'xcr-ledger-executor = { path = "../xcr-core/crates/xcr-ledger-executor" }',
     'xcr-self-update = { path = "../xcr-core/crates/xcr-self-update" }',
     'xcr-wallet = { path = "../xcr-core/crates/xcr-wallet" }',
@@ -119,17 +118,12 @@ if ($SharedEntries.Count -eq 0) {
     )
 }
 
-$TuiEntries = Get-PackageEntries "xcr-tui"
-if ($TuiEntries.Count -eq 0) {
-    $TuiEntries = @('xcr-tui = { path = "../xcr-tui" }')
-}
-
 $RepoKinds = [ordered]@{
     "xcr-core"          = @("proto")
     "xcr-gateway"       = @("proto", "core")
     "xcr-operator-keys" = @("proto", "core")
     "xcr-keys"          = @("proto", "core")
-    "xcr-tui"           = @("proto", "core")
+    "xcr-console"       = @("proto", "core")
     "xcr-client-shared" = @("proto", "core")
     "xcr-ui"            = @("proto", "core")
     "xcr-desktop"       = @("proto", "core", "shared")
@@ -137,8 +131,6 @@ $RepoKinds = [ordered]@{
     "xcr-ios"           = @("proto", "core", "shared")
     "xcr-web-wallet"    = @("proto", "core", "shared")
     "xcr-explorer"      = @("proto", "core", "shared")
-    "xcr-tui-linux"     = @("proto", "core", "tui")
-    "xcr-tui-windows"   = @("proto", "core", "tui")
     "xcr-chain-review"  = @("proto", "core")
 }
 
@@ -154,7 +146,7 @@ foreach ($entry in $RepoKinds.GetEnumerator()) {
         }
         continue
     }
-    if ($entry.Key -in @("xcr-tui-linux", "xcr-tui-windows", "xcr-chain-review")) { continue }
+    if ($entry.Key -in @("xcr-chain-review")) { continue }
 
     $manifests = Get-RepoManifests $repoDir
     if ($manifests.Count -eq 0) { continue }
@@ -181,12 +173,6 @@ foreach ($entry in $RepoKinds.GetEnumerator()) {
                     if ($combinedText.Contains($url)) {
                         $sections += (Build-PatchSection $url $SharedEntries)
                     }
-                }
-            }
-            "tui" {
-                $url = "https://github.com/xcr-org/xcr-tui.git"
-                if ($combinedText.Contains($url)) {
-                    $sections += (Build-PatchSection $url $TuiEntries)
                 }
             }
         }

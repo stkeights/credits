@@ -100,7 +100,7 @@ pub fn build_release_artifacts(
             }
             let per_target_url = url_opt.as_ref().map(|base| {
                 if base.ends_with('/') {
-                    format!("{base}xcr-headless-node-{}", target.as_str())
+                    format!("{base}xcr-console-{}", target.as_str())
                 } else {
                     base.clone()
                 }

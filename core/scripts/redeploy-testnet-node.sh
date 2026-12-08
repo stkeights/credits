@@ -42,24 +42,24 @@
 #
 # What it does:
 #   1. Finds the validator listening on $XCR_PORT (default 9501), whatever its binary is called
-#      (older installs run `/usr/local/bin/credit-node`), and remembers its arguments, working
+#      (older installs run `xcr-headless-node` or `/usr/local/bin/credit-node`), and remembers its arguments, working
 #      directory and, if it runs under systemd, its unit.
-#   2. Gets the new xcr-headless-node. By default it downloads the prebuilt one from the newest updated version
+#   2. Gets the new xcr-console. By default it downloads the prebuilt one from the newest updated version
 #      on the channel (a few MB; no source or Rust needed), checks it (see below), and keeps it in
 #      ~/xcr-releases/<version>/. It won't replace a node that is newer than the updated version, and
 #      leaves a node alone that already runs that build. If there's no prebuilt node for this
-#      machine, or it won't run here, it builds from source in $XCR_SRC (default ~/credits).
+#      machine, or it won't run here, it builds from source in $XCR_SRC (default ~/xcr-console).
 #   3. Backs up the node's data directory to ~/xcr-backups/ before touching anything. The
 #      backups hold the node's identity and node wallet, so only their owner can read them.
 #   4. Restarts the node: `systemctl restart <unit>` if it has one, otherwise the same command
-#      line in the same directory, in the background, logging to ~/xcr-headless-node.log.
+#      line in the same directory, in the background, logging to ~/xcr-console.log.
 #
 # If no node is running it installs one and starts it, from the home directory, with the
 # arguments in $XCR_NODE_ARGS (default: `peer --testnet --bind 0.0.0.0:$XCR_PORT --data-dir
 # ~/testnet-peer`).
 #
-# Run as root on a machine with systemd, it also writes /etc/systemd/system/xcr-headless-node.service
-# (Restart=always), copies the node to /usr/local/bin/xcr-headless-node, and starts or restarts the node
+# Run as root on a machine with systemd, it also writes /etc/systemd/system/xcr-console.service
+# (Restart=always), copies the node to /usr/local/bin/xcr-console, and starts or restarts the node
 # as that service from then on.
 #
 # What the download check proves. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1):
@@ -95,8 +95,9 @@
 # unsigned archive pass: the verifier is checked against its pinned SHA-256 either way.
 set -eu
 
-GITHUB="xcr-org/xcr-core"
-SRC="${XCR_SRC:-$HOME/credits}"
+GITHUB="xcr-org/xcr-console"
+CORE_GITHUB="xcr-org/xcr-core"
+SRC="${XCR_SRC:-$HOME/xcr-console}"
 REPO="${XCR_REPO:-https://github.com/$GITHUB.git}"
 BRANCH="${XCR_BRANCH:-main}"
 INSTALL="${XCR_INSTALL:-release}"
@@ -176,11 +177,11 @@ fetch() {
     esac
 }
 
-# Prints "<major>.<minor>.<build>.<sha>" for an xcr-headless-node binary, or nothing.
+# Prints "<major>.<minor>.<build>.<sha>" for an xcr-console (or legacy xcr-headless-node) binary, or nothing.
 version_of() {
     [ -x "$1" ] || return 0
     timeout 10 "$1" --version 2>/dev/null |
-        sed -n 's/^xcr-headless-node \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9a-f]\{7,\}\)$/\1/p' || true
+        sed -n 's/^xcr-[a-z-]* \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9a-f]\{7,\}\)$/\1/p' || true
 }
 
 # 1. The running node, if any.
@@ -223,7 +224,7 @@ if [ -n "$PID" ]; then
     fi
     say "Running node: pid $PID${OLD_VERSION:+, version $OLD_VERSION}, args: $ARGS, dir: $CWD${UNIT:+, unit: $UNIT}"
 else
-    say "No xcr-headless-node is running."
+    say "No xcr-console node is running."
 fi
 
 # A Mainnet node gets only an updated version whose signature was verified (see the top of this script).
@@ -262,7 +263,7 @@ download_release_archive() {
             exit 1
         fi
         verifier="$dir/xcr-release-verify"
-        if ! fetch "${XCR_VERIFIER_URL:-https://github.com/$GITHUB/releases/download/$VERIFIER_TAG/xcr-release-verify-linux-$arch_label}" "$verifier"; then
+        if ! fetch "${XCR_VERIFIER_URL:-https://github.com/$CORE_GITHUB/releases/download/$VERIFIER_TAG/xcr-release-verify-linux-$arch_label}" "$verifier"; then
             say "Couldn't download the release verifier."
             return 1
         fi
@@ -330,7 +331,7 @@ download_release_archive() {
         local) [ -n "${XCR_RELEASE_URL:-}" ] || refuse_unsigned_mainnet "release $TAG" ;;
         *) refuse_unsigned_mainnet "release $TAG" ;;
     esac
-    NAME="xcr-headless-node-linux-$arch_label.tar.gz"
+    NAME="xcr-console-linux-$arch_label.tar.gz"
     say "Downloading $NAME (release $TAG)"
     if ! fetch "$(release_base "$TAG")/$NAME" "$dir/$NAME" || ! fetch "$(release_base "$TAG")/$NAME.sha256" "$dir/$NAME.sha256"; then
         say "Couldn't download $NAME."
@@ -347,7 +348,7 @@ install_release() {
     case "$(uname -m)" in
         x86_64 | amd64) arch=x86_64 ;;
         aarch64 | arm64) arch=aarch64 ;;
-        *) say "There's no prebuilt xcr-headless-node for $(uname -m)."; return 1 ;;
+        *) say "There's no prebuilt xcr-console for $(uname -m)."; return 1 ;;
     esac
     mkdir -p "$RELEASES_DIR"
     tmp="$(mktemp -d "$RELEASES_DIR/.stage-XXXXXX")"
@@ -356,36 +357,27 @@ install_release() {
         rm -rf "$tmp"
         return 1
     fi
-    tar -xzf "$tmp/$NAME" -C "$tmp" xcr-headless-node
-    chmod +x "$tmp/xcr-headless-node"
-    ver="$(version_of "$tmp/xcr-headless-node")"
+    tar -xzf "$tmp/$NAME" -C "$tmp" xcr-console
+    chmod +x "$tmp/xcr-console"
+    ver="$(version_of "$tmp/xcr-console")"
     if [ -z "$ver" ]; then
-        say "The prebuilt xcr-headless-node doesn't run on this system (its C library may be too old)."
+        say "The prebuilt xcr-console doesn't run on this system (its C library may be too old)."
         rm -rf "$tmp"
         return 1
     fi
     mkdir -p "$RELEASES_DIR/$ver"
-    install -m 755 "$tmp/xcr-headless-node" "$RELEASES_DIR/$ver/xcr-headless-node"
+    install -m 755 "$tmp/xcr-console" "$RELEASES_DIR/$ver/xcr-console"
     rm -rf "$tmp"
     trap - EXIT
-    NEW_BIN="$RELEASES_DIR/$ver/xcr-headless-node"
+    NEW_BIN="$RELEASES_DIR/$ver/xcr-console"
     NEW_VERSION="$ver"
-    say "Got xcr-headless-node $ver ($CHECKED): $NEW_BIN"
+    say "Got xcr-console $ver ($CHECKED): $NEW_BIN"
 }
 
 build_from_source() {
     command -v cargo >/dev/null 2>&1 || . "$HOME/.cargo/env" 2>/dev/null || true
     command -v cargo >/dev/null 2>&1 || { echo "error: cargo not found (install Rust from https://rustup.rs)" >&2; exit 1; }
     if [ -d "$SRC/.git" ]; then
-        # Checkouts made before the move to xcr-org still name an old home that only GitHub's
-        # redirect keeps working; point them at the real one. Any other remote is left alone.
-        case "$(git -C "$SRC" remote get-url origin 2>/dev/null || true)" in
-            *github.com/OctoKeights/credits* | *github.com/OctoKeights/xcr-credits* | \
-            *github.com/stkeights/credits*)
-                say "Pointing $SRC at $REPO"
-                git -C "$SRC" remote set-url origin "$REPO"
-                ;;
-        esac
         say "Updating $SRC to origin/$BRANCH"
         git -C "$SRC" fetch --quiet origin "$BRANCH"
         git -C "$SRC" checkout --quiet "$BRANCH"
@@ -394,9 +386,9 @@ build_from_source() {
         say "Cloning $REPO into $SRC"
         git clone --quiet --branch "$BRANCH" "$REPO" "$SRC"
     fi
-    say "Building xcr-headless-node at $(git -C "$SRC" rev-parse --short HEAD) (this takes a few minutes)"
-    cargo build --release --quiet --manifest-path "$SRC/Cargo.toml" -p xcr-node
-    NEW_BIN="$SRC/target/release/xcr-headless-node"
+    say "Building xcr-console at $(git -C "$SRC" rev-parse --short HEAD) (this takes a few minutes)"
+    cargo build --release --quiet --manifest-path "$SRC/Cargo.toml" -p xcr-console
+    NEW_BIN="$SRC/target/release/xcr-console"
     NEW_VERSION="$(version_of "$NEW_BIN")"
 }
 
@@ -431,14 +423,14 @@ install_systemd_unit() {
             echo "error: refusing to write systemd unit: working directory or arguments contain newlines or control characters" >&2
             exit 1
         fi
-        unit_file="/etc/systemd/system/xcr-headless-node.service"
-        target_bin="/usr/local/bin/xcr-headless-node"
+        unit_file="/etc/systemd/system/xcr-console.service"
+        target_bin="/usr/local/bin/xcr-console"
         if [ "$bin_path" != "$target_bin" ]; then
             install -m 755 "$bin_path" "$target_bin.new" && mv -f "$target_bin.new" "$target_bin"
         fi
         cat > "$unit_file" <<EOF
 [Unit]
-Description=Credits (XCR) Node
+Description=Credits (XCR) Console Node
 After=network-online.target
 Wants=network-online.target
 
@@ -455,8 +447,8 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        systemctl enable xcr-headless-node.service >/dev/null 2>&1 || true
-        UNIT="xcr-headless-node.service"
+        systemctl enable xcr-console.service >/dev/null 2>&1 || true
+        UNIT="xcr-console.service"
         OLD_BIN="$target_bin"
         NEW_BIN="$target_bin"
         return 0
@@ -466,7 +458,7 @@ EOF
 
 # The data directory named by `--data-dir <dir>` or `--data-dir=<dir>` among the arguments on
 # stdin (one per line), made absolute against the directory $1. The arguments are walked one by
-# one, so a value is taken whole and only from that option; the last one wins, as in xcr-headless-node.
+# one, so a value is taken whole and only from that option; the last one wins, as in xcr-console.
 data_dir_of() {
     dir=""
     want=0
@@ -536,16 +528,16 @@ if [ -z "$PID" ]; then
         echo "error: node didn't start; check journalctl -u $UNIT" >&2
         exit 1
     fi
-    say "Starting node in $HOME: $NEW_BIN $START_ARGS (log: $HOME/xcr-headless-node.log)"
+    say "Starting node in $HOME: $NEW_BIN $START_ARGS (log: $HOME/xcr-console.log)"
     cd "$HOME"
     # shellcheck disable=SC2086 # the arguments are meant to split
-    nohup "$NEW_BIN" $START_ARGS >> "$HOME/xcr-headless-node.log" 2>&1 &
+    nohup "$NEW_BIN" $START_ARGS >> "$HOME/xcr-console.log" 2>&1 &
     wait_for_node
     if [ -n "$(node_pid)" ]; then
         say "Node is running${NEW_VERSION:+ ($NEW_VERSION)}."
         exit 0
     fi
-    echo "error: node didn't start; check $HOME/xcr-headless-node.log" >&2
+    echo "error: node didn't start; check $HOME/xcr-console.log" >&2
     exit 1
 fi
 
@@ -625,10 +617,10 @@ else
         say "Migrated running node to systemd service $UNIT (Restart=always)"
         systemctl restart "$UNIT"
     else
-        say "Starting ${NEW_VERSION:-the new build} in $CWD (log: $HOME/xcr-headless-node.log)"
+        say "Starting ${NEW_VERSION:-the new build} in $CWD (log: $HOME/xcr-console.log)"
         cd "$CWD"
         # shellcheck disable=SC2086 # the saved arguments are meant to split
-        nohup "$NEW_BIN" $ARGS >> "$HOME/xcr-headless-node.log" 2>&1 &
+        nohup "$NEW_BIN" $ARGS >> "$HOME/xcr-console.log" 2>&1 &
     fi
 fi
 
@@ -636,6 +628,6 @@ sleep 5
 if [ -n "$(node_pid)" ]; then
     say "Node is running again${NEW_VERSION:+ ($NEW_VERSION)}."
 else
-    echo "error: the node didn't come back; check ${UNIT:+journalctl -u $UNIT or }$HOME/xcr-headless-node.log" >&2
+    echo "error: the node didn't come back; check ${UNIT:+journalctl -u $UNIT or }$HOME/xcr-console.log" >&2
     exit 1
 fi

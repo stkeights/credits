@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Attack tests (`docs/TESTING.md` §4): each known weakness, attempted against real `xcr-headless-node`
+//! Attack tests (`docs/TESTING.md` §4): each known weakness, attempted against real node
 //! processes in a test network. Each test passes only if the node refuses the attack, and each
 //! also checks that the honest form of the same request still works.
 //!

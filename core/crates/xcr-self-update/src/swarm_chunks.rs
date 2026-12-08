@@ -275,7 +275,7 @@ impl NodeSwarmUpdater {
             self.active_download = None;
         }
         Ok(format!(
-            "verified & staged xcr-headless-node build {build_number} ({}) for P2P swarm seeding",
+            "verified & staged xcr-console build {build_number} ({}) for P2P swarm seeding",
             target.as_str()
         ))
     }

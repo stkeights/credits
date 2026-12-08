@@ -390,7 +390,12 @@ fn naming_conventions_hold_across_the_workspace() {
     }
     // Repositories retired by the Wave-2 consolidation, and legacy names a renamed checkout
     // replaces when both are on disk.
-    const RETIRED: [&str; 3] = ["xcr-tui-linux", "xcr-tui-windows", "xcr-chain-review"];
+    const RETIRED: [&str; 4] = [
+        "xcr-tui",
+        "xcr-tui-linux",
+        "xcr-tui-windows",
+        "xcr-chain-review",
+    ];
     const RENAMED: [(&str, &str); 3] = [
         ("xcr-immutable", "xcr-protocol"),
         ("xcr-ui", "xcr-client-shared"),

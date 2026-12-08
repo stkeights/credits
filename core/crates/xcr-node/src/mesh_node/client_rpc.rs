@@ -37,7 +37,8 @@
 use super::*;
 
 /// The answer to the retired wallet-mining requests (`GetMiningJob`, `SubmitEarnOnlyShare`).
-pub(super) const NO_WALLET_MINING: &str = "phones and wallets don't mine: mining is only for nodes (Credits Desktop or xcr-headless-node)";
+pub(super) const NO_WALLET_MINING: &str =
+    "phones and wallets don't mine: mining is only for nodes (Credits Desktop or xcr-console)";
 
 pub(super) fn send_rpc_reply(
     endpoint: &mut DatagramEndpoint,

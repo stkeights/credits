@@ -224,7 +224,8 @@ fn unsigned_mainnet_installs_are_refused() {
         // Pinned, every install needs a verified signature; test-install-scripts.sh covers it.
         return;
     }
-    let refusal = "Mainnet is installed only with a verified release";
+    let refusal =
+        "is a Mainnet updated version, and Mainnet installs one only when the authentication";
     for settings in [
         &[("XCR_CHANNEL", "mainnet")][..],
         &[("XCR_VERSION", "v1.0.0")][..],
@@ -234,7 +235,7 @@ fn unsigned_mainnet_installs_are_refused() {
         assert!(text.contains(refusal), "install.sh {settings:?}: {text}");
         assert!(!installed, "install.sh {settings:?} installed something");
     }
-    let refusal = "a Mainnet node is installed or updated only with a verified release";
+    let refusal = "a Mainnet node is installed or updated only when the authentication";
     for settings in [
         &[("XCR_CHANNEL", "mainnet")][..],
         &[("XCR_RELEASE", "v1.0.0")][..],

@@ -1,6 +1,6 @@
 //! Config, genesis and a payment recipient. No node is started and no port is bound.
 //!
-//! [`crate::Testnet::start`] builds and runs `xcr-headless-node`. [`crate::network_impairment::Relay::start`] binds
+//! [`crate::Testnet::start`] builds and runs `xcr-testnet-node`. [`crate::network_impairment::Relay::start`] binds
 //! a loopback socket per node. Neither is called. The node-count refusal is the range `start`
 //! checks before it does either.
 

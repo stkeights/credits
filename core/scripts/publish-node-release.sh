@@ -33,7 +33,7 @@
 ##                            :::::::::::                                                         ##
 ## ============================================================================================== ##
 
-# Signs and publishes the archive manifest of a node and CLI release of xcr-core. Run it on the
+# Signs and publishes the archive manifest of a CLI release of xcr-core. Run it on the
 # machine that holds the release keys, after .github/workflows/release.yml has published the
 # release's archives:
 #
@@ -101,14 +101,10 @@ trap 'rm -rf "$WORK"' EXIT
 say "Downloading the archives of $TAG"
 gh release download "$TAG" --repo "$REPO" --dir "$WORK" \
     --pattern "credits-$TAG-*.tar.gz" --pattern "credits-$TAG-*.tar.gz.sha256" \
-    --pattern "xcr-headless-node-linux-*.tar.gz" --pattern "xcr-headless-node-linux-*.tar.gz.sha256" \
     --pattern "xcr-release-verify-*"
 set --
-for target in linux-x86_64 windows-x86_64 node-linux-x86_64 node-linux-aarch64; do
-    case "$target" in
-        node-*) name="xcr-headless-node-${target#node-}.tar.gz" ;;
-        *) name="credits-$TAG-$target.tar.gz" ;;
-    esac
+for target in linux-x86_64 windows-x86_64; do
+    name="credits-$TAG-$target.tar.gz"
     [ -f "$WORK/$name" ] || { echo "error: the updated version has no $name" >&2; exit 1; }
     (cd "$WORK" && sha256sum -c --quiet "$name.sha256") ||
         { echo "error: $name doesn't match its .sha256 file" >&2; exit 1; }

@@ -71,7 +71,7 @@ pub const NODE_RELEASE_MANIFEST_FORMAT: &str = "XCR_NODE_RELEASE_V1";
 /// Size of each P2P-streamed binary chunk (`32 KiB`, comfortably inside `xcr-p2p`'s `128 KiB`
 /// QUIC-UDP transport datagram reassembler).
 pub const NODE_RELEASE_CHUNK_BYTES: usize = 32 * 1024;
-/// Maximum `xcr-headless-node` binary size accepted over P2P swarm (`64 MiB` = `2,048` chunks).
+/// Maximum `xcr-console` node binary size accepted over P2P swarm (`64 MiB` = `2,048` chunks).
 pub const MAX_NODE_RELEASE_BINARY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum serialized manifest text bytes accepted over P2P gossip (`88 KiB`, the same bound as
 /// `xcr_p2p::MAX_RELEASE_MANIFEST_WIRE_BYTES`, so a manifest and one chunk share a packet).
@@ -96,7 +96,7 @@ const MANIFEST_SIGN_V1_DOMAIN: &str = "XCR.NODE_RELEASE.MANIFEST.V1";
 const MANIFEST_SIGN_HYBRID_DOMAIN: &str = "XCR.NODE_RELEASE.MANIFEST.HYBRID.V1";
 const ROLLOUT_SLOT_DOMAIN: &str = "XCR.NODE_RELEASE.ROLLOUT_SLOT.V1";
 
-/// Canonical OS + CPU target labels for prebuilt `xcr-headless-node` binaries.
+/// Canonical OS + CPU target labels for prebuilt `xcr-console` node binaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlatformTarget {
     LinuxX86_64,
@@ -136,7 +136,7 @@ impl PlatformTarget {
         }
     }
 
-    /// Detects the compile-time target of the running `xcr-headless-node` binary.
+    /// Detects the compile-time target of the running `xcr-console` node binary.
     pub const fn current() -> Option<Self> {
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             Some(Self::LinuxX86_64)
@@ -430,7 +430,7 @@ pub fn verify_binary_chunk(
     ct_eq_slice(cur.as_bytes(), expected_root.as_bytes())
 }
 
-/// Signed metadata for one platform's `xcr-headless-node` binary inside a [`NodeReleaseManifest`].
+/// Signed metadata for one platform's `xcr-console` node binary inside a [`NodeReleaseManifest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeBinaryArtifact {
     pub target: PlatformTarget,
@@ -494,7 +494,7 @@ pub enum CanaryWave {
     MainRollingWave,
 }
 
-/// Signed multi-platform release manifest gossiped across the `xcr-headless-node` P2P mesh.
+/// Signed multi-platform release manifest gossiped across the `xcr-console` P2P mesh.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeReleaseManifest {
     pub version: String,

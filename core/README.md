@@ -8,7 +8,7 @@
 
 ## Overview
 
-Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **18 crates in this core repository** and the 14 rules crates in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) (protocol primitives, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
+Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **17 crates in this core repository** and the 14 rules crates in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) (protocol primitives, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
 
 | | |
 | :--- | :--- |
@@ -19,15 +19,15 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 | **Settlement** | About 150–250 ms for ordinary payments, and for private payments through the shielded pool once the wallet has made its proof (private by default from pool activation, decided by Sam on 2026-12-04). Contract operations, new accounts and claims confirm when the 60-second epoch is sealed. |
 | **Fees** | A fraction of a cent, after 3 free transfers a day. 70% goes to network workers, 15% to a long-term security pool and 15% is burned. |
 | **Quantum security** | Accounts, validator votes, multisig, network encryption and stealth addresses all combine classical and post-quantum cryptography (ML-DSA-65, ML-KEM-768). |
-| **Safety and licence** | `unsafe` code is forbidden in 15 of the 18 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
+| **Safety and licence** | `unsafe` code is forbidden in 14 of the 17 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
 
 ### Ecosystem repositories
 
 | Repository | Contents |
 | :--- | :--- |
 | **[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol)** | Zero-dependency deterministic protocol rules layer (14 crates: primitives, codecs, OS CSPRNG, post-quantum cryptography, `PoNC`, Bulletproofs, STARK engine & circuits, consensus, epoch sealing kernel, ledger state, wire protocol, contracts and state transitions; zero network sockets) |
-| **[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)** *(this repository)* | Zero-dependency core runtime (18 crates): dual-stack UDP sockets (`xcr-net-socket`), P2P mesh (`xcr-p2p`), crash-safe WAL (`xcr-wal-store`), pure node library (`xcr-node`) and daemon (`xcr-headless-node`), ledger executor (`xcr-ledger-executor`), P2P self-updater (`xcr-self-update`), wallet libraries (`xcr-sdk`, `xcr-wallet`), `xcr-cli`, verification suites and specifications (`docs/`) |
-| **[`xcr-org/xcr-tui`](https://github.com/xcr-org/xcr-tui)** | Unified cross-platform terminal workspace (`xcr-tui`, `xcr-tui-node`, `xcr-tui-wallet`, and `packaging/{linux,windows}/` source installers) |
+| **[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)** *(this repository)* | Zero-dependency core runtime (17 crates): dual-stack UDP sockets (`xcr-net-socket`), P2P mesh (`xcr-p2p`), crash-safe WAL (`xcr-wal-store`), pure node library (`xcr-node`), ledger executor (`xcr-ledger-executor`), P2P self-updater (`xcr-self-update`), wallet libraries (`xcr-sdk`, `xcr-wallet`), `xcr-cli`, verification suites and specifications (`docs/`) |
+| **[`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console)** | Unified zero-third-party-dependency 60-FPS terminal application (`xcr-console`): Wallet + Miner/Node tabs, background daemon, and headless server (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), plus Linux (`install.sh`) and Windows (`install.ps1`) source installers |
 | **[`xcr-org/xcr-operator-keys`](https://github.com/xcr-org/xcr-operator-keys)** | Air-gapped custodian key-ceremony utility (`crates/xcr-operator-keys`) |
 | **[`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway)** | Zero-dependency headless HTTP/JSON-RPC gateway workspace (5 crates: `xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) |
 | **[`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet)** | Loopback-only browser wallet interface and standalone sandbox |
@@ -95,9 +95,8 @@ The rules every node must compute identically live in [xcr-protocol](https://git
 | `crates/xcr-wal-store` | Crash-safe write-ahead log (`wal_frame_io`, `wal_raid6_ecc`) of the ledger's records, replay and recovery from torn writes, compaction and catch-up snapshots |
 | `crates/xcr-release` | Release manifests for nodes and apps: who may sign a release, and how a download is checked |
 | `crates/xcr-secrets` | Local secrets of a node or wallet: the master seed, its per-network seed and the node's admin token |
-| `crates/xcr-gpu-sys` | Optional bridge to OpenCL on headless Linux servers, run in a separate `xcr-headless-node gpu-worker` process, with automatic CPU fallback |
+| `crates/xcr-gpu-sys` | Optional bridge to OpenCL on headless Linux servers, run in a separate `xcr-console gpu-worker` process, with automatic CPU fallback |
 | `crates/xcr-node` | Pure node library: fast-path coordinator, batched vote signing, share and fast-path gossip, Dandelion++ outbound relay, snapshot server and state-sync client |
-| `crates/xcr-headless-node` | Thin binary crate running the headless server and local daemon (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`) |
 | `crates/xcr-ledger-executor` | The node's ledger executor: accounts, contracts, pools, vaults, handles and inheritance requests applied at epoch seals |
 | `crates/xcr-self-update` | The node's peer-to-peer Merkle-swarm self-update daemon: canary rollout, shadow replay, executable swap and automatic rollback |
 | **Client & Verification: wallets, tools and test harnesses (`xcr-core`)** | |
@@ -107,9 +106,9 @@ The rules every node must compute identically live in [xcr-protocol](https://git
 | `crates/xcr-bench-fuzz` | Fuzzing and Byzantine-fault simulations |
 | `crates/xcr-claims` | The claims ledger check: every documented claim in `docs/CLAIMS.md` names its status and the tests that prove it (testing layer 1) |
 | `crates/xcr-sim` | Deterministic long-horizon simulations of the economic and permanent rules over 1,000 years and more (testing layer 5) |
-| `crates/xcr-testnet` | Network and attack tests: a private network of real `xcr-headless-node` processes on one machine, behind an impairment relay (`network_impairment`) that adds latency and packet loss and splits the network (testing layers 3 and 4) |
+| `crates/xcr-testnet` | Network and attack tests: a private network of real node processes on one machine, behind an impairment relay (`network_impairment`) that adds latency and packet loss and splits the network (testing layers 3 and 4) |
 
-`xcr-csprng` (in `xcr-protocol`), `xcr-net-socket` (in `xcr-core`), and `xcr-gpu-sys` (in `xcr-core`) contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, set dual-stack UDP socket options, and load OpenCL on Linux. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. The workspace lint `unsafe_code = "forbid"` applies to the other 28 crates across the two repositories (15 of 18 in `xcr-core` and 13 of 14 in `xcr-protocol`).
+`xcr-csprng` (in `xcr-protocol`), `xcr-net-socket` (in `xcr-core`), and `xcr-gpu-sys` (in `xcr-core`) contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, set dual-stack UDP socket options, and load OpenCL on Linux. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. The workspace lint `unsafe_code = "forbid"` applies to the other 27 crates across the two repositories (14 of 17 in `xcr-core` and 13 of 14 in `xcr-protocol`).
 
 ---
 
@@ -117,7 +116,7 @@ The rules every node must compute identically live in [xcr-protocol](https://git
 
 ### Install a release build
 
-**Release order.** At launch, Credits publishes the headless node (`xcr-headless-node`), `xcr-cli`, and the text wallet and text node (`xcr-tui-wallet` and `xcr-tui-node`) for Linux and Windows. The text wallet makes or restores a wallet, shows the balance, sends, receives, and talks to a node. The windowed desktop follows, Linux first and then Windows. Android follows those. Mac, iPhone and iPad are last, and they are looked at together. Each step waits until the one before it has been out long enough to see how people use it. The three public launch repositories are listed above (`xcr-protocol`, `xcr-core` and `xcr-tui`).
+**Release order.** At launch, Credits publishes `xcr-cli` and **Credits Console** (`xcr-console` in [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console)) for Linux and Windows: one unified terminal program combining the live Wallet tab, the Miner & Node tab, and full headless server mode (`xcr-console peer`). It creates or restores a wallet, shows the balance, sends, receives, mines, and runs as a standalone validator. The windowed desktop follows, Linux first and then Windows. Android follows those. Mac, iPhone and iPad are last, and they are looked at together. Each step waits until the one before it has been out long enough to see how people use it. The three public launch repositories are listed above (`xcr-protocol`, `xcr-core` and `xcr-console`).
 
 Take the install script from a release tag (`<tag>` as listed on the [releases page](https://github.com/xcr-org/xcr-core/releases), for example `v0.5.2-testnet`), read it, then run it. Never pipe a script from the `main` branch into a shell: `main` changes with every push, and a tag does not.
 
@@ -136,7 +135,7 @@ notepad install.ps1                  # read it
 $env:XCR_VERSION = "<tag>"; powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The text wallet and the text node are built from source. Check out `xcr-protocol`, `xcr-core` and `xcr-tui` as sibling directories, then run `xcr-tui/packaging/linux/install.sh` or `xcr-tui/packaging/windows/install.ps1`. The steps are in [Getting started](docs/GETTING_STARTED.md). There is no published executable to download.
+Credits Console (`xcr-console`, the terminal wallet, miner, and server node) is built from source. Clone [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console), then run `sh install.sh` on Linux or `.\install.ps1` on Windows. The steps are in [Getting started](docs/GETTING_STARTED.md).
 
 What these commands trust: the script as it is at that tag. It installs the updated version `XCR_VERSION` names (without it, the newest updated version on a channel, `XCR_CHANNEL`, `testnet` until Mainnet launches, named by a signed archive manifest), and checks the manifest and the archive with `xcr-release-verify`, a small program whose SHA-256 the script pins, under the authentication key and the release key the script pins. A forged or changed archive is refused even if whoever changed it also changed the checksum next to it. **Until the release key is pinned** (it is not yet) there is no authorisation key to check: for a testnet updated version the script says so in a warning and checks the archive only against the SHA-256 file published with that [updated version](https://github.com/xcr-org/xcr-core/releases), which catches a damaged download but not a forged one. **A Mainnet updated version is never installed that way:** asked for the `mainnet` channel or a tag without `testnet` in it, a script that can't check the authentication key and the release key installs nothing and exits with status 1.
 
@@ -150,25 +149,25 @@ When building offline against a sibling `../xcr-protocol` checkout instead of fe
 # Run the full test suite, including fuzzing and multi-process network tests
 cargo test --workspace
 
-# Show the mainnet genesis gate (1 January 2027 at 00:00 UTC)
-cargo run -p xcr-headless-node -- genesis-status
-
-# Run the end-to-end demonstration (xcr-headless-node with no command prints its usage)
+# Run the end-to-end genesis & consensus demonstration
 cargo run --release -p xcr-node --example genesis_simulation
 
+# Show the mainnet genesis gate (1 January 2027 at 00:00 UTC) with xcr-console
+xcr-console genesis-status
+
 # Join the mainnet standby mesh ahead of launch
-cargo run --release -p xcr-headless-node -- peer --mainnet --bind 0.0.0.0:9500 --data-dir ./mainnet-peer --threads 4
+xcr-console peer --mainnet --bind 0.0.0.0:9500 --data-dir ./mainnet-peer --threads 4
 ```
 
 ### Try the public practice network (`xcr-testnet-beta-2027`)
 
-Public validators in North America, Europe and Asia run the practice network, and Credits Desktop, Credits Mobile and `xcr-headless-node peer --testnet` find them automatically. You can follow it live on [`xcr-credits.net`](https://xcr-credits.net/).
+Public validators in North America, Europe and Asia run the practice network, and Credits Desktop, Credits Mobile and `xcr-console peer --testnet` find them automatically. You can follow it live on [`xcr-credits.net`](https://xcr-credits.net/).
 
 A wallet has different keys and addresses on each network, all from the same 24 recovery words, and every signature names the network and the run it was made for, so a payment or any other signed operation made on the practice network can never be replayed on mainnet, nor on a later run of the practice network. Give `xcr-cli` the network with `--testnet` (or `--devnet` for a local test network); without one it uses mainnet's keys and signs for mainnet. Use the same network as the node you talk to: a node refuses what a wallet signed for another network.
 
 ```bash
 # Join the practice network and earn rewards into ./testnet-peer/node.wallet
-cargo run --release -p xcr-headless-node -- peer --testnet --bind 0.0.0.0:9501 --data-dir ./testnet-peer
+xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir ./testnet-peer
 
 # Register a @name.xcr handle, then send a free transfer to it
 cargo run --release -p xcr-cli -- handle-register --testnet --wallet ./testnet-peer/node.wallet --handle @alice.xcr
@@ -183,7 +182,7 @@ less redeploy-testnet-node.sh        # read it
 XCR_RELEASE=<tag> sh redeploy-testnet-node.sh
 ```
 
-Run it as the user that owns the node; run it as root only to have it install the systemd service, and only after reading it. The script starts a validator if none is running and, run as root on a machine with systemd, installs it as the service `xcr-headless-node`. It checks a download the same way as the installers above, and refuses to install or update a Mainnet node without a verified signature; `XCR_RELEASE=<tag>` installs one named release, and `XCR_INSTALL=source` builds from source instead of downloading. Its backups of the data directory hold the node's identity and node wallet, so only their owner can read them.
+Run it as the user that owns the node; run it as root only to have it install the systemd service, and only after reading it. The script starts a validator if none is running and, run as root on a machine with systemd, installs it as the service `xcr-console`. It checks a download the same way as the installers above, and refuses to install or update a Mainnet node without a verified signature; `XCR_RELEASE=<tag>` installs one named release, and `XCR_INSTALL=source` builds from source instead of downloading. Its backups of the data directory hold the node's identity and node wallet, so only their owner can read them.
 
 ---
 

@@ -77,7 +77,7 @@ A new rules crate must be listed in `xcr-protocol`'s `crates/contracts/xcr-contr
 alters a message or record format that nodes already exchange or store needs network coordination;
 see [docs/UPGRADES.md](docs/UPGRADES.md), section 10.
 
-Some changes span several repositories (`xcr-protocol`, `xcr-core`, `xcr-tui`,
+Some changes span several repositories (`xcr-protocol`, `xcr-core`, `xcr-console`,
 `xcr-operator-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`,
 `xcr-client-shared`, `xcr-desktop`, `xcr-ios`, `xcr-android` and
 `xcr-web`). For the tag order (`protocol-X.Y.Z`, then `core-X.Y.Z`, then downstream consumers), keeping the bundled `assets/licences.txt` notices current with
