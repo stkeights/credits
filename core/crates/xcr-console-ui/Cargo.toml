@@ -1,0 +1,15 @@
+[package]
+name = "xcr-console-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Zero-I/O responsive Wallet & Miner/Node tabbed dashboard views and floating modal overlays for Credits Console."
+
+[lints]
+workspace = true
+
+[dependencies]
+xcr-console-render.workspace = true
+xcr-console-node.workspace = true

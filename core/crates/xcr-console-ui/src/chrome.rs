@@ -1,0 +1,288 @@
+//! Shared dashboard chrome: segmented top navigation bar, bottom `LIVE` bar, action bar,
+//! and shared `Network` card / stat tiles.
+
+use xcr_console_node::{Net, START_NODE, Via};
+use xcr_console_render::{
+    BLUE, BORDER, BORDER_STRONG, Canvas, MUTED, PRIMARY, PRIMARY_SOFT, Rect, Rgb, SURFACE,
+    SURFACE_RAISED, SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount, group, wrap_words,
+};
+
+use crate::model::{AppTab, action_cols_per_row};
+
+pub(crate) fn count(v: Option<u64>) -> String {
+    v.map_or_else(|| "—".to_owned(), group)
+}
+
+pub(crate) fn kv_spans(label: &str, value: &str, val_fg: Rgb) -> [Span; 2] {
+    let mut padded = label.to_owned();
+    while padded.chars().count() < 11 {
+        padded.push(' ');
+    }
+    [Span::plain(padded, MUTED), Span::plain(value, val_fg)]
+}
+
+/// Draws the website-inspired top header bar (`0..cols`, row `0`) with the segmented tab switcher.
+pub(crate) fn draw_top_bar(
+    canvas: &mut Canvas,
+    tab: AppTab,
+    network_name: &str,
+    via: Option<Via>,
+    cx: usize,
+    cw: usize,
+) {
+    canvas.fill_surface(Rect::new(0, 0, canvas.cols, 1), SURFACE_RAISED, 0.92);
+
+    let conn = match via {
+        Some(Via::Local) => Span::chip(Tone::Success, "Local node"),
+        Some(Via::Seed) => Span::chip(Tone::Success, "Public seed"),
+        None => Span::chip(Tone::Warning, "Offline"),
+    };
+    let net_pill = Span::pill(format!(" {network_name} "), PRIMARY, PRIMARY_SOFT, true);
+    let right = [conn, Span::plain(" ", MUTED), net_pill];
+    let right_w: usize = right.iter().map(|s| s.text.chars().count()).sum();
+    canvas.put_spans_right(cx + cw, 0, &right);
+
+    let (wallet_seg, node_seg) = match tab {
+        AppTab::Wallet => (
+            Span::pill(" ● Wallet ", WHITE, PRIMARY_SOFT, true),
+            Span::pill(" Miner & Node ", MUTED, SURFACE_SUNKEN, false),
+        ),
+        AppTab::Node => (
+            Span::pill(" Wallet ", MUTED, SURFACE_SUNKEN, false),
+            Span::pill(" ● Miner & Node ", WHITE, PRIMARY_SOFT, true),
+        ),
+    };
+
+    let mut left = vec![
+        Span::pill(" [∀] ", WHITE, TEAL, true),
+        Span::bold(" CREDITS  ", WHITE),
+        wallet_seg,
+        node_seg,
+    ];
+    if cw >= 64 {
+        left.push(Span::plain("  Tab ⇄", MUTED));
+    }
+    let left_budget = cw.saturating_sub(right_w + 1);
+    canvas.put_spans(cx, 0, left_budget, &left);
+}
+
+/// Draws the anchored bottom live status bar (`0..cols`, row `rows - 1`).
+pub(crate) fn draw_bottom_status_bar(
+    canvas: &mut Canvas,
+    readings: usize,
+    network_name: &str,
+    cx: usize,
+    cw: usize,
+) {
+    let y = canvas.rows.saturating_sub(1);
+    canvas.fill_surface(Rect::new(0, y, canvas.cols, 1), SURFACE_SUNKEN, 0.96);
+
+    let right_text = if cw >= 72 {
+        format!(
+            " {}×{} · {} samples · {} ",
+            canvas.cols, canvas.rows, readings, network_name
+        )
+    } else {
+        format!(" {}×{} · {} ", canvas.cols, canvas.rows, network_name)
+    };
+    let right_w = right_text.chars().count();
+    canvas.put_spans_right(cx + cw, y, &[Span::plain(right_text, MUTED)]);
+
+    let left = [
+        Span::chip(Tone::Success, "LIVE"),
+        Span::plain(
+            " ∀ rain · auto-sync 2s · [Tab] Wallet/Node · [←/→ Enter] or [key] · [q] Quit",
+            TEXT,
+        ),
+    ];
+    canvas.put_spans(cx, y, cw.saturating_sub(right_w + 1), &left);
+}
+
+pub(crate) fn network_tiles(net: Option<Net>) -> [Tile; 6] {
+    let offline = if net.is_none() { "offline" } else { "" };
+    [
+        Tile::new(
+            "Epoch",
+            count(net.map(|n| n.epoch)),
+            if net.is_some() {
+                "every minute"
+            } else {
+                offline
+            },
+            if net.is_some() {
+                Tone::Primary
+            } else {
+                Tone::Neutral
+            },
+        ),
+        Tile::new(
+            "Peers",
+            count(net.map(|n| n.peers)),
+            if net.is_some() { "connected" } else { offline },
+            if net.is_some() {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
+        ),
+        Tile::new(
+            "Earning",
+            count(net.map(|n| n.miners.max(1))),
+            if net.is_some() { "computers" } else { offline },
+            if net.is_some() {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            },
+        ),
+        Tile::new(
+            "Circulating",
+            count(net.map(|n| n.supply_bits / 1_000_000)),
+            "XCR",
+            Tone::Neutral,
+        ),
+        Tile::new(
+            "Burned",
+            net.map_or_else(|| "—".to_owned(), |n| amount(n.burned_bits)),
+            "XCR",
+            Tone::Neutral,
+        ),
+        Tile::new(
+            "Payments",
+            count(net.map(|n| n.payments)),
+            if net.is_some() { "finalised" } else { offline },
+            Tone::Neutral,
+        ),
+    ]
+}
+
+/// Draws the interactive toolbar card highlighting `selected_action`.
+pub(crate) fn draw_actions_bar(
+    canvas: &mut Canvas,
+    rect: Rect,
+    items: &[(&str, &str)],
+    selected_action: usize,
+) {
+    if rect.h < 3 || rect.w < 16 || items.is_empty() {
+        return;
+    }
+    let hint = Span::plain(" ←/→/↑/↓ + Enter or press key ", MUTED);
+    canvas.draw_card(
+        rect,
+        "Actions",
+        if rect.w >= 58 { Some(&hint) } else { None },
+        BORDER_STRONG,
+        SURFACE_RAISED,
+        0.90,
+    );
+    let inner_w = rect.w.saturating_sub(4);
+    let inner_rows = rect.h.saturating_sub(2);
+    if inner_w == 0 || inner_rows == 0 {
+        return;
+    }
+    let cols_per_row = action_cols_per_row(inner_w, items.len());
+    let cell_w = inner_w / cols_per_row;
+    let active_idx = selected_action.min(items.len() - 1);
+
+    for (row_idx, chunk) in items.chunks(cols_per_row).take(inner_rows).enumerate() {
+        let y = rect.y + 1 + row_idx;
+        for (col_idx, (key, label)) in chunk.iter().enumerate() {
+            let idx = row_idx * cols_per_row + col_idx;
+            let x = rect.x + 2 + col_idx * cell_w;
+            if idx == active_idx {
+                let pill = Span::pill(format!(" [{key}] {label} "), WHITE, BLUE, true);
+                canvas.put_spans(x, y, cell_w.saturating_sub(1), &[pill]);
+            } else {
+                let spans = [
+                    Span::pill(format!("[{key}]"), PRIMARY, PRIMARY_SOFT, true),
+                    Span::plain(format!(" {label}"), TEXT),
+                ];
+                canvas.put_spans(x, y, cell_w.saturating_sub(1), &spans);
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_network_card(
+    canvas: &mut Canvas,
+    rect: Rect,
+    network_name: &str,
+    net: Option<Net>,
+    via: Option<Via>,
+    node_running: bool,
+) {
+    let conn_chip = match via {
+        Some(Via::Local) => Span::chip(Tone::Success, "Via your node"),
+        Some(Via::Seed) => Span::chip(Tone::Success, "Via public seed"),
+        None => Span::chip(Tone::Warning, "Unreachable"),
+    };
+    canvas.draw_card(rect, "Network", Some(&conn_chip), BORDER, SURFACE, 0.88);
+    let inner_w = rect.w.saturating_sub(4);
+    let max_rows = rect.h.saturating_sub(2);
+    if inner_w == 0 || max_rows == 0 {
+        return;
+    }
+
+    let mut cy = rect.y + 1;
+    let y_limit = rect.y + 1 + max_rows;
+    let status_line = match via {
+        Some(Via::Local) => (Tone::Success, "Connected through your local node"),
+        Some(Via::Seed) => (Tone::Success, "Connected through a public seed"),
+        None => (Tone::Warning, "Can't reach the network"),
+    };
+    canvas.put_spans(
+        rect.x + 2,
+        cy,
+        inner_w,
+        &[
+            Span::bold(format!("{} ", status_line.0.dot()), status_line.0.fg()),
+            Span::plain(status_line.1, TEXT),
+        ],
+    );
+    cy += 1;
+
+    if cy < y_limit {
+        canvas.put_spans(
+            rect.x + 2,
+            cy,
+            inner_w,
+            &kv_spans("Network", network_name, PRIMARY),
+        );
+        cy += 1;
+    }
+    if cy < y_limit
+        && let Some(n) = net
+    {
+        canvas.put_spans(
+            rect.x + 2,
+            cy,
+            inner_w,
+            &kv_spans("Finality", "~1s · 60s epochs", TEXT),
+        );
+        cy += 1;
+        if cy < y_limit {
+            canvas.put_spans(
+                rect.x + 2,
+                cy,
+                inner_w,
+                &kv_spans(
+                    "Supply",
+                    &format!("{} XCR", group(n.supply_bits / 1_000_000)),
+                    TEXT,
+                ),
+            );
+            cy += 1;
+        }
+    }
+    if cy < y_limit && (via.is_none() || !node_running) {
+        let note = if node_running {
+            "Waiting for the local node to discover mesh peers."
+        } else {
+            START_NODE
+        };
+        for line in wrap_words(note, inner_w).iter().take(y_limit - cy) {
+            canvas.put_str(rect.x + 2, cy, inner_w, line, MUTED, false);
+            cy += 1;
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "xcr-console"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Unified 60-FPS live Rust TUI, Wallet, Miner, and Headless Server Node for Credits (XCR)."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "xcr-console"
+path = "src/main.rs"
+
+[dependencies]
+xcr-console-sys.workspace = true
+xcr-console-render.workspace = true
+xcr-console-node.workspace = true
+xcr-console-wallet.workspace = true
+xcr-console-ui.workspace = true
+xcr-types.workspace = true
+xcr-secrets.workspace = true
+xcr-sdk.workspace = true

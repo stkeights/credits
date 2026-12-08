@@ -1,0 +1,268 @@
+//! Currency, sparkline, address safety grouping, stat tile, and text-wrapping helpers.
+
+use crate::canvas::{Canvas, Rect, Span};
+use crate::palette::{BORDER, MUTED, PRIMARY, SURFACE, TEXT, Tone};
+
+/// Plain text cut to `max` columns, ending in `…` when it was longer.
+pub fn ellipsize(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    if max == 1 {
+        return "…".to_owned();
+    }
+    let keep: String = s.chars().take(max - 1).collect();
+    format!("{keep}…")
+}
+
+/// Word-wraps `text` into lines of at most `width` characters.
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        if raw_line.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_len = 0usize;
+        for word in raw_line.split_whitespace() {
+            let wlen = word.chars().count();
+            if wlen > width {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    cur_len = 0;
+                }
+                let chars: Vec<char> = word.chars().collect();
+                for chunk in chars.chunks(width) {
+                    out.push(chunk.iter().collect());
+                }
+                continue;
+            }
+            let sep = usize::from(cur_len > 0);
+            if cur_len + sep + wlen > width {
+                out.push(std::mem::take(&mut cur));
+                cur.push_str(word);
+                cur_len = wlen;
+            } else {
+                if sep > 0 {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+                cur_len += sep + wlen;
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// `1234567` as `1,234,567`.
+pub fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// An amount in bits as XCR with two decimals (a Chip is the smallest step shown).
+pub fn amount(bits: u64) -> String {
+    format!(
+        "{}.{:02}",
+        group(bits / 1_000_000),
+        (bits % 1_000_000) / 10_000
+    )
+}
+
+/// A row of block characters for a series of readings.
+pub fn sparkline(values: &[f64], max_cols: usize) -> String {
+    if values.is_empty() || max_cols == 0 {
+        return String::new();
+    }
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let slice = &values[values.len().saturating_sub(max_cols)..];
+    let (lo, hi) = slice
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    slice
+        .iter()
+        .map(|v| {
+            if (hi - lo).abs() < f64::EPSILON {
+                BARS[3]
+            } else {
+                BARS[(((v - lo) / (hi - lo)) * 7.0).round() as usize]
+            }
+        })
+        .collect()
+}
+
+/// One figure with a caption, matching `.stat` in `credits.css` and `xcr-ui` stat tiles.
+#[derive(Clone, Debug)]
+pub struct Tile {
+    pub label: String,
+    pub value: String,
+    pub sub: String,
+    pub tone: Tone,
+}
+
+impl Tile {
+    pub fn new(label: &str, value: impl Into<String>, sub: &str, tone: Tone) -> Self {
+        Self {
+            label: label.to_owned(),
+            value: value.into(),
+            sub: sub.to_owned(),
+            tone,
+        }
+    }
+}
+
+/// Draws a responsive row of `tiles` across `rect` (`h` may be 4 or 5 rows).
+pub fn draw_tile_row(canvas: &mut Canvas, rect: Rect, tiles: &[Tile]) {
+    if tiles.is_empty() || rect.w < 12 || rect.h < 4 {
+        return;
+    }
+    let n = tiles.len();
+    let gap = 1usize;
+    let total_gap = gap * n.saturating_sub(1);
+    let base_w = rect.w.saturating_sub(total_gap) / n;
+    let extra = rect.w.saturating_sub(total_gap) % n;
+
+    let mut cx = rect.x;
+    for (i, t) in tiles.iter().enumerate() {
+        let tw = base_w + usize::from(i < extra);
+        let trect = Rect::new(cx, rect.y, tw, rect.h);
+        canvas.draw_card(trect, "", None, BORDER, SURFACE, 0.88);
+        let inner = tw.saturating_sub(4);
+        if inner > 0 {
+            if rect.h >= 5 {
+                canvas.put_str(
+                    cx + 2,
+                    rect.y + 1,
+                    inner,
+                    &t.label.to_uppercase(),
+                    MUTED,
+                    false,
+                );
+                canvas.put_str(cx + 2, rect.y + 2, inner, &t.value, t.tone.fg(), true);
+                canvas.put_str(cx + 2, rect.y + 3, inner, &t.sub, MUTED, false);
+            } else {
+                canvas.put_str(
+                    cx + 2,
+                    rect.y,
+                    inner,
+                    &format!(" {} ", t.label.to_uppercase()),
+                    MUTED,
+                    false,
+                );
+                canvas.put_str(cx + 2, rect.y + 1, inner, &t.value, t.tone.fg(), true);
+                canvas.put_str(cx + 2, rect.y + 2, inner, &t.sub, MUTED, false);
+            }
+        }
+        cx += tw + gap;
+    }
+}
+
+/// Formats a long address in 4-character groups with alternating contrast (`credits.css` `.address`)
+/// and first/last groups highlighted in `PRIMARY` (`xcr-ui` address safety rule).
+pub fn address_span_rows(text: &str, width: usize) -> Vec<Vec<Span>> {
+    let width = width.max(12);
+    let (prefix, body) = [
+        "address/private:",
+        "address/shielded:",
+        "address:",
+        "stealth:",
+        "node:",
+        "xcr:",
+    ]
+    .iter()
+    .find_map(|p| text.strip_prefix(p).map(|rest| (*p, rest)))
+    .unwrap_or(("", text));
+
+    let chars: Vec<char> = body.chars().collect();
+    let groups: Vec<String> = chars.chunks(4).map(|c| c.iter().collect()).collect();
+    let last = groups.len().saturating_sub(1);
+
+    let mut rows: Vec<Vec<Span>> = Vec::new();
+    let mut row: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+
+    if !prefix.is_empty() && prefix.chars().count() < width {
+        row.push(Span::plain(prefix, MUTED));
+        used = prefix.chars().count();
+    }
+
+    for (i, g) in groups.iter().enumerate() {
+        let g_len = g.chars().count();
+        let sep = usize::from(used > 0);
+        if used + sep + g_len > width && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        if used > 0 {
+            row.push(Span::plain(" ", MUTED));
+            used += 1;
+        }
+        let span = if i == 0 || i == last {
+            Span::bold(g.clone(), PRIMARY)
+        } else if i % 2 == 1 {
+            Span::plain(g.clone(), MUTED)
+        } else {
+            Span::plain(g.clone(), TEXT)
+        };
+        row.push(span);
+        used += g_len;
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::{Rgb, index256};
+
+    #[test]
+    fn addresses_sparklines_and_formatting_helpers_behave() {
+        assert_eq!(group(0), "0");
+        assert_eq!(group(1_234_567), "1,234,567");
+        assert_eq!(amount(20_000_000), "20.00");
+        assert_eq!(amount(1_234_567_890_000), "1,234,567.89");
+        assert_eq!(ellipsize("abcdef", 4), "abc…");
+        assert_eq!(ellipsize("abc", 4), "abc");
+        assert_eq!(index256(Rgb(0, 0, 0)), 16);
+        assert_eq!(index256(Rgb(255, 255, 255)), 231);
+
+        let body = "0123456789abcdef".repeat(8);
+        let rows = address_span_rows(&format!("address:{body}"), 40);
+        assert!(rows.len() > 1);
+        let mut recovered = String::new();
+        for row in &rows {
+            let width: usize = row.iter().map(|s| s.text.chars().count()).sum();
+            assert!(width <= 40);
+            for span in row {
+                recovered.push_str(&span.text);
+            }
+        }
+        assert_eq!(recovered.replace(' ', "").replace("address:", ""), body);
+
+        assert_eq!(sparkline(&[1.0, 1.0], 10), "▄▄");
+        let s: Vec<char> = sparkline(&[0.0, 5.0, 10.0], 10).chars().collect();
+        assert_eq!((s[0], s[2]), ('▁', '█'));
+        assert_eq!(sparkline(&[1.0, 2.0, 3.0, 4.0, 5.0], 3).chars().count(), 3);
+    }
+}

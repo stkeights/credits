@@ -1,0 +1,22 @@
+[package]
+name = "xcr-console-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Node directory layout, background lifecycle, live telemetry polling, headless server daemon, P2P Canary self-update hooks, and WAL maintenance for Credits Console."
+
+[lints]
+workspace = true
+
+[dependencies]
+xcr-console-sys.workspace = true
+xcr-types.workspace = true
+xcr-crypto.workspace = true
+xcr-consensus.workspace = true
+xcr-net-link.workspace = true
+xcr-secrets.workspace = true
+xcr-storage.workspace = true
+xcr-gpu-sys.workspace = true
+xcr-node.workspace = true

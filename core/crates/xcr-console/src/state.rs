@@ -1,0 +1,439 @@
+//! Application state, scoped background telemetry worker, and always-live 40-FPS render/event loop.
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use xcr_console_node::{Layout, LiveSnapshot, fetch_snapshot};
+use xcr_console_render::{BackdropCache, Mode, RainField, ScreenPainter, Tone};
+use xcr_console_sys::{Event, Key, RawSession};
+use xcr_console_ui::{
+    AppTab, DialogLine, Identity, ModalInput, ModalView, build_dashboard_canvas, overlay_modal,
+};
+use xcr_console_wallet::NewWallet;
+use xcr_sdk::ZeroizingPassphrase;
+use xcr_types::Address;
+
+use crate::actions::handle_dashboard_key;
+use crate::modals::{build_modal_view, handle_modal_key};
+
+const FRAME_BUDGET: Duration = Duration::from_millis(25);
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(crate) enum WorkerCmd {
+    Refresh,
+    ResetWallet(Option<Address>),
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingWalletAction {
+    None,
+    Receive,
+    Send,
+    PayThisWallet,
+}
+
+pub(crate) enum ActiveModal {
+    Message {
+        title: String,
+        tone: Tone,
+        lines: Vec<DialogLine>,
+    },
+    Unlock {
+        buf: String,
+        error: Option<String>,
+        after: PendingWalletAction,
+    },
+    ConfirmReplace {
+        buf: String,
+        for_restore_words: Option<String>,
+    },
+    NewPinFirst {
+        buf: String,
+        error: Option<String>,
+        replace: bool,
+        restore_words: Option<String>,
+    },
+    NewPinConfirm {
+        first: ZeroizingPassphrase,
+        buf: String,
+        replace: bool,
+        restore_words: Option<String>,
+    },
+    BackupWords {
+        created: NewWallet,
+        buf: String,
+        reminded: bool,
+    },
+    RestoreWords {
+        buf: String,
+        error: Option<String>,
+    },
+    SendRecipient {
+        buf: String,
+        error: Option<String>,
+    },
+    SendAmount {
+        to: String,
+        buf: String,
+        error: Option<String>,
+    },
+    SendMemo {
+        to: String,
+        amount: String,
+        buf: String,
+    },
+    SendConfirm {
+        to: String,
+        amount: String,
+        memo: String,
+        buf: String,
+    },
+    SelectNetwork {
+        current: String,
+        was_running: bool,
+    },
+}
+
+impl ActiveModal {
+    fn zeroize_secrets(&mut self) {
+        match self {
+            Self::Unlock { buf, .. }
+            | Self::NewPinFirst { buf, .. }
+            | Self::NewPinConfirm { buf, .. }
+            | Self::RestoreWords { buf, .. } => wipe_string(buf),
+            _ => {}
+        }
+        if let Self::NewPinFirst {
+            restore_words: Some(w),
+            ..
+        }
+        | Self::NewPinConfirm {
+            restore_words: Some(w),
+            ..
+        }
+        | Self::ConfirmReplace {
+            for_restore_words: Some(w),
+            ..
+        } = self
+        {
+            wipe_string(w);
+        }
+    }
+}
+
+impl Drop for ActiveModal {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+pub(crate) fn wipe_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    xcr_secrets::wipe_vec(&mut bytes);
+}
+
+pub(crate) struct AppState {
+    pub(crate) tab: AppTab,
+    pub(crate) selected_action: usize,
+    pub(crate) pin: Option<ZeroizingPassphrase>,
+    pub(crate) who: Identity,
+    pub(crate) modal: Option<ActiveModal>,
+    pub(crate) should_quit: bool,
+}
+
+impl AppState {
+    pub(crate) fn new(layout: &Layout, initial_tab: AppTab) -> Self {
+        let has_wallet = layout.wallet_file().exists();
+        let who = if has_wallet {
+            Identity::Locked
+        } else {
+            Identity::Missing
+        };
+        let modal = if initial_tab == AppTab::Wallet && has_wallet {
+            Some(ActiveModal::Unlock {
+                buf: String::new(),
+                error: None,
+                after: PendingWalletAction::None,
+            })
+        } else {
+            None
+        };
+        Self {
+            tab: initial_tab,
+            selected_action: 0,
+            pin: None,
+            who,
+            modal,
+            should_quit: false,
+        }
+    }
+
+    pub(crate) fn set_tab(&mut self, next: AppTab) {
+        if self.tab != next {
+            self.tab = next;
+            self.selected_action = 0;
+        }
+    }
+}
+
+/// Runs the always-live 40-FPS interactive TUI (or emits a plain snapshot when stdout is piped).
+pub fn run_tui(initial_tab: AppTab) -> ExitCode {
+    let layout = Layout::from_env();
+    let mode = xcr_console_render::mode();
+
+    if !xcr_console_sys::is_interactive_tty() || mode == Mode::Plain {
+        return run_plain_snapshot(&layout, initial_tab);
+    }
+
+    {
+        let mut raw = RawSession::enter(true);
+        let mut painter = ScreenPainter::new();
+        let mut backdrop_cache = BackdropCache::new();
+        let (mut cols, mut rows) = xcr_console_sys::size();
+        let mut rain = RainField::new(cols, rows);
+        let mut app = AppState::new(&layout, initial_tab);
+
+        let shared = Mutex::new(LiveSnapshot::empty(layout.network_name()));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+
+        std::thread::scope(|scope| {
+            let shared_ref = &shared;
+            let layout_ref = &layout;
+            scope.spawn(move || {
+                let mut tracked_addr: Option<Address> = None;
+                loop {
+                    let data = fetch_snapshot(layout_ref, tracked_addr.as_ref());
+                    {
+                        let mut guard = shared_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.apply(data);
+                    }
+                    match cmd_rx.recv_timeout(TELEMETRY_INTERVAL) {
+                        Ok(WorkerCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(WorkerCmd::Refresh) => {}
+                        Ok(WorkerCmd::ResetWallet(addr)) => {
+                            tracked_addr = addr;
+                            let mut guard = shared_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.reset_wallet_tracking();
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    while let Ok(extra) = cmd_rx.try_recv() {
+                        match extra {
+                            WorkerCmd::Stop => return,
+                            WorkerCmd::Refresh => {}
+                            WorkerCmd::ResetWallet(addr) => {
+                                tracked_addr = addr;
+                                let mut guard =
+                                    shared_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                guard.reset_wallet_tracking();
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut last_tick = Instant::now();
+            while !app.should_quit {
+                let now = Instant::now();
+                let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.08);
+                last_tick = now;
+
+                let (cur_c, cur_r) = xcr_console_sys::size();
+                if (cur_c, cur_r) != (cols, rows) {
+                    cols = cur_c;
+                    rows = cur_r;
+                    rain.resize(cols, rows);
+                    painter.invalidate();
+                }
+                rain.step(dt);
+
+                let snap = {
+                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.clone_snapshot()
+                };
+
+                let mut canvas = build_dashboard_canvas(
+                    app.tab,
+                    &snap.network_name,
+                    &app.who,
+                    &snap,
+                    app.selected_action,
+                    cols,
+                    rows,
+                    &mut backdrop_cache,
+                    Some(&rain),
+                );
+
+                let cursor = if let Some(modal_state) = &app.modal {
+                    let built = build_modal_view(modal_state);
+                    let view = ModalView {
+                        title: &built.title,
+                        tone: built.tone,
+                        lines: &built.lines,
+                        input: built.input.as_ref().map(|inp| ModalInput {
+                            label: &inp.label,
+                            value: &inp.value,
+                            secret: inp.secret,
+                            placeholder: &inp.placeholder,
+                        }),
+                        footer_hint: &built.footer_hint,
+                    };
+                    overlay_modal(&mut canvas, &view)
+                } else {
+                    None
+                };
+
+                painter.present(&canvas, mode, cursor);
+
+                let elapsed = last_tick.elapsed();
+                let wait = FRAME_BUDGET.saturating_sub(elapsed);
+                if let Some(first_ev) = raw.poll_event(wait) {
+                    handle_event(
+                        first_ev,
+                        &mut app,
+                        &layout,
+                        &snap,
+                        cols,
+                        rows,
+                        &mut painter,
+                        &mut backdrop_cache,
+                        &rain,
+                        mode,
+                        &cmd_tx,
+                    );
+                    for _ in 0..32 {
+                        let Some(ev) = raw.poll_event(Duration::ZERO) else {
+                            break;
+                        };
+                        handle_event(
+                            ev,
+                            &mut app,
+                            &layout,
+                            &snap,
+                            cols,
+                            rows,
+                            &mut painter,
+                            &mut backdrop_cache,
+                            &rain,
+                            mode,
+                            &cmd_tx,
+                        );
+                        if app.should_quit {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let _ = cmd_tx.send(WorkerCmd::Stop);
+        });
+    }
+
+    println!("Credits console closed. The background miner/node keeps running if started.");
+    ExitCode::SUCCESS
+}
+
+fn run_plain_snapshot(layout: &Layout, tab: AppTab) -> ExitCode {
+    let data = fetch_snapshot(layout, None);
+    let mut snap = LiveSnapshot::empty(layout.network_name());
+    snap.apply(data);
+    let who = if layout.wallet_file().exists() {
+        Identity::Locked
+    } else {
+        Identity::Missing
+    };
+    let mut cache = BackdropCache::new();
+    let canvas = build_dashboard_canvas(
+        tab,
+        &snap.network_name,
+        &who,
+        &snap,
+        0,
+        100,
+        30,
+        &mut cache,
+        None,
+    );
+    print!("{}", canvas.render_full(Mode::Plain, None));
+    let _ = io::stdout().flush();
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_event(
+    ev: Event,
+    app: &mut AppState,
+    layout: &Layout,
+    snap: &LiveSnapshot,
+    cols: usize,
+    rows: usize,
+    painter: &mut ScreenPainter,
+    backdrop_cache: &mut BackdropCache,
+    rain: &RainField,
+    mode: Mode,
+    cmd_tx: &Sender<WorkerCmd>,
+) {
+    match ev {
+        Event::Resize(_, _) => {
+            painter.invalidate();
+        }
+        Event::Key(Key::CtrlC) => {
+            app.modal = None;
+            app.should_quit = true;
+        }
+        Event::Key(key) => {
+            if app.modal.is_some() {
+                handle_modal_key(
+                    key,
+                    app,
+                    layout,
+                    snap,
+                    cols,
+                    rows,
+                    painter,
+                    backdrop_cache,
+                    rain,
+                    mode,
+                    cmd_tx,
+                );
+            } else {
+                handle_dashboard_key(
+                    key,
+                    app,
+                    layout,
+                    snap,
+                    cols,
+                    rows,
+                    painter,
+                    backdrop_cache,
+                    rain,
+                    mode,
+                    cmd_tx,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_console_node::TempLayout;
+
+    #[test]
+    fn initial_state_reflects_wallet_presence_and_tab_switching_resets_cursor() {
+        let tmp = TempLayout::new("app-state");
+        let mut st = AppState::new(&tmp.layout, AppTab::Wallet);
+        assert!(matches!(st.who, Identity::Missing));
+        assert!(st.modal.is_none());
+
+        st.selected_action = 4;
+        st.set_tab(AppTab::Node);
+        assert_eq!(st.tab, AppTab::Node);
+        assert_eq!(st.selected_action, 0);
+    }
+}

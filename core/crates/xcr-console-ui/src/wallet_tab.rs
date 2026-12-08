@@ -1,0 +1,373 @@
+//! Wallet tab dashboard layout: balance hero gradient, stat tiles, Wallet & Network cards,
+//! and live balance/pulse sparkline.
+
+use xcr_console_node::LiveSnapshot;
+use xcr_console_render::{
+    BLUE, BORDER, Canvas, HERO_MUTED, HERO_TEAL, MUTED, PRIMARY, PRIMARY_SOFT, Rect, SURFACE,
+    SURFACE_SUNKEN, Span, TEAL, Tile, Tone, WHITE, address_span_rows, amount, draw_tile_row, group,
+    sparkline, wrap_words,
+};
+
+use crate::chrome::{draw_actions_bar, draw_network_card, network_tiles};
+use crate::model::{Identity, WALLET_ACTIONS, action_rows_needed};
+
+pub(crate) fn draw_wallet_body(
+    canvas: &mut Canvas,
+    network_name: &str,
+    who: &Identity,
+    snap: &LiveSnapshot,
+    selected_action: usize,
+    cx: usize,
+    cw: usize,
+) {
+    let rows = canvas.rows;
+    let mut y = if rows >= 34 { 2 } else { 1 };
+
+    let hero_h = if rows >= 26 { 4 } else { 3 };
+    canvas.fill_gradient(Rect::new(cx, y, cw, hero_h), HERO_TEAL, BLUE);
+
+    let (hero_headline, hero_sub, bal_tile, earned_tile) = match (who, snap.account) {
+        (Identity::Open { .. }, Some(acc)) => {
+            let earned = snap.earned_bits(acc.bits);
+            let sub = if acc.found {
+                format!(
+                    "+{} XCR earned this session · Instant account ready",
+                    amount(earned)
+                )
+            } else {
+                "No account registered on-chain yet · ready to receive".to_owned()
+            };
+            (
+                format!("{} XCR", amount(acc.bits)),
+                sub,
+                Tile::new(
+                    "Balance",
+                    amount(acc.bits),
+                    if acc.found {
+                        "XCR · ready"
+                    } else {
+                        "no account yet"
+                    },
+                    Tone::Primary,
+                ),
+                Tile::new(
+                    "Earned",
+                    amount(earned),
+                    "this session",
+                    if earned > 0 {
+                        Tone::Success
+                    } else {
+                        Tone::Neutral
+                    },
+                ),
+            )
+        }
+        (Identity::Open { .. }, None) => (
+            "— XCR".to_owned(),
+            "Balance unavailable · start node on [Tab] Node or check connection".to_owned(),
+            Tile::new("Balance", "—", "unavailable", Tone::Neutral),
+            Tile::new("Earned", "—", "this session", Tone::Neutral),
+        ),
+        (Identity::Locked, _) => (
+            "Wallet locked · press [u] or any action".to_owned(),
+            "Sealed on disk · unlock with your passphrase or PIN".to_owned(),
+            Tile::new("Balance", "locked", "press [u]", Tone::Warning),
+            Tile::new("Earned", "—", "this session", Tone::Neutral),
+        ),
+        (Identity::Missing, _) => (
+            "No wallet yet · press [3] or [4]".to_owned(),
+            "Choose [3] New wallet or [4] Restore from 24 recovery words".to_owned(),
+            Tile::new("Balance", "no wallet", "press [3]", Tone::Neutral),
+            Tile::new("Earned", "—", "this session", Tone::Neutral),
+        ),
+    };
+
+    let hero_inner = cw.saturating_sub(6);
+    if hero_h >= 4 {
+        let right_reserve = if cw >= 72 { 30 } else { 0 };
+        let left_max = hero_inner.saturating_sub(right_reserve);
+        canvas.put_str(cx + 3, y, left_max, "TOTAL BALANCE", HERO_MUTED, false);
+        canvas.put_str(cx + 3, y + 1, left_max, &hero_headline, WHITE, true);
+        canvas.put_str(cx + 3, y + 2, left_max, &hero_sub, HERO_MUTED, false);
+        if cw >= 72 {
+            let epoch_txt = match snap.net {
+                Some(n) => format!("Epoch {} ", group(n.epoch)),
+                None => "Network offline ".to_owned(),
+            };
+            let peer_txt = match snap.net {
+                Some(n) => format!(
+                    "{} peers · {} computers earning ",
+                    group(n.peers),
+                    group(n.miners.max(1))
+                ),
+                None => "Switch to [Tab] Node to start ".to_owned(),
+            };
+            canvas.put_spans_right(cx + cw - 2, y + 1, &[Span::bold(epoch_txt, WHITE)]);
+            canvas.put_spans_right(cx + cw - 2, y + 2, &[Span::plain(peer_txt, HERO_MUTED)]);
+        }
+    } else {
+        canvas.put_str(cx + 2, y, hero_inner, &hero_headline, WHITE, true);
+        canvas.put_str(cx + 2, y + 1, hero_inner, &hero_sub, HERO_MUTED, false);
+    }
+    y += hero_h + usize::from(rows >= 36);
+
+    let [epoch, peers, miners, supply, burned, payments] = network_tiles(snap.net);
+    let tile_h = if rows >= 38 { 5 } else { 4 };
+    if cw >= 72 && rows >= 30 {
+        draw_tile_row(
+            canvas,
+            Rect::new(cx, y, cw, tile_h),
+            &[bal_tile, earned_tile, epoch, peers],
+        );
+        y += tile_h;
+        draw_tile_row(
+            canvas,
+            Rect::new(cx, y, cw, tile_h),
+            &[miners, supply, burned, payments],
+        );
+        y += tile_h;
+    } else if cw >= 72 {
+        draw_tile_row(
+            canvas,
+            Rect::new(cx, y, cw, 4),
+            &[miners, supply, burned, payments],
+        );
+        y += 4;
+    } else {
+        draw_tile_row(canvas, Rect::new(cx, y, cw, 4), &[bal_tile, epoch]);
+        y += 4;
+    }
+    if rows >= 38 {
+        y += 1;
+    }
+
+    let actions_h = action_rows_needed(cw.saturating_sub(4), WALLET_ACTIONS.len());
+    let bottom_gap = usize::from(rows >= 38);
+    let body_end = rows.saturating_sub(1 + actions_h + bottom_gap);
+
+    let spark_h = if rows >= 28 && body_end.saturating_sub(y) >= 8 {
+        4
+    } else if rows >= 28 && body_end.saturating_sub(y) >= 6 {
+        3
+    } else {
+        0
+    };
+    let cards_end = body_end.saturating_sub(spark_h);
+    let avail_h = cards_end.saturating_sub(y);
+
+    let node_running = snap.node_status.running;
+    if cw >= 92 && avail_h >= 4 {
+        let left_w = (cw - 2) * 58 / 100;
+        let right_w = cw - 2 - left_w;
+        draw_wallet_card(canvas, Rect::new(cx, y, left_w, avail_h), who);
+        draw_network_card(
+            canvas,
+            Rect::new(cx + left_w + 2, y, right_w, avail_h),
+            network_name,
+            snap.net,
+            snap.via,
+            node_running,
+        );
+        y += avail_h;
+    } else if avail_h >= 6 {
+        let top_h = (avail_h / 2).max(3);
+        let bot_h = avail_h.saturating_sub(top_h);
+        draw_wallet_card(canvas, Rect::new(cx, y, cw, top_h), who);
+        y += top_h;
+        if bot_h >= 3 {
+            draw_network_card(
+                canvas,
+                Rect::new(cx, y, cw, bot_h),
+                network_name,
+                snap.net,
+                snap.via,
+                node_running,
+            );
+            y += bot_h;
+        }
+    } else if avail_h >= 3 {
+        draw_wallet_card(canvas, Rect::new(cx, y, cw, avail_h), who);
+        y += avail_h;
+    }
+
+    if spark_h >= 3 {
+        draw_wallet_sparkline(canvas, Rect::new(cx, y, cw, spark_h), who, snap);
+    }
+
+    let ay = rows.saturating_sub(1 + actions_h);
+    draw_actions_bar(
+        canvas,
+        Rect::new(cx, ay, cw, actions_h),
+        WALLET_ACTIONS,
+        selected_action,
+    );
+}
+
+fn draw_wallet_sparkline(canvas: &mut Canvas, rect: Rect, who: &Identity, snap: &LiveSnapshot) {
+    let samples = snap.readings.max(1);
+    let badge = Span::pill(
+        format!(" {samples} sample{} ", if samples == 1 { "" } else { "s" }),
+        PRIMARY,
+        PRIMARY_SOFT,
+        false,
+    );
+    canvas.draw_card(
+        rect,
+        "Balance & network pulse",
+        Some(&badge),
+        BORDER,
+        SURFACE,
+        0.88,
+    );
+    let inner = rect.w.saturating_sub(4);
+    if inner == 0 {
+        return;
+    }
+
+    if matches!(who, Identity::Open { .. }) && !snap.balance_history.is_empty() {
+        let bars = sparkline(&snap.balance_history, inner);
+        canvas.put_str(rect.x + 2, rect.y + 1, inner, &bars, PRIMARY, true);
+        if rect.h >= 4
+            && let (Some(first), Some(last)) =
+                (snap.balance_history.first(), snap.balance_history.last())
+        {
+            let delta = last - first;
+            let sign = if delta >= 0.0 { "+" } else { "" };
+            let net_suffix = match snap.net {
+                Some(n) => format!(" · {} peers · epoch {}", group(n.peers), group(n.epoch)),
+                None => " · offline".to_owned(),
+            };
+            canvas.put_str(
+                rect.x + 2,
+                rect.y + 2,
+                inner,
+                &format!("Latest {last:.2} XCR  ({sign}{delta:.2} XCR window){net_suffix}"),
+                MUTED,
+                false,
+            );
+        }
+    } else {
+        let fallback = [0.0];
+        let series = if snap.peer_history.is_empty() {
+            &fallback[..]
+        } else {
+            &snap.peer_history[..]
+        };
+        let bars = sparkline(series, inner);
+        canvas.put_str(rect.x + 2, rect.y + 1, inner, &bars, TEAL, true);
+        if rect.h >= 4 {
+            let caption = match snap.net {
+                Some(n) => format!(
+                    "Network pulse: {} peers · {} earning · epoch {} (unlock wallet for balance curve)",
+                    group(n.peers),
+                    group(n.miners.max(1)),
+                    group(n.epoch),
+                ),
+                None => "Waiting for live mesh telemetry — press [Tab] to start your local node."
+                    .to_owned(),
+            };
+            canvas.put_str(rect.x + 2, rect.y + 2, inner, &caption, MUTED, false);
+        }
+    }
+}
+
+fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
+    let badge = match who {
+        Identity::Open { .. } => Span::chip(Tone::Success, "Unlocked"),
+        Identity::Locked => Span::chip(Tone::Warning, "Locked"),
+        Identity::Missing => Span::chip(Tone::Neutral, "No wallet"),
+    };
+    canvas.draw_card(rect, "Wallet", Some(&badge), BORDER, SURFACE, 0.88);
+    let inner_w = rect.w.saturating_sub(4);
+    let max_rows = rect.h.saturating_sub(2);
+    if inner_w == 0 || max_rows == 0 {
+        return;
+    }
+
+    let mut row_y = rect.y + 1;
+    let y_limit = rect.y + 1 + max_rows;
+    match who {
+        Identity::Open { text } => {
+            if max_rows >= 4 {
+                canvas.put_str(
+                    rect.x + 2,
+                    row_y,
+                    inner_w,
+                    "Payable address (first & last groups highlighted):",
+                    MUTED,
+                    false,
+                );
+                row_y += 1;
+            }
+            let addr_rows = address_span_rows(text, inner_w.saturating_sub(2));
+            let box_rows = addr_rows.len().min(y_limit.saturating_sub(row_y));
+            if box_rows > 0 {
+                canvas.fill_surface(
+                    Rect::new(rect.x + 2, row_y, inner_w, box_rows),
+                    SURFACE_SUNKEN,
+                    0.96,
+                );
+                for spans in addr_rows.iter().take(box_rows) {
+                    canvas.put_spans(rect.x + 3, row_y, inner_w.saturating_sub(2), spans);
+                    row_y += 1;
+                }
+            }
+            if row_y < y_limit {
+                canvas.put_str(
+                    rect.x + 2,
+                    y_limit - 1,
+                    inner_w,
+                    "Press [1] for full receive & stealth URI, [2] to send, [u] to lock.",
+                    MUTED,
+                    false,
+                );
+            }
+        }
+        Identity::Locked => {
+            canvas.put_spans(
+                rect.x + 2,
+                row_y,
+                inner_w,
+                &[Span::chip(
+                    Tone::Warning,
+                    "Locked · press [u] or any wallet action",
+                )],
+            );
+            if row_y + 2 <= y_limit {
+                for (i, line) in wrap_words(
+                    "Your keys stay encrypted on disk. Press [u], [1] Receive, or [2] Send to unlock with your passphrase or PIN.",
+                    inner_w,
+                )
+                .iter()
+                .take(y_limit.saturating_sub(row_y + 2))
+                .enumerate()
+                {
+                    canvas.put_str(rect.x + 2, row_y + 2 + i, inner_w, line, MUTED, false);
+                }
+            }
+        }
+        Identity::Missing => {
+            canvas.put_spans(
+                rect.x + 2,
+                row_y,
+                inner_w,
+                &[Span::chip(
+                    Tone::Neutral,
+                    "No wallet yet · choose [3] or [4]",
+                )],
+            );
+            if row_y + 2 <= y_limit {
+                for (i, line) in wrap_words(
+                    "Credits generates your 24-word key locally on this device — free, private, and with no sign-up.",
+                    inner_w,
+                )
+                .iter()
+                .take(y_limit.saturating_sub(row_y + 2))
+                .enumerate()
+                {
+                    canvas.put_str(rect.x + 2, row_y + 2 + i, inner_w, line, MUTED, false);
+                }
+            }
+        }
+    }
+}
