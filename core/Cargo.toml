@@ -37,13 +37,13 @@ xcr-console-ui = { path = "crates/xcr-console-ui" }
 xcr-types = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
 xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0b50dcf730d4993f2c8c6591d86cbe85f4f9a597" }
-xcr-net-link = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
-xcr-storage = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
-xcr-gpu-sys = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5509ae3bb663de5ce24e7a32922975b742f1512b" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "37d03d735721ff9cdd964a1f7fb8d128ccc49056" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "37d03d735721ff9cdd964a1f7fb8d128ccc49056" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "37d03d735721ff9cdd964a1f7fb8d128ccc49056" }
+xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "37d03d735721ff9cdd964a1f7fb8d128ccc49056" }
+xcr-gpu-sys = { git = "https://github.com/xcr-org/xcr-core.git", rev = "37d03d735721ff9cdd964a1f7fb8d128ccc49056" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "37d03d735721ff9cdd964a1f7fb8d128ccc49056" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "37d03d735721ff9cdd964a1f7fb8d128ccc49056" }
 
 # Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds
 # so cryptographic stack frames stay compact and unit tests finish in seconds.

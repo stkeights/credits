@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xcr_storage::PersistentLedger;
+use xcr_wal_store::PersistentLedger;
 
 use crate::layout::Layout;
 
@@ -90,7 +90,7 @@ pub fn run_repair_wal_cmd(args: &[String]) -> ExitCode {
         }
     };
     let wal_path = data_dir.join("credit.wal");
-    match xcr_storage::cut_wal_at_damage(&wal_path) {
+    match xcr_wal_store::cut_wal_at_damage(&wal_path) {
         Ok(None) => {
             println!(
                 "{} has no damage in the middle; nothing was changed",

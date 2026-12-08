@@ -266,13 +266,13 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
     if let Some(addr) = rpc_addr(layout)
         && let Some(token) = xcr_secrets::read_admin_token(&layout.node_dir())
     {
-        let req = xcr_net_link::NodeRpcRequest::WithAdminToken {
+        let req = xcr_p2p::NodeRpcRequest::WithAdminToken {
             token,
-            inner: Box::new(xcr_net_link::NodeRpcRequest::ShutdownDaemon),
+            inner: Box::new(xcr_p2p::NodeRpcRequest::ShutdownDaemon),
         };
         if matches!(
-            xcr_net_link::rpc_call(addr, &req, Duration::from_millis(600)),
-            Ok(xcr_net_link::NodeRpcResponse::AckShutdown)
+            xcr_p2p::rpc_call(addr, &req, Duration::from_millis(600)),
+            Ok(xcr_p2p::NodeRpcResponse::AckShutdown)
         ) {
             rpc_acked = true;
             if wait_for_exit(pid, Duration::from_millis(900)) {
@@ -343,12 +343,12 @@ pub fn local_rpc(layout: &Layout) -> Result<SocketAddr, String> {
 fn live_external_rpc(layout: &Layout) -> Option<SocketAddr> {
     let addr = rpc_addr(layout)?;
     matches!(
-        xcr_net_link::rpc_call(
+        xcr_p2p::rpc_call(
             addr,
-            &xcr_net_link::NodeRpcRequest::GetNetworkTelemetry,
+            &xcr_p2p::NodeRpcRequest::GetNetworkTelemetry,
             Duration::from_millis(120),
         ),
-        Ok(xcr_net_link::NodeRpcResponse::NetworkTelemetry { .. })
+        Ok(xcr_p2p::NodeRpcResponse::NetworkTelemetry { .. })
     )
     .then_some(addr)
 }

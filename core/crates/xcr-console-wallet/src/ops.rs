@@ -9,7 +9,7 @@ use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_console_sys::sanitize_terminal_text;
 use xcr_crypto::PublicKey;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_wallet::private_default::{PayChoice, PayRoute, PaySent};
 
@@ -235,14 +235,14 @@ fn register_account(
     let daily = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
     let (address, public_key, signature) =
         xcr_sdk::sign_account_registration(&network.chain_domain(), &keys, daily, grant);
-    let request = xcr_net_link::NodeRpcRequest::RegisterAccount {
+    let request = xcr_p2p::NodeRpcRequest::RegisterAccount {
         address,
         public_key,
         grant_from_miner: grant,
         daily_limit: daily,
         signature,
     };
-    let response = xcr_net_link::rpc_call(addr, &request, Duration::from_secs(8))
+    let response = xcr_p2p::rpc_call(addr, &request, Duration::from_secs(8))
         .map_err(|e| e.to_string())?;
     Ok(registration_note(response))
 }

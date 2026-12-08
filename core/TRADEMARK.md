@@ -24,7 +24,7 @@ This policy governs the word marks, currency identifiers, and visual symbols ass
 
 You may use the Credits Marks without prior written approval in any of the following scenarios:
 
-1. **Unmodified Canonical Software:** Compiling unmodified official source releases from [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), [`xcr-org/xcr-tui`](https://github.com/xcr-org/xcr-tui), [`xcr-org/xcr-tui-linux`](https://github.com/xcr-org/xcr-tui-linux), or [`xcr-org/xcr-tui-windows`](https://github.com/xcr-org/xcr-tui-windows), or redistributing verbatim, cryptographically verified official binaries that connect exclusively to the canonical Credits Mainnet (`xcr-mainnet-2027`, genesis `2027-01-01T00:00:00Z`, zero premine) or official Practice Testnet (`xcr-testnet-beta-2027`).
+1. **Unmodified Canonical Software:** Compiling unmodified official source releases from [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), or [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console), or redistributing verbatim, cryptographically verified official binaries that connect exclusively to the canonical Credits Mainnet (`xcr-mainnet-2027`, genesis `2027-01-01T00:00:00Z`, zero premine) or official Practice Testnet (`xcr-testnet-beta-2027`).
 2. **Ecosystem Integrations (Nominative Fair Use):** Truthfully stating that your wallet, merchant POS, payment gateway, hardware signer, exchange, or analytics service supports or integrates with **Credits (`XCR`)**, provided your product uses its own distinct brand identity and does not imply official endorsement or authorship.
 3. **Research, Audits & Commentary:** Referencing the Credits Marks in security audits, benchmarks, documentation, academic papers, news coverage, or community education.
 
@@ -35,7 +35,7 @@ You may use the Credits Marks without prior written approval in any of the follo
 To protect users against impersonation, tampered installers, and altered monetary rules, you **must remove all Credits Marks and rebrand completely** if you do any of the following:
 
 1. **Launch an Alternative Network or Ledger Fork:** Any network operating with a different genesis state, chain ID, issuance schedule, premine, fee split, or consensus rule set must adopt a distinct project name, ticker, handle suffix, and visual logo.
-2. **Distribute Modified Binaries:** Any modified build of `xcr-headless-node`, `xcr-tui-wallet`, `xcr-tui-node`, `xcr-desktop`, `xcr-cli`, `xcr-gateway`, or mobile clients (`Credits Mobile`)—including builds with altered update-signing keys, modified default RPC/peer endpoints, or added fees—must ship under a distinct application name and icon.
+2. **Distribute Modified Binaries:** Any modified build of `xcr-console`, `xcr-desktop`, `xcr-cli`, `xcr-gateway`, or mobile clients (`Credits Mobile`)—including builds with altered update-signing keys, modified default RPC/peer endpoints, or added fees—must ship under a distinct application name and icon.
 3. **Impersonate Official Channels:** Third-party websites, repositories, social accounts, app-store listings, or binary installers may never present themselves as official Credits release channels.
 
 ---

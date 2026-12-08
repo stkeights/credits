@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use xcr_console_sys::sanitize_terminal_text;
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_types::Address;
 
 use crate::layout::Layout;

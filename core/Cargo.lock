@@ -39,11 +39,11 @@ dependencies = [
  "xcr-console-sys",
  "xcr-crypto",
  "xcr-gpu-sys",
- "xcr-net-link",
  "xcr-node",
+ "xcr-p2p",
  "xcr-secrets",
- "xcr-storage",
  "xcr-types",
+ "xcr-wal-store",
 ]
 
 [[package]]
@@ -77,8 +77,8 @@ dependencies = [
  "xcr-console-node",
  "xcr-console-sys",
  "xcr-crypto",
- "xcr-net-link",
  "xcr-node",
+ "xcr-p2p",
  "xcr-sdk",
  "xcr-types",
  "xcr-wallet",
@@ -106,23 +106,26 @@ dependencies = [
 [[package]]
 name = "xcr-durable-fs"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 
 [[package]]
 name = "xcr-gpu-sys"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 
 [[package]]
-name = "xcr-net-link"
+name = "xcr-ledger-executor"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 dependencies = [
+ "xcr-consensus",
+ "xcr-contracts",
  "xcr-crypto",
- "xcr-durable-fs",
- "xcr-net-protocol",
- "xcr-os-rng",
+ "xcr-p2p",
+ "xcr-request-handlers",
+ "xcr-stark",
  "xcr-types",
+ "xcr-wal-store",
 ]
 
 [[package]]
@@ -151,9 +154,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcr-net-socket"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
+
+[[package]]
 name = "xcr-node"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",
@@ -161,51 +169,20 @@ dependencies = [
  "xcr-crypto",
  "xcr-durable-fs",
  "xcr-gpu-sys",
- "xcr-net-link",
+ "xcr-ledger-executor",
  "xcr-net-operator",
  "xcr-net-protocol",
- "xcr-node-ledger",
- "xcr-node-update-daemon",
  "xcr-os-rng",
+ "xcr-p2p",
  "xcr-ponc",
  "xcr-release",
  "xcr-request-handlers",
  "xcr-secrets",
+ "xcr-self-update",
  "xcr-stark",
  "xcr-state",
- "xcr-storage",
  "xcr-types",
- "xcr-zk",
-]
-
-[[package]]
-name = "xcr-node-ledger"
-version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
-dependencies = [
- "xcr-consensus",
- "xcr-contracts",
- "xcr-crypto",
- "xcr-net-link",
- "xcr-request-handlers",
- "xcr-stark",
- "xcr-storage",
- "xcr-types",
-]
-
-[[package]]
-name = "xcr-node-update-daemon"
-version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
-dependencies = [
- "xcr-consensus",
- "xcr-crypto",
- "xcr-net-link",
- "xcr-net-operator",
- "xcr-ponc",
- "xcr-release",
- "xcr-storage",
- "xcr-types",
+ "xcr-wal-store",
  "xcr-zk",
 ]
 
@@ -213,6 +190,19 @@ dependencies = [
 name = "xcr-os-rng"
 version = "0.5.7"
 source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
+
+[[package]]
+name = "xcr-p2p"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
+dependencies = [
+ "xcr-consensus",
+ "xcr-crypto",
+ "xcr-durable-fs",
+ "xcr-net-protocol",
+ "xcr-net-socket",
+ "xcr-types",
+]
 
 [[package]]
 name = "xcr-ponc"
@@ -226,7 +216,7 @@ dependencies = [
 [[package]]
 name = "xcr-release"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -250,7 +240,7 @@ dependencies = [
 [[package]]
 name = "xcr-sdk"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",
@@ -266,12 +256,28 @@ dependencies = [
 [[package]]
 name = "xcr-secrets"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
  "xcr-durable-fs",
  "xcr-os-rng",
+]
+
+[[package]]
+name = "xcr-self-update"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
+dependencies = [
+ "xcr-consensus",
+ "xcr-crypto",
+ "xcr-net-operator",
+ "xcr-p2p",
+ "xcr-ponc",
+ "xcr-release",
+ "xcr-types",
+ "xcr-wal-store",
+ "xcr-zk",
 ]
 
 [[package]]
@@ -295,9 +301,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "xcr-storage"
+name = "xcr-types"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
+
+[[package]]
+name = "xcr-wal-store"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 dependencies = [
  "xcr-codec",
  "xcr-contracts",
@@ -308,19 +319,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "xcr-types"
-version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=0b50dcf730d4993f2c8c6591d86cbe85f4f9a597#0b50dcf730d4993f2c8c6591d86cbe85f4f9a597"
-
-[[package]]
 name = "xcr-wallet"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git?rev=5509ae3bb663de5ce24e7a32922975b742f1512b#5509ae3bb663de5ce24e7a32922975b742f1512b"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=37d03d735721ff9cdd964a1f7fb8d128ccc49056#37d03d735721ff9cdd964a1f7fb8d128ccc49056"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
  "xcr-durable-fs",
- "xcr-net-link",
+ "xcr-p2p",
  "xcr-sdk",
  "xcr-stark",
  "xcr-types",
