@@ -243,7 +243,14 @@ impl ShardedFastPathCluster {
         let mut buckets: Vec<Vec<&Transaction>> = vec![Vec::new(); shard_count];
         for tx in transactions {
             let shard_id = match &tx.kind {
-                TransactionKind::FastTransfer { from, .. } => self.config.shard_for_address(from),
+                TransactionKind::FastTransfer { from, .. }
+                | TransactionKind::BatchFastTransfer { from, .. } => {
+                    self.config.shard_for_address(from)
+                }
+                TransactionKind::DirectStealthTransfer {
+                    input_one_time_address,
+                    ..
+                } => self.config.shard_for_address(input_one_time_address),
                 TransactionKind::VaultQueueWithdrawal { vault_owner, .. }
                 | TransactionKind::VaultEmergencyCancel { vault_owner, .. } => {
                     self.config.shard_for_address(vault_owner)

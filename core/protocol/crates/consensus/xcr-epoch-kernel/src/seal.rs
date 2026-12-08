@@ -364,21 +364,26 @@ pub fn seal_outcome_with_context(
     endurance_after.deposit(settlement.endurance_deposited);
     let next_epoch = EpochId(sealing_epoch.0.saturating_add(1));
     let r_next = rules.rules_at(next_epoch);
+    let mut candidates =
+        QuorumCommittee::candidates_from_settlement(&settlement, &verified.directory);
+    xcr_consensus::equalize_launch_hour_weights(
+        next_epoch,
+        r_next.launch_equal_seat_epochs,
+        &mut candidates,
+    );
     let next_committee = if r_next.cohort_committee_rotation {
-        QuorumCommittee::elect_with_cohort_and_warmup(
+        QuorumCommittee::elect_candidates_with_cohort_and_warmup(
             next_epoch,
-            &settlement,
-            &verified.directory,
+            candidates,
             epoch_seed,
             r_next.max_committee_members,
             current_committee,
             proven_miners,
         )
     } else {
-        QuorumCommittee::elect_by_weighted_lottery_capped(
+        QuorumCommittee::elect_candidates_by_weighted_lottery_capped(
             next_epoch,
-            &settlement,
-            &verified.directory,
+            candidates,
             epoch_seed,
             r_next.max_committee_members,
         )
@@ -1531,5 +1536,154 @@ mod tests {
             0,
         )
         .expect("explicit prev_difficulty_q8 = floor_q8 caps upward step at Epoch 20");
+    }
+
+    #[test]
+    fn launch_hour_equalizes_committee_seats_without_altering_work_proportional_payouts() {
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.launch_equal_seat_epochs = xcr_consensus::LAUNCH_EQUAL_SEAT_EPOCHS;
+                r.cohort_committee_rotation = true;
+                r.min_cpu_zero_bits = 1;
+                r.ponc_vm = xcr_ponc::PoncVmConfig {
+                    scratchpad_words: 64,
+                    rounds: 64,
+                };
+            })
+            .expect("launch-hour test schedule");
+
+        let kps: Vec<Keypair> = (0..4u8)
+            .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [0x70 + i; 32]))
+            .collect();
+        let heavy_addr = kps[0].address();
+
+        // Seal both inside launch hour (`sealing_epoch = 1` -> `next_epoch = 2 < 60`, and
+        // `sealing_epoch = 58` -> `next_epoch = 59 < 60`) and right at exit
+        // (`sealing_epoch = 59` -> `next_epoch = 60 >= 60`).
+        for &sealing_ep in &[1u64, 58, 59] {
+            let epoch = EpochId(sealing_ep);
+            let r = schedule.rules_at(epoch);
+            let seed = Hash32([sealing_ep as u8; 32]);
+
+            let mut shares = Vec::with_capacity(4);
+            // Miner 0 mines a much heavier share (`min_cpu_zero_bits + 5`); Miners 1..=3 mine
+            // exact `min_cpu_zero_bits` shares so Miner 0 has >= 16x the raw PoNC work!
+            let heavy_sh = ComputeShare::mine_cpu_share(
+                epoch,
+                &seed,
+                heavy_addr,
+                None,
+                vec![],
+                0,
+                r.min_cpu_zero_bits + 5,
+                &r.ponc_vm,
+            );
+            shares.push((heavy_sh.clone(), kps[0].public_key(), kps[0].public_key()));
+
+            let mut max_light_weight = 0u64;
+            for kp in &kps[1..] {
+                let mut nonce = 0u64;
+                let light_sh = loop {
+                    if let Some(sh) = ComputeShare::try_cpu_share_at_nonce(
+                        epoch,
+                        &seed,
+                        kp.address(),
+                        None,
+                        vec![],
+                        nonce,
+                        r.min_cpu_zero_bits,
+                        &r.ponc_vm,
+                    ) && ComputeShare::try_cpu_share_at_nonce(
+                        epoch,
+                        &seed,
+                        kp.address(),
+                        None,
+                        vec![],
+                        nonce,
+                        r.min_cpu_zero_bits + 1,
+                        &r.ponc_vm,
+                    )
+                    .is_none()
+                    {
+                        break sh;
+                    }
+                    nonce += 1;
+                };
+                max_light_weight = max_light_weight.max(light_sh.verified_weight);
+                shares.push((light_sh, kp.public_key(), kp.public_key()));
+            }
+            assert!(heavy_sh.verified_weight >= max_light_weight * 16);
+
+            let verified = verify_seal_shares(&schedule, epoch, &seed, &[], &shares).unwrap();
+            let outcome = seal_outcome(
+                &schedule,
+                epoch,
+                &seed,
+                Amount::ZERO,
+                SupplyBeforeSeal::default(),
+                &verified,
+                SecurityEndurancePool::default(),
+            );
+
+            // 1. Mining payouts (`100 XCR` = `100_000_000` bits) remain 100% work-proportional in ALL epochs!
+            let total_paid: u64 = outcome
+                .settlement
+                .payouts
+                .iter()
+                .map(|(_, amt, _)| amt.bits())
+                .sum();
+            assert_eq!(total_paid, crate::money::epoch_emission(epoch).bits());
+            let heavy_payout = outcome
+                .settlement
+                .payouts
+                .iter()
+                .find(|(a, _, _)| *a == heavy_addr)
+                .expect("heavy miner paid");
+            assert_eq!(heavy_payout.2, heavy_sh.verified_weight);
+            for (addr, amt, raw_w) in &outcome.settlement.payouts {
+                if *addr != heavy_addr {
+                    assert!(
+                        heavy_payout.1.bits() >= amt.bits() * 16,
+                        "epoch {sealing_ep}: heavy payout {} must stay >= 16x light payout {}",
+                        heavy_payout.1.bits(),
+                        amt.bits()
+                    );
+                    assert!(*raw_w <= max_light_weight);
+                }
+            }
+
+            // 2. Committee weights equalize to `1` for `next_epoch < 60` (`2` and `59`), and switch
+            //    to proportional PoNC weights (with `< 1/3` BFT cap) at `next_epoch == 60`!
+            let next_epoch = sealing_ep + 1;
+            assert_eq!(outcome.next_committee.epoch, EpochId(next_epoch));
+            assert_eq!(outcome.next_committee.members().len(), 4);
+            if next_epoch < xcr_consensus::LAUNCH_EQUAL_SEAT_EPOCHS {
+                for m in outcome.next_committee.members() {
+                    assert_eq!(
+                        m.weight, 1,
+                        "next_epoch {next_epoch} must use 1-seat equal weight"
+                    );
+                }
+                assert_eq!(outcome.next_committee.total_weight(), 4);
+                assert_eq!(outcome.next_committee.quorum_threshold(), 3);
+            } else {
+                let heavy_member = outcome
+                    .next_committee
+                    .get_member(&heavy_addr)
+                    .expect("heavy miner in committee");
+                for m in outcome.next_committee.members() {
+                    if m.address != heavy_addr {
+                        assert!(
+                            heavy_member.weight > m.weight,
+                            "next_epoch {next_epoch} must restore proportional PoNC voting weight"
+                        );
+                    }
+                }
+                assert!(
+                    u128::from(heavy_member.weight) * 3
+                        < u128::from(outcome.next_committee.total_weight())
+                );
+            }
+        }
     }
 }

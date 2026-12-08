@@ -68,6 +68,16 @@ pub const fn signalled_protocol_version(signal_bits: u32) -> u16 {
 /// the committee cap past this also means raising this bound in the same release.
 pub const COMMITTEE_DECODE_BOUND: usize = 64;
 
+/// Number of initial 60-second epochs (`0..60`, the first hour from Mainnet genesis) during which
+/// every PoNC-verified candidate enters committee selection and voting with equal `1`-seat weight
+/// while mining payouts stay proportional to verified work.
+pub const LAUNCH_EQUAL_SEAT_EPOCHS: u64 = 60;
+
+/// Leading zero bits required on Mainnet PoNC `CpuVm` share digests from Epoch 0 (`13` zero bits),
+/// requiring sustained memory-hard CPU work during launch hour while silence decay still protects
+/// sparse startup meshes.
+pub const MAINNET_GENESIS_CPU_ZERO_BITS: u32 = 13;
+
 /// The values of every upgradeable consensus rule at one protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtocolRules {
@@ -174,6 +184,10 @@ pub struct ProtocolRules {
     /// `3`-epoch PoNC warmup streak preference (`docs/SELF_REGULATION.md` `SR-03`), guaranteeing
     /// `> 33.3%` cross-epoch overlap (`docs/CONSENSUS_PONC.md` §4.2.2) and preventing launch stalls.
     pub cohort_committee_rotation: bool,
+    /// Number of initial epochs (`0..launch_equal_seat_epochs`) where committee lottery tickets
+    /// and voting seats are equalized to `1` per verified PoNC worker (`0` disables equalization).
+    /// Epoch mining payouts remain proportional to raw verified PoNC work.
+    pub launch_equal_seat_epochs: u64,
     /// State-hygiene, namespace Dutch-decay, DEX minimum-liquidity, empty-account archival, and
     /// early-cancellation bond retention rules (`docs/SELF_REGULATION.md` `SR-09`..`SR-15`, `SR-19`).
     pub state_hygiene: StateHygieneRules,
@@ -515,6 +529,7 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     supply_line: false,
     elastic_fee_rooms: false,
     cohort_committee_rotation: false,
+    launch_equal_seat_epochs: 0,
     state_hygiene: StateHygieneRules::OFF,
 };
 
@@ -538,7 +553,7 @@ pub const MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS: u64 = 100 * BITS_PER_CREDIT;
 static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
     activation: Activation::Genesis,
     rules: ProtocolRules {
-        min_cpu_zero_bits: 10,
+        min_cpu_zero_bits: MAINNET_GENESIS_CPU_ZERO_BITS,
         ponc_vm: PoncVmConfig::laptop_l3_profile(),
         hybrid_accounts_only: true,
         polls_enabled: false,
@@ -560,6 +575,7 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         supply_line: true,
         elastic_fee_rooms: true,
         cohort_committee_rotation: true,
+        launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
         state_hygiene: StateHygieneRules::MAINNET,
         ..V1_BASE
     },
@@ -1228,7 +1244,7 @@ mod tests {
                 version: 1,
                 min_base_fee_bits: 10,
                 max_committee_members: 21,
-                min_cpu_zero_bits: 10,
+                min_cpu_zero_bits: MAINNET_GENESIS_CPU_ZERO_BITS,
                 ponc_vm: PoncVmConfig::laptop_l3_profile(),
                 hybrid_accounts_only: true,
                 polls_enabled: false,
@@ -1268,6 +1284,7 @@ mod tests {
                 supply_line: true,
                 elastic_fee_rooms: true,
                 cohort_committee_rotation: true,
+                launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
                 state_hygiene: StateHygieneRules::MAINNET,
             }
         );
@@ -1323,10 +1340,28 @@ mod tests {
                     supply_line: false,
                     elastic_fee_rooms: false,
                     cohort_committee_rotation: false,
+                    launch_equal_seat_epochs: 0,
                     state_hygiene: StateHygieneRules::OFF,
                     ..main
                 }
             );
+        }
+    }
+
+    #[test]
+    fn mainnet_genesis_enforces_13_bit_cpu_floor_and_60_epoch_equal_seat_window() {
+        let main = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let r0 = main.rules_at(EpochId(0));
+        assert_eq!(MAINNET_GENESIS_CPU_ZERO_BITS, 13);
+        assert_eq!(LAUNCH_EQUAL_SEAT_EPOCHS, 60);
+        assert_eq!(r0.min_cpu_zero_bits, 13);
+        assert_eq!(r0.launch_equal_seat_epochs, 60);
+
+        for net in [NetworkProfile::TestnetBeta, NetworkProfile::LocalDevnet] {
+            let s = RuleSchedule::for_network(net);
+            for entry in s.entries() {
+                assert_eq!(entry.rules.launch_equal_seat_epochs, 0, "{net:?}");
+            }
         }
     }
 

@@ -38,13 +38,14 @@
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::inheritance::{
-    build_direct_legacy_allocation, heartbeat_ping_digest, legacy_set_policy_digest,
-    sign_legacy_owner,
+    HEARTBEAT_FUTURE_SLACK_EPOCHS, HEARTBEAT_PAST_WINDOW_EPOCHS, PreSignedHeartbeat,
+    build_direct_legacy_allocation, build_presigned_heartbeat_batch, heartbeat_ping_digest,
+    legacy_set_policy_digest, sign_legacy_owner,
 };
 use xcr_contracts::keys::account_keypair;
 use xcr_primitives::{AccountState, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy};
 use xcr_state::{LedgerState, WalRecord};
-use xcr_wire_protocol::rpc::NodeRpcRequest;
+use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_wire_protocol::rpc_inheritance::{LegacySetPolicyWire, ProofOfLifeWire};
 
 use crate::inheritance::{begin_claim, execute_at_epoch};
@@ -150,4 +151,197 @@ fn a_plans_claim_starts_only_after_its_inactivity_window() {
     ));
     apply(begin_claim(&owner, &state, due), &mut state);
     assert_eq!(state.legacy_states[&owner].claim_started_epoch, Some(due.0));
+}
+
+fn presigned_to_request(item: &PreSignedHeartbeat) -> NodeRpcRequest {
+    NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
+        tx_id: item.tx_id,
+        owner: item.owner,
+        owner_pubkey: item.owner_pubkey,
+        epoch: item.target_epoch,
+        salt: item.salt,
+        sig: item.sig.clone(),
+    })
+}
+
+fn assert_rejected_with(outcome: Outcome, expected_substr: &str) {
+    let Outcome::Answer(NodeRpcResponse::ContractReceipt {
+        accepted: false,
+        message,
+        ..
+    }) = outcome
+    else {
+        panic!("expected rejected receipt containing `{expected_substr}`, got {outcome:?}");
+    };
+    assert!(
+        message.contains(expected_substr),
+        "expected `{expected_substr}` in `{message}`"
+    );
+}
+
+#[test]
+fn presigned_cold_heartbeat_batch_enforces_schedule_7_day_window_and_monotonic_epoch() {
+    let chain = NetworkProfile::Mainnet.chain_domain();
+    let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+    let mut kp = account_keypair(&ALICE);
+    let owner = kp.address();
+    let mut state = LedgerState::new();
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: owner,
+            public_key: kp.public_key(),
+            state: AccountState::new(
+                Amount::from_credits(25).unwrap(),
+                Amount::from_credits(25).unwrap(),
+            ),
+        },
+        true,
+    );
+
+    let policy = LegacySplitPolicy {
+        owner,
+        allocations: vec![
+            build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),
+        ],
+        inactivity_epochs: 86_400, // 60 days
+        grace_epochs: ctx.legacy_window.min_grace_epochs,
+        deeds_recipient_index: 0,
+        pool_owner_commitment: Hash32::ZERO,
+    };
+    let fee = ctx.min_fee;
+    let salt = [0x33; 16];
+    let tx_id = legacy_set_policy_digest(&chain, &owner, false, Some(&policy), fee, &salt);
+    let set = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
+        tx_id,
+        owner,
+        owner_pubkey: kp.public_key(),
+        clear: false,
+        policy: Some(policy),
+        fee,
+        salt,
+        sig: sign_legacy_owner(&mut kp, &tx_id),
+    });
+    let start = EpochId(100);
+    apply(
+        execute_at_epoch(&chain, &set, &state, &ctx, start).unwrap(),
+        &mut state,
+    );
+    assert_eq!(state.legacy_states[&owner].last_active_epoch, 100);
+
+    // Generate a 12-month air-gapped pre-signed batch (30-day = 43,200-epoch intervals):
+    let interval = 43_200u64;
+    let first_target = EpochId(start.0 + interval); // 43,300
+    let batch =
+        build_presigned_heartbeat_batch(&chain, &mut kp, first_target, interval, 12, &[0x77; 32])
+            .expect("12-month air-gapped batch");
+    assert_eq!(batch.len(), 12);
+
+    // 1. Early submission (`target_epoch - 5`, outside `HEARTBEAT_FUTURE_SLACK_EPOCHS = 4`) is
+    //    refused, and future months cannot be burned early by an attacker holding the batch file:
+    let too_early = EpochId(batch[0].target_epoch.0 - HEARTBEAT_FUTURE_SLACK_EPOCHS - 1);
+    assert_rejected_with(
+        execute_at_epoch(&chain, &presigned_to_request(&batch[0]), &state, &ctx, too_early)
+            .unwrap(),
+        "HeartbeatPing epoch outside active window",
+    );
+    assert_rejected_with(
+        execute_at_epoch(
+            &chain,
+            &presigned_to_request(&batch[1]),
+            &state,
+            &ctx,
+            batch[0].target_epoch,
+        )
+        .unwrap(),
+        "HeartbeatPing epoch outside active window",
+    );
+
+    // 2. Submission right at the 4-epoch future clock-skew boundary (`target_epoch - 4`) succeeds:
+    let future_slack_ok = EpochId(batch[0].target_epoch.0 - HEARTBEAT_FUTURE_SLACK_EPOCHS);
+    apply(
+        execute_at_epoch(
+            &chain,
+            &presigned_to_request(&batch[0]),
+            &state,
+            &ctx,
+            future_slack_ok,
+        )
+        .unwrap(),
+        &mut state,
+    );
+    assert_eq!(
+        state.legacy_states[&owner].last_active_epoch,
+        future_slack_ok.0
+    );
+
+    // 3. Companion device suffers a 7-day (`10,080`-epoch) outage past Month 2's `target_epoch`:
+    //    still accepted at the exact 7-day boundary (`target_epoch + 10_080`), while Month 3
+    //    submitted 1 epoch past the 7-day window (`target_epoch + 10_081`) is refused!
+    let month2_late_ok = EpochId(batch[1].target_epoch.0 + HEARTBEAT_PAST_WINDOW_EPOCHS);
+    apply(
+        execute_at_epoch(
+            &chain,
+            &presigned_to_request(&batch[1]),
+            &state,
+            &ctx,
+            month2_late_ok,
+        )
+        .unwrap(),
+        &mut state,
+    );
+    assert_eq!(
+        state.legacy_states[&owner].last_active_epoch,
+        month2_late_ok.0
+    );
+
+    let month3_too_stale = EpochId(batch[2].target_epoch.0 + HEARTBEAT_PAST_WINDOW_EPOCHS + 1);
+    assert_rejected_with(
+        execute_at_epoch(
+            &chain,
+            &presigned_to_request(&batch[2]),
+            &state,
+            &ctx,
+            month3_too_stale,
+        )
+        .unwrap(),
+        "HeartbeatPing epoch outside active window",
+    );
+
+    // 4. Monotonic `last_active_epoch` guard: Month 4 (`target_epoch = 172,900`) is submitted at
+    //    `epoch = 173,500`, advancing `last_active_epoch` to `173,500`. Replaying an unused older
+    //    pre-signed heartbeat (`target_epoch = 170,000`, which is still within `10,080` epochs of
+    //    `173,500`!) is refused because `170,000 < 173,500`.
+    let month4_submit = EpochId(batch[3].target_epoch.0 + 600);
+    apply(
+        execute_at_epoch(
+            &chain,
+            &presigned_to_request(&batch[3]),
+            &state,
+            &ctx,
+            month4_submit,
+        )
+        .unwrap(),
+        &mut state,
+    );
+    assert_eq!(
+        state.legacy_states[&owner].last_active_epoch,
+        month4_submit.0
+    );
+
+    let older_within_7d =
+        build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(170_000), 60, 1, &[0x99; 32])
+            .unwrap();
+    assert!(month4_submit.0 - older_within_7d[0].target_epoch.0 <= HEARTBEAT_PAST_WINDOW_EPOCHS);
+    assert_rejected_with(
+        execute_at_epoch(
+            &chain,
+            &presigned_to_request(&older_within_7d[0]),
+            &state,
+            &ctx,
+            month4_submit,
+        )
+        .unwrap(),
+        "HeartbeatPing predates latest recorded account activity",
+    );
 }

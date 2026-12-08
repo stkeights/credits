@@ -35,6 +35,7 @@
 //! Shared field encoders and decoders for P2P messages: shares, fast payments, seal contents, Bitcoin header chains and byte strings.
 
 use super::*;
+use xcr_primitives::{MAX_BATCH_FAST_OUTPUTS, MAX_DIRECT_STEALTH_OUTPUTS, StealthTransferOutput};
 
 /// Wire size of a Bitcoin header chain: a `u16` count and 80 bytes per header.
 pub(crate) fn btc_header_chain_encoded_len(headers: &[[u8; 80]]) -> usize {
@@ -86,15 +87,29 @@ pub(super) fn share_encoded_len(share: &ComputeShare) -> usize {
 }
 
 #[inline]
-pub(super) fn fast_tx_encoded_len(tx: &Transaction) -> usize {
-    let has_null = matches!(
-        &tx.kind,
+pub(crate) fn fast_tx_head_encoded_len(kind: &TransactionKind) -> usize {
+    let extra = match kind {
         TransactionKind::FastTransfer {
             innocence_nullifier: Some(_),
             ..
+        } => 32,
+        TransactionKind::FastTransfer {
+            innocence_nullifier: None,
+            ..
+        } => 0,
+        TransactionKind::BatchFastTransfer { outputs, .. } => {
+            1 + outputs.len().saturating_sub(1) * 41
         }
-    );
-    32 * 4 + 1 + 8 * 3 + 1 + if has_null { 32 } else { 0 } + 4 + tx.signature_bytes.len()
+        TransactionKind::DirectStealthTransfer { outputs, .. } => outputs.len() * 41,
+        TransactionKind::VaultQueueWithdrawal { .. }
+        | TransactionKind::VaultEmergencyCancel { .. } => 0,
+    };
+    32 * 4 + 1 + 8 * 3 + 1 + extra
+}
+
+#[inline]
+pub(super) fn fast_tx_encoded_len(tx: &Transaction) -> usize {
+    fast_tx_head_encoded_len(&tx.kind) + 4 + tx.signature_bytes.len()
 }
 
 pub(super) fn encode_share(share: &ComputeShare, out: &mut Vec<u8>) {
@@ -221,61 +236,9 @@ pub(super) fn decode_share(bytes: &[u8], pos: &mut usize) -> Option<ComputeShare
     })
 }
 
-pub(super) fn encode_fast_tx(tx: &Transaction, out: &mut Vec<u8>) {
-    let TransactionKind::FastTransfer {
-        from,
-        to_stealth,
-        stealth_view_tag,
-        amount,
-        fee,
-        nonce,
-        commitment,
-        innocence_nullifier,
-    } = &tx.kind
-    else {
-        panic!("P2P FastTransfer codec expects FastTransfer variant");
-    };
-    out.extend_from_slice(tx.id.as_bytes());
-    out.extend_from_slice(from.as_bytes());
-    out.extend_from_slice(to_stealth.as_bytes());
-    out.push(*stealth_view_tag);
-    out.extend_from_slice(&amount.bits().to_le_bytes());
-    out.extend_from_slice(&fee.bits().to_le_bytes());
-    out.extend_from_slice(&nonce.to_le_bytes());
-    out.extend_from_slice(commitment.as_bytes());
-    match innocence_nullifier {
-        Some(n) => {
-            out.push(1);
-            out.extend_from_slice(n.as_bytes());
-        }
-        None => out.push(0),
-    }
-    push_bytes(out, &tx.signature_bytes);
-}
-
-pub(super) fn decode_fast_tx(bytes: &[u8], pos: &mut usize) -> Option<Transaction> {
-    let id = Hash32::from_bytes(take32(bytes, pos)?);
-    let from = Address::from_bytes(take32(bytes, pos)?);
-    let to_stealth = Address::from_bytes(take32(bytes, pos)?);
-    let stealth_view_tag = *bytes.get(*pos)?;
-    *pos += 1;
-    let amount = Amount::from_bits(take_u64(bytes, pos)?);
-    let fee = Amount::from_bits(take_u64(bytes, pos)?);
-    let nonce = take_u64(bytes, pos)?;
-    let commitment = Hash32::from_bytes(take32(bytes, pos)?);
-    let has_null = *bytes.get(*pos)?;
-    *pos += 1;
-    let innocence_nullifier = if has_null == 1 {
-        Some(Hash32::from_bytes(take32(bytes, pos)?))
-    } else if has_null == 0 {
-        None
-    } else {
-        return None;
-    };
-    let signature_bytes = take_bytes(bytes, pos)?;
-    Some(Transaction {
-        id,
-        kind: TransactionKind::FastTransfer {
+pub(crate) fn encode_fast_tx_head(id: &Hash32, kind: &TransactionKind, out: &mut Vec<u8>) {
+    match kind {
+        TransactionKind::FastTransfer {
             from,
             to_stealth,
             stealth_view_tag,
@@ -284,7 +247,214 @@ pub(super) fn decode_fast_tx(bytes: &[u8], pos: &mut usize) -> Option<Transactio
             nonce,
             commitment,
             innocence_nullifier,
+        } => {
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(from.as_bytes());
+            out.extend_from_slice(to_stealth.as_bytes());
+            out.push(*stealth_view_tag);
+            out.extend_from_slice(&amount.bits().to_le_bytes());
+            out.extend_from_slice(&fee.bits().to_le_bytes());
+            out.extend_from_slice(&nonce.to_le_bytes());
+            out.extend_from_slice(commitment.as_bytes());
+            match innocence_nullifier {
+                Some(n) => {
+                    out.push(1);
+                    out.extend_from_slice(n.as_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+        TransactionKind::BatchFastTransfer {
+            from,
+            outputs,
+            fee,
+            nonce,
+            expires_epoch,
+        } => {
+            assert!(
+                outputs.len() <= MAX_BATCH_FAST_OUTPUTS,
+                "BatchFastTransfer exceeds MAX_BATCH_FAST_OUTPUTS"
+            );
+            let word2_addr = outputs.first().map_or(Address::ZERO, |o| o.to_stealth);
+            let byte_a = outputs.first().map_or(0, |o| o.stealth_view_tag);
+            let u64_a = outputs.first().map_or(Amount::ZERO, |o| o.amount);
+            let mut hash_d = [0u8; 32];
+            hash_d[..8].copy_from_slice(&expires_epoch.0.to_le_bytes());
+
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(from.as_bytes());
+            out.extend_from_slice(word2_addr.as_bytes());
+            out.push(byte_a);
+            out.extend_from_slice(&u64_a.bits().to_le_bytes());
+            out.extend_from_slice(&fee.bits().to_le_bytes());
+            out.extend_from_slice(&nonce.to_le_bytes());
+            out.extend_from_slice(&hash_d);
+            out.push(2);
+            out.push(outputs.len() as u8);
+            for o in outputs.iter().skip(1) {
+                out.extend_from_slice(o.to_stealth.as_bytes());
+                out.push(o.stealth_view_tag);
+                out.extend_from_slice(&o.amount.bits().to_le_bytes());
+            }
+        }
+        TransactionKind::DirectStealthTransfer {
+            input_one_time_address,
+            input_amount,
+            spend_pub,
+            stealth_tweak,
+            outputs,
+            fee,
+            expires_epoch,
+        } => {
+            assert!(
+                (1..=MAX_DIRECT_STEALTH_OUTPUTS).contains(&outputs.len()),
+                "DirectStealthTransfer requires 1..=MAX_DIRECT_STEALTH_OUTPUTS outputs"
+            );
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(input_one_time_address.as_bytes());
+            out.extend_from_slice(spend_pub);
+            out.push(outputs.len() as u8);
+            out.extend_from_slice(&input_amount.bits().to_le_bytes());
+            out.extend_from_slice(&fee.bits().to_le_bytes());
+            out.extend_from_slice(&expires_epoch.0.to_le_bytes());
+            out.extend_from_slice(stealth_tweak);
+            out.push(3);
+            for o in outputs {
+                out.extend_from_slice(o.to_stealth.as_bytes());
+                out.push(o.stealth_view_tag);
+                out.extend_from_slice(&o.amount.bits().to_le_bytes());
+            }
+        }
+        TransactionKind::VaultQueueWithdrawal { .. }
+        | TransactionKind::VaultEmergencyCancel { .. } => {
+            panic!("Fast-path wire codec expects a fast-path TransactionKind variant");
+        }
+    }
+}
+
+fn decode_stealth_output(bytes: &[u8], pos: &mut usize) -> Option<StealthTransferOutput> {
+    let to_stealth = Address::from_bytes(take32(bytes, pos)?);
+    let stealth_view_tag = *bytes.get(*pos)?;
+    *pos += 1;
+    let amount = Amount::from_bits(take_u64(bytes, pos)?);
+    Some(StealthTransferOutput {
+        to_stealth,
+        stealth_view_tag,
+        amount,
+    })
+}
+
+pub(crate) fn decode_fast_tx_head(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<(Hash32, TransactionKind)> {
+    let id = Hash32::from_bytes(take32(bytes, pos)?);
+    let word1_addr = Address::from_bytes(take32(bytes, pos)?);
+    let word2_addr = Address::from_bytes(take32(bytes, pos)?);
+    let byte_a = *bytes.get(*pos)?;
+    *pos += 1;
+    let u64_a = Amount::from_bits(take_u64(bytes, pos)?);
+    let u64_b = Amount::from_bits(take_u64(bytes, pos)?);
+    let u64_c = take_u64(bytes, pos)?;
+    let hash_d = Hash32::from_bytes(take32(bytes, pos)?);
+    let disc_tag = *bytes.get(*pos)?;
+    *pos += 1;
+
+    let kind = match disc_tag {
+        0 => TransactionKind::FastTransfer {
+            from: word1_addr,
+            to_stealth: word2_addr,
+            stealth_view_tag: byte_a,
+            amount: u64_a,
+            fee: u64_b,
+            nonce: u64_c,
+            commitment: hash_d,
+            innocence_nullifier: None,
         },
+        1 => {
+            let nullifier = Hash32::from_bytes(take32(bytes, pos)?);
+            TransactionKind::FastTransfer {
+                from: word1_addr,
+                to_stealth: word2_addr,
+                stealth_view_tag: byte_a,
+                amount: u64_a,
+                fee: u64_b,
+                nonce: u64_c,
+                commitment: hash_d,
+                innocence_nullifier: Some(nullifier),
+            }
+        }
+        2 => {
+            if hash_d.as_bytes()[8..] != [0u8; 24] {
+                return None;
+            }
+            let exp_bytes: [u8; 8] = hash_d.as_bytes()[..8].try_into().ok()?;
+            let expires_epoch = EpochId(u64::from_le_bytes(exp_bytes));
+            let count = *bytes.get(*pos)? as usize;
+            *pos += 1;
+            if count > MAX_BATCH_FAST_OUTPUTS {
+                return None;
+            }
+            let outputs = if count == 0 {
+                if word2_addr != Address::ZERO || byte_a != 0 || !u64_a.is_zero() {
+                    return None;
+                }
+                Vec::new()
+            } else {
+                let mut outs = Vec::with_capacity(count);
+                outs.push(StealthTransferOutput {
+                    to_stealth: word2_addr,
+                    stealth_view_tag: byte_a,
+                    amount: u64_a,
+                });
+                for _ in 1..count {
+                    outs.push(decode_stealth_output(bytes, pos)?);
+                }
+                outs
+            };
+            TransactionKind::BatchFastTransfer {
+                from: word1_addr,
+                outputs,
+                fee: u64_b,
+                nonce: u64_c,
+                expires_epoch,
+            }
+        }
+        3 => {
+            let count = byte_a as usize;
+            if !(1..=MAX_DIRECT_STEALTH_OUTPUTS).contains(&count) {
+                return None;
+            }
+            let mut outputs = Vec::with_capacity(count);
+            for _ in 0..count {
+                outputs.push(decode_stealth_output(bytes, pos)?);
+            }
+            TransactionKind::DirectStealthTransfer {
+                input_one_time_address: word1_addr,
+                input_amount: u64_a,
+                spend_pub: *word2_addr.as_bytes(),
+                stealth_tweak: *hash_d.as_bytes(),
+                outputs,
+                fee: u64_b,
+                expires_epoch: EpochId(u64_c),
+            }
+        }
+        _ => return None,
+    };
+    Some((id, kind))
+}
+
+pub(super) fn encode_fast_tx(tx: &Transaction, out: &mut Vec<u8>) {
+    encode_fast_tx_head(&tx.id, &tx.kind, out);
+    push_bytes(out, &tx.signature_bytes);
+}
+
+pub(super) fn decode_fast_tx(bytes: &[u8], pos: &mut usize) -> Option<Transaction> {
+    let (id, kind) = decode_fast_tx_head(bytes, pos)?;
+    let signature_bytes = take_bytes(bytes, pos)?;
+    Some(Transaction {
+        id,
+        kind,
         signature_bytes,
     })
 }

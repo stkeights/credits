@@ -152,6 +152,7 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         supply_line,
         elastic_fee_rooms,
         cohort_committee_rotation,
+        launch_equal_seat_epochs,
         state_hygiene,
     } = rules;
     let StateHygieneRules {
@@ -257,6 +258,10 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         (
             "cohort_committee_rotation",
             cohort_committee_rotation.to_string(),
+        ),
+        (
+            "launch_equal_seat_epochs",
+            launch_equal_seat_epochs.to_string(),
         ),
         (
             "state_hygiene.order_storage_bond_bits",

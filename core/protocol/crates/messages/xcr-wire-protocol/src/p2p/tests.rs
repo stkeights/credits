@@ -821,3 +821,230 @@ fn gossip_share_rejects_non_canonical_w_tag_2_state_12() {
     non_canonical.extend_from_slice(&canonical[102..]); // skip 8-byte zk_nonce, keep roots + pubkeys
     assert_eq!(P2pMessage::decode(&non_canonical), None);
 }
+
+#[test]
+fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_fuzz() {
+    use crate::wire_test_kit::{
+        XorShift, assert_never_panics, hostile_variants, length_bombs, mutations,
+    };
+    use xcr_consensus::{
+        BatchVote, InclusionProof, QuorumCertificate, plain_wire_value_commitment,
+        plaintext_fast_transfer_commitment, tx_signing_digest,
+    };
+    use xcr_primitives::{
+        ChainDomain, MAX_BATCH_FAST_OUTPUTS, MAX_DIRECT_STEALTH_OUTPUTS, StealthTransferOutput,
+    };
+
+    let chain = ChainDomain::new("xcr-v1-wire-test", Hash32::from_bytes([0x77; 32]));
+    let other_chain = ChainDomain::new("xcr-v1-wire-other", Hash32::from_bytes([0x77; 32]));
+    let sender = Address::from_bytes([0x11; 32]);
+    let mk_out = |i: u8| StealthTransferOutput {
+        to_stealth: Address::from_bytes([0x20 + i; 32]),
+        stealth_view_tag: 0x80 + i,
+        amount: Amount::from_bits(1_000 * u64::from(i)),
+    };
+
+    let (plain_val, plain_commit) =
+        plaintext_fast_transfer_commitment(&sender, 9, Amount::from_bits(1_000));
+    let kinds = vec![
+        TransactionKind::FastTransfer {
+            from: sender,
+            to_stealth: mk_out(1).to_stealth,
+            stealth_view_tag: mk_out(1).stealth_view_tag,
+            amount: mk_out(1).amount,
+            fee: Amount::from_bits(10),
+            nonce: 9,
+            commitment: plain_commit,
+            innocence_nullifier: None,
+        },
+        TransactionKind::BatchFastTransfer {
+            from: sender,
+            outputs: Vec::new(),
+            fee: Amount::from_bits(20),
+            nonce: 9,
+            expires_epoch: EpochId(120),
+        },
+        TransactionKind::BatchFastTransfer {
+            from: sender,
+            outputs: vec![mk_out(1)],
+            fee: Amount::from_bits(10),
+            nonce: 9,
+            expires_epoch: EpochId(120),
+        },
+        TransactionKind::BatchFastTransfer {
+            from: sender,
+            outputs: (1..=MAX_BATCH_FAST_OUTPUTS as u8).map(mk_out).collect(),
+            fee: Amount::from_bits(45),
+            nonce: 9,
+            expires_epoch: EpochId(1_440),
+        },
+        TransactionKind::DirectStealthTransfer {
+            input_one_time_address: Address::from_bytes([0x31; 32]),
+            input_amount: Amount::from_bits(1_010),
+            spend_pub: [0x41; 32],
+            stealth_tweak: [0x51; 32],
+            outputs: vec![mk_out(1)],
+            fee: Amount::from_bits(10),
+            expires_epoch: EpochId(200),
+        },
+        TransactionKind::DirectStealthTransfer {
+            input_one_time_address: Address::from_bytes([0x32; 32]),
+            input_amount: Amount::from_bits(3_015),
+            spend_pub: [0x42; 32],
+            stealth_tweak: [0x52; 32],
+            outputs: (1..=MAX_DIRECT_STEALTH_OUTPUTS as u8).map(mk_out).collect(),
+            fee: Amount::from_bits(15),
+            expires_epoch: EpochId(200),
+        },
+    ];
+
+    // Domain-separated signing digests are all pairwise distinct and network-bound:
+    let digests: Vec<Hash32> = kinds
+        .iter()
+        .map(|k| tx_signing_digest(&chain, k))
+        .collect();
+    for i in 0..digests.len() {
+        assert_ne!(digests[i], tx_signing_digest(&other_chain, &kinds[i]));
+        for j in (i + 1)..digests.len() {
+            assert_ne!(digests[i], digests[j]);
+        }
+    }
+    assert_ne!(plain_val, plain_wire_value_commitment(&digests[0]));
+
+    let cert = QuorumCertificate {
+        epoch: EpochId(115),
+        votes: vec![BatchVote {
+            validator: Address::from_bytes([0x99; 32]),
+            proof: InclusionProof {
+                leaf_count: 1,
+                index: 0,
+                siblings: Vec::new(),
+            },
+            signature: vec![0x5a; 65],
+        }],
+    };
+
+    let mut rng = XorShift::new(0x5631_5032_5001);
+    for (idx, kind) in kinds.into_iter().enumerate() {
+        let id = digests[idx];
+        let tx = Transaction {
+            id,
+            kind,
+            signature_bytes: vec![0xcd; if idx % 2 == 0 { 65 } else { 3_375 }],
+        };
+        let mut raw_tx = Vec::new();
+        wire::encode_fast_tx(&tx, &mut raw_tx);
+        assert_eq!(raw_tx.len(), wire::fast_tx_encoded_len(&tx));
+        let mut pos = 0;
+        assert_eq!(wire::decode_fast_tx(&raw_tx, &mut pos), Some(tx.clone()));
+        assert_eq!(pos, raw_tx.len());
+
+        let vote_req = P2pMessage::QuorumVoteRequest {
+            request_id: 42 + idx as u64,
+            tx: tx.clone(),
+            value_commitment: plain_wire_value_commitment(&id),
+            bulletproof_672: Vec::new(),
+        };
+        let commit_msg = P2pMessage::FinalityCommit {
+            tx: tx.clone(),
+            fee_worker: Amount::from_bits(7),
+            fee_burned: Amount::from_bits(2),
+            certificate: cert.clone(),
+        };
+        for msg in [vote_req, commit_msg] {
+            let encoded = msg.encode();
+            assert_eq!(encoded.len(), msg.encoded_size_hint());
+            assert_eq!(P2pMessage::decode(&encoded), Some(msg.clone()));
+            for m in mutations(&encoded) {
+                if let Some(accepted) = P2pMessage::decode(&m) {
+                    assert_eq!(accepted.encode(), m, "non-canonical P2P fast-tx decode");
+                }
+            }
+            let hostile = hostile_variants(&mut rng, &encoded, 200).chain(length_bombs(&encoded));
+            assert_never_panics("P2P V1 fast-tx message", hostile, P2pMessage::decode);
+        }
+    }
+
+    // Explicit non-canonical malleability checks on raw fast_tx wire layout:
+    // Offsets inside fast_tx:
+    // 0..32 id, 32..64 word1, 64..96 word2, 96 byte_a, 97..105 u64_a,
+    // 105..113 u64_b, 113..121 u64_c, 121..153 hash_d, 153 disc_tag, 154 count (for tag 2).
+    let cancel_tx = Transaction {
+        id: Hash32::from_bytes([1; 32]),
+        kind: TransactionKind::BatchFastTransfer {
+            from: sender,
+            outputs: Vec::new(),
+            fee: Amount::from_bits(20),
+            nonce: 1,
+            expires_epoch: EpochId(55),
+        },
+        signature_bytes: vec![7; 65],
+    };
+    let mut cancel_raw = Vec::new();
+    wire::encode_fast_tx(&cancel_tx, &mut cancel_raw);
+    assert_eq!(cancel_raw[153], 2);
+    assert_eq!(cancel_raw[154], 0);
+
+    // 1. Non-zero padding in hash_d[8..32] on disc_tag == 2 must be rejected:
+    for pad_idx in (121 + 8)..153 {
+        let mut dirty = cancel_raw.clone();
+        dirty[pad_idx] = 1;
+        assert_eq!(wire::decode_fast_tx(&dirty, &mut 0), None);
+    }
+    // 2. count == 0 with non-zero word2_addr, byte_a, or u64_a must be rejected:
+    for dirty_idx in [64usize, 95, 96, 97, 104] {
+        let mut dirty = cancel_raw.clone();
+        dirty[dirty_idx] = 1;
+        assert_eq!(wire::decode_fast_tx(&dirty, &mut 0), None);
+    }
+    // 3. count > MAX_BATCH_FAST_OUTPUTS (9) on disc_tag == 2 must be rejected:
+    let mut batch9 = Vec::new();
+    batch9.extend_from_slice(&cancel_raw[..154]);
+    batch9.push((MAX_BATCH_FAST_OUTPUTS + 1) as u8);
+    for _ in 1..=(MAX_BATCH_FAST_OUTPUTS + 1) {
+        batch9.extend_from_slice(&[0xaa; 41]);
+    }
+    batch9.extend_from_slice(&cancel_raw[155..]);
+    assert_eq!(wire::decode_fast_tx(&batch9, &mut 0), None);
+
+    // 4. DirectStealthTransfer (disc_tag == 3) rejects byte_a == 0 and byte_a > 2:
+    let direct_tx = Transaction {
+        id: Hash32::from_bytes([2; 32]),
+        kind: TransactionKind::DirectStealthTransfer {
+            input_one_time_address: sender,
+            input_amount: Amount::from_bits(510),
+            spend_pub: [3; 32],
+            stealth_tweak: [4; 32],
+            outputs: vec![mk_out(1)],
+            fee: Amount::from_bits(10),
+            expires_epoch: EpochId(99),
+        },
+        signature_bytes: vec![8; 65],
+    };
+    let mut direct_raw = Vec::new();
+    wire::encode_fast_tx(&direct_tx, &mut direct_raw);
+    assert_eq!(direct_raw[153], 3);
+    assert_eq!(direct_raw[96], 1);
+
+    let mut direct0 = Vec::new();
+    direct0.extend_from_slice(&direct_raw[..154]);
+    direct0[96] = 0;
+    direct0.extend_from_slice(&direct_raw[154 + 41..]);
+    assert_eq!(wire::decode_fast_tx(&direct0, &mut 0), None);
+
+    let mut direct3 = Vec::new();
+    direct3.extend_from_slice(&direct_raw[..154]);
+    direct3[96] = (MAX_DIRECT_STEALTH_OUTPUTS + 1) as u8;
+    for _ in 0..=(MAX_DIRECT_STEALTH_OUTPUTS) {
+        direct3.extend_from_slice(&[0xbb; 41]);
+    }
+    direct3.extend_from_slice(&direct_raw[154 + 41..]);
+    assert_eq!(wire::decode_fast_tx(&direct3, &mut 0), None);
+
+    // 5. Unknown disc_tag >= 4 rejected:
+    for bad_tag in [4u8, 5, 127, 255] {
+        let mut unknown = direct_raw.clone();
+        unknown[153] = bad_tag;
+        assert_eq!(wire::decode_fast_tx(&unknown, &mut 0), None);
+    }
+}

@@ -47,8 +47,9 @@
 //! [`crate::execute`].
 
 use xcr_contracts::inheritance::{
-    LEGACY_STATUS_QUERY_EPOCH_SLACK, heartbeat_ping_digest, legacy_cancel_claim_digest,
-    legacy_set_policy_digest, legacy_status_query_digest,
+    HEARTBEAT_FUTURE_SLACK_EPOCHS, HEARTBEAT_PAST_WINDOW_EPOCHS, LEGACY_STATUS_QUERY_EPOCH_SLACK,
+    heartbeat_ping_digest, legacy_cancel_claim_digest, legacy_set_policy_digest,
+    legacy_status_query_digest,
 };
 use xcr_contracts::vault::verify_owner_sig_in;
 use xcr_crypto::domain_hash;
@@ -299,8 +300,10 @@ pub fn heartbeat(
             "invalid HeartbeatPing signature".to_owned(),
         ));
     }
-    // Bound replay window around current epoch (`-60..=+4` epochs).
-    if p.epoch.0 > epoch.0.saturating_add(4) || epoch.0.saturating_sub(p.epoch.0) > 60 {
+    // Bound replay window around target epoch (`-HEARTBEAT_FUTURE_SLACK_EPOCHS..=+HEARTBEAT_PAST_WINDOW_EPOCHS`).
+    if p.epoch.0 > epoch.0.saturating_add(HEARTBEAT_FUTURE_SLACK_EPOCHS)
+        || epoch.0.saturating_sub(p.epoch.0) > HEARTBEAT_PAST_WINDOW_EPOCHS
+    {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -325,6 +328,15 @@ pub fn heartbeat(
             p.tx_id,
             Amount::ZERO,
             "Legacy Split has already finalized".to_owned(),
+        ));
+    }
+    if p.epoch.0 < st.last_active_epoch {
+        return Outcome::Answer(receipt(
+            state,
+            false,
+            p.tx_id,
+            Amount::ZERO,
+            "HeartbeatPing predates latest recorded account activity".to_owned(),
         ));
     }
     st.last_active_epoch = epoch.0.max(st.last_active_epoch);

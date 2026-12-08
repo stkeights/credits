@@ -321,3 +321,187 @@ mod htlc_by_id_wire_tests {
         assert_eq!(NodeRpcRequest::decode(&wrapped.encode()), Some(wrapped));
     }
 }
+
+mod v1_fast_pay_wire_tests {
+    use super::*;
+    use crate::wire_test_kit::{
+        XorShift, assert_never_panics, hostile_variants, length_bombs, mutations,
+    };
+    use xcr_consensus::{
+        plain_wire_value_commitment, plaintext_fast_transfer_commitment, tx_signing_digest,
+    };
+    use xcr_primitives::{
+        ChainDomain, MAX_BATCH_FAST_OUTPUTS, MAX_DIRECT_STEALTH_OUTPUTS, StealthTransferOutput,
+    };
+
+    #[test]
+    fn v1_fast_pay_rpc_round_trip_size_hint_malleability_and_hostile_fuzz() {
+        let chain = ChainDomain::new("xcr-rpc-v1-test", Hash32::from_bytes([0x88; 32]));
+        let sender = Address::from_bytes([0x12; 32]);
+        let mk_out = |i: u8| StealthTransferOutput {
+            to_stealth: Address::from_bytes([0x40 + i; 32]),
+            stealth_view_tag: i,
+            amount: Amount::from_bits(2_500 * u64::from(i)),
+        };
+
+        let (plain_val, plain_commit) =
+            plaintext_fast_transfer_commitment(&sender, 5, Amount::from_bits(2_500));
+        let cases: Vec<(TransactionKind, Option<[u8; 32]>, usize)> = vec![
+            (
+                TransactionKind::FastTransfer {
+                    from: sender,
+                    to_stealth: mk_out(1).to_stealth,
+                    stealth_view_tag: 1,
+                    amount: Amount::from_bits(2_500),
+                    fee: Amount::from_bits(10),
+                    nonce: 5,
+                    commitment: plain_commit,
+                    innocence_nullifier: None,
+                },
+                Some(plain_val),
+                65,
+            ),
+            (
+                TransactionKind::BatchFastTransfer {
+                    from: sender,
+                    outputs: Vec::new(),
+                    fee: Amount::from_bits(20),
+                    nonce: 5,
+                    expires_epoch: EpochId(75),
+                },
+                None,
+                3_375,
+            ),
+            (
+                TransactionKind::BatchFastTransfer {
+                    from: sender,
+                    outputs: vec![mk_out(1)],
+                    fee: Amount::from_bits(10),
+                    nonce: 5,
+                    expires_epoch: EpochId(75),
+                },
+                None,
+                3_375,
+            ),
+            (
+                TransactionKind::BatchFastTransfer {
+                    from: sender,
+                    outputs: (1..=MAX_BATCH_FAST_OUTPUTS as u8).map(mk_out).collect(),
+                    fee: Amount::from_bits(45),
+                    nonce: 5,
+                    expires_epoch: EpochId(1_440),
+                },
+                None,
+                5_359,
+            ),
+            (
+                TransactionKind::DirectStealthTransfer {
+                    input_one_time_address: Address::from_bytes([0x71; 32]),
+                    input_amount: Amount::from_bits(2_510),
+                    spend_pub: [0x72; 32],
+                    stealth_tweak: [0x73; 32],
+                    outputs: vec![mk_out(1)],
+                    fee: Amount::from_bits(10),
+                    expires_epoch: EpochId(300),
+                },
+                None,
+                5_359,
+            ),
+            (
+                TransactionKind::DirectStealthTransfer {
+                    input_one_time_address: Address::from_bytes([0x81; 32]),
+                    input_amount: Amount::from_bits(7_515),
+                    spend_pub: [0x82; 32],
+                    stealth_tweak: [0x83; 32],
+                    outputs: (1..=MAX_DIRECT_STEALTH_OUTPUTS as u8).map(mk_out).collect(),
+                    fee: Amount::from_bits(15),
+                    expires_epoch: EpochId(300),
+                },
+                None,
+                5_359,
+            ),
+        ];
+
+        let mut rng = XorShift::new(0x5631_5250_4301);
+        for (kind, custom_val, sig_len) in cases {
+            let id = tx_signing_digest(&chain, &kind);
+            let value_commitment = custom_val.unwrap_or_else(|| plain_wire_value_commitment(&id));
+            let req = NodeRpcRequest::SubmitBulletproofFastPay {
+                tx: Transaction {
+                    id,
+                    kind,
+                    signature_bytes: vec![0x6b; sig_len],
+                },
+                value_commitment,
+                bulletproof_672: Vec::new(),
+            };
+            let bytes = req.encode();
+            assert_eq!(bytes[0], 4);
+            assert_eq!(bytes.len(), req.encoded_size_hint());
+            assert_eq!(bytes.len(), request_special::request_size_hint(&req));
+            assert_eq!(NodeRpcRequest::decode(&bytes), Some(req.clone()));
+
+            // Also round-trips inside WithCookie and WithAdminToken with exact size hints:
+            let cookie_wrapped = NodeRpcRequest::WithCookie {
+                cookie: [9; 8],
+                inner: Box::new(req.clone()),
+            };
+            let cw_bytes = cookie_wrapped.encode();
+            assert_eq!(cw_bytes.len(), cookie_wrapped.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&cw_bytes), Some(cookie_wrapped));
+
+            let admin_wrapped = NodeRpcRequest::WithAdminToken {
+                token: [5; 32],
+                inner: Box::new(req.clone()),
+            };
+            let aw_bytes = admin_wrapped.encode();
+            assert_eq!(aw_bytes.len(), admin_wrapped.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&aw_bytes), Some(admin_wrapped));
+
+            for m in mutations(&bytes) {
+                if let Some(accepted) = NodeRpcRequest::decode(&m) {
+                    assert_eq!(accepted.encode(), m, "non-canonical RPC fast-pay decode");
+                }
+            }
+            let hostile = hostile_variants(&mut rng, &bytes, 200).chain(length_bombs(&bytes));
+            assert_never_panics(
+                "RPC V1 SubmitBulletproofFastPay",
+                hostile,
+                NodeRpcRequest::decode,
+            );
+        }
+
+        // Explicit non-canonical malleability checks on RPC FAST_PAY_TAG (offset +1 vs raw fast_tx):
+        let cancel_req = NodeRpcRequest::SubmitBulletproofFastPay {
+            tx: Transaction {
+                id: Hash32::from_bytes([1; 32]),
+                kind: TransactionKind::BatchFastTransfer {
+                    from: sender,
+                    outputs: Vec::new(),
+                    fee: Amount::from_bits(20),
+                    nonce: 1,
+                    expires_epoch: EpochId(99),
+                },
+                signature_bytes: vec![3; 65],
+            },
+            value_commitment: [4; 32],
+            bulletproof_672: Vec::new(),
+        };
+        let cancel_bytes = cancel_req.encode();
+        assert_eq!(cancel_bytes[1 + 153], 2);
+        assert_eq!(cancel_bytes[1 + 154], 0);
+
+        // Non-zero padding in hash_d[8..32] rejected:
+        for pad_idx in (1 + 121 + 8)..(1 + 153) {
+            let mut dirty = cancel_bytes.clone();
+            dirty[pad_idx] = 0xff;
+            assert_eq!(NodeRpcRequest::decode(&dirty), None);
+        }
+        // Dirty word2_addr / byte_a / u64_a when count == 0 rejected:
+        for dirty_idx in [1 + 64, 1 + 95, 1 + 96, 1 + 97, 1 + 104] {
+            let mut dirty = cancel_bytes.clone();
+            dirty[dirty_idx] = 1;
+            assert_eq!(NodeRpcRequest::decode(&dirty), None);
+        }
+    }
+}

@@ -92,6 +92,8 @@ impl fmt::Display for Hash32 {
 pub struct Address(pub [u8; 32]);
 
 impl Address {
+    pub const ZERO: Self = Self([0u8; 32]);
+
     #[inline]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)

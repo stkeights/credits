@@ -37,7 +37,7 @@
 //! quantum-encrypted personal notes.
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
 use xcr_crypto::{
-    Keypair, StealthKeypair, StealthMetaAddress, StealthOutput, chain_domain_hash,
+    Keypair, PublicKey, StealthKeypair, StealthMetaAddress, StealthOutput, chain_domain_hash,
     derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_primitives::{
@@ -54,6 +54,19 @@ pub const DEFAULT_LEGACY_INACTIVITY_EPOCHS: u64 = 525_600;
 
 /// Default live-owner cancel grace window once an inactivity claim begins: `30 days` (`43,200` epochs).
 pub const DEFAULT_LEGACY_GRACE_EPOCHS: u64 = 43_200;
+
+/// Future clock tolerance (`4` 1-minute epochs) allowed on a `HeartbeatPing` (`ProofOfLife`),
+/// preventing a leaked pre-signed companion batch file from submitting future months early.
+pub const HEARTBEAT_FUTURE_SLACK_EPOCHS: u64 = 4;
+
+/// Past acceptance window (`7 days` = `10,080` 1-minute epochs past `target_epoch`) on a
+/// `HeartbeatPing` (`ProofOfLife`), allowing a watch-only companion device submitting pre-signed
+/// air-gapped monthly or quarterly heartbeats to survive multi-day power or connectivity outages.
+pub const HEARTBEAT_PAST_WINDOW_EPOCHS: u64 = 10_080;
+
+/// Maximum number of epoch-gated pre-signed heartbeats generated in one cold-storage ceremony
+/// (`120` = 10 years of monthly check-ins).
+pub const MAX_PRESIGNED_HEARTBEAT_BATCH: usize = 120;
 
 // =============================================================================================
 // Fixed-Length Padded Quantum-Safe Personal Note Encryption (`[u8; 540]`)
@@ -313,6 +326,69 @@ pub fn sign_legacy_owner(kp: &mut Keypair, digest: &Hash32) -> Vec<u8> {
         .unwrap_or_else(|| kp.sign(digest.as_bytes()))
         .to_bytes()
 }
+
+/// One epoch-gated `ProofOfLife` check-in pre-signed on an air-gapped cold device for later
+/// watch-only submission (`IFR-14`). Carries zero spending capability and is accepted only inside
+/// `[target_epoch - HEARTBEAT_FUTURE_SLACK_EPOCHS ..= target_epoch + HEARTBEAT_PAST_WINDOW_EPOCHS]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreSignedHeartbeat {
+    pub owner: Address,
+    pub owner_pubkey: PublicKey,
+    pub target_epoch: EpochId,
+    pub salt: [u8; 16],
+    pub tx_id: Hash32,
+    pub sig: Vec<u8>,
+}
+
+/// Generates a deterministic schedule of `count` (`1..=MAX_PRESIGNED_HEARTBEAT_BATCH`) epoch-gated
+/// [`PreSignedHeartbeat`] envelopes spaced `interval_epochs` (`>= 60`) apart starting at
+/// `first_target_epoch`, without exposing spend authority to the companion relay device (`IFR-14`).
+pub fn build_presigned_heartbeat_batch(
+    chain: &ChainDomain,
+    kp: &mut Keypair,
+    first_target_epoch: EpochId,
+    interval_epochs: u64,
+    count: usize,
+    salt_seed: &[u8; 32],
+) -> Result<Vec<PreSignedHeartbeat>, &'static str> {
+    if count == 0 || count > MAX_PRESIGNED_HEARTBEAT_BATCH {
+        return Err("presigned heartbeat batch count must be between 1 and 120");
+    }
+    if interval_epochs < 60 {
+        return Err("presigned heartbeat interval must be at least 60 epochs");
+    }
+    let owner = kp.address();
+    let owner_pubkey = kp.public_key();
+    let mut batch = Vec::with_capacity(count);
+    for idx in 0..count {
+        let step = (idx as u64)
+            .checked_mul(interval_epochs)
+            .ok_or("presigned heartbeat target epoch overflow")?;
+        let target_epoch = EpochId(
+            first_target_epoch
+                .0
+                .checked_add(step)
+                .ok_or("presigned heartbeat target epoch overflow")?,
+        );
+        let salt_hash = domain_hash(
+            "XCR.LEGACY.PRESIGNED_HB_SALT.V1",
+            &[salt_seed, &(idx as u64).to_le_bytes()],
+        );
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_hash.as_bytes()[..16]);
+        let tx_id = heartbeat_ping_digest(chain, &owner, target_epoch, &salt);
+        let sig = sign_legacy_owner(kp, &tx_id);
+        batch.push(PreSignedHeartbeat {
+            owner,
+            owner_pubkey,
+            target_epoch,
+            salt,
+            tx_id,
+            sig,
+        });
+    }
+    Ok(batch)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +447,61 @@ mod tests {
             open_legacy_note_512(&stealth_tweak, &a.destination, &a.sealed_note),
             None
         );
+    }
+
+    #[test]
+    fn build_presigned_heartbeat_batch_validates_bounds_and_produces_verifiable_schedule() {
+        let chain = crate::TEST_CHAIN;
+        let mut kp = crate::keys::account_keypair(&[0x44; 32]);
+        let seed = [0x88; 32];
+
+        assert!(build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(1_000), 43_200, 0, &seed).is_err());
+        assert!(
+            build_presigned_heartbeat_batch(
+                &chain,
+                &mut kp,
+                EpochId(1_000),
+                43_200,
+                MAX_PRESIGNED_HEARTBEAT_BATCH + 1,
+                &seed,
+            )
+            .is_err()
+        );
+        assert!(build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(1_000), 59, 12, &seed).is_err());
+        assert!(
+            build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(u64::MAX - 10), 60, 2, &seed)
+                .is_err()
+        );
+
+        let batch =
+            build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(10_000), 43_200, 12, &seed)
+                .expect("12-month air-gapped batch");
+        assert_eq!(batch.len(), 12);
+
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut seen_salts = std::collections::BTreeSet::new();
+        for (idx, item) in batch.iter().enumerate() {
+            assert_eq!(item.owner, kp.address());
+            assert_eq!(item.owner_pubkey, kp.public_key());
+            assert_eq!(item.target_epoch, EpochId(10_000 + (idx as u64) * 43_200));
+
+            let expected_salt_hash = domain_hash(
+                "XCR.LEGACY.PRESIGNED_HB_SALT.V1",
+                &[&seed, &(idx as u64).to_le_bytes()],
+            );
+            assert_eq!(&item.salt[..], &expected_salt_hash.as_bytes()[..16]);
+            assert_eq!(
+                item.tx_id,
+                heartbeat_ping_digest(&chain, &item.owner, item.target_epoch, &item.salt)
+            );
+            assert!(crate::vault::verify_owner_sig(
+                &item.owner,
+                &item.owner_pubkey,
+                &item.tx_id,
+                &item.sig
+            ));
+            assert!(seen_ids.insert(item.tx_id));
+            assert!(seen_salts.insert(item.salt));
+        }
     }
 }

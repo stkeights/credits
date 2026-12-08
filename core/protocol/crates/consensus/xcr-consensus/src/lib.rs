@@ -89,10 +89,10 @@ pub use governance::{
 };
 pub use rules::{
     Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, HEIR_CLAIM_WINDOW_EPOCHS,
-    HandleExpiryRules, KeyRotationRules, LEGACY_SUPPLY_FLOOR_BPS, LegacyWindowRules,
-    PRACTICE_RULES_V2_EPOCH, ProtocolRules, RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED,
-    SIGNAL_VERSION_SHIFT, SignalTallyRow, SignalledDeploymentStatus, StateHygieneRules,
-    signalled_protocol_version,
+    HandleExpiryRules, KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS, LEGACY_SUPPLY_FLOOR_BPS,
+    LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, PRACTICE_RULES_V2_EPOCH, ProtocolRules,
+    RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_SHIFT, SignalTallyRow,
+    SignalledDeploymentStatus, StateHygieneRules, signalled_protocol_version,
 };
 pub use sequential_seed_delay::{
     DEFAULT_SEED_VDF_ITERATIONS, SEED_VDF_CHECKPOINT_STRIDE, VdfSeedProof,

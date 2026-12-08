@@ -312,16 +312,19 @@ mod tests {
         let floor_q8 = rules
             .min_cpu_zero_bits
             .saturating_mul(DIFFICULTY_Q8_ONE_BIT);
-        assert_eq!(floor_q8, 10 * DIFFICULTY_Q8_ONE_BIT);
+        assert_eq!(
+            floor_q8,
+            xcr_consensus::MAINNET_GENESIS_CPU_ZERO_BITS * DIFFICULTY_Q8_ONE_BIT
+        );
 
         let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x21; 32]);
         let pk = kp.public_key();
-        // Construct >= 192 CPU shares at >= 18.25 leading zero bits (>= 256x above 10.0-bit floor):
-        // bytes 0..2 are zero (16 bits) and byte 2 = 0x18 (`0b0001_1000`, 3 more zero bits = 19 bits).
+        // Construct >= 192 CPU shares at >= 21.25 leading zero bits (>= 256x above 13.0-bit floor):
+        // bytes 0..2 are zero (16 bits) and byte 2 = 0x03 (`0b0000_0011`, 6 more zero bits = 22 bits).
         let mut burst_digest = [0xffu8; 32];
         burst_digest[0] = 0;
         burst_digest[1] = 0;
-        burst_digest[2] = 0x18;
+        burst_digest[2] = 0x03;
         let burst_shares: Vec<(ComputeShare, PublicKey, PublicKey)> = (0
             ..DEFAULT_TARGET_EPOCH_SHARES)
             .map(|i| {

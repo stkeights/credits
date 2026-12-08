@@ -496,3 +496,170 @@ fn rescue_to_own_vault_enforces_fee_ceiling_and_nonce_overflow_guards() {
     );
     assert_eq!(max_nonce_account, snapshot);
 }
+
+#[test]
+fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
+    let out = |tag: u8, bits: u64| StealthTransferOutput {
+        to_stealth: Address::from_bytes([tag; 32]),
+        stealth_view_tag: tag,
+        amount: Amount::from_bits(bits),
+    };
+    let mk_batch = |outputs: Vec<StealthTransferOutput>, fee_bits: u64, exp: u64| Transaction {
+        id: Hash32::from_bytes([0x11; 32]),
+        kind: TransactionKind::BatchFastTransfer {
+            from: Address::from_bytes([0x22; 32]),
+            outputs,
+            fee: Amount::from_bits(fee_bits),
+            nonce: 7,
+            expires_epoch: EpochId(exp),
+        },
+        signature_bytes: vec![0xaa; 65],
+    };
+    let mk_direct = |outputs: Vec<StealthTransferOutput>, fee_bits: u64, exp: u64| Transaction {
+        id: Hash32::from_bytes([0x33; 32]),
+        kind: TransactionKind::DirectStealthTransfer {
+            input_one_time_address: Address::from_bytes([0x44; 32]),
+            input_amount: Amount::from_bits(1_000),
+            spend_pub: [0x55; 32],
+            stealth_tweak: [0x66; 32],
+            outputs,
+            fee: Amount::from_bits(fee_bits),
+            expires_epoch: EpochId(exp),
+        },
+        signature_bytes: vec![0xbb; 65],
+    };
+
+    // 1. BatchFastTransfer with 0 outputs = priority self-cancel (CancelPendingNonce):
+    let cancel_tx = mk_batch(Vec::new(), 20, 100 + DEFAULT_TX_EXPIRY_EPOCHS);
+    assert!(cancel_tx.is_single_owner_fast_path());
+    assert!(cancel_tx.is_nonce_cancel());
+    assert_eq!(cancel_tx.fee(), Amount::from_bits(20));
+    assert_eq!(cancel_tx.expires_epoch(), Some(EpochId(110)));
+    assert_eq!(cancel_tx.checked_output_sum(), Some(Amount::ZERO));
+    assert_eq!(cancel_tx.required_min_fee_bits(10), 20);
+    assert_eq!(cancel_tx.required_min_fee_bits(100), 200);
+    assert_eq!(cancel_tx.required_min_fee_bits(u64::MAX), u64::MAX);
+
+    // 2. BatchFastTransfer with 1 output:
+    let one_out = mk_batch(vec![out(1, 500)], 10, 110);
+    assert!(one_out.is_single_owner_fast_path());
+    assert!(!one_out.is_nonce_cancel());
+    assert_eq!(one_out.checked_output_sum(), Some(Amount::from_bits(500)));
+    assert_eq!(one_out.required_min_fee_bits(10), 10);
+    assert_eq!(one_out.required_min_fee_bits(100), 100);
+
+    // 3. BatchFastTransfer with 8 outputs (MAX_BATCH_FAST_OUTPUTS):
+    let eight_outs: Vec<_> = (1..=MAX_BATCH_FAST_OUTPUTS as u8)
+        .map(|i| out(i, u64::from(i) * 100))
+        .collect();
+    let max_batch = mk_batch(eight_outs.clone(), 45, 110);
+    assert!(max_batch.is_single_owner_fast_path());
+    assert!(!max_batch.is_nonce_cancel());
+    assert_eq!(
+        max_batch.checked_output_sum(),
+        Some(Amount::from_bits(3_600))
+    );
+    // 1x base + 7 * 0.5x base:
+    assert_eq!(max_batch.required_min_fee_bits(10), 10 + 7 * 5);
+    assert_eq!(max_batch.required_min_fee_bits(100), 100 + 7 * 50);
+    assert_eq!(max_batch.required_min_fee_bits(11), 11 + 7 * 5);
+
+    // > 8 outputs, zero-amount output, and overflow are rejected by checked_output_sum:
+    let mut nine_outs = eight_outs;
+    nine_outs.push(out(9, 100));
+    assert_eq!(mk_batch(nine_outs, 50, 110).checked_output_sum(), None);
+    assert_eq!(
+        mk_batch(vec![out(1, 100), out(2, 0)], 15, 110).checked_output_sum(),
+        None
+    );
+    assert_eq!(
+        mk_batch(vec![out(1, u64::MAX), out(2, 1)], 15, 110).checked_output_sum(),
+        None
+    );
+
+    // 4. DirectStealthTransfer: 1 and 2 outputs valid; 0, > 2, zero-amount, and overflow rejected:
+    let direct_1 = mk_direct(vec![out(1, 990)], 10, 200);
+    assert!(direct_1.is_single_owner_fast_path());
+    assert!(!direct_1.is_nonce_cancel());
+    assert_eq!(direct_1.fee(), Amount::from_bits(10));
+    assert_eq!(direct_1.expires_epoch(), Some(EpochId(200)));
+    assert_eq!(direct_1.checked_output_sum(), Some(Amount::from_bits(990)));
+    assert_eq!(direct_1.required_min_fee_bits(10), 10);
+    assert_eq!(direct_1.required_min_fee_bits(100), 100);
+
+    let direct_2 = mk_direct(vec![out(1, 700), out(2, 285)], 15, 200);
+    assert_eq!(direct_2.checked_output_sum(), Some(Amount::from_bits(985)));
+    assert_eq!(direct_2.required_min_fee_bits(10), 15);
+    assert_eq!(direct_2.required_min_fee_bits(100), 150);
+
+    assert_eq!(mk_direct(Vec::new(), 10, 200).checked_output_sum(), None);
+    assert_eq!(
+        mk_direct(vec![out(1, 1), out(2, 2), out(3, 3)], 20, 200).checked_output_sum(),
+        None
+    );
+    assert_eq!(
+        mk_direct(vec![out(1, 500), out(2, 0)], 15, 200).checked_output_sum(),
+        None
+    );
+    assert_eq!(
+        mk_direct(vec![out(1, u64::MAX), out(2, 1)], 15, 200).checked_output_sum(),
+        None
+    );
+
+    // 5. Expiry checks (`check_expiry_at`) across boundaries and 24-hour maximum horizon:
+    let exp_tx = mk_batch(vec![out(1, 100)], 10, 1_540);
+    assert_eq!(exp_tx.check_expiry_at(EpochId(100)), Ok(())); // exact +1,440 horizon
+    assert_eq!(exp_tx.check_expiry_at(EpochId(1_540)), Ok(())); // exact expiry epoch
+    assert_eq!(
+        exp_tx.check_expiry_at(EpochId(1_541)),
+        Err("transaction expired")
+    );
+    assert_eq!(
+        exp_tx.check_expiry_at(EpochId(99)),
+        Err("transaction expiry horizon exceeds 24-hour maximum")
+    );
+
+    let near_max = mk_direct(vec![out(1, 50)], 10, u64::MAX);
+    assert_eq!(near_max.check_expiry_at(EpochId(u64::MAX - 5)), Ok(()));
+
+    // Legacy FastTransfer and Vault variants have no expiry and preserve 1x fee floor:
+    let legacy_fast = Transaction {
+        id: Hash32::ZERO,
+        kind: TransactionKind::FastTransfer {
+            from: Address::ZERO,
+            to_stealth: Address::from_bytes([1; 32]),
+            stealth_view_tag: 0,
+            amount: Amount::from_bits(42),
+            fee: Amount::from_bits(10),
+            nonce: 0,
+            commitment: Hash32::ZERO,
+            innocence_nullifier: None,
+        },
+        signature_bytes: Vec::new(),
+    };
+    assert_eq!(legacy_fast.expires_epoch(), None);
+    assert_eq!(
+        legacy_fast.checked_output_sum(),
+        Some(Amount::from_bits(42))
+    );
+    assert_eq!(legacy_fast.required_min_fee_bits(10), 10);
+    assert_eq!(legacy_fast.check_expiry_at(EpochId(999_999)), Ok(()));
+
+    let vault_tx = Transaction {
+        id: Hash32::ZERO,
+        kind: TransactionKind::VaultQueueWithdrawal {
+            vault_owner: Address::ZERO,
+            destination: Address::from_bytes([2; 32]),
+            amount: Amount::from_bits(500),
+            fee: Amount::from_bits(10),
+            nonce: 0,
+        },
+        signature_bytes: Vec::new(),
+    };
+    assert!(!vault_tx.is_single_owner_fast_path());
+    assert!(!vault_tx.is_nonce_cancel());
+    assert_eq!(vault_tx.expires_epoch(), None);
+    assert_eq!(vault_tx.checked_output_sum(), None);
+    assert_eq!(vault_tx.required_min_fee_bits(10), 10);
+    assert_eq!(vault_tx.check_expiry_at(EpochId(999_999)), Ok(()));
+}
