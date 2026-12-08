@@ -21,8 +21,9 @@ pub use ops::{
 };
 pub use passphrase::{MIN_PASSPHRASE_CHARS, PIN_REFUSED, parse_pin, parse_unlock_secret};
 pub use policy_and_pairing::{
-    approve_device_pairing_for_active_wallet, complete_device_pairing_into_profile,
-    parse_reward_split_spec, set_reward_split_policy,
+    approve_device_pairing_for_active_wallet, cancel_stuck_nonce,
+    complete_device_pairing_into_profile, parse_reward_split_spec, send_batch_payment_csv,
+    send_direct_stealth_payment, set_reward_split_policy,
 };
 pub use profiles::{
     DEFAULT_PROFILE, active_handle_badge, active_profile_name, active_wallet_path,

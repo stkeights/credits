@@ -34,16 +34,16 @@ xcr-console-node = { path = "crates/xcr-console-node" }
 xcr-console-wallet = { path = "crates/xcr-console-wallet" }
 xcr-console-ui = { path = "crates/xcr-console-ui" }
 
-xcr-types = { package = "xcr-primitives", git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "17dffb70e1ddaaeada52eed596199a9bcbcec827" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "01778ea3b44cf09437d006d4dd10b81eb8610f3c" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "01778ea3b44cf09437d006d4dd10b81eb8610f3c" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "01778ea3b44cf09437d006d4dd10b81eb8610f3c" }
-xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "01778ea3b44cf09437d006d4dd10b81eb8610f3c" }
-xcr-gpu-sys = { git = "https://github.com/xcr-org/xcr-core.git", rev = "01778ea3b44cf09437d006d4dd10b81eb8610f3c" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "01778ea3b44cf09437d006d4dd10b81eb8610f3c" }
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "01778ea3b44cf09437d006d4dd10b81eb8610f3c" }
+xcr-types = { package = "xcr-primitives", git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
+xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
+xcr-gpu-sys = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "84d6eb5fd854874d797baf20b8a9362cf0b549e1" }
 
 # Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds
 # so cryptographic stack frames stay compact and unit tests finish in seconds.

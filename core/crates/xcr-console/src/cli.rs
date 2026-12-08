@@ -34,6 +34,9 @@ Desktop & CLI commands:
   profile new [@name] Create & switch to a new handle-first wallet profile
   pair-receive [@h]   Pair this computer from an existing wallet via ML-KEM-768 6-word code
   pair-approve <uri>  Approve a new computer's xcrpair1:... request after checking 6 words
+  batch-pay <csv>     Pay 1..=8 recipients under 1 hybrid signature (@a.xcr=2.5,@b.xcr=1.0)
+  stealth-pay <to> <amt>  Spend a StealthUtxo directly to stealth in 1 RTT (no public Account)
+  cancel-nonce        Clear/advance a stuck fast-path nonce lock
   readiness           Run Launch-Night pre-flight check (UDP, clock, pay_to, WAL, authority)
 
 Headless server, P2P Canary self-update & maintenance commands:
@@ -200,6 +203,32 @@ pub fn console_main() -> ExitCode {
             };
             let words: Vec<&str> = args.collect();
             cli_pair_approve(req_uri, &words)
+        }
+        Some("batch-pay") => {
+            let Some(csv) = args.next() else {
+                return print_usage();
+            };
+            let memo = args.next().unwrap_or("");
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_batch_pay(csv, memo)
+        }
+        Some("stealth-pay") => {
+            let (Some(to), Some(amt)) = (args.next(), args.next()) else {
+                return print_usage();
+            };
+            let memo = args.next().unwrap_or("");
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_stealth_pay(to, amt, memo)
+        }
+        Some("cancel-nonce") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_cancel_nonce()
         }
         Some("sweep-node-wallet") => {
             if args.next().is_some() {
@@ -513,6 +542,60 @@ fn cli_pair_approve(req_uri: &str, trailing_words: &[&str]) -> ExitCode {
     ) {
         Ok(bundle) => {
             println!("{bundle}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_batch_pay(csv: &str, memo: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::send_batch_payment_csv(&layout, &secret, csv, memo) {
+        Ok(msg) => {
+            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_stealth_pay(to: &str, amt: &str, memo: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::send_direct_stealth_payment(&layout, &secret, to, amt, memo) {
+        Ok(msg) => {
+            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_cancel_nonce() -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::cancel_stuck_nonce(&layout, &secret) {
+        Ok(msg) => {
+            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {

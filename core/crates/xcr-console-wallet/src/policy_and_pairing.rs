@@ -197,6 +197,110 @@ pub fn complete_device_pairing_into_profile(
     Ok(format!("Paired wallet ({address})."))
 }
 
+/// Sends a 1-RTT `DirectStealthTransfer` (`StealthUtxo -> StealthUtxo`, `IFR-10`) from an unspent
+/// stealth output owned by the active wallet without touching any public `Account`.
+pub fn send_direct_stealth_payment(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    to: &str,
+    amount_str: &str,
+    memo: &str,
+) -> Result<String, String> {
+    let addr = xcr_console_node::local_rpc(layout)?;
+    let amount = xcr_sdk::parse_decimal_xcr(amount_str)
+        .ok_or_else(|| "Could not read that amount. Use a number such as 1.50.".to_owned())?;
+    let wallet = open_active_wallet(layout, pin)?;
+    xcr_wallet::set_cli_network(layout.network_profile());
+    let resp = xcr_wallet::cli_send_direct_stealth_transfer(&wallet, to.trim(), amount, memo, None, addr)
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    match resp {
+        xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
+            Ok("Sent privately via 1-RTT direct stealth spend (no public Account link).".to_owned())
+        }
+        xcr_p2p::NodeRpcResponse::FastPayReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | xcr_p2p::NodeRpcResponse::Error(message) => Err(sanitize_terminal_text(&message)),
+        _ => Err("Unexpected node reply.".to_owned()),
+    }
+}
+
+/// Sends a 1-RTT multi-recipient `BatchFastTransfer` (`1..=8` `recipient=amount` pairs under one
+/// hybrid signature, `IFR-12` & `IFR-13`).
+pub fn send_batch_payment_csv(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    batch_csv: &str,
+    memo: &str,
+) -> Result<String, String> {
+    let addr = xcr_console_node::local_rpc(layout)?;
+    let wallet = open_active_wallet(layout, pin)?;
+    let mut items = Vec::new();
+    for entry in batch_csv.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((rcpt, amt_str)) = entry.split_once('=') else {
+            return Err(format!(
+                "Invalid batch item '{}': use recipient=amount (e.g. @alice.xcr=2.5,@bob.xcr=1.0).",
+                sanitize_terminal_text(entry)
+            ));
+        };
+        let amount = xcr_sdk::parse_decimal_xcr(amt_str.trim()).ok_or_else(|| {
+            format!(
+                "Invalid amount in '{}': use decimal XCR such as 1.50.",
+                sanitize_terminal_text(entry)
+            )
+        })?;
+        items.push(xcr_wallet::BatchPaymentItem {
+            recipient: rcpt.trim().to_owned(),
+            amount,
+            memo: memo.to_owned(),
+        });
+    }
+    xcr_wallet::set_cli_network(layout.network_profile());
+    let resp = xcr_wallet::cli_send_batch_fast_transfer(&wallet, &items, None, None, addr)
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    match resp {
+        xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => Ok(format!(
+            "Sent batch payment to {} recipient(s) under 1 hybrid signature.",
+            items.len()
+        )),
+        xcr_p2p::NodeRpcResponse::FastPayReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | xcr_p2p::NodeRpcResponse::Error(message) => Err(sanitize_terminal_text(&message)),
+        _ => Err("Unexpected node reply.".to_owned()),
+    }
+}
+
+/// Advances/clears a stuck fast-path `(from, nonce)` lock via a 1-RTT `0`-output priority
+/// self-cancel (`IFR-14`).
+pub fn cancel_stuck_nonce(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<String, String> {
+    let addr = xcr_console_node::local_rpc(layout)?;
+    let wallet = open_active_wallet(layout, pin)?;
+    xcr_wallet::set_cli_network(layout.network_profile());
+    let resp = xcr_wallet::cli_cancel_pending_nonce(&wallet, None, addr)
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    match resp {
+        xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
+            Ok("Cleared pending nonce lock.".to_owned())
+        }
+        xcr_p2p::NodeRpcResponse::FastPayReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | xcr_p2p::NodeRpcResponse::Error(message) => Err(sanitize_terminal_text(&message)),
+        _ => Err("Unexpected node reply.".to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
