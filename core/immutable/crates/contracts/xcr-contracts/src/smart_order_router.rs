@@ -33,12 +33,14 @@
 // ============================================================================================== //
 
 //! Hybrid AMM + CLOB smart order routing (`BestPriceQuote`, `quote_best_price_swap`,
-//! `best_price_swap_digest`).
+//! `quote_best_price_swap_tiers`, `best_price_swap_digest`).
 
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
-use crate::amm_pools::pool_swap_out;
+use crate::amm_pools::{
+    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, pool_swap_out_with_fee_bps,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub fn best_price_swap_digest(
@@ -128,78 +130,252 @@ pub struct BestPriceQuote {
     pub price_impact_bps: u64,
 }
 
-/// Mirrors the on-chain `BestPriceSwap` contract: quotes the liquidity pool (`x * y = k`, 0.30%
-/// fee) and the limit orderbook and picks whichever pays out more.
-///
-/// - `pool` is `(reserve_xcr_bits, reserve_asset_units)`.
-/// - `asks` must be cheapest first, `bids` highest first.
-/// - `amount_in` is XCR bits when buying the asset, whole asset units when selling it; the
-///   outputs are in the other unit.
-/// - The book only fills a sell when the whole amount fits, as the contract does.
-pub fn quote_best_price_swap(
-    pool: Option<(u64, u64)>,
-    asks: impl IntoIterator<Item = BookLevel>,
-    bids: impl IntoIterator<Item = BookLevel>,
-    buy_asset: bool,
-    amount_in: u64,
+/// One live canonical fee tier, in `CANONICAL_POOL_FEE_TIERS_BPS` order with empty tiers removed.
+struct ActiveTier {
+    fee_bps: u16,
+    reserve_in: u64,
+    reserve_out: u64,
+}
+
+fn active_tiers(tiers: [Option<(u64, u64)>; 3], buy_asset: bool) -> Vec<ActiveTier> {
+    let mut active = Vec::with_capacity(3);
+    for (slot, fee_bps) in CANONICAL_POOL_FEE_TIERS_BPS.into_iter().enumerate() {
+        let Some((reserve_xcr, reserve_asset)) = tiers[slot] else {
+            continue;
+        };
+        if reserve_xcr == 0 || reserve_asset == 0 {
+            continue;
+        }
+        let (reserve_in, reserve_out) = if buy_asset {
+            (reserve_xcr, reserve_asset)
+        } else {
+            (reserve_asset, reserve_xcr)
+        };
+        active.push(ActiveTier {
+            fee_bps,
+            reserve_in,
+            reserve_out,
+        });
+    }
+    active
+}
+
+/// Constant-product output for `dx` into `tier`. `None` when the pool cannot take the input
+/// or would be asked to pay its whole output reserve. The product of reserves does not fall.
+fn leg_out(tier: &ActiveTier, dx: u64) -> Option<u64> {
+    if dx == 0 {
+        return None;
+    }
+    let new_in = tier.reserve_in.checked_add(dx)?;
+    let dy = pool_swap_out_with_fee_bps(tier.reserve_in, tier.reserve_out, dx, tier.fee_bps)?;
+    let new_out = tier.reserve_out.checked_sub(dy)?;
+    if new_out == 0 {
+        return None;
+    }
+    let k_before = (tier.reserve_in as u128) * (tier.reserve_out as u128);
+    let k_after = (new_in as u128) * (new_out as u128);
+    (k_after >= k_before).then_some(dy)
+}
+
+fn consider_split(
+    active: &[ActiveTier],
+    dx_total: u64,
+    alloc: &[u64; 3],
+    best: &mut (u64, [u64; 3]),
+) {
+    let n = active.len();
+    let mut sum_dx = 0u64;
+    for dx in &alloc[..n] {
+        let Some(next) = sum_dx.checked_add(*dx) else {
+            return;
+        };
+        sum_dx = next;
+    }
+    if sum_dx != dx_total {
+        return;
+    }
+    let mut dy_total = 0u64;
+    let mut legs = 0usize;
+    for (idx, tier) in active.iter().enumerate() {
+        let dx = alloc[idx];
+        if dx == 0 {
+            continue;
+        }
+        let Some(dy) = leg_out(tier, dx) else {
+            return;
+        };
+        let Some(next) = dy_total.checked_add(dy) else {
+            return;
+        };
+        dy_total = next;
+        legs += 1;
+    }
+    if dy_total == 0 || legs == 0 {
+        return;
+    }
+    let prev_legs = best.1[..n].iter().filter(|dx| **dx > 0).count();
+    let better = dy_total > best.0 || (dy_total == best.0 && best.0 > 0 && legs < prev_legs);
+    if better {
+        *best = (dy_total, *alloc);
+    }
+}
+
+/// Split `dx_total` across `active` the same way the on-chain router does: every single tier,
+/// a 1/16 weight grid, a 1% greedy pass, then a short coordinate refinement. The returned
+/// output is the sum of per-pool quotes, so it never asks a pool for more than it can pay.
+fn quote_tier_split(active: &[ActiveTier], dx_total: u64) -> (u64, [u64; 3]) {
+    if dx_total == 0 || active.is_empty() {
+        return (0, [0; 3]);
+    }
+    let n = active.len();
+    let mut best: (u64, [u64; 3]) = (0, [0; 3]);
+
+    for idx in 0..n {
+        let mut alloc = [0u64; 3];
+        alloc[idx] = dx_total;
+        consider_split(active, dx_total, &alloc, &mut best);
+    }
+
+    if n >= 2 && dx_total >= 2 {
+        for w0 in 0..=16u64 {
+            for w1 in 0..=(16 - w0) {
+                let w2 = if n == 3 { 16 - w0 - w1 } else { 0 };
+                if n == 2 && w0 + w1 != 16 {
+                    continue;
+                }
+                let weights = [w0, w1, w2];
+                let mut alloc = [0u64; 3];
+                let mut assigned = 0u64;
+                let mut max_w_idx = 0usize;
+                for idx in 0..n {
+                    if weights[idx] > weights[max_w_idx] {
+                        max_w_idx = idx;
+                    }
+                    let share = ((dx_total as u128) * (weights[idx] as u128) / 16) as u64;
+                    alloc[idx] = share;
+                    assigned += share;
+                }
+                alloc[max_w_idx] += dx_total - assigned;
+                consider_split(active, dx_total, &alloc, &mut best);
+            }
+        }
+
+        let chunks = 100u64.min(dx_total);
+        let base_chunk = dx_total / chunks;
+        let rem_chunk = dx_total % chunks;
+        let mut greedy = [0u64; 3];
+        let mut cur_out = [0u64; 3];
+        for step in 0..chunks {
+            let delta = base_chunk + if step == 0 { rem_chunk } else { 0 };
+            let mut best_pool: Option<(usize, u64, u64)> = None;
+            for idx in 0..n {
+                let cand_dx = greedy[idx].saturating_add(delta);
+                let cand_dy = leg_out(&active[idx], cand_dx).unwrap_or(0);
+                if cand_dy > cur_out[idx] {
+                    let gain = cand_dy - cur_out[idx];
+                    if best_pool.is_none_or(|(_, best_gain, _)| gain > best_gain) {
+                        best_pool = Some((idx, gain, cand_dy));
+                    }
+                }
+            }
+            if let Some((idx, _, new_dy)) = best_pool {
+                greedy[idx] += delta;
+                cur_out[idx] = new_dy;
+            } else {
+                let fallback = (0..n).max_by_key(|&idx| greedy[idx]).unwrap_or(0);
+                greedy[fallback] += delta;
+                cur_out[fallback] = leg_out(&active[fallback], greedy[fallback]).unwrap_or(0);
+            }
+        }
+        consider_split(active, dx_total, &greedy, &mut best);
+
+        if best.0 > 0 {
+            for &step_size in &[dx_total / 64, dx_total / 256, 1] {
+                if step_size == 0 {
+                    continue;
+                }
+                for _ in 0..16 {
+                    let prev_best_dy = best.0;
+                    let base = best.1;
+                    for from in 0..n {
+                        if base[from] < step_size {
+                            continue;
+                        }
+                        for to in 0..n {
+                            if from == to {
+                                continue;
+                            }
+                            let mut cand = base;
+                            cand[from] -= step_size;
+                            cand[to] += step_size;
+                            consider_split(active, dx_total, &cand, &mut best);
+                        }
+                    }
+                    if best.0 == prev_best_dy {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (best.0, best.1)
+}
+
+fn input_reserve_impact(amount_in: u64, active: &[ActiveTier], alloc: &[u64; 3]) -> u64 {
+    let mut used = 0u128;
+    for (idx, tier) in active.iter().enumerate() {
+        if alloc[idx] > 0 {
+            used += tier.reserve_in as u128;
+        }
+    }
+    if used == 0 {
+        return 0;
+    }
+    ((amount_in as u128 * 10_000) / (used + amount_in as u128)) as u64
+}
+
+fn quote_book_buy(amount_in: u64, asks: impl IntoIterator<Item = BookLevel>) -> u64 {
+    let mut left = amount_in;
+    let mut units = 0u64;
+    for ask in asks {
+        if ask.price_bits_per_unit == 0 || left < ask.price_bits_per_unit {
+            break;
+        }
+        let take = (left / ask.price_bits_per_unit).min(ask.remaining_units);
+        if take == 0 {
+            break;
+        }
+        units = units.saturating_add(take);
+        left = left.saturating_sub(take.saturating_mul(ask.price_bits_per_unit));
+    }
+    units
+}
+
+fn quote_book_sell(amount_in: u64, bids: impl IntoIterator<Item = BookLevel>) -> u64 {
+    let mut left = amount_in;
+    let mut bits = 0u64;
+    for bid in bids {
+        if left == 0 {
+            break;
+        }
+        let take = left.min(bid.remaining_units);
+        let payout = take.saturating_mul(bid.price_bits_per_unit);
+        if payout > bid.escrowed_xcr_bits {
+            continue;
+        }
+        bits = bits.saturating_add(payout);
+        left -= take;
+    }
+    if left == 0 { bits } else { 0 }
+}
+
+fn assemble_quote(
+    amm_out: u64,
+    orderbook_out: u64,
+    pool_impact_bps: u64,
     slippage_bps: u64,
 ) -> BestPriceQuote {
-    if amount_in == 0 {
-        return BestPriceQuote {
-            amm_out: 0,
-            orderbook_out: 0,
-            best_out: 0,
-            min_out_after_slippage: 0,
-            venue: SwapVenue::NoLiquidity,
-            price_impact_bps: 0,
-        };
-    }
-    let (amm_out, orderbook_out, impact) = if buy_asset {
-        let amm = pool
-            .and_then(|(x, a)| pool_swap_out(x, a, amount_in))
-            .unwrap_or(0);
-        let mut left = amount_in;
-        let mut units = 0u64;
-        for ask in asks {
-            if ask.price_bits_per_unit == 0 || left < ask.price_bits_per_unit {
-                break;
-            }
-            let take = (left / ask.price_bits_per_unit).min(ask.remaining_units);
-            if take == 0 {
-                break;
-            }
-            units = units.saturating_add(take);
-            left = left.saturating_sub(take.saturating_mul(ask.price_bits_per_unit));
-        }
-        let impact = pool.filter(|(x, _)| *x > 0).map_or(0, |(x, _)| {
-            ((amount_in as u128 * 10_000) / (x as u128 + amount_in as u128)) as u64
-        });
-        (amm, units, impact)
-    } else {
-        let amm = pool
-            .and_then(|(x, a)| pool_swap_out(a, x, amount_in))
-            .unwrap_or(0);
-        let mut left = amount_in;
-        let mut bits = 0u64;
-        for bid in bids {
-            if left == 0 {
-                break;
-            }
-            let take = left.min(bid.remaining_units);
-            let payout = take.saturating_mul(bid.price_bits_per_unit);
-            if payout > bid.escrowed_xcr_bits {
-                continue;
-            }
-            bits = bits.saturating_add(payout);
-            left -= take;
-        }
-        let book = if left == 0 { bits } else { 0 };
-        let impact = pool.filter(|(_, a)| *a > 0).map_or(0, |(_, a)| {
-            ((amount_in as u128 * 10_000) / (a as u128 + amount_in as u128)) as u64
-        });
-        (amm, book, impact)
-    };
-
     let (best_out, venue) = if amm_out >= orderbook_out && amm_out > 0 {
         (amm_out, SwapVenue::LiquidityPool)
     } else if orderbook_out > 0 {
@@ -216,11 +392,81 @@ pub fn quote_best_price_swap(
         min_out_after_slippage: min_out.max(u64::from(best_out > 0)),
         venue,
         price_impact_bps: if venue == SwapVenue::LiquidityPool {
-            impact
+            pool_impact_bps
         } else {
             0
         },
     }
+}
+
+/// Quotes the standard `30 bps` (`0.30%`) pool and the limit order book, and picks whichever
+/// pays more.
+///
+/// `pool` is `(reserve_xcr_bits, reserve_asset_units)` and is always priced at `30 bps`.
+/// Callers that still have only that pool keep this signature. When the `5 bps` or `100 bps`
+/// tiers also hold reserves, [`quote_best_price_swap_tiers`] splits the input across the
+/// active tiers the way the on-chain router does, then compares that split with the book.
+///
+/// - `asks` must be cheapest first, `bids` highest first.
+/// - `amount_in` is XCR bits when buying the asset, whole asset units when selling it; the
+///   outputs are in the other unit.
+/// - The book only fills a sell when the whole amount fits, as the contract does.
+pub fn quote_best_price_swap(
+    pool: Option<(u64, u64)>,
+    asks: impl IntoIterator<Item = BookLevel>,
+    bids: impl IntoIterator<Item = BookLevel>,
+    buy_asset: bool,
+    amount_in: u64,
+    slippage_bps: u64,
+) -> BestPriceQuote {
+    let mut tiers = [None; 3];
+    for (slot, fee_bps) in CANONICAL_POOL_FEE_TIERS_BPS.into_iter().enumerate() {
+        if fee_bps == POOL_FEE_TIER_STANDARD_BPS {
+            tiers[slot] = pool;
+        }
+    }
+    quote_best_price_swap_tiers(tiers, asks, bids, buy_asset, amount_in, slippage_bps)
+}
+
+/// Quotes a split across the canonical `5 / 30 / 100 bps` pools and the limit order book,
+/// and picks whichever pays more.
+///
+/// `tiers` is `[5 bps, 30 bps, 100 bps]`, the same order as
+/// [`crate::amm_pools::CANONICAL_POOL_FEE_TIERS_BPS`]. Each entry is
+/// `(reserve_xcr_bits, reserve_asset_units)`. `None` or a zero reserve skips that tier.
+/// One active `30 bps` pool matches [`quote_best_price_swap`].
+///
+/// The split is the on-chain search (single tiers, a 1/16 grid, a greedy pass, then a short
+/// refinement). Every leg is a constant-product quote that leaves the output reserve above
+/// zero, so the total never asks a pool for more than it can pay. Book rules match
+/// [`quote_best_price_swap`].
+pub fn quote_best_price_swap_tiers(
+    tiers: [Option<(u64, u64)>; 3],
+    asks: impl IntoIterator<Item = BookLevel>,
+    bids: impl IntoIterator<Item = BookLevel>,
+    buy_asset: bool,
+    amount_in: u64,
+    slippage_bps: u64,
+) -> BestPriceQuote {
+    if amount_in == 0 {
+        return BestPriceQuote {
+            amm_out: 0,
+            orderbook_out: 0,
+            best_out: 0,
+            min_out_after_slippage: 0,
+            venue: SwapVenue::NoLiquidity,
+            price_impact_bps: 0,
+        };
+    }
+    let active = active_tiers(tiers, buy_asset);
+    let (amm_out, alloc) = quote_tier_split(&active, amount_in);
+    let impact = input_reserve_impact(amount_in, &active, &alloc);
+    let orderbook_out = if buy_asset {
+        quote_book_buy(amount_in, asks)
+    } else {
+        quote_book_sell(amount_in, bids)
+    };
+    assemble_quote(amm_out, orderbook_out, impact, slippage_bps)
 }
 
 /// Reference price in bits per asset unit: the book's mid when both sides exist, otherwise
@@ -243,7 +489,7 @@ pub fn reference_mid_price(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::amm_pools::pool_matching_units;
+    use crate::amm_pools::{pool_matching_units, pool_swap_out, pool_swap_out_with_fee_bps};
 
     fn ask(units: u64, price: u64) -> BookLevel {
         BookLevel {
@@ -322,5 +568,115 @@ mod tests {
             Some(500)
         );
         assert_eq!(pool_matching_units((0, 1_000), 5), None);
+    }
+
+    fn assert_split_is_payable(
+        tiers: [Option<(u64, u64)>; 3],
+        buy_asset: bool,
+        amount_in: u64,
+    ) -> (BestPriceQuote, u64, usize) {
+        let q = quote_best_price_swap_tiers(tiers, [], [], buy_asset, amount_in, 0);
+        let active = active_tiers(tiers, buy_asset);
+        let best_single = active
+            .iter()
+            .filter_map(|tier| {
+                pool_swap_out_with_fee_bps(
+                    tier.reserve_in,
+                    tier.reserve_out,
+                    amount_in,
+                    tier.fee_bps,
+                )
+            })
+            .max()
+            .unwrap();
+        assert!(q.amm_out >= best_single);
+        let (split_out, alloc) = quote_tier_split(&active, amount_in);
+        assert_eq!(split_out, q.amm_out);
+        let mut paid = 0u64;
+        let mut spent = 0u64;
+        let mut legs = 0usize;
+        for (idx, tier) in active.iter().enumerate() {
+            let dx = alloc[idx];
+            spent = spent.checked_add(dx).unwrap();
+            if dx == 0 {
+                continue;
+            }
+            let dy =
+                pool_swap_out_with_fee_bps(tier.reserve_in, tier.reserve_out, dx, tier.fee_bps)
+                    .unwrap();
+            assert!(dy > 0 && dy < tier.reserve_out);
+            assert!(tier.reserve_in.checked_add(dx).is_some());
+            paid = paid.checked_add(dy).unwrap();
+            legs += 1;
+        }
+        assert_eq!(spent, amount_in);
+        assert_eq!(paid, q.amm_out);
+        let cap: u64 = active.iter().map(|tier| tier.reserve_out - 1).sum();
+        assert!(q.amm_out <= cap);
+        assert_eq!((q.venue, q.best_out), (SwapVenue::LiquidityPool, q.amm_out));
+        assert!(q.price_impact_bps > 0);
+        (q, best_single, legs)
+    }
+
+    #[test]
+    fn quote_best_price_tiers_split_pays_at_least_the_best_tier_and_conserves() {
+        // Same shape as the on-chain 5/30/100 split: 20 XCR : 20,000 units in each tier.
+        const X: u64 = 20_000_000;
+        const Y: u64 = 20_000;
+        let tiers = [Some((X, Y)), Some((X, Y)), Some((X, Y))];
+
+        let (buy, best_buy, buy_legs) = assert_split_is_payable(tiers, true, 15_000_000);
+        assert!(buy.amm_out > best_buy);
+        assert!(buy_legs >= 2);
+
+        let (sell, best_sell, sell_legs) = assert_split_is_payable(tiers, false, 15_000);
+        assert!(sell.amm_out > best_sell);
+        assert!(sell_legs >= 2);
+
+        // A deep book still beats the split. The AMM figure stays the payable split.
+        let book =
+            quote_best_price_swap_tiers(tiers, [ask(15_000_000, 1)], [], true, 15_000_000, 0);
+        assert_eq!(book.amm_out, buy.amm_out);
+        assert!(book.orderbook_out > book.amm_out);
+        assert_eq!(
+            (book.venue, book.best_out, book.price_impact_bps),
+            (SwapVenue::LimitOrderbook, book.orderbook_out, 0)
+        );
+    }
+
+    #[test]
+    fn quote_best_price_tiers_only_standard_pool_matches_single_quote() {
+        let pool = (10_000_000u64, 1_000u64);
+        let single = quote_best_price_swap(Some(pool), [ask(1, 10_000)], [], true, 1_000_000, 100);
+        let tiers = quote_best_price_swap_tiers(
+            [None, Some(pool), Some((0, 50))],
+            [ask(1, 10_000)],
+            [],
+            true,
+            1_000_000,
+            100,
+        );
+        assert_eq!(tiers, single);
+        assert_eq!(
+            single.amm_out,
+            pool_swap_out(pool.0, pool.1, 1_000_000).unwrap()
+        );
+        assert_eq!(single.venue, SwapVenue::LiquidityPool);
+
+        let sell = quote_best_price_swap(Some(pool), [], [bid(3, 1_000)], false, 3, 0);
+        let sell_tiers =
+            quote_best_price_swap_tiers([None, Some(pool), None], [], [bid(3, 1_000)], false, 3, 0);
+        assert_eq!(sell_tiers, sell);
+
+        let zero = quote_best_price_swap(Some(pool), [], [], true, 0, 50);
+        let zero_tiers = quote_best_price_swap_tiers([None, Some(pool), None], [], [], true, 0, 50);
+        assert_eq!(zero, zero_tiers);
+        assert_eq!(zero.venue, SwapVenue::NoLiquidity);
+
+        let book = quote_best_price_swap(None, [ask(10, 1_000)], [], true, 5_000, 0);
+        let book_tiers =
+            quote_best_price_swap_tiers([None, None, None], [ask(10, 1_000)], [], true, 5_000, 0);
+        assert_eq!(book, book_tiers);
+        assert_eq!(book.venue, SwapVenue::LimitOrderbook);
     }
 }
