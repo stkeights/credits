@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xcr-explorer",
+]
+
+[workspace.package]
+version = "0.5.3"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/xcr-org/xcr-explorer"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package.xcr-crypto]
+opt-level = 2
+
+[profile.dev.package.xcr-zk]
+opt-level = 2
+
+[profile.dev.package.xcr-ponc]
+opt-level = 2
+
+[profile.release]
+overflow-checks = true
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
