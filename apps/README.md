@@ -61,9 +61,9 @@ cargo run -p xcr-ui --example gallery
 | Repository | Contents |
 | :--- | :--- |
 | [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
-| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node (`xcr-node`, `xcr-headless-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
+| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node library (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
 | [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, explorer snapshotter and the EVM atomic-swap contract |
-| [`xcr-org/xcr-tui`](https://github.com/xcr-org/xcr-tui) | Shared text-app engine for `xcr-tui-wallet` and `xcr-tui-node` (packaged in `xcr-tui-linux` and `xcr-tui-windows`) |
+| [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) | Unified zero-third-party-dependency 60-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |
 | [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) | Phrase-stretched launch and keyholder ceremony tool (`xcr-keys`) |
 | [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) (this repository) | Shared design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and Bitcoin/Litecoin library (`xcr-multichain`) |
 | [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop (`xcr-desktop`) for Linux and Windows (post-launch; macOS later), and its signed update manifests |
