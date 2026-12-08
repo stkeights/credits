@@ -41,8 +41,8 @@
 //!   window on.
 
 use eframe::egui;
+use xcr_primitives::Amount;
 use xcr_sdk::cancellable_sends::CancellableStatus;
-use xcr_types::Amount;
 use xcr_ui::{Avatar, Button, Icon, ListRow, StatusChip, TextField, Tone, space};
 use xcr_wallet::cancellable::time_left_label;
 

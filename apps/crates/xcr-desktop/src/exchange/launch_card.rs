@@ -162,14 +162,14 @@ fn launch_review(
     .hero(ticker.clone())
     .line(
         "Total supply",
-        format!("{} {ticker}", xcr_types::group_thousands(total_supply)),
+        format!("{} {ticker}", xcr_primitives::group_thousands(total_supply)),
     );
     if pool_units > 0 {
         r = r
             .line("Pool: XCR", kit::typed_xcr(&pool_xcr_str))
             .line(
                 format!("Pool: {ticker}"),
-                format!("{} {ticker}", xcr_types::group_thousands(pool_units)),
+                format!("{} {ticker}", xcr_primitives::group_thousands(pool_units)),
             )
             .warn("The XCR you put in the pool is locked as liquidity until you withdraw it.");
     }

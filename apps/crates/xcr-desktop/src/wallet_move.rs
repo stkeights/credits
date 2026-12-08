@@ -37,7 +37,7 @@
 //! money. The backend does the work (`UserCommand::PrepareWalletMove` and friends).
 
 use eframe::egui;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_ui::{Banner, Button, Icon, Step, Stepper, TextField, TextRole, Tone, space};
 
 use crate::backend::{UserCommand, WalletMove, wallet_move_blocker};

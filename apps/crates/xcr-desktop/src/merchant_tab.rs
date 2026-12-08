@@ -47,12 +47,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::payment_receipts::{
     NATIONAL_ID_TYPES, RECEIPT_PREFIX, TravelRuleData, TravelRuleParty,
 };
 use xcr_sdk::reserves::{RESERVES_ENTRY_PREFIX, RESERVES_REPORT_PREFIX};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::merchant::{MerchantAction, MerchantCtx, ReceiptLink, read_receipt_link, run};
 
 use crate::backend::{

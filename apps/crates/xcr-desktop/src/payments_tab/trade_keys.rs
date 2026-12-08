@@ -41,10 +41,10 @@
 //! as dangerous as no band, up to the daily caps.
 
 use eframe::egui;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{TradeKeyBand, TradeKeyBandError, format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_ui::{Icon, TextField, TextRole, Theme, Tone, space};
-use xcr_wallet::swaps::decode_pubkey_hex66;
+use xcr_wallet::fiat_escrow::decode_pubkey_hex66;
 
 use crate::backend::trade_keys::{BoundTradeKey, TradeKeyCommand};
 use crate::backend::{UiSnapshot, UserCommand};

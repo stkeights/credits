@@ -36,8 +36,8 @@
 //! afterwards the code to send them and where the payment stands.
 
 use eframe::egui;
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount};
 use xcr_ui::{AmountInput, Button, Icon, TextField};
 
 use super::{LightningUi, feeds, invoice_lines, qr_and_copy, rate_lines, refusal};
@@ -52,7 +52,7 @@ use crate::shell::Cx;
 pub(super) const PUBLIC_WORDS: &str = "The lock is public. Anyone can see it on the Credits chain, and it carries the invoice's payment hash, which links this Lightning payment to your wallet.";
 
 fn fee() -> Amount {
-    Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+    Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
 pub(super) fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut LightningUi) {

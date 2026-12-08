@@ -45,8 +45,8 @@
 use std::fmt;
 
 use xcr_crypto::{domain_hash, os_random_32};
+use xcr_primitives::Address;
 use xcr_sdk::estate_seal::{EstateCard, EstateSealError, read_estate_cards};
-use xcr_types::Address;
 use xcr_wallet::estate_seal::{
     EstateStage, claim_estate_seal, fetch_estate_stage, open_estate_seal,
     split_estate_seal_with_seed,
@@ -240,7 +240,7 @@ impl Worker<'_> {
         // is in: say plainly that it isn't one.
         let has_card = text.split_whitespace().any(|w| {
             w.starts_with(xcr_sdk::estate_seal::ESTATE_CARD_PREFIX)
-                || w.starts_with(xcr_sdk::text_parts::PART_PREFIX)
+                || w.starts_with(xcr_sdk::multipart_qr::PART_PREFIX)
         });
         if !has_card {
             return self.fail(card_error(&EstateSealError::NotAnEstateCard));
@@ -264,7 +264,7 @@ impl Worker<'_> {
                     .join("\n");
                 let parts: String = all
                     .split_whitespace()
-                    .filter(|w| w.starts_with(xcr_sdk::text_parts::PART_PREFIX))
+                    .filter(|w| w.starts_with(xcr_sdk::multipart_qr::PART_PREFIX))
                     .collect::<Vec<_>>()
                     .join("\n");
                 let cards = if whole.is_empty() {

@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, mutate_state, read_state, set_toast};
 

@@ -45,7 +45,7 @@
 
 use std::path::{Path, PathBuf};
 
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
 use super::dispatch::CommandCtx;
 use super::snapshot::{UiSnapshot, mutate_state, set_toast};

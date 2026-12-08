@@ -54,9 +54,9 @@
 
 use std::path::{Path, PathBuf};
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{ActivityEntry, PaymentRequestUri, Recipient, parse_decimal_xcr, parse_recipient};
-use xcr_types::{Address, Amount};
 
 use crate::backend::ActiveNetworkMode;
 use crate::untrusted;

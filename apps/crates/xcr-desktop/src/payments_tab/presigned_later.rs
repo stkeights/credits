@@ -37,8 +37,8 @@
 //! with every unsent one signed before it on its lane.
 
 use eframe::egui;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{PresignedTransferV2, SignedPresignedTransferV2, format_utc_minute};
-use xcr_types::{Address, Amount, Hash32};
 use xcr_ui::{Icon, TextField, Theme, Tone, space};
 
 use crate::backend::presigned_later::LaterCommand;
@@ -116,7 +116,7 @@ pub(super) fn read_unsigned(code: &str) -> Result<PresignedTransferV2, String> {
 
 /// Reads a signed dated transfer and checks its signature, for the send step.
 pub(super) fn read_signed(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     code: &str,
 ) -> Result<SignedPresignedTransferV2, String> {
     if !code.contains(':') {

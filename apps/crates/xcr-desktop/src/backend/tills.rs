@@ -43,10 +43,10 @@
 
 use std::path::PathBuf;
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::sign_parallel_lane_pay;
-use xcr_wallet::co_pilot::{self, GuardedSend, ShieldTo, send_with_shield};
 use xcr_wallet::community::receipt_result;
+use xcr_wallet::recipient_shield::{self, GuardedSend, ShieldTo, send_with_shield};
 use xcr_wallet::{SafeSendError, SafeSendOutcome, cli_resolve_account_address};
 
 use super::mutate_state as mutate;
@@ -223,7 +223,7 @@ impl Worker<'_> {
         };
         // The same gate every send passes: the scam shield and a co-pilot's rules.
         let shield_to = ShieldTo::both(text, recipient);
-        if let Err(e) = co_pilot::gate(seed, &shield_to, plan.amount) {
+        if let Err(e) = recipient_shield::gate(seed, &shield_to, plan.amount) {
             self.fail(e.to_string());
             return false;
         }
@@ -278,7 +278,7 @@ impl Worker<'_> {
         );
         match receipt_result(res.map_err(|e| std::io::Error::other(network_error(&e)))) {
             Ok(_) => {
-                co_pilot::remember_paid(seed, &shield_to);
+                recipient_shield::remember_paid(seed, &shield_to);
                 self.after_refund(seed, text, plan);
                 let shown = self.show(plan.amount);
                 self.ok(format!(

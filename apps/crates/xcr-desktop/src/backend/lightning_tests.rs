@@ -37,8 +37,8 @@
 //! work, and each wallet's list in its own folder, so the duress PIN's decoy never sees the
 //! real one and never writes to the app's folder.
 
-use xcr_types::{Address, Amount, Hash32};
-use xcr_wallet::swaps::HtlcView;
+use xcr_primitives::{Address, Amount, Hash32};
+use xcr_wallet::atomic_swaps::HtlcView;
 
 use super::lightning::{LightningCommand, Trigger};
 use super::test_app::{App, PASSWORD, PIN, in_decoy};

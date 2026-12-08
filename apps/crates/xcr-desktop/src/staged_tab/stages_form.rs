@@ -37,9 +37,9 @@
 //! (`milestones::schedule`), as the person types.
 
 use eframe::egui;
+use xcr_primitives::Amount;
 use xcr_sdk::history::utc_date_string;
 use xcr_sdk::milestone_pledges::{MAX_TRANCHES, MIN_TRANCHES};
-use xcr_types::Amount;
 use xcr_ui::{TextRole, space};
 
 use crate::backend::UserCommand;

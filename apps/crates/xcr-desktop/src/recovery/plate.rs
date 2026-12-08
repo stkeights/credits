@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Reading a metal plate back (`xcr_sdk::century_backup`): the 44 three-digit groups, typed one
+//! Reading a metal plate back (`xcr_sdk::reed_solomon_backup`): the 44 three-digit groups, typed one
 //! by one, any of them marked as unreadable. The plate is the master seed with 8 spare groups,
 //! so up to 8 groups can be lost, or up to 4 misread without anyone noticing, as long as
 //! `2 * misread + unreadable <= 8`. Everything here runs on the device; nothing is saved.

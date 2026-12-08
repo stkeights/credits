@@ -35,8 +35,8 @@
 //! The person with Lightning, on the command thread: checking a payer's lock on the network
 //! before paying, and claiming the XCR with the invoice's payment proof.
 
-use xcr_types::Hash32;
-use xcr_wallet::swaps;
+use xcr_primitives::Hash32;
+use xcr_wallet::atomic_swaps;
 
 use super::receipt;
 use crate::backend::worker::{Worker, now_secs};
@@ -111,7 +111,11 @@ impl Worker<'_> {
             return self.fail("This lock can't be claimed any more: it was claimed already, or its time limit passed.");
         }
         let amount = h.amount;
-        match receipt(swaps::claim_htlc(escrow_id, preimage, self.endpoint())) {
+        match receipt(atomic_swaps::claim_htlc(
+            escrow_id,
+            preimage,
+            self.endpoint(),
+        )) {
             Ok(_) => {
                 self.record(
                     seed,

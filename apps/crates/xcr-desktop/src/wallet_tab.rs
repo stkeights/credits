@@ -41,7 +41,7 @@
 //!   ([`crate::converting_pay`]).
 
 use eframe::egui;
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 use xcr_ui::{Button, TextField, TextRole, space};
 
 use crate::backend::{UiSnapshot, UserCommand};
@@ -146,7 +146,7 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
         } else {
             format!(
                 "{} {}",
-                xcr_types::group_thousands(a.owner_balance),
+                xcr_primitives::group_thousands(a.owner_balance),
                 a.ticker
             )
         }
@@ -224,7 +224,11 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
                 .clicked()
                 && blocked.is_none()
             {
-                let amount = format!("{} {}", xcr_types::group_thousands(units), active.ticker);
+                let amount = format!(
+                    "{} {}",
+                    xcr_primitives::group_thousands(units),
+                    active.ticker
+                );
                 let cmd = UserCommand::SendNativeCurrency {
                     asset_id: active.asset_id,
                     ticker: active.ticker.clone(),

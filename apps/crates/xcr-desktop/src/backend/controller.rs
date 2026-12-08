@@ -41,12 +41,13 @@ use std::time::Duration;
 use std::{env, fs, thread};
 
 use xcr_node::{register_gpu_zk_prover, set_gpu_zk_boost_enabled, set_ponc_miner_threads};
+use xcr_primitives::Address;
 use xcr_sdk::{
     ZeroizingSeed, encode_mnemonic_24, format_backup_card_24, is_encrypted_wallet_bytes,
     open_wallet_bytes,
 };
-use xcr_types::Address;
-use xcr_wallet::swaps::{load_fiat_escrows, load_swap_secrets};
+use xcr_wallet::atomic_swaps::load_swap_secrets;
+use xcr_wallet::fiat_escrow::load_fiat_escrows;
 
 use crate::gpu_wgpu::WgpuZkProver;
 use crate::updater::cleanup_old_binary_on_startup;

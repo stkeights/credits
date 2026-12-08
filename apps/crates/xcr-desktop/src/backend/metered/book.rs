@@ -34,18 +34,18 @@
 
 //! The book of metered cheques this wallet wrote: each cheque's meter key and the highest
 //! running total signed for it, encrypted with the wallet's seed. Written in the format core's
-//! `MeterBook` reads (`xcr_wallet::metered_checks`), so the same file opens with core's own
+//! `MeterBook` reads (`xcr_wallet::metered_cheques`), so the same file opens with core's own
 //! readers and in Credits Mobile's.
 
 use std::path::{Path, PathBuf};
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::hex::hex_encode;
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
-use xcr_types::{Address, Amount, Hash32};
 use xcr_wallet::{MeterBook, WrittenMeteredCheck};
 
-/// The book's entry kinds. The first two are core's (`xcr_wallet::metered_checks`), so its
+/// The book's entry kinds. The first two are core's (`xcr_wallet::metered_cheques`), so its
 /// `MeterBook` reads what is written here; the third is this app's note that the wallet
 /// cancelled a cheque, which core's reader skips.
 const KIND_WRITTEN: &str = "metered_check";
@@ -86,7 +86,7 @@ pub(super) fn cancelled_in(path: &Path, seed: &[u8; 32]) -> Vec<String> {
 
 /// Writes a cheque and saves its meter key before returning it. Nothing is sent anywhere.
 pub fn write_cheque(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     book: &Path,
     seed: &[u8; 32],
     payee: Address,
@@ -135,7 +135,7 @@ pub(super) fn written(
 /// Signs the next reading for one of this wallet's cheques: `total` is everything owed so
 /// far. The total is on record before the reading is returned. Needs no network.
 pub fn sign_reading(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     book: &Path,
     seed: &[u8; 32],
     check_id: &Hash32,

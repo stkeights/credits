@@ -263,9 +263,12 @@ fn what_arrives_is_read_as_strictly_as_any_link() {
 
 #[test]
 fn every_hand_off_reads_back_as_what_was_sent() {
+    let shop_addr =
+        xcr_crypto::format_payable_address(&xcr_primitives::Address::from_bytes([0x9f; 32]));
+    let shop_url = format!("xcr:{shop_addr}?bits=1500&inv=POS-104");
     for url in [
         "xcr:@maya.xcr?chips=2500&memo=Lunch+on+Friday",
-        "xcr:address:9f2c41aa0b7e?bits=1500&inv=POS-104",
+        shop_url.as_str(),
         "xcr:@cafe.xcr?amount=4.95",
         "xcr:@cafe.xcr",
         "xcr://claim#00",

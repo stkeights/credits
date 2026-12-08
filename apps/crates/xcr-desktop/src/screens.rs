@@ -60,7 +60,7 @@ pub mod tax;
 pub mod together;
 pub mod trade;
 
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 use xcr_ui::{ActivityKind, Icon, StatusChip};
 
 use crate::backend::UiSnapshot;

@@ -38,8 +38,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
-use xcr_types::{Address, Amount};
 
 use super::super::dispatch::handle_command;
 use super::super::{
@@ -99,7 +99,7 @@ fn the_shield_holds_large_payments_to_new_recipients_and_the_form_knows_before_s
     assert_eq!(snap.shield.owner, snap.account_address);
     assert!(!snap.shield.policy.enabled);
 
-    let window = xcr_sdk::co_pilot::DEFAULT_SHIELD_WINDOW_SECS;
+    let window = xcr_sdk::recipient_shield::DEFAULT_SHIELD_WINDOW_SECS;
     run(UserCommand::Shield(ShieldCommand::Set {
         on: true,
         threshold: Amount::from_credits(50).unwrap(),

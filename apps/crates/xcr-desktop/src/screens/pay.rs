@@ -37,7 +37,7 @@
 //! More (pre-signed transfers on their payment lanes, limited keys, covered fees).
 
 use eframe::egui;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 use xcr_ui::{AmountInput, Avatar, Icon, ListRow, TextField, TextRole, space};
 
 use crate::backend::UserCommand;
@@ -223,7 +223,7 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             crate::safety_tab::send_extras(ui, snap, &th.pal, cx.host.cmd_tx, &mut st.send_to);
             ui.add_space(space::SM);
 
-            let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+            let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
             let avail = snap.available_wallet_balance();
             // A payment request's amount wins, as the send itself does.
             let requested = parsed.as_ref().ok().and_then(|p| p.amount);
@@ -302,7 +302,7 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
 
 fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amount: Amount) {
     let snap = cx.snap;
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     let to = st.send_to.trim().to_owned();
     // A payment request (pasted, or opened from a link) is shown and checked by the recipient
     // it names: the review shows "@maya.xcr" or the address, not the request's own text in

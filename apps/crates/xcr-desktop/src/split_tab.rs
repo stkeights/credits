@@ -44,11 +44,11 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use xcr_primitives::Hash32;
 use xcr_sdk::group_tabs::{
     GROUP_EXPENSE_PREFIX, GROUP_INVITE_PREFIX, GROUP_SIGNATURE_PREFIX, Group, MAX_GROUP_NAME_BYTES,
     MAX_MEMBER_NAME_BYTES,
 };
-use xcr_types::Hash32;
 use xcr_ui::{Avatar, Banner, Icon, ListRow, TextField, Tone, space};
 
 use crate::backend::group_tabs::{GroupTabCommand, ShareCode};

@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! A code too long for one QR code, shown as a run of QR codes that change every half second
-//! for a phone's camera, which reads the parts in any order (`xcr_sdk::text_parts`).
+//! for a phone's camera, which reads the parts in any order (`xcr_sdk::multipart_qr`).
 
 use std::time::Duration;
 

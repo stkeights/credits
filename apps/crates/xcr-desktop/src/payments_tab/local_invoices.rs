@@ -38,8 +38,8 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::format_utc_minute;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::{UiSnapshot, UserCommand};
@@ -239,7 +239,7 @@ fn make_local_invoice(
             .hint_text("Lunch")
             .desired_width(ui.available_width() - 16.0),
     );
-    let Some(cents) = xcr_sdk::checkout::parse_cents(&st.local_make_price) else {
+    let Some(cents) = xcr_sdk::merchant_checkout::parse_cents(&st.local_make_price) else {
         ui.label(
             RichText::new("Enter a price like 15 or 15.50.")
                 .small()
@@ -247,8 +247,8 @@ fn make_local_invoice(
         );
         return;
     };
-    let inv = xcr_sdk::checkout::LocalCurrencyInvoice {
-        recipient: xcr_types::Hash32(snap.account_address.0).to_hex(),
+    let inv = xcr_sdk::merchant_checkout::LocalCurrencyInvoice {
+        recipient: xcr_primitives::Hash32(snap.account_address.0).to_hex(),
         currency: INVOICE_CURRENCIES[st.local_make_currency.min(INVOICE_CURRENCIES.len() - 1)]
             .to_owned(),
         fiat_cents: cents,

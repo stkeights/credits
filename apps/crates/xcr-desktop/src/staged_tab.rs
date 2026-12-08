@@ -44,8 +44,8 @@
 use std::time::Instant;
 
 use eframe::egui;
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::history::utc_date_string;
-use xcr_types::{Amount, Hash32};
 use xcr_ui::{Icon, TextField, TextRole, Tone, space};
 use xcr_wallet::community::parse_id;
 use xcr_wallet::milestone_pledges::{MilestoneOutcome, MilestonePledgeView, TrancheView};
@@ -63,7 +63,7 @@ pub mod stages_form;
 mod tests;
 
 fn fee() -> Amount {
-    Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+    Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
 /// What the staged part of Together keeps between frames.

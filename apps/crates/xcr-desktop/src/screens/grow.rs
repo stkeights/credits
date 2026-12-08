@@ -36,7 +36,7 @@
 //! this computer has earned.
 
 use eframe::egui;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 use xcr_ui::{AmountInput, Button, EmptyState, Icon, StatusChip, TextRole, Tone, space};
 
 use crate::backend::{UserCommand, format_vault_remaining, vault_unlock_progress};
@@ -128,7 +128,7 @@ fn vault_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut GrowUi) {
                 ))
                 .show(ui, &th);
             ui.add_space(space::SM);
-            let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+            let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
             let into_blocked = match amount {
                 None => Some("Enter an amount"),
                 Some(a) if a.saturating_add(fee) > snap.available_wallet_balance() => {

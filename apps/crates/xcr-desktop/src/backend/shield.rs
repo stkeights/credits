@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The scam shield and the co-pilot (`xcr_wallet::co_pilot`, `xcr_wallet::copilot_chain`), on the
+//! The scam shield and the co-pilot (`xcr_wallet::recipient_shield`, `xcr_wallet::cosigner_cancel`), on the
 //! command thread.
 //!
 //! With the shield on, a payment above the owner's amount to someone the wallet has never
@@ -47,12 +47,12 @@
 
 use std::path::PathBuf;
 
-use xcr_sdk::cancel_copilot::parse_copilot_key_code;
-use xcr_sdk::co_pilot::{ChangeOutcome, ShieldPolicy, UndoCode};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
+use xcr_sdk::cosigner_cancel::parse_copilot_key_code;
+use xcr_sdk::recipient_shield::{ChangeOutcome, ShieldPolicy, UndoCode};
 use xcr_wallet::cancellable::{CancellableBook, time_left_label, window_label};
-use xcr_wallet::co_pilot::{self, ShieldedOutcome};
-use xcr_wallet::copilot_chain;
+use xcr_wallet::cosigner_cancel;
+use xcr_wallet::recipient_shield::{self, ShieldedOutcome};
 
 use super::snapshot::{mutate_state as mutate, read_state as read};
 use super::worker::{Worker, fee, network_error, now_secs};
@@ -142,7 +142,7 @@ impl Worker<'_> {
         xcr_wallet::set_cli_network(self.mode().network());
         match self.seed_quiet() {
             Some(seed) => {
-                co_pilot::register_shield_store(&seed, self.shield_book(&seed));
+                recipient_shield::register_shield_store(&seed, self.shield_book(&seed));
                 let me = xcr_sdk::account_keypair(&seed).address();
                 let shown = read(self.state());
                 if shown.account_address == me && (!shown.shield.loaded || shown.shield.owner != me)
@@ -211,7 +211,7 @@ impl Worker<'_> {
                     threshold,
                     window_secs,
                 };
-                match co_pilot::set_shield(&path, &seed, wanted) {
+                match recipient_shield::set_shield(&path, &seed, wanted) {
                     Ok((outcome, book)) => {
                         let at_once = if book.policy_at(now).enabled {
                             "Your scam shield is on."
@@ -230,13 +230,13 @@ impl Worker<'_> {
                     Err(e) => self.fail(io_err(e)),
                 }
             }
-            ShieldCommand::KeepAsIs => match co_pilot::keep_shield(&path, &seed) {
+            ShieldCommand::KeepAsIs => match recipient_shield::keep_shield(&path, &seed) {
                 Ok(true) => self.ok("The waiting change is withdrawn. Nothing changes."),
                 Ok(false) => {}
                 Err(e) => self.fail(io_err(e)),
             },
             ShieldCommand::SetCoPilot { name, to } => {
-                match co_pilot::set_co_pilot(&path, &seed, &name, &to, ep) {
+                match recipient_shield::set_co_pilot(&path, &seed, &name, &to, ep) {
                     Ok(outcome) => {
                         let name = name.trim();
                         let at_once = format!(
@@ -250,7 +250,7 @@ impl Worker<'_> {
                     Err(e) => self.fail(io_err(e)),
                 }
             }
-            ShieldCommand::RemoveCoPilot => match co_pilot::clear_co_pilot(&path, &seed) {
+            ShieldCommand::RemoveCoPilot => match recipient_shield::clear_co_pilot(&path, &seed) {
                 Ok(outcome) => {
                     if let Some(m) = outcome_text(
                         outcome,
@@ -264,7 +264,7 @@ impl Worker<'_> {
                 Err(e) => self.fail(io_err(e)),
             },
             ShieldCommand::Trust { name, address } => {
-                match co_pilot::trust_recipient(&path, &seed, &name, &address) {
+                match recipient_shield::trust_recipient(&path, &seed, &name, &address) {
                     Ok(()) => {
                         let window = read(self.state()).shield.policy.window_secs;
                         self.ok(format!(
@@ -277,7 +277,7 @@ impl Worker<'_> {
                 }
             }
             ShieldCommand::Untrust(address) => {
-                match co_pilot::untrust_recipient(&path, &seed, &address) {
+                match recipient_shield::untrust_recipient(&path, &seed, &address) {
                     Ok(_) => self.ok("No longer trusted."),
                     Err(e) => self.fail(io_err(e)),
                 }
@@ -292,7 +292,7 @@ impl Worker<'_> {
                 if !self.spendable_check(fee()) {
                     return;
                 }
-                match copilot_chain::register_copilot(&seed, code.trim(), ep) {
+                match cosigner_cancel::register_copilot(&seed, code.trim(), ep) {
                     Ok(_) => self.ok(
                         "Registered. Your co-pilot can now cancel a payment you make with a cancel window, while its window is open.",
                     ),
@@ -304,7 +304,7 @@ impl Worker<'_> {
                 if !self.spendable_check(fee()) {
                     return;
                 }
-                match copilot_chain::unregister_copilot(&seed, ep) {
+                match cosigner_cancel::unregister_copilot(&seed, ep) {
                     Ok(_) => self.ok(
                         "Asked the network to remove your co-pilot. It takes effect after the wait shown; payments made before then keep them.",
                     ),
@@ -312,7 +312,7 @@ impl Worker<'_> {
                 }
             }
             ShieldCommand::ShowUndoCode(send_id) => {
-                let code = co_pilot::undo_code_for(&seed, &send_id);
+                let code = recipient_shield::undo_code_for(&seed, &send_id);
                 mutate(self.state(), |st| {
                     st.shield.undo_code = Some((send_id, code))
                 });
@@ -326,7 +326,7 @@ impl Worker<'_> {
                 private_address,
             } => {
                 network = true;
-                match co_pilot::add_ward(&path, &seed, &name, &who, &private_address, ep) {
+                match recipient_shield::add_ward(&path, &seed, &name, &who, &private_address, ep) {
                     Ok(_) => self.ok(format!(
                         "You now look after {}. Their app tells yours when the shield holds a payment.",
                         name.trim()
@@ -336,7 +336,7 @@ impl Worker<'_> {
             }
             ShieldCommand::RemoveWard(address) => {
                 // Core has no call for this; the book's format is public.
-                let res = co_pilot::load_book(&path, &seed).and_then(|mut book| {
+                let res = recipient_shield::load_book(&path, &seed).and_then(|mut book| {
                     book.wards.retain(|w| w.address != address);
                     book.notes.retain(|n| n.ward != Some(address));
                     book.save(&path, &seed)
@@ -351,7 +351,7 @@ impl Worker<'_> {
                 if !self.spendable_check(fee().saturating_add(fee())) {
                     return;
                 }
-                match co_pilot::request_undo(&path, &seed, &send_id, ep) {
+                match recipient_shield::request_undo(&path, &seed, &send_id, ep) {
                     Ok(_) => self.ok(
                         "Asked. Their app shows your request, and they cancel with one click. Call them too.",
                     ),
@@ -360,12 +360,12 @@ impl Worker<'_> {
             }
             ShieldCommand::CancelWatched(send_id) => {
                 network = true;
-                let Some(sender) = copilot_chain::watched_sender(&path, &seed, &send_id) else {
+                let Some(sender) = cosigner_cancel::watched_sender(&path, &seed, &send_id) else {
                     return self.fail(
                         "The network doesn't confirm that someone you look after made that payment. Nothing was cancelled.",
                     );
                 };
-                match copilot_chain::copilot_cancel(&seed, &send_id, &sender, ep) {
+                match cosigner_cancel::copilot_cancel(&seed, &send_id, &sender, ep) {
                     Ok(_) => self.ok("Cancelled. The money is back in their wallet."),
                     Err(why) => self.fail(format!(
                         "Couldn't cancel: {why}. This works only if they registered your code before making the payment. You can still ask them to cancel."
@@ -381,7 +381,7 @@ impl Worker<'_> {
                     Some(c) if !c.verify(&self.chain()) => self.fail(
                         "That cancel code wasn't signed by the wallet it names. It can't cancel anything.",
                     ),
-                    Some(_) => match co_pilot::undo_with_code(code.trim(), ep) {
+                    Some(_) => match recipient_shield::undo_with_code(code.trim(), ep) {
                         Ok(_) => self.ok("Cancelled. The money is back in their wallet."),
                         Err(why) => self.fail(format!("Couldn't cancel: {why}")),
                     },

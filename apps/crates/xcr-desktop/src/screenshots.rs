@@ -52,7 +52,7 @@ use std::time::Instant;
 use eframe::egui::{self, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_types::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
+use xcr_primitives::{Address, Amount, Hash32, PendingWithdrawal, VaultState};
 use xcr_wallet::community::{
     CommunitySnapshot, GroupPledgeView, HeldPaymentRecord, HeldPaymentView, HeldStatus,
     PledgeOutcome,
@@ -176,7 +176,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
         tills: crate::tills::demo_tills(me, ActiveNetworkMode::PracticeTestnet),
         warranty: crate::warranty::demo::demo_warranties(me, ActiveNetworkMode::PracticeTestnet),
         lightning,
-        atomic_swaps: xcr_wallet::swaps::AtomicSwapSnapshot {
+        atomic_swaps: xcr_wallet::atomic_swaps::AtomicSwapSnapshot {
             htlcs,
             ..Default::default()
         },

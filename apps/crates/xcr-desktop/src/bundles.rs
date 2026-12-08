@@ -43,11 +43,11 @@
 //! every step before anything is signed.
 
 use eframe::egui::{self, RichText};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     BUNDLE_ALL_OR_NOTHING_NOTE, BundleStep, DraftToken, MAX_BUNDLE_STEPS, StepKind,
     bundle_review_lines, check_bundle, draft_step,
 };
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::converting_pay::levels;
@@ -173,7 +173,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
                             let txt = format!(
                                 "{} (you have {})",
                                 a.ticker,
-                                xcr_types::group_thousands(a.owner_balance)
+                                xcr_primitives::group_thousands(a.owner_balance)
                             );
                             ui.selectable_value(&mut st.token, Some(a.asset_id), txt);
                         }

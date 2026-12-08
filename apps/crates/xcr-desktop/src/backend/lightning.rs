@@ -53,10 +53,10 @@ use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{htlc_lock_signing_digest, random_salt16};
-use xcr_types::{Address, Amount, Hash32};
-use xcr_wallet::swaps::{self, HtlcView, map_wire_htlcs};
+use xcr_wallet::atomic_swaps::{self, HtlcView, map_wire_htlcs};
 
 use super::snapshot::ActiveNetworkMode;
 use super::worker::{Worker, fee, network_error, now_secs};
@@ -184,7 +184,7 @@ impl Worker<'_> {
                 preimage,
             } => self.claim_with_proof(&seed, escrow_id, preimage),
             LightningCommand::TakeBack(id) => {
-                match receipt(swaps::refund_htlc(id, self.endpoint())) {
+                match receipt(atomic_swaps::refund_htlc(id, self.endpoint())) {
                     Ok(_) => {
                         let _ = self.fresh_htlcs();
                         self.ok("Taken back. The XCR is in your wallet again.");
@@ -275,7 +275,7 @@ impl Worker<'_> {
             .collect();
         drop(st);
         for item in due {
-            if receipt(swaps::refund_htlc(item.escrow_id, self.endpoint())).is_ok() {
+            if receipt(atomic_swaps::refund_htlc(item.escrow_id, self.endpoint())).is_ok() {
                 self.record(
                     seed,
                     "voucher_in",

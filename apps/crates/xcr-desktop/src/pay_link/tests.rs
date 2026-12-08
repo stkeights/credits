@@ -37,8 +37,8 @@
 //! (xcr-ui `crates/xcr-mobile/tests/pay_links.rs`), so both apps read every link alike.
 
 use xcr_crypto::StealthKeypair;
+use xcr_primitives::Amount;
 use xcr_sdk::PaymentRequestUri;
-use xcr_types::Amount;
 
 use super::{LinkError, MAX_LINK_BYTES, PAY_PAGE, is_web_link, parse_link, web_link};
 
@@ -82,7 +82,9 @@ fn a_payment_request_opens_in_both_forms() {
     );
 
     // Bare recipients of every kind, with an invoice reference and other amount forms.
-    let shop = opens("xcr:address:9f2c41aa0b7e?bits=1500&inv=POS-104");
+    let shop_addr =
+        xcr_crypto::format_payable_address(&xcr_primitives::Address::from_bytes([0x9f; 32]));
+    let shop = opens(&format!("xcr:{shop_addr}?bits=1500&inv=POS-104"));
     assert_eq!(shop.amount, Some(Amount::from_bits(1500)));
     assert_eq!(shop.invoice.as_deref(), Some("POS-104"));
     assert_eq!(

@@ -46,11 +46,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::offline_allowance::{
     OFFLINE_CLAIM_WINDOW_SECS, OFFLINE_CLOSE_DELAY_SECS, OFFLINE_PAYMENT_PREFIX,
 };
 use xcr_sdk::{QrCode, format_utc_minute, hex_encode, parse_decimal_xcr};
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::offline::{
     ALLOWANCE_DAY_CHOICES, OFFLINE_RECEIVE_HINT, OfflineAction, OfflineCtx, RELAY_PREFIX,
     ReceivedStatus, RelayStatus, ShowCode, load_on_chain, offline_receive_link,
@@ -79,7 +79,7 @@ pub struct OfflineUi {
     relay_to: String,
     relay_amount: String,
     /// The code whose text messages were copied, until the person says they sent them all.
-    sms_copied: Option<xcr_types::Hash32>,
+    sms_copied: Option<xcr_primitives::Hash32>,
     pass_on: String,
     qr: Vec<(String, QrCode)>,
     receive_qr: Option<(String, QrCode)>,
@@ -869,7 +869,7 @@ mod tests {
             ..UiSnapshot::default()
         };
         let code = xcr_wallet::offline::ShowCode {
-            id: xcr_types::Hash32([5; 32]),
+            id: xcr_primitives::Hash32([5; 32]),
             to: Address::from_bytes([0x7c; 32]),
             amount: Amount::from_credits(3).unwrap(),
             text: String::from("xcrrelay1_abc"),

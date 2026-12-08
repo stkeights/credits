@@ -42,7 +42,7 @@
 //! form on the left, where the eye starts, and the cards already issued on the right.
 
 use eframe::egui;
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 use xcr_ui::{Banner, Button, Icon, TextField, TextRole, Tone, space};
 use xcr_wallet::deed_fee;
 
@@ -486,8 +486,9 @@ pub(crate) fn hand_over(
 ) {
     let th = cx.th;
     let text = share_text(card, deed_id);
-    let parts = xcr_sdk::text_parts::split_into_parts(&text, xcr_sdk::text_parts::QR_PART_CHARS)
-        .unwrap_or_default();
+    let parts =
+        xcr_sdk::multipart_qr::split_into_parts(&text, xcr_sdk::multipart_qr::QR_PART_CHARS)
+            .unwrap_or_default();
     animated_qr(ui, &th.pal, qr, &parts, 240.0);
     kit::copy_field(ui, &th, "The card", &text, true);
 }
@@ -552,7 +553,7 @@ pub(crate) fn card_details(
             ui,
             &th,
             "Shop's address",
-            &xcr_types::hex_encode(a.as_bytes()),
+            &xcr_primitives::hex_encode(a.as_bytes()),
             true,
         );
     } else if !card.shop.is_empty() {

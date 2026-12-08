@@ -42,8 +42,8 @@ use std::sync::mpsc;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_net_link::NodeRpcRequest;
-use xcr_types::{Address, Amount, Hash32};
+use xcr_p2p::NodeRpcRequest;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_wallet::offline::{RelayStatus, RelayView, relay_code};
 
 use super::outbox::{OutboxCommand, Trigger};
@@ -58,7 +58,7 @@ use crate::outbox::{
 fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
     let to = Address::from_bytes([0x5a; 32]);
     let amount = Amount::from_credits(credits).unwrap();
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     let chain = xcr_consensus::NetworkProfile::TestnetBeta.chain_domain();
     let (sender, sender_pubkey, tx_id, signature_bytes) =
         xcr_sdk::sign_parallel_lane_pay(&chain, &seed, &to, lane, 0, amount, fee).unwrap();

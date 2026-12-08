@@ -38,10 +38,10 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
+use xcr_primitives::{LEGACY_BPS_TOTAL, MAX_LEGACY_RECIPIENTS};
 use xcr_sdk::MAX_LEGACY_NOTE_TEXT_BYTES;
-use xcr_types::{LEGACY_BPS_TOTAL, MAX_LEGACY_RECIPIENTS};
 use xcr_ui::{Button, space};
-use xcr_wallet::legacy_cli::parse_legacy_recipient_specs;
+use xcr_wallet::inheritance::parse_legacy_recipient_specs;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::kit;

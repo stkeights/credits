@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::{env, fs};
 
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;

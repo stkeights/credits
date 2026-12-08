@@ -264,6 +264,9 @@ pub fn checksum_fits(bytes33: &[u8; 33]) -> bool {
 /// app shows, or the full address, with or without spaces. `None` when it isn't one.
 pub fn parse_address(text: &str) -> Option<Vec<u8>> {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(addr) = xcr_crypto::parse_payable_address(&compact) {
+        return Some(addr.as_bytes().to_vec());
+    }
     let lower = compact.to_ascii_lowercase();
     let hex = lower.strip_prefix("address:").unwrap_or(&lower);
     if hex.len() < 12 || hex.len() > 64 || !hex.len().is_multiple_of(2) {

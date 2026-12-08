@@ -35,12 +35,12 @@
 //! Shared Desktop state models for Credits 4.0 On-Chain Safety Vaults, Heartbeat Legacy Split
 //! Plans, and Shamir `k`-of-`n` Guardian Share Backups.
 
-use xcr_net_link::{LegacyOwnerStatusWire, VaultInfoWire};
-use xcr_sdk::MAX_LEGACY_NOTE_TEXT_BYTES;
-use xcr_types::{
+use xcr_p2p::{LegacyOwnerStatusWire, VaultInfoWire};
+use xcr_primitives::{
     Address, Hash32, LEGACY_BPS_TOTAL, MAX_LEGACY_RECIPIENTS, PendingWithdrawal, VaultState,
 };
-use xcr_wallet::legacy_cli::{
+use xcr_sdk::MAX_LEGACY_NOTE_TEXT_BYTES;
+use xcr_wallet::inheritance::{
     DiscoveredFinalizedLegacy, LegacyRecipientSpec, parse_legacy_recipient_specs,
     parse_percent_to_bps,
 };
@@ -148,7 +148,7 @@ pub fn format_epochs_window(epochs: u64) -> String {
         if n == 1 {
             format!("1 {one}")
         } else {
-            format!("{} {one}s", xcr_types::group_thousands(n))
+            format!("{} {one}s", xcr_primitives::group_thousands(n))
         }
     };
     if epochs >= EPOCHS_PER_DAY && epochs.is_multiple_of(EPOCHS_PER_DAY) {
@@ -275,7 +275,7 @@ pub fn compile_legacy_recipient_specs(
 
 #[cfg(test)]
 mod tests {
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     use super::*;
 

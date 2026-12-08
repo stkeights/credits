@@ -41,7 +41,7 @@
 //! 1. Desktop's own node for the active network, when it is running **and** the background
 //!    poller has seen it caught up with the network ([`caught_up`]).
 //! 2. Otherwise the fallback, [`fallback_rpc_endpoint`]: a node from Desktop's own list for the
-//!    network ([`xcr_net_link::PeerBook`], saved in the app folder). The built-in servers only
+//!    network ([`xcr_p2p::PeerBook`], saved in the app folder). The built-in servers only
 //!    introduce Desktop to other nodes; they answer wallet requests only while it knows no other.
 //!
 //! A node that has just started still holds an empty or old ledger, and would show wrong
@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, PeerBook};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PeerBook};
 
 use super::{ActiveNetworkMode, MAINNET_SEEDS, PollerRpcPool, TESTNET_SEEDS};
 
@@ -203,7 +203,7 @@ pub(crate) fn introduce_if_short(mode: ActiveNetworkMode) {
         ActiveNetworkMode::PracticeTestnet => 9501,
         ActiveNetworkMode::MainnetLiveOrStandby => 9500,
     };
-    let nearby = xcr_net_link::find_nearby_nodes(&[port], Duration::from_millis(800));
+    let nearby = xcr_p2p::find_nearby_nodes(&[port], Duration::from_millis(800));
     for addr in &nearby {
         copy.add_nearby(*addr);
     }

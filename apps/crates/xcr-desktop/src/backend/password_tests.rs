@@ -37,15 +37,13 @@
 //! opens it) exactly as the real wallet changes its own: same checks, same words, and only its
 //! own slot of the file is re-sealed.
 
+use xcr_sdk::keystore_v6::{KEYSTORE_HEADER_LEN, KEYSTORE_SLOT_LEN};
 use xcr_sdk::open_paired_wallet;
 
 use super::test_app::{App, PASSWORD, PIN, in_decoy};
 use super::{UserCommand, guards_test_lock};
 
 const NEW: &str = "a much longer passphrase";
-
-/// One slot of the two-slot file: salt, nonce, sealed seed and tag.
-const SLOT_LEN: usize = 16 + 8 + 32 + 16;
 
 fn change(app: &App, current: Option<&str>, new: &str) -> String {
     app.run(UserCommand::ChangeWalletPassword {
@@ -66,7 +64,9 @@ fn unlock(app: &App, password: &str) -> String {
 fn slot_bytes(app: &App, password: &str) -> Vec<u8> {
     let raw = std::fs::read(app.wallet()).unwrap();
     let slot = open_paired_wallet(&raw, password).unwrap().slot.unwrap();
-    raw[8 + slot * SLOT_LEN..8 + (slot + 1) * SLOT_LEN].to_vec()
+    raw[KEYSTORE_HEADER_LEN + slot * KEYSTORE_SLOT_LEN
+        ..KEYSTORE_HEADER_LEN + (slot + 1) * KEYSTORE_SLOT_LEN]
+        .to_vec()
 }
 
 #[test]

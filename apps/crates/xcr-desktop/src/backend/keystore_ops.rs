@@ -37,9 +37,9 @@
 use std::fs;
 use std::time::Duration;
 
-use xcr_net_link::{NodeRpcRequest, rpc_call};
+use xcr_p2p::{NodeRpcRequest, rpc_call};
+use xcr_primitives::Amount;
 use xcr_sdk::{PLAIN_WALLET_MAGIC, ZeroizingSeed, decode_mnemonic_24};
-use xcr_types::Amount;
 
 use super::UnlockedSeed;
 use super::command::UserCommand;
@@ -97,7 +97,7 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
 
         let encrypted = if let Some(pw) = password.filter(|p| !p.is_empty()) {
             // Independent random salt: the salt is stored in clear, so it must never be seed bytes.
-            // Two slots, the other one random, like every wallet file (`xcr_sdk::duress`).
+            // Two slots, the other one random, like every wallet file (`xcr_sdk::keystore_v6`).
             match xcr_sdk::seal_paired_wallet(&seed_bytes, &pw) {
                 Ok(bytes) => {
                     let _ = fs::write(wallet_file, bytes);

@@ -39,9 +39,9 @@ use std::sync::mpsc;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::group_tabs::{Group, MAX_EXPENSE_MEMO_BYTES};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount, Hash32};
 
 use super::expense::{Form, choose};
 use super::group::{my_standing, standing};

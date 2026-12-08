@@ -149,7 +149,7 @@ pub(super) fn render_spread_bot(
                     ui.ctx(),
                     Review::new("You're stopping the spread bot", "Stop bot", UserCommand::StopSpreadBot)
                         .summary("You stop the bot and take away its trading key.")
-                        .line("Network fee", snap.display_amount(xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)))
+                        .line("Network fee", snap.display_amount(xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)))
                         .detail("Orders it already placed stay on the book until they fill or you cancel them."),
                 );
             }
@@ -299,7 +299,7 @@ fn start_review(
         "Order size",
         format!(
             "{} {per}",
-            xcr_types::group_thousands(ex_ui.bot_units_per_side)
+            xcr_primitives::group_thousands(ex_ui.bot_units_per_side)
         ),
     )
     .line(

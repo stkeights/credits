@@ -40,8 +40,8 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_types::Hash32;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::Hash32;
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::IssuedKey;
 use xcr_wallet::payments::PaymentsAction;
 
@@ -145,7 +145,7 @@ fn covering_a_friends_fee_shows_what_you_pay_before_sending() {
     let chain = unlocked().active_mode.chain_domain();
     let (tx, rx) = mpsc::channel();
     let shop = Address::from_bytes([0x77; 32]);
-    let req = xcr_sdk::checkout::FeeCoverRequest::build(
+    let req = xcr_sdk::merchant_checkout::FeeCoverRequest::build(
         &chain,
         &[0x61; 32],
         shop,
@@ -264,7 +264,8 @@ fn codes_pasted_into_the_send_box_move_to_their_card() {
 #[test]
 fn paying_a_pay_button_reviews_the_websites_choice() {
     let (tx, rx) = mpsc::channel();
-    let button = xcr_sdk::checkout::PayButton::standard("@cafe.xcr", "2.50", "Sticker pack");
+    let button =
+        xcr_sdk::merchant_checkout::PayButton::standard("@cafe.xcr", "2.50", "Sticker pack");
     let mut snap = unlocked();
     snap.balance = Amount::from_credits(10).unwrap();
     snap.payments.pay_button = Some(xcr_wallet::payments::OpenedPayButton {
@@ -298,7 +299,7 @@ fn paying_a_pay_button_reviews_the_websites_choice() {
 #[test]
 fn a_dollar_invoice_is_reviewed_with_its_xcr_price_and_limit() {
     let (tx, rx) = mpsc::channel();
-    let invoice = xcr_sdk::checkout::LocalCurrencyInvoice {
+    let invoice = xcr_sdk::merchant_checkout::LocalCurrencyInvoice {
         recipient: String::from("@cafe.xcr"),
         currency: String::from("USD"),
         fiat_cents: 1_500,

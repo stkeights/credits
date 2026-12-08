@@ -44,9 +44,9 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use xcr_sdk::co_pilot::{DEFAULT_SHIELD_WINDOW_SECS, ShieldDecision, ShieldPolicy};
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
+use xcr_sdk::recipient_shield::{DEFAULT_SHIELD_WINDOW_SECS, ShieldDecision, ShieldPolicy};
 use xcr_ui::{Banner, Button, Icon, StatusChip, TextField, Theme, Tone, space};
 use xcr_wallet::cancellable::{WINDOW_CHOICES_SECS, time_left_label, window_label};
 

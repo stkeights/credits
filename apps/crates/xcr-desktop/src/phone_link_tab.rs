@@ -79,7 +79,7 @@ pub struct PhoneLinkUi {
     pub changing_port: bool,
     qr: Option<(String, QrCode)>,
     /// The wallet and network the card last asked the backend to read.
-    asked: Option<(xcr_types::Address, ActiveNetworkMode)>,
+    asked: Option<(xcr_primitives::Address, ActiveNetworkMode)>,
 }
 
 fn state_id() -> egui::Id {

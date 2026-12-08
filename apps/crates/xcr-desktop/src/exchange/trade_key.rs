@@ -40,9 +40,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use xcr_crypto::{Keypair, PublicKey, domain_hash};
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{KEY_ROLE_TRADE_ONLY, sign_restricted_key_use_with_fee};
-use xcr_types::{Address, Amount, Hash32};
 
 use super::random_salt16;
 
@@ -58,7 +58,7 @@ pub fn trade_key_pubkey(proxy_seed: &[u8; 32]) -> PublicKey {
 /// Places a limit order strictly via the non-withdrawal `KEY_ROLE_TRADE_ONLY` delegate key.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_proxy_dex_quote(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     proxy_seed: &[u8; 32],
     owner: Address,
     asset_id: Hash32,

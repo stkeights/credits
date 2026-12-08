@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 use xcr_wallet::wallet_safety::{self, SafetyAction};
 
 use crate::backend::{

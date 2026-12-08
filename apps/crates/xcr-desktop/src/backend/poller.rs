@@ -42,13 +42,13 @@ use std::time::{Duration, Instant};
 use xcr_consensus::{
     GenesisStandbyStatus, MAINNET_BTC_GENESIS_CHECKPOINT, VerifiableGenesisBeacon,
 };
-use xcr_net_link::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_node::{
     gpu_zk_device_name, is_gpu_zk_boost_enabled, local_gpu_zk_evals_per_sec,
     local_ponc_epoch_weight, local_ponc_hashrate_hps,
 };
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::ZeroizingSeed;
-use xcr_types::{Address, Amount};
 use xcr_wallet::cli_scan_and_claim_stealth_v2_with_seed;
 
 use super::dex_ops::refresh_exchange_snapshot;

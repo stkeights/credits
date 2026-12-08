@@ -39,7 +39,7 @@ use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_types::Address;
+use xcr_primitives::Address;
 use xcr_wallet::{
     DeedView, EndorsementView, check_deed_fields, check_endorsement_fields, deed_fee,
 };
@@ -194,7 +194,7 @@ fn content_verdict(deed: &DeedView, pasted: &str) -> (bool, String) {
 }
 
 fn hex(a: &Address) -> String {
-    xcr_types::hex_encode(a.as_bytes())
+    xcr_primitives::hex_encode(a.as_bytes())
 }
 
 /// "you" for this wallet, else the short address.
@@ -830,7 +830,7 @@ pub fn render_deposit_filter_card(ui: &mut egui::Ui, cx: &Cx, st: &mut Ownership
                 .desired_width(ui.available_width() - 16.0),
         );
         let min = if st.filter_min.trim().is_empty() {
-            Some(xcr_types::Amount::ZERO)
+            Some(xcr_primitives::Amount::ZERO)
         } else {
             xcr_sdk::parse_decimal_xcr(st.filter_min.trim())
         };
@@ -900,7 +900,7 @@ mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use xcr_types::{Amount, Hash32};
+    use xcr_primitives::{Amount, Hash32};
     use xcr_wallet::EndorsementView;
 
     fn me() -> Address {

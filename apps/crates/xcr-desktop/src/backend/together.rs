@@ -41,8 +41,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{parse_decimal_xcr, random_salt16};
-use xcr_types::{Amount, Hash32};
 use xcr_wallet::cli_held_payment_claim_with_seed;
 use xcr_wallet::community::{
     CommunityBook, PollChoice, burn_with_seed, check_burn, community_book_path, group_pledge_close,
@@ -193,7 +193,7 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
         }
         ok
     };
-    let fee = Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
 
     match cmd {
         TogetherCommand::Refresh => refresh(),

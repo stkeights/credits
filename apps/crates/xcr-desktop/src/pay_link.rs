@@ -57,8 +57,8 @@
 
 use std::fmt;
 
+use xcr_primitives::Amount;
 use xcr_sdk::{PaymentRequestUri, parse_decimal_xcr, parse_recipient};
-use xcr_types::Amount;
 
 use crate::untrusted;
 
@@ -211,8 +211,11 @@ fn parse_request(request: &str) -> Result<PaymentRequestUri, LinkError> {
         Some(parts) => parts,
         None => (body, ""),
     };
-    if target.is_empty()
-        || target
+    let check = strip_prefix_ignore_case(target, "address/private:")
+        .or_else(|| strip_prefix_ignore_case(target, "address/shielded:"))
+        .unwrap_or(target);
+    if check.is_empty()
+        || check
             .bytes()
             .any(|b| matches!(b, b'%' | b'?' | b'&' | b'=' | b'#' | b'/' | b'\\'))
     {

@@ -53,7 +53,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::community::{
     GroupPledgeView, HeldPaymentView, MAX_TITLE_BYTES, POLL_TOPICS, POLLS_CHANGE_NO_RULE,
     PledgeOutcome, PollChoice, PollView, UPGRADES_DOC_URL, poll_topic_label,
@@ -864,7 +864,7 @@ fn burn_card(
                                     format!(
                                         "{} (you hold {})",
                                         a.ticker,
-                                        xcr_types::group_thousands(a.owner_balance)
+                                        xcr_primitives::group_thousands(a.owner_balance)
                                     ),
                                 )
                                 .clicked()
@@ -1270,7 +1270,7 @@ mod tests {
                 held: vec![HeldPaymentView {
                     record: HeldPaymentRecord {
                         claim_id: Hash32([7; 32]),
-                        recipient: xcr_types::Address::from_bytes([8; 32]),
+                        recipient: xcr_primitives::Address::from_bytes([8; 32]),
                         amount: Amount::from_credits(2).unwrap(),
                         expiry_unix: now - 10,
                     },

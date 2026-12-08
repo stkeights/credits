@@ -43,8 +43,8 @@
 
 use std::path::PathBuf;
 
-use xcr_net_link::NodeRpcResponse;
-use xcr_types::Hash32;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::Hash32;
 use xcr_wallet::ownership_panel::journal_file_name;
 use xcr_wallet::{
     DeedView, deed_fee, issue_deed_with_seed, list_deeds_and_endorsements,

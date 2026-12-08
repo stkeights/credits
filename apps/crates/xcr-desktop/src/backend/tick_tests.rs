@@ -35,7 +35,7 @@
 //! One poller tick works for one wallet: the view, the folder and the seed it reads belong
 //! together, and nothing it finds shows on another wallet's screen.
 
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use super::snapshot::{mutate_state, pass_for_view};
 use super::test_app::{App, PASSWORD, PIN};

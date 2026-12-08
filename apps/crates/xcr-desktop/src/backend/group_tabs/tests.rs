@@ -36,9 +36,9 @@
 
 use std::path::PathBuf;
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::group_tabs::{Countersignature, Group, Split};
 use xcr_sdk::{account_keypair, parse_decimal_xcr};
-use xcr_types::{Address, Amount};
 use xcr_wallet::group_tabs::{
     add_expense, create_group, export_tab, import_codes, join_group, parse_split,
 };
@@ -221,7 +221,7 @@ fn a_split_names_members_by_address_so_shared_names_cannot_be_mixed_up() {
     // The screen tells the two apart as well.
     let names = super::view::member_names(&group);
     assert_ne!(names[&a], names[&b]);
-    assert!(names[&a].starts_with("Alex (address:"));
+    assert_eq!(names[&a], format!("Alex ({})", a.short_hex()));
 }
 
 #[test]

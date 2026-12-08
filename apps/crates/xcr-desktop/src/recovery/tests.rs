@@ -179,7 +179,8 @@ fn one_missing_word_has_a_few_candidates_and_the_right_one_is_among_them() {
         assert!(decode_mnemonic_24(&c.words).is_ok(), "core disagrees");
         assert_eq!(c.filled.len(), 1);
         assert_eq!(c.filled[0].0, 6);
-        assert!(c.address.starts_with("address:"));
+        assert_eq!(c.address.len(), 12);
+        assert!(c.address.bytes().all(|b| b.is_ascii_hexdigit()));
     }
     let right = found.iter().find(|c| c.words == words).unwrap();
     assert_eq!(right.filled[0].1, list[6]);
@@ -351,7 +352,7 @@ fn addresses_are_read_as_the_app_shows_them() {
         Some(vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab])
     );
     assert_eq!(
-        phrase::parse_address(" XCR1_0123 4567 89AB "),
+        phrase::parse_address(" ADDRESS:0123 4567 89AB "),
         Some(vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab])
     );
     assert_eq!(

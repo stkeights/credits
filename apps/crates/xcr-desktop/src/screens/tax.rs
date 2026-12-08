@@ -76,7 +76,7 @@ pub struct TaxUi {
     /// When the spreadsheet was copied, and how many payments it held.
     copied: Option<(Instant, usize)>,
     /// The report last asked for (wallet, network, year), so it is asked for once.
-    requested: Option<(xcr_types::Address, ActiveNetworkMode, i64)>,
+    requested: Option<(xcr_primitives::Address, ActiveNetworkMode, i64)>,
 }
 
 impl TaxUi {

@@ -60,7 +60,7 @@ pub mod sample;
 mod tests;
 
 use eframe::egui;
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 use xcr_ui::{Icon, StatusChip, TextRole, Tone};
 
 use crate::backend::UiSnapshot;

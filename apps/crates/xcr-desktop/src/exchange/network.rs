@@ -36,11 +36,11 @@
 
 use std::net::SocketAddr;
 
-use xcr_net_link::{
+use xcr_p2p::{
     AssetWireRecord, LiquidityPoolWireRecord, NodeRpcRequest, NodeRpcResponse, OrderWireRecord,
     PriceFeedWireRecord,
 };
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use crate::backend::{PollerRpcPool, rpc_call_prefer_primary_pooled};
 

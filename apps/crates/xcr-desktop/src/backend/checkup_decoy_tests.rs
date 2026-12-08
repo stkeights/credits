@@ -37,7 +37,7 @@
 //! wallet that never set anything up: no step names the duress PIN or Silent SOS, and what the
 //! real wallet did (its phrase checked, its scam shield on) is simply "not yet" there.
 
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use super::shield::ShieldCommand;
 use super::test_app::{App, PASSWORD, PIN, in_decoy};
@@ -84,7 +84,7 @@ fn a_decoys_checkup_looks_like_a_wallet_with_nothing_set_up() {
     app.run(UserCommand::Shield(ShieldCommand::Set {
         on: true,
         threshold: Amount::from_credits(50).unwrap(),
-        window_secs: xcr_sdk::co_pilot::DEFAULT_SHIELD_WINDOW_SECS,
+        window_secs: xcr_sdk::recipient_shield::DEFAULT_SHIELD_WINDOW_SECS,
     }));
     let real = seen(&app.snap());
     assert!(real[0].1, "the phrase check counts: {real:?}");

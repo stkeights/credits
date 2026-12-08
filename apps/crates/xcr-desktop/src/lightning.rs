@@ -57,8 +57,8 @@
 //! The same rules, words and code as Credits Mobile's `core::lightning`, so a payer on one app
 //! and the person with Lightning on the other read each other's codes.
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{hex_decode_array, hex_encode};
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::backend::ActiveNetworkMode as Network;
 use crate::untrusted;
@@ -82,8 +82,8 @@ pub const MAX_CODE_LEN: usize = 2_120;
 /// `cli_lock_xcr_to_bolt11`).
 pub const INVOICE_MARGIN_SECS: u64 = 60;
 /// The shortest time limit a payer locks for: with less, nobody has time to pay the invoice
-/// and claim (core's shortest swap lock, `xcr_wallet::swaps::MIN_TIMELOCK_SECS`).
-pub const MIN_LOCK_SECS: u64 = xcr_wallet::swaps::MIN_TIMELOCK_SECS;
+/// and claim (core's shortest swap lock, `xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS`).
+pub const MIN_LOCK_SECS: u64 = xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS;
 /// The longest: an invoice that lasts a week would otherwise hold the XCR for a week when
 /// nobody pays it.
 pub const MAX_LOCK_SECS: u64 = 86_400;
@@ -214,7 +214,7 @@ pub fn lock_expiry(inv: &Invoice, now: u64) -> Result<u64, InvoiceError> {
 
 /// "1,250 sats", "1,250.5 sats".
 pub fn sats_words(msat: u64) -> String {
-    let whole = xcr_types::group_thousands(msat / 1_000);
+    let whole = xcr_primitives::group_thousands(msat / 1_000);
     let frac = msat % 1_000;
     if frac == 0 {
         format!("{whole} sats")
@@ -238,11 +238,11 @@ pub fn rate_words(centisats: u128) -> String {
     let whole = u64::try_from(centisats / 100).unwrap_or(u64::MAX);
     let frac = centisats % 100;
     if frac == 0 {
-        format!("1 XCR = {} sats", xcr_types::group_thousands(whole))
+        format!("1 XCR = {} sats", xcr_primitives::group_thousands(whole))
     } else {
         format!(
             "1 XCR = {}.{frac:02} sats",
-            xcr_types::group_thousands(whole)
+            xcr_primitives::group_thousands(whole)
         )
     }
 }

@@ -36,8 +36,8 @@
 //! recording a cost, and settling up.
 
 use eframe::egui;
+use xcr_primitives::Amount;
 use xcr_sdk::hex_encode;
-use xcr_types::Amount;
 use xcr_ui::{Banner, Icon, TextRole, space};
 
 use super::{SplitUi, expense, send};
@@ -51,7 +51,7 @@ use crate::shell::Cx;
 use crate::theme_qr::primary_button;
 
 fn fee() -> Amount {
-    Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+    Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
 /// "You owe 12.00 XCR", "You're owed 5.00 XCR", "You're settled up".
@@ -165,7 +165,7 @@ fn balances(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard) {
     }
 }
 
-fn full(a: &xcr_types::Address) -> String {
+fn full(a: &xcr_primitives::Address) -> String {
     hex_encode(a.as_bytes())
 }
 

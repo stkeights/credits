@@ -423,7 +423,7 @@ impl GpuZkBatchProver for WgpuZkProver {
 mod tests {
     use super::*;
     use xcr_ponc::{MIN_ZK_ZERO_BITS, execute_zk_fold_from_context};
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     #[test]
     fn wgpu_shader_matches_pure_rust_zk_fold_bit_for_bit() {

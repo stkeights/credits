@@ -33,14 +33,13 @@
 // ============================================================================================== //
 
 //! The cash trade panel (peer-to-peer, for a bank transfer). The escrow logic (2-of-3 vaults, tickets, co-signatures, reputation)
-//! is shared with the mobile app in [`xcr_wallet::swaps`]; this file only draws it.
+//! is shared with the mobile app in [`xcr_wallet::fiat_escrow`]; this file only draws it.
 
 use eframe::egui::{self, RichText};
-use xcr_types::Hash32;
+use xcr_primitives::Hash32;
 
-pub use xcr_wallet::swaps::{
-    FIAT_OFFER_PREFIX, FIAT_RAILS, encode_fiat_escrow_ticket, encode_pubkey_hex66,
-};
+pub use xcr_wallet::atomic_swaps::FIAT_OFFER_PREFIX;
+pub use xcr_wallet::fiat_escrow::{FIAT_RAILS, encode_fiat_escrow_ticket, encode_pubkey_hex66};
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::kit;
@@ -107,7 +106,7 @@ fn render_p2p_fiat_left_card(
     let pf = &snap.p2p_fiat;
     kit::card(ui, &kit::theme(pal), "Buy or sell for cash", |ui| {
         ui.horizontal_wrapped(|ui| {
-            // A limit that grows with finished trades, said as a fact (`xcr_wallet::swaps`
+            // A limit that grows with finished trades, said as a fact (`xcr_wallet::fiat_escrow`
             // trade_limit_xcr): 250, then 2,500, then 50,000 XCR.
             ui.label(
                 RichText::new(format!(
@@ -469,7 +468,7 @@ fn render_p2p_fiat_right_card(
 /// How a cash trade goes, step by step, with where the user's open trade stands (§6 Steps).
 fn cash_steps(ui: &mut egui::Ui, cx: &Cx) {
     use xcr_ui::Step;
-    use xcr_wallet::swaps::FiatStep;
+    use xcr_wallet::fiat_escrow::FiatStep;
     const STEPS: [Step<'static>; 4] = [
         Step {
             title: "Agree a trade",

@@ -39,9 +39,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::group_tabs::MAX_EXPENSE_MEMO_BYTES;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount, Hash32};
 use xcr_ui::{TextField, space};
 
 use crate::backend::group_tabs::{GroupTabCommand, SplitChoice, TabCard};

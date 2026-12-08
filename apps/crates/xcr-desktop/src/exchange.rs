@@ -73,7 +73,7 @@ pub use xcr_sdk::random_salt16;
 /// set `docs/GETTING_STARTED.md` names for a converting payment and Credits Mobile's Swap uses,
 /// so the same choice reads the same everywhere (one word per action, DESIGN.md §1.4).
 pub const PRICE_ROOM: [(u64, &str); 3] = [(50, "0.5%"), (100, "1%"), (300, "3%")];
-/// The swap quote lives in `xcr_sdk::liquidity_pools` so desktop and mobile quote identically.
+/// The swap quote lives in `xcr_sdk::smart_order_router` so desktop and mobile quote identically.
 pub use xcr_sdk::{BestPriceQuote as BestPricePreview, SwapVenue as BestPriceVenue};
 
 // Named only by tests elsewhere in the crate.

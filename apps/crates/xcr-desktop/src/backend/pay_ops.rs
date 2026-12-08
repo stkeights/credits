@@ -37,10 +37,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::domain_hash;
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{parse_decimal_xcr, parse_recipient};
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
-use xcr_wallet::co_pilot::{GuardedSend, send_with_shield};
+use xcr_wallet::recipient_shield::{GuardedSend, send_with_shield};
 use xcr_wallet::{
     SafeSendOutcome, cli_drop_claim_with_seed, cli_drop_create_with_seed,
     cli_held_payment_claim_with_seed, cli_register_handle_with_seed, cli_send_token_with_seed,
@@ -409,7 +409,7 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
         };
         match res {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
-                let done = format!("Sent {} {ticker}.", xcr_types::group_thousands(units));
+                let done = format!("Sent {} {ticker}.", xcr_primitives::group_thousands(units));
                 mutate_state(state, |st| set_toast(st, done, true));
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }

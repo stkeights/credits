@@ -36,9 +36,9 @@
 
 use std::net::SocketAddr;
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::{
     cli_best_price_swap_with_seed, cli_cancel_order_with_seed, cli_issue_token_with_seed,
     cli_place_order_with_seed, cli_pool_liquidity_with_seed,
@@ -332,13 +332,13 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
                 let done = if is_remove {
                     format!(
                         "Took {} pool shares out of the {ticker} pool. Your part of both sides is back in your wallet.",
-                        xcr_types::group_thousands(units_or_lp)
+                        xcr_primitives::group_thousands(units_or_lp)
                     )
                 } else {
                     format!(
                         "Put {} and {} {ticker} into the {ticker} pool.",
                         xcr_amt.format_display(),
-                        xcr_types::group_thousands(units_or_lp)
+                        xcr_primitives::group_thousands(units_or_lp)
                     )
                 };
                 mutate_state(state, |st| set_toast(st, done, true));
@@ -402,7 +402,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
                 contract_id: minted_asset_id,
                 ..
             }) => {
-                let supply = xcr_types::group_thousands(total_supply);
+                let supply = xcr_primitives::group_thousands(total_supply);
                 let mut final_msg = format!("Made {supply} {ticker}. They're all in your wallet.");
                 if !pool_xcr.is_zero() && pool_units > 0 && pool_units <= total_supply {
                     let lp_salt = random_salt16("XCR.DESKTOP.INIT_POOL.V1");
@@ -420,7 +420,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
                         final_msg = format!(
                             "Made {supply} {ticker} and opened its pool with {} and {} {ticker}.",
                             pool_xcr.format_display(),
-                            xcr_types::group_thousands(pool_units)
+                            xcr_primitives::group_thousands(pool_units)
                         );
                     }
                 }

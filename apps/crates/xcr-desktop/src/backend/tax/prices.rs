@@ -45,9 +45,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::ActivityEntry;
 use xcr_sdk::history::EncryptedActivityLog;
-use xcr_types::{Address, Amount};
 
 use super::report::{CURRENCIES, Method, entry_key, flow};
 

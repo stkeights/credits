@@ -72,7 +72,7 @@ pub(super) fn render_pool_add_card(
                         "In the pool: {} and {} · {} shares",
                         snap.display_amount(pool.reserve_xcr),
                         format_units(pool.reserve_asset, &asset.ticker, snap.hide_figures),
-                        xcr_types::group_thousands(pool.total_lp_shares)
+                        xcr_primitives::group_thousands(pool.total_lp_shares)
                     ))
                     .small(),
                 );

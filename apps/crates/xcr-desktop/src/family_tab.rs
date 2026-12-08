@@ -46,10 +46,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::family_accounts::{FamilyJoinCode, key_fingerprint};
 use xcr_sdk::guardian_keys::{GUARDIAN_ROTATION_DELAY_SECS, GuardianRecord};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::family::{AccountView, FamilyAction};
 use xcr_wallet::guardian::{GuardianAction, GuardianStatus};
 use xcr_wallet::payments::{KeyStatus, PaymentsCtx};
@@ -579,7 +579,7 @@ fn set_up_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
         .line("Network", network_label(snap.active_mode))
         .address(
             "Their own address",
-            xcr_types::Hash32(j.child_address.0).to_hex(),
+            xcr_primitives::Hash32(j.child_address.0).to_hex(),
         )
         .warn("Check the four groups match on their phone, so you know the code came from them.")
         .warn("They spend straight from your wallet, up to the cap, until it ends or you end it.");
@@ -1003,8 +1003,8 @@ mod tests {
 
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use xcr_primitives::Hash32;
     use xcr_sdk::family_accounts::ChildKey;
-    use xcr_types::Hash32;
     use xcr_wallet::family::FamilySpend;
     use xcr_wallet::guardian::GuardianView;
 

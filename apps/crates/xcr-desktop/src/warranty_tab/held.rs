@@ -40,7 +40,7 @@
 //! open card says everything, and the way to show it at the shop is right there.
 
 use eframe::egui;
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 use xcr_ui::{Button, EmptyState, Icon, TextRole, space};
 
 use super::{card_details, check_box, follow_wallet, hand_over, view_of};

@@ -44,11 +44,11 @@
 //! the price leaves, the bot stops and says so; it never chases the market with a key whose
 //! limits the person hasn't seen.
 
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     TradeKeyBand, TradeKeyOrderError, TradeKeyUsage, check_trade_key_order_with_caps,
     parse_decimal_xcr,
 };
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 /// How many orders a day the suggested limits allow, buys and sells together. The bot replaces
 /// an order only once it has filled, so this is ten fills on each side before the day's cap

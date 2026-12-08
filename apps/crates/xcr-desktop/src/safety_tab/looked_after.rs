@@ -44,11 +44,11 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_sdk::co_pilot::UndoCode;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
+use xcr_sdk::recipient_shield::UndoCode;
 use xcr_ui::{Banner, Button, Icon, TextField, Theme, Tone, space};
 use xcr_wallet::cancellable::time_left_label;
-use xcr_wallet::co_pilot::{NOTE_CARRIER_BITS, WatchedStatus};
+use xcr_wallet::recipient_shield::{NOTE_CARRIER_BITS, WatchedStatus};
 
 use crate::backend::shield::{ShieldCommand, WatchedRow};
 use crate::backend::{UiSnapshot, UserCommand};

@@ -41,10 +41,10 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_net_link::LegacyOwnerStatusWire;
+use xcr_p2p::LegacyOwnerStatusWire;
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::{SlotRole, encode_mnemonic_24};
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
-use xcr_types::{Address, Amount};
 
 use crate::backend::{ActiveNetworkMode, SharedUiState, UiSnapshot, UserCommand, read_state};
 use crate::review::Review;

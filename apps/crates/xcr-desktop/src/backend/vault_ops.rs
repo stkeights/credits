@@ -38,9 +38,9 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use xcr_net_link::{NodeRpcResponse, VaultInfoWire};
+use xcr_p2p::{NodeRpcResponse, VaultInfoWire};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS, PendingWithdrawal};
 use xcr_sdk::{AccountBook, parse_decimal_xcr};
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS, PendingWithdrawal};
 
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;
@@ -233,8 +233,8 @@ pub(crate) fn refresh_vault_and_legacy_from_node(
     fallback: SocketAddr,
     state: &SharedUiState,
 ) {
-    if let Ok(info) = xcr_wallet::vault_cli::fetch_vault_state(primary, &owner)
-        .or_else(|_| xcr_wallet::vault_cli::fetch_vault_state(fallback, &owner))
+    if let Ok(info) = xcr_wallet::vault::fetch_vault_state(primary, &owner)
+        .or_else(|_| xcr_wallet::vault::fetch_vault_state(fallback, &owner))
     {
         let synced_vault = crate::state::vault_state_from_wire(&info);
         let body = format_vault_state_body(&synced_vault);
@@ -252,8 +252,8 @@ pub(crate) fn refresh_vault_and_legacy_from_node(
         }
     }
 
-    if let Ok(leg_st) = xcr_wallet::legacy_cli::fetch_legacy_owner_status_with_seed(seed, primary)
-        .or_else(|_| xcr_wallet::legacy_cli::fetch_legacy_owner_status_with_seed(seed, fallback))
+    if let Ok(leg_st) = xcr_wallet::inheritance::fetch_legacy_owner_status_with_seed(seed, primary)
+        .or_else(|_| xcr_wallet::inheritance::fetch_legacy_owner_status_with_seed(seed, fallback))
     {
         mutate_state(state, |st| {
             if st.active_mode == mode && st.account_address == owner {
@@ -340,7 +340,7 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let owner = snap.account_address;
     let primary = ctx.wallet_rpc_endpoint(mode);
     let fallback = fallback_rpc_endpoint(mode);
-    let res = xcr_wallet::vault_cli::vault_deposit_with_seed(
+    let res = xcr_wallet::vault::vault_deposit_with_seed(
         &seed,
         amt,
         xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
@@ -348,7 +348,7 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         primary,
     )
     .or_else(|_| {
-        xcr_wallet::vault_cli::vault_deposit_with_seed(
+        xcr_wallet::vault::vault_deposit_with_seed(
             &seed,
             amt,
             xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
@@ -458,13 +458,10 @@ pub(crate) fn submit_vault_queue_withdraw(
         None => owner,
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let res =
-        xcr_wallet::vault_cli::vault_queue_withdrawal_with_seed(&seed, dest, amt, fee, primary)
-            .or_else(|_| {
-                xcr_wallet::vault_cli::vault_queue_withdrawal_with_seed(
-                    &seed, dest, amt, fee, fallback,
-                )
-            });
+    let res = xcr_wallet::vault::vault_queue_withdrawal_with_seed(&seed, dest, amt, fee, primary)
+        .or_else(|_| {
+            xcr_wallet::vault::vault_queue_withdrawal_with_seed(&seed, dest, amt, fee, fallback)
+        });
     match res {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted: true,
@@ -564,26 +561,20 @@ pub(super) fn handle_vault_emergency_undo(id: u64, ctx: &CommandCtx<'_>) {
     let (g_ctx, wots_ready) = probe_device_wots_guardian(app_dir, mode, seed, primary, state);
     let mut used_wots = false;
     let res = if wots_ready {
-        match xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(
-            &seed,
-            id,
-            Some(&g_ctx),
-            primary,
-        ) {
+        match xcr_wallet::vault::vault_emergency_cancel_with_seed(&seed, id, Some(&g_ctx), primary)
+        {
             Ok(resp @ NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
                 used_wots = true;
                 Ok(resp)
             }
-            _ => xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(&seed, id, None, primary)
+            _ => xcr_wallet::vault::vault_emergency_cancel_with_seed(&seed, id, None, primary)
                 .or_else(|_| {
-                    xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(
-                        &seed, id, None, fallback,
-                    )
+                    xcr_wallet::vault::vault_emergency_cancel_with_seed(&seed, id, None, fallback)
                 }),
         }
     } else {
-        xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(&seed, id, None, primary).or_else(
-            |_| xcr_wallet::vault_cli::vault_emergency_cancel_with_seed(&seed, id, None, fallback),
+        xcr_wallet::vault::vault_emergency_cancel_with_seed(&seed, id, None, primary).or_else(
+            |_| xcr_wallet::vault::vault_emergency_cancel_with_seed(&seed, id, None, fallback),
         )
     };
 
@@ -635,9 +626,9 @@ pub(super) fn handle_vault_emergency_undo(id: u64, ctx: &CommandCtx<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use xcr_net_link::VaultInfoWire;
+    use xcr_p2p::VaultInfoWire;
+    use xcr_primitives::{Address, Amount, PendingWithdrawal};
     use xcr_sdk::{AccountBook, KIND_RECEIVED};
-    use xcr_types::{Address, Amount, PendingWithdrawal};
 
     use super::{SeenPending, observe_in, record_vault_fee, returned_home};
     use crate::backend::ActiveNetworkMode;

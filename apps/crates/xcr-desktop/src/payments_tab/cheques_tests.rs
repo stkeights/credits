@@ -40,8 +40,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{MeterReading, MeteredCheque, meter_keypair};
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::backend::cash_links::CashLinkCommand;
 use crate::backend::metered::{ChequeState, MeteredCommand, ShownCode, WrittenCheque};
@@ -348,8 +348,9 @@ fn a_cheque_or_reading_to_pass_on_draws_as_changing_qr_codes() {
         (None, &cheque, "Copy cheque"),
         (Some(xcr(4)), &reading, "Copy reading"),
     ] {
-        let parts = xcr_sdk::text_parts::split_into_parts(text, xcr_sdk::text_parts::QR_PART_CHARS)
-            .unwrap();
+        let parts =
+            xcr_sdk::multipart_qr::split_into_parts(text, xcr_sdk::multipart_qr::QR_PART_CHARS)
+                .unwrap();
         assert!(parts.len() > 1);
         let n = parts.len();
         let mut snap = wallet();

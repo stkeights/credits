@@ -35,7 +35,7 @@
 //! The Exchange tab's input state, the market bar and the three segments.
 
 use eframe::egui;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 use xcr_ui::TextRole;
 
 use crate::atomic_swap::AtomicSwapUiState;
@@ -118,7 +118,7 @@ pub(super) fn format_units(units: u64, ticker: &str, hide: bool) -> String {
     if hide {
         format!("•••• {ticker}")
     } else {
-        format!("{} {ticker}", xcr_types::group_thousands(units))
+        format!("{} {ticker}", xcr_primitives::group_thousands(units))
     }
 }
 

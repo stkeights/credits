@@ -41,8 +41,8 @@
 //! for the spread bot's key); one this app doesn't know still gets a plain sentence, never the
 //! node's own words.
 
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 
 /// A filled swap from the node's receipt: "Swapped 100.00 XCR for 196 USDX" or "Swapped 196
 /// USDX for 100.00 XCR", amounts as the rest of the app shows them. A receipt this app can't
@@ -64,7 +64,7 @@ pub(crate) fn swap_done_words(receipt: &str, bought_token: bool, ticker: &str) -
     };
     match read() {
         Some((xcr, units)) => {
-            let token = format!("{} {ticker}", xcr_types::group_thousands(units));
+            let token = format!("{} {ticker}", xcr_primitives::group_thousands(units));
             if bought_token {
                 format!("Swapped {} for {token}", xcr.format_display())
             } else {
@@ -142,7 +142,7 @@ pub(crate) fn order_placed(
     let order = format!(
         "{} {} {ticker} at {} each.",
         if sell { "sell" } else { "buy" },
-        xcr_types::group_thousands(units),
+        xcr_primitives::group_thousands(units),
         Amount::from_bits(price_bits).format_display(),
     );
     if immediate_or_cancel {

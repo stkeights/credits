@@ -43,7 +43,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use super::FILLED;
 use crate::backend::{UiSnapshot, UserCommand};

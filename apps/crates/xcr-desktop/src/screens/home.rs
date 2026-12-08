@@ -37,7 +37,7 @@
 //! earnings chart on the right. One column under 1100 px.
 
 use eframe::egui;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 use xcr_ui::{
     ActivityRow, Avatar, Change, EmptyState, Icon, ListRow, StatTile, StatusChip, Tone, Trend,
     space,
@@ -56,7 +56,7 @@ pub struct HomeUi {
     /// "Needs you" shows every prompt, not just the first few.
     needs_all: bool,
     /// The wallet and network whose prompts were last read ([`super::needs_you::refresh_once`]).
-    refreshed_for: Option<(xcr_types::Address, ActiveNetworkMode)>,
+    refreshed_for: Option<(xcr_primitives::Address, ActiveNetworkMode)>,
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut HomeUi) {
@@ -287,7 +287,7 @@ fn holdings_card(ui: &mut egui::Ui, cx: &mut Cx) {
             } else {
                 format!(
                     "{} {}",
-                    xcr_types::group_thousands(a.owner_balance),
+                    xcr_primitives::group_thousands(a.owner_balance),
                     a.ticker
                 )
             };

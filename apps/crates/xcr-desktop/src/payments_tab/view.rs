@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use xcr_types::Address;
+use xcr_primitives::Address;
 use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, run};
 
 use crate::backend::cash_links::CashLinkCommand;
@@ -187,8 +187,8 @@ pub(super) fn when(unix: u64, now: u64) -> String {
 }
 
 /// The smallest network fee, which each of the newer payments pays.
-pub(super) fn fee() -> xcr_types::Amount {
-    xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+pub(super) fn fee() -> xcr_primitives::Amount {
+    xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
 pub(super) fn now_unix() -> u64 {
@@ -328,11 +328,11 @@ pub fn take_code_from_send_box(st: &mut PaymentsUi, send_to: &mut String) -> Opt
         } else {
             (&mut st.pre_unsigned_in, "presigned_sign")
         }
-    } else if t.starts_with(xcr_sdk::checkout::FeeCoverRequest::PREFIX) {
+    } else if t.starts_with(xcr_sdk::merchant_checkout::FeeCoverRequest::PREFIX) {
         (&mut st.cover_code, "cover_someone")
-    } else if xcr_sdk::checkout::fee_cover_url(t).is_some() {
+    } else if xcr_sdk::merchant_checkout::fee_cover_url(t).is_some() {
         (&mut st.cover_link, "pay_covered_link")
-    } else if xcr_sdk::checkout::LocalCurrencyInvoice::parse(t).is_some() {
+    } else if xcr_sdk::merchant_checkout::LocalCurrencyInvoice::parse(t).is_some() {
         (&mut st.local_link, "pay_local_invoice")
     } else if t.contains("/api/pay-button") || t.starts_with("{\"schema\":\"xcr-pay") {
         (&mut st.pb_source, "open_pay_button")

@@ -265,7 +265,7 @@ pub fn stat_columns(ui: &Ui) -> usize {
 /// An amount as an input box is filled with it: every significant digit and at least two
 /// decimals, no separators or unit, so it reads like the rest of the app ("100.00", not
 /// "100.000000") and still parses back exactly (`xcr_sdk::parse_decimal_xcr`).
-pub fn input_amount(a: xcr_types::Amount) -> String {
+pub fn input_amount(a: xcr_primitives::Amount) -> String {
     let full = a.to_decimal_string();
     let (whole, frac) = full.split_once('.').unwrap_or((full.as_str(), ""));
     let kept = frac.trim_end_matches('0');
@@ -1099,14 +1099,14 @@ pub fn group_figure(v: f64) -> String {
     let sign = if v < 0.0 { "-" } else { "" };
     format!(
         "{sign}{}.{:02}",
-        xcr_types::group_thousands(cents / 100),
+        xcr_primitives::group_thousands(cents / 100),
         cents % 100
     )
 }
 
 /// A whole number with thousands grouped: `18,214`.
 pub fn count(n: u64) -> String {
-    xcr_types::group_thousands(n)
+    xcr_primitives::group_thousands(n)
 }
 
 /// An XCR amount as typed in a box, shown the way the rest of the app shows amounts
@@ -1130,7 +1130,7 @@ pub fn typed_units(typed: &str, ticker: &str) -> String {
 #[cfg(test)]
 mod tests {
     use eframe::egui;
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     /// The estate card's − and + are full 32-pixel squares, step one at a time and stop at
     /// the ends of their range.

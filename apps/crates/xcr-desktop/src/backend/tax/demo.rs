@@ -36,8 +36,8 @@
 //! from the network, one price typed in, and two still without one (one from last year). The
 //! same as Credits Mobile's demo.
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::ActivityEntry;
-use xcr_types::{Address, Amount};
 
 use super::{Method, PriceBook, TaxView, report};
 use crate::backend::ActiveNetworkMode;

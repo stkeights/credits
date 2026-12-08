@@ -37,7 +37,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xcr_types::VaultState;
+use xcr_primitives::VaultState;
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode, UiSnapshot, mode_net_tag};
 

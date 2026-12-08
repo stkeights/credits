@@ -34,7 +34,7 @@
 
 //! Adding a password to the wallet on this computer, or changing it, after setup.
 //!
-//! Everything goes through core's keystore (`xcr_sdk::duress`, `xcr_wallet::duress_pin`):
+//! Everything goes through core's keystore (`xcr_sdk::keystore_v6`, `xcr_wallet::duress_pin`):
 //! - a wallet without a password is sealed as a two-slot file ([`seal_paired_wallet`]), like
 //!   every wallet set up with one;
 //! - a change re-seals only the slot the open wallet came from ([`reseal_slot`]), keeping its

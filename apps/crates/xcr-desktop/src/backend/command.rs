@@ -34,7 +34,7 @@
 
 //! [`UserCommand`]: everything the UI can ask the background worker to do.
 
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 
 use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
 use super::tills::TillsCommand;

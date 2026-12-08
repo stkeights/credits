@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use super::history::with_book;
 use super::snapshot::{ActiveNetworkMode, mode_net_tag};

@@ -38,8 +38,8 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::{UiSnapshot, UserCommand};
@@ -52,7 +52,7 @@ use super::view::{PaymentsUi, force_open, network_label, send};
 /// What a pay button pays to when this wallet creates one: its handle, or its full address.
 fn my_pay_target(snap: &UiSnapshot) -> String {
     if snap.claimed_handle.trim().is_empty() {
-        xcr_types::Hash32(snap.account_address.0).to_hex()
+        xcr_primitives::Hash32(snap.account_address.0).to_hex()
     } else {
         snap.claimed_handle.trim().to_owned()
     }
@@ -274,8 +274,11 @@ fn make_pay_button_ui(
         st.pb_make_label.trim()
     };
     let target = my_pay_target(snap);
-    let button =
-        xcr_sdk::checkout::PayButton::standard(&target, &amount.to_decimal_string(), label);
+    let button = xcr_sdk::merchant_checkout::PayButton::standard(
+        &target,
+        &amount.to_decimal_string(),
+        label,
+    );
     let link = button.actions[0].href.clone();
     if st.pb_qr.as_ref().is_none_or(|(s, _)| *s != link) {
         st.pb_qr = xcr_sdk::QrCode::encode_str(&link)
@@ -321,7 +324,7 @@ fn make_pay_button_ui(
             .desired_width(ui.available_width() - 16.0),
     );
     if !st.pb_gateway.trim().is_empty() {
-        let html = xcr_sdk::checkout::pay_button_embed_html(
+        let html = xcr_sdk::merchant_checkout::pay_button_embed_html(
             st.pb_gateway.trim(),
             &amount.to_decimal_string(),
             label,

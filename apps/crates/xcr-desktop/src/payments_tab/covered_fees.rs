@@ -38,8 +38,8 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use eframe::egui::RichText;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{format_utc_minute, parse_decimal_xcr};
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 use xcr_wallet::payments::PaymentsAction;
 
 use crate::backend::{UiSnapshot, UserCommand};
@@ -277,7 +277,7 @@ fn cover_someones_fee(
             .hero(snap.display_amount(fee))
             .line("Their payment", snap.display_amount(r.amount))
             .line("From", short(&r.payer()))
-            .address("To", xcr_types::Hash32(r.recipient.0).to_hex())
+            .address("To", xcr_primitives::Hash32(r.recipient.0).to_hex())
             .line("Expires", format_utc_minute(r.grant.expiry_unix))
             .warn("You pay only the network fee. Their payment comes from their own wallet."),
         );

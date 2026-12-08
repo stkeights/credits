@@ -42,7 +42,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_types::{Address, Amount};
+use xcr_primitives::{Address, Amount};
 
 use super::dispatch::CommandCtx;
 use super::snapshot::{ActiveNetworkMode, SharedUiState, mode_net_tag};
@@ -50,7 +50,7 @@ use super::{mutate_state, read_state, record_in_book, set_toast};
 
 /// The network fee of one payment.
 pub fn fee() -> Amount {
-    Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+    Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
 pub fn now_secs() -> u64 {
@@ -129,7 +129,7 @@ impl<'a> Worker<'a> {
         read_state(self.ctx.state).active_mode
     }
 
-    pub(super) fn chain(&self) -> xcr_types::ChainDomain {
+    pub(super) fn chain(&self) -> xcr_primitives::ChainDomain {
         self.mode().chain_domain()
     }
 

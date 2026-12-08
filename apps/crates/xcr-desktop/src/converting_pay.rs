@@ -40,8 +40,8 @@
 //! Credits Mobile uses, and are all on the review screen before anything is signed.
 
 use eframe::egui::{self, RichText};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{BookLevel, CONVERTING_LIMITS_NOTE, ConvertingQuote, parse_decimal_xcr};
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::backend::UserCommand;
 use crate::exchange::{ExchangeSnapshot, MarketAssetInfo, OrderbookRow};
@@ -271,7 +271,7 @@ pub fn render_send_option(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_types::Address;
+    use xcr_primitives::Address;
 
     fn row(asset: u8, sell: bool, units: u64, price: u64) -> OrderbookRow {
         OrderbookRow {

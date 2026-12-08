@@ -39,7 +39,7 @@ use std::sync::mpsc;
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 
 use super::refund::{refund_review, route_note};
 use super::*;

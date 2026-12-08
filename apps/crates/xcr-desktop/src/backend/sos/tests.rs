@@ -41,8 +41,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use xcr_consensus::NetworkProfile;
+use xcr_primitives::Amount;
 use xcr_sdk::encode_mnemonic_24;
-use xcr_types::Amount;
 use xcr_wallet::silent_sos::SOS_SETUP_REFUSED;
 
 use super::super::shield::ShieldCommand;
@@ -165,7 +165,7 @@ fn a_decoy_session_looks_like_a_wallet_without_sos_and_leaves_the_app_folder_alo
     app.run(UserCommand::Shield(ShieldCommand::Set {
         on: true,
         threshold: Amount::from_credits(50).unwrap(),
-        window_secs: xcr_sdk::co_pilot::DEFAULT_SHIELD_WINDOW_SECS,
+        window_secs: xcr_sdk::recipient_shield::DEFAULT_SHIELD_WINDOW_SECS,
     }));
     assert_eq!(app.toast(), "Your scam shield is on.");
     app.run(UserCommand::Sos(SosCommand::SetDelay(1_800)));

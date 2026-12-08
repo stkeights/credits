@@ -37,7 +37,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use xcr_types::Address;
+use xcr_primitives::Address;
 
 use super::UnlockedSeed;
 use super::snapshot::{ActiveNetworkMode, SharedUiState};

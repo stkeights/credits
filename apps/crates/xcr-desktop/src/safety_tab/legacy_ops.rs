@@ -37,9 +37,9 @@
 
 use std::fmt::Display;
 
-use xcr_net_link::NodeRpcResponse;
-use xcr_types::{Address, Amount, MIN_BASE_FEE_BITS};
-use xcr_wallet::legacy_cli::{
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_wallet::inheritance::{
     build_legacy_policy_from_specs, cancel_legacy_claim_with_seed, export_executor_card,
     heartbeat_ping_with_seed, scan_and_optionally_claim_finalized_legacies_with_seed,
     set_legacy_policy_with_seed,

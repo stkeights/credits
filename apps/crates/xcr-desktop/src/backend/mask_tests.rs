@@ -36,9 +36,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use xcr_net_link::LegacyOwnerStatusWire;
+use xcr_p2p::LegacyOwnerStatusWire;
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed};
-use xcr_types::{Address, Amount, Hash32, VaultState};
 
 use super::display::{format_utc_moment, official_mainnet_date, seconds_to_official_mainnet};
 use super::poller::{evaluate_auto_mainnet_rollover, mainnet_may_be_open, reply_says_mainnet_open};
@@ -48,8 +48,8 @@ use super::{
     read_state,
 };
 use xcr_consensus::{MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX};
-use xcr_net_link::NodeRpcResponse;
-use xcr_types::EpochId;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::EpochId;
 
 #[test]
 fn hides_every_amount_and_nothing_else() {

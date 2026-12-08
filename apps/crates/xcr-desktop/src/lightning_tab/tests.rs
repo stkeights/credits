@@ -43,7 +43,7 @@ use std::sync::mpsc;
 use eframe::egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 
 use super::sample::invoice;
 use super::{LightningUi, TITLE};

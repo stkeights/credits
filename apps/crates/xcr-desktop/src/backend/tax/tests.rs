@@ -36,8 +36,8 @@
 //! typed-in prices, XCR from before the records, the spreadsheet's escaping, and the price
 //! book's file per wallet (a decoy's in its own folder). The same cases as Credits Mobile's.
 
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::ActivityEntry;
-use xcr_types::{Address, Amount};
 
 use super::csv::{CSV_HEADER, report_csv};
 use super::prices::{FRESH_PRICE_SECS, PriceBook, STAMP_WINDOW_SECS, price_book_file};

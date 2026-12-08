@@ -40,9 +40,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use xcr_crypto::{PublicKey, SignatureScheme};
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
 use xcr_sdk::{ZeroizingSeed, hex_decode_array};
-use xcr_types::{Address, Amount, Hash32, VaultState};
-use xcr_wallet::swaps::{load_fiat_escrows, load_swap_secrets};
+use xcr_wallet::atomic_swaps::load_swap_secrets;
+use xcr_wallet::fiat_escrow::load_fiat_escrows;
 
 use crate::exchange::ExchangeSnapshot;
 

@@ -73,7 +73,7 @@ pub(super) struct Opened {
 }
 
 impl Opened {
-    fn read(chain: &xcr_types::ChainDomain, cheque_text: &str, reading_text: &str) -> Self {
+    fn read(chain: &xcr_primitives::ChainDomain, cheque_text: &str, reading_text: &str) -> Self {
         let cheque = MeteredCheque::from_uri(chain, cheque_text);
         let reading = (!reading_text.is_empty()).then(|| {
             let r = MeterReading::from_uri(reading_text)

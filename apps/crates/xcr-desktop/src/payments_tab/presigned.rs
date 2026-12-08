@@ -185,7 +185,7 @@ fn presigned_prepare(
         && let Some(amount) = amount
     {
         let from = if st.pre_from.trim().is_empty() {
-            xcr_types::Hash32(snap.account_address.0).to_hex()
+            xcr_primitives::Hash32(snap.account_address.0).to_hex()
         } else {
             st.pre_from.trim().to_owned()
         };
@@ -298,7 +298,7 @@ fn presigned_sign(
                 UserCommand::Payments(PaymentsAction::SignPresigned { unsigned: code }),
             )
             .hero(snap.display_amount(t.amount))
-            .address("To", xcr_types::Hash32(t.recipient.0).to_hex())
+            .address("To", xcr_primitives::Hash32(t.recipient.0).to_hex())
             .line("From", "This wallet")
             .line("Network fee", snap.display_amount(t.fee))
             .line("Total", snap.display_amount(t.amount.saturating_add(t.fee)))
@@ -354,7 +354,7 @@ fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
                     }),
                 )
                 .hero(snap.display_amount(t.amount))
-                .address("To", xcr_types::Hash32(t.recipient.0).to_hex())
+                .address("To", xcr_primitives::Hash32(t.recipient.0).to_hex())
                 .line("From", t.sender.short_hex())
                 .line("Network fee", snap.display_amount(t.fee))
                 .line("Total", snap.display_amount(t.amount.saturating_add(t.fee)))

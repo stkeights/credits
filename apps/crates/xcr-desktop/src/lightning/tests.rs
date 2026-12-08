@@ -38,8 +38,8 @@
 //! payment proof, where a lock stands, the rate against the reference price, and the
 //! encrypted list per wallet and network. The commands are tested in `lightning_tab::tests`.
 
-use xcr_types::{Address, Amount, Hash32};
-use xcr_wallet::swaps::HtlcView;
+use xcr_primitives::{Address, Amount, Hash32};
+use xcr_wallet::atomic_swaps::HtlcView;
 
 use super::*;
 use crate::backend::ActiveNetworkMode as Network;

@@ -35,8 +35,8 @@
 //! The swap ticket and the depth it trades against.
 
 use eframe::egui;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_ui::TextRole;
 
 use crate::backend::{UiSnapshot, UserCommand};
@@ -177,7 +177,7 @@ pub(super) fn render_simple_swap_ticket_card(
         if crate::theme_qr::primary_button(ui, pal, &btn_lbl, can_exec).clicked() {
             let buy = ex_ui.swap_buy_asset;
             let xcr = |b: u64| Amount::from_bits(b).format_display();
-            let units = |u: u64| format!("{} {}", xcr_types::group_thousands(u), asset.ticker);
+            let units = |u: u64| format!("{} {}", xcr_primitives::group_thousands(u), asset.ticker);
             let (pay, get, min) = if buy {
                 (
                     xcr(amount_in_raw),
@@ -360,7 +360,7 @@ pub(super) fn render_compact_depth_ladder(
             if hide {
                 String::from("•••")
             } else {
-                xcr_types::group_thousands(o.remaining_units)
+                xcr_primitives::group_thousands(o.remaining_units)
             },
             f,
             pal.text,
@@ -371,7 +371,7 @@ pub(super) fn render_compact_depth_ladder(
             if hide {
                 String::from("•••")
             } else {
-                xcr_types::group_thousands(o.remaining_units)
+                xcr_primitives::group_thousands(o.remaining_units)
             },
             format_price_bits(o.price_bits_per_unit, hide)
         );

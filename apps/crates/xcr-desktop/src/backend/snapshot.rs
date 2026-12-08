@@ -41,8 +41,9 @@ use std::time::Instant;
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::PublicKey;
-use xcr_types::{Address, Amount, Hash32, VaultState};
-use xcr_wallet::swaps::{AtomicSwapSnapshot, P2pFiatSnapshot};
+use xcr_primitives::{Address, Amount, Hash32, VaultState};
+use xcr_wallet::atomic_swaps::AtomicSwapSnapshot;
+use xcr_wallet::fiat_escrow::P2pFiatSnapshot;
 
 use crate::exchange::ExchangeSnapshot;
 use crate::updater::AutoUpdateStatus;
@@ -67,7 +68,7 @@ impl ActiveNetworkMode {
     }
 
     /// Domain tag + genesis hash committed by signatures on this network.
-    pub fn chain_domain(self) -> xcr_types::ChainDomain {
+    pub fn chain_domain(self) -> xcr_primitives::ChainDomain {
         self.network().chain_domain()
     }
 }

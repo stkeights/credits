@@ -36,7 +36,7 @@
 //! tests pin the same strings and fingerprint, so both apps read each other's cards.
 
 use xcr_crypto::domain_hash;
-use xcr_types::{Address, Hash32};
+use xcr_primitives::{Address, Hash32};
 use xcr_wallet::DeedView;
 
 use super::*;
@@ -341,7 +341,7 @@ fn the_book_is_sealed_for_its_wallet() {
     let path = book_file(&dir, &me, "practice");
     assert_eq!(
         path.file_name().unwrap(),
-        "warranties-address:010101010101-practice.dat"
+        "warranties-010101010101-practice.dat"
     );
     assert_eq!(
         WarrantyBook::load(&path, &seed).unwrap(),
@@ -386,7 +386,7 @@ fn the_book_is_sealed_for_its_wallet() {
 #[test]
 fn a_contact_is_named_by_address_only() {
     let shop = Address::from_bytes([0x5c; 32]);
-    let full_hex = xcr_types::hex_encode(shop.as_bytes());
+    let full_hex = xcr_primitives::hex_encode(shop.as_bytes());
     let contacts = [
         ("Corner\u{202e} Shop", full_hex.as_str()),
         ("Impostor", "@corner.xcr"),

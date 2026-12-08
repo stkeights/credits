@@ -39,8 +39,8 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_sdk::cancel_copilot::parse_copilot_key_code;
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
+use xcr_sdk::cosigner_cancel::parse_copilot_key_code;
 use xcr_ui::{Banner, Button, Icon, TextField, Theme, Tone};
 use xcr_wallet::cancellable::{time_left_label, window_label};
 

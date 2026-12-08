@@ -40,8 +40,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::TradeKeyBand;
-use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::backend::trade_keys::{BoundTradeKey, TradeKeyCommand};
 use crate::backend::{UiSnapshot, UserCommand};

@@ -57,12 +57,12 @@
 //! throwaway folder), so it shows nothing there that an ordinary new wallet would not.
 
 use eframe::egui;
+use xcr_primitives::{Address, Amount};
 use xcr_sdk::format_utc_minute;
-use xcr_types::{Address, Amount};
 use xcr_ui::{Avatar, Banner, Icon, ListRow, StatusChip, Tone, space};
 use xcr_wallet::cancellable::time_left_label;
-use xcr_wallet::co_pilot::WatchedStatus;
 use xcr_wallet::milestone_pledges::MilestoneOutcome;
+use xcr_wallet::recipient_shield::WatchedStatus;
 
 use crate::backend::metered::{ChequeState, MeteredCommand};
 use crate::backend::sos::alert_text;
@@ -690,7 +690,7 @@ mod tests {
         let now = kit::now_unix();
         snap.metered.owner = Some((snap.account_address, snap.active_mode));
         snap.metered.written = vec![WrittenCheque {
-            check_id: xcr_types::Hash32([9; 32]),
+            check_id: xcr_primitives::Hash32([9; 32]),
             payee: Address::from_bytes([4; 32]),
             max_amount: Amount::from_bits(5_000_000),
             expiry_unix: now + 600,

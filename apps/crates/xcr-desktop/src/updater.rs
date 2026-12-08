@@ -781,7 +781,7 @@ mod tests {
         // Nor is the all-zero placeholder.
         let placeholder = ReleaseAuthority::new(*r.authority.classical_pubkey(), {
             let mut key = *r.authority.quantum_safe_key();
-            key.merkle_root = xcr_types::Hash32([0; 32]);
+            key.merkle_root = xcr_primitives::Hash32([0; 32]);
             key
         })
         .unwrap();

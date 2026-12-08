@@ -34,8 +34,8 @@
 
 //! The exchange snapshot: assets, pools, the order book and the best-price quote.
 
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{BookLevel, TradeKeyBand, TradeKeyUsage, reference_mid_price};
-use xcr_types::{Address, Amount, Hash32};
 
 use super::BestPricePreview;
 

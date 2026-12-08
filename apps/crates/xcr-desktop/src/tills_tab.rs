@@ -44,8 +44,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use xcr_primitives::Address;
 use xcr_sdk::{QrCode, format_utc_minute, parse_decimal_xcr};
-use xcr_types::Address;
 use xcr_ui::{AmountInput, Banner, Button, Icon, TextField, TextRole, space};
 
 use crate::backend::tills::TillsCommand;
@@ -56,12 +56,12 @@ use crate::tills::{
     LABEL_CHARS, MAX_TILL, PaidIn, TillSetup, TillsView, clean_label, request_link,
 };
 
-fn fee() -> xcr_types::Amount {
-    xcr_types::Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+fn fee() -> xcr_primitives::Amount {
+    xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
 /// An amount as typed into a form ("12.5"), without its unit or separators.
-fn plain_xcr(a: xcr_types::Amount) -> String {
+fn plain_xcr(a: xcr_primitives::Amount) -> String {
     let (w, f) = a.display_parts();
     let f = f.trim_end_matches('0').trim_end_matches('.');
     format!("{}{f}", w.replace(',', ""))
@@ -80,7 +80,7 @@ pub struct RefundForm {
 pub struct TillsUi {
     loaded_for: Option<(Address, ActiveNetworkMode)>,
     /// The balance when the list was last read: a change means a payment may have come in.
-    seen_balance: Option<xcr_types::Amount>,
+    seen_balance: Option<xcr_primitives::Amount>,
     setup_loaded: bool,
     /// The label on the request: this till's name, or an order's.
     label: String,

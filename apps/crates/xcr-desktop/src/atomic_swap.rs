@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! The swap with another coin panel. The swap logic itself (secrets, HTLCs, offers) is shared with
-//! the mobile app in [`xcr_wallet::swaps`]; this file draws it, plus the desktop-only Bitcoin
+//! the mobile app in [`xcr_wallet::atomic_swaps`]; this file draws it, plus the desktop-only Bitcoin
 //! P2WSH builder and funding check.
 
 use std::process::Command;
@@ -41,10 +41,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
 use xcr_crypto::sha256;
+use xcr_primitives::Hash32;
 use xcr_sdk::{Bolt11Invoice, build_bitcoin_p2wsh_htlc, hex_decode_array, hex_encode};
-use xcr_types::Hash32;
 
-pub use xcr_wallet::swaps::{EXTERNAL_RAILS, HtlcView};
+pub use xcr_wallet::atomic_swaps::{EXTERNAL_RAILS, HtlcView};
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::kit;

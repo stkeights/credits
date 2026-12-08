@@ -38,16 +38,16 @@
 //! Core's `cli_metered_check_*` functions open a wallet file by its path and read its password
 //! from the environment, which the app can't hand them, so this calls the layer beneath them
 //! with the unlocked seed: the rules and
-//! signatures of `xcr_sdk::metered_checks` and the node request. The meter keys are kept in
+//! signatures of `xcr_sdk::metered_cheques` and the node request. The meter keys are kept in
 //! the same encrypted book core's `MeterBook` reads, beside the wallet's other data. A meter
 //! key's secret never leaves this thread.
 
 use std::path::PathBuf;
 
-use xcr_net_link::{NodeRpcRequest, rpc_call};
-use xcr_sdk::text_parts::{QR_PART_CHARS, split_into_parts};
+use xcr_p2p::{NodeRpcRequest, rpc_call};
+use xcr_primitives::{Address, Amount, Hash32};
+use xcr_sdk::multipart_qr::{QR_PART_CHARS, split_into_parts};
 use xcr_sdk::{MeterReading, MeteredCheque, sign_metered_cancel, sign_metered_cash};
-use xcr_types::{Address, Amount, Hash32};
 use xcr_wallet::community::{is_on_chain, receipt_result};
 use xcr_wallet::{MeterBook, cli_resolve_account_address};
 
@@ -288,8 +288,8 @@ impl Worker<'_> {
                     return self.fail("A cheque to yourself pays nobody. Enter who it's for.");
                 }
                 // The same check core makes before a cheque is written (the shield).
-                let shield = xcr_wallet::co_pilot::ShieldTo::both(&payee, to);
-                if let Err(e) = xcr_wallet::co_pilot::gate(&seed, &shield, ceiling) {
+                let shield = xcr_wallet::recipient_shield::ShieldTo::both(&payee, to);
+                if let Err(e) = xcr_wallet::recipient_shield::gate(&seed, &shield, ceiling) {
                     return self.fail(sentence(&e.to_string()));
                 }
                 let expiry = now_secs().saturating_add(valid_secs);
@@ -447,10 +447,10 @@ mod tests {
         .unwrap();
         let shown = ShownCode::new(check.check_id, None, check.to_uri());
         assert!(shown.qr_parts.len() > 1);
-        let mut joined = xcr_sdk::text_parts::PartCollector::new();
+        let mut joined = xcr_sdk::multipart_qr::PartCollector::new();
         let mut whole = None;
         for p in &shown.qr_parts {
-            if let xcr_sdk::text_parts::PartProgress::Complete(t) = joined.add(p) {
+            if let xcr_sdk::multipart_qr::PartProgress::Complete(t) = joined.add(p) {
                 whole = Some(t);
             }
         }

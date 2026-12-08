@@ -40,8 +40,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{PresignedTransferV2, format_utc_minute};
-use xcr_types::{Address, Amount, Hash32};
 
 use crate::backend::presigned_later::LaterCommand;
 use crate::backend::trade_keys::TradeKeyCommand;

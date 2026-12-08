@@ -38,7 +38,7 @@
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use xcr_types::Address;
+use xcr_primitives::Address;
 use xcr_ui::{Banner, Button, Icon, space};
 
 use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};

@@ -45,12 +45,12 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use xcr_net_link::NodeRpcResponse;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     TRADE_KEY_DAY_SECS, TradeKeyBand, TradeKeyOrderError, TradeKeyUsage, ZeroizingSeed,
     format_utc_minute, parse_decimal_xcr,
 };
-use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 use crate::exchange::{
     check_order, derive_trade_key_seed, fits_band, submit_proxy_dex_quote, trade_key_pubkey,
@@ -205,7 +205,7 @@ pub(crate) fn day_used_words(band: &TradeKeyBand, usage: &TradeKeyUsage, ticker:
     let next_day = (usage.day + 1).saturating_mul(TRADE_KEY_DAY_SECS);
     format!(
         "Waiting: it has used today's limit of {} {ticker}. It places orders again from {}.",
-        xcr_types::group_thousands(band.max_units_per_day),
+        xcr_primitives::group_thousands(band.max_units_per_day),
         format_utc_minute(next_day)
     )
 }
@@ -226,10 +226,10 @@ enum Placed {
 
 #[allow(clippy::too_many_arguments)]
 fn place(
-    chain: &xcr_types::ChainDomain,
+    chain: &xcr_primitives::ChainDomain,
     node_addr: SocketAddr,
     proxy_seed: &ZeroizingSeed,
-    owner: xcr_types::Address,
+    owner: xcr_primitives::Address,
     band: &TradeKeyBand,
     usage: &TradeKeyUsage,
     is_sell: bool,
@@ -417,7 +417,7 @@ pub(super) fn run_spread_bot_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     fn band() -> TradeKeyBand {
         TradeKeyBand {

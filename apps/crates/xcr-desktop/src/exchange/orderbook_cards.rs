@@ -36,8 +36,8 @@
 
 use eframe::egui;
 use eframe::egui::RichText;
+use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
-use xcr_types::Amount;
 
 use crate::backend::{UiSnapshot, UserCommand};
 use crate::review::Review;
@@ -192,13 +192,13 @@ pub(super) fn render_orderbook_entry_card(
         let btn_txt = if ex_ui.order_is_sell {
             format!(
                 "Review order: sell {} {}",
-                xcr_types::group_thousands(units),
+                xcr_primitives::group_thousands(units),
                 asset.ticker
             )
         } else {
             format!(
                 "Review order: buy {} {}",
-                xcr_types::group_thousands(units),
+                xcr_primitives::group_thousands(units),
                 asset.ticker
             )
         };
@@ -226,7 +226,7 @@ pub(super) fn render_orderbook_entry_card(
                 .hero(format!(
                     "{} {} {}",
                     if sell { "Sell" } else { "Buy" },
-                    xcr_types::group_thousands(units),
+                    xcr_primitives::group_thousands(units),
                     asset.ticker
                 ))
                 .line(

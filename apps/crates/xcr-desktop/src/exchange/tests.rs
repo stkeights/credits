@@ -34,7 +34,7 @@
 
 //! Tests for the best-price preview.
 
-use xcr_types::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32};
 
 use super::BestPriceVenue;
 use super::model::{
