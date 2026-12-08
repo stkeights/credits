@@ -1,0 +1,26 @@
+name: Credits EVM Atomic Swaps CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evm-swaps-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swap-contract:
+    name: Swap contract (solc + EVM tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install solc and the test EVM
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Compile and test CreditAtomicSwap.sol
+        run: |
+          node --version
+          npm test

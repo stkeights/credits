@@ -1,0 +1,16 @@
+# Node.js / Solidity tooling
+node_modules/
+artifacts/
+cache/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.claude/
+.idea/
+.vs/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
