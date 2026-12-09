@@ -44,7 +44,7 @@ use crate::vote_batch::{InclusionProof, MAX_VOTE_BATCH, QuorumCertificate, VoteB
 use crate::work_credit::{MICRO_SCALE, WorkPerCreditEma};
 use crate::{
     ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample,
-    prove_ungrindable_epoch_seed, verify_ungrindable_epoch_seed,
+    prove_ungrindable_epoch_seed, seed_delay_digests_match_pins, verify_ungrindable_epoch_seed,
 };
 use crate::{
     EpochLifecycleEngine, GenesisStandbyStatus, MAINNET_GENESIS_UNIX, NetworkProfile,
@@ -1083,7 +1083,11 @@ fn clock() -> Result<String, String> {
         !verify_ungrindable_epoch_seed(&Hash32::from_bytes([4; 32]), &cert, &root, &zero),
         "consensus.clock a seed proof verified against the wrong previous seed",
     )?;
-    Ok("consensus.clock quorum=accept short=refuse step_le_180 seed=accept seed=refuse".to_owned())
+    yes(
+        seed_delay_digests_match_pins(),
+        "consensus.clock supply_line seed-delay digests drifted from the freeze pins",
+    )?;
+    Ok("consensus.clock quorum=accept short=refuse step_le_180 seed=accept seed=refuse seed_delay=pinned".to_owned())
 }
 
 fn lifecycle() -> Result<String, String> {

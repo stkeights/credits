@@ -36,10 +36,10 @@
 
 use xcr_consensus::{
     DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_FAST_PATH_LANE_CAPACITY, DEFAULT_SEAL_LANE_CAPACITY,
-    DEFAULT_SHIELDED_LANE_CAPACITY, DEFAULT_SIGNALING_WINDOW_EPOCHS, HOLDER_REFUSAL_BPS,
-    HOLDER_SNAPSHOT_EPOCHS, MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_MAX_ZK_WORK_SHARE_BPS,
-    NetworkProfile, RuleSchedule, SUPERMAJORITY_COMPUTE_BPS, mainnet_recursive_zk_class_is_capped,
-    upgrade_weight_pin_vector,
+    DEFAULT_SEED_VDF_ITERATIONS, DEFAULT_SHIELDED_LANE_CAPACITY, DEFAULT_SIGNALING_WINDOW_EPOCHS,
+    HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS, MAINNET_BTC_GENESIS_CHECKPOINT,
+    MAINNET_MAX_ZK_WORK_SHARE_BPS, NetworkProfile, RuleSchedule, SUPERMAJORITY_COMPUTE_BPS,
+    mainnet_recursive_zk_class_is_capped, seed_delay_digests_match_pins, upgrade_weight_pin_vector,
 };
 use xcr_crypto::{
     DOMAIN_INVENTORY_ACTIVE, HYBRID_SPEND_AUTH_POLICY, RESERVED_SUCCESSORS,
@@ -99,6 +99,14 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     assert_eq!(rules.max_zk_work_share_bps, MAINNET_MAX_ZK_WORK_SHARE_BPS);
     assert_eq!(ZK_FOLD_ROUNDS, 8);
     assert!(fold_digests_match_pins());
+    assert_eq!(DEFAULT_SEED_VDF_ITERATIONS, 4_096);
+    assert!(seed_delay_digests_match_pins());
+    assert!(rules.supply_line);
+    assert!(
+        !RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .rules_at(EpochId(0))
+            .supply_line
+    );
     assert_eq!(SUPERMAJORITY_COMPUTE_BPS, 8_500);
     assert_eq!(DEFAULT_SIGNALING_WINDOW_EPOCHS, 43_200);
     assert_eq!(DEFAULT_ACTIVATION_GRACE_EPOCHS, 43_200);

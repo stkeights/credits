@@ -47,6 +47,7 @@ pub mod holder_consent;
 pub mod rules;
 pub mod upgrade_weight_freeze;
 pub mod seal_bft;
+pub mod seed_delay_freeze;
 pub mod sequential_seed_delay;
 pub mod sharding;
 pub mod vote_batch;
@@ -105,6 +106,10 @@ pub use rules::{
     LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, PRACTICE_RULES_V2_EPOCH, ProtocolRules,
     RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_SHIFT, SignalTallyRow,
     SignalledDeploymentStatus, StateHygieneRules, signalled_protocol_version,
+};
+pub use seed_delay_freeze::{
+    PIN_DELAYED_OUTPUT, PIN_PRE_DELAY, SEED_PRE_VDF_DOMAIN, SEED_VDF_STEP_DOMAIN,
+    pin_vector as seed_delay_pin_vector, seed_delay_digests_match_pins, undelayed_contrast_digest,
 };
 pub use sequential_seed_delay::{
     DEFAULT_SEED_VDF_ITERATIONS, SEED_VDF_CHECKPOINT_STRIDE, VdfSeedProof,

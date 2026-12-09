@@ -73,6 +73,8 @@ pub const ACTIVE: &[&str] = &[
     "XCR.MESH.NEXT_EPOCH_SEED.V1",
     "XCR.MESH.SEAL_ENTROPY.V2",
     "XCR.MESH.SEAL_ENTROPY_STEP.V2",
+    "XCR.SEED.PRE_VDF.V1",
+    "XCR.SEED.VDF_STEP.V1",
     // Share / PoNC
     "XCR.SHAREDAG.ID.V2",
     "XCR.PONC.FINAL.V2",
