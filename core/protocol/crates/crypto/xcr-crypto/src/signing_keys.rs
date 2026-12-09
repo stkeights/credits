@@ -542,6 +542,27 @@ impl Keypair {
         })
     }
 
+    /// Deterministic hybrid signature for freeze golden verify vectors. Uses fixed hedge
+    /// inputs; production signing stays OS-hedged via [`Keypair::sign`]. Returns `None` for
+    /// non-hybrid keys.
+    pub fn sign_hybrid_with_aux(
+        &self,
+        message: &[u8],
+        schnorr_aux: &[u8; 32],
+        ml_dsa_os_rnd: &[u8; 32],
+        publish_bundle: bool,
+    ) -> Option<Signature> {
+        let KeypairInner::Hybrid(secret) = &self.inner else {
+            return None;
+        };
+        let (sig64, ml_dsa_sig) = secret.sign_with_aux(message, schnorr_aux, ml_dsa_os_rnd);
+        Some(Signature::Hybrid {
+            sig64,
+            ml_dsa_sig,
+            key_bundle: publish_bundle.then(|| Box::new(secret.bundle().clone())),
+        })
+    }
+
     /// Signs `message` with the next unused WOTS+ one-time key.
     ///
     /// The leaf is reserved through `store` **before** any signature material is computed, so a

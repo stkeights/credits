@@ -226,23 +226,35 @@ impl HybridSecret {
     /// fresh operating-system randomness so neither VM-snapshot RNG replay nor physical fault
     /// glitches can induce nonce reuse.
     pub(crate) fn sign(&self, message: &[u8]) -> ([u8; 64], Box<[u8]>) {
-        let bound = bound_message(&self.commitment, message);
         let mut aux_schnorr = os_random_32();
+        let mut raw_os = os_random_32();
+        let out = self.sign_with_aux(message, &aux_schnorr, &raw_os);
+        crate::zeroize_bytes(&mut aux_schnorr);
+        crate::zeroize_bytes(&mut raw_os);
+        out
+    }
+
+    /// Deterministic hybrid signing for freeze golden vectors: fixed Schnorr hedge aux and
+    /// fixed 32-byte ML-DSA `rnd` input (then mixed under `XCR.HYBRID.MLDSA_RND.V1` as usual).
+    /// Production wallets must use [`Self::sign`] (OS-hedged).
+    pub(crate) fn sign_with_aux(
+        &self,
+        message: &[u8],
+        schnorr_aux: &[u8; 32],
+        ml_dsa_os_rnd: &[u8; 32],
+    ) -> ([u8; 64], Box<[u8]>) {
+        let bound = bound_message(&self.commitment, message);
         let sig64 = crate::schnorr25519::schnorr_sign_hedged(
             &self.schnorr_secret,
             &self.bundle.schnorr_pk,
             &bound,
-            &aux_schnorr,
+            schnorr_aux,
         );
-        crate::zeroize_bytes(&mut aux_schnorr);
-
-        let mut raw_os = os_random_32();
         let mut hedged_ml_rnd = domain_hash(
             "XCR.HYBRID.MLDSA_RND.V1",
-            &[&self.ml_dsa_sk.as_bytes()[..64], &bound, &raw_os],
+            &[&self.ml_dsa_sk.as_bytes()[..64], &bound, ml_dsa_os_rnd],
         )
         .0;
-        crate::zeroize_bytes(&mut raw_os);
         let ml_dsa_sig = ML_DSA_65
             .sign(
                 self.ml_dsa_sk.as_bytes(),
@@ -255,6 +267,10 @@ impl HybridSecret {
         (sig64, ml_dsa_sig.into_boxed_slice())
     }
 }
+
+/// Classical-break spend-auth policy for hybrid accounts: verification is **AND** (Schnorr and
+/// ML-DSA-65 must both verify). A classical-only signature never authorizes a hybrid spend.
+pub const HYBRID_SPEND_AUTH_POLICY: &str = "AND";
 
 /// Verifies both halves of a hybrid signature against `bundle`, after checking that `bundle`
 /// is the one committed to by `expected_commitment`. Returns `true` only if **both** verify.

@@ -93,8 +93,9 @@ pub use fors::{
     ForsFewTimeSignature, MAX_FORS_ESCAPE_SIGNATURES,
 };
 pub use hybrid::{
-    HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_CONTEXT, HYBRID_SIGNATURE_BYTES,
-    HYBRID_SIGNATURE_WITH_KEY_BYTES, HybridKeyBundle, SpendSignatureError, verify_account_spend,
+    HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_CONTEXT, HYBRID_ML_DSA_SIG_BYTES, HYBRID_SIGNATURE_BYTES,
+    HYBRID_SIGNATURE_WITH_KEY_BYTES, HYBRID_SPEND_AUTH_POLICY, HybridKeyBundle,
+    SpendSignatureError, verify_account_spend,
 };
 pub use hybrid_handshake::{
     AuthenticatedPeer, HANDSHAKE_VERSION, HandshakeAuth, HandshakeAuthError, HandshakeInit,
