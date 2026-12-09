@@ -22,7 +22,7 @@ function Get-RepoManifests([string]$RepoDir) {
     $out = @()
     $rootToml = Join-Path $RepoDir "Cargo.toml"
     if (Test-Path $rootToml) { $out += (Get-Item -LiteralPath $rootToml) }
-    foreach ($sub in @("crates", "tools", "src-tauri", "rust")) {
+    foreach ($sub in @("crates", "tools", "src-tauri", "rust", "android", "ios", "android\crates", "ios\crates")) {
         $subDir = Join-Path $RepoDir $sub
         if (-not (Test-Path $subDir)) { continue }
         $stack = New-Object System.Collections.Generic.Stack[string]
@@ -60,7 +60,7 @@ $Revs = [ordered]@{
 
 $Repos = @(
     "xcr-core", "xcr-gateway", "xcr-operator-keys", "xcr-keys", "xcr-console",
-    "xcr-client-shared", "xcr-ui", "xcr-desktop", "xcr-android", "xcr-ios",
+    "xcr-client-shared", "xcr-ui", "xcr-desktop", "xcr-mobile",
     "xcr-web-wallet", "xcr-explorer"
 )
 

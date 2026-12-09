@@ -44,10 +44,10 @@ EOF
     done
 fi
 
-for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-android xcr-ios xcr-web-wallet xcr-explorer; do
+for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-mobile xcr-web-wallet xcr-explorer; do
     repo_dir="$PARENT_ROOT/$repo"
     [ -d "$repo_dir" ] || continue
-    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust"; do
+    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust" "$repo_dir/android" "$repo_dir/ios" "$repo_dir/android/crates" "$repo_dir/ios/crates"; do
         [ -e "$sub" ] || continue
         find "$sub" -maxdepth 3 -name Cargo.toml 2>/dev/null
     done | sort -u | while IFS= read -r manifest; do
