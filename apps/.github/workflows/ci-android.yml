@@ -1,0 +1,115 @@
+name: Credits for Android CI
+
+# Manual-only during active development sessions to conserve GitHub Actions minutes.
+# Re-add `push` and `pull_request` triggers when ready for release verification.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_HOME_WORKSPACE: android
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: android
+
+jobs:
+  verify:
+    name: Preview, Lint & Licence Audit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 0 || 1 }}
+      - name: No commit is authored by an AI agent identity
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: .
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$BASE" ]; then
+            range="$BASE..$HEAD_SHA"
+          elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$HEAD_SHA"
+          else
+            range="--no-walk $HEAD_SHA"
+          fi
+          bad=$(git log --format='%h %an <%ae> %s' --author='noreply@anthropic\.com' $range)
+          if [ -n "$bad" ]; then
+            echo "These commits are authored by an AI agent identity. Author them as the maintainer"
+            echo "and keep the agent as a Co-Authored-By trailer (CONTRIBUTING.md):"
+            echo "$bad"
+            exit 1
+          fi
+          echo "Every commit in $range has a human author."
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: android
+      - name: Install Linux GUI build headers for desktop preview
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  android-ndk:
+    name: Cross-Check Android NDK (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: android
+      - name: Configure Android NDK toolchain & Clippy aarch64-linux-android
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_ROOT" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
+            NDK_ROOT="$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)"
+          fi
+          NDK_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          cargo clippy -p xcr-android --lib --target aarch64-linux-android -- -D warnings
+          cargo rustc -p xcr-android --lib --crate-type staticlib --target aarch64-linux-android
+          LIB=target/aarch64-linux-android/debug/libxcr_android.a
+          grep -a -c -F 'android.content.extra.IS_SENSITIVE' "$LIB"
+          if grep -a -E -o 'XCR_MOBILE_[A-Z_]+' "$LIB" | sort -u | grep .; then
+            echo "::error::a desktop-preview debug override is compiled into the device library"
+            exit 1
+          fi
+
+  supply-chain:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans sources
+          arguments: --locked --manifest-path android/Cargo.toml
