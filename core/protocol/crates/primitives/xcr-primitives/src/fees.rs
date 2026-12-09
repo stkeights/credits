@@ -519,6 +519,52 @@ mod tests {
         }
     }
 
+    /// Freeze pin: `A′ = A − ⌊A/Y⌋ + U` across year-0→1→2 and a quiet (drought) step.
+    /// There is no scheduled cliff at epoch `Y`; the sliding line approaches `U·Y` smoothly.
+    #[test]
+    fn trailing_fee_ems_a_prime_boundaries_are_pinned() {
+        let y = FEE_EMS_TIME_CONSTANT_EPOCHS;
+        assert_eq!(y, 525_600);
+
+        // Year 0 start: A=0, U=0 → A′=0.
+        assert_eq!(next_trailing_fee_ems_bits(0, Amount::ZERO), 0);
+
+        let u = Amount::from_bits(1_000);
+        let mut a = 0u128;
+        let mut at_year1 = 0u128;
+        for step in 0..(2 * y) {
+            let prev = a;
+            a = next_trailing_fee_ems_bits(a, u);
+            assert_eq!(a, prev - prev / y + u.bits() as u128);
+            // Early life (A < Y): grows by exactly U each epoch — no floor path.
+            if prev < y {
+                assert_eq!(a, prev + u.bits() as u128);
+            }
+            if step + 1 == y {
+                at_year1 = a;
+            }
+        }
+        // After one fee year from zero, A′ is the exact integer EMS mass (≈ (1−1/e)·U·Y),
+        // not a cliff to U·Y or to a legacy floor.
+        assert_eq!(at_year1, 332_408_748);
+        // After two fee years, still no cliff: one more step follows the same recurrence.
+        let into_year3 = next_trailing_fee_ems_bits(a, u);
+        assert_eq!(into_year3, a - a / y + u.bits() as u128);
+
+        // Steady state under constant U is exactly U·Y (fixed point of the recurrence).
+        let steady = u.bits() as u128 * y;
+        assert_eq!(next_trailing_fee_ems_bits(steady, u), steady);
+
+        // Drought: U→0 while A is large — A′ decays by ⌊A/Y⌋ per epoch, never jumps to a floor.
+        let mut drought = steady;
+        for _ in 0..3 {
+            let prev = drought;
+            drought = next_trailing_fee_ems_bits(drought, Amount::ZERO);
+            assert_eq!(drought, prev - prev / y);
+            assert!(drought < prev);
+        }
+    }
+
     #[test]
     fn supply_line_conserves_bits_repels_spam_and_replenishes_archived_losses() {
         let emission = Amount::from_credits(5).unwrap();

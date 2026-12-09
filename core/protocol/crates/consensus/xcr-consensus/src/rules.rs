@@ -533,18 +533,19 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     state_hygiene: StateHygieneRules::OFF,
 };
 
-/// The supply floor Mainnet launches with and the practice network takes at
-/// [`PRACTICE_RULES_V2_EPOCH`]: fees never burn supply below half of everything ever issued
-/// (`docs/CONSENSUS_PONC.md` §5, proposed).
+/// The legacy fixed supply floor (half of everything ever issued). Kept for tests and any
+/// non-`supply_line` path that still exercises `FeeSplit::compute_with_legacy_supply_floor`.
+/// Every `supply_line` network (Mainnet genesis, practice v2) launches with
+/// `legacy_supply_floor_bps = 0` so money is supply-line-only (`docs/SUPPLY_MANAGEMENT.md`).
 pub const LEGACY_SUPPLY_FLOOR_BPS: u16 = 5_000;
 
 /// The epoch from which the practice network runs its rule version 2: its seals take the fee
-/// burn and keep the supply floor, handles can be released and freed (`handle_expiry`),
-/// stateless hybrid guardian keys are accepted (`stateless_guardian_keys`), a full pool note tree
-/// starts a new era (`pool_note_eras`), seal times move by a floor and a cap (`seal_time_cap`),
-/// unclaimed estate shares go to the heirs who claimed theirs (`heir_claim_window_epochs`), and
-/// pool spends are confirmed by committee vote (`fast_pool_spends`).
-/// Every practice node must run a release that knows it by then.
+/// burn under the supply line (`supply_line`, `legacy_supply_floor_bps = 0`), handles can be
+/// released and freed (`handle_expiry`), stateless hybrid guardian keys are accepted
+/// (`stateless_guardian_keys`), a full pool note tree starts a new era (`pool_note_eras`), seal
+/// times move by a floor and a cap (`seal_time_cap`), unclaimed estate shares go to the heirs who
+/// claimed theirs (`heir_claim_window_epochs`), and pool spends are confirmed by committee vote
+/// (`fast_pool_spends`). Every practice node must run a release that knows it by then.
 pub const PRACTICE_RULES_V2_EPOCH: EpochId = EpochId(1_000_000);
 
 /// The offline allowance cap every network launches with: 100 XCR.
@@ -562,7 +563,8 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         recursive_zk_fold_enabled: false,
         dynamic_ponc_difficulty: true,
         max_zk_work_share_bps: 3_000,
-        legacy_supply_floor_bps: LEGACY_SUPPLY_FLOOR_BPS,
+        // Supply-line-only: zero legacy floor beside `supply_line` (freeze hardening M1 / I1).
+        legacy_supply_floor_bps: 0,
         handle_expiry: HandleExpiryRules::FIVE_YEARS,
         stateless_guardian_keys: true,
         heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
@@ -589,15 +591,16 @@ static TESTNET_TABLE: &[RuleEntry] = &[
     RuleEntry {
         activation: Activation::Fixed {
             epoch: PRACTICE_RULES_V2_EPOCH,
-            reason: "practice network: fees burn at the seal, above a supply floor, handles can \
-                     be released and freed, stateless guardian keys work, the pool rolls to new \
-                     note-tree eras, seal times move by at most three epochs, unclaimed \
-                     estate shares go to the heirs who claimed, and pool spends are confirmed \
-                     by committee vote, as on Mainnet",
+            reason: "practice network: fees burn at the seal under the supply line \
+                     (legacy_supply_floor_bps = 0), handles can be released and freed, \
+                     stateless guardian keys work, the pool rolls to new note-tree eras, seal \
+                     times move by at most three epochs, unclaimed estate shares go to the heirs \
+                     who claimed, and pool spends are confirmed by committee vote, as on Mainnet",
         },
         rules: ProtocolRules {
             version: 2,
-            legacy_supply_floor_bps: LEGACY_SUPPLY_FLOOR_BPS,
+            // Supply-line-only: zero legacy floor beside `supply_line` (freeze hardening M1 / I1).
+            legacy_supply_floor_bps: 0,
             handle_expiry: HandleExpiryRules::FIVE_YEARS,
             stateless_guardian_keys: true,
             heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
@@ -1261,8 +1264,8 @@ mod tests {
                 recursive_zk_fold_enabled: false,
                 dynamic_ponc_difficulty: true,
                 max_zk_work_share_bps: 3_000,
-                // Added before genesis with the supply floor (`docs/CONSENSUS_PONC.md` §5).
-                legacy_supply_floor_bps: 5_000,
+                // Supply-line-only at genesis (`docs/SUPPLY_MANAGEMENT.md`): zero legacy floor.
+                legacy_supply_floor_bps: 0,
                 // Added before genesis (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
                 handle_expiry: HandleExpiryRules::FIVE_YEARS,
                 stateless_guardian_keys: true,
@@ -1431,7 +1434,7 @@ mod tests {
             *after,
             ProtocolRules {
                 version: 2,
-                legacy_supply_floor_bps: LEGACY_SUPPLY_FLOOR_BPS,
+                legacy_supply_floor_bps: 0,
                 handle_expiry: HandleExpiryRules::FIVE_YEARS,
                 stateless_guardian_keys: true,
                 heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
