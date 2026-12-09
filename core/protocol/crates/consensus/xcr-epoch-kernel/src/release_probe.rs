@@ -49,8 +49,9 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     let seal = seal_lines()?;
     let chain = chain_lines()?;
     let constitution = constitution_lines()?;
+    let edges = consensus_edges_lines()?;
     let mut lines = vec![format!(
-        "component xcr-epoch-kernel money_epochs={} seal_chain_cases=11",
+        "component xcr-epoch-kernel money_epochs={} seal_chain_cases=11 consensus_edges",
         money.0
     )];
     lines.push(money.1);
@@ -59,7 +60,35 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(seal);
     lines.push(chain);
     lines.push(constitution);
+    lines.push(edges);
     Ok(lines)
+}
+
+fn consensus_edges_lines() -> Result<String, String> {
+    use crate::consensus_edges_freeze::{
+        fee_seen_exceeds, fee_seen_required_floor, pin_vector, quorum_threshold,
+    };
+    let pins = pin_vector();
+    if pins.len() != 11 {
+        return fail("kernel.consensus_edges pin vector length drifted");
+    }
+    if quorum_threshold(100) != 67 || quorum_threshold(300) != 201 {
+        return fail("kernel.consensus_edges quorum was not floor(2W/3)+1");
+    }
+    if !fee_seen_exceeds(101, 100) || fee_seen_exceeds(100, 100) {
+        return fail("kernel.consensus_edges fee-seen identity drifted");
+    }
+    if fee_seen_required_floor(1_000, 1, 0) != 1 {
+        return fail("kernel.consensus_edges CONS-11 fee floor drifted");
+    }
+    if seal_time_cap_secs(60_000) != 180 || SEAL_TIME_MAX_BEHIND_SECS != 30 {
+        return fail("kernel.consensus_edges clock bounds drifted");
+    }
+    Ok(
+        "kernel.consensus_edges quorum=2/3+1 seating=deterministic clocks=30_10_3 \
+         fee_seen=identity nullifier=once"
+            .to_owned(),
+    )
 }
 
 fn fail<T>(what: &str) -> Result<T, String> {
@@ -1031,8 +1060,14 @@ fn seal_lines() -> Result<String, String> {
         return fail("kernel.seal work of weight zero was treated as missing");
     }
 
-    if devnet.rules_at(EpochId(0)).legacy_supply_floor_bps != 0
-        || mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps == 0
+    // Mainnet is supply-line-only (`legacy_supply_floor_bps = 0`); LocalDevnet keeps the
+    // charge-time burn path (`supply_line = false`) so both fee-split shapes stay exercised.
+    let main0 = mainnet.rules_at(EpochId(0));
+    let dev0 = devnet.rules_at(EpochId(0));
+    if main0.legacy_supply_floor_bps != 0
+        || !main0.supply_line
+        || dev0.supply_line
+        || dev0.legacy_supply_floor_bps != 0
     {
         return fail("kernel.seal the two fee splits are not both in force");
     }
