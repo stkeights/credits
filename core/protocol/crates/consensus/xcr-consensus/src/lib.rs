@@ -45,6 +45,7 @@ pub mod genesis_beacon;
 pub mod governance;
 pub mod holder_consent;
 pub mod rules;
+pub mod upgrade_weight_freeze;
 pub mod seal_bft;
 pub mod sequential_seed_delay;
 pub mod sharding;
@@ -92,6 +93,10 @@ pub use holder_consent::{
     HolderTally, HolderTallyRow, MAX_HOLDER_SIGNAL_PROOF_BYTES, SealedHolderSignal,
     count_sealed_holder_signal, decode_holder_signal_op, encode_holder_signal_op,
     holder_signal_op_id, holder_snapshot_epoch, holders_refuse,
+};
+pub use upgrade_weight_freeze::{
+    AUTHORS_TO_HALF, MAINNET_MAX_ZK_WORK_SHARE_BPS, MAX_AUTHOR_SHARE_BPS,
+    mainnet_recursive_zk_class_is_capped, pin_vector as upgrade_weight_pin_vector,
 };
 pub use rules::{
     Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, DEFAULT_FAST_PATH_LANE_CAPACITY,

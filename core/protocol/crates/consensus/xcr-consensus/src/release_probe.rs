@@ -20,7 +20,8 @@ use crate::btc_genesis::{
 use crate::committee::{QuorumCommittee, QuorumMember};
 use crate::fast_path::{ConsensusError, FastPathEngine};
 use crate::governance::{
-    ProposalState, SUPERMAJORITY_COMPUTE_BPS, UpgradeGovernanceEngine, effective_governance_weight,
+    DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS, ProposalState,
+    SUPERMAJORITY_COMPUTE_BPS, UpgradeGovernanceEngine, effective_governance_weight,
 };
 use crate::holder_consent::{
     HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS, HolderTally, holder_snapshot_epoch, holders_refuse,
@@ -62,8 +63,9 @@ fn yes(cond: bool, what: &str) -> Result<(), String> {
 /// The consensus pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {
     let mut lines = vec![
-        "component xcr-consensus work_credit rules holder_consent btc_genesis governance seal_vote \
-         clock lifecycle committee vote_batch bft_dag fast_path sharding signing"
+        "component xcr-consensus work_credit rules holder_consent btc_genesis governance \
+         upgrade_weight seal_vote clock lifecycle committee vote_batch bft_dag fast_path sharding \
+         signing"
             .to_owned(),
     ];
     lines.push(work_credit()?);
@@ -71,6 +73,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(holder_consent()?);
     lines.push(btc_genesis()?);
     lines.push(governance()?);
+    lines.push(upgrade_weight()?);
     lines.push(seal_votes()?);
     lines.push(clock()?);
     lines.push(lifecycle()?);
@@ -526,6 +529,35 @@ fn btc_genesis() -> Result<String, String> {
         "consensus.btc_genesis a header more than two hours ahead was accepted",
     )?;
     Ok("consensus.btc_genesis empty=refuse short=refuse min_constructor=accept unpinned=refuse chain=accept".to_owned())
+}
+
+fn upgrade_weight() -> Result<String, String> {
+    use crate::upgrade_weight_freeze::{
+        AUTHORS_TO_HALF, MAINNET_MAX_ZK_WORK_SHARE_BPS, MAX_AUTHOR_SHARE_BPS,
+        mainnet_recursive_zk_class_is_capped, pin_vector,
+    };
+    yes(
+        SUPERMAJORITY_COMPUTE_BPS == 8_500
+            && DEFAULT_SIGNALING_WINDOW_EPOCHS == 43_200
+            && DEFAULT_ACTIVATION_GRACE_EPOCHS == 43_200
+            && AUTHORS_TO_HALF == 10_000
+            && MAX_AUTHOR_SHARE_BPS == 1_500
+            && MAINNET_MAX_ZK_WORK_SHARE_BPS == 3_000,
+        "consensus.upgrade_weight legitimacy constants drifted",
+    )?;
+    yes(
+        mainnet_recursive_zk_class_is_capped(),
+        "consensus.upgrade_weight RecursiveZk class was not capped while the flag stays false",
+    )?;
+    yes(
+        pin_vector().iter().any(|(k, v)| *k == "supermajority_compute_bps" && *v == 8_500),
+        "consensus.upgrade_weight pin vector missed 85%",
+    )?;
+    Ok(
+        "consensus.upgrade_weight 85pct_30d authors_to_half=10000 author_cap=15pct \
+         recursive_zk=capped_off"
+            .to_owned(),
+    )
 }
 
 fn governance() -> Result<String, String> {

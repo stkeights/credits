@@ -96,6 +96,11 @@ pub struct HandoverThresholds {
 
 impl HandoverThresholds {
     /// The Phase 2 thresholds, on every network that records the handover.
+    ///
+    /// Freeze pins (upgrade legitimacy): `min_counted_authors = 10_000` (authors-to-half),
+    /// `window_days = 30` / `window_epochs = 43_200`, `release_supermajority_bps = 8_500` (85%),
+    /// author concentration cap = `10_000 − 8_500 = 1_500` (15%). Enabling RecursiveZk later
+    /// must not redefine these — only fill the already-capped ZK work class.
     pub const PHASE2: Self = Self {
         min_counted_authors: 10_000,
         day_epochs: 1_440,
