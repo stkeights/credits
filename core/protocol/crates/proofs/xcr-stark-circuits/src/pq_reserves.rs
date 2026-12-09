@@ -424,7 +424,7 @@ struct PqSolvencyAir {
 
 impl Air for PqSolvencyAir {
     fn id(&self) -> &'static str {
-        "XCR.STARK.PQ_SOLVENCY_RESERVES.V2"
+        crate::closed_pool_freeze::PQ_SOLVENCY_AIR_ID
     }
 
     fn width(&self) -> usize {

@@ -111,7 +111,7 @@ impl LegacySweepAir {
 
 impl Air for LegacySweepAir {
     fn id(&self) -> &'static str {
-        "xcr-pool-legacy-sweep-v1"
+        crate::closed_pool_freeze::POOL_LEGACY_SWEEP_AIR_ID
     }
     fn width(&self) -> usize {
         WIDTH

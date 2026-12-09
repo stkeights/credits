@@ -43,6 +43,7 @@
 
 pub mod association_set_air;
 pub mod association_set_proof;
+pub mod closed_pool_freeze;
 pub mod holder_signal;
 pub mod pool;
 pub mod pool_air;

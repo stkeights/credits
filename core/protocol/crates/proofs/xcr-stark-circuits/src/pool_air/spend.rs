@@ -102,7 +102,7 @@ impl SpendAir {
 
 impl Air for SpendAir {
     fn id(&self) -> &'static str {
-        "xcr-pool-spend-v1"
+        crate::closed_pool_freeze::POOL_SPEND_AIR_ID
     }
     fn width(&self) -> usize {
         WIDTH
