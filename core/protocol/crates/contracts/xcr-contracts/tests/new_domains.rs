@@ -83,6 +83,14 @@ const DOMAINS: &[(&str, &str)] = &[
         "XCR.ACCOUNT.ESCAPE_ROOT_REGISTER.V2",
         "key_rotation/escape_root.rs",
     ),
+    (
+        "XCR.ACCOUNT.ESCAPE_ROOT_REGISTER_ESCAPE_ONLY.V1",
+        "key_rotation/escape_root.rs",
+    ),
+    (
+        "XCR.ACCOUNT.ESCAPE_ROOT_REPLACE.V1",
+        "key_rotation/escape_root.rs",
+    ),
     ("XCR.BUNDLE.V2", "bundles.rs"),
     ("XCR.LANE.ADVANCE.V2", "lanes.rs"),
     ("XCR.LANE.PAY.V3", "lanes.rs"),

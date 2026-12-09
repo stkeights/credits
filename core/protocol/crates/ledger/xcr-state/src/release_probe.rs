@@ -591,6 +591,7 @@ fn light_line() -> Result<String, String> {
         daily_limit: Amount::ZERO,
         daily_spent: Amount::ZERO,
         current_day: 0,
+        key_record_commitment: Hash32::ZERO,
     };
     let kept_balance = Amount::from_bits(99);
     let dup = StateLeaf {

@@ -511,9 +511,10 @@ fn sign_cert(kp: &mut Keypair, digest: &Hash32) -> Result<Signature, &'static st
 
 mod escape_root;
 pub use escape_root::{
-    ESCAPE_KEY_TAG, EscapeRootError, MAX_ESCAPE_SIGNATURES, check_escape_root_registration,
-    escape_keypair, escape_root_register_digest, escape_root_register_digest_for,
-    escape_sig_use_nullifier, sign_escape_root_register,
+    ESCAPE_KEY_TAG, ESCAPE_ROOT_REPLACE_TAG, EscapeRootError, MAX_ESCAPE_SIGNATURES,
+    check_escape_root_registration, check_escape_root_replacement, escape_keypair,
+    escape_root_register_digest, escape_root_register_digest_for, escape_root_replace_digest,
+    escape_sig_use_nullifier, sign_escape_root_register, sign_escape_root_replace,
 };
 
 #[cfg(test)]
@@ -989,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn the_escape_root_is_set_once_by_the_active_key() {
+    fn the_escape_root_is_registered_once_by_the_active_key_and_replaced_by_escape() {
         let a = account();
         let escape = escape_keypair(&S0);
         let root = escape.public_key().root;
@@ -1007,7 +1008,7 @@ mod tests {
             &sig,
         )
         .unwrap();
-        // A second registration, by the same key, is refused: even its own root again.
+        // A second registration, by the same (ordinary) key, is refused: use escape-signed replace.
         let thief_root = escape_keypair(&THIEF).public_key().root;
         let mut kp = account_keypair(&S0);
         let again = crate::keys::sign_self_contained(
@@ -1039,6 +1040,27 @@ mod tests {
                 &sig,
             ),
             Err(EscapeRootError::AlreadyRegistered)
+        );
+        // Escape-signed replacement updates the root; ordinary key cannot authorize it.
+        let new_escape = escape_keypair(&[0x77; 32]);
+        let (_, old_pk, new_root, _, escape_sig) =
+            sign_escape_root_replace(&crate::TEST_CHAIN, &S0, &new_escape.public_key(), fee, 0);
+        let replaced = check_escape_root_replacement(
+            &crate::TEST_CHAIN,
+            &a,
+            &r0,
+            &old_pk,
+            &new_root,
+            fee,
+            0,
+            &escape_sig,
+        )
+        .unwrap();
+        assert_eq!(replaced.escape_root, Some(new_root));
+        assert_eq!(replaced.active_pubkey, r0.active_pubkey);
+        assert_ne!(
+            key_record_commitment(&a, Some(&replaced)),
+            key_record_commitment(&a, Some(&r0))
         );
         // Someone else's key cannot register a root on this account.
         let (_, thief_key, _, thief_sig) = sign_escape_root_register(

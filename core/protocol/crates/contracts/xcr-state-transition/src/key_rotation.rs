@@ -45,6 +45,9 @@
 //! - `RegisterEscapeKey`: registers the account's hash-only escape key, once
 //!   ([`xcr_contracts::key_rotation::check_escape_root_registration`]), optionally accepting
 //!   only escape-signed key changes from then on.
+//! - `ReplaceEscapeKey`: replaces the escape root, signed by the current escape key
+//!   ([`xcr_contracts::key_rotation::check_escape_root_replacement`]); consumes one FORS budget
+//!   slot under the old root.
 //! - `GetKeyRecord`: read-only.
 //!
 //! Both operations are refused, with [`NOT_ACTIVE`], until a signalled upgrade switches key
@@ -53,14 +56,17 @@
 //! whose Account is archived (revive it first).
 
 use xcr_contracts::key_rotation::{
-    RotationLimits, check_escape_root_registration, check_key_rotation, next_escape_sig_nullifier,
+    RotationLimits, check_escape_root_registration, check_escape_root_replacement,
+    check_key_rotation, escape_sig_use_nullifier, next_escape_sig_nullifier,
 };
 use xcr_contracts::keys::ACCOUNT_SCHEME;
-use xcr_crypto::{KeyRotationCert, RotationAuth, SignatureScheme};
+use xcr_crypto::{ForsFewTimePublicKey, KeyRotationCert, RotationAuth, SignatureScheme};
 use xcr_primitives::{Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_wire_protocol::rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
+use xcr_wire_protocol::rpc_key_rotation::{
+    EscapeKeyRegistrationWire, EscapeKeyReplacementWire, KeyRotationWire,
+};
 
 use crate::inheritance::touch_owner_liveness;
 use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
@@ -85,6 +91,7 @@ pub fn execute_at_epoch(
     Some(match req {
         NodeRpcRequest::RotateAccountKey(w) => rotate(chain, w, state, ctx, epoch),
         NodeRpcRequest::RegisterEscapeKey(r) => register_escape_key(chain, r, state, ctx, epoch),
+        NodeRpcRequest::ReplaceEscapeKey(r) => replace_escape_key(chain, r, state, ctx, epoch),
         NodeRpcRequest::GetKeyRecord { account } => {
             Outcome::Answer(NodeRpcResponse::KeyRecordInfo {
                 account: *account,
@@ -298,6 +305,118 @@ pub fn register_escape_key(
         } else {
             "escape key registered"
         },
+    )
+}
+
+/// `ReplaceEscapeKey`: one `SetKeyRecord` plus a FORS-use nullifier under the old root.
+pub fn replace_escape_key(
+    chain: &ChainDomain,
+    r: &EscapeKeyReplacementWire,
+    state: &LedgerState,
+    ctx: &Ctx,
+    epoch: EpochId,
+) -> Outcome {
+    if !ctx.key_rotation.enabled {
+        return reject(state, r.tx_id, NOT_ACTIVE);
+    }
+    if state.spent_nullifiers.contains(&r.tx_id) {
+        return unchanged(state, r.tx_id, Amount::ZERO, "escape key already replaced");
+    }
+    let Some(stored) = state.accounts.get(&r.account) else {
+        return reject(state, r.tx_id, "account not found");
+    };
+    if r.fee < ctx.min_fee {
+        return reject(state, r.tx_id, "fee below the base fee");
+    }
+    let expected = xcr_contracts::key_rotation::escape_root_replace_digest(
+        chain,
+        &r.account,
+        &r.old_escape_root,
+        &r.new_escape_root,
+        r.fee,
+        r.escape_sig_slot,
+    );
+    if expected != r.tx_id {
+        return reject(state, r.tx_id, "escape key replacement id mismatch");
+    }
+    let Some(current) = state.key_records.get(&r.account) else {
+        return reject(state, r.tx_id, "this account has no escape key to replace");
+    };
+    if current.escape_root != Some(r.old_escape_root) {
+        return reject(state, r.tx_id, "old escape key root does not match the record");
+    }
+    if r.new_escape_root == Hash32::ZERO || r.new_escape_root == r.old_escape_root {
+        return reject(state, r.tx_id, "invalid escape key root");
+    }
+    if state
+        .key_records
+        .iter()
+        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.new_escape_root))
+    {
+        return reject(
+            state,
+            r.tx_id,
+            "escape key root is already registered to another account",
+        );
+    }
+    let nullifier = escape_sig_use_nullifier(&r.old_escape_root, r.escape_sig_slot);
+    if state.spent_nullifiers.contains(&nullifier) {
+        return reject(
+            state,
+            r.tx_id,
+            "that escape signature budget slot is already used",
+        );
+    }
+    // Prefer the next free slot so replacements cannot skip ahead and strand earlier budget.
+    match next_escape_sig_nullifier(&r.old_escape_root, |n| state.spent_nullifiers.contains(n)) {
+        Ok(next) if next == nullifier => {}
+        Ok(_) => {
+            return reject(
+                state,
+                r.tx_id,
+                "escape signature budget slot is not the next unused slot",
+            );
+        }
+        Err(e) => return reject(state, r.tx_id, &e.to_string()),
+    }
+    let record = match check_escape_root_replacement(
+        chain,
+        &r.account,
+        current,
+        &ForsFewTimePublicKey {
+            root: r.old_escape_root,
+        },
+        &r.new_escape_root,
+        r.fee,
+        r.escape_sig_slot,
+        &r.escape_sig,
+    ) {
+        Ok(record) => record,
+        Err(e) => return reject(state, r.tx_id, &e.to_string()),
+    };
+    let Some(new_bal) = stored.state.balance.checked_sub(r.fee) else {
+        return reject(state, r.tx_id, "insufficient XCR for the replacement fee");
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, r.fee);
+    let mut records = vec![
+        WalRecord::SetKeyRecord {
+            tx_id: Some(r.tx_id),
+            address: r.account,
+            record,
+            fee_burned: fs.burned,
+            account_updates: vec![(r.account, new_bal)],
+        },
+        WalRecord::RecordSpentNullifiers {
+            nullifiers: vec![nullifier],
+        },
+    ];
+    records.extend(touch_owner_liveness(state, &r.account, epoch));
+    Change::receipt(
+        records,
+        Some(fs),
+        r.tx_id,
+        r.fee,
+        "escape key replaced (escape-signed)",
     )
 }
 
