@@ -12,6 +12,7 @@ use xcr_primitives::{
 use crate::bft_dag::{BftDagEngine, DagVertex};
 use crate::btc_genesis::{
     BITCOIN_HEADER_BYTES, BITCOIN_MAINNET_POW_LIMIT_BITS, BitcoinCheckpoint,
+    MAINNET_BTC_GENESIS_CHECKPOINT,
     BitcoinGenesisChainProof, BitcoinHeaderRules, GENESIS_CHECKPOINT_MIN_LEAD_SECS,
     MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS, bitcoin_next_work_required,
     compact_from_bitcoin_target, expand_bitcoin_compact_target, mine_bitcoin_header_for_test,
@@ -402,11 +403,15 @@ fn btc_genesis() -> Result<String, String> {
             && BitcoinGenesisChainProof::from_bytes(&wire[..wire.len() - 1]).is_none(),
         "consensus.btc_genesis minimum-length bytes did not round-trip, or a partial tail did",
     )?;
-    let unpinned = "this release has no pinned Bitcoin genesis checkpoint, so Mainnet cannot be unlocked with it";
+    yes(
+        MAINNET_BTC_GENESIS_CHECKPOINT.is_some(),
+        "consensus.btc_genesis Mainnet checkpoint is not pinned",
+    )?;
+    // A synthetic easy-target proof never unlocks Mainnet against the real pin / difficulty.
     for now in [0u64, MAINNET_GENESIS_UNIX, MAINNET_GENESIS_UNIX + 1] {
         yes(
-            verify_mainnet_genesis_chain(&structural, now) == Err(unpinned),
-            "consensus.btc_genesis mainnet accepted a proof while the checkpoint is unpinned",
+            verify_mainnet_genesis_chain(&structural, now).is_err(),
+            "consensus.btc_genesis mainnet accepted a synthetic proof against the pinned checkpoint",
         )?;
     }
 
@@ -528,7 +533,7 @@ fn btc_genesis() -> Result<String, String> {
             .is_err(),
         "consensus.btc_genesis a header more than two hours ahead was accepted",
     )?;
-    Ok("consensus.btc_genesis empty=refuse short=refuse min_constructor=accept unpinned=refuse chain=accept".to_owned())
+    Ok("consensus.btc_genesis empty=refuse short=refuse min_constructor=accept pinned=refuse_synthetic chain=accept".to_owned())
 }
 
 fn upgrade_weight() -> Result<String, String> {

@@ -44,10 +44,12 @@ use crate::btc_genesis::{
 
 /// Canonical Mainnet `Epoch 0` Fair-Launch unlock timestamp:
 /// **Friday, 1 January 2027 at `00:00:00 UTC` (`1,798,761,600` Unix seconds)** — New Year's Day 2027 (`∀` — "For All").
-pub const MAINNET_GENESIS_UNIX: u64 = 1_798_761_600;
+/// Early-launch genesis: 36 hours after the freeze-pinned Bitcoin checkpoint (height 979_261).
+/// Chain ID stays `xcr-mainnet-2027`.
+pub const MAINNET_GENESIS_UNIX: u64 = 1_796_849_482;
 
-/// Human-readable ISO-8601 UTC target for the 1 January 2027 Mainnet Genesis window.
-pub const MAINNET_GENESIS_ISO8601: &str = "2027-01-01T00:00:00Z";
+/// Human-readable ISO-8601 UTC for [`MAINNET_GENESIS_UNIX`].
+pub const MAINNET_GENESIS_ISO8601: &str = "2026-12-09T20:51:22Z";
 
 /// Regions of the unprivileged initial introducer hints, in the same order as the address lists
 /// below. In Credits 4.0 there are **no seed nodes** — these are ordinary community nodes
@@ -180,7 +182,7 @@ pub enum GenesisStandbyStatus {
 /// Publicly auditable Genesis ceremony anchor proving nobody could pre-mine Epoch 0 in secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiableGenesisBeacon {
-    /// Publicly verifiable external randomness anchor (first Bitcoin block mined >= 2027-01-01T00:00:00Z).
+    /// Publicly verifiable external randomness anchor (first Bitcoin block mined >= [`MAINNET_GENESIS_UNIX`]).
     pub external_randomness_hex: String,
     /// Contemporaneous public timestamp headline proving non-retroactive seed generation.
     pub public_headline: String,
@@ -246,7 +248,7 @@ impl VerifiableGenesisBeacon {
         rules: &BitcoinHeaderRules,
     ) -> Result<(Self, GenesisCrossing), &'static str> {
         if current_unix_secs < MAINNET_GENESIS_UNIX {
-            return Err("Mainnet Genesis window (2027-01-01T00:00:00Z) has not opened yet");
+            return Err("Mainnet Genesis window (2026-12-09T20:51:22Z) has not opened yet");
         }
         let crossing = proof.verify_from_checkpoint(
             checkpoint,
