@@ -248,7 +248,9 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
 #[test]
 fn the_seal_burns_fees_above_the_supply_floor_and_pools_the_burn_below_it() {
     let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
-    assert_eq!(mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps, 5_000);
+    // Floor-path test uses an explicit local activation; Mainnet genesis is supply-line-only.
+    assert_eq!(mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps, 0);
+    assert!(mainnet.rules_at(EpochId(0)).supply_line);
 
     // 300 of 400 XCR issued still circulates: above the floor, the burn is taken.
     let above = charge_and_seal("above", 100);

@@ -12,10 +12,10 @@ name = "xcr-testnet-node"
 path = "src/bin/xcr-testnet-node.rs"
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "8a90f6fddf4a44a3810908b0598941d660a538b0" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "a0b60aa10aff95f08d81a75e55b1b250613c2e1c" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "a0b60aa10aff95f08d81a75e55b1b250613c2e1c" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "a0b60aa10aff95f08d81a75e55b1b250613c2e1c" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "a0b60aa10aff95f08d81a75e55b1b250613c2e1c" }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
 xcr-node = { path = "../xcr-node" }
 xcr-p2p = { path = "../xcr-p2p" }
