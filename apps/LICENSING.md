@@ -25,8 +25,8 @@ workspace links permissively licensed Rust UI, GPU, windowing, QR, and TLS crate
 `egui`, `egui-phosphor`, `wgpu`, `winit`, `rustls`, `rqrr`, and `arboard`) alongside
 [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and
 [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core). Complete third-party notices and
-licence texts are bundled in [`crates/xcr-mobile/assets/licences.txt`](crates/xcr-mobile/assets/licences.txt)
-(shown in the apps under **You › Settings › Open-source licences**) and verified against the full
-dependency tree on every `cargo test` (`crates/xcr-mobile/tests/licence_notices.rs`) and by
-`cargo deny` (`deny.toml`). Embedded font licences are documented in
+licence texts for the phone apps are bundled in
+[`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) (shown in the apps under
+**You › Settings › Open-source licences**). This workspace is checked by `cargo deny`
+(`deny.toml`). Embedded font licences are documented in
 [`crates/xcr-ui/assets/fonts/README.md`](crates/xcr-ui/assets/fonts/README.md).

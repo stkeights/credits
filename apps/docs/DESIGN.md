@@ -160,7 +160,7 @@ Every feature must be reachable in at most three taps or clicks from launch, and
 
 ## 8. Phones (Android and iPhone)
 
-One Rust codebase (`crates/xcr-mobile`), two platform feels.
+One Rust codebase (`xcr-org/xcr-mobile`), two platform feels.
 
 - **Navigation:** a bottom bar with five labelled destinations: Home, Pay, Trade, Grow, You. Selected item: filled icon, accent colour and an indicator pill. Always visible on top-level screens; hidden in flows and sheets. A Scan button sits in the Home header.
 - **Edge to edge:** content scrolls behind translucent system bars; nothing interactive sits under the status bar, notch, home indicator or gesture bar.

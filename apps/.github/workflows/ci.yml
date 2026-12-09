@@ -1,4 +1,4 @@
-name: Credits Shared UI & Mobile Engine CI
+name: Credits Shared UI CI
 
 # Manual-only during active development sessions to conserve GitHub Actions minutes.
 # Re-add `push` and `pull_request` triggers when ready for release verification.
@@ -53,7 +53,6 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-ios' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux GUI build headers
         if: runner.os == 'Linux'
@@ -61,15 +60,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace
-      - name: Phone builds contain no preview or demo code (aarch64-apple-ios)
-        if: runner.os == 'macOS'
-        run: |
-          cargo check -p xcr-mobile --target aarch64-apple-ios
-          if cargo check -p xcr-mobile --target aarch64-apple-ios --features desktop-preview 2> preview.log; then
-            echo "::error::xcr-mobile compiled for iOS with the desktop-preview feature"
-            exit 1
-          fi
-          grep -q "must not contain the preview's debug overrides" preview.log
 
   supply-chain:
     name: Dependency audit (cargo-deny)
