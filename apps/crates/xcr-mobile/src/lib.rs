@@ -52,10 +52,11 @@
 
 #![forbid(unsafe_code)]
 
-// The preview's debug overrides (`XCR_MOBILE_DEMO`, `XCR_MOBILE_FAKE_FACE_ID`,
-// `XCR_MOBILE_FAKE_BIOMETRIC`, `XCR_MOBILE_FAKE_CAMERA`, `XCR_MOBILE_DATA_DIR`) exist only in the
-// desktop preview. A phone build that asks for the preview is refused here, so no environment
-// variable can swap the wallet, the secure store or the camera on a real device.
+// Demo and biometric bypasses (`XCR_MOBILE_DEMO`, `XCR_MOBILE_FAKE_FACE_ID`,
+// `XCR_MOBILE_FAKE_BIOMETRIC`, `XCR_MOBILE_FAKE_CAMERA`) are compiled only behind
+// `debug_assertions` and `desktop-preview`. The preview module itself is desktop-only.
+// A phone build that asks for the preview is refused here, so no environment variable can
+// swap the wallet, the secure store or the camera on a real device.
 #[cfg(all(
     feature = "desktop-preview",
     any(target_os = "android", target_os = "ios")

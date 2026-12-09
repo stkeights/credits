@@ -89,8 +89,9 @@ pub trait Platform: 'static {
         Insets::default()
     }
 
-    /// Shows the offline demo wallet instead of the real one (the desktop preview's
-    /// `XCR_MOBILE_DEMO=1`). Nothing in demo mode touches the network or a key.
+    /// Shows the offline demo wallet instead of the real one (debug desktop preview,
+    /// `XCR_MOBILE_DEMO=1`). Release builds do not read that variable. Nothing in demo mode
+    /// touches the network or a key.
     ///
     /// Not part of the trait on Android or iOS: a phone build has no demo wallet to show, so
     /// made-up money can never appear there as real.

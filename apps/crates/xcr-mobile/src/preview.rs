@@ -34,6 +34,7 @@
 
 //! Shared phone-sized preview window for developing and testing `xcr-ios` and `xcr-android`
 //! on Windows, macOS, and Linux without duplicating preview platform code across repositories.
+//! Demo, biometric and camera bypasses are compiled only for debug builds.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,12 +44,49 @@ use winit::event_loop::EventLoop;
 use winit::window::{Window, WindowAttributes};
 
 use crate::Platform;
-use crate::core::{Biometric, Camera, MemoryStore, SecureStore, StillCamera};
+use crate::core::{Biometric, Camera, SecureStore};
 use crate::runner::Wake;
+
+/// Environment bypasses for the demo wallet, biometric store and camera.
+///
+/// The names are string literals only inside this module, so a release build (desktop
+/// preview or a device `.ipa` / `.apk` / `.aab`) does not contain the branches.
+#[cfg(all(debug_assertions, feature = "desktop-preview"))]
+mod debug_bypass {
+    use std::sync::Arc;
+
+    use crate::core::{Biometric, Camera, MemoryStore, SecureStore, StillCamera};
+
+    pub(super) fn demo() -> bool {
+        std::env::var("XCR_MOBILE_DEMO").is_ok_and(|v| v == "1")
+    }
+
+    /// `XCR_MOBILE_FAKE_FACE_ID=1` or `XCR_MOBILE_FAKE_BIOMETRIC=1` selects an in-memory store
+    /// that reports `kind` (`FaceId` for iOS, `Device` for Android).
+    pub(super) fn secure_store(kind: Biometric) -> Option<Arc<dyn SecureStore>> {
+        let enabled = std::env::var("XCR_MOBILE_FAKE_FACE_ID").is_ok_and(|v| v == "1")
+            || std::env::var("XCR_MOBILE_FAKE_BIOMETRIC").is_ok_and(|v| v == "1");
+        enabled.then(|| Arc::new(MemoryStore::new(Some(kind))) as Arc<dyn SecureStore>)
+    }
+
+    /// `XCR_MOBILE_FAKE_CAMERA=<text>` shows a QR code of `<text>` to the scanner.
+    pub(super) fn camera() -> Option<Arc<dyn Camera>> {
+        let text = std::env::var("XCR_MOBILE_FAKE_CAMERA")
+            .ok()
+            .filter(|t| !t.is_empty())?;
+        let cam = StillCamera::showing_qr(&text)?;
+        Some(Arc::new(cam))
+    }
+}
 
 struct DesktopPreview {
     window_title: &'static str,
     data_subdir: &'static str,
+    /// Kind reported by the debug fake biometric store. Release builds never read it.
+    #[cfg_attr(
+        not(all(debug_assertions, feature = "desktop-preview")),
+        allow(dead_code)
+    )]
     fake_biometric: Biometric,
 }
 
@@ -69,29 +107,44 @@ impl Platform for DesktopPreview {
     }
 
     fn demo(&self) -> bool {
-        std::env::var("XCR_MOBILE_DEMO").is_ok_and(|v| v == "1")
+        #[cfg(all(debug_assertions, feature = "desktop-preview"))]
+        {
+            debug_bypass::demo()
+        }
+        #[cfg(not(all(debug_assertions, feature = "desktop-preview")))]
+        {
+            false
+        }
     }
 
     fn get_clipboard(&self) -> Option<String> {
         arboard::Clipboard::new().ok()?.get_text().ok()
     }
 
-    /// With `XCR_MOBILE_FAKE_FACE_ID=1` or `XCR_MOBILE_FAKE_BIOMETRIC=1`, uses an in-memory store
-    /// with the target platform's biometric kind (`FaceId` for iOS, `Fingerprint` for Android).
+    /// In-memory biometric store for debug desktop previews. Release builds return `None`
+    /// and do not read the environment.
     fn secure_store(&self) -> Option<Arc<dyn SecureStore>> {
-        let enabled = std::env::var("XCR_MOBILE_FAKE_FACE_ID").is_ok_and(|v| v == "1")
-            || std::env::var("XCR_MOBILE_FAKE_BIOMETRIC").is_ok_and(|v| v == "1");
-        enabled
-            .then(|| Arc::new(MemoryStore::new(Some(self.fake_biometric))) as Arc<dyn SecureStore>)
+        #[cfg(all(debug_assertions, feature = "desktop-preview"))]
+        {
+            debug_bypass::secure_store(self.fake_biometric)
+        }
+        #[cfg(not(all(debug_assertions, feature = "desktop-preview")))]
+        {
+            None
+        }
     }
 
-    /// `XCR_MOBILE_FAKE_CAMERA=<text>` shows a QR code of `<text>` to the scanner.
+    /// Still camera for debug desktop previews. Release builds return `None` and do not
+    /// read the environment.
     fn camera(&self) -> Option<Arc<dyn Camera>> {
-        let text = std::env::var("XCR_MOBILE_FAKE_CAMERA")
-            .ok()
-            .filter(|t| !t.is_empty())?;
-        let cam = StillCamera::showing_qr(&text)?;
-        Some(Arc::new(cam))
+        #[cfg(all(debug_assertions, feature = "desktop-preview"))]
+        {
+            debug_bypass::camera()
+        }
+        #[cfg(not(all(debug_assertions, feature = "desktop-preview")))]
+        {
+            None
+        }
     }
 
     fn text_scale(&self) -> f32 {
