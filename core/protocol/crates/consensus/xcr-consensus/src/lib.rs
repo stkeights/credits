@@ -88,7 +88,8 @@ pub use governance::{
     effective_governance_weight,
 };
 pub use rules::{
-    Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, HEIR_CLAIM_WINDOW_EPOCHS,
+    Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, DEFAULT_FAST_PATH_LANE_CAPACITY,
+    DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SHIELDED_LANE_CAPACITY, HEIR_CLAIM_WINDOW_EPOCHS,
     HandleExpiryRules, KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS, LEGACY_SUPPLY_FLOOR_BPS,
     LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, PRACTICE_RULES_V2_EPOCH, ProtocolRules,
     RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_SHIFT, SignalTallyRow,

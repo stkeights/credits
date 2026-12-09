@@ -180,6 +180,15 @@ pub struct ProtocolRules {
     /// step independently by `+/-12.5%` and reach `1 bit` (`10^-6 XCR`) in quiet eras
     /// (`docs/SELF_REGULATION.md` `SR-06`).
     pub elastic_fee_rooms: bool,
+    /// Cap for ordered epoch-sealed contract operations per seal (default `256`). Signalable so
+    /// capacity can resize without rewriting fee code; genesis pins the launch default.
+    /// Intentional vs room quiet floor `1 bit` and [`Self::min_base_fee_bits`] (`10`): rooms may
+    /// fall to dust while the instant/committee path stays at the sticky 10-bit premium.
+    pub seal_lane_capacity: u32,
+    /// Cap for shielded-pool spends per seal (default `3_072`).
+    pub shielded_lane_capacity: u32,
+    /// Cap for 1-RTT fast-path Account payments per epoch (default `8_672`).
+    pub fast_path_lane_capacity: u32,
     /// Staggered 3-cohort committee rotation (`14` online incumbents kept + `7` drawn) with a
     /// `3`-epoch PoNC warmup streak preference (`docs/SELF_REGULATION.md` `SR-03`), guaranteeing
     /// `> 33.3%` cross-epoch overlap (`docs/CONSENSUS_PONC.md` §4.2.2) and preventing launch stalls.
@@ -528,10 +537,20 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     fast_pool_spends: false,
     supply_line: false,
     elastic_fee_rooms: false,
+    seal_lane_capacity: DEFAULT_SEAL_LANE_CAPACITY,
+    shielded_lane_capacity: DEFAULT_SHIELDED_LANE_CAPACITY,
+    fast_path_lane_capacity: DEFAULT_FAST_PATH_LANE_CAPACITY,
     cohort_committee_rotation: false,
     launch_equal_seat_epochs: 0,
     state_hygiene: StateHygieneRules::OFF,
 };
+
+/// Genesis default seal-lane capacity (`ProtocolRules::seal_lane_capacity`).
+pub const DEFAULT_SEAL_LANE_CAPACITY: u32 = 256;
+/// Genesis default shielded-lane capacity (`ProtocolRules::shielded_lane_capacity`).
+pub const DEFAULT_SHIELDED_LANE_CAPACITY: u32 = 3_072;
+/// Genesis default fast-path lane capacity (`ProtocolRules::fast_path_lane_capacity`).
+pub const DEFAULT_FAST_PATH_LANE_CAPACITY: u32 = 8_672;
 
 /// The legacy fixed supply floor (half of everything ever issued). Kept for tests and any
 /// non-`supply_line` path that still exercises `FeeSplit::compute_with_legacy_supply_floor`.
@@ -1286,11 +1305,17 @@ mod tests {
                 fast_pool_spends: true,
                 supply_line: true,
                 elastic_fee_rooms: true,
+                seal_lane_capacity: DEFAULT_SEAL_LANE_CAPACITY,
+                shielded_lane_capacity: DEFAULT_SHIELDED_LANE_CAPACITY,
+                fast_path_lane_capacity: DEFAULT_FAST_PATH_LANE_CAPACITY,
                 cohort_committee_rotation: true,
                 launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
                 state_hygiene: StateHygieneRules::MAINNET,
             }
         );
+        assert_eq!(main.seal_lane_capacity, 256);
+        assert_eq!(main.shielded_lane_capacity, 3_072);
+        assert_eq!(main.fast_path_lane_capacity, 8_672);
         for net in [NetworkProfile::TestnetBeta, NetworkProfile::LocalDevnet] {
             let r = *RuleSchedule::for_network(net).rules_at(EpochId(0));
             let cancel_window = if net == NetworkProfile::LocalDevnet {

@@ -153,6 +153,9 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         fast_pool_spends,
         supply_line,
         elastic_fee_rooms,
+        seal_lane_capacity,
+        shielded_lane_capacity,
+        fast_path_lane_capacity,
         cohort_committee_rotation,
         launch_equal_seat_epochs,
         state_hygiene,
@@ -257,6 +260,15 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         ("fast_pool_spends", fast_pool_spends.to_string()),
         ("supply_line", supply_line.to_string()),
         ("elastic_fee_rooms", elastic_fee_rooms.to_string()),
+        ("seal_lane_capacity", seal_lane_capacity.to_string()),
+        (
+            "shielded_lane_capacity",
+            shielded_lane_capacity.to_string(),
+        ),
+        (
+            "fast_path_lane_capacity",
+            fast_path_lane_capacity.to_string(),
+        ),
         (
             "cohort_committee_rotation",
             cohort_committee_rotation.to_string(),

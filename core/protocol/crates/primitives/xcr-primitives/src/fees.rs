@@ -361,14 +361,40 @@ pub struct LaneFeeMarket {
     pub fast_pay: DynamicFeeController,
     pub contract_seal: DynamicFeeController,
     pub shielded_pool: DynamicFeeController,
+    /// Per-epoch fast-path capacity used for utilization (from `ProtocolRules` at construction).
+    pub fast_path_lane_capacity: usize,
+    /// Per-seal contract-op capacity used for utilization.
+    pub seal_lane_capacity: usize,
+    /// Per-seal shielded-spend capacity used for utilization.
+    pub shielded_lane_capacity: usize,
 }
 
 impl LaneFeeMarket {
+    /// Genesis / library default fast-path capacity (matches `ProtocolRules` genesis).
     pub const FAST_PATH_LANE_CAPACITY: usize = 8_672;
+    /// Genesis / library default seal-lane capacity (matches `ProtocolRules` genesis).
     pub const SEAL_LANE_CAPACITY: usize = 256;
+    /// Genesis / library default shielded-lane capacity (matches `ProtocolRules` genesis).
     pub const SHIELDED_LANE_CAPACITY: usize = 3_072;
 
     pub const fn new_for_rules(min_base_fee_bits: u64, elastic_1bit_floor: bool) -> Self {
+        Self::new_with_capacities(
+            min_base_fee_bits,
+            elastic_1bit_floor,
+            Self::FAST_PATH_LANE_CAPACITY,
+            Self::SEAL_LANE_CAPACITY,
+            Self::SHIELDED_LANE_CAPACITY,
+        )
+    }
+
+    /// Builds the three-room market from `ProtocolRules` capacities (signalable after freeze).
+    pub const fn new_with_capacities(
+        min_base_fee_bits: u64,
+        elastic_1bit_floor: bool,
+        fast_path_lane_capacity: usize,
+        seal_lane_capacity: usize,
+        shielded_lane_capacity: usize,
+    ) -> Self {
         let floor = if elastic_1bit_floor {
             1
         } else {
@@ -385,6 +411,9 @@ impl LaneFeeMarket {
                 ctrl.base_fee_bits,
                 ctrl.min_fee_bits,
             ),
+            fast_path_lane_capacity,
+            seal_lane_capacity,
+            shielded_lane_capacity,
         }
     }
 
@@ -403,11 +432,11 @@ impl LaneFeeMarket {
             }
         };
         self.fast_pay
-            .on_window_utilization(bps(fast_pay_count, Self::FAST_PATH_LANE_CAPACITY));
+            .on_window_utilization(bps(fast_pay_count, self.fast_path_lane_capacity));
         self.contract_seal
-            .on_window_utilization(bps(contract_op_count, Self::SEAL_LANE_CAPACITY));
+            .on_window_utilization(bps(contract_op_count, self.seal_lane_capacity));
         self.shielded_pool
-            .on_window_utilization(bps(pool_spend_count, Self::SHIELDED_LANE_CAPACITY));
+            .on_window_utilization(bps(pool_spend_count, self.shielded_lane_capacity));
     }
 }
 
@@ -688,7 +717,7 @@ mod tests {
         let mut pool_seq = Vec::with_capacity(420);
         // 200 seals: contract full, pool empty — only seal fee rises.
         for _ in 0..200 {
-            rooms.on_epoch_sealed(0, LaneFeeMarket::SEAL_LANE_CAPACITY, 0);
+            rooms.on_epoch_sealed(0, rooms.seal_lane_capacity, 0);
             seal_seq.push(rooms.contract_seal.base_fee().bits());
             pool_seq.push(rooms.shielded_pool.base_fee().bits());
         }
@@ -701,7 +730,7 @@ mod tests {
 
         // 200 seals: contract empty, pool full — seal falls, pool rises independently.
         for _ in 0..200 {
-            rooms.on_epoch_sealed(0, 0, LaneFeeMarket::SHIELDED_LANE_CAPACITY);
+            rooms.on_epoch_sealed(0, 0, rooms.shielded_lane_capacity);
             seal_seq.push(rooms.contract_seal.base_fee().bits());
             pool_seq.push(rooms.shielded_pool.base_fee().bits());
         }
@@ -716,5 +745,17 @@ mod tests {
         // Pin a short prefix of the dual-axis fee path (bit-exact freeze vector).
         assert_eq!(&seal_seq[..8], &[2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(&pool_seq[200..208], &[2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// Freeze pin: genesis lane capacities match the library defaults used by `new_for_rules`.
+    #[test]
+    fn lane_capacity_genesis_defaults_are_pinned() {
+        let rooms = LaneFeeMarket::new_for_rules(10, true);
+        assert_eq!(rooms.seal_lane_capacity, 256);
+        assert_eq!(rooms.shielded_lane_capacity, 3_072);
+        assert_eq!(rooms.fast_path_lane_capacity, 8_672);
+        assert_eq!(LaneFeeMarket::SEAL_LANE_CAPACITY, 256);
+        assert_eq!(LaneFeeMarket::SHIELDED_LANE_CAPACITY, 3_072);
+        assert_eq!(LaneFeeMarket::FAST_PATH_LANE_CAPACITY, 8_672);
     }
 }
