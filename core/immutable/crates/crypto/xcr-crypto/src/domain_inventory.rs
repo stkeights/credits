@@ -73,6 +73,8 @@ pub const ACTIVE: &[&str] = &[
     "XCR.MESH.NEXT_EPOCH_SEED.V1",
     "XCR.MESH.SEAL_ENTROPY.V2",
     "XCR.MESH.SEAL_ENTROPY_STEP.V2",
+    "XCR.SEED.PRE_VDF.V1",
+    "XCR.SEED.VDF_STEP.V1",
     // Share / PoNC
     "XCR.SHAREDAG.ID.V2",
     "XCR.PONC.FINAL.V2",
@@ -108,6 +110,7 @@ pub const ACTIVE: &[&str] = &[
     "XCR.POOL.TX.BINDING.V2",
     "XCR.POOL.NULLIFIER.KEY.V1",
     "XCR.HOLDER.SIGNAL.OP.V1",
+    "XCR.STARK.PQ_SOLVENCY_RESERVES.V2",
     // Shards
     "XCR.SHARD.LEAF.V1",
     "XCR.SHARD.NODE.V1",
@@ -134,6 +137,7 @@ pub const RESERVED_SUCCESSORS: &[&str] = &[
     "XCR.PONC.ZK_FOLD_CTX.V4",
     "XCR.CONSENSUS.SEAL_PROPOSAL.V3",
     "XCR.CONSENSUS.SEAL_VOTE.V3",
+    "XCR.STARK.PQ_SOLVENCY_RESERVES.V3",
 ];
 
 /// Every active and reserved domain string (for uniqueness checks).

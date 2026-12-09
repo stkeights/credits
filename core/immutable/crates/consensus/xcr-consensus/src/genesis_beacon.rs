@@ -38,16 +38,18 @@ use xcr_crypto::domain_hash;
 use xcr_primitives::{ChainDomain, EpochId, Hash32, MonetaryPhase};
 
 use crate::btc_genesis::{
-    BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules, GENESIS_CROSSING_CONFIRMATIONS,
-    GenesisCrossing, verify_mainnet_genesis_chain,
+    BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules, GenesisCrossing,
+    verify_mainnet_genesis_chain,
 };
 
 /// Canonical Mainnet `Epoch 0` Fair-Launch unlock timestamp:
 /// **Friday, 1 January 2027 at `00:00:00 UTC` (`1,798,761,600` Unix seconds)** — New Year's Day 2027 (`∀` — "For All").
-pub const MAINNET_GENESIS_UNIX: u64 = 1_798_761_600;
+/// Early-launch genesis: 36 hours after the freeze-pinned Bitcoin checkpoint (height 979_261).
+/// Chain ID stays `xcr-mainnet-2027`.
+pub const MAINNET_GENESIS_UNIX: u64 = 1_796_849_482;
 
-/// Human-readable ISO-8601 UTC target for the 1 January 2027 Mainnet Genesis window.
-pub const MAINNET_GENESIS_ISO8601: &str = "2027-01-01T00:00:00Z";
+/// Human-readable ISO-8601 UTC for [`MAINNET_GENESIS_UNIX`].
+pub const MAINNET_GENESIS_ISO8601: &str = "2026-12-09T20:51:22Z";
 
 /// Regions of the unprivileged initial introducer hints, in the same order as the address lists
 /// below. In Credits 4.0 there are **no seed nodes** — these are ordinary community nodes
@@ -180,7 +182,7 @@ pub enum GenesisStandbyStatus {
 /// Publicly auditable Genesis ceremony anchor proving nobody could pre-mine Epoch 0 in secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiableGenesisBeacon {
-    /// Publicly verifiable external randomness anchor (first Bitcoin block mined >= 2027-01-01T00:00:00Z).
+    /// Publicly verifiable external randomness anchor (first Bitcoin block mined >= [`MAINNET_GENESIS_UNIX`]).
     pub external_randomness_hex: String,
     /// Contemporaneous public timestamp headline proving non-retroactive seed generation.
     pub public_headline: String,
@@ -246,7 +248,7 @@ impl VerifiableGenesisBeacon {
         rules: &BitcoinHeaderRules,
     ) -> Result<(Self, GenesisCrossing), &'static str> {
         if current_unix_secs < MAINNET_GENESIS_UNIX {
-            return Err("Mainnet Genesis window (2027-01-01T00:00:00Z) has not opened yet");
+            return Err("Mainnet Genesis window (2026-12-09T20:51:22Z) has not opened yet");
         }
         let crossing = proof.verify_from_checkpoint(
             checkpoint,
@@ -289,36 +291,6 @@ impl VerifiableGenesisBeacon {
         )
     }
 
-    /// The header chain the local-devnet genesis-standby rehearsal installs.
-    ///
-    /// Easy proof-of-work on a checkpoint dated before [`DEVNET_REHEARSAL_GENESIS_UNIX`].
-    /// Mainnet never reads it: [`Self::from_mainnet_bitcoin_chain`] still requires the pinned
-    /// checkpoint and the 1 January 2027 window.
-    pub fn devnet_rehearsal_genesis_proof() -> BitcoinGenesisChainProof {
-        devnet_rehearsal_materials().1.clone()
-    }
-
-    /// Verifies `proof` against the devnet rehearsal checkpoint. A node on LocalDevnet uses this
-    /// only when the rehearsal flag is set. It does not unlock Mainnet.
-    pub fn verify_devnet_rehearsal_genesis_chain(
-        current_unix_secs: u64,
-        proof: &BitcoinGenesisChainProof,
-    ) -> Result<(Self, GenesisCrossing), &'static str> {
-        if current_unix_secs < DEVNET_REHEARSAL_GENESIS_UNIX {
-            return Err("devnet genesis-standby rehearsal window has not opened");
-        }
-        let crossing = proof.verify_from_checkpoint(
-            &devnet_rehearsal_materials().0,
-            &DEVNET_REHEARSAL_HEADER_RULES,
-            DEVNET_REHEARSAL_GENESIS_UNIX,
-            current_unix_secs,
-        )?;
-        Ok((
-            Self::from_crossing(&crossing, DEVNET_REHEARSAL_GENESIS_UNIX),
-            crossing,
-        ))
-    }
-
     /// Audits that a network state satisfies the Constitutional Zero-Premine Fair Launch invariant.
     pub fn verify_zero_premine(&self, phase: &MonetaryPhase) -> bool {
         if self.external_randomness_hex.trim().is_empty() || self.public_headline.trim().is_empty()
@@ -336,67 +308,9 @@ impl VerifiableGenesisBeacon {
     }
 }
 
-/// Launch time of the local-devnet genesis-standby rehearsal: 1 January 2024, 00:00:00 UTC.
-/// It is in the past so a rehearsal can run before Mainnet's 1 January 2027 window.
-pub const DEVNET_REHEARSAL_GENESIS_UNIX: u64 = 1_704_067_200;
-
-const DEVNET_REHEARSAL_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules {
-    pow_limit_bits: 0x207f_ffff,
-    min_zero_bits: 0,
-};
-
-fn devnet_rehearsal_materials() -> &'static (BitcoinCheckpoint, BitcoinGenesisChainProof) {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<(BitcoinCheckpoint, BitcoinGenesisChainProof)> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let g = DEVNET_REHEARSAL_GENESIS_UNIX;
-        let t = |offset: i64| (g as i64 + offset) as u32;
-        let checkpoint = BitcoinCheckpoint::mine_for_test(
-            480 * crate::BITCOIN_RETARGET_INTERVAL + 500,
-            t(-86_400),
-            t(-86_400 - 500 * 600),
-            0x2000_ffff,
-            0,
-            0xD1,
-        );
-        let mut times = vec![t(-600), t(60)];
-        for i in 0..GENESIS_CROSSING_CONFIRMATIONS as i64 {
-            times.push(t(600 + 600 * i));
-        }
-        let proof = BitcoinGenesisChainProof::mine_for_test(
-            &checkpoint,
-            &DEVNET_REHEARSAL_HEADER_RULES,
-            &times,
-            0xD2,
-        );
-        (checkpoint, proof)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn devnet_rehearsal_chain_verifies_and_mainnet_still_refuses_it() {
-        let proof = VerifiableGenesisBeacon::devnet_rehearsal_genesis_proof();
-        let now = DEVNET_REHEARSAL_GENESIS_UNIX + 86_400;
-        let (beacon, crossing) =
-            VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(now, &proof)
-                .expect("rehearsal chain verifies");
-        assert!(!beacon.external_randomness_hex.is_empty());
-        assert!(u64::from(crossing.time) >= DEVNET_REHEARSAL_GENESIS_UNIX);
-        let again = VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(now, &proof)
-            .expect("rehearsal chain verifies again")
-            .0;
-        assert_eq!(beacon.derive_epoch0_seed(), again.derive_epoch0_seed());
-        assert!(verify_mainnet_genesis_chain(&proof, now).is_err());
-        let mut damaged = proof;
-        damaged.headers[0][10] ^= 0xff;
-        assert!(
-            VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(now, &damaged).is_err()
-        );
-    }
 
     #[test]
     fn introducer_hint_lists_line_up_with_their_regions() {

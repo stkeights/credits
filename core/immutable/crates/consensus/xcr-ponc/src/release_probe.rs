@@ -15,7 +15,7 @@ use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_with_buf};
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
     canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
-    execute_zk_fold_from_context, execute_zk_fold_vm, zk_fold_context_hash,
+    execute_zk_fold_from_context, execute_zk_fold_vm, fold_digests_match_pins, zk_fold_context_hash,
 };
 
 /// The crate's pre-sign report. `Err` names the decision that came out the wrong way.
@@ -257,7 +257,10 @@ fn weight_line() -> Result<String, String> {
     {
         return Err("ponc.weights the full zk fold disagreed with the context fold".into());
     }
-    Ok("ponc.weights zero_digest=high ff_digest=low zk_tx=0-refused cap=10000".into())
+    if !fold_digests_match_pins() {
+        return Err("ponc.weights RecursiveZk fold digests drifted from the freeze pins".into());
+    }
+    Ok("ponc.weights zero_digest=high ff_digest=low zk_tx=0-refused cap=10000 fold=pinned".into())
 }
 
 fn share_line() -> Result<String, String> {

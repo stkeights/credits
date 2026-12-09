@@ -822,6 +822,24 @@ mod tests {
         assert_eq!(&pool_seq[200..208], &[2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
+    /// Freeze SHOULD: `min_base_fee_bits = 10` is the sticky instant/committee premium; rooms
+    /// under `elastic_fee_rooms` may fall to a quiet floor of 1 bit — intentional, not a bug.
+    #[test]
+    fn min_base_fee_vs_room_1bit_floor_is_intentional() {
+        assert_eq!(MIN_BASE_FEE_BITS, 10);
+        let mut rooms = LaneFeeMarket::new_for_rules(MIN_BASE_FEE_BITS, true);
+        for _ in 0..40 {
+            rooms.on_epoch_sealed(0, 0, 0);
+        }
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
+        // Room controllers share the 1-bit quiet floor when elastic; the protocol sticky premium
+        // (`MIN_BASE_FEE_BITS` / `ProtocolRules::min_base_fee_bits`) stays 10 and signalable.
+        assert_eq!(rooms.contract_seal.min_fee_bits, 1);
+        assert_ne!(MIN_BASE_FEE_BITS, 1);
+        assert_eq!(MIN_BASE_FEE_BITS, 10);
+    }
+
     /// Freeze pin: genesis lane capacities match the library defaults used by `new_for_rules`.
     #[test]
     fn lane_capacity_genesis_defaults_are_pinned() {

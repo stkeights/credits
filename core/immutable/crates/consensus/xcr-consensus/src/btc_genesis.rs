@@ -121,13 +121,9 @@ pub const BITCOIN_MAINNET_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules 
 
 /// The Bitcoin block every Mainnet genesis proof must start from.
 ///
-/// **Not pinned yet, on purpose.** The block has to be about 24 to 48 hours older than
-/// `2027-01-01T00:00:00Z` and already buried under at least 100 Bitcoin blocks, so it can only be
-/// chosen for the final readiness release around 2026-12-30. Until then this is `None`:
-/// [`verify_mainnet_genesis_chain`] refuses every proof, Mainnet stays in standby, and the test
-/// `mainnet_bitcoin_genesis_checkpoint_is_pinned` fails so the release cannot ship without it.
-///
-/// To pin it (`docs/RELEASE_AND_OPERATIONS.md`, "Pinning the Bitcoin genesis checkpoint"):
+/// Freeze-pinned for Mainnet unlock (Wave D): Bitcoin height `979_261`, dated 36 hours before
+/// [`crate::MAINNET_GENESIS_UNIX`], confirmed against blockstream.info and blockchain.info
+/// (2026-12-09). There is no flag, file or environment variable that replaces this value.
 ///
 /// ```text
 /// Some(BitcoinCheckpoint::from_header_hex(
@@ -136,9 +132,12 @@ pub const BITCOIN_MAINNET_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules 
 ///     PERIOD_START_TIME,   // "time" of the block at height HEIGHT - HEIGHT % 2016
 /// ))
 /// ```
-///
-/// There is no flag, file or environment variable that replaces this value.
-pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> = None;
+pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> =
+    Some(BitcoinCheckpoint::from_header_hex(
+        979_261,
+        "00c00f202b4a50b26aaeb78f26dbb8151f071eb5b429afc1a4b300000000000000000000a3928055831d30db924b54517fbec7415393b0dedb704da8fb65b1c541f6f9080ac5176ba3f00117f9d5f58c",
+        1_795_756_640,
+    ));
 
 /// The Bitcoin block Mainnet's `Epoch 0` was seeded from, for releases cut **after** launch.
 ///
@@ -172,7 +171,7 @@ pub fn verify_mainnet_genesis_chain(
         );
     };
     if now_unix < crate::MAINNET_GENESIS_UNIX {
-        return Err("Mainnet Genesis window (2027-01-01T00:00:00Z) has not opened yet");
+        return Err("Mainnet Genesis window (2026-12-09T20:51:22Z) has not opened yet");
     }
     let crossing = proof.verify_from_checkpoint(
         &checkpoint,

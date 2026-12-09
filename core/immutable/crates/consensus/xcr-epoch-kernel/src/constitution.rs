@@ -194,6 +194,17 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
     vec![
         ("version", version.to_string()),
         ("min_base_fee_bits", min_base_fee_bits.to_string()),
+        // Freeze SHOULD: sticky instant/committee premium vs elastic room quiet floor of 1 bit.
+        (
+            "min_base_fee_bits_vs_room_1bit",
+            "intentional_signalable_premium".to_owned(),
+        ),
+        ("room_quiet_floor_bits", "1".to_owned()),
+        // Freeze SHOULD S-C7: secrets only from xcr-csprng; no weaker entropy fallback.
+        (
+            "os_rng_contract",
+            xcr_crypto::OS_RNG_CONTRACT.to_owned(),
+        ),
         ("max_committee_members", max_committee_members.to_string()),
         ("min_cpu_zero_bits", min_cpu_zero_bits.to_string()),
         ("ponc_vm", format!("{ponc_vm:?}")),

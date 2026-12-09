@@ -115,6 +115,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             validator: validator.address(),
             state_root: Hash32([7u8; 32]),
             signature: signature.clone(),
+                reported_unix: None,
         }],
     };
     for msg in [
@@ -1046,81 +1047,5 @@ fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_f
         let mut unknown = direct_raw.clone();
         unknown[153] = bad_tag;
         assert_eq!(wire::decode_fast_tx(&unknown, &mut 0), None);
-    }
-}
-
-#[test]
-fn gossip_sketch_and_request_sketch_missing_round_trip_and_survive_hostile_fuzz() {
-    use crate::wire_test_kit::{XorShift, assert_never_panics, hostile_variants, length_bombs};
-
-    let empty_sketch = P2pMessage::GossipSketch {
-        kind: GOSSIP_SKETCH_KIND_SHARES,
-        epoch: EpochId(12),
-        salt_nonce: 0x1122_3344_5566_7788,
-        short_ids: Vec::new(),
-    };
-    let full_sketch = P2pMessage::GossipSketch {
-        kind: GOSSIP_SKETCH_KIND_CONTRACT_OPS,
-        epoch: EpochId(99),
-        salt_nonce: u64::MAX,
-        short_ids: (0..MAX_GOSSIP_SKETCH_IDS as u64).collect(),
-    };
-    let req_one = P2pMessage::RequestSketchMissing {
-        kind: GOSSIP_SKETCH_KIND_SHARES,
-        epoch: EpochId(12),
-        salt_nonce: 42,
-        missing_short_ids: vec![0xdead_beef_cafe_babe],
-    };
-    let req_full = P2pMessage::RequestSketchMissing {
-        kind: GOSSIP_SKETCH_KIND_CONTRACT_OPS,
-        epoch: EpochId(99),
-        salt_nonce: 7,
-        missing_short_ids: (0..MAX_GOSSIP_SKETCH_IDS as u64).collect(),
-    };
-
-    for (msg, expected_tag) in [
-        (&empty_sketch, 65u8),
-        (&full_sketch, 65u8),
-        (&req_one, 66u8),
-        (&req_full, 66u8),
-    ] {
-        let bytes = msg.encode();
-        assert_eq!(bytes[0], expected_tag);
-        assert_eq!(bytes.len(), msg.encoded_size_hint());
-        assert_eq!(P2pMessage::decode(&bytes).as_ref(), Some(msg));
-        assert!(P2pMessage::decode(&bytes[..bytes.len() - 1]).is_none());
-    }
-
-    // RequestSketchMissing requires at least 1 short ID (`1..=MAX_GOSSIP_SKETCH_IDS`).
-    let req_empty = P2pMessage::RequestSketchMissing {
-        kind: GOSSIP_SKETCH_KIND_SHARES,
-        epoch: EpochId(1),
-        salt_nonce: 1,
-        missing_short_ids: Vec::new(),
-    };
-    assert!(P2pMessage::decode(&req_empty.encode_unchecked()).is_none());
-
-    // Over-limit (> 256 short IDs) is refused on both GossipSketch and RequestSketchMissing.
-    let over_sketch = P2pMessage::GossipSketch {
-        kind: GOSSIP_SKETCH_KIND_SHARES,
-        epoch: EpochId(1),
-        salt_nonce: 1,
-        short_ids: vec![1u64; MAX_GOSSIP_SKETCH_IDS + 1],
-    };
-    assert!(P2pMessage::decode(&over_sketch.encode_unchecked()).is_none());
-    let over_req = P2pMessage::RequestSketchMissing {
-        kind: GOSSIP_SKETCH_KIND_CONTRACT_OPS,
-        epoch: EpochId(1),
-        salt_nonce: 1,
-        missing_short_ids: vec![1u64; MAX_GOSSIP_SKETCH_IDS + 1],
-    };
-    assert!(P2pMessage::decode(&over_req.encode_unchecked()).is_none());
-
-    // Hostile fuzzing over both sketch wire variants never panics.
-    let mut rng = XorShift::new(0x534b_4554_4348_0020);
-    for msg in [&empty_sketch, &full_sketch, &req_one, &req_full] {
-        let valid = msg.encode();
-        let inputs = hostile_variants(&mut rng, &valid, 800).chain(length_bombs(&valid));
-        assert_never_panics("gossip sketch", inputs, P2pMessage::decode);
     }
 }

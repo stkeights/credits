@@ -66,7 +66,10 @@ pub const BITS_PER_CREDIT: u64 = 1_000_000;
 /// Everyday sub-unit: `1 Chip (Centicredit) = 0.01 XCR = 10,000 bits`.
 pub const BITS_PER_CHIP: u64 = 10_000;
 
-/// Minimum protocol transfer fee (`10 bits = 0.000010 XCR`).
+/// Sticky instant/committee fee floor (`10 bits = 0.000010 XCR`).
+///
+/// Intentional vs elastic room quiet floor of `1 bit`: rooms may fall to dust under
+/// `elastic_fee_rooms`; this 10-bit premium stays signalable and must not be collapsed to 1.
 pub const MIN_BASE_FEE_BITS: u64 = 10;
 
 /// How a node's refusal starts when a payment is turned away by the recipient's own deposit

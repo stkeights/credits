@@ -603,6 +603,7 @@ consensus_codec!(
                 validator: Addr.sample(s),
                 state_root: Hash.sample(s),
                 signature: sample_seal_signature(s),
+                reported_unix: None,
             })
             .collect(),
     }

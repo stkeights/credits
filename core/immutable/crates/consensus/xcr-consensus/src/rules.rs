@@ -84,6 +84,11 @@ pub struct ProtocolRules {
     /// Protocol version: `1` at genesis, `+1` for each later entry in a network's table.
     pub version: u16,
     /// Smallest fee, in bits, any transaction or contract call may pay.
+    ///
+    /// **Intentional vs room 1-bit floor:** genesis `10` (`MIN_BASE_FEE_BITS`) is the sticky
+    /// instant/committee premium and stays signalable. Elastic rooms may fall to `1 bit` in quiet
+    /// eras (`elastic_fee_rooms`); that dust floor is not a bug and must not be “harmonised” up
+    /// to 10 (freeze SHOULD S2 / issuance S2).
     pub min_base_fee_bits: u64,
     /// Largest committee that votes on finality in one epoch.
     pub max_committee_members: usize,

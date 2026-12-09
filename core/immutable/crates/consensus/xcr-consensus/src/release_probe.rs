@@ -12,6 +12,7 @@ use xcr_primitives::{
 use crate::bft_dag::{BftDagEngine, DagVertex};
 use crate::btc_genesis::{
     BITCOIN_HEADER_BYTES, BITCOIN_MAINNET_POW_LIMIT_BITS, BitcoinCheckpoint,
+    MAINNET_BTC_GENESIS_CHECKPOINT,
     BitcoinGenesisChainProof, BitcoinHeaderRules, GENESIS_CHECKPOINT_MIN_LEAD_SECS,
     MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS, bitcoin_next_work_required,
     compact_from_bitcoin_target, expand_bitcoin_compact_target, mine_bitcoin_header_for_test,
@@ -20,7 +21,8 @@ use crate::btc_genesis::{
 use crate::committee::{QuorumCommittee, QuorumMember};
 use crate::fast_path::{ConsensusError, FastPathEngine};
 use crate::governance::{
-    ProposalState, SUPERMAJORITY_COMPUTE_BPS, UpgradeGovernanceEngine, effective_governance_weight,
+    DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS, ProposalState,
+    SUPERMAJORITY_COMPUTE_BPS, UpgradeGovernanceEngine, effective_governance_weight,
 };
 use crate::holder_consent::{
     HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS, HolderTally, holder_snapshot_epoch, holders_refuse,
@@ -42,7 +44,7 @@ use crate::vote_batch::{InclusionProof, MAX_VOTE_BATCH, QuorumCertificate, VoteB
 use crate::work_credit::{MICRO_SCALE, WorkPerCreditEma};
 use crate::{
     ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample,
-    prove_ungrindable_epoch_seed, verify_ungrindable_epoch_seed,
+    prove_ungrindable_epoch_seed, seed_delay_digests_match_pins, verify_ungrindable_epoch_seed,
 };
 use crate::{
     EpochLifecycleEngine, GenesisStandbyStatus, MAINNET_GENESIS_UNIX, NetworkProfile,
@@ -62,8 +64,9 @@ fn yes(cond: bool, what: &str) -> Result<(), String> {
 /// The consensus pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {
     let mut lines = vec![
-        "component xcr-consensus work_credit rules holder_consent btc_genesis governance seal_vote \
-         clock lifecycle committee vote_batch bft_dag fast_path sharding signing"
+        "component xcr-consensus work_credit rules holder_consent btc_genesis governance \
+         upgrade_weight seal_vote clock lifecycle committee vote_batch bft_dag fast_path sharding \
+         signing"
             .to_owned(),
     ];
     lines.push(work_credit()?);
@@ -71,6 +74,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(holder_consent()?);
     lines.push(btc_genesis()?);
     lines.push(governance()?);
+    lines.push(upgrade_weight()?);
     lines.push(seal_votes()?);
     lines.push(clock()?);
     lines.push(lifecycle()?);
@@ -399,11 +403,15 @@ fn btc_genesis() -> Result<String, String> {
             && BitcoinGenesisChainProof::from_bytes(&wire[..wire.len() - 1]).is_none(),
         "consensus.btc_genesis minimum-length bytes did not round-trip, or a partial tail did",
     )?;
-    let unpinned = "this release has no pinned Bitcoin genesis checkpoint, so Mainnet cannot be unlocked with it";
+    yes(
+        MAINNET_BTC_GENESIS_CHECKPOINT.is_some(),
+        "consensus.btc_genesis Mainnet checkpoint is not pinned",
+    )?;
+    // A synthetic easy-target proof never unlocks Mainnet against the real pin / difficulty.
     for now in [0u64, MAINNET_GENESIS_UNIX, MAINNET_GENESIS_UNIX + 1] {
         yes(
-            verify_mainnet_genesis_chain(&structural, now) == Err(unpinned),
-            "consensus.btc_genesis mainnet accepted a proof while the checkpoint is unpinned",
+            verify_mainnet_genesis_chain(&structural, now).is_err(),
+            "consensus.btc_genesis mainnet accepted a synthetic proof against the pinned checkpoint",
         )?;
     }
 
@@ -525,7 +533,36 @@ fn btc_genesis() -> Result<String, String> {
             .is_err(),
         "consensus.btc_genesis a header more than two hours ahead was accepted",
     )?;
-    Ok("consensus.btc_genesis empty=refuse short=refuse min_constructor=accept unpinned=refuse chain=accept".to_owned())
+    Ok("consensus.btc_genesis empty=refuse short=refuse min_constructor=accept pinned=refuse_synthetic chain=accept".to_owned())
+}
+
+fn upgrade_weight() -> Result<String, String> {
+    use crate::upgrade_weight_freeze::{
+        AUTHORS_TO_HALF, MAINNET_MAX_ZK_WORK_SHARE_BPS, MAX_AUTHOR_SHARE_BPS,
+        mainnet_recursive_zk_class_is_capped, pin_vector,
+    };
+    yes(
+        SUPERMAJORITY_COMPUTE_BPS == 8_500
+            && DEFAULT_SIGNALING_WINDOW_EPOCHS == 43_200
+            && DEFAULT_ACTIVATION_GRACE_EPOCHS == 43_200
+            && AUTHORS_TO_HALF == 10_000
+            && MAX_AUTHOR_SHARE_BPS == 1_500
+            && MAINNET_MAX_ZK_WORK_SHARE_BPS == 3_000,
+        "consensus.upgrade_weight legitimacy constants drifted",
+    )?;
+    yes(
+        mainnet_recursive_zk_class_is_capped(),
+        "consensus.upgrade_weight RecursiveZk class was not capped while the flag stays false",
+    )?;
+    yes(
+        pin_vector().iter().any(|(k, v)| *k == "supermajority_compute_bps" && *v == 8_500),
+        "consensus.upgrade_weight pin vector missed 85%",
+    )?;
+    Ok(
+        "consensus.upgrade_weight 85pct_30d authors_to_half=10000 author_cap=15pct \
+         recursive_zk=capped_off"
+            .to_owned(),
+    )
 }
 
 fn governance() -> Result<String, String> {
@@ -765,11 +802,40 @@ fn seal_votes() -> Result<String, String> {
             validator: a.address(),
             state_root: precommit.state_root,
             signature: precommit.signature.clone(),
+                reported_unix: None,
         }],
     };
     yes(
         cert.verify(&CHAIN, &one),
         "consensus.seal_bft a single member above the quorum threshold was refused",
+    )?;
+    let mut cert_bytes = Vec::new();
+    cert.encode_into(&mut cert_bytes);
+    let mut cert_pos = 0usize;
+    yes(
+        SealCertificate::decode_from(&cert_bytes, &mut cert_pos).as_ref() == Some(&cert)
+            && cert_pos == cert_bytes.len()
+            && cert.precommits[0].reported_unix.is_none(),
+        "consensus.seal_bft a reserved-clock certificate did not round-trip with None",
+    )?;
+    yes(
+        SealCertificate::decode_from(
+            &cert_bytes[..cert_bytes.len().saturating_sub(1)],
+            &mut 0,
+        )
+        .is_none(),
+        "consensus.seal_bft a truncated reserved-clock certificate was decoded",
+    )?;
+    let mut with_clock = cert.clone();
+    with_clock.precommits[0].reported_unix = Some(1_800_000_000);
+    let mut clock_bytes = Vec::new();
+    with_clock.encode_into(&mut clock_bytes);
+    let mut clock_pos = 0usize;
+    yes(
+        SealCertificate::decode_from(&clock_bytes, &mut clock_pos).as_ref() == Some(&with_clock)
+            && clock_pos == clock_bytes.len()
+            && clock_bytes.len() == cert_bytes.len() + 8,
+        "consensus.seal_bft a reserved-clock certificate with a sample did not round-trip",
     )?;
     yes(
         !(SealCertificate {
@@ -1017,7 +1083,11 @@ fn clock() -> Result<String, String> {
         !verify_ungrindable_epoch_seed(&Hash32::from_bytes([4; 32]), &cert, &root, &zero),
         "consensus.clock a seed proof verified against the wrong previous seed",
     )?;
-    Ok("consensus.clock quorum=accept short=refuse step_le_180 seed=accept seed=refuse".to_owned())
+    yes(
+        seed_delay_digests_match_pins(),
+        "consensus.clock supply_line seed-delay digests drifted from the freeze pins",
+    )?;
+    Ok("consensus.clock quorum=accept short=refuse step_le_180 seed=accept seed=refuse seed_delay=pinned".to_owned())
 }
 
 fn lifecycle() -> Result<String, String> {

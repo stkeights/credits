@@ -118,8 +118,10 @@ pub struct PoolTx {
     pub proof: StarkProof,
 }
 
+/// `cm (32) ‖ view_tag (1) ‖ kem_ciphertext ‖ payload_len (2) ‖ payload ‖ mac (32)`.
 fn encode_note(n: &EncryptedNote, out: &mut Vec<u8>) {
     out.extend_from_slice(&digest_bytes(&n.cm));
+    out.push(n.view_tag);
     out.extend_from_slice(&n.kem_ciphertext);
     out.extend_from_slice(&(n.payload.len() as u16).to_le_bytes());
     out.extend_from_slice(&n.payload);
@@ -128,7 +130,7 @@ fn encode_note(n: &EncryptedNote, out: &mut Vec<u8>) {
 
 /// One encrypted note's bytes (as nodes store and serve them).
 pub fn note_bytes(n: &EncryptedNote) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + NOTE_KEM_CT_BYTES + 2 + n.payload.len() + 32);
+    let mut out = Vec::with_capacity(32 + 1 + NOTE_KEM_CT_BYTES + 2 + n.payload.len() + 32);
     encode_note(n, &mut out);
     out
 }
@@ -161,6 +163,7 @@ impl Reader<'_> {
     }
     fn note(&mut self) -> Option<EncryptedNote> {
         let cm = self.digest()?;
+        let view_tag = self.u8()?;
         let kem_ciphertext = self.take(NOTE_KEM_CT_BYTES)?.to_vec();
         let len = self.u16()?;
         if !(32..=32 + MAX_MEMO_BYTES).contains(&len) {
@@ -170,6 +173,7 @@ impl Reader<'_> {
         let mac = self.take(32)?.try_into().ok()?;
         Some(EncryptedNote {
             cm,
+            view_tag,
             kem_ciphertext,
             payload,
             mac,

@@ -60,6 +60,8 @@ pub const NOTE_FORMAT_DOMAINS: &[&str] = &[
     "XCR.POOL.NOTE.ENC.V1",
     "XCR.POOL.NOTE.MAC.V1",
     "XCR.POOL.NOTE.VIEWTAG.V1",
+    // Reserved successor for a cheap (non-ML-KEM) scan KEX that fills `EncryptedNote::view_tag`.
+    "XCR.POOL.NOTE.CHEAPKEX.V1",
     "XCR.POOL.TX.ID.V2",
     "XCR.POOL.TX.BINDING.V2",
     "XCR.POOL.NULLIFIER.KEY.V1",

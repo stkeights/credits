@@ -94,9 +94,13 @@ fn a_day_counts_authors_from_the_largest_down_to_more_than_half() {
         }
         .meets(&SMALL)
     );
-    // The real thresholds: 10,000 counted authors and 15%.
+    // The real thresholds: 10,000 counted authors and 15% (freeze upgrade-weight pins).
     let th = HandoverThresholds::PHASE2;
+    assert_eq!(th.min_counted_authors, 10_000);
+    assert_eq!(th.day_epochs, 1_440);
+    assert_eq!(th.window_days, 30);
     assert_eq!(th.window_epochs(), 43_200);
+    assert_eq!(th.release_supermajority_bps, 8_500);
     assert_eq!(10_000 - th.release_supermajority_bps, 1_500);
 }
 

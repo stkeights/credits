@@ -35,6 +35,7 @@ use crate::pq_reserves::{
     PqSolvencyProof, PqSolvencyStatement, build_pq_customer_tree, prove_pq_solvency,
     verify_pq_solvency,
 };
+use crate::pq_reserves_freeze::pq_reserves_digests_match_pins;
 
 const CHAIN: ChainDomain = ChainDomain::new("xcr-stark-probe", Hash32([0x51; 32]));
 
@@ -214,8 +215,12 @@ fn pool() -> Result<String, String> {
             && note_view_tag(&[1; 32]) != note_view_tag(&[2; 32]),
         "stark.pool the view tag was not stable, or ignored its input",
     )?;
+    yes(
+        enc.view_tag == 0,
+        "stark.pool create_note filled the reserved cheap-KEX view_tag before activation",
+    )?;
     let _ = enc;
-    Ok("stark.pool note=max_accept note=over_refuse decrypt=both_sides tree=accept tampered=refuse era=boundary".to_owned())
+    Ok("stark.pool note=max_accept note=over_refuse decrypt=both_sides tree=accept tampered=refuse era=boundary view_tag=reserved".to_owned())
 }
 
 fn pool_tx() -> Result<String, String> {
@@ -577,6 +582,7 @@ fn proofs() -> Result<String, String> {
         },
         EncryptedNote {
             cm: [Fp::ZERO; 4],
+            view_tag: 0,
             kem_ciphertext: Vec::new(),
             payload: Vec::new(),
             mac: [0; 32],
@@ -809,7 +815,11 @@ fn proofs() -> Result<String, String> {
         }) == Err(VerifyError::Malformed),
         "stark.pq_reserves an empty solvency proof was not malformed",
     )?;
-    Ok("stark.pool_air shape=refuse empty_proof=malformed stark.pool_innocence count=refuse stark.pq_reserves tree=both_sides full_prove_not_in_suite".to_owned())
+    yes(
+        pq_reserves_digests_match_pins(),
+        "stark.pq_reserves circuit digests drifted from the freeze pins",
+    )?;
+    Ok("stark.pool_air shape=refuse empty_proof=malformed stark.pool_innocence count=refuse stark.pq_reserves tree=both_sides digests=pinned full_prove_not_in_suite".to_owned())
 }
 
 #[cfg(test)]

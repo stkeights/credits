@@ -49,9 +49,14 @@ pub mod pool;
 pub mod pool_air;
 pub mod pool_tx;
 pub mod pq_reserves;
+pub mod pq_reserves_freeze;
 
 mod release_probe;
 pub use release_probe::release_probe;
+pub use pq_reserves_freeze::{
+    PIN_LIABILITY_COMMITMENT, PQ_SOLVENCY_AIR_ID_NEXT, pin_liability_commitment,
+    pin_vector as pq_reserves_pin_vector, pq_reserves_digests_match_pins,
+};
 
 pub use association_set_air::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, compute_exclusion_nullifier,

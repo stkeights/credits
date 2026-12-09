@@ -45,7 +45,9 @@ pub mod genesis_beacon;
 pub mod governance;
 pub mod holder_consent;
 pub mod rules;
+pub mod upgrade_weight_freeze;
 pub mod seal_bft;
+pub mod seed_delay_freeze;
 pub mod sequential_seed_delay;
 pub mod sharding;
 pub mod vote_batch;
@@ -78,9 +80,8 @@ pub use seal_bft::{
 pub use bft_median_clock::{ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample};
 pub use epoch_state_machine::{EpochLifecycleEngine, EpochTransitionReport};
 pub use genesis_beacon::{
-    BOOTSTRAP_INTRODUCER_HINTS_MAINNET, BOOTSTRAP_INTRODUCER_HINTS_TESTNET,
-    DEVNET_REHEARSAL_GENESIS_UNIX, GenesisStandbyStatus, MAINNET_GENESIS_ISO8601,
-    MAINNET_GENESIS_UNIX, MAINNET_SEED_NODES, NetworkProfile,
+    BOOTSTRAP_INTRODUCER_HINTS_MAINNET, BOOTSTRAP_INTRODUCER_HINTS_TESTNET, GenesisStandbyStatus,
+    MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX, MAINNET_SEED_NODES, NetworkProfile,
     PRACTICE_NETWORK_RUN, SEED_NODE_REGIONS, TESTNET_SEED_NODES, VerifiableGenesisBeacon,
 };
 pub use governance::{
@@ -94,6 +95,10 @@ pub use holder_consent::{
     count_sealed_holder_signal, decode_holder_signal_op, encode_holder_signal_op,
     holder_signal_op_id, holder_snapshot_epoch, holders_refuse,
 };
+pub use upgrade_weight_freeze::{
+    AUTHORS_TO_HALF, MAINNET_MAX_ZK_WORK_SHARE_BPS, MAX_AUTHOR_SHARE_BPS,
+    mainnet_recursive_zk_class_is_capped, pin_vector as upgrade_weight_pin_vector,
+};
 pub use rules::{
     Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, DEFAULT_FAST_PATH_LANE_CAPACITY,
     DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SHIELDED_LANE_CAPACITY, HEIR_CLAIM_WINDOW_EPOCHS,
@@ -101,6 +106,10 @@ pub use rules::{
     LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, PRACTICE_RULES_V2_EPOCH, ProtocolRules,
     RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_SHIFT, SignalTallyRow,
     SignalledDeploymentStatus, StateHygieneRules, signalled_protocol_version,
+};
+pub use seed_delay_freeze::{
+    PIN_DELAYED_OUTPUT, PIN_PRE_DELAY, SEED_PRE_VDF_DOMAIN, SEED_VDF_STEP_DOMAIN,
+    pin_vector as seed_delay_pin_vector, seed_delay_digests_match_pins, undelayed_contrast_digest,
 };
 pub use sequential_seed_delay::{
     DEFAULT_SEED_VDF_ITERATIONS, SEED_VDF_CHECKPOINT_STRIDE, VdfSeedProof,

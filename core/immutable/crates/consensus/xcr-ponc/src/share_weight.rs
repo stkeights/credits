@@ -95,3 +95,24 @@ pub fn canonical_cpu_share_weight_at_q8(digest: &Hash32, min_difficulty_q8: u32)
 pub fn canonical_cpu_share_weight(digest: &Hash32, min_zero_bits: u32) -> u64 {
     canonical_cpu_share_weight_at_q8(digest, min_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT))
 }
+
+#[cfg(test)]
+mod freeze_pins {
+    use super::*;
+
+    /// Absolute weight digests for the freeze suite: RecursiveZk enable must not redefine these.
+    #[test]
+    fn cpu_and_zk_weight_digests_are_pinned() {
+        let zero = Hash32::ZERO;
+        let ff = Hash32([0xff; 32]);
+        let mut d24 = [0u8; 32];
+        d24[3] = 0x80;
+        let mut zk17 = [0u8; 32];
+        zk17[2] = 0x80;
+        assert_eq!(canonical_cpu_share_weight(&zero, 0), 6_871_947_673_600);
+        assert_eq!(canonical_cpu_share_weight(&ff, 0), 50);
+        assert_eq!(canonical_cpu_share_weight(&Hash32(d24), 10), 1_677_721_600);
+        assert_eq!(canonical_zk_share_weight(&Hash32(zk17), 1, 6), 161_792);
+        assert_eq!(canonical_zk_share_weight(&Hash32(zk17), 10, 6), 235_520);
+    }
+}

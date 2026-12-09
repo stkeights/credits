@@ -43,7 +43,39 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(stealth_line()?);
     lines.push(lattice_line()?);
     lines.push(handshake_line()?);
+    lines.push(os_rng_line()?);
     Ok(lines)
+}
+
+fn os_rng_line() -> Result<String, String> {
+    use crate::{OS_RNG_CONTRACT, os_random_32, os_random_fill};
+    use xcr_csprng::wipe_bytes;
+
+    if OS_RNG_CONTRACT != "xcr_csprng_only_no_weaker_fallback" {
+        return Err("crypto.os_rng the freeze contract string drifted".into());
+    }
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    os_random_fill(&mut a);
+    os_random_fill(&mut b);
+    if a == b {
+        return Err("crypto.os_rng two os_random_fill draws collided".into());
+    }
+    let mut c = os_random_32();
+    let mut d = os_random_32();
+    if c == d {
+        return Err("crypto.os_rng two os_random_32 draws collided".into());
+    }
+    wipe_bytes(&mut a);
+    wipe_bytes(&mut b);
+    wipe_bytes(&mut c);
+    wipe_bytes(&mut d);
+    if a != [0; 32] || b != [0; 32] || c != [0; 32] || d != [0; 32] {
+        return Err("crypto.os_rng wipe via xcr-csprng left secret bytes".into());
+    }
+    Ok(format!(
+        "crypto.os_rng contract={OS_RNG_CONTRACT} fill=differ wipe=csprng"
+    ))
 }
 
 fn address_line() -> Result<String, String> {
