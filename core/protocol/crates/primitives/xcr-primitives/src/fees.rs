@@ -758,4 +758,113 @@ mod tests {
         assert_eq!(LaneFeeMarket::SHIELDED_LANE_CAPACITY, 3_072);
         assert_eq!(LaneFeeMarket::FAST_PATH_LANE_CAPACITY, 8_672);
     }
+
+    /// Freeze pin: `FeeSplit::compute` dust vectors for fees 1..=20 (remainder → burn).
+    /// At fee=1, workers=0 / endurance=0 / burn=1 — quiet-era security is tail + endurance only.
+    #[test]
+    fn fee_split_dust_vectors_one_through_twenty_are_pinned() {
+        // (fee, worker, endurance, burn) — residue after ⌊70%⌋/⌊15%⌋ goes to burn.
+        const VECTORS: [(u64, u64, u64, u64); 20] = [
+            (1, 0, 0, 1),
+            (2, 1, 0, 1),
+            (3, 2, 0, 1),
+            (4, 2, 0, 2),
+            (5, 3, 0, 2),
+            (6, 4, 0, 2),
+            (7, 4, 1, 2),
+            (8, 5, 1, 2),
+            (9, 6, 1, 2),
+            (10, 7, 1, 2),
+            (11, 7, 1, 3),
+            (12, 8, 1, 3),
+            (13, 9, 1, 3),
+            (14, 9, 2, 3),
+            (15, 10, 2, 3),
+            (16, 11, 2, 3),
+            (17, 11, 2, 4),
+            (18, 12, 2, 4),
+            (19, 13, 2, 4),
+            (20, 14, 3, 3),
+        ];
+        for &(fee, worker, endurance, burned) in &VECTORS {
+            let s = FeeSplit::compute(Amount::from_bits(fee));
+            assert_eq!(s.worker_reward.bits(), worker, "fee={fee} worker");
+            assert_eq!(s.endurance_deposit.bits(), endurance, "fee={fee} endurance");
+            assert_eq!(s.burned.bits(), burned, "fee={fee} burn");
+            assert_eq!(
+                s.worker_reward.bits() + s.endurance_deposit.bits() + s.burned.bits(),
+                fee,
+                "fee={fee} conservation"
+            );
+            // Charged-for-seal defers burn: whole fee waits; worker preview matches compute.
+            let charged = FeeSplit::charged_for_seal(Amount::from_bits(fee));
+            assert!(charged.burned.is_zero(), "fee={fee} charged burn");
+            assert_eq!(charged.unburned().bits(), fee, "fee={fee} charged unburned");
+            assert_eq!(charged.worker_reward.bits(), worker, "fee={fee} charged worker");
+        }
+    }
+
+    /// Freeze pin: many 1-bit fees settled under the supply line conserve to the bit
+    /// (rounding × N must not mint or lose bits).
+    #[test]
+    fn multi_fee_seal_sums_conserve_under_supply_line() {
+        let emission = Amount::from_credits(5).unwrap();
+        let line = 52_560_000u128 * 1_000_000; // one fee-year of 1 XCR/epoch
+        // N one-bit fees charged for the seal (burn deferred).
+        for n in [1usize, 7, 16, 64, 256, 1_024] {
+            let mut worker = 0u64;
+            let mut endurance = 0u64;
+            let mut burned = 0u64;
+            let mut relief_total = 0u64;
+            let fee_sum = Amount::from_bits(n as u64); // n × 1-bit fees
+            // Seal settles the sum once (as `settle_epoch` does with the unsettled fee total).
+            let (split, relief) = FeeSplit::compute_with_supply_line(
+                fee_sum,
+                emission,
+                line, // S_live == L: on the line, burn O = min(B, M) only
+                line,
+                0,
+            );
+            worker = worker.saturating_add(split.worker_reward.bits());
+            endurance = endurance.saturating_add(split.endurance_deposit.bits());
+            burned = burned.saturating_add(split.burned.bits());
+            relief_total = relief_total.saturating_add(relief);
+            assert_eq!(relief_total, 0, "n={n}: spam/on-line has no archival relief");
+            assert_eq!(
+                worker + endurance + burned,
+                n as u64,
+                "n={n}: seal sum must conserve every bit of the fee total"
+            );
+            // Per-fee charged path: N × charged_for_seal(1) leaves N bits for the seal.
+            let mut left = 0u64;
+            for _ in 0..n {
+                let c = FeeSplit::charged_for_seal(Amount::from_bits(1));
+                assert!(c.burned.is_zero());
+                left += c.unburned().bits();
+            }
+            assert_eq!(left, n as u64, "n={n}: charged path leaves every bit");
+            // Settling the unburned aggregate (legacy non-line path) also conserves.
+            let settled = FeeSplit::settle_unburned(Amount::from_bits(left));
+            assert!(settled.burned.is_zero());
+            assert_eq!(
+                settled.worker_reward.bits() + settled.endurance_deposit.bits(),
+                left
+            );
+        }
+
+        // Above the line with a pile of dust fees: proportional burn of B−O still conserves.
+        let dust_pile = Amount::from_bits(20); // fees 1..=20 summed once each would be 210; use 20 ones
+        let (above, relief) = FeeSplit::compute_with_supply_line(
+            dust_pile,
+            emission,
+            line + line / 2,
+            line,
+            0,
+        );
+        assert_eq!(relief, 0);
+        assert_eq!(
+            above.worker_reward.bits() + above.endurance_deposit.bits() + above.burned.bits(),
+            dust_pile.bits()
+        );
+    }
 }
