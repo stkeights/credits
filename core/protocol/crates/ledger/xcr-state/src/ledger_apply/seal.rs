@@ -162,6 +162,21 @@ impl LedgerState {
         self.signal_tally = next;
     }
 
+    pub(super) fn apply_set_holder_tally(
+        &mut self,
+        rows: Vec<(u16, u128, u128, u128)>,
+        nullifiers: Vec<(u16, Hash32)>,
+        update_acc: bool,
+    ) {
+        let next = crate::HolderTallyState { rows, nullifiers };
+        if update_acc && self.holder_tally != next {
+            let old_h = (!self.holder_tally.is_empty()).then(|| self.holder_tally.leaf_hash());
+            let new_h = (!next.is_empty()).then(|| next.leaf_hash());
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.holder_tally = next;
+    }
+
     pub(super) fn apply_set_fee_year(
         &mut self,
         trailing_fee_ems_bits: u128,

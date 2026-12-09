@@ -413,6 +413,9 @@ impl LedgerState {
             WalRecord::SetSignalTally { last_epoch, rows } => {
                 self.apply_set_signal_tally(last_epoch, rows, update_acc);
             }
+            WalRecord::SetHolderTally { rows, nullifiers } => {
+                self.apply_set_holder_tally(rows, nullifiers, update_acc);
+            }
             WalRecord::RecordSpentNullifiers { nullifiers } => {
                 self.apply_record_spent_nullifiers(nullifiers, update_acc);
             }

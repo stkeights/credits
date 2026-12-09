@@ -327,7 +327,32 @@ fn holder_consent() -> Result<String, String> {
         tally.count([2; 32], (tenth as u64) + 1, true) && !tally.refuses(pool),
         "consensus.holder_consent more yes than no still refused",
     )?;
-    Ok("consensus.holder_consent refuse=tenth_and_more_no accept=silence accept=under_tenth accept=yes_ge_no".to_owned())
+    let sealed = crate::holder_consent::SealedHolderSignal {
+        snapshot_root: [9; 32],
+        unspent_root: [8; 32],
+        proposal: [7; 32],
+        choice: crate::holder_consent::HolderChoiceWire::No,
+        value: tenth as u64,
+        signal_nullifier: [6; 32],
+        version: 2,
+        pool_value_at_snapshot: pool,
+        proof: vec![1, 2, 3, 4],
+    };
+    let enc = crate::holder_consent::encode_holder_signal_op(&sealed);
+    yes(
+        crate::holder_consent::decode_holder_signal_op(&enc).as_ref() == Some(&sealed)
+            && crate::holder_consent::holder_signal_op_id(&enc)
+                != xcr_primitives::Hash32::ZERO,
+        "consensus.holder_consent sealed signal bytes did not round-trip",
+    )?;
+    yes(
+        HOLDER_SNAPSHOT_EPOCHS == 43_200 && HOLDER_REFUSAL_BPS == 1_000,
+        "consensus.holder_consent frozen params drifted",
+    )?;
+    Ok(
+        "consensus.holder_consent refuse=tenth_and_more_no accept=silence accept=under_tenth accept=yes_ge_no seal=encoded params=10pct_43200"
+            .to_owned(),
+    )
 }
 
 fn header_with_bits(bits: u32) -> [u8; 80] {

@@ -146,6 +146,26 @@ pub(super) fn signal_tally(m: &mut Maker) -> WalRecord {
     }
 }
 
+pub(super) fn holder_tally(m: &mut Maker) -> WalRecord {
+    let n = m.pick(0, 1, 4);
+    let nfs = m.pick(0, 2, 8);
+    WalRecord::SetHolderTally {
+        rows: (0..n)
+            .map(|i| {
+                (
+                    m.u64() as u16 ^ i as u16,
+                    m.u64() as u128,
+                    m.u64() as u128,
+                    m.u64() as u128,
+                )
+            })
+            .collect(),
+        nullifiers: (0..nfs)
+            .map(|i| (m.u64() as u16 ^ i as u16, m.hash()))
+            .collect(),
+    }
+}
+
 pub(super) fn pool_fast_state(m: &mut Maker) -> WalRecord {
     WalRecord::SetPqPoolFastState {
         anchors: vec![m.hash(), m.hash()],

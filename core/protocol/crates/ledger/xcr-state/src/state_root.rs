@@ -241,6 +241,9 @@ impl LedgerState {
         if !self.signal_tally.is_empty() {
             tree.insert(self.signal_tally.leaf_hash());
         }
+        if !self.holder_tally.is_empty() {
+            tree.insert(self.holder_tally.leaf_hash());
+        }
         if let Some(h) = self.fee_year_leaf() {
             tree.insert(h);
         }

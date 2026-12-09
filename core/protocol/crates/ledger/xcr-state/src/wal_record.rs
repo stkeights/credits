@@ -103,8 +103,14 @@ pub const TAG_SET_TRAILING_FEE_EMS: u8 = 58;
 pub const TAG_SET_PQ_POOL_FAST_STATE: u8 = 61;
 /// WAL record tag for [`WalRecord::SetSignalTally`].
 pub const TAG_SET_SIGNAL_TALLY: u8 = 62;
+/// WAL record tag for [`WalRecord::SetHolderTally`] (`docs/UPGRADES.md` §12).
+pub const TAG_SET_HOLDER_TALLY: u8 = 63;
 /// Most signalled deployments one [`WalRecord::SetSignalTally`] may carry.
 pub const MAX_SIGNAL_TALLY_ROWS: usize = 64;
+/// Most deployments one [`WalRecord::SetHolderTally`] may carry.
+pub const MAX_HOLDER_TALLY_ROWS: usize = 64;
+/// Most signal nullifiers one [`WalRecord::SetHolderTally`] may carry across all rows.
+pub const MAX_HOLDER_TALLY_NULLIFIERS: usize = 8_192;
 /// Most anchors [`WalRecord::SetPqPoolFastState`] may carry.
 pub const MAX_PQ_POOL_ANCHORS: usize = 64;
 /// Most frozen rows (a nullifier and one competing spend) [`WalRecord::SetPqPoolFastState`]
@@ -185,6 +191,13 @@ pub enum WalRecord {
     SetSignalTally {
         last_epoch: Option<EpochId>,
         rows: Vec<(u16, u128, u128, Option<u64>, Option<u64>)>,
+    },
+    /// Holder-consent tallies after a seal (`TAG_SET_HOLDER_TALLY = 63`, `docs/UPGRADES.md` §12).
+    /// `rows` is `(version, yes, no, pool_value_at_snapshot)`; `nullifiers` is
+    /// `(version, signal_nullifier)` pairs so a note signals once per proposal across restarts.
+    SetHolderTally {
+        rows: Vec<(u16, u128, u128, u128)>,
+        nullifiers: Vec<(u16, Hash32)>,
     },
     /// The 1-year settled-fee moving sum (`A`) and bounded unreplenished 25-year archived Account
     /// balance after an epoch seal (`TAG_SET_TRAILING_FEE_EMS = 58`, `docs/SUPPLY_MANAGEMENT.md` §2,

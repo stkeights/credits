@@ -850,6 +850,28 @@ impl RuleSchedule {
         }
     }
 
+    /// Holder-consent tallies as the ledger stores them after seals (`docs/UPGRADES.md` §12).
+    pub fn holder_tally_snapshot(&self) -> Vec<crate::holder_consent::HolderTallyRow> {
+        self.holder_tallies
+            .iter()
+            .map(|(&version, (tally, pool))| tally.to_row(version, *pool))
+            .collect()
+    }
+
+    /// Restores holder tallies written by [`Self::holder_tally_snapshot`].
+    pub fn install_holder_tally(&mut self, rows: &[crate::holder_consent::HolderTallyRow]) {
+        self.holder_tallies.clear();
+        for row in rows {
+            self.holder_tallies.insert(
+                row.version,
+                (
+                    crate::holder_consent::HolderTally::from_row(row),
+                    row.pool_value_at_snapshot,
+                ),
+            );
+        }
+    }
+
     /// Records a verified private coin-holder consent signal (`docs/UPGRADES.md` §12 item 3) for
     /// signalled deployment `version` against `pool_value_at_snapshot` (`CONS-13`).
     pub fn record_holder_signal(
@@ -868,6 +890,21 @@ impl RuleSchedule {
         });
         entry.1 = pool_value_at_snapshot;
         entry.0.count(nullifier, value, yes)
+    }
+
+    /// Records a sealed holder signal whose STARK was already verified (or skipped while the
+    /// pool is closed and no op can be produced).
+    pub fn record_sealed_holder_signal(
+        &mut self,
+        signal: &crate::holder_consent::SealedHolderSignal,
+    ) -> bool {
+        self.record_holder_signal(
+            signal.version,
+            signal.signal_nullifier,
+            signal.value,
+            signal.choice.is_yes(),
+            signal.pool_value_at_snapshot,
+        )
     }
 
     /// Tallies verified Share-DAG `(weight, signal_bits)` pairs from sealed `epoch` (`Phase B` of
