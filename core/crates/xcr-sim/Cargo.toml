@@ -8,11 +8,11 @@ repository.workspace = true
 description = "Deterministic long-horizon simulations of the Credits (XCR) economic and permanent rules over 1,000 years and more (docs/TESTING.md §5)."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "3aa328cd340f2b273a41c6c8d5c51f369abdb16e" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "3aa328cd340f2b273a41c6c8d5c51f369abdb16e" }
 
 [dev-dependencies]
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "3aa328cd340f2b273a41c6c8d5c51f369abdb16e" }
 
 [lints]
 workspace = true

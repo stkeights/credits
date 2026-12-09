@@ -10,7 +10,7 @@ description = "Differential tests of xcr-crypto against independent reference im
 [workspace]
 
 [dependencies]
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "3aa328cd340f2b273a41c6c8d5c51f369abdb16e" }
 ml-kem = "0.3.4"
 ml-dsa = "0.1.2"
 curve25519-dalek = "5.1.0"

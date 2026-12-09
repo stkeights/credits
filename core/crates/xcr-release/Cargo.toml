@@ -8,9 +8,9 @@ repository.workspace = true
 description = "Release manifests for Credits (XCR) nodes and apps: who may sign a release, and how a download is checked."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
-xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "3aa328cd340f2b273a41c6c8d5c51f369abdb16e" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "3aa328cd340f2b273a41c6c8d5c51f369abdb16e" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "3aa328cd340f2b273a41c6c8d5c51f369abdb16e" }
 
 [lints]
 workspace = true

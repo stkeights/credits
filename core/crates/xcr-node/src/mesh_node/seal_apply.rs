@@ -291,6 +291,9 @@ pub(crate) fn apply_verified_seal(
     if let Some(record) = signal_tally_record(rules, ledger) {
         batch_records.push(record);
     }
+    if let Some(record) = holder_tally_record(rules, ledger) {
+        batch_records.push(record);
+    }
     ledger.append_batch(batch_records)?;
     *last_seal_shares = sealed_shares.to_vec();
     if let Some(dir) = data_dir {
@@ -473,6 +476,58 @@ pub(super) fn install_persisted_signal_tally(rules: &mut RuleSchedule, ledger: &
         })
         .collect();
     rules.install_signal_tally(ledger.signal_tally.last_epoch, &rows);
+    install_persisted_holder_tally(rules, ledger);
+}
+
+/// The holder-consent tally record this seal should append when sealed signals changed it.
+pub(super) fn holder_tally_record(
+    rules: &RuleSchedule,
+    ledger: &PersistentLedger,
+) -> Option<WalRecord> {
+    let snap = rules.holder_tally_snapshot();
+    if snap.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(snap.len());
+    let mut nullifiers = Vec::new();
+    for row in &snap {
+        rows.push((
+            row.version,
+            row.yes_weight,
+            row.no_weight,
+            row.pool_value_at_snapshot,
+        ));
+        for nf in &row.nullifiers {
+            nullifiers.push((row.version, Hash32::from_bytes(*nf)));
+        }
+    }
+    let next = xcr_wal_store::HolderTallyState { rows, nullifiers };
+    (next != ledger.holder_tally && !next.is_empty()).then(|| next.to_record())
+}
+
+/// Restores holder tallies from the ledger after restart or catch-up.
+pub(super) fn install_persisted_holder_tally(rules: &mut RuleSchedule, ledger: &PersistentLedger) {
+    use std::collections::BTreeMap;
+    let mut by_version: BTreeMap<u16, xcr_consensus::HolderTallyRow> = BTreeMap::new();
+    for &(version, yes, no, pool) in &ledger.holder_tally.rows {
+        by_version.insert(
+            version,
+            xcr_consensus::HolderTallyRow {
+                version,
+                yes_weight: yes,
+                no_weight: no,
+                pool_value_at_snapshot: pool,
+                nullifiers: Vec::new(),
+            },
+        );
+    }
+    for &(version, nf) in &ledger.holder_tally.nullifiers {
+        if let Some(row) = by_version.get_mut(&version) {
+            row.nullifiers.push(*nf.as_bytes());
+        }
+    }
+    let rows: Vec<_> = by_version.into_values().collect();
+    rules.install_holder_tally(&rows);
 }
 
 #[cfg(test)]
