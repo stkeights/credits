@@ -288,7 +288,7 @@ impl EpochShareDag {
                     return Err(ShareError::UnboundReward);
                 }
                 Self::check_share_id(share, receipt_root)?;
-                return Err(ShareError::EdgeRelayDisabled);
+                return crate::refuse_edge_relay();
             }
         }
         Ok(())
@@ -373,7 +373,7 @@ impl EpochShareDag {
                     return Err(ShareError::UnboundReward);
                 }
                 Self::check_share_id(share, receipt_root)?;
-                return Err(ShareError::EdgeRelayDisabled);
+                return crate::refuse_edge_relay();
             }
         }
         Ok(())
@@ -521,7 +521,10 @@ impl EpochShareDag {
             WorkProof::CpuVm { nonce, .. } => (0u8, *nonce),
             WorkProof::EarnOnlyCpu { .. } => return Err(ShareError::EarnOnlyRefused),
             WorkProof::RecursiveZkState { .. } => return self.upsert_best_zk_share(share),
-            WorkProof::EdgeRelay { .. } => return Err(ShareError::EdgeRelayDisabled),
+            WorkProof::EdgeRelay { .. } => {
+                crate::refuse_edge_relay()?;
+                unreachable!("refuse_edge_relay always errs while EdgeRelay is gated off");
+            }
         };
         if self.id_index.contains_key(&share.id)
             || self.retired_ids.contains(&share.id)

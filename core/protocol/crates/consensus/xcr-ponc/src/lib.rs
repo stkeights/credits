@@ -45,6 +45,7 @@
 
 pub mod difficulty;
 pub mod epoch_dag;
+pub mod forwarding_pay;
 pub mod share;
 pub mod share_weight;
 pub mod vm;
@@ -54,6 +55,13 @@ use xcr_primitives::BITS_PER_CREDIT;
 
 pub use difficulty::*;
 pub use epoch_dag::*;
+pub use forwarding_pay::{
+    BOUND_ADJUST_WINDOW_EPOCHS, BOUND_STEP_BPS, CONFIRM_DEADBAND_PPT, EDGE_RELAY_ACTIVATED,
+    EPOCHS_PER_DAY, FORWARDING_PAY_SIMS_GREEN, ForwardingPhi, PHI_CEILING_GENESIS_BPS,
+    PHI_FLOOR_GENESIS_BPS, PHI_FLOOR_MIN_BPS, PHI_GENESIS_BPS, PHI_HARD_CAP_BPS, TARGET_GENESIS_MS,
+    TARGET_MAX_MS, TARGET_WINDOW_EPOCHS, edge_relay_accepted, forwarding_weight, isqrt_u128,
+    pin_state, refuse_edge_relay, split_forwarding_pool, split_reward_pools,
+};
 pub use share::*;
 pub use share_weight::*;
 pub use vm::*;
