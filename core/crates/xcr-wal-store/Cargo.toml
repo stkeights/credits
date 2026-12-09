@@ -8,15 +8,15 @@ repository.workspace = true
 description = "Crash-safe append-only Write-Ahead Log (WAL), torn-write recovery, and state Merkle store."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
 
 [dev-dependencies]
-xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb", features = ["samples"] }
+xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95", features = ["samples"] }
 
 [lints]
 workspace = true

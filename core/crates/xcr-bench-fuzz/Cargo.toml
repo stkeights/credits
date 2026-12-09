@@ -8,12 +8,12 @@ repository.workspace = true
 description = "Stage-3 adversarial wire/crypto fuzzers, 33% Byzantine attacker simulations, and TPS benchmarks."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bf08afc1f56cf729f26c4692c84e7f8731b42dbb" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
 xcr-p2p = { path = "../xcr-p2p" }
 
 [lints]
