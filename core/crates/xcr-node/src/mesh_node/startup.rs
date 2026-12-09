@@ -383,9 +383,13 @@ pub(super) fn build_mesh_node_state(
     }
     let saved_epoch_state: Option<EpochStateSnapshot> = None;
     let epoch_state_writer = EpochStateWriter::spawn(cfg.data_dir.clone())?;
-    let fee_rooms = xcr_primitives::LaneFeeMarket::new_for_rules(
-        rules.rules_at(active_epoch).min_base_fee_bits,
-        rules.rules_at(active_epoch).elastic_fee_rooms,
+    let rules_now = rules.rules_at(active_epoch);
+    let fee_rooms = xcr_primitives::LaneFeeMarket::new_with_capacities(
+        rules_now.min_base_fee_bits,
+        rules_now.elastic_fee_rooms,
+        rules_now.fast_path_lane_capacity as usize,
+        rules_now.seal_lane_capacity as usize,
+        rules_now.shielded_lane_capacity as usize,
     );
     let seal_snapshots = seal_snapshot_store::load_seal_snapshots(&cfg.data_dir, active_epoch);
     let seal_snapshot_writer = seal_snapshot_store::SealSnapshotWriter::spawn(&cfg.data_dir)?;
