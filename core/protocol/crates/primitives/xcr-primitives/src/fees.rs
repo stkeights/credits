@@ -302,33 +302,49 @@ impl DynamicFeeController {
         Amount::from_bits(self.base_fee_bits)
     }
 
-    /// Smoothly dampens or raises `base_fee_bits` by at most +/-12.5% per settlement window.
+    /// Steps `base_fee_bits` by ±1/8 per settlement window when utilization is off-target.
+    ///
+    /// Locked freeze formula (escapes the 1-bit quiet floor under congestion):
+    /// - up: `next = max(min_fee + 1, ⌈fee·9/8⌉)` (so fee=1 becomes 2, never sticks at 1);
+    /// - down: `next = max(min_fee, ⌊fee·7/8⌋)`.
     pub fn on_window_utilization(&mut self, utilization_bps: u32) {
         let capped = utilization_bps.min(10_000);
-        let denom = (self.target_utilization_bps as u128).saturating_mul(8);
         if capped > self.target_utilization_bps {
-            let excess = (capped - self.target_utilization_bps) as u128;
-            let delta = (self.base_fee_bits as u128 * excess)
-                .checked_div(denom)
-                .unwrap_or(0);
-            let next = (self.base_fee_bits as u128).saturating_add(delta.max(1));
-            self.base_fee_bits = next.min(u64::MAX as u128) as u64;
+            self.base_fee_bits = Self::step_up_escape(self.base_fee_bits, self.min_fee_bits);
         } else if capped < self.target_utilization_bps {
-            let slack = (self.target_utilization_bps - capped) as u128;
-            let mut delta = (self.base_fee_bits as u128 * slack)
-                .checked_div(denom)
-                .unwrap_or(0)
-                .min(u64::MAX as u128) as u64;
-            // Century fee elasticity (`docs/LONG_TERM_SUSTAINABILITY.md` #5): when utilization is
-            // under 25% (`< 2_500 bps`) and integer truncation stalls small `base_fee_bits` above
-            // `min_fee_bits`, step down by 1 bit per window so quiet eras reach the `1-bit` floor.
-            if capped < 2_500 && delta == 0 && self.base_fee_bits > self.min_fee_bits {
-                delta = 1;
-            }
-            self.base_fee_bits = self
-                .base_fee_bits
-                .saturating_sub(delta)
-                .max(self.min_fee_bits);
+            self.base_fee_bits = Self::step_down(self.base_fee_bits, self.min_fee_bits);
+        }
+    }
+
+    /// Congestion up-step that cannot stick at the quiet floor: `max(min_fee + 1, ⌈fee·9/8⌉)`.
+    #[inline]
+    pub const fn step_up_escape(fee_bits: u64, min_fee_bits: u64) -> u64 {
+        let floor_escape = min_fee_bits.saturating_add(1);
+        // ⌈fee·9/8⌉ = (fee·9 + 7) / 8 in integers; u128 avoids overflow near u64::MAX.
+        let ceil_nine_eighths = (fee_bits as u128)
+            .saturating_mul(9)
+            .saturating_add(7)
+            / 8;
+        let next = if ceil_nine_eighths > floor_escape as u128 {
+            ceil_nine_eighths
+        } else {
+            floor_escape as u128
+        };
+        if next > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            next as u64
+        }
+    }
+
+    /// Quiet down-step: `max(min_fee, ⌊fee·7/8⌋)`.
+    #[inline]
+    pub const fn step_down(fee_bits: u64, min_fee_bits: u64) -> u64 {
+        let floor_seven_eighths = ((fee_bits as u128) * 7 / 8) as u64;
+        if floor_seven_eighths > min_fee_bits {
+            floor_seven_eighths
+        } else {
+            min_fee_bits
         }
     }
 }
@@ -626,5 +642,79 @@ mod tests {
         assert!(rooms.contract_seal.base_fee().bits() > 10);
         assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
         assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
+    }
+
+    /// Freeze pin: ±1/8 up-step escapes the 1-bit quiet floor (naïve ⌊fee·9/8⌋ sticks forever).
+    #[test]
+    fn room_fee_plus_minus_one_eighth_escapes_one_bit_floor() {
+        assert_eq!(DynamicFeeController::step_up_escape(1, 1), 2);
+        assert_eq!(DynamicFeeController::step_up_escape(7, 1), 8);
+        assert_eq!(DynamicFeeController::step_up_escape(8, 1), 9);
+        assert_eq!(DynamicFeeController::step_down(1, 1), 1);
+        assert_eq!(DynamicFeeController::step_down(2, 1), 1);
+        assert_eq!(DynamicFeeController::step_down(8, 1), 7);
+        assert_eq!(DynamicFeeController::step_down(9, 1), 7);
+
+        let mut ctrl = DynamicFeeController::new_elastic_1bit_floor();
+        ctrl.base_fee_bits = 1;
+        // Full window must leave 1: naïve floor(1·9/8)=1 would stick; escape yields 2.
+        ctrl.on_window_utilization(10_000);
+        assert_eq!(ctrl.base_fee().bits(), 2);
+        ctrl.on_window_utilization(10_000);
+        assert_eq!(ctrl.base_fee().bits(), 3);
+        // Down path returns to the quiet floor and stays there.
+        for _ in 0..8 {
+            ctrl.on_window_utilization(0);
+        }
+        assert_eq!(ctrl.base_fee().bits(), 1);
+        ctrl.on_window_utilization(0);
+        assert_eq!(ctrl.base_fee().bits(), 1);
+    }
+
+    /// Freeze pin: dual-axis sequences — seal ops vs shielded spends step independently over
+    /// empty→full→empty cycles (≥400 seals).
+    #[test]
+    fn room_fee_dual_axis_empty_full_empty_sequences_are_pinned() {
+        let mut rooms = LaneFeeMarket::new_for_rules(10, true);
+        // Drive both rooms to the 1-bit floor first.
+        for _ in 0..40 {
+            rooms.on_epoch_sealed(0, 0, 0);
+        }
+        assert_eq!(rooms.contract_seal.base_fee().bits(), 1);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+
+        let mut seal_seq = Vec::with_capacity(420);
+        let mut pool_seq = Vec::with_capacity(420);
+        // 200 seals: contract full, pool empty — only seal fee rises.
+        for _ in 0..200 {
+            rooms.on_epoch_sealed(0, LaneFeeMarket::SEAL_LANE_CAPACITY, 0);
+            seal_seq.push(rooms.contract_seal.base_fee().bits());
+            pool_seq.push(rooms.shielded_pool.base_fee().bits());
+        }
+        assert!(seal_seq.last().copied().unwrap_or(0) > 1);
+        assert!(seal_seq.windows(2).all(|w| w[1] >= w[0]));
+        assert!(pool_seq.iter().all(|&b| b == 1));
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        // Escape from 1 on the first full seal:
+        assert_eq!(seal_seq[0], 2);
+
+        // 200 seals: contract empty, pool full — seal falls, pool rises independently.
+        for _ in 0..200 {
+            rooms.on_epoch_sealed(0, 0, LaneFeeMarket::SHIELDED_LANE_CAPACITY);
+            seal_seq.push(rooms.contract_seal.base_fee().bits());
+            pool_seq.push(rooms.shielded_pool.base_fee().bits());
+        }
+        assert_eq!(seal_seq.len(), 400);
+        assert_eq!(rooms.contract_seal.base_fee().bits(), 1);
+        assert!(rooms.shielded_pool.base_fee().bits() > 1);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        // Pool escape from 1 on first full sealed spend window:
+        let pool_rise_start = &pool_seq[200..];
+        assert_eq!(pool_rise_start[0], 2);
+
+        // Pin a short prefix of the dual-axis fee path (bit-exact freeze vector).
+        assert_eq!(&seal_seq[..8], &[2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(&pool_seq[200..208], &[2, 3, 4, 5, 6, 7, 8, 9]);
     }
 }
