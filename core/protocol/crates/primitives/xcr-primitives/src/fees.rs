@@ -643,6 +643,81 @@ mod tests {
         );
     }
 
+    /// Freeze pin: `relief = 0` branch (spam / no unreplenished archive) — bit-exact vectors.
+    #[test]
+    fn supply_line_relief_zero_branch_is_pinned() {
+        let emission = Amount::from_credits(5).unwrap(); // 5_000_000 bits
+        let fee = Amount::from_credits(100).unwrap();
+        let line = 52_560_000u128 * 1_000_000;
+        let base = FeeSplit::compute(fee);
+        assert_eq!(base.worker_reward.bits(), 70_000_000);
+        assert_eq!(base.endurance_deposit.bits(), 15_000_000);
+        assert_eq!(base.burned.bits(), 15_000_000);
+
+        // Below the line with unreplenished=0: O burns in full (spam cannot fake archival relief).
+        let (below, r0) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
+        assert_eq!(r0, 0);
+        assert_eq!(below.worker_reward.bits(), 70_000_000);
+        assert_eq!(below.burned.bits(), 5_000_000); // O = min(B, M) = emission
+        assert_eq!(below.endurance_deposit.bits(), 25_000_000); // 15M + (15M−5M) pooled
+        assert_eq!(
+            below.worker_reward.bits() + below.endurance_deposit.bits() + below.burned.bits(),
+            fee.bits()
+        );
+
+        // On the line, unreplenished ignored when 0: same O burn.
+        let (on_line, r1) =
+            FeeSplit::compute_with_supply_line(fee, emission, line, line, 0);
+        assert_eq!(r1, 0);
+        assert_eq!(on_line.burned.bits(), 5_000_000);
+        assert_eq!(on_line.endurance_deposit.bits(), 25_000_000);
+
+        // Above the line: O + proportional extra of (B−O).
+        let (above, r2) =
+            FeeSplit::compute_with_supply_line(fee, emission, line * 2, line, 0);
+        assert_eq!(r2, 0);
+        // extra = (15M−5M) * (2L−L) / 2L = 10M * 1/2 = 5M; burned = 5M+5M = 10M
+        assert_eq!(above.burned.bits(), 10_000_000);
+        assert_eq!(above.endurance_deposit.bits(), 20_000_000);
+        assert_eq!(above.worker_reward.bits(), 70_000_000);
+    }
+
+    /// Freeze pin: `relief > 0` branch (key-loss / archival) — bit-exact vectors.
+    #[test]
+    fn supply_line_relief_positive_branch_is_pinned() {
+        let emission = Amount::from_credits(5).unwrap();
+        let fee = Amount::from_credits(100).unwrap();
+        let line = 52_560_000u128 * 1_000_000;
+
+        // S_live = L/2, archived = 10 XCR: max_relief = O*(L−S)/L = 5M*1/2 = 2.5M;
+        // relief = min(2.5M, 10M, O=5M) = 2.5M; burned = O − relief = 2.5M.
+        let (rep, used) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 10_000_000);
+        assert_eq!(used, 2_500_000);
+        assert_eq!(rep.burned.bits(), 2_500_000);
+        assert_eq!(rep.worker_reward.bits(), 70_000_000);
+        // endurance = 15M + (nominal_burn 15M − burned 2.5M) = 15M + 12.5M = 27.5M
+        assert_eq!(rep.endurance_deposit.bits(), 27_500_000);
+        assert_eq!(
+            rep.worker_reward.bits() + rep.endurance_deposit.bits() + rep.burned.bits(),
+            fee.bits()
+        );
+
+        // Archived smaller than max_relief: relief capped by archived bits.
+        let (capped, used_cap) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 1_000_000);
+        assert_eq!(used_cap, 1_000_000);
+        assert_eq!(capped.burned.bits(), 4_000_000);
+        assert_eq!(capped.endurance_deposit.bits(), 26_000_000);
+
+        // S_live >= L: no relief even with archived > 0 (branch requires S_live < L).
+        let (no_relief, z) =
+            FeeSplit::compute_with_supply_line(fee, emission, line, line, 10_000_000);
+        assert_eq!(z, 0);
+        assert_eq!(no_relief.burned.bits(), 5_000_000);
+    }
+
     #[test]
     fn drought_rationed_drip_stretches_outflow_only_during_droughts() {
         let mut normal = SecurityEndurancePool {
