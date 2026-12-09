@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::http1_framing::{
     HEADER_DEADLINE, HttpReadOutcome, REQUEST_DEADLINE, WRITE_DEADLINE, http_response_bytes,
-    read_http_request_within, write_all_within,
+    read_http_request_since, write_all_within,
 };
 
 /// Which listener a request came in by.
@@ -495,6 +495,8 @@ fn accept_loop(
             thread::sleep(Duration::from_millis(50));
             continue;
         };
+        // The read budget starts here, not when the connection thread is scheduled.
+        let accepted_at = Instant::now();
         turned_away.forget_expired();
         let Some(permit) = slots.acquire(peer.ip(), Some(&stream)) else {
             let _ = stream.set_nonblocking(true);
@@ -505,7 +507,9 @@ fn accept_loop(
         let queue = Arc::clone(queue);
         let _ = thread::Builder::new()
             .name("xcr-http-conn".into())
-            .spawn(move || serve_connection(stream, peer, surface, limits, &queue, &permit));
+            .spawn(move || {
+                serve_connection(stream, peer, surface, limits, &queue, &permit, accepted_at)
+            });
     }
 }
 
@@ -516,14 +520,16 @@ fn serve_connection(
     limits: IntakeLimits,
     queue: &Queue,
     permit: &Permit,
+    accepted_at: Instant,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let outcome = read_http_request_within(
+    let outcome = read_http_request_since(
         &mut stream,
         limits.max_request_bytes,
         limits.header_within,
         limits.request_within,
+        accepted_at,
     );
     if !permit.request_read() {
         return;
@@ -952,5 +958,87 @@ mod tests {
             };
             drop(Intake::start_gateway(GatewayListeners::wallet_only(wallet), 8_192).unwrap());
         }
+    }
+
+    #[test]
+    fn the_accept_deadline_is_five_seconds_for_the_whole_request() {
+        let limits = IntakeLimits::new(1_024);
+        assert_eq!(limits.header_within, Duration::from_secs(5));
+        assert_eq!(limits.request_within, Duration::from_secs(5));
+        let wallet = IntakeLimits::for_wallet(1_024);
+        assert_eq!(wallet.header_within, Duration::from_secs(5));
+        assert_eq!(wallet.request_within, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn slow_or_oversized_headers_are_rejected_on_accept() {
+        let (addr, gateway) = echo_gateway(IntakeLimits {
+            max_request_bytes: 32 * 1024,
+            header_within: MS(200),
+            request_within: MS(200),
+            ..limits()
+        });
+
+        let answer = get(addr, "/ready");
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+
+        let mut slow = TcpStream::connect(addr).unwrap();
+        let mut reader = slow.try_clone().unwrap();
+        let started = Instant::now();
+        let writer = thread::spawn(move || {
+            for b in b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: abcdefghij" {
+                if slow.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(MS(20));
+            }
+        });
+        let _ = reader.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut answer = String::new();
+        let _ = reader.read_to_string(&mut answer);
+        writer.join().unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 408 Request Timeout"),
+            "{answer}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let mut line = TcpStream::connect(addr).unwrap();
+        let over = format!(
+            "GET /line HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(8 * 1024)
+        );
+        line.write_all(over.as_bytes()).unwrap();
+        let _ = line.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut answer = String::new();
+        let _ = line.read_to_string(&mut answer);
+        assert!(
+            answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "{answer}"
+        );
+        assert!(answer.contains("8 KiB"), "{answer}");
+
+        let mut many = TcpStream::connect(addr).unwrap();
+        let mut req = String::from("GET /many HTTP/1.1\r\n");
+        for i in 0..65 {
+            req.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        req.push_str("\r\n");
+        many.write_all(req.as_bytes()).unwrap();
+        let _ = many.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut answer = String::new();
+        let _ = many.read_to_string(&mut answer);
+        assert!(
+            answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "{answer}"
+        );
+        assert!(answer.contains("too many header lines"), "{answer}");
+
+        assert!(get(addr, "/stop").starts_with("HTTP/1.1 200 OK"));
+        gateway.join().unwrap();
     }
 }

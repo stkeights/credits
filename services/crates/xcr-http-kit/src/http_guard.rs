@@ -206,35 +206,44 @@ fn canonicalize_authority(authority: &str) -> String {
     authority.to_owned()
 }
 
-/// True if the `Host` header is present and names this computer strictly via loopback
-/// (`127.0.0.1` / `[::1]`) or `localhost`.
+/// True if the `Host` header is exactly `127.0.0.1`, `[::1]`, or `localhost` once an optional
+/// port is removed.
+///
+/// `localhost` ignores ASCII case. No other spelling is this computer: not the rest of
+/// `127.0.0.0/8`, not another writing of `::1`, and not a name that only contains, starts with,
+/// or ends with one of those (`127.0.0.1.attacker.com`).
 pub fn host_is_local(raw_http: &str) -> bool {
     let Some(host) = header(raw_http, "host") else {
         return false;
     };
-    if host.is_empty() {
+    let Some(name) = host_without_port(host) else {
         return false;
-    }
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((v6, port)) if port.is_empty() || port.strip_prefix(':').is_some_and(is_port) => {
-                return v6
-                    .parse::<std::net::Ipv6Addr>()
-                    .is_ok_and(|ip| ip.to_canonical().is_loopback());
-            }
-            _ => return false,
-        }
-    } else {
-        match host.rsplit_once(':') {
-            Some((name, port)) if is_port(port) => name,
-            Some(_) => return false,
-            None => host,
-        }
     };
-    if let Ok(ip) = name.parse::<std::net::Ipv4Addr>() {
-        return ip.is_loopback();
+    name == "127.0.0.1" || name == "[::1]" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// `host` with one trailing `:port` removed. Bracketed IPv6 keeps its brackets. An empty host
+/// or a port that is not 1 to 5 digits is rejected.
+fn host_without_port(host: &str) -> Option<&str> {
+    if host.is_empty() {
+        return None;
     }
-    name.eq_ignore_ascii_case("localhost")
+    if let Some(rest) = host.strip_prefix('[') {
+        let (inside, tail) = rest.split_once(']')?;
+        if tail.is_empty() {
+            return Some(host);
+        }
+        let port = tail.strip_prefix(':')?;
+        if !is_port(port) || inside.is_empty() {
+            return None;
+        }
+        return Some(&host[..inside.len() + 2]);
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if is_port(port) && !name.is_empty() => Some(name),
+        Some(_) => None,
+        None => Some(host),
+    }
 }
 
 fn is_port(s: &str) -> bool {
@@ -317,15 +326,26 @@ pub fn refuse_popup_request_from(
     Some("Other websites can open the wallet's micropass window, but not load it any other way.")
 }
 
-/// True if the request carries this session's `X-XCR-CSRF` (or `X-XCR-Token`) header matching
-/// `expected` in constant time.
+/// True if the request carries this session's `X-XCR-CSRF` header, or `X-XCR-Token` when the
+/// CSRF header is absent, and that value matches `expected`.
+///
+/// Both values are compared with `xcr_crypto::ct_eq_slice` when both headers are present. A
+/// CSRF value that does not match fails the check even if `X-XCR-Token` is the right token:
+/// the token header only stands in for a missing CSRF header.
 pub fn has_session_token(raw_http: &str, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    header(raw_http, "x-xcr-csrf")
-        .or_else(|| header(raw_http, "x-xcr-token"))
-        .is_some_and(|t| xcr_crypto::ct_eq_slice(t.as_bytes(), expected.as_bytes()))
+    let expected = expected.as_bytes();
+    let csrf = header(raw_http, "x-xcr-csrf");
+    let token = header(raw_http, "x-xcr-token");
+    let csrf_eq =
+        csrf.is_some_and(|presented| xcr_crypto::ct_eq_slice(presented.as_bytes(), expected));
+    let token_eq =
+        token.is_some_and(|presented| xcr_crypto::ct_eq_slice(presented.as_bytes(), expected));
+    // Observe both results so a match on one header cannot skip the other compare.
+    let _ = std::hint::black_box((csrf_eq, token_eq));
+    if csrf.is_some() { csrf_eq } else { token_eq }
 }
 
 #[cfg(test)]
@@ -657,9 +677,6 @@ mod tests {
             "LOCALHOST",
             "LocalHost:8080",
             "localhost",
-            "[0:0:0:0:0:0:0:1]:8080",
-            "[::ffff:127.0.0.1]:8080",
-            "127.8.9.10:8080",
         ] {
             assert!(host_is_local(&req(&format!("Host: {ok}\r\n"))), "{ok}");
         }
@@ -676,7 +693,25 @@ mod tests {
             "evil.example:8080",
             "evil.example",
             "127.0.0.1.evil.example:8080",
+            "127.0.0.1.attacker.com",
+            "127.0.0.1.attacker.com:80",
+            "127.0.0.2",
+            "127.0.0.2:8080",
+            "127.0.0.10",
+            "127.8.9.10:8080",
+            "127.255.255.254",
+            "[0:0:0:0:0:0:0:1]",
+            "[0:0:0:0:0:0:0:1]:8080",
+            "[::01]",
+            "[::01]:8080",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:127.0.0.1]:8080",
             "localhost.evil.example",
+            "localhost.attacker.com",
+            "attacker.localhost",
+            "notlocalhost",
+            "localhostx",
+            "xlocalhost",
             "localhost.",
             "localhost.:8080",
             "127.0.0.1.",
@@ -752,6 +787,83 @@ mod tests {
                 !cross_site(&req(&format!("{h}{origin}: HTTP://127.0.0.1:8080\r\n"))),
                 "{origin}"
             );
+        }
+    }
+
+    #[test]
+    fn csrf_mismatch_fails() {
+        let expected = "0123456789abcdef0123456789abcdef";
+        let mut flipped = expected.to_owned();
+        flipped.replace_range(0..1, "1");
+        assert_eq!(flipped.len(), expected.len());
+        assert_ne!(flipped, expected);
+
+        for name in ["X-XCR-CSRF", "X-XCR-Token", "x-xcr-csrf", "x-xcr-token"] {
+            let good = req(&format!("Host: 127.0.0.1\r\n{name}: {expected}\r\n"));
+            let bad = req(&format!("Host: 127.0.0.1\r\n{name}: {flipped}\r\n"));
+            assert!(has_session_token(&good, expected), "{name}");
+            assert!(crate::check_csrf_request_allowed(&good, expected), "{name}");
+            assert!(!has_session_token(&bad, expected), "{name}");
+            assert!(!crate::check_csrf_request_allowed(&bad, expected), "{name}");
+        }
+        assert!(!has_session_token(
+            &req(&format!("X-XCR-CSRF: {expected}ff\r\n")),
+            expected
+        ));
+        assert!(!has_session_token(
+            &req(&format!(
+                "X-XCR-CSRF: {flipped}\r\nX-XCR-Token: {expected}\r\n"
+            )),
+            expected
+        ));
+        assert!(has_session_token(
+            &req(&format!(
+                "X-XCR-CSRF: {expected}\r\nX-XCR-Token: {flipped}\r\n"
+            )),
+            expected
+        ));
+        let cross = req(&format!(
+            "Host: 127.0.0.1\r\nOrigin: https://evil.example\r\nX-XCR-CSRF: {expected}\r\n"
+        ));
+        assert!(has_session_token(&cross, expected));
+        assert!(!crate::check_csrf_request_allowed(&cross, expected));
+    }
+
+    #[test]
+    fn lookalike_host_fails_and_exact_loopback_names_pass() {
+        let local = Some("127.0.0.1".parse().unwrap());
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:8080",
+            "localhost",
+            "localhost:8080",
+            "LOCALHOST",
+        ] {
+            let raw = req(&format!("Host: {ok}\r\n"));
+            assert!(host_is_local(&raw), "{ok}");
+            assert!(refuse_wallet_request_from(&raw, local).is_none(), "{ok}");
+        }
+        for bad in [
+            "127.0.0.1.attacker.com",
+            "127.0.0.1.attacker.com:443",
+            "attacker.127.0.0.1",
+            "x127.0.0.1",
+            "127.0.0.1x",
+            "127.0.0.10",
+            "127.0.0.2",
+            "localhost.attacker.com",
+            "attacker.localhost",
+            "notlocalhost",
+            "localhostx",
+            "[::1].attacker.com",
+            "[::ffff:127.0.0.1]",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            let raw = req(&format!("Host: {bad}\r\n"));
+            assert!(!host_is_local(&raw), "{bad}");
+            assert!(refuse_wallet_request_from(&raw, local).is_some(), "{bad}");
         }
     }
 }

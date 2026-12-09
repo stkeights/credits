@@ -17,9 +17,10 @@ pub mod url_query;
 
 pub use http1_framing::{
     ChunkedResponse, HEADER_DEADLINE, HttpReadOutcome, HttpResponseStream, MAX_HEAD_BYTES,
-    MAX_HEADER_LINES, REQUEST_DEADLINE, WRITE_DEADLINE, check_csrf_request_allowed,
-    generate_csrf_token, http_exchange, http_request, http_request_with_token, http_response_bytes,
-    is_http_1_1, parse_http_url, read_http_request_within, write_all_within, write_http_response,
+    MAX_HEADER_LINE_BYTES, MAX_HEADER_LINES, REQUEST_DEADLINE, WRITE_DEADLINE,
+    check_csrf_request_allowed, generate_csrf_token, http_exchange, http_request,
+    http_request_with_token, http_response_bytes, is_http_1_1, parse_http_url,
+    read_http_request_within, write_all_within, write_http_response,
 };
 pub use json::{extract_json_id, extract_json_str, extract_json_u64, json_escape};
 pub use server::{Conn, GatewayListeners, Incoming, Intake, IntakeLimits, Surface};

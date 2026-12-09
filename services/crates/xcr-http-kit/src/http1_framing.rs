@@ -6,7 +6,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use xcr_crypto::domain_hash;
 
@@ -495,12 +495,16 @@ pub fn check_csrf_request_allowed(raw_http: &str, expected_token: &str) -> bool 
 
 /// Largest request head (request line and headers) the gateway reads.
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
-/// Most header lines a request may carry.
-pub const MAX_HEADER_LINES: usize = 100;
-/// How long a client has to send its whole request head, from the moment it connects.
+/// Most header lines a request may carry, not counting the request line.
+pub const MAX_HEADER_LINES: usize = 64;
+/// Longest single line in the request head (the request line or one header), not counting CRLF.
+pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// How long a client has to finish the request head. Counted from the same instant as
+/// [`REQUEST_DEADLINE`], and never allowed to run longer than that total.
 pub const HEADER_DEADLINE: Duration = Duration::from_secs(5);
-/// How long a client has to send its whole request, body included, from the moment it connects.
-pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a client has, from the moment the connection is accepted, to send the whole
+/// request. The head and the body share this one deadline.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
 const SINGLE_HEADERS: [&str; 10] = [
     "host",
@@ -541,6 +545,30 @@ fn parse_content_length(bytes: &[u8]) -> Option<usize> {
 
 fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// True when a line of the request head, or the unfinished line if the head has not ended, is
+/// longer than [`MAX_HEADER_LINE_BYTES`]. Bytes after the header terminator are the body.
+fn header_line_exceeds_cap(raw: &[u8]) -> bool {
+    let head = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|end| &raw[..end])
+        .unwrap_or(raw);
+    let mut start = 0;
+    let mut i = 0;
+    while i + 1 < head.len() {
+        if head[i] == b'\r' && head[i + 1] == b'\n' {
+            if i - start > MAX_HEADER_LINE_BYTES {
+                return true;
+            }
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    head.len() - start > MAX_HEADER_LINE_BYTES
 }
 
 fn head_lines(head: &[u8]) -> Option<Vec<&[u8]>> {
@@ -589,6 +617,12 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead, Rejection> {
     let mut content_length = None;
     let mut wants_continue = false;
     for (i, line) in lines.into_iter().enumerate() {
+        if line.len() > MAX_HEADER_LINE_BYTES {
+            return Err((
+                "431 Request Header Fields Too Large",
+                "a header line exceeds 8 KiB",
+            ));
+        }
         if i == 0 {
             let mut parts = line.split(|&b| b == b' ');
             let (Some(method), Some(target), Some(version), None) =
@@ -660,14 +694,37 @@ pub(crate) fn read_http_request(stream: &mut TcpStream, max_bytes: usize) -> Htt
 
 /// Reads one complete HTTP/1.1 request (the head, then the whole `Content-Length` body across
 /// split TCP segments, including `Expect: 100-continue` clients) of at most `max_bytes`.
+///
+/// `header_within` and `request_within` are measured from the call. The head and the body share
+/// `request_within`; the head may also end sooner at `header_within`. The connection thread
+/// passes the accept instant to [`read_http_request_since`] so that clock starts when the
+/// socket is accepted.
 pub fn read_http_request_within(
     stream: &mut TcpStream,
     max_bytes: usize,
     header_within: Duration,
     request_within: Duration,
 ) -> HttpReadOutcome {
-    let start = std::time::Instant::now();
+    read_http_request_since(
+        stream,
+        max_bytes,
+        header_within,
+        request_within,
+        Instant::now(),
+    )
+}
+
+/// [`read_http_request_within`], with the deadline already running at `start`.
+pub(crate) fn read_http_request_since(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    header_within: Duration,
+    request_within: Duration,
+    start: Instant,
+) -> HttpReadOutcome {
     let head_cap = MAX_HEAD_BYTES.min(max_bytes);
+    // One budget for the whole request. A longer header allowance cannot extend it.
+    let head_budget = header_within.min(request_within);
     let mut raw = Vec::with_capacity(2_048);
     let mut chunk = [0u8; 4_096];
     let mut expected_total: Option<usize> = None;
@@ -681,7 +738,7 @@ pub fn read_http_request_within(
             break;
         }
         let within = if expected_total.is_none() {
-            header_within
+            head_budget
         } else {
             request_within
         };
@@ -710,6 +767,12 @@ pub fn read_http_request_within(
         raw.extend_from_slice(&chunk[..n]);
         if expected_total.is_some() {
             continue;
+        }
+        if header_line_exceeds_cap(&raw) {
+            return HttpReadOutcome::Reject(
+                "431 Request Header Fields Too Large",
+                "a header line exceeds 8 KiB",
+            );
         }
 
         let scan_from = prev_len.saturating_sub(3);
@@ -743,7 +806,12 @@ pub fn read_http_request_within(
         if target_total > raw.len() {
             raw.reserve(target_total - raw.len());
             if head.wants_continue {
-                let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
+                let left = request_within.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                let _ = stream.set_write_timeout(Some(left));
                 let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
                 let _ = stream.flush();
             }
@@ -1084,5 +1152,138 @@ mod tests {
         write_all_within(&mut srv, &big[..4 * 1024 * 1024], Duration::from_secs(20)).unwrap();
         drop(srv);
         assert_eq!(reader.join().unwrap(), 4 * 1024 * 1024);
+    }
+
+    fn exchange_bytes(raw_req: &[u8]) -> HttpReadOutcome {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_http_request(&mut s, 64 * 1024)
+        });
+        let mut cli = TcpStream::connect(addr).unwrap();
+        cli.write_all(raw_req).unwrap();
+        drop(cli);
+        srv.join().unwrap()
+    }
+
+    fn exchange(raw_req: &str) -> HttpReadOutcome {
+        exchange_bytes(raw_req.as_bytes())
+    }
+
+    fn header_block(n: usize) -> String {
+        let mut req = String::from("GET / HTTP/1.1\r\n");
+        for i in 0..n {
+            req.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        req.push_str("\r\n");
+        req
+    }
+
+    #[test]
+    fn slow_or_oversized_header_is_rejected() {
+        assert_eq!(HEADER_DEADLINE, Duration::from_secs(5));
+        assert_eq!(REQUEST_DEADLINE, Duration::from_secs(5));
+
+        let ms = Duration::from_millis;
+        // A longer header allowance cannot outlive the single request deadline.
+        let (mut cli, srv) = read_with(16 * 1024, ms(2_000), ms(200));
+        cli.write_all(b"GET / HTTP/1.1\r\nHost: ").unwrap();
+        let (out, took) = srv.join().unwrap();
+        assert!(
+            matches!(out, HttpReadOutcome::Reject("408 Request Timeout", _)),
+            "{out:?}"
+        );
+        assert!(took < ms(1_000), "{took:?}");
+        drop(cli);
+
+        let (mut cli, srv) = read_with(16 * 1024, ms(2_000), ms(200));
+        cli.write_all(b"POST /rpc HTTP/1.1\r\nHost: a\r\nContent-Length: 32\r\n\r\npart")
+            .unwrap();
+        let (out, took) = srv.join().unwrap();
+        assert!(
+            matches!(out, HttpReadOutcome::Reject("408 Request Timeout", _)),
+            "{out:?}"
+        );
+        assert!(took < ms(1_000), "{took:?}");
+        drop(cli);
+
+        let pad = "b".repeat(MAX_HEADER_LINE_BYTES - "X-A: ".len());
+        let raw = format!("GET / HTTP/1.1\r\nX-A: {pad}\r\nX-B: {pad}\r\n\r\n");
+        let outcome = exchange(&raw);
+        assert!(
+            matches!(
+                outcome,
+                HttpReadOutcome::Reject(
+                    "431 Request Header Fields Too Large",
+                    "HTTP headers exceed 16 KiB limit"
+                )
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn the_65th_header_is_rejected() {
+        assert_eq!(MAX_HEADER_LINES, 64);
+        assert!(matches!(
+            exchange(&header_block(64)),
+            HttpReadOutcome::Request(_)
+        ));
+        let outcome = exchange(&header_block(65));
+        assert!(
+            matches!(
+                outcome,
+                HttpReadOutcome::Reject(
+                    "431 Request Header Fields Too Large",
+                    "too many header lines"
+                )
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_header_line_over_8_kib_is_rejected() {
+        assert_eq!(MAX_HEADER_LINE_BYTES, 8 * 1024);
+        let name = "X-Pad: ";
+        let exact = format!(
+            "GET / HTTP/1.1\r\n{name}{}\r\n\r\n",
+            "a".repeat(MAX_HEADER_LINE_BYTES - name.len())
+        );
+        assert!(
+            matches!(exchange(&exact), HttpReadOutcome::Request(_)),
+            "a header line of exactly 8 KiB must be accepted"
+        );
+
+        let over = format!(
+            "GET / HTTP/1.1\r\n{name}{}\r\n\r\n",
+            "a".repeat(MAX_HEADER_LINE_BYTES - name.len() + 1)
+        );
+        let outcome = exchange(&over);
+        assert!(
+            matches!(
+                outcome,
+                HttpReadOutcome::Reject(
+                    "431 Request Header Fields Too Large",
+                    "a header line exceeds 8 KiB"
+                )
+            ),
+            "{outcome:?}"
+        );
+
+        let mut unfinished = b"GET / HTTP/1.1\r\n".to_vec();
+        unfinished.extend(std::iter::repeat(b'Z').take(MAX_HEADER_LINE_BYTES + 1));
+        let outcome = exchange_bytes(&unfinished);
+        assert!(
+            matches!(
+                outcome,
+                HttpReadOutcome::Reject(
+                    "431 Request Header Fields Too Large",
+                    "a header line exceeds 8 KiB"
+                )
+            ),
+            "{outcome:?}"
+        );
     }
 }
