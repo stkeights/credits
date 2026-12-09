@@ -79,4 +79,34 @@ fn closed_pool_note_format_domains_hash_stably() {
         let dig = domain_hash(domain, &[b"closed-pool-freeze"]);
         assert_ne!(dig.as_bytes(), &[0u8; 32], "{domain}");
     }
+    assert!(
+        NOTE_FORMAT_DOMAINS.contains(&"XCR.POOL.NOTE.VIEWTAG.V1"),
+        "view-tag domain missing"
+    );
+    assert!(
+        NOTE_FORMAT_DOMAINS.contains(&"XCR.POOL.NOTE.CHEAPKEX.V1"),
+        "cheap-KEX successor domain missing"
+    );
+}
+
+#[test]
+fn encrypted_note_reserves_view_tag_byte() {
+    use xcr_stark_circuits::pool::{create_note, SpendingKey};
+    use xcr_stark_circuits::pool_tx::{note_bytes, note_from_bytes};
+
+    let bob = SpendingKey::from_seed(&[0x18; 32]);
+    let (_note, enc) = create_note(&bob.address(), 7, b"tag", &[9; 32]).expect("note");
+    assert_eq!(enc.view_tag, 0, "cheap KEX not activated; reserved byte stays 0");
+    let bytes = note_bytes(&enc);
+    // cm (32) ‖ view_tag (1) …
+    assert_eq!(bytes[32], 0);
+    let parsed = note_from_bytes(&bytes).expect("round-trip");
+    assert_eq!(parsed.view_tag, 0);
+    assert_eq!(parsed, enc);
+
+    let mut tagged = enc.clone();
+    tagged.view_tag = 0xA5;
+    let tagged_bytes = note_bytes(&tagged);
+    assert_eq!(tagged_bytes[32], 0xA5);
+    assert_eq!(note_from_bytes(&tagged_bytes).expect("tagged").view_tag, 0xA5);
 }

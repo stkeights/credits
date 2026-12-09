@@ -111,9 +111,15 @@ impl Note {
 }
 
 /// A note as published on chain: its commitment and its contents encrypted to the recipient.
+///
+/// `view_tag` reserves the cheap-scan / KEX byte (freeze SHOULD S-C3). Genesis notes write `0`;
+/// a later cheap KEX may fill it without a note-format bump. [`note_view_tag`] stays the
+/// ML-KEM-derived helper for when that path activates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncryptedNote {
     pub cm: Digest,
+    /// Reserved cheap-scan tag. `0` until a non-ML-KEM KEX fills it.
+    pub view_tag: u8,
     pub kem_ciphertext: Vec<u8>,
     pub payload: Vec<u8>,
     pub mac: [u8; 32],
@@ -156,6 +162,8 @@ pub fn create_note(
         note,
         EncryptedNote {
             cm,
+            // Reserved: cheap KEX (not ML-KEM decap) will populate this for mobile scan.
+            view_tag: 0,
             kem_ciphertext,
             payload,
             mac,
