@@ -10,7 +10,7 @@ This runbook describes how the `xcr-org` repositories fit together, which of the
 
 Who decides what goes into a release, the `release/X.Y` branches, release candidates on the practice network and the private security route are in [GOVERNANCE.md](GOVERNANCE.md).
 
-**Two values are not pinned yet, on purpose.** `MAINNET_BTC_GENESIS_CHECKPOINT` (`crates/consensus/xcr-consensus/src/btc_genesis.rs`) is `None`, and `OFFICIAL_RELEASE_AUTHORITY_KEY_HEX` (`crates/xcr-release/src/release_authority.rs`) is a placeholder. The tests `mainnet_bitcoin_genesis_checkpoint_is_pinned` and `official_release_authority_is_pinned` are Mainnet readiness gates: they are marked `#[ignore]`, so an everyday `cargo test --workspace` passes, while CI runs them on every push and shows a "Not ready for Mainnet" warning until both values are set (`.github/workflows/ci.yml`). §5 explains how to pin each.
+**Bitcoin genesis checkpoint is pinned** (freeze Wave D: height 979261, genesis `MAINNET_GENESIS_ISO8601`). `OFFICIAL_RELEASE_AUTHORITY_KEY_HEX` (`crates/xcr-release/src/release_authority.rs`) is still a placeholder. The tests `mainnet_bitcoin_genesis_checkpoint_is_pinned` and `official_release_authority_is_pinned` are Mainnet readiness gates: they are marked `#[ignore]`; CI runs them on every push. §5 explains how to pin the release key.
 
 ---
 

@@ -489,7 +489,7 @@ impl NodeState {
                 &mut self.endpoint,
                 src,
                 &NodeRpcResponse::Error(
-                    "Mainnet locked in Genesis Standby until 2027-01-01T00:00:00Z".to_owned(),
+                    format!("Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"),
                 ),
             );
             return Ok(Flow::Continue);
@@ -605,7 +605,9 @@ impl NodeState {
                     contract_id: Hash32::ZERO,
                     amount: Amount::ZERO,
                     new_state_root: self.ledger.state_merkle_root(),
-                    message: "Mainnet locked in Genesis Standby until 2027-01-01T00:00:00Z"
+                    message: format!(
+                        "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
+                    )
                         .to_owned(),
                 },
             );

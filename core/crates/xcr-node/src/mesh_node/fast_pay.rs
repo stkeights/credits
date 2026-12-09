@@ -501,7 +501,9 @@ impl NodeState {
                         fee_worker: Amount::ZERO,
                         fee_burned: Amount::ZERO,
                         new_state_root: self.ledger.state_merkle_root(),
-                        message: "Mainnet locked in Genesis Standby until 2027-01-01T00:00:00Z"
+                        message: format!(
+                            "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
+                        )
                             .to_owned(),
                     },
                 );
