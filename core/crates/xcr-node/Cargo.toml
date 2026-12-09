@@ -8,27 +8,27 @@ repository.workspace = true
 description = "The node: peers, the epoch loop, payments, epoch seals, and the node's own wallet. Credits Desktop and Credits Console (xcr-console) embed this library."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
-xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
-xcr-csprng = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-csprng = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
 xcr-p2p = { path = "../xcr-p2p" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95", features = ["release-suite"] }
-xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95", features = ["release-suite"] }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52", features = ["release-suite"] }
+xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52", features = ["release-suite"] }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
 xcr-release = { path = "../xcr-release" }
 xcr-secrets = { path = "../xcr-secrets" }
-xcr-stark = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
-xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
 xcr-ledger-executor = { path = "../xcr-ledger-executor" }
 xcr-self-update = { path = "../xcr-self-update" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "0554954264b15755abcba902724c2c8b17884e95" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [dev-dependencies]
