@@ -8,15 +8,15 @@ repository.workspace = true
 description = "Command-line Pocket & Vault wallet client for Credits (XCR) over UDP/QUIC."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "b92e10efae8144da374097642a3c3d9e6c91cf00" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "b92e10efae8144da374097642a3c3d9e6c91cf00" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "b92e10efae8144da374097642a3c3d9e6c91cf00" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "b92e10efae8144da374097642a3c3d9e6c91cf00" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
 xcr-p2p = { path = "../xcr-p2p" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "b92e10efae8144da374097642a3c3d9e6c91cf00" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
 xcr-sdk = { path = "../xcr-sdk" }
 xcr-wallet = { path = "../xcr-wallet" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "b92e10efae8144da374097642a3c3d9e6c91cf00" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d89dc24f069e5e511ec12334cb4a89fb11efaf63" }
 
 [dev-dependencies]
 xcr-node = { path = "../xcr-node" }
