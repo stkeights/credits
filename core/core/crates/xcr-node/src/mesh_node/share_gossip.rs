@@ -93,11 +93,7 @@ impl NodeState {
     /// Relays a PoNC compute share across all peers on small meshes (`<= 4` sessions), or pushes
     /// immediately to `EAGER_GOSSIP_FANOUT` (`3`) eager peers while marking `sketch_tracker`
     /// dirty so remaining lazy peers reconcile via `64-bit` short-ID sketches (`IFR-20`).
-    pub(super) fn broadcast_share_gossip(
-        &mut self,
-        exclude: Option<SocketAddr>,
-        msg: &P2pMessage,
-    ) {
+    pub(super) fn broadcast_share_gossip(&mut self, exclude: Option<SocketAddr>, msg: &P2pMessage) {
         self.sketch_tracker.mark_shares_dirty();
         if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
             broadcast_encrypted(&mut self.endpoint, &mut self.sessions, exclude, msg);

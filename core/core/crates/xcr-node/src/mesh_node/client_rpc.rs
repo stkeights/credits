@@ -116,7 +116,12 @@ impl NodeState {
             };
             let (admin_verified, cookie_verified, req) = match outer_req {
                 NodeRpcRequest::WithAdminToken { token, inner } => (
-                    xcr_crypto::ct_eq_slice(&token, self.admin_token.as_bytes()),
+                    // The token is compared only when this socket is bound to a loopback
+                    // address. That is the proof, available on this path, that the datagram
+                    // was received on a loopback interface. A source in 127.0.0.0/8 is not
+                    // that proof: it can be written on a packet that arrived elsewhere.
+                    self.admin_received_on_loopback()
+                        && xcr_crypto::ct_eq_slice(&token, self.admin_token.as_bytes()),
                     false,
                     *inner,
                 ),
@@ -128,34 +133,37 @@ impl NodeState {
             // Stateless anti-amplification & anti-spoofing guard (`NODE-10`, `NODE-14`, `NODE-16`,
             // `NODE-17`): non-loopback UDP requests that trigger multi-packet replies, verifier
             // queues, or per-IP rate limits must echo a valid 8-byte HMAC cookie (`RetryWithCookie`).
-            let needs_cookie = !src.ip().is_loopback()
-                && matches!(
-                    &req,
-                    NodeRpcRequest::RegisterAccount { .. }
-                        | NodeRpcRequest::SubmitBulletproofFastPay { .. }
-                        | NodeRpcRequest::PqPoolTransact { .. }
-                        | NodeRpcRequest::PublishStealthAddress { .. }
-                        | NodeRpcRequest::AnnounceStealthOutput { .. }
-                        | NodeRpcRequest::AnnounceStealthOutputV2 { .. }
-                        | NodeRpcRequest::PostSwapOffer { .. }
-                        | NodeRpcRequest::GetPqPoolNotes { .. }
-                        | NodeRpcRequest::GetStealthOutputs
-                        | NodeRpcRequest::GetStealthOutputsV2
-                        | NodeRpcRequest::GetStealthOutputsAfter { .. }
-                        | NodeRpcRequest::GetLightAccountProof { .. }
-                        | NodeRpcRequest::InspectQuery { .. }
-                        | NodeRpcRequest::GetFinalizedLegacies { .. }
-                        | NodeRpcRequest::ListOfflineAllowances { .. }
-                        | NodeRpcRequest::GetOfflineAllowances { .. }
-                        | NodeRpcRequest::GetLimitedKeyStates { .. }
-                        | NodeRpcRequest::GetHtlcs
-                        | NodeRpcRequest::GetPayChannels
-                        | NodeRpcRequest::GetSwapOffers
-                        | NodeRpcRequest::GetOrderBook { .. }
-                        | NodeRpcRequest::GetPoolsAndPrices
-                        | NodeRpcRequest::GetPollSummary
-                        | NodeRpcRequest::GetSupplyAndContractsSummary
-                );
+            // `LookupStealthAddress` fans out to every peer on a miss, so it always needs a cookie
+            // before the directory is read and before that broadcast.
+            let needs_cookie = matches!(req, NodeRpcRequest::LookupStealthAddress { .. })
+                || (!src.ip().is_loopback()
+                    && matches!(
+                        &req,
+                        NodeRpcRequest::RegisterAccount { .. }
+                            | NodeRpcRequest::SubmitBulletproofFastPay { .. }
+                            | NodeRpcRequest::PqPoolTransact { .. }
+                            | NodeRpcRequest::PublishStealthAddress { .. }
+                            | NodeRpcRequest::AnnounceStealthOutput { .. }
+                            | NodeRpcRequest::AnnounceStealthOutputV2 { .. }
+                            | NodeRpcRequest::PostSwapOffer { .. }
+                            | NodeRpcRequest::GetPqPoolNotes { .. }
+                            | NodeRpcRequest::GetStealthOutputs
+                            | NodeRpcRequest::GetStealthOutputsV2
+                            | NodeRpcRequest::GetStealthOutputsAfter { .. }
+                            | NodeRpcRequest::GetLightAccountProof { .. }
+                            | NodeRpcRequest::InspectQuery { .. }
+                            | NodeRpcRequest::GetFinalizedLegacies { .. }
+                            | NodeRpcRequest::ListOfflineAllowances { .. }
+                            | NodeRpcRequest::GetOfflineAllowances { .. }
+                            | NodeRpcRequest::GetLimitedKeyStates { .. }
+                            | NodeRpcRequest::GetHtlcs
+                            | NodeRpcRequest::GetPayChannels
+                            | NodeRpcRequest::GetSwapOffers
+                            | NodeRpcRequest::GetOrderBook { .. }
+                            | NodeRpcRequest::GetPoolsAndPrices
+                            | NodeRpcRequest::GetPollSummary
+                            | NodeRpcRequest::GetSupplyAndContractsSummary
+                    ));
             if needs_cookie && !cookie_verified {
                 let cookie = self.endpoint.cookie_for(src);
                 let _ = send_rpc_reply(
@@ -219,7 +227,7 @@ impl NodeState {
                     return self.rpc_unlock_genesis_with_headers(src, admin_verified, req);
                 }
                 NodeRpcRequest::SeedNodeReleaseChunk(wire) => {
-                    if !src.ip().is_loopback() || !admin_verified {
+                    if !self.admin_received_on_loopback() || !admin_verified {
                         let _ = send_rpc_reply(
                             &mut self.endpoint,
                             src,
@@ -545,7 +553,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            if !src.ip().is_loopback() || !admin_verified {
+            if !self.admin_received_on_loopback() || !admin_verified {
                 let _ = send_rpc_reply(
                     &mut self.endpoint,
                     src,
@@ -614,5 +622,54 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         self.submit_contract_op(src, &req)
+    }
+
+    /// `true` when the datagram socket is bound to a loopback address, so every datagram it
+    /// receives arrived on a loopback interface. A wildcard or other bind can also receive a
+    /// datagram whose source address merely looks like loopback.
+    fn admin_received_on_loopback(&self) -> bool {
+        admin_bind_is_loopback(self.endpoint.local_addr())
+    }
+}
+
+/// Whether `bind` is a loopback interface address (`127.0.0.0/8`, `::1`, or IPv4-mapped loopback).
+pub(super) fn admin_bind_is_loopback(bind: SocketAddr) -> bool {
+    match bind.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admin_bind_is_loopback;
+
+    #[test]
+    fn admin_bind_accepts_only_a_loopback_interface() {
+        for bind in [
+            "127.0.0.1:9400",
+            "127.255.255.255:1",
+            "[::1]:9400",
+            "[::ffff:127.0.0.1]:9",
+        ] {
+            assert!(
+                admin_bind_is_loopback(bind.parse().unwrap()),
+                "{bind} is a loopback bind"
+            );
+        }
+        for bind in [
+            "0.0.0.0:9400",
+            "[::]:9400",
+            "10.0.0.1:9400",
+            "203.0.113.5:9400",
+            "[2001:db8::1]:9400",
+        ] {
+            assert!(
+                !admin_bind_is_loopback(bind.parse().unwrap()),
+                "{bind} does not prove the datagram arrived on loopback"
+            );
+        }
     }
 }

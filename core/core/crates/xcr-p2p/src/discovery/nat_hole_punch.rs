@@ -122,8 +122,24 @@ impl HolePunchPlan {
         buf
     }
 
+    /// The return-routability cookie echoed by a hole-punch probe, if this layout has one.
+    ///
+    /// The 53-byte `XCPP` probe and `P2pHandshakePacket::HolePunchProbe` do not carry one.
+    /// Their tag is an unkeyed hash, so a probe must not be dialed or stored from its UDP
+    /// source. Callers ignore the probe when this returns `None`.
+    #[must_use]
+    pub fn return_routability_cookie(payload: &[u8]) -> Option<[u8; 8]> {
+        // Neither layout has a cookie field. The argument is the probe bytes a caller would
+        // otherwise treat as authorization.
+        let _ = payload;
+        None
+    }
+
     /// Verifies an incoming hole-punch probe payload intended for `local_address`, returning
-    /// `(remote_sender_address, probe_seq)` if valid.
+    /// `(remote_sender_address, session_nonce, probe_seq)` if the unkeyed tag matches.
+    ///
+    /// A match is not a return-routability cookie. Use [`Self::return_routability_cookie`]
+    /// before dialing or storing the UDP source.
     #[must_use]
     pub fn verify_probe_payload(
         payload: &[u8],

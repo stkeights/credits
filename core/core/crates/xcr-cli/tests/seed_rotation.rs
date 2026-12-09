@@ -76,7 +76,11 @@ fn check_seed_tells_old_wallets_from_new_ones() {
     let seed = [42u8; 32];
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&seed[..16]);
-    std::fs::write(&leaky, seal_legacy_xcrenc03(&seed, "pw", salt, 1).unwrap()).unwrap();
+    xcr_sdk::owner_only::write_owner_only_file(
+        &leaky,
+        &seal_legacy_xcrenc03(&seed, "pw", salt, 1).unwrap(),
+    )
+    .unwrap();
     // The passphrase travels with the call. The check reports the file as it was found; opening
     // it also rewrites it in the current format, which keeps no salt derived from the seed.
     let l = cli_check_seed(&WalletFile::with_passphrase(&leaky, "pw".into())).unwrap();

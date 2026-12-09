@@ -45,7 +45,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use xcr_sdk::key_file::SEALED_WALLET;
-use xcr_sdk::owner_only::is_owner_only;
+use xcr_sdk::owner_only::{is_owner_only, write_owner_only_file};
 use xcr_sdk::{PAIRED_ARGON2_WALLET_MAGIC, SlotRole, ZeroizingPassphrase, keystore_needs_upgrade};
 use xcr_wallet::duress_pin::{
     remove_duress_pin, set_duress_pin, unlock_and_pair, write_wallet_file,
@@ -98,7 +98,7 @@ fn an_older_wallet_file_is_migrated_with_a_backup_kept_until_the_next_open() {
         let old = fixture(&format!("xcrenc{v:02}.wallet"));
         let dir = temp(&format!("migrate-{v}"));
         let path = dir.join("my.wallet");
-        fs::write(&path, &old).unwrap();
+        write_owner_only_file(&path, &old).unwrap();
 
         // A wrong passphrase writes nothing.
         let wrong = WalletFile::with_passphrase(&path, ZeroizingPassphrase::new("nope".into()));
@@ -130,7 +130,7 @@ fn an_older_wallet_file_is_migrated_with_a_backup_kept_until_the_next_open() {
     let dir = temp("migrate-apps");
     let path = dir.join("wallet.dat");
     let old = fixture("xcrenc03.wallet");
-    fs::write(&path, &old).unwrap();
+    write_owner_only_file(&path, &old).unwrap();
     assert_eq!(unlock_and_pair(&path, PASS).unwrap().seed.as_bytes(), &SEED);
     assert_eq!(fs::read(dir.join("wallet.dat.v03.bak")).unwrap(), old);
     assert_eq!(unlock_and_pair(&path, PASS).unwrap().role, SlotRole::Alone);
@@ -138,7 +138,7 @@ fn an_older_wallet_file_is_migrated_with_a_backup_kept_until_the_next_open() {
 
     // A legacy file with a decoy opens but stays as it is until its duress PIN is set again.
     let decoy = fixture("xcrenc04-decoy.wallet");
-    fs::write(&path, &decoy).unwrap();
+    write_owner_only_file(&path, &decoy).unwrap();
     assert_eq!(
         open_wallet_file(&with_pass(&path)).unwrap().role,
         SlotRole::Guarded
@@ -161,7 +161,7 @@ fn a_wallet_file_from_a_newer_version_is_never_opened_or_written_over() {
     for newer in [sealed, plain] {
         let dir = temp("newer");
         let path = dir.join("my.wallet");
-        fs::write(&path, &newer).unwrap();
+        write_owner_only_file(&path, &newer).unwrap();
         let refused = |r: io::Result<()>| {
             let e = r.unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");

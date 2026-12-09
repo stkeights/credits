@@ -537,3 +537,69 @@ fn the_handover_comes_from_the_ledger_even_for_a_node_that_joined_from_a_snapsho
     ));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A wide compute window, a backed build hash, and a local silence clock past
+/// `CUSTODIAN_INACTIVITY_SUNSET_EPOCHS` do not authorize a release. The clock lives in
+/// `handover.txt`. Signature verification under the current authority stays required.
+#[test]
+fn a_local_silence_clock_does_not_skip_signature_checks() {
+    let dir = temp_dir("silence-clock");
+    let p0 = policy(2, &[1, 2, 3]);
+    let root = ReleaseAuthority::threshold(classical(9), &p0).unwrap();
+    let rules = ReleaseHandoverRules {
+        window_epochs: 10,
+        grace_epochs: 20,
+    };
+    let mut node =
+        NodeSwarmUpdater::open(dir.clone(), Address([1; 32]), AutoUpdateMode::Eager, root)
+            .with_handover_rules(rules);
+    let mut miners: Vec<Keypair> = (1..21u8)
+        .map(|s| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [s; 32]))
+        .collect();
+    let shares: Vec<(Address, u64)> = miners.iter().map(|m| (m.address(), 5)).collect();
+    seal(&mut node, 1..11, &shares);
+    assert!(node.compute_window().requires_supermajority());
+
+    let unsigned = unsigned_manifest(0x77, build(9));
+    let build_hash = unsigned.reproducible_build_hash();
+    let source = Hash32([4; 32]);
+    let toolchain = Hash32([5; 32]);
+    for miner in miners.iter_mut().take(17) {
+        let signal = ReleaseBuildSignal::sign(miner, build_hash, source, toolchain)
+            .unwrap()
+            .to_text();
+        assert_eq!(node.ingest_release_document(&signal, 10), Ok(true));
+    }
+    let handover_txt =
+        fs::read_to_string(dir.join("releases").join("handover.txt")).unwrap_or_default();
+    assert!(
+        handover_txt.contains("backed="),
+        "miners did not back the unsigned build: {handover_txt}"
+    );
+
+    let sunset = xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS;
+    assert_eq!(node.last_custodian_activity_epoch, 0);
+    assert!(!node.release_authorized(&unsigned, sunset));
+    assert!(
+        node.ingest_release_document(&unsigned.to_manifest_text(), sunset)
+            .is_err()
+    );
+
+    let keyed = policy_signed(unsigned_manifest(9, build(1)), 9, &p0, &[1, 2]).unwrap();
+    assert!(node.release_authorized(&keyed, sunset));
+
+    fs::write(
+        dir.join("releases").join("handover.txt"),
+        format!("{handover_txt}last_custodian_activity_epoch=1\n"),
+    )
+    .unwrap();
+    drop(node);
+    let node = NodeSwarmUpdater::open(dir.clone(), Address([1; 32]), AutoUpdateMode::Eager, root)
+        .with_handover_rules(rules);
+    assert_eq!(node.last_custodian_activity_epoch, 1);
+    assert!(node.compute_window().requires_supermajority());
+    let epoch = 1 + sunset;
+    assert!(!node.release_authorized(&unsigned, epoch));
+    assert!(node.release_authorized(&keyed, epoch));
+    let _ = fs::remove_dir_all(&dir);
+}

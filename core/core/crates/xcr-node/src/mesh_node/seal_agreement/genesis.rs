@@ -45,7 +45,8 @@
 //!   reached it.
 //! - **Epoch 0 is judged like any seal.** A node still in Epoch 0 follows a peer's seal only if
 //!   it credits every author the node has known of for a while and is dated close to its clock
-//!   ([`judge_genesis_seal`]), unless it was made before the node's Epoch 0 opened.
+//!   ([`judge_genesis_seal`]), including a seal dated before this node's Epoch 0 opened, and
+//!   only once its own Epoch 0 interval has elapsed.
 //! - **An Epoch 0 is provisional until a certificate follows it.** A node that sealed or
 //!   followed an Epoch 0 that the rest of the network did not leaves it for the other chain
 //!   once members of its own committee holding more than a third of its weight have signed
@@ -201,6 +202,7 @@ impl NodeState {
             &authors,
             now_unix,
             opened_unix,
+            self.cfg.epoch_interval,
             &self.seal.known_work,
             &self.share_dag,
             &self.share_meta,

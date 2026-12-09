@@ -262,7 +262,9 @@ pub(super) fn append_stealth_memo(
     one_time_address: &Address,
     encrypted_memo: &[u8],
 ) {
-    if encrypted_memo.is_empty() || encrypted_memo.len() > 80 {
+    if encrypted_memo.is_empty()
+        || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+    {
         return;
     }
     let path = data_dir.join("stealth_memos.bin");

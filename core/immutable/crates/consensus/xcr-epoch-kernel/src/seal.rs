@@ -284,6 +284,56 @@ impl SupplyBeforeSeal {
     }
 }
 
+/// Commitment to the share ids in the order already used for seal entropy (`id` ascending).
+fn sorted_share_id_commitment(sorted_share_ids: &[Hash32]) -> Hash32 {
+    let mut bytes = Vec::with_capacity(4 + sorted_share_ids.len().saturating_mul(32));
+    bytes.extend_from_slice(&(sorted_share_ids.len() as u32).to_le_bytes());
+    for id in sorted_share_ids {
+        bytes.extend_from_slice(id.as_bytes());
+    }
+    domain_hash("XCR.MESH.SORTED_SHARE_IDS.V1", &[&bytes])
+}
+
+/// Moves any part of `settlement`'s burn that would leave circulating supply below
+/// `floor_bps` of everything issued, or that supply cannot cover, into the endurance deposit.
+fn retain_burn_above_supply_floor(
+    settlement: &mut EpochSettlement,
+    supply: &SupplyBeforeSeal,
+    floor_bps: u16,
+) {
+    if floor_bps == 0 || settlement.burned_fees.is_zero() {
+        return;
+    }
+    let circulating = u128::from(supply.circulating.bits());
+    let burned_before = u128::from(supply.burned.bits());
+    let minted = u128::from(settlement.minted_emission.bits());
+    let burn = u128::from(settlement.burned_fees.bits());
+    let Some(gross) = circulating.checked_add(minted) else {
+        return;
+    };
+    let issued_after = circulating.saturating_add(burned_before).saturating_add(minted);
+    let floor = issued_after.saturating_mul(u128::from(floor_bps)) / 10_000;
+    let max_burn = gross.saturating_sub(floor).min(gross);
+    if burn <= max_burn {
+        return;
+    }
+    let allowed = max_burn.min(burn);
+    let Some(excess) = u64::try_from(burn - allowed).ok() else {
+        return;
+    };
+    let Some(allowed_bits) = u64::try_from(allowed).ok() else {
+        return;
+    };
+    let Some(pooled) = settlement
+        .endurance_deposited
+        .checked_add(Amount::from_bits(excess))
+    else {
+        return;
+    };
+    settlement.burned_fees = Amount::from_bits(allowed_bits);
+    settlement.endurance_deposited = pooled;
+}
+
 /// Computes what applying a seal for `sealing_epoch` leads to (see [`SealOutcome`]).
 pub fn seal_outcome(
     rules: &RuleSchedule,
@@ -323,7 +373,7 @@ pub fn seal_outcome_with_context(
 ) -> SealOutcome {
     let mut endurance_after = endurance_before;
     let r_sealing = rules.rules_at(sealing_epoch);
-    let (settlement, trailing_fee_ems_after_bits, unreplenished_archived_after_bits) =
+    let (mut settlement, trailing_fee_ems_after_bits, unreplenished_archived_after_bits) =
         if r_sealing.supply_line {
             let emission = EpochShareDag::phase1_epoch_emission(sealing_epoch);
             let (split, relief_used) = FeeSplit::compute_with_supply_line(
@@ -362,6 +412,16 @@ pub fn seal_outcome_with_context(
                 supply.unreplenished_archived_bits,
             )
         };
+    // The supply line can otherwise burn the whole fee-burn share with no stop at the floor the
+    // schedule already advertises. The excess burn goes to the endurance pool, the same place the
+    // floor sends it, so a settlement this function returns still conserves the fee.
+    if r_sealing.legacy_supply_floor_bps != 0 {
+        retain_burn_above_supply_floor(
+            &mut settlement,
+            &supply,
+            r_sealing.legacy_supply_floor_bps,
+        );
+    }
     endurance_after.deposit(settlement.endurance_deposited);
     let next_epoch = EpochId(sealing_epoch.0.saturating_add(1));
     let r_next = rules.rules_at(next_epoch);
@@ -422,13 +482,16 @@ pub fn seal_outcome_with_context(
     }
     // SR-21: On networks with `supply_line` enabled, the next seed is the output of a full
     // sequential delay, checked by `derive_epoch_seed_with_delay_proof`. A proof that skips
-    // steps does not become a seed. `LocalDevnet` stays on the undelayed digest.
+    // steps does not become a seed. The delay is bound to the seal entropy digest and, separately,
+    // to the sorted share-id commitment. Networks without `supply_line` keep the undelayed digest.
     let next_epoch_seed = if r_sealing.supply_line {
+        let sorted_share_ids: Vec<Hash32> = share_entropy.iter().map(|(id, _)| *id).collect();
+        let sorted_share_root = sorted_share_id_commitment(&sorted_share_ids);
         let proof = xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
             epoch_seed,
             next_epoch,
             &seal_digest,
-            &seal_digest,
+            &sorted_share_root,
             xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS,
         );
         derive_epoch_seed_with_delay_proof(
@@ -438,7 +501,7 @@ pub fn seal_outcome_with_context(
             Some(EpochSeedDelay {
                 prev_seed: epoch_seed,
                 quorum_cert_digest: &seal_digest,
-                sorted_share_root: &seal_digest,
+                sorted_share_root: &sorted_share_root,
                 proof: &proof,
             }),
         )
@@ -1411,11 +1474,13 @@ mod tests {
                 &[&step.to_le_bytes(), seal_digest.as_bytes()],
             );
         }
+        let sorted_share_root = sorted_share_id_commitment(&[sh.id]);
+        assert_ne!(seal_digest, sorted_share_root);
         let vdf = xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
             &seed,
             EpochId(2),
             &seal_digest,
-            &seal_digest,
+            &sorted_share_root,
             xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS,
         );
         let expected_seed = derive_epoch_seed(supply_rules.network(), EpochId(2), &vdf.output_seed);

@@ -44,7 +44,7 @@ use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
-    seal_stealth_memo,
+    os_random_32, seal_stealth_memo, zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
@@ -233,6 +233,21 @@ pub fn cli_send_bulletproof_payment_with_memo_with_seed(
     )
 }
 
+/// Ephemeral seed for one fast payment. The domain label stays `XCR.CLI.EPH.V1` so this KDF is
+/// not mixed up with other derivations. Fresh operating-system entropy is mixed in so two
+/// payments at the same account nonce are not the same ephemeral. The recipient finds the output
+/// from the ephemeral public key on the announcement, not by recomputing this seed.
+fn fast_payment_ephemeral_seed(master: &[u8; 32], nonce: u64, recipient_tag: &[u8]) -> [u8; 32] {
+    let mut os_ent = os_random_32();
+    let seed = domain_hash(
+        "XCR.CLI.EPH.V1",
+        &[master, &nonce.to_le_bytes(), recipient_tag, &os_ent],
+    )
+    .0;
+    zeroize_bytes(&mut os_ent);
+    seed
+}
+
 /// `guard` is true for every payment the owner chose: it then passes the new-recipient shield's
 /// gate ([`crate::recipient_shield::gate`]) before anything is signed, and a wallet opened with a duress
 /// PIN raises its silent SOS about it ([`crate::silent_sos::observe`]). Only protocol traffic
@@ -291,11 +306,7 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
         uri_memo.unwrap_or_default()
     };
 
-    let eph_seed = domain_hash(
-        "XCR.CLI.EPH.V1",
-        &[master, &nonce.to_le_bytes(), recipient_tag],
-    )
-    .0;
+    let eph_seed = fast_payment_ephemeral_seed(master, nonce, recipient_tag);
     let (stealth_out, _stealth_tweak, memo_key) =
         derive_stealth_output_with_memo_key(&target_meta, &eph_seed).ok_or_else(|| {
             io::Error::new(
@@ -389,11 +400,7 @@ pub fn build_signed_compact_fast_transfer(
 ) -> io::Result<(Transaction, [u8; 32], StealthOutput, Vec<u8>)> {
     let mut kp = xcr_sdk::account_keypair(master_seed);
     let from = kp.address();
-    let eph_seed = domain_hash(
-        "XCR.CLI.EPH.V1",
-        &[master_seed, &nonce.to_le_bytes(), recipient_tag],
-    )
-    .0;
+    let eph_seed = fast_payment_ephemeral_seed(master_seed, nonce, recipient_tag);
     let (stealth_out, _stealth_tweak, memo_key) =
         derive_stealth_output_with_memo_key(target_meta, &eph_seed).ok_or_else(|| {
             io::Error::new(
@@ -792,6 +799,32 @@ mod tests {
             .expect("recipient recognizes stealth output");
         assert_eq!(
             open_stealth_memo(&memo_key, &enc_memo0).as_deref(),
+            Some("coffee order #42")
+        );
+
+        // Replacing the payment before the account nonce advances must not reuse the ephemeral.
+        let (_, _, stealth_again, memo_again) = build_signed_compact_fast_transfer(
+            &chain,
+            &sender_seed,
+            0,
+            recipient_uri.as_bytes(),
+            &recipient_kp.meta_address(),
+            amount,
+            fee,
+            "coffee order #42",
+        )
+        .expect("second payment at the same nonce");
+        assert_ne!(stealth_out0.ephemeral_pub, stealth_again.ephemeral_pub);
+        assert_ne!(
+            stealth_out0.one_time_address,
+            stealth_again.one_time_address
+        );
+        assert_ne!(enc_memo0, memo_again);
+        let (_, memo_key_again) = recipient_kp
+            .scan_and_open_with_memo_key(&stealth_again)
+            .expect("recipient recognizes the fresh ephemeral");
+        assert_eq!(
+            open_stealth_memo(&memo_key_again, &memo_again).as_deref(),
             Some("coffee order #42")
         );
     }

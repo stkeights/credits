@@ -418,6 +418,7 @@ impl NodeState {
                 first_new_rule,
             ) {
                 eprintln!("[upgrade] could not write the health watch for the switch: {e}");
+                return Err(e);
             }
             let new_exe = crate::self_update::stage_atomic_binary_swap(
                 self.cfg.network,

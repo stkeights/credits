@@ -65,8 +65,6 @@ use xcr_primitives::Hash32;
 const LEAF_FILE_MAGIC: &str = "XCR_WOTS_NEXT_LEAF_V1";
 const LOCK_MAX_ATTEMPTS: u32 = 400;
 const LOCK_BACKOFF_MS: u64 = 5;
-const STALE_LOCK_AGE_MS: u128 = 30_000;
-const EMPTY_LOCK_STALE_MS: u128 = 2_000;
 
 /// Serializes all `FileLeafStore` mutations within this process so threads sharing a guardian key
 /// never race on `wots-<hex>.lock` or treat their own process's active lock as stale.
@@ -82,6 +80,10 @@ fn pid_is_dead(pid: u32) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
     }
+    // Linux lists a live process as a directory under `/proc`. `xcr-secrets` and `xcr-sdk` do
+    // not expose a process query for any other platform (`OpenProcess` is not among their
+    // Windows calls, and `unsafe` is forbidden in this crate). A lock on those platforms is
+    // therefore not treated as abandoned merely because time has passed.
     #[cfg(target_os = "linux")]
     {
         !Path::new(&format!("/proc/{pid}")).exists()
@@ -92,25 +94,19 @@ fn pid_is_dead(pid: u32) -> bool {
     }
 }
 
+/// `Some` only when `lock_path` names a process that is gone.
+///
+/// The age of the file is never enough. A live process may hold the lock longer than any
+/// timeout, and taking it would let two signers use the same one-time leaf. An empty or
+/// unreadable lock has no process to check, so it is kept as well.
 fn lock_appears_stale(lock_path: &Path) -> Option<String> {
     let raw = fs::read_to_string(lock_path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        let modified = fs::metadata(lock_path).and_then(|m| m.modified()).ok()?;
-        let age_ms = SystemTime::now()
-            .duration_since(modified)
-            .map_or(0, |d| d.as_millis());
-        return (age_ms > EMPTY_LOCK_STALE_MS).then_some(raw);
-    }
-    let mut parts = trimmed.split_whitespace();
-    let Some(pid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
-        return Some(raw);
-    };
-    let Some(created_ms) = parts.next().and_then(|t| t.parse::<u128>().ok()) else {
-        return Some(raw);
-    };
-    let expired = now_unix_millis().saturating_sub(created_ms) > STALE_LOCK_AGE_MS;
-    (pid_is_dead(pid) || expired).then_some(raw)
+    let pid = raw
+        .trim()
+        .split_whitespace()
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())?;
+    pid_is_dead(pid).then_some(raw)
 }
 
 struct KeyLockGuard {
@@ -138,6 +134,8 @@ fn acquire_key_lock(lock_path: &Path) -> io::Result<KeyLockGuard> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if let Some(snapshot) = lock_appears_stale(lock_path) {
                     if prior_stale.as_deref() == Some(snapshot.as_str()) {
+                        // The leaf counter is a different file. Removing the lock must not
+                        // rewrite it, forwards or back.
                         let _ = fs::remove_file(lock_path);
                         prior_stale = None;
                         continue;
@@ -425,8 +423,12 @@ mod tests {
         store.register_new_key(&root).unwrap();
         assert!(xcr_secrets::is_owner_only(&store.counter_path(&root)));
 
-        // Plant a stale lock file from a long-dead timestamp and verify recovery succeeds.
-        fs::write(store.lock_path(&root), "999999999 1\n").unwrap();
+        // Take the lock over only when its process is gone. A nonexistent Linux pid is
+        // gone, so the workers must clear that lock. A timestamp alone is not enough, so a
+        // pid this platform cannot prove dead is not planted.
+        if pid_is_dead(999_999_999) {
+            fs::write(store.lock_path(&root), "999999999 1\n").unwrap();
+        }
 
         let barrier = Arc::new(Barrier::new(16));
         let mut handles = Vec::with_capacity(16);
@@ -458,6 +460,55 @@ mod tests {
         assert_eq!(store.next_unused_leaf(&root).unwrap(), 128);
         assert!(!store.lock_path(&root).exists());
         assert!(xcr_secrets::is_owner_only(&store.counter_path(&root)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lock_is_deleted_only_when_its_process_is_gone_and_the_counter_never_moves_backward() {
+        let dir = scratch_dir("wots-lock-only-if-dead");
+        let root = Hash32([0x11; 32]);
+        let mut store = FileLeafStore::open(&dir).unwrap();
+        store.register_new_key(&root).unwrap();
+        assert_eq!(store.reserve_next_leaf(&root), Ok(0));
+        assert_eq!(store.next_unused_leaf(&root).unwrap(), 1);
+        let counter = fs::read_to_string(store.counter_path(&root)).unwrap();
+
+        let lock = store.lock_path(&root);
+        // This process, recorded long ago: age does not make the lock ours to take.
+        fs::write(&lock, format!("{} 1\n", std::process::id())).unwrap();
+        assert!(lock_appears_stale(&lock).is_none());
+        assert_eq!(
+            fs::read_to_string(store.counter_path(&root)).unwrap(),
+            counter
+        );
+
+        // No process id at all, however old the file looks.
+        fs::write(&lock, "").unwrap();
+        assert!(lock_appears_stale(&lock).is_none());
+        fs::write(&lock, "not-a-pid 1\n").unwrap();
+        assert!(lock_appears_stale(&lock).is_none());
+        assert_eq!(store.next_unused_leaf(&root).unwrap(), 1);
+
+        // Some other pid, with a timestamp 30s would have called abandoned.
+        fs::write(&lock, "999999999 1\n").unwrap();
+        if pid_is_dead(999_999_999) {
+            assert!(lock_appears_stale(&lock).is_some());
+            assert_eq!(store.reserve_next_leaf(&root), Ok(1));
+            assert_eq!(store.next_unused_leaf(&root).unwrap(), 2);
+            assert!(!store.lock_path(&root).exists());
+        } else {
+            assert!(
+                lock_appears_stale(&lock).is_none(),
+                "a lock is not stale merely because it is old"
+            );
+            assert_eq!(
+                fs::read_to_string(store.counter_path(&root)).unwrap(),
+                counter
+            );
+            assert_eq!(store.next_unused_leaf(&root).unwrap(), 1);
+            let _ = fs::remove_file(&lock);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

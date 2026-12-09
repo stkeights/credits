@@ -493,7 +493,7 @@ impl ReturnAddress {
     fn read(r: &mut Reader<'_>) -> Result<Self, ReceiptError> {
         let output = read_output(r)?;
         let sealed_memo = r.bytes16()?;
-        if sealed_memo.len() > xcr_crypto::MAX_STEALTH_MEMO_BYTES + 16 {
+        if sealed_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
             return Err(ReceiptError::Malformed);
         }
         Ok(Self {

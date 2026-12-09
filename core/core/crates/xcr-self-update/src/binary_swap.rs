@@ -50,8 +50,10 @@ pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
 pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bool> {
     let guard_path = data_dir.join(BOOT_GUARD_FILE);
     ensure_not_symlink(&guard_path)?;
-    let Ok(raw) = fs::read_to_string(&guard_path) else {
-        return Ok(false);
+    let raw = match fs::read_to_string(&guard_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
     let mut target_build = 0u64;
     let mut attempts = 0u32;
@@ -69,21 +71,17 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
     let cur_exe = canonical_node_exe(cur_exe);
     let prev_exe = prev_exe_for(&cur_exe);
     if attempts >= 2 {
-        ensure_not_symlink(&cur_exe)?;
-        ensure_not_symlink(&prev_exe)?;
-        if prev_exe.is_file() {
-            eprintln!(
-                "[self-update] WATCHDOG ROLLBACK: build {target_build} failed startup {attempts} times; restoring {}",
-                prev_exe.display()
-            );
-            let prev_bytes = fs::read(&prev_exe)?;
-            let rolled_aside = cur_exe.with_extension("failed");
-            ensure_not_symlink(&rolled_aside)?;
-            let _ = fs::remove_file(&rolled_aside);
-            let _ = fs::rename(&cur_exe, &rolled_aside);
-            write_executable_atomically(&cur_exe, &prev_bytes)?;
-            let _ = fs::remove_file(&guard_path);
-            return Ok(true);
+        match regular_file_status(&prev_exe)? {
+            None => {}
+            Some(()) => {
+                restore_previous_executable(data_dir, &cur_exe)?;
+                eprintln!(
+                    "[self-update] WATCHDOG ROLLBACK: build {target_build} failed startup {attempts} times; restoring {}",
+                    prev_exe.display()
+                );
+                let _ = fs::remove_file(&guard_path);
+                return Ok(true);
+            }
         }
     }
     let next_raw = format!(
@@ -125,15 +123,90 @@ pub(super) fn prev_exe_for(cur_exe: &Path) -> PathBuf {
 }
 
 pub(super) fn ensure_not_symlink(path: &Path) -> io::Result<()> {
+    regular_file_status(path).map(|_| ())
+}
+
+/// `Ok(Some)` when `path` is a regular file, `Ok(None)` when it is absent.
+/// Symlinks and every other non-regular file are refused without following them.
+fn regular_file_status(path: &Path) -> io::Result<Option<()>> {
     match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(())),
         Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing to follow symlink at {}", path.display()),
         )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file at {}", path.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn read_regular_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if regular_file_status(path)?.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no regular file at {}", path.display()),
+        ));
+    }
+    fs::read(path)
+}
+
+fn remove_regular_file_if_present(path: &Path) -> io::Result<()> {
+    if regular_file_status(path)?.is_some() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = xcr_crypto::sha256(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(char::from(b"0123456789abcdef"[(byte >> 4) as usize]));
+        out.push(char::from(b"0123456789abcdef"[(byte & 0x0f) as usize]));
+    }
+    out
+}
+
+pub(super) fn store_prev_image_hash(data_dir: &Path, prev_bytes: &[u8]) -> io::Result<()> {
+    let path = data_dir.join(PREV_IMAGE_HASH_FILE);
+    let text = format!("{}\n", sha256_hex(prev_bytes));
+    write_regular_file_atomically(&path, text.as_bytes())
+}
+
+pub(super) fn verify_stored_prev_image_hash(data_dir: &Path, prev_bytes: &[u8]) -> io::Result<()> {
+    let path = data_dir.join(PREV_IMAGE_HASH_FILE);
+    let Some(()) = regular_file_status(&path)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "previous executable has no stored hash",
+        ));
+    };
+    let stored = fs::read_to_string(&path)?;
+    let stored = stored.lines().next().unwrap_or("").trim();
+    let got = sha256_hex(prev_bytes);
+    if stored.len() != got.len() || !xcr_crypto::ct_eq_slice(stored.as_bytes(), got.as_bytes()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "previous executable does not match the hash stored at swap time",
+        ));
+    }
+    Ok(())
+}
+
+/// Puts `<cur_exe>.prev` back at `cur_exe` only when those bytes match the hash stored beside
+/// the boot guard. The live file is left in place until that write has finished.
+pub(super) fn restore_previous_executable(data_dir: &Path, cur_exe: &Path) -> io::Result<PathBuf> {
+    let cur_exe = canonical_node_exe(cur_exe);
+    let prev_exe = prev_exe_for(&cur_exe);
+    ensure_not_symlink(&cur_exe)?;
+    let prev_bytes = read_regular_bytes(&prev_exe)?;
+    verify_stored_prev_image_hash(data_dir, &prev_bytes)?;
+    write_executable_atomically(&cur_exe, &prev_bytes)?;
+    Ok(cur_exe)
 }
 
 fn create_unique_temp_sibling(dest: &Path, executable: bool, bytes: &[u8]) -> io::Result<PathBuf> {
@@ -200,23 +273,65 @@ fn sync_parent_dir_best_effort(dest: &Path) {
 pub(super) fn write_executable_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     ensure_not_symlink(dest)?;
     let tmp = create_unique_temp_sibling(dest, true, bytes)?;
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    sync_parent_dir_best_effort(dest);
-    Ok(())
+    place_temp_over_dest(dest, &tmp)
 }
 
-fn write_regular_file_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_regular_file_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     ensure_not_symlink(dest)?;
     let tmp = create_unique_temp_sibling(dest, false, bytes)?;
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+    place_temp_over_dest(dest, &tmp)
+}
+
+/// `tmp` already holds a complete, synced image. `dest` stays where it is until that write has
+/// finished. A failed replacement puts `dest` back.
+fn place_temp_over_dest(dest: &Path, tmp: &Path) -> io::Result<()> {
+    match fs::rename(tmp, dest) {
+        Ok(()) => {
+            sync_parent_dir_best_effort(dest);
+            Ok(())
+        }
+        Err(replace_err) => {
+            if !matches!(regular_file_status(dest), Ok(Some(()))) {
+                let _ = fs::remove_file(tmp);
+                return Err(replace_err);
+            }
+            let aside = unique_sibling(dest, "aside");
+            if let Err(move_err) = fs::rename(dest, &aside) {
+                let _ = fs::remove_file(tmp);
+                return Err(move_err);
+            }
+            if let Err(place_err) = fs::rename(tmp, dest) {
+                let restored = fs::rename(&aside, dest);
+                let _ = fs::remove_file(tmp);
+                if let Err(restore_err) = restored {
+                    return Err(io::Error::new(
+                        place_err.kind(),
+                        format!(
+                            "failed to place replacement bytes ({place_err}) and failed to restore {}: {restore_err}",
+                            dest.display()
+                        ),
+                    ));
+                }
+                return Err(place_err);
+            }
+            sync_parent_dir_best_effort(dest);
+            let _ = fs::remove_file(&aside);
+            Ok(())
+        }
     }
-    sync_parent_dir_best_effort(dest);
-    Ok(())
+}
+
+fn unique_sibling(dest: &Path, kind: &str) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let base = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("xcr-node");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(".{base}.{kind}.{}.{nanos}", std::process::id()))
 }
 
 /// Reads the staged binary at `staged_bin` and returns its bytes only if it is what `manifest`
@@ -321,9 +436,10 @@ pub fn stage_atomic_binary_swap(
     )
 }
 
-/// Copies `cur_exe` to `<cur_exe>.prev`, replaces it with `staged_bytes`, and arms
-/// `update_boot_guard.txt` at `attempts=0` so [`rollback_unhealthy_boot`] can restore the
-/// previous bytes after two failed startups.
+/// Copies `cur_exe` to `<cur_exe>.prev`, writes the SHA-256 of those bytes beside
+/// `update_boot_guard.txt`, replaces the live image with `staged_bytes`, and arms the guard at
+/// `attempts=0` so [`rollback_unhealthy_boot`] can restore the previous bytes after two failed
+/// startups.
 pub fn install_staged_executable(
     cur_exe: &Path,
     staged_bytes: &[u8],
@@ -336,9 +452,19 @@ pub fn install_staged_executable(
     ensure_not_symlink(&cur_exe)?;
     ensure_not_symlink(&prev_exe)?;
     ensure_not_symlink(&guard_path)?;
+    ensure_not_symlink(&data_dir.join(PREV_IMAGE_HASH_FILE))?;
+
+    // Hash the live bytes before anything is renamed. Rollback refuses a previous image
+    // that does not match this file.
+    fs::create_dir_all(data_dir)?;
+    let prev_bytes = read_regular_bytes(&cur_exe)?;
+    store_prev_image_hash(data_dir, &prev_bytes)?;
 
     let staged_tmp = create_unique_temp_sibling(&cur_exe, true, staged_bytes)?;
-    let _ = fs::remove_file(&prev_exe);
+    if let Err(e) = remove_regular_file_if_present(&prev_exe) {
+        let _ = fs::remove_file(&staged_tmp);
+        return Err(e);
+    }
     if let Err(e) = fs::rename(&cur_exe, &prev_exe) {
         let _ = fs::remove_file(&staged_tmp);
         return Err(e);
@@ -368,6 +494,8 @@ pub fn exec_or_spawn_updated_node(new_exe: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     {
         Command::new(new_exe).args(&args).spawn()?;
-        Ok(())
+        // The child is the updated image. Returning would let this process keep running
+        // the old image in the mesh loop.
+        std::process::exit(0);
     }
 }

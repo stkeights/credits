@@ -324,8 +324,10 @@ impl BulletproofVerifierPool {
                     )
                     .0;
 
-                    let plain_verdicts: Vec<Option<Verdict>> =
-                        batch.iter().map(task_plaintext_commitment_verdict).collect();
+                    let plain_verdicts: Vec<Option<Verdict>> = batch
+                        .iter()
+                        .map(task_plaintext_commitment_verdict)
+                        .collect();
 
                     let decoded: Vec<Option<(PedersenCommitment, BulletproofRange64)>> = batch
                         .iter()

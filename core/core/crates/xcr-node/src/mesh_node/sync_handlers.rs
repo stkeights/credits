@@ -212,6 +212,12 @@ impl NodeState {
             } else {
                 MAX_PRE_CERT_SYNC_BYTES
             };
+            // Link-only, bundle-only, and unrecognized pages are not catch-up progress.
+            // No duration cap for how long `wan_sync` may suppress sealing lives next to
+            // this handler, so the stall timer stays put until a state page has a verified
+            // seal-link chain. `drive_sync` then drops a peer that never sends one.
+            let state_page = sync_page_carries_state(&items);
+            let stall_before = self.wan_sync.last_progress_at;
             let progress = self.wan_sync.accept_bounded(
                 snapshot_id,
                 page,
@@ -256,6 +262,9 @@ impl NodeState {
                         return Ok(Flow::Continue);
                     }
                 }
+            }
+            if !sync_page_advances_stall(state_page, self.wan_sync.chain_verified) {
+                self.wan_sync.last_progress_at = stall_before;
             }
             if matches!(progress, SyncProgress::Progress) {
                 for request in self.wan_sync.requests_due(now_page) {
@@ -633,10 +642,73 @@ impl NodeState {
     }
 }
 
+/// A page that carries ledger state, as opposed to seal links, key bundles, or
+/// an item this release does not recognise.
+fn sync_page_carries_state(items: &[SyncItem]) -> bool {
+    items.iter().any(sync_item_is_state_progress)
+}
+
+fn sync_item_is_state_progress(item: &SyncItem) -> bool {
+    match item {
+        SyncItem::Header { .. }
+        | SyncItem::CommitteeMember { .. }
+        | SyncItem::ActiveShare { .. }
+        | SyncItem::Account { .. }
+        | SyncItem::StealthUtxo { .. }
+        | SyncItem::SpentNullifier(_)
+        | SyncItem::FinalizedTx(_)
+        | SyncItem::ContractRecord(_)
+        | SyncItem::MinerBalance { .. }
+        | SyncItem::SealBody { .. } => true,
+        SyncItem::KeyBundle { .. }
+        | SyncItem::ValidatorKeyBundle(_)
+        | SyncItem::GenesisSealLink { .. }
+        | SyncItem::SealLink { .. }
+        | SyncItem::HandoverSealLink { .. }
+        | SyncItem::Unrecognized { .. } => false,
+    }
+}
+
+/// The stall timer moves only for a state page whose seal-link chain is already verified.
+fn sync_page_advances_stall(state_page: bool, chain_verified: bool) -> bool {
+    state_page && chain_verified
+}
+
 /// Why a complete snapshot was not adopted.
 pub(super) enum SyncRefused {
     /// It is not newer than the state this node holds.
     NotNewer,
     /// It is not proven by certified seals, or does not import.
     Invalid(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_bundle_and_unrecognized_pages_do_not_advance_the_stall_timer() {
+        let state = SyncItem::FinalizedTx(Hash32::from_bytes([1; 32]));
+        let unknown = SyncItem::Unrecognized {
+            critical: true,
+            body: vec![9],
+        };
+        assert!(!sync_page_carries_state(&[]));
+        assert!(!sync_page_carries_state(&[unknown.clone()]));
+        assert!(sync_page_carries_state(&[state.clone()]));
+        assert!(sync_page_carries_state(&[unknown.clone(), state.clone()]));
+        assert!(!sync_page_advances_stall(true, false));
+        assert!(!sync_page_advances_stall(false, true));
+        assert!(sync_page_advances_stall(true, true));
+
+        let id = PeerIdentity::from_seed([9; 32]);
+        let bundle = id.validator_key_bundle().clone();
+        assert!(!sync_page_carries_state(&[SyncItem::ValidatorKeyBundle(
+            bundle.clone()
+        )]));
+        assert!(!sync_page_carries_state(&[SyncItem::KeyBundle {
+            address: id.address(),
+            bundle,
+        }]));
+    }
 }

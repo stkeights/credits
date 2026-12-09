@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn peer_subnet_cap_limits_slash16_ipv4_mapped_ipv6_and_slash48_ipv6_with_loopback_and_seed_exemptions()
-    {
+     {
         assert_eq!(MAX_PEER_SESSIONS_PER_SUBNET, 4);
 
         let mut active: BTreeSet<SocketAddr> = BTreeSet::new();

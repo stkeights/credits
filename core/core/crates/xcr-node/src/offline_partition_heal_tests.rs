@@ -2,8 +2,8 @@
 
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
 use xcr_primitives::{Address, Amount, Hash32};
-use xcr_state::offline_allowances::{CLAIM_PAID, StoredOfflineAllowance, StoredOfflineClaim};
 use xcr_state::LedgerState;
+use xcr_state::offline_allowances::{CLAIM_PAID, StoredOfflineAllowance, StoredOfflineClaim};
 
 fn claim(nonce: u32, amount_bits: u64, payment: u8) -> StoredOfflineClaim {
     StoredOfflineClaim {
@@ -49,32 +49,16 @@ fn apply(ledger: &mut LedgerState, tag: u8, allowance: StoredOfflineAllowance) {
 fn divergent_offline_allowances_merge_when_the_ledger_applies_them() {
     let pubkey = Keypair::from_seed(SignatureScheme::Ed25519, [0x61; 32]).public_key();
     let mut ledger = LedgerState::new();
-    apply(
-        &mut ledger,
-        1,
-        allowance(pubkey, vec![claim(1, 300, 0x10)]),
-    );
-    apply(
-        &mut ledger,
-        2,
-        allowance(pubkey, vec![claim(2, 450, 0x20)]),
-    );
+    apply(&mut ledger, 1, allowance(pubkey, vec![claim(1, 300, 0x10)]));
+    apply(&mut ledger, 2, allowance(pubkey, vec![claim(2, 450, 0x20)]));
     let stored = &ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])];
     assert_eq!(stored.claims.len(), 2);
     assert_eq!(stored.paid_out, Amount::from_bits(750));
     assert!(!stored.double_spent);
 
     let mut other = LedgerState::new();
-    apply(
-        &mut other,
-        2,
-        allowance(pubkey, vec![claim(2, 450, 0x20)]),
-    );
-    apply(
-        &mut other,
-        1,
-        allowance(pubkey, vec![claim(1, 300, 0x10)]),
-    );
+    apply(&mut other, 2, allowance(pubkey, vec![claim(2, 450, 0x20)]));
+    apply(&mut other, 1, allowance(pubkey, vec![claim(1, 300, 0x10)]));
     assert_eq!(
         other.offline_allowances[&Hash32::from_bytes([0x77; 32])].claims,
         stored.claims

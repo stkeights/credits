@@ -37,6 +37,9 @@
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::domain_hash;
 
+use crate::ZeroizingSeed;
+use crate::wipe::wipe_bytes;
+
 /// Domain tag for a wallet's seed on one network.
 pub const NETWORK_SEED_TAG: &str = "XCR.WALLET.NETWORK_SEED.V1";
 
@@ -52,10 +55,48 @@ pub const NETWORK_SEED_TAG: &str = "XCR.WALLET.NETWORK_SEED.V1";
 /// wallet for other chains (`xcr-ui`'s `xcr-multichain`) also starts from the master seed, but
 /// through BIP-32 / SLIP-0010 (HMAC-SHA512 under "Bitcoin seed" / "ed25519 seed"), a different
 /// function from the tagged SHA-256 here, so neither set of keys can be derived from the other.
+///
+/// The derived bytes are wiped on drop when held as [`network_seed_zeroizing`]. This function
+/// copies them out for callers that still take a plain array; that copy is theirs to wipe.
 pub fn network_seed(master_seed: &[u8; 32], network: NetworkProfile) -> [u8; 32] {
-    domain_hash(
+    let seed = network_seed_zeroizing(master_seed, network);
+    *seed.as_bytes()
+}
+
+/// [`network_seed`] kept in a [`ZeroizingSeed`], so the derived seed is wiped on drop.
+///
+/// The hash is written into the wrapper and the temporary array is wiped before this returns.
+#[must_use]
+pub fn network_seed_zeroizing(master_seed: &[u8; 32], network: NetworkProfile) -> ZeroizingSeed {
+    let mut derived = domain_hash(
         NETWORK_SEED_TAG,
         &[network.chain_id().as_bytes(), master_seed],
     )
-    .0
+    .0;
+    let seed = ZeroizingSeed::new(derived);
+    wipe_bytes(&mut derived);
+    seed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_seed_zeroizing_matches_the_plain_derivation() {
+        let master = [0x33u8; 32];
+        for network in [
+            NetworkProfile::Mainnet,
+            NetworkProfile::TestnetBeta,
+            NetworkProfile::LocalDevnet,
+        ] {
+            let plain = network_seed(&master, network);
+            let wiping = network_seed_zeroizing(&master, network);
+            assert_eq!(plain, *wiping.as_bytes());
+        }
+        assert_ne!(
+            network_seed(&master, NetworkProfile::Mainnet),
+            network_seed(&master, NetworkProfile::TestnetBeta)
+        );
+    }
 }

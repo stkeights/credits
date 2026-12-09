@@ -372,8 +372,7 @@ fn first_frame_end(raw: &[u8]) -> Option<usize> {
         return None;
     }
     let len_offset = WAL_MAGIC.len() + 8;
-    let payload_len =
-        u32::from_le_bytes(raw[len_offset..len_offset + 4].try_into().ok()?) as usize;
+    let payload_len = u32::from_le_bytes(raw[len_offset..len_offset + 4].try_into().ok()?) as usize;
     let end = WAL_MAGIC
         .len()
         .checked_add(WAL_FRAME_HEADER_BYTES)?
@@ -560,8 +559,7 @@ fn rehearse_canary_self_check_and_shadow_replay(
             damaged_path.display()
         );
         assert!(
-            stdout_str.contains("SHADOW_FAILED")
-                || stdout_str.contains("SHADOW_MONEY_RULE_BROKEN"),
+            stdout_str.contains("SHADOW_FAILED") || stdout_str.contains("SHADOW_MONEY_RULE_BROKEN"),
             "damaged WAL {} exited {status} without failure marker: stdout={stdout_str:?}",
             damaged_path.display()
         );
@@ -615,8 +613,9 @@ fn rehearse_bitcoin_genesis_standby(epoch_ms: u64, timeout: Duration) {
     );
     for &i in &all {
         assert!(
-            net.log(i)
-                .contains("devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"),
+            net.log(i).contains(
+                "devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"
+            ),
             "node {i} did not log the rehearsal unlock:\n{}",
             net.log(i)
         );
@@ -659,7 +658,10 @@ fn rehearse_staged_binary_swap_and_rollback(scratch: &ScratchDir) {
     fs::write(&exe, &previous).expect("write previous executable bytes");
     xcr_node::self_update::install_staged_executable(&exe, b"CANDIDATE-NODE-BYTES", &dir, 9_001)
         .expect("stage candidate executable");
-    assert_eq!(fs::read(&exe).expect("read staged executable"), b"CANDIDATE-NODE-BYTES");
+    assert_eq!(
+        fs::read(&exe).expect("read staged executable"),
+        b"CANDIDATE-NODE-BYTES"
+    );
     assert!(
         !xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
             .expect("count the first failed boot")
@@ -672,7 +674,10 @@ fn rehearse_staged_binary_swap_and_rollback(scratch: &ScratchDir) {
         xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
             .expect("roll back after two failed boots")
     );
-    assert_eq!(fs::read(&exe).expect("read rolled-back executable"), previous);
+    assert_eq!(
+        fs::read(&exe).expect("read rolled-back executable"),
+        previous
+    );
 }
 
 /// Executes the multi-process adversarial launch and recovery chaos soak.
@@ -881,7 +886,8 @@ pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
             assert_eq!(recovered.finalized_tx_count, expected_tx_count);
             net.wait_for_balance(&bob_addr, bob_balance, &all, timeout);
         } else {
-            for (crashed, via_survivor, tag_suffix) in [(0usize, 1usize, "a"), (2usize, 3usize, "b")]
+            for (crashed, via_survivor, tag_suffix) in
+                [(0usize, 1usize, "a"), (2usize, 3usize, "b")]
             {
                 net.kill(crashed);
                 let surviving = net.running();

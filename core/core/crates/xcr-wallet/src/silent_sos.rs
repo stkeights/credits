@@ -1345,7 +1345,11 @@ mod tests {
     fn paired_wallet(dir: &Path, password: &str, pin: Option<&str>) -> (PathBuf, [u8; 32]) {
         let path = dir.join("credit.wallet");
         let main = xcr_sdk::new_master_seed();
-        fs::write(&path, xcr_sdk::seal_paired_wallet(&main, password).unwrap()).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(
+            &path,
+            &xcr_sdk::seal_paired_wallet(&main, password).unwrap(),
+        )
+        .unwrap();
         let decoy = match pin {
             Some(pin) => crate::duress_pin::set_duress_pin(&path, password, pin, None).unwrap(),
             None => [0u8; 32],

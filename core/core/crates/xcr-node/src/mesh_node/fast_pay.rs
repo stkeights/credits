@@ -79,8 +79,7 @@ pub(super) fn validate_fast_transfer_state(
                     return Err(PaymentRejection::CommitmentMismatch);
                 }
             } else {
-                let expected_commitment =
-                    domain_hash("XCR.CLI.COMMIT_TAG.V1", &[value_commitment]);
+                let expected_commitment = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[value_commitment]);
                 if *commitment != expected_commitment {
                     return Err(PaymentRejection::CommitmentMismatch);
                 }
@@ -118,10 +117,7 @@ pub(super) fn validate_fast_transfer_state(
             Ok(())
         }
         TransactionKind::BatchFastTransfer {
-            from,
-            fee,
-            nonce,
-            ..
+            from, fee, nonce, ..
         } => {
             if !bulletproof_672.is_empty() {
                 return Err(PaymentRejection::InvalidBulletproof);
@@ -186,10 +182,12 @@ pub(super) fn validate_fast_transfer_state(
                 .checked_add(*fee)
                 .ok_or(PaymentRejection::AmountOverflow)?;
             if total_spent != *input_amount {
-                return Err(PaymentRejection::Account(AccountError::InsufficientBalance {
-                    available: *input_amount,
-                    requested: total_spent,
-                }));
+                return Err(PaymentRejection::Account(
+                    AccountError::InsufficientBalance {
+                        available: *input_amount,
+                        requested: total_spent,
+                    },
+                ));
             }
             if *value_commitment != xcr_consensus::plain_wire_value_commitment(&tx.id) {
                 return Err(PaymentRejection::CommitmentMismatch);
@@ -212,13 +210,14 @@ pub(super) fn validate_fast_transfer_state(
                 .filter(|a| !a.is_zero())
                 .ok_or(PaymentRejection::UnknownSender)?;
             if held != *input_amount {
-                return Err(PaymentRejection::Account(AccountError::InsufficientBalance {
-                    available: held,
-                    requested: *input_amount,
-                }));
+                return Err(PaymentRejection::Account(
+                    AccountError::InsufficientBalance {
+                        available: held,
+                        requested: *input_amount,
+                    },
+                ));
             }
-            if xcr_crypto::one_time_address_for(spend_pub, stealth_tweak)
-                != *input_one_time_address
+            if xcr_crypto::one_time_address_for(spend_pub, stealth_tweak) != *input_one_time_address
                 || tx.id != tx_signing_digest(chain, &tx.kind)
             {
                 return Err(PaymentRejection::InvalidSignature);
@@ -294,6 +293,10 @@ pub(super) fn check_fast_transfer_signature(
 /// The record burns the fee's burned share, as the rules of `epoch` split it
 /// ([`crate::charge_split`] with their `legacy_supply_floor_bps`); the caller counts the rest as
 /// unsettled ([`crate::add_unsettled_fee`]).
+///
+/// A `BatchFastTransfer` or `DirectStealthTransfer` puts the debit and every output in one
+/// [`PersistentLedger::append_batch`]. None of those records are applied unless that whole
+/// batch is what gets written, so a crash cannot leave the debit in the log and the outputs out.
 pub(super) fn apply_finalized_tx_to_wal(
     tx: &Transaction,
     epoch: EpochId,
@@ -373,19 +376,19 @@ pub(super) fn apply_finalized_tx_to_wal(
             if next_state.spend_fast(debit, *nonce, day).is_err() {
                 return Ok(false);
             }
-            locks.insert((*from, *nonce), tx.id);
             let sig = Signature::from_bytes(&tx.signature_bytes);
+            let mut records = Vec::with_capacity(outputs.len() + 2);
             if let Some(bundle) = sig.as_ref().and_then(Signature::hybrid_key_bundle)
                 && ledger.key_bundle_fits(from, bundle)
             {
-                ledger.append_nosync(WalRecord::PublishKeyBundle {
+                records.push(WalRecord::PublishKeyBundle {
                     address: *from,
                     bundle: bundle.clone(),
-                })?;
+                });
             }
             let recipient_stealth = outputs.first().map_or(Address::ZERO, |o| o.to_stealth);
             let stealth_amount = outputs.first().map_or(Amount::ZERO, |o| o.amount);
-            ledger.append_nosync(WalRecord::RecordFastFinality {
+            records.push(WalRecord::RecordFastFinality {
                 tx_id: tx.id,
                 sender: *from,
                 new_nonce: next_state.nonce,
@@ -398,13 +401,15 @@ pub(super) fn apply_finalized_tx_to_wal(
                 fee_burned: split.burned,
                 nullifier: None,
                 epoch,
-            })?;
+            });
             for extra in outputs.iter().skip(1) {
-                ledger.append_nosync(WalRecord::KeepStealthRemainder {
+                records.push(WalRecord::KeepStealthRemainder {
                     one_time_address: extra.to_stealth,
                     amount: extra.amount,
-                })?;
+                });
             }
+            ledger.append_batch(records)?;
+            locks.insert((*from, *nonce), tx.id);
             Ok(true)
         }
         TransactionKind::DirectStealthTransfer {
@@ -454,21 +459,23 @@ pub(super) fn apply_finalized_tx_to_wal(
                 }
             };
             let split = crate::charge_split(legacy_supply_floor_bps, *fee);
-            locks.insert((*input_one_time_address, 0), tx.id);
-            ledger.append_nosync(WalRecord::ClaimStealthUtxo {
+            let mut records = Vec::with_capacity(outputs.len() + 1);
+            records.push(WalRecord::ClaimStealthUtxo {
                 tx_id: tx.id,
                 one_time_address: *input_one_time_address,
                 claimant_account: Address::ZERO,
                 new_account_balance: Amount::ZERO,
                 fee_burned: split.burned,
                 claim_nullifier,
-            })?;
+            });
             for out in outputs {
-                ledger.append_nosync(WalRecord::KeepStealthRemainder {
+                records.push(WalRecord::KeepStealthRemainder {
                     one_time_address: out.to_stealth,
                     amount: out.amount,
-                })?;
+                });
             }
+            ledger.append_batch(records)?;
+            locks.insert((*input_one_time_address, 0), tx.id);
             Ok(true)
         }
         _ => Ok(false),
@@ -678,10 +685,8 @@ mod tests {
     fn temp_test_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "xcr_fast_pay_v1_{tag}_{}_{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xcr_fast_pay_v1_{tag}_{}_{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -778,11 +783,8 @@ mod tests {
         let dir = temp_test_dir("compact_fast");
         let chain = crate::test_chain();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
-        let mut alice = seed_hybrid_account(
-            &mut ledger,
-            [0x11; 32],
-            Amount::from_credits(50).unwrap(),
-        );
+        let mut alice =
+            seed_hybrid_account(&mut ledger, [0x11; 32], Amount::from_credits(50).unwrap());
         let before_supply = ledger.circulating_supply;
         let before_burned = ledger.total_burned;
 
@@ -927,11 +929,8 @@ mod tests {
         let chain = crate::test_chain();
         let wal_path = dir.join("credit.wal");
         let mut ledger = PersistentLedger::open(&wal_path).unwrap();
-        let mut alice = seed_hybrid_account(
-            &mut ledger,
-            [0x31; 32],
-            Amount::from_credits(100).unwrap(),
-        );
+        let mut alice =
+            seed_hybrid_account(&mut ledger, [0x31; 32], Amount::from_credits(100).unwrap());
         let before_supply = ledger.circulating_supply;
         let before_burned = ledger.total_burned;
 
@@ -1175,7 +1174,7 @@ mod tests {
 
     #[test]
     fn direct_stealth_transfer_spends_utxo_to_stealth_with_change_interlocks_seals_and_blocks_double_spend()
-    {
+     {
         let dir = temp_test_dir("direct_stealth");
         let chain = crate::test_chain();
         let wal_path = dir.join("credit.wal");
@@ -1184,11 +1183,8 @@ mod tests {
 
         // Fund a real quantum-safe stealth output owned by `bob_stealth_seed` without registering
         // any public Account for Bob!
-        let mut alice = seed_hybrid_account(
-            &mut ledger,
-            [0x71; 32],
-            Amount::from_credits(25).unwrap(),
-        );
+        let mut alice =
+            seed_hybrid_account(&mut ledger, [0x71; 32], Amount::from_credits(25).unwrap());
         let before_supply = ledger.circulating_supply;
         let before_burned = ledger.total_burned;
         let initial_account_count = ledger.accounts.len();
@@ -1200,11 +1196,8 @@ mod tests {
         let bob_spend_pub = bob_stealth.meta_address().spend_pub;
         let input_amount = Amount::from_credits(10).unwrap();
         let fund_fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let (fund_vc, fund_commit) = xcr_consensus::plaintext_fast_transfer_commitment(
-            &alice.address(),
-            0,
-            input_amount,
-        );
+        let (fund_vc, fund_commit) =
+            xcr_consensus::plaintext_fast_transfer_commitment(&alice.address(), 0, input_amount);
         let fund_kind = TransactionKind::FastTransfer {
             from: alice.address(),
             to_stealth: bob_in_out.one_time_address,
@@ -1304,7 +1297,9 @@ mod tests {
                 None,
                 None,
             ),
-            Err(PaymentRejection::Account(AccountError::InsufficientBalance { .. }))
+            Err(PaymentRejection::Account(
+                AccountError::InsufficientBalance { .. }
+            ))
         ));
 
         // 2. Wrong stealth owner key (`carol` trying to spend `bob`'s stealth output) is rejected:
@@ -1491,7 +1486,13 @@ mod tests {
         // `bob_change_out` does not exist yet, so `hop2` defers cleanly:
         assert!(
             !tracker
-                .apply_or_defer(&commit_hop2, &mut ledger, &mut locks, &mut unsettled, &rules)
+                .apply_or_defer(
+                    &commit_hop2,
+                    &mut ledger,
+                    &mut locks,
+                    &mut unsettled,
+                    &rules
+                )
                 .unwrap()
         );
         assert!(tracker.is_deferred(&hop2_tx));
@@ -1509,7 +1510,13 @@ mod tests {
         // Applying `hop1` funds `bob_change_out` AND automatically drains `hop2`!
         assert!(
             tracker
-                .apply_or_defer(&commit_hop1, &mut ledger, &mut locks, &mut unsettled, &rules)
+                .apply_or_defer(
+                    &commit_hop1,
+                    &mut ledger,
+                    &mut locks,
+                    &mut unsettled,
+                    &rules
+                )
                 .unwrap()
         );
         assert!(ledger.finalized_txs.contains(&direct_tx.id));
@@ -1521,7 +1528,11 @@ mod tests {
         assert!(!ledger.accounts.contains_key(&Address::ZERO));
 
         // Original input and intermediate change UTXO are spent; Carol and Dave hold exact outputs:
-        assert!(!ledger.stealth_utxos.contains_key(&bob_in_out.one_time_address));
+        assert!(
+            !ledger
+                .stealth_utxos
+                .contains_key(&bob_in_out.one_time_address)
+        );
         assert!(
             !ledger
                 .stealth_utxos
@@ -1594,16 +1605,12 @@ mod tests {
         let dir = temp_test_dir("mixed_bp_pool");
         let chain = crate::test_chain();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
-        let mut alice = seed_hybrid_account(
-            &mut ledger,
-            [0x44; 32],
-            Amount::from_credits(20).unwrap(),
-        );
+        let mut alice =
+            seed_hybrid_account(&mut ledger, [0x44; 32], Amount::from_credits(20).unwrap());
         let amount = Amount::from_bits(250_000);
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let blind = xcr_crypto::Scalar::hash_from_parts("XCR.TEST.BP_BLIND", &[&[0x44; 32]]);
-        let (pedersen_vc, bp) =
-            BulletproofRange64::prove(amount, blind, 64, &[0x55; 32]).unwrap();
+        let (pedersen_vc, bp) = BulletproofRange64::prove(amount, blind, 64, &[0x55; 32]).unwrap();
         let vc_bytes = pedersen_vc.to_bytes();
         let bp_bytes = bp.to_bytes();
         assert_eq!(bp_bytes.len(), 672);
@@ -1666,6 +1673,188 @@ mod tests {
         let (_, legacy_bad) = pool.done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(legacy_bad, Err(PaymentRejection::InvalidBulletproof));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_finalized_batch_commits_debit_with_every_output() {
+        let dir = temp_test_dir("batch_atomic");
+        let chain = crate::test_chain();
+        let wal_path = dir.join("credit.wal");
+        let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+        let mut alice =
+            seed_hybrid_account(&mut ledger, [0x3A; 32], Amount::from_credits(20).unwrap());
+        let outputs: Vec<StealthTransferOutput> = (0..3)
+            .map(|i| StealthTransferOutput {
+                to_stealth: Address::from_bytes([0xB0 + i; 32]),
+                stealth_view_tag: i,
+                amount: Amount::from_bits(1_000 * (u64::from(i) + 1)),
+            })
+            .collect();
+        let fee = Amount::from_bits(20);
+        let kind = TransactionKind::BatchFastTransfer {
+            from: alice.address(),
+            outputs: outputs.clone(),
+            fee,
+            nonce: 0,
+            expires_epoch: EpochId(20),
+        };
+        let batch_tx = sign_account_tx(&chain, &mut alice, kind, true);
+        let balance_before = ledger.accounts[&alice.address()].state.balance;
+        let records_before = ledger.record_count();
+        let root_before = ledger.state_merkle_root();
+        let mut locks = BTreeMap::new();
+
+        // The debit is inside the same batch as the key bundle and every output. Refusing that
+        // batch leaves the account, the key, and every output untouched.
+        ledger.restrict_debited_accounts(BTreeSet::new());
+        let refused =
+            apply_finalized_tx_to_wal(&batch_tx, EpochId(10), 100, 0, &mut ledger, &mut locks)
+                .unwrap_err();
+        assert_eq!(
+            xcr_wal_store::undeclared_debit(&refused),
+            Some(alice.address())
+        );
+        assert_eq!(ledger.record_count(), records_before);
+        assert_eq!(ledger.state_merkle_root(), root_before);
+        assert_eq!(
+            ledger.accounts[&alice.address()].state.balance,
+            balance_before
+        );
+        assert_eq!(ledger.accounts[&alice.address()].state.nonce, 0);
+        assert!(ledger.key_bundles.is_empty());
+        assert!(ledger.stealth_utxos.is_empty());
+        assert!(!ledger.finalized_txs.contains(&batch_tx.id));
+        assert!(locks.is_empty());
+        ledger.end_spend_guard();
+
+        assert!(
+            apply_finalized_tx_to_wal(&batch_tx, EpochId(10), 100, 0, &mut ledger, &mut locks)
+                .unwrap()
+        );
+        assert_eq!(ledger.accounts[&alice.address()].state.nonce, 1);
+        assert!(ledger.key_bundles.contains_key(&alice.address()));
+        assert!(ledger.finalized_txs.contains(&batch_tx.id));
+        assert_eq!(locks.get(&(alice.address(), 0)), Some(&batch_tx.id));
+        for out in &outputs {
+            assert_eq!(ledger.stealth_utxos.get(&out.to_stealth), Some(&out.amount));
+        }
+        // Key bundle, the debit (with the first output), and one record per later output.
+        assert_eq!(
+            ledger.record_count(),
+            records_before + 1 + 1 + (outputs.len() as u64 - 1)
+        );
+
+        let root = ledger.state_merkle_root();
+        drop(ledger);
+        let reloaded = PersistentLedger::open(&wal_path).unwrap();
+        assert_eq!(reloaded.state_merkle_root(), root);
+        assert_eq!(reloaded.accounts[&alice.address()].state.nonce, 1);
+        for out in &outputs {
+            assert_eq!(
+                reloaded.stealth_utxos.get(&out.to_stealth),
+                Some(&out.amount)
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_finalized_direct_stealth_commits_claim_with_every_output() {
+        let dir = temp_test_dir("direct_atomic");
+        let chain = crate::test_chain();
+        let wal_path = dir.join("credit.wal");
+        let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+
+        let bob_seed = [0x82u8; 32];
+        let bob = StealthKeypair::from_seed(&bob_seed);
+        let (bob_in, bob_tweak) = derive_stealth_output(&bob.meta_address(), &[0x91; 32]).unwrap();
+        let input_amount = Amount::from_bits(10_000);
+        ledger
+            .append_batch(vec![WalRecord::KeepStealthRemainder {
+                one_time_address: bob_in.one_time_address,
+                amount: input_amount,
+            }])
+            .unwrap();
+
+        let carol = StealthKeypair::from_seed(&[0x83; 32]);
+        let (carol_out, _) = derive_stealth_output(&carol.meta_address(), &[0x92; 32]).unwrap();
+        let (change_out, _) = derive_stealth_output(&bob.meta_address(), &[0x93; 32]).unwrap();
+        let fee = Amount::from_bits(15);
+        let pay = Amount::from_bits(6_000);
+        let change = input_amount
+            .checked_sub(pay)
+            .unwrap()
+            .checked_sub(fee)
+            .unwrap();
+        let outputs = vec![
+            StealthTransferOutput {
+                to_stealth: carol_out.one_time_address,
+                stealth_view_tag: carol_out.view_tag,
+                amount: pay,
+            },
+            StealthTransferOutput {
+                to_stealth: change_out.one_time_address,
+                stealth_view_tag: change_out.view_tag,
+                amount: change,
+            },
+        ];
+        let kind = TransactionKind::DirectStealthTransfer {
+            input_one_time_address: bob_in.one_time_address,
+            input_amount,
+            spend_pub: bob.meta_address().spend_pub,
+            stealth_tweak: bob_tweak,
+            outputs: outputs.clone(),
+            fee,
+            expires_epoch: EpochId(10),
+        };
+        let direct_tx = sign_direct_stealth_tx(&chain, &bob_seed, kind);
+        let records_before = ledger.record_count();
+        let mut locks = BTreeMap::new();
+        assert!(
+            apply_finalized_tx_to_wal(&direct_tx, EpochId(4), 100, 0, &mut ledger, &mut locks)
+                .unwrap()
+        );
+        assert!(!ledger.stealth_utxos.contains_key(&bob_in.one_time_address));
+        assert_eq!(
+            ledger.stealth_utxos.get(&carol_out.one_time_address),
+            Some(&pay)
+        );
+        assert_eq!(
+            ledger.stealth_utxos.get(&change_out.one_time_address),
+            Some(&change)
+        );
+        assert!(ledger.spent_nullifiers.contains(&domain_hash(
+            "XCR.STEALTH.CLAIM_NULL.V1",
+            &[bob_in.one_time_address.as_bytes()],
+        )));
+        assert_eq!(
+            locks.get(&(bob_in.one_time_address, 0)),
+            Some(&direct_tx.id)
+        );
+        // The claim and every output are one batch.
+        assert_eq!(
+            ledger.record_count(),
+            records_before + 1 + outputs.len() as u64
+        );
+
+        let root = ledger.state_merkle_root();
+        drop(ledger);
+        let reloaded = PersistentLedger::open(&wal_path).unwrap();
+        assert_eq!(reloaded.state_merkle_root(), root);
+        assert!(
+            !reloaded
+                .stealth_utxos
+                .contains_key(&bob_in.one_time_address)
+        );
+        assert_eq!(
+            reloaded.stealth_utxos.get(&carol_out.one_time_address),
+            Some(&pay)
+        );
+        assert_eq!(
+            reloaded.stealth_utxos.get(&change_out.one_time_address),
+            Some(&change)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

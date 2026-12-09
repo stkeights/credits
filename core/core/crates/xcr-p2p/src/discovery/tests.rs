@@ -160,7 +160,7 @@ fn bep5_krpc_bencode_roundtrips_compact_peer_extraction_and_mock_router_walk() {
 }
 
 #[test]
-fn lan_rendezvous_beacon_discovers_peers_and_isolates_chain_id_and_self_echoes() {
+fn lan_rendezvous_beacon_is_not_a_dial_target_and_isolates_chain_id() {
     let addr_laptop_a = Address::from_bytes([0xa1; 32]);
     let addr_laptop_b = Address::from_bytes([0xb2; 32]);
     let addr_foreign = Address::from_bytes([0xc3; 32]);
@@ -223,13 +223,23 @@ fn lan_rendezvous_beacon_discovers_peers_and_isolates_chain_id_and_self_echoes()
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    assert_eq!(peers.len(), 1);
-    assert_eq!(peers[0].address, addr_laptop_a);
-    assert_eq!(peers[0].static_x25519, [0x11; 32]);
-    assert_eq!(
-        peers[0].socket_addr,
-        SocketAddr::from(([127, 0, 0, 1], 9501))
+    assert!(
+        peers.is_empty(),
+        "an unkeyed beacon must not become a dial target"
     );
+
+    let good = LanRendezvousFrame {
+        node_address: addr_laptop_a,
+        static_x25519: [0x11; 32],
+        p2p_port: 9501,
+        nonce: 1,
+    };
+    assert_eq!(
+        LanRendezvousFrame::decode(&good.encode("credits-lan", 7), "credits-lan", 7),
+        Some(good)
+    );
+    assert!(LanRendezvousFrame::decode(&good.encode("other-chain", 7), "credits-lan", 7).is_none());
+    assert!(LanRendezvousFrame::decode(&good.encode("credits-lan", 8), "credits-lan", 7).is_none());
 }
 
 #[test]
@@ -321,7 +331,30 @@ fn two_packet_udp_hole_punch_coordinator_connects_cone_nat_peers_and_refuses_sym
         assert_eq!(sender_a, peer_a.address);
         assert_eq!(nonce_a, plan_b.session_nonce);
         assert_eq!(seq_a, expected_seq);
+        assert!(
+            HolePunchPlan::return_routability_cookie(&pkt_on_b.frame.payload).is_none(),
+            "a probe tag is not a return-routability cookie"
+        );
     }
+}
+
+#[test]
+fn hole_punch_probes_carry_no_return_routability_cookie() {
+    let sender = Address::from_bytes([0x11; 32]);
+    let target = Address::from_bytes([0x22; 32]);
+    let plan = HolePunchPlan {
+        session_nonce: 7,
+        target_peer: target,
+        target_static_x25519: [0x33; 32],
+        target_external_addr: "8.8.8.8:9501".parse().unwrap(),
+        probe_packets: 2,
+        retry_spacing_ms: 25,
+    };
+    let raw = plan.encode_probe_payload(&sender, 0);
+    assert!(HolePunchPlan::verify_probe_payload(&raw, &target, Some(plan.session_nonce)).is_some());
+    assert!(HolePunchPlan::return_routability_cookie(&raw).is_none());
+    let handshake = crate::P2pHandshakePacket::HolePunchProbe { sender }.encode();
+    assert!(HolePunchPlan::return_routability_cookie(&handshake).is_none());
 }
 
 #[test]

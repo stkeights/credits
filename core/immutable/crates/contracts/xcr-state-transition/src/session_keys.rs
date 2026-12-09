@@ -272,7 +272,12 @@ pub fn execute(
             "the recipient has no Pocket to be paid into",
         );
     };
-    bal_map.insert(*recipient, rcv_cur.saturating_add(*amount));
+    // The owner and the sponsor are debited only by the record below. Refuse first when the
+    // recipient cannot hold the payment, so neither of those debits is written.
+    let Some(credited) = rcv_cur.checked_add(*amount) else {
+        return reject(state, *spend_id, "recipient balance overflow");
+    };
+    bal_map.insert(*recipient, credited);
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let sponsored_tag = if sponsor.is_some() {
@@ -315,4 +320,156 @@ pub fn execute(
             max_spend.format_symbolic()
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use xcr_consensus::{NetworkProfile, RuleSchedule};
+    use xcr_contracts::fee_sponsorship::sign_covered_fee;
+    use xcr_contracts::keys::account_keypair;
+    use xcr_contracts::session_keys::LimitedKeyGrant;
+    use xcr_primitives::{AccountState, Address, Amount, ChainDomain, EpochId};
+    use xcr_state::{LedgerState, WalRecord};
+    use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
+
+    use crate::{Ctx, Outcome};
+
+    const NOW: u64 = 1_800_000_000;
+    const OWNER: [u8; 32] = [1; 32];
+    const SHOP: [u8; 32] = [2; 32];
+    const PARENT: [u8; 32] = [3; 32];
+
+    fn credits(n: u64) -> Amount {
+        Amount::from_credits(n).unwrap()
+    }
+
+    fn fund(state: &mut LedgerState, seed: &[u8; 32], balance: Amount) -> Address {
+        let kp = account_keypair(seed);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(balance, Amount::from_bits(u64::MAX)),
+            },
+            true,
+        );
+        kp.address()
+    }
+
+    fn ctx() -> Ctx {
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        Ctx::new(schedule.rules_at(EpochId(0)), NOW)
+    }
+
+    fn balance(state: &LedgerState, addr: &Address) -> Amount {
+        state.accounts.get(addr).expect("pocket").state.balance
+    }
+
+    fn spend(
+        chain: &ChainDomain,
+        grant: &LimitedKeyGrant,
+        recipient: Address,
+        amount: Amount,
+        fee: Amount,
+        covered_by: Option<&[u8; 32]>,
+    ) -> NodeRpcRequest {
+        let (spend_id, actor_signature_bytes) = grant
+            .sign_session_spend(chain, recipient, amount, [8; 16])
+            .unwrap();
+        NodeRpcRequest::ExecuteLimitedKey {
+            is_revoke: false,
+            grant_bytes: grant.public_grant().to_bytes(),
+            session_id: grant.session_id,
+            spend_id,
+            recipient,
+            amount,
+            fee,
+            spend_salt: [8; 16],
+            actor_pubkey: grant.session_pubkey,
+            actor_signature_bytes,
+            sponsor: covered_by.map(|seed| sign_covered_fee(chain, seed, &spend_id, fee)),
+        }
+    }
+
+    #[test]
+    fn spend_rejects_when_the_recipient_credit_would_overflow() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let ctx = ctx();
+        let amount = credits(1);
+        for covered in [false, true] {
+            let mut state = LedgerState::new();
+            let owner = fund(&mut state, &OWNER, credits(50));
+            let shop = fund(&mut state, &SHOP, Amount::from_bits(u64::MAX));
+            let parent = fund(&mut state, &PARENT, credits(50));
+            let grant =
+                LimitedKeyGrant::issue(&chain, &OWNER, credits(10), None, NOW + 3_600, [4; 32])
+                    .unwrap();
+            let req = spend(
+                &chain,
+                &grant,
+                shop,
+                amount,
+                ctx.min_fee,
+                covered.then_some(&PARENT),
+            );
+            let owner_before = balance(&state, &owner);
+            let shop_before = balance(&state, &shop);
+            let parent_before = balance(&state, &parent);
+            match super::execute(&chain, &req, &state, &ctx) {
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    message,
+                    ..
+                }) => {
+                    assert_eq!(message, "rejected: recipient balance overflow");
+                }
+                other => panic!("covered={covered}: expected rejection, got {other:?}"),
+            }
+            assert_eq!(balance(&state, &owner), owner_before);
+            assert_eq!(balance(&state, &shop), shop_before);
+            assert_eq!(balance(&state, &parent), parent_before);
+            assert!(state.session_states.is_empty());
+            assert!(state.spent_nullifiers.is_empty());
+        }
+    }
+
+    #[test]
+    fn spend_pays_the_recipient_when_the_credit_fits_exactly() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let ctx = ctx();
+        let amount = credits(1);
+        let mut state = LedgerState::new();
+        let owner = fund(&mut state, &OWNER, credits(50));
+        let shop = fund(
+            &mut state,
+            &SHOP,
+            Amount::from_bits(u64::MAX - amount.bits()),
+        );
+        let parent = fund(&mut state, &PARENT, credits(50));
+        let grant = LimitedKeyGrant::issue(&chain, &OWNER, credits(10), None, NOW + 3_600, [4; 32])
+            .unwrap();
+        let req = spend(&chain, &grant, shop, amount, ctx.min_fee, Some(&PARENT));
+        let Outcome::Write(change) = super::execute(&chain, &req, &state, &ctx) else {
+            panic!("a credit that lands on the maximum must be accepted");
+        };
+        let WalRecord::UpsertSessionState {
+            account_updates, ..
+        } = &change.records[0]
+        else {
+            panic!("session state record");
+        };
+        assert!(
+            account_updates
+                .iter()
+                .any(|(addr, bal)| { *addr == shop && *bal == Amount::from_bits(u64::MAX) })
+        );
+        assert!(
+            account_updates
+                .iter()
+                .any(|(addr, bal)| *addr == owner && *bal == credits(49))
+        );
+        assert!(account_updates.iter().any(|(addr, bal)| {
+            *addr == parent && *bal == credits(50).checked_sub(ctx.min_fee).unwrap()
+        }));
+    }
 }

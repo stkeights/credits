@@ -640,46 +640,123 @@ pub fn derive_stealth_output(
 /// Maximum UTF-8 byte length of an end-to-end encrypted stealth payment memo (`64` bytes).
 pub const MAX_STEALTH_MEMO_BYTES: usize = 64;
 
+/// ChaCha20-Poly1305 nonce stored at the front of a memo sealed by [`seal_stealth_memo`].
+pub const STEALTH_MEMO_NONCE_LEN: usize = 12;
+
+const STEALTH_MEMO_TAG_LEN: usize = 16;
+
+/// Largest sealed memo on the wire: nonce, ciphertext, and tag.
+pub const MAX_SEALED_STEALTH_MEMO_BYTES: usize =
+    STEALTH_MEMO_NONCE_LEN + MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN;
+
 /// Seals a short invoice/receipt memo (`<= 64` UTF-8 bytes after trimming, cut at a character
 /// boundary) for one stealth output: ChaCha20-Poly1305 under a key derived from that output's
 /// `memo_key` (from [`derive_stealth_output_with_memo_key`]), never from `stealth_tweak`, which the
-/// recipient publishes when claiming. The output is the ciphertext followed by a 16-byte tag,
-/// 17..=80 bytes, and empty if `memo` is. Every key seals one memo only, so the nonce is zero.
+/// recipient publishes when claiming. A fresh 12-byte nonce from the operating system is written
+/// in front of the ciphertext and 16-byte tag. The result is empty when `memo` is blank. The same
+/// `memo_key` may seal more than one memo; the nonce is what keeps those seals from reusing a
+/// keystream. [`open_stealth_memo`] reads that stored nonce.
 pub fn seal_stealth_memo(memo_key: &[u8; 32], memo: &str) -> Vec<u8> {
+    let plain = trimmed_stealth_memo(memo);
+    if plain.is_empty() {
+        return Vec::new();
+    }
+    let mut nonce = [0u8; STEALTH_MEMO_NONCE_LEN];
+    while nonce == [0u8; STEALTH_MEMO_NONCE_LEN] {
+        crate::os_random_fill(&mut nonce);
+    }
+    let mut sealed =
+        Vec::with_capacity(STEALTH_MEMO_NONCE_LEN + plain.len() + STEALTH_MEMO_TAG_LEN);
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&seal_stealth_memo_body(memo_key, plain, &nonce));
+    sealed
+}
+
+/// Opens a memo sealed by [`seal_stealth_memo`] with the output's `memo_key`. The nonce stored
+/// with the ciphertext is tried first. A memo written before nonces were stored (ciphertext and
+/// tag only, sealed under an all-zero nonce) is tried only when that fails. `None` if it is not
+/// one, was changed, or is not UTF-8.
+pub fn open_stealth_memo(memo_key: &[u8; 32], sealed: &[u8]) -> Option<String> {
+    let new_min = STEALTH_MEMO_NONCE_LEN + 1 + STEALTH_MEMO_TAG_LEN;
+    let new_max = STEALTH_MEMO_NONCE_LEN + MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN;
+    if (new_min..=new_max).contains(&sealed.len()) {
+        let (nonce_bytes, body) = sealed.split_at(STEALTH_MEMO_NONCE_LEN);
+        let mut nonce = [0u8; STEALTH_MEMO_NONCE_LEN];
+        nonce.copy_from_slice(nonce_bytes);
+        match open_stealth_memo_aead(memo_key, &nonce, body) {
+            MemoOpen::Plain(text) => return Some(text),
+            // The stored nonce authenticated. Do not treat the same bytes as an old zero-nonce memo.
+            MemoOpen::Authenticated => return None,
+            MemoOpen::Rejected => {}
+        }
+    }
+    let old_max = MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN;
+    if (1 + STEALTH_MEMO_TAG_LEN..=old_max).contains(&sealed.len()) {
+        return match open_stealth_memo_aead(memo_key, &[0u8; STEALTH_MEMO_NONCE_LEN], sealed) {
+            MemoOpen::Plain(text) => Some(text),
+            MemoOpen::Authenticated | MemoOpen::Rejected => None,
+        };
+    }
+    None
+}
+
+fn trimmed_stealth_memo(memo: &str) -> &[u8] {
     let trimmed = memo.trim();
     let mut end = trimmed.len().min(MAX_STEALTH_MEMO_BYTES);
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
-    if end == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(end + 16);
-    out.extend_from_slice(&trimmed.as_bytes()[..end]);
-    let mut key = stealth_memo_aead_key(memo_key);
-    let tag = crate::chacha20poly1305::seal_in_place(&key, &[0u8; 12], STEALTH_MEMO_AAD, &mut out);
-    crate::zeroize_bytes(&mut key);
-    out.extend_from_slice(&tag);
-    out
+    &trimmed.as_bytes()[..end]
 }
 
-/// Opens a memo sealed by [`seal_stealth_memo`] with the output's `memo_key`. `None` if it is
-/// not one, was changed, or is not UTF-8.
-pub fn open_stealth_memo(memo_key: &[u8; 32], sealed: &[u8]) -> Option<String> {
-    if sealed.len() < 17 || sealed.len() > MAX_STEALTH_MEMO_BYTES + 16 {
-        return None;
+fn seal_stealth_memo_body(memo_key: &[u8; 32], plain: &[u8], nonce: &[u8; 12]) -> Vec<u8> {
+    let mut body = plain.to_vec();
+    let mut key = stealth_memo_aead_key(memo_key);
+    let tag = crate::chacha20poly1305::seal_in_place(&key, nonce, STEALTH_MEMO_AAD, &mut body);
+    crate::zeroize_bytes(&mut key);
+    body.extend_from_slice(&tag);
+    body
+}
+
+enum MemoOpen {
+    Plain(String),
+    /// The tag matched and the plaintext is not UTF-8.
+    Authenticated,
+    Rejected,
+}
+
+fn open_stealth_memo_aead(memo_key: &[u8; 32], nonce: &[u8; 12], sealed: &[u8]) -> MemoOpen {
+    if sealed.len() < 1 + STEALTH_MEMO_TAG_LEN
+        || sealed.len() > MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN
+    {
+        return MemoOpen::Rejected;
     }
-    let (ct, tag) = sealed.split_at(sealed.len() - 16);
-    let tag: [u8; 16] = tag.try_into().ok()?;
+    let (ct, tag_bytes) = sealed.split_at(sealed.len() - STEALTH_MEMO_TAG_LEN);
+    let Ok(tag) = <[u8; 16]>::try_from(tag_bytes) else {
+        return MemoOpen::Rejected;
+    };
     let mut pt = ct.to_vec();
     let mut key = stealth_memo_aead_key(memo_key);
-    let ok =
-        crate::chacha20poly1305::open_in_place(&key, &[0u8; 12], STEALTH_MEMO_AAD, &mut pt, &tag);
+    let ok = crate::chacha20poly1305::open_in_place(&key, nonce, STEALTH_MEMO_AAD, &mut pt, &tag);
     crate::zeroize_bytes(&mut key);
     if !ok {
-        return None;
+        return MemoOpen::Rejected;
     }
-    String::from_utf8(pt).ok()
+    match String::from_utf8(pt) {
+        Ok(text) => MemoOpen::Plain(text),
+        Err(_) => MemoOpen::Authenticated,
+    }
+}
+
+/// A memo sealed the old way: ciphertext and tag only, under an all-zero nonce. Tests use this
+/// to check that [`open_stealth_memo`] still reads memos already written before nonces were stored.
+#[cfg(test)]
+fn seal_stealth_memo_legacy_zero_nonce(memo_key: &[u8; 32], memo: &str) -> Vec<u8> {
+    seal_stealth_memo_body(
+        memo_key,
+        trimmed_stealth_memo(memo),
+        &[0u8; STEALTH_MEMO_NONCE_LEN],
+    )
 }
 
 const STEALTH_MEMO_AAD: &[u8] = b"XCR.STEALTH.MEMO.V3";
@@ -793,7 +870,14 @@ mod memo_tests {
     fn a_memo_opens_only_under_its_outputs_memo_key() {
         let (kp, out, stealth_tweak, memo_key) = output(3);
         let sealed = seal_stealth_memo(&memo_key, "  rent for March  ");
-        assert_eq!(sealed.len(), "rent for March".len() + 16);
+        assert_eq!(
+            sealed.len(),
+            STEALTH_MEMO_NONCE_LEN + "rent for March".len() + 16
+        );
+        assert_ne!(
+            &sealed[..STEALTH_MEMO_NONCE_LEN],
+            &[0u8; STEALTH_MEMO_NONCE_LEN]
+        );
         let (scan_stealth_tweak, scan_memo_key) = kp.scan_and_open_with_memo_key(&out).unwrap();
         assert_eq!(
             (scan_stealth_tweak, scan_memo_key),
@@ -818,12 +902,44 @@ mod memo_tests {
     fn memo_lengths_and_cut_at_a_character_boundary() {
         let key = [9u8; 32];
         assert!(seal_stealth_memo(&key, "   ").is_empty());
-        assert_eq!(seal_stealth_memo(&key, "thanks").len(), 22);
+        assert_eq!(seal_stealth_memo(&key, "thanks").len(), 12 + 6 + 16);
         let long = "é".repeat(40); // 80 bytes: cut to 64 = 32 characters
         let sealed = seal_stealth_memo(&key, &long);
-        assert_eq!(sealed.len(), 80);
+        assert_eq!(sealed.len(), STEALTH_MEMO_NONCE_LEN + 64 + 16);
         assert_eq!(open_stealth_memo(&key, &sealed), Some("é".repeat(32)));
         assert_eq!(open_stealth_memo(&key, &sealed[..16]), None);
+    }
+
+    #[test]
+    fn new_memos_carry_a_fresh_nonce_and_old_zero_nonce_memos_still_open() {
+        let key = [9u8; 32];
+        let first = seal_stealth_memo(&key, "thanks");
+        let second = seal_stealth_memo(&key, "thanks");
+        assert_ne!(
+            first, second,
+            "two seals of one memo must not reuse a nonce"
+        );
+        assert_ne!(
+            &first[..STEALTH_MEMO_NONCE_LEN],
+            &[0u8; STEALTH_MEMO_NONCE_LEN]
+        );
+        assert_eq!(open_stealth_memo(&key, &first).as_deref(), Some("thanks"));
+        assert_eq!(open_stealth_memo(&key, &second).as_deref(), Some("thanks"));
+        // Ciphertext without its nonce is not a zero-nonce memo.
+        assert_eq!(
+            open_stealth_memo(&key, &first[STEALTH_MEMO_NONCE_LEN..]),
+            None
+        );
+        let mut bad_nonce = first.clone();
+        bad_nonce[0] ^= 0xff;
+        assert_eq!(open_stealth_memo(&key, &bad_nonce), None);
+
+        let old = super::seal_stealth_memo_legacy_zero_nonce(&key, "thanks");
+        assert_eq!(old.len(), "thanks".len() + 16);
+        assert_eq!(open_stealth_memo(&key, &old).as_deref(), Some("thanks"));
+        let mut flipped = old.clone();
+        flipped[0] ^= 1;
+        assert_eq!(open_stealth_memo(&key, &flipped), None);
     }
 
     #[test]
