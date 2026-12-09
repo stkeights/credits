@@ -40,6 +40,7 @@ use xcr_stark_circuits::closed_pool_freeze::{
     CLEAN_ORIGIN_AIR_ID, HOLDER_SIGNAL_AIR_ID, NOTE_FORMAT_DOMAINS, POOL_LEGACY_SWEEP_AIR_ID,
     POOL_SPEND_AIR_ID, PQ_SOLVENCY_AIR_ID, pin_vector,
 };
+use xcr_stark_circuits::{PQ_SOLVENCY_AIR_ID_NEXT, pq_reserves_digests_match_pins};
 use xcr_stark_circuits::pool::{MAX_NOTE_ERA, NF_DOMAIN, global_position, nullifier_domain};
 
 #[test]
@@ -49,6 +50,8 @@ fn closed_pool_circuit_ids_are_pinned() {
     assert_eq!(CLEAN_ORIGIN_AIR_ID, "xcr-stark-clean-origin-v3");
     assert_eq!(HOLDER_SIGNAL_AIR_ID, "xcr-stark-holder-signal-v1");
     assert_eq!(PQ_SOLVENCY_AIR_ID, "XCR.STARK.PQ_SOLVENCY_RESERVES.V2");
+    assert_eq!(PQ_SOLVENCY_AIR_ID_NEXT, "XCR.STARK.PQ_SOLVENCY_RESERVES.V3");
+    assert!(pq_reserves_digests_match_pins());
 }
 
 #[test]
