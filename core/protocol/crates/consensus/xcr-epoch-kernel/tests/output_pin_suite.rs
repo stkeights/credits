@@ -49,7 +49,8 @@ use xcr_epoch_kernel::consensus_edges_pin_vector;
 use xcr_epoch_kernel::money::epoch_emission;
 use xcr_ponc::{
     EDGE_RELAY_ACTIVATED, FORWARDING_PAY_SIMS_GREEN, ForwardingPhi, PHI_HARD_CAP_BPS,
-    TARGET_GENESIS_MS, canonical_cpu_share_weight, forwarding_weight, pin_state, refuse_edge_relay,
+    TARGET_GENESIS_MS, ZK_FOLD_ROUNDS, canonical_cpu_share_weight, fold_digests_match_pins,
+    forwarding_weight, pin_state, refuse_edge_relay,
 };
 use xcr_primitives::{
     Amount, BITS_PER_CREDIT, EpochId, FeeSplit, Hash32, LaneFeeMarket, StateCommitment,
@@ -96,6 +97,8 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     assert!(mainnet_recursive_zk_class_is_capped());
     assert!(!rules.recursive_zk_fold_enabled);
     assert_eq!(rules.max_zk_work_share_bps, MAINNET_MAX_ZK_WORK_SHARE_BPS);
+    assert_eq!(ZK_FOLD_ROUNDS, 8);
+    assert!(fold_digests_match_pins());
     assert_eq!(SUPERMAJORITY_COMPUTE_BPS, 8_500);
     assert_eq!(DEFAULT_SIGNALING_WINDOW_EPOCHS, 43_200);
     assert_eq!(DEFAULT_ACTIVATION_GRACE_EPOCHS, 43_200);
