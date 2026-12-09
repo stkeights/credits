@@ -180,6 +180,15 @@ pub struct ProtocolRules {
     /// step independently by `+/-12.5%` and reach `1 bit` (`10^-6 XCR`) in quiet eras
     /// (`docs/SELF_REGULATION.md` `SR-06`).
     pub elastic_fee_rooms: bool,
+    /// Cap for ordered epoch-sealed contract operations per seal (default `256`). Signalable so
+    /// capacity can resize without rewriting fee code; genesis pins the launch default.
+    /// Intentional vs room quiet floor `1 bit` and [`Self::min_base_fee_bits`] (`10`): rooms may
+    /// fall to dust while the instant/committee path stays at the sticky 10-bit premium.
+    pub seal_lane_capacity: u32,
+    /// Cap for shielded-pool spends per seal (default `3_072`).
+    pub shielded_lane_capacity: u32,
+    /// Cap for 1-RTT fast-path Account payments per epoch (default `8_672`).
+    pub fast_path_lane_capacity: u32,
     /// Staggered 3-cohort committee rotation (`14` online incumbents kept + `7` drawn) with a
     /// `3`-epoch PoNC warmup streak preference (`docs/SELF_REGULATION.md` `SR-03`), guaranteeing
     /// `> 33.3%` cross-epoch overlap (`docs/CONSENSUS_PONC.md` §4.2.2) and preventing launch stalls.
@@ -528,23 +537,34 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     fast_pool_spends: false,
     supply_line: false,
     elastic_fee_rooms: false,
+    seal_lane_capacity: DEFAULT_SEAL_LANE_CAPACITY,
+    shielded_lane_capacity: DEFAULT_SHIELDED_LANE_CAPACITY,
+    fast_path_lane_capacity: DEFAULT_FAST_PATH_LANE_CAPACITY,
     cohort_committee_rotation: false,
     launch_equal_seat_epochs: 0,
     state_hygiene: StateHygieneRules::OFF,
 };
 
-/// The supply floor Mainnet launches with and the practice network takes at
-/// [`PRACTICE_RULES_V2_EPOCH`]: fees never burn supply below half of everything ever issued
-/// (`docs/CONSENSUS_PONC.md` §5, proposed).
+/// Genesis default seal-lane capacity (`ProtocolRules::seal_lane_capacity`).
+pub const DEFAULT_SEAL_LANE_CAPACITY: u32 = 256;
+/// Genesis default shielded-lane capacity (`ProtocolRules::shielded_lane_capacity`).
+pub const DEFAULT_SHIELDED_LANE_CAPACITY: u32 = 3_072;
+/// Genesis default fast-path lane capacity (`ProtocolRules::fast_path_lane_capacity`).
+pub const DEFAULT_FAST_PATH_LANE_CAPACITY: u32 = 8_672;
+
+/// The legacy fixed supply floor (half of everything ever issued). Kept for tests and any
+/// non-`supply_line` path that still exercises `FeeSplit::compute_with_legacy_supply_floor`.
+/// Every `supply_line` network (Mainnet genesis, practice v2) launches with
+/// `legacy_supply_floor_bps = 0` so money is supply-line-only (`docs/SUPPLY_MANAGEMENT.md`).
 pub const LEGACY_SUPPLY_FLOOR_BPS: u16 = 5_000;
 
 /// The epoch from which the practice network runs its rule version 2: its seals take the fee
-/// burn and keep the supply floor, handles can be released and freed (`handle_expiry`),
-/// stateless hybrid guardian keys are accepted (`stateless_guardian_keys`), a full pool note tree
-/// starts a new era (`pool_note_eras`), seal times move by a floor and a cap (`seal_time_cap`),
-/// unclaimed estate shares go to the heirs who claimed theirs (`heir_claim_window_epochs`), and
-/// pool spends are confirmed by committee vote (`fast_pool_spends`).
-/// Every practice node must run a release that knows it by then.
+/// burn under the supply line (`supply_line`, `legacy_supply_floor_bps = 0`), handles can be
+/// released and freed (`handle_expiry`), stateless hybrid guardian keys are accepted
+/// (`stateless_guardian_keys`), a full pool note tree starts a new era (`pool_note_eras`), seal
+/// times move by a floor and a cap (`seal_time_cap`), unclaimed estate shares go to the heirs who
+/// claimed theirs (`heir_claim_window_epochs`), and pool spends are confirmed by committee vote
+/// (`fast_pool_spends`). Every practice node must run a release that knows it by then.
 pub const PRACTICE_RULES_V2_EPOCH: EpochId = EpochId(1_000_000);
 
 /// The offline allowance cap every network launches with: 100 XCR.
@@ -562,7 +582,8 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         recursive_zk_fold_enabled: false,
         dynamic_ponc_difficulty: true,
         max_zk_work_share_bps: 3_000,
-        legacy_supply_floor_bps: LEGACY_SUPPLY_FLOOR_BPS,
+        // Supply-line-only: zero legacy floor beside `supply_line` (freeze hardening M1 / I1).
+        legacy_supply_floor_bps: 0,
         handle_expiry: HandleExpiryRules::FIVE_YEARS,
         stateless_guardian_keys: true,
         heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
@@ -589,15 +610,16 @@ static TESTNET_TABLE: &[RuleEntry] = &[
     RuleEntry {
         activation: Activation::Fixed {
             epoch: PRACTICE_RULES_V2_EPOCH,
-            reason: "practice network: fees burn at the seal, above a supply floor, handles can \
-                     be released and freed, stateless guardian keys work, the pool rolls to new \
-                     note-tree eras, seal times move by at most three epochs, unclaimed \
-                     estate shares go to the heirs who claimed, and pool spends are confirmed \
-                     by committee vote, as on Mainnet",
+            reason: "practice network: fees burn at the seal under the supply line \
+                     (legacy_supply_floor_bps = 0), handles can be released and freed, \
+                     stateless guardian keys work, the pool rolls to new note-tree eras, seal \
+                     times move by at most three epochs, unclaimed estate shares go to the heirs \
+                     who claimed, and pool spends are confirmed by committee vote, as on Mainnet",
         },
         rules: ProtocolRules {
             version: 2,
-            legacy_supply_floor_bps: LEGACY_SUPPLY_FLOOR_BPS,
+            // Supply-line-only: zero legacy floor beside `supply_line` (freeze hardening M1 / I1).
+            legacy_supply_floor_bps: 0,
             handle_expiry: HandleExpiryRules::FIVE_YEARS,
             stateless_guardian_keys: true,
             heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
@@ -828,6 +850,28 @@ impl RuleSchedule {
         }
     }
 
+    /// Holder-consent tallies as the ledger stores them after seals (`docs/UPGRADES.md` §12).
+    pub fn holder_tally_snapshot(&self) -> Vec<crate::holder_consent::HolderTallyRow> {
+        self.holder_tallies
+            .iter()
+            .map(|(&version, (tally, pool))| tally.to_row(version, *pool))
+            .collect()
+    }
+
+    /// Restores holder tallies written by [`Self::holder_tally_snapshot`].
+    pub fn install_holder_tally(&mut self, rows: &[crate::holder_consent::HolderTallyRow]) {
+        self.holder_tallies.clear();
+        for row in rows {
+            self.holder_tallies.insert(
+                row.version,
+                (
+                    crate::holder_consent::HolderTally::from_row(row),
+                    row.pool_value_at_snapshot,
+                ),
+            );
+        }
+    }
+
     /// Records a verified private coin-holder consent signal (`docs/UPGRADES.md` §12 item 3) for
     /// signalled deployment `version` against `pool_value_at_snapshot` (`CONS-13`).
     pub fn record_holder_signal(
@@ -846,6 +890,21 @@ impl RuleSchedule {
         });
         entry.1 = pool_value_at_snapshot;
         entry.0.count(nullifier, value, yes)
+    }
+
+    /// Records a sealed holder signal whose STARK was already verified (or skipped while the
+    /// pool is closed and no op can be produced).
+    pub fn record_sealed_holder_signal(
+        &mut self,
+        signal: &crate::holder_consent::SealedHolderSignal,
+    ) -> bool {
+        self.record_holder_signal(
+            signal.version,
+            signal.signal_nullifier,
+            signal.value,
+            signal.choice.is_yes(),
+            signal.pool_value_at_snapshot,
+        )
     }
 
     /// Tallies verified Share-DAG `(weight, signal_bits)` pairs from sealed `epoch` (`Phase B` of
@@ -1261,8 +1320,8 @@ mod tests {
                 recursive_zk_fold_enabled: false,
                 dynamic_ponc_difficulty: true,
                 max_zk_work_share_bps: 3_000,
-                // Added before genesis with the supply floor (`docs/CONSENSUS_PONC.md` §5).
-                legacy_supply_floor_bps: 5_000,
+                // Supply-line-only at genesis (`docs/SUPPLY_MANAGEMENT.md`): zero legacy floor.
+                legacy_supply_floor_bps: 0,
                 // Added before genesis (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
                 handle_expiry: HandleExpiryRules::FIVE_YEARS,
                 stateless_guardian_keys: true,
@@ -1283,11 +1342,17 @@ mod tests {
                 fast_pool_spends: true,
                 supply_line: true,
                 elastic_fee_rooms: true,
+                seal_lane_capacity: DEFAULT_SEAL_LANE_CAPACITY,
+                shielded_lane_capacity: DEFAULT_SHIELDED_LANE_CAPACITY,
+                fast_path_lane_capacity: DEFAULT_FAST_PATH_LANE_CAPACITY,
                 cohort_committee_rotation: true,
                 launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
                 state_hygiene: StateHygieneRules::MAINNET,
             }
         );
+        assert_eq!(main.seal_lane_capacity, 256);
+        assert_eq!(main.shielded_lane_capacity, 3_072);
+        assert_eq!(main.fast_path_lane_capacity, 8_672);
         for net in [NetworkProfile::TestnetBeta, NetworkProfile::LocalDevnet] {
             let r = *RuleSchedule::for_network(net).rules_at(EpochId(0));
             let cancel_window = if net == NetworkProfile::LocalDevnet {
@@ -1431,7 +1496,7 @@ mod tests {
             *after,
             ProtocolRules {
                 version: 2,
-                legacy_supply_floor_bps: LEGACY_SUPPLY_FLOOR_BPS,
+                legacy_supply_floor_bps: 0,
                 handle_expiry: HandleExpiryRules::FIVE_YEARS,
                 stateless_guardian_keys: true,
                 heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,

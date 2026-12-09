@@ -26,7 +26,7 @@ use crate::holder_consent::{
     HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS, HolderTally, holder_snapshot_epoch, holders_refuse,
 };
 use crate::rules::{
-    LEGACY_SUPPLY_FLOOR_BPS, PRACTICE_RULES_V2_EPOCH, RuleSchedule, signalled_protocol_version,
+    PRACTICE_RULES_V2_EPOCH, RuleSchedule, signalled_protocol_version,
 };
 use crate::seal_bft::{
     HandoverCertificate, HandoverVote, MAX_SEAL_TIMEOUT_MS, SealCertificate, SealEngine,
@@ -149,9 +149,11 @@ fn rules() -> Result<String, String> {
     let at0 = main.rules_at(EpochId(0));
     let far = main.rules_at(EpochId(u64::MAX));
     yes(
-        at0.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS
-            && far.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS,
-        "consensus.rules mainnet supply floor is not 5000 at epoch 0 and at a far epoch",
+        at0.supply_line
+            && far.supply_line
+            && at0.legacy_supply_floor_bps == 0
+            && far.legacy_supply_floor_bps == 0,
+        "consensus.rules mainnet is not supply-line-only (supply_line with zero legacy floor)",
     )?;
     yes(
         !at0.shielded_pool_deposits && !far.shielded_pool_deposits,
@@ -166,20 +168,22 @@ fn rules() -> Result<String, String> {
     let test = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
     let genesis = test.rules_at(EpochId(0));
     let just_before = test.rules_at(EpochId(PRACTICE_RULES_V2_EPOCH.0 - 1));
-    let at_floor = test.rules_at(PRACTICE_RULES_V2_EPOCH);
+    let at_v2 = test.rules_at(PRACTICE_RULES_V2_EPOCH);
     let test_far = test.rules_at(EpochId(u64::MAX));
     yes(
         genesis.legacy_supply_floor_bps == 0 && just_before.legacy_supply_floor_bps == 0,
         "consensus.rules the practice network supply floor is not 0 before its second entry",
     )?;
     yes(
-        at_floor.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS
-            && test_far.legacy_supply_floor_bps == LEGACY_SUPPLY_FLOOR_BPS,
-        "consensus.rules the practice network supply floor is not 5000 from its second entry on",
+        at_v2.supply_line
+            && test_far.supply_line
+            && at_v2.legacy_supply_floor_bps == 0
+            && test_far.legacy_supply_floor_bps == 0,
+        "consensus.rules the practice network v2 is not supply-line-only",
     )?;
     yes(
         genesis.shielded_pool_deposits
-            && at_floor.shielded_pool_deposits
+            && at_v2.shielded_pool_deposits
             && test_far.shielded_pool_deposits,
         "consensus.rules practice-network shielded deposits are not open at epoch 0 and later",
     )?;
@@ -203,7 +207,7 @@ fn rules() -> Result<String, String> {
             && bumped
                 .rules_at(PRACTICE_RULES_V2_EPOCH)
                 .legacy_supply_floor_bps
-                == LEGACY_SUPPLY_FLOOR_BPS,
+                == 0,
         "consensus.rules a later test activation did not take over only from its epoch",
     )?;
 
@@ -323,7 +327,32 @@ fn holder_consent() -> Result<String, String> {
         tally.count([2; 32], (tenth as u64) + 1, true) && !tally.refuses(pool),
         "consensus.holder_consent more yes than no still refused",
     )?;
-    Ok("consensus.holder_consent refuse=tenth_and_more_no accept=silence accept=under_tenth accept=yes_ge_no".to_owned())
+    let sealed = crate::holder_consent::SealedHolderSignal {
+        snapshot_root: [9; 32],
+        unspent_root: [8; 32],
+        proposal: [7; 32],
+        choice: crate::holder_consent::HolderChoiceWire::No,
+        value: tenth as u64,
+        signal_nullifier: [6; 32],
+        version: 2,
+        pool_value_at_snapshot: pool,
+        proof: vec![1, 2, 3, 4],
+    };
+    let enc = crate::holder_consent::encode_holder_signal_op(&sealed);
+    yes(
+        crate::holder_consent::decode_holder_signal_op(&enc).as_ref() == Some(&sealed)
+            && crate::holder_consent::holder_signal_op_id(&enc)
+                != xcr_primitives::Hash32::ZERO,
+        "consensus.holder_consent sealed signal bytes did not round-trip",
+    )?;
+    yes(
+        HOLDER_SNAPSHOT_EPOCHS == 43_200 && HOLDER_REFUSAL_BPS == 1_000,
+        "consensus.holder_consent frozen params drifted",
+    )?;
+    Ok(
+        "consensus.holder_consent refuse=tenth_and_more_no accept=silence accept=under_tenth accept=yes_ge_no seal=encoded params=10pct_43200"
+            .to_owned(),
+    )
 }
 
 fn header_with_bits(bits: u32) -> [u8; 80] {

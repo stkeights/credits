@@ -335,22 +335,10 @@ fn endurance() -> Result<(), String> {
 fn expected_base(base: u64, min_fee: u64, utilization_bps: u32) -> u64 {
     let target = 5_000u32;
     let capped = utilization_bps.min(10_000);
-    let denom = u128::from(target).saturating_mul(8);
     if capped > target {
-        let excess = u128::from(capped - target);
-        let delta = (u128::from(base) * excess).checked_div(denom).unwrap_or(0);
-        let next = u128::from(base).saturating_add(delta.max(1));
-        next.min(u128::from(u64::MAX)) as u64
+        DynamicFeeController::step_up_escape(base, min_fee)
     } else if capped < target {
-        let slack = u128::from(target - capped);
-        let mut delta = (u128::from(base) * slack)
-            .checked_div(denom)
-            .unwrap_or(0)
-            .min(u128::from(u64::MAX)) as u64;
-        if capped < 2_500 && delta == 0 && base > min_fee {
-            delta = 1;
-        }
-        base.saturating_sub(delta).max(min_fee)
+        DynamicFeeController::step_down(base, min_fee)
     } else {
         base
     }

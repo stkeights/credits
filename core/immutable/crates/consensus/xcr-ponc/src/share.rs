@@ -481,6 +481,7 @@ pub enum ShareError {
     /// An `EdgeRelay` share named a reward address, which its work can't bind.
     UnboundReward,
     /// Unauthenticated `EdgeRelay` shares cannot claim consensus PoNC weight without verifiable receipts.
+    /// Also returned while [`crate::edge_relay_accepted`] is false (sims-green gate + activation latch).
     EdgeRelayDisabled,
     /// Earn-only work (`WorkProof::EarnOnlyCpu`) is retired: no network accepts it.
     EarnOnlyRefused,

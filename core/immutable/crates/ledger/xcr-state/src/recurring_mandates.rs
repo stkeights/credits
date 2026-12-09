@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! **Recurring mandates** (`IFR-18`) held by the ledger (`WalRecord::UpsertRecurringMandate`,
-//! tag 63).
+//! tag 64).
 //!
 //! While a mandate is open (`!closed`), its refundable `deposit_bond` plus any escrowed pull
 //! waiting out `undo_window_secs` is counted in `locked_contracts_total_bits` and committed as a

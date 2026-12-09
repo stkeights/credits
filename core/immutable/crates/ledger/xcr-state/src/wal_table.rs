@@ -94,6 +94,10 @@ payload_table! {
         last_epoch: Opt(Epoch),
         rows: Counted32(MAX_SIGNAL_TALLY_ROWS, (U16, U128, U128, Opt(U64), Opt(U64))),
     },
+    TAG_SET_HOLDER_TALLY => SetHolderTally {
+        rows: Counted32(MAX_HOLDER_TALLY_ROWS, (U16, U128, U128, U128)),
+        nullifiers: Counted32(MAX_HOLDER_TALLY_NULLIFIERS, (U16, Hash)),
+    },
     TAG_SET_TRAILING_FEE_EMS => SetTrailingFeeEms {
         trailing_fee_ems_bits: U128,
         unreplenished_archived_bits: U64,

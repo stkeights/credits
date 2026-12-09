@@ -248,7 +248,9 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
 #[test]
 fn the_seal_burns_fees_above_the_supply_floor_and_pools_the_burn_below_it() {
     let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
-    assert_eq!(mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps, 5_000);
+    // Floor-path test uses an explicit local activation; Mainnet genesis is supply-line-only.
+    assert_eq!(mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps, 0);
+    assert!(mainnet.rules_at(EpochId(0)).supply_line);
 
     // 300 of 400 XCR issued still circulates: above the floor, the burn is taken.
     let above = charge_and_seal("above", 100);
@@ -502,5 +504,39 @@ fn no_handler_splits_a_fee_outside_charge_split() {
             .unwrap()
             .contains("FeeSplit::compute(fee)"),
         "the one rule is still in xcr-request-handlers"
+    );
+}
+
+/// Freeze pin: Mainnet supply-line seal math keeps both archival-relief branches bit-exact
+/// (`relief = 0` spam vs `relief > 0` key-loss), matching `xcr-primitives` freeze vectors.
+#[test]
+fn mainnet_supply_line_relief_branches_match_freeze_pins() {
+    let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    let mainnet = schedule.rules_at(EpochId(0));
+    assert!(mainnet.supply_line);
+    assert_eq!(mainnet.legacy_supply_floor_bps, 0);
+
+    let emission = Amount::from_credits(5).unwrap();
+    let fee = Amount::from_credits(100).unwrap();
+    let line = 52_560_000u128 * 1_000_000;
+
+    let (spam, relief0) =
+        FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
+    assert_eq!(relief0, 0);
+    assert_eq!(spam.burned.bits(), 5_000_000);
+    assert_eq!(spam.endurance_deposit.bits(), 25_000_000);
+    assert_eq!(spam.worker_reward.bits(), 70_000_000);
+
+    let (key_loss, relief) =
+        FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 10_000_000);
+    assert_eq!(relief, 2_500_000);
+    assert_eq!(key_loss.burned.bits(), 2_500_000);
+    assert_eq!(key_loss.endurance_deposit.bits(), 27_500_000);
+    assert_eq!(key_loss.worker_reward.bits(), 70_000_000);
+    assert_eq!(
+        key_loss.worker_reward.bits()
+            + key_loss.endurance_deposit.bits()
+            + key_loss.burned.bits(),
+        fee.bits()
     );
 }

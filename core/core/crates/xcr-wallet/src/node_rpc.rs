@@ -648,6 +648,7 @@ fn verify_light_account_proof_response(
         daily_limit,
         daily_spent,
         current_day,
+        key_record_commitment,
         inclusion_proof_bytes,
     } = resp
     else {
@@ -687,6 +688,7 @@ fn verify_light_account_proof_response(
         daily_limit,
         daily_spent,
         current_day,
+        key_record_commitment,
     };
     if !branch.verify(&leaf, &authenticated_root) {
         return Err(io::Error::new(
@@ -751,6 +753,7 @@ fn inspect_response_merkle_verified(resp: &NodeRpcResponse) -> bool {
             daily_limit,
             daily_spent,
             current_day,
+            key_record_commitment,
             authenticated_root,
             inclusion_proof_bytes,
             ..
@@ -765,6 +768,7 @@ fn inspect_response_merkle_verified(resp: &NodeRpcResponse) -> bool {
                             daily_limit: *daily_limit,
                             daily_spent: *daily_spent,
                             current_day: *current_day,
+                            key_record_commitment: *key_record_commitment,
                         },
                         authenticated_root,
                     )
@@ -830,6 +834,7 @@ mod tests {
             daily_limit: Amount::ZERO,
             daily_spent: Amount::ZERO,
             current_day: 0,
+            key_record_commitment: Hash32::ZERO,
             epoch: EpochId(1),
             authenticated_root: Hash32::from_bytes([0x11; 32]),
             inclusion_proof_bytes: Vec::new(),
@@ -844,6 +849,7 @@ mod tests {
             daily_limit: Amount::from_credits(250).unwrap(),
             daily_spent: Amount::ZERO,
             current_day: 0,
+            key_record_commitment: Hash32::ZERO,
         };
         let tree = AuthenticatedStateTree::build(vec![leaf]);
         let (_, branch) = tree.prove(&addr).unwrap();
@@ -855,6 +861,7 @@ mod tests {
             daily_limit: leaf.daily_limit,
             daily_spent: leaf.daily_spent,
             current_day: leaf.current_day,
+            key_record_commitment: leaf.key_record_commitment,
             inclusion_proof_bytes: branch.to_bytes(),
         };
 
@@ -881,6 +888,7 @@ mod tests {
             daily_limit: leaf.daily_limit,
             daily_spent: leaf.daily_spent,
             current_day: leaf.current_day,
+            key_record_commitment: leaf.key_record_commitment,
             inclusion_proof_bytes: branch.to_bytes(),
         };
         assert!(verify_light_account_proof_response(addr, zero_root_resp, None).is_err());
@@ -1029,6 +1037,7 @@ mod tests {
             daily_limit: Amount::from_credits(250).unwrap(),
             daily_spent: Amount::ZERO,
             current_day: 0,
+            key_record_commitment: Hash32::ZERO,
         };
         let honest_tree = AuthenticatedStateTree::build(vec![honest_leaf]);
         let (_, honest_branch) = honest_tree.prove(&addr).unwrap();
@@ -1076,6 +1085,7 @@ mod tests {
                             daily_limit: rogue_leaf.daily_limit,
                             daily_spent: rogue_leaf.daily_spent,
                             current_day: rogue_leaf.current_day,
+                            key_record_commitment: Hash32::ZERO,
                             inclusion_proof_bytes: rogue_proof_bytes.clone(),
                         }
                     }
@@ -1128,6 +1138,7 @@ mod tests {
                             daily_limit: honest_leaf.daily_limit,
                             daily_spent: honest_leaf.daily_spent,
                             current_day: honest_leaf.current_day,
+                            key_record_commitment: Hash32::ZERO,
                             inclusion_proof_bytes: honest_proof_bytes.clone(),
                         }
                     }

@@ -61,7 +61,7 @@ use crate::p2p::BtcHeaders;
 use crate::rpc_family::LimitedKeyAdjust;
 use crate::rpc_guardian::GuardianRegistration;
 use crate::rpc_inheritance::{CancelClaim, Heartbeat, SetPolicy, StatusQuery};
-use crate::rpc_key_rotation::{EscapeRegistration, KeyRotation};
+use crate::rpc_key_rotation::{EscapeRegistration, EscapeReplacement, KeyRotation};
 use crate::rpc_node_update::SeedChunk;
 use crate::rpc_vault::{Deposit, EmergencyCancel, QueueWithdrawal};
 
@@ -354,6 +354,7 @@ wire_table! {
     213 => RotateAccountKey(rotation: KeyRotation),
     214 => RegisterEscapeKey(registration: EscapeRegistration),
     215 => GetKeyRecord { account: Addr },
+    216 => ReplaceEscapeKey(replacement: EscapeReplacement),
     // Private payments (`docs/CONSENSUS_PONC.md` §4.3.1): where a pool spend stands.
     230 => GetPoolSpendStatus { tx_id: Hash },
     // Bounded on-chain pull subscriptions (`IFR-18`).

@@ -917,6 +917,9 @@ pub enum NodeRpcRequest {
     GetKeyRecord {
         account: Address,
     },
+    /// Replaces an account's escape root, signed by the current escape key (tag 216). Refused
+    /// until a signalled upgrade switches key rotation on.
+    ReplaceEscapeKey(crate::rpc_key_rotation::EscapeKeyReplacementWire),
     /// Opens a bounded recurring pull subscription mandate (`IFR-18`, `tag 231`).
     CreateRecurringMandate {
         mandate_id: Hash32,
@@ -1083,6 +1086,8 @@ pub enum NodeRpcResponse {
         daily_limit: Amount,
         daily_spent: Amount,
         current_day: u64,
+        /// Account `aux_commitment` / key-record commitment (`Hash32::ZERO` if none).
+        key_record_commitment: Hash32,
         inclusion_proof_bytes: Vec<u8>,
     },
     AckShutdown,
@@ -1162,6 +1167,7 @@ pub enum NodeRpcResponse {
         daily_limit: Amount,
         daily_spent: Amount,
         current_day: u64,
+        key_record_commitment: Hash32,
         epoch: EpochId,
         authenticated_root: Hash32,
         inclusion_proof_bytes: Vec<u8>,

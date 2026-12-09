@@ -505,6 +505,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
             daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             daily_spent: Amount::ZERO,
             current_day: 0,
+            key_record_commitment: Hash32::ZERO,
         });
     }
     let wave = sharded_cluster.execute_parallel_wave(&wave_txs, &mut shard_signers, 1);

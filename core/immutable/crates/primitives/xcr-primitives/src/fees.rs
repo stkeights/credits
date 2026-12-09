@@ -302,33 +302,49 @@ impl DynamicFeeController {
         Amount::from_bits(self.base_fee_bits)
     }
 
-    /// Smoothly dampens or raises `base_fee_bits` by at most +/-12.5% per settlement window.
+    /// Steps `base_fee_bits` by ±1/8 per settlement window when utilization is off-target.
+    ///
+    /// Locked freeze formula (escapes the 1-bit quiet floor under congestion):
+    /// - up: `next = max(min_fee + 1, ⌈fee·9/8⌉)` (so fee=1 becomes 2, never sticks at 1);
+    /// - down: `next = max(min_fee, ⌊fee·7/8⌋)`.
     pub fn on_window_utilization(&mut self, utilization_bps: u32) {
         let capped = utilization_bps.min(10_000);
-        let denom = (self.target_utilization_bps as u128).saturating_mul(8);
         if capped > self.target_utilization_bps {
-            let excess = (capped - self.target_utilization_bps) as u128;
-            let delta = (self.base_fee_bits as u128 * excess)
-                .checked_div(denom)
-                .unwrap_or(0);
-            let next = (self.base_fee_bits as u128).saturating_add(delta.max(1));
-            self.base_fee_bits = next.min(u64::MAX as u128) as u64;
+            self.base_fee_bits = Self::step_up_escape(self.base_fee_bits, self.min_fee_bits);
         } else if capped < self.target_utilization_bps {
-            let slack = (self.target_utilization_bps - capped) as u128;
-            let mut delta = (self.base_fee_bits as u128 * slack)
-                .checked_div(denom)
-                .unwrap_or(0)
-                .min(u64::MAX as u128) as u64;
-            // Century fee elasticity (`docs/LONG_TERM_SUSTAINABILITY.md` #5): when utilization is
-            // under 25% (`< 2_500 bps`) and integer truncation stalls small `base_fee_bits` above
-            // `min_fee_bits`, step down by 1 bit per window so quiet eras reach the `1-bit` floor.
-            if capped < 2_500 && delta == 0 && self.base_fee_bits > self.min_fee_bits {
-                delta = 1;
-            }
-            self.base_fee_bits = self
-                .base_fee_bits
-                .saturating_sub(delta)
-                .max(self.min_fee_bits);
+            self.base_fee_bits = Self::step_down(self.base_fee_bits, self.min_fee_bits);
+        }
+    }
+
+    /// Congestion up-step that cannot stick at the quiet floor: `max(min_fee + 1, ⌈fee·9/8⌉)`.
+    #[inline]
+    pub const fn step_up_escape(fee_bits: u64, min_fee_bits: u64) -> u64 {
+        let floor_escape = min_fee_bits.saturating_add(1);
+        // ⌈fee·9/8⌉ = (fee·9 + 7) / 8 in integers; u128 avoids overflow near u64::MAX.
+        let ceil_nine_eighths = (fee_bits as u128)
+            .saturating_mul(9)
+            .saturating_add(7)
+            / 8;
+        let next = if ceil_nine_eighths > floor_escape as u128 {
+            ceil_nine_eighths
+        } else {
+            floor_escape as u128
+        };
+        if next > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            next as u64
+        }
+    }
+
+    /// Quiet down-step: `max(min_fee, ⌊fee·7/8⌋)`.
+    #[inline]
+    pub const fn step_down(fee_bits: u64, min_fee_bits: u64) -> u64 {
+        let floor_seven_eighths = ((fee_bits as u128) * 7 / 8) as u64;
+        if floor_seven_eighths > min_fee_bits {
+            floor_seven_eighths
+        } else {
+            min_fee_bits
         }
     }
 }
@@ -345,14 +361,40 @@ pub struct LaneFeeMarket {
     pub fast_pay: DynamicFeeController,
     pub contract_seal: DynamicFeeController,
     pub shielded_pool: DynamicFeeController,
+    /// Per-epoch fast-path capacity used for utilization (from `ProtocolRules` at construction).
+    pub fast_path_lane_capacity: usize,
+    /// Per-seal contract-op capacity used for utilization.
+    pub seal_lane_capacity: usize,
+    /// Per-seal shielded-spend capacity used for utilization.
+    pub shielded_lane_capacity: usize,
 }
 
 impl LaneFeeMarket {
+    /// Genesis / library default fast-path capacity (matches `ProtocolRules` genesis).
     pub const FAST_PATH_LANE_CAPACITY: usize = 8_672;
+    /// Genesis / library default seal-lane capacity (matches `ProtocolRules` genesis).
     pub const SEAL_LANE_CAPACITY: usize = 256;
+    /// Genesis / library default shielded-lane capacity (matches `ProtocolRules` genesis).
     pub const SHIELDED_LANE_CAPACITY: usize = 3_072;
 
     pub const fn new_for_rules(min_base_fee_bits: u64, elastic_1bit_floor: bool) -> Self {
+        Self::new_with_capacities(
+            min_base_fee_bits,
+            elastic_1bit_floor,
+            Self::FAST_PATH_LANE_CAPACITY,
+            Self::SEAL_LANE_CAPACITY,
+            Self::SHIELDED_LANE_CAPACITY,
+        )
+    }
+
+    /// Builds the three-room market from `ProtocolRules` capacities (signalable after freeze).
+    pub const fn new_with_capacities(
+        min_base_fee_bits: u64,
+        elastic_1bit_floor: bool,
+        fast_path_lane_capacity: usize,
+        seal_lane_capacity: usize,
+        shielded_lane_capacity: usize,
+    ) -> Self {
         let floor = if elastic_1bit_floor {
             1
         } else {
@@ -369,6 +411,9 @@ impl LaneFeeMarket {
                 ctrl.base_fee_bits,
                 ctrl.min_fee_bits,
             ),
+            fast_path_lane_capacity,
+            seal_lane_capacity,
+            shielded_lane_capacity,
         }
     }
 
@@ -387,11 +432,11 @@ impl LaneFeeMarket {
             }
         };
         self.fast_pay
-            .on_window_utilization(bps(fast_pay_count, Self::FAST_PATH_LANE_CAPACITY));
+            .on_window_utilization(bps(fast_pay_count, self.fast_path_lane_capacity));
         self.contract_seal
-            .on_window_utilization(bps(contract_op_count, Self::SEAL_LANE_CAPACITY));
+            .on_window_utilization(bps(contract_op_count, self.seal_lane_capacity));
         self.shielded_pool
-            .on_window_utilization(bps(pool_spend_count, Self::SHIELDED_LANE_CAPACITY));
+            .on_window_utilization(bps(pool_spend_count, self.shielded_lane_capacity));
     }
 }
 
@@ -519,6 +564,52 @@ mod tests {
         }
     }
 
+    /// Freeze pin: `A′ = A − ⌊A/Y⌋ + U` across year-0→1→2 and a quiet (drought) step.
+    /// There is no scheduled cliff at epoch `Y`; the sliding line approaches `U·Y` smoothly.
+    #[test]
+    fn trailing_fee_ems_a_prime_boundaries_are_pinned() {
+        let y = FEE_EMS_TIME_CONSTANT_EPOCHS;
+        assert_eq!(y, 525_600);
+
+        // Year 0 start: A=0, U=0 → A′=0.
+        assert_eq!(next_trailing_fee_ems_bits(0, Amount::ZERO), 0);
+
+        let u = Amount::from_bits(1_000);
+        let mut a = 0u128;
+        let mut at_year1 = 0u128;
+        for step in 0..(2 * y) {
+            let prev = a;
+            a = next_trailing_fee_ems_bits(a, u);
+            assert_eq!(a, prev - prev / y + u.bits() as u128);
+            // Early life (A < Y): grows by exactly U each epoch — no floor path.
+            if prev < y {
+                assert_eq!(a, prev + u.bits() as u128);
+            }
+            if step + 1 == y {
+                at_year1 = a;
+            }
+        }
+        // After one fee year from zero, A′ is the exact integer EMS mass (≈ (1−1/e)·U·Y),
+        // not a cliff to U·Y or to a legacy floor.
+        assert_eq!(at_year1, 332_408_748);
+        // After two fee years, still no cliff: one more step follows the same recurrence.
+        let into_year3 = next_trailing_fee_ems_bits(a, u);
+        assert_eq!(into_year3, a - a / y + u.bits() as u128);
+
+        // Steady state under constant U is exactly U·Y (fixed point of the recurrence).
+        let steady = u.bits() as u128 * y;
+        assert_eq!(next_trailing_fee_ems_bits(steady, u), steady);
+
+        // Drought: U→0 while A is large — A′ decays by ⌊A/Y⌋ per epoch, never jumps to a floor.
+        let mut drought = steady;
+        for _ in 0..3 {
+            let prev = drought;
+            drought = next_trailing_fee_ems_bits(drought, Amount::ZERO);
+            assert_eq!(drought, prev - prev / y);
+            assert!(drought < prev);
+        }
+    }
+
     #[test]
     fn supply_line_conserves_bits_repels_spam_and_replenishes_archived_losses() {
         let emission = Amount::from_credits(5).unwrap();
@@ -552,6 +643,81 @@ mod tests {
         );
     }
 
+    /// Freeze pin: `relief = 0` branch (spam / no unreplenished archive) — bit-exact vectors.
+    #[test]
+    fn supply_line_relief_zero_branch_is_pinned() {
+        let emission = Amount::from_credits(5).unwrap(); // 5_000_000 bits
+        let fee = Amount::from_credits(100).unwrap();
+        let line = 52_560_000u128 * 1_000_000;
+        let base = FeeSplit::compute(fee);
+        assert_eq!(base.worker_reward.bits(), 70_000_000);
+        assert_eq!(base.endurance_deposit.bits(), 15_000_000);
+        assert_eq!(base.burned.bits(), 15_000_000);
+
+        // Below the line with unreplenished=0: O burns in full (spam cannot fake archival relief).
+        let (below, r0) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
+        assert_eq!(r0, 0);
+        assert_eq!(below.worker_reward.bits(), 70_000_000);
+        assert_eq!(below.burned.bits(), 5_000_000); // O = min(B, M) = emission
+        assert_eq!(below.endurance_deposit.bits(), 25_000_000); // 15M + (15M−5M) pooled
+        assert_eq!(
+            below.worker_reward.bits() + below.endurance_deposit.bits() + below.burned.bits(),
+            fee.bits()
+        );
+
+        // On the line, unreplenished ignored when 0: same O burn.
+        let (on_line, r1) =
+            FeeSplit::compute_with_supply_line(fee, emission, line, line, 0);
+        assert_eq!(r1, 0);
+        assert_eq!(on_line.burned.bits(), 5_000_000);
+        assert_eq!(on_line.endurance_deposit.bits(), 25_000_000);
+
+        // Above the line: O + proportional extra of (B−O).
+        let (above, r2) =
+            FeeSplit::compute_with_supply_line(fee, emission, line * 2, line, 0);
+        assert_eq!(r2, 0);
+        // extra = (15M−5M) * (2L−L) / 2L = 10M * 1/2 = 5M; burned = 5M+5M = 10M
+        assert_eq!(above.burned.bits(), 10_000_000);
+        assert_eq!(above.endurance_deposit.bits(), 20_000_000);
+        assert_eq!(above.worker_reward.bits(), 70_000_000);
+    }
+
+    /// Freeze pin: `relief > 0` branch (key-loss / archival) — bit-exact vectors.
+    #[test]
+    fn supply_line_relief_positive_branch_is_pinned() {
+        let emission = Amount::from_credits(5).unwrap();
+        let fee = Amount::from_credits(100).unwrap();
+        let line = 52_560_000u128 * 1_000_000;
+
+        // S_live = L/2, archived = 10 XCR: max_relief = O*(L−S)/L = 5M*1/2 = 2.5M;
+        // relief = min(2.5M, 10M, O=5M) = 2.5M; burned = O − relief = 2.5M.
+        let (rep, used) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 10_000_000);
+        assert_eq!(used, 2_500_000);
+        assert_eq!(rep.burned.bits(), 2_500_000);
+        assert_eq!(rep.worker_reward.bits(), 70_000_000);
+        // endurance = 15M + (nominal_burn 15M − burned 2.5M) = 15M + 12.5M = 27.5M
+        assert_eq!(rep.endurance_deposit.bits(), 27_500_000);
+        assert_eq!(
+            rep.worker_reward.bits() + rep.endurance_deposit.bits() + rep.burned.bits(),
+            fee.bits()
+        );
+
+        // Archived smaller than max_relief: relief capped by archived bits.
+        let (capped, used_cap) =
+            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 1_000_000);
+        assert_eq!(used_cap, 1_000_000);
+        assert_eq!(capped.burned.bits(), 4_000_000);
+        assert_eq!(capped.endurance_deposit.bits(), 26_000_000);
+
+        // S_live >= L: no relief even with archived > 0 (branch requires S_live < L).
+        let (no_relief, z) =
+            FeeSplit::compute_with_supply_line(fee, emission, line, line, 10_000_000);
+        assert_eq!(z, 0);
+        assert_eq!(no_relief.burned.bits(), 5_000_000);
+    }
+
     #[test]
     fn drought_rationed_drip_stretches_outflow_only_during_droughts() {
         let mut normal = SecurityEndurancePool {
@@ -580,5 +746,200 @@ mod tests {
         assert!(rooms.contract_seal.base_fee().bits() > 10);
         assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
         assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
+    }
+
+    /// Freeze pin: ±1/8 up-step escapes the 1-bit quiet floor (naïve ⌊fee·9/8⌋ sticks forever).
+    #[test]
+    fn room_fee_plus_minus_one_eighth_escapes_one_bit_floor() {
+        assert_eq!(DynamicFeeController::step_up_escape(1, 1), 2);
+        assert_eq!(DynamicFeeController::step_up_escape(7, 1), 8);
+        assert_eq!(DynamicFeeController::step_up_escape(8, 1), 9);
+        assert_eq!(DynamicFeeController::step_down(1, 1), 1);
+        assert_eq!(DynamicFeeController::step_down(2, 1), 1);
+        assert_eq!(DynamicFeeController::step_down(8, 1), 7);
+        assert_eq!(DynamicFeeController::step_down(9, 1), 7);
+
+        let mut ctrl = DynamicFeeController::new_elastic_1bit_floor();
+        ctrl.base_fee_bits = 1;
+        // Full window must leave 1: naïve floor(1·9/8)=1 would stick; escape yields 2.
+        ctrl.on_window_utilization(10_000);
+        assert_eq!(ctrl.base_fee().bits(), 2);
+        ctrl.on_window_utilization(10_000);
+        assert_eq!(ctrl.base_fee().bits(), 3);
+        // Down path returns to the quiet floor and stays there.
+        for _ in 0..8 {
+            ctrl.on_window_utilization(0);
+        }
+        assert_eq!(ctrl.base_fee().bits(), 1);
+        ctrl.on_window_utilization(0);
+        assert_eq!(ctrl.base_fee().bits(), 1);
+    }
+
+    /// Freeze pin: dual-axis sequences — seal ops vs shielded spends step independently over
+    /// empty→full→empty cycles (≥400 seals).
+    #[test]
+    fn room_fee_dual_axis_empty_full_empty_sequences_are_pinned() {
+        let mut rooms = LaneFeeMarket::new_for_rules(10, true);
+        // Drive both rooms to the 1-bit floor first.
+        for _ in 0..40 {
+            rooms.on_epoch_sealed(0, 0, 0);
+        }
+        assert_eq!(rooms.contract_seal.base_fee().bits(), 1);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+
+        let mut seal_seq = Vec::with_capacity(420);
+        let mut pool_seq = Vec::with_capacity(420);
+        // 200 seals: contract full, pool empty — only seal fee rises.
+        for _ in 0..200 {
+            rooms.on_epoch_sealed(0, rooms.seal_lane_capacity, 0);
+            seal_seq.push(rooms.contract_seal.base_fee().bits());
+            pool_seq.push(rooms.shielded_pool.base_fee().bits());
+        }
+        assert!(seal_seq.last().copied().unwrap_or(0) > 1);
+        assert!(seal_seq.windows(2).all(|w| w[1] >= w[0]));
+        assert!(pool_seq.iter().all(|&b| b == 1));
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        // Escape from 1 on the first full seal:
+        assert_eq!(seal_seq[0], 2);
+
+        // 200 seals: contract empty, pool full — seal falls, pool rises independently.
+        for _ in 0..200 {
+            rooms.on_epoch_sealed(0, 0, rooms.shielded_lane_capacity);
+            seal_seq.push(rooms.contract_seal.base_fee().bits());
+            pool_seq.push(rooms.shielded_pool.base_fee().bits());
+        }
+        assert_eq!(seal_seq.len(), 400);
+        assert_eq!(rooms.contract_seal.base_fee().bits(), 1);
+        assert!(rooms.shielded_pool.base_fee().bits() > 1);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        // Pool escape from 1 on first full sealed spend window:
+        let pool_rise_start = &pool_seq[200..];
+        assert_eq!(pool_rise_start[0], 2);
+
+        // Pin a short prefix of the dual-axis fee path (bit-exact freeze vector).
+        assert_eq!(&seal_seq[..8], &[2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(&pool_seq[200..208], &[2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// Freeze pin: genesis lane capacities match the library defaults used by `new_for_rules`.
+    #[test]
+    fn lane_capacity_genesis_defaults_are_pinned() {
+        let rooms = LaneFeeMarket::new_for_rules(10, true);
+        assert_eq!(rooms.seal_lane_capacity, 256);
+        assert_eq!(rooms.shielded_lane_capacity, 3_072);
+        assert_eq!(rooms.fast_path_lane_capacity, 8_672);
+        assert_eq!(LaneFeeMarket::SEAL_LANE_CAPACITY, 256);
+        assert_eq!(LaneFeeMarket::SHIELDED_LANE_CAPACITY, 3_072);
+        assert_eq!(LaneFeeMarket::FAST_PATH_LANE_CAPACITY, 8_672);
+    }
+
+    /// Freeze pin: `FeeSplit::compute` dust vectors for fees 1..=20 (remainder → burn).
+    /// At fee=1, workers=0 / endurance=0 / burn=1 — quiet-era security is tail + endurance only.
+    #[test]
+    fn fee_split_dust_vectors_one_through_twenty_are_pinned() {
+        // (fee, worker, endurance, burn) — residue after ⌊70%⌋/⌊15%⌋ goes to burn.
+        const VECTORS: [(u64, u64, u64, u64); 20] = [
+            (1, 0, 0, 1),
+            (2, 1, 0, 1),
+            (3, 2, 0, 1),
+            (4, 2, 0, 2),
+            (5, 3, 0, 2),
+            (6, 4, 0, 2),
+            (7, 4, 1, 2),
+            (8, 5, 1, 2),
+            (9, 6, 1, 2),
+            (10, 7, 1, 2),
+            (11, 7, 1, 3),
+            (12, 8, 1, 3),
+            (13, 9, 1, 3),
+            (14, 9, 2, 3),
+            (15, 10, 2, 3),
+            (16, 11, 2, 3),
+            (17, 11, 2, 4),
+            (18, 12, 2, 4),
+            (19, 13, 2, 4),
+            (20, 14, 3, 3),
+        ];
+        for &(fee, worker, endurance, burned) in &VECTORS {
+            let s = FeeSplit::compute(Amount::from_bits(fee));
+            assert_eq!(s.worker_reward.bits(), worker, "fee={fee} worker");
+            assert_eq!(s.endurance_deposit.bits(), endurance, "fee={fee} endurance");
+            assert_eq!(s.burned.bits(), burned, "fee={fee} burn");
+            assert_eq!(
+                s.worker_reward.bits() + s.endurance_deposit.bits() + s.burned.bits(),
+                fee,
+                "fee={fee} conservation"
+            );
+            // Charged-for-seal defers burn: whole fee waits; worker preview matches compute.
+            let charged = FeeSplit::charged_for_seal(Amount::from_bits(fee));
+            assert!(charged.burned.is_zero(), "fee={fee} charged burn");
+            assert_eq!(charged.unburned().bits(), fee, "fee={fee} charged unburned");
+            assert_eq!(charged.worker_reward.bits(), worker, "fee={fee} charged worker");
+        }
+    }
+
+    /// Freeze pin: many 1-bit fees settled under the supply line conserve to the bit
+    /// (rounding × N must not mint or lose bits).
+    #[test]
+    fn multi_fee_seal_sums_conserve_under_supply_line() {
+        let emission = Amount::from_credits(5).unwrap();
+        let line = 52_560_000u128 * 1_000_000; // one fee-year of 1 XCR/epoch
+        // N one-bit fees charged for the seal (burn deferred).
+        for n in [1usize, 7, 16, 64, 256, 1_024] {
+            let mut worker = 0u64;
+            let mut endurance = 0u64;
+            let mut burned = 0u64;
+            let mut relief_total = 0u64;
+            let fee_sum = Amount::from_bits(n as u64); // n × 1-bit fees
+            // Seal settles the sum once (as `settle_epoch` does with the unsettled fee total).
+            let (split, relief) = FeeSplit::compute_with_supply_line(
+                fee_sum,
+                emission,
+                line, // S_live == L: on the line, burn O = min(B, M) only
+                line,
+                0,
+            );
+            worker = worker.saturating_add(split.worker_reward.bits());
+            endurance = endurance.saturating_add(split.endurance_deposit.bits());
+            burned = burned.saturating_add(split.burned.bits());
+            relief_total = relief_total.saturating_add(relief);
+            assert_eq!(relief_total, 0, "n={n}: spam/on-line has no archival relief");
+            assert_eq!(
+                worker + endurance + burned,
+                n as u64,
+                "n={n}: seal sum must conserve every bit of the fee total"
+            );
+            // Per-fee charged path: N × charged_for_seal(1) leaves N bits for the seal.
+            let mut left = 0u64;
+            for _ in 0..n {
+                let c = FeeSplit::charged_for_seal(Amount::from_bits(1));
+                assert!(c.burned.is_zero());
+                left += c.unburned().bits();
+            }
+            assert_eq!(left, n as u64, "n={n}: charged path leaves every bit");
+            // Settling the unburned aggregate (legacy non-line path) also conserves.
+            let settled = FeeSplit::settle_unburned(Amount::from_bits(left));
+            assert!(settled.burned.is_zero());
+            assert_eq!(
+                settled.worker_reward.bits() + settled.endurance_deposit.bits(),
+                left
+            );
+        }
+
+        // Above the line with a pile of dust fees: proportional burn of B−O still conserves.
+        let dust_pile = Amount::from_bits(20); // fees 1..=20 summed once each would be 210; use 20 ones
+        let (above, relief) = FeeSplit::compute_with_supply_line(
+            dust_pile,
+            emission,
+            line + line / 2,
+            line,
+            0,
+        );
+        assert_eq!(relief, 0);
+        assert_eq!(
+            above.worker_reward.bits() + above.endurance_deposit.bits() + above.burned.bits(),
+            dust_pile.bits()
+        );
     }
 }

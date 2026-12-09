@@ -29,13 +29,13 @@
 
 ### Questions to settle before activation
 
-1. **Replacing the escape root** (problem 8). It is set once. Replacement signed by the current escape key, with a count of escape signatures, is the candidate; it changes the record and its commitment.
+1. **Replacing the escape root** (problem 8). **Settled for freeze:** formats are complete while flags stay `OFF`. `ReplaceEscapeKey` (RPC 216) is escape-signed only (`check_escape_root_replacement`); it consumes one FORS budget slot under the old root and updates the record commitment. Ordinary spend keys cannot replace the hatch.
 2. **The deployment's bit, start epoch, window and grace**, per network, and whether `DEPLOYMENT`'s limits (60 epochs ahead, 1,440 behind) are right for each network.
 3. **The fee for a key change.** It charges the network's base fee today, like most contract operations.
 4. **Wallets after a change.** The signing helpers in `xcr-sdk` name the actor as the hash of the wallet's key. A wallet whose account has changed key must name its account instead; `key-change` does, the other commands do not yet. That has to be done before activation, or a changed account can only use `key-change` and `key-record` from the command line.
 5. **The stealth meta-address** (§3). A key change does not touch it. After a seed theft the wallet must also publish a new one and point its handle at it; no command does that in one step yet.
 6. **Multisig accounts** (problem 12) are refused. Changing a multisig policy in place needs its own design.
-7. **Light clients** (problem 1). `MobileLightClient::verify_my_account` proves a balance and nonce against an `xcr_state::StateLeaf`, which has no field for the key record's commitment. Carrying the record needs that leaf to change (`xcr-state`), so stateless verifiers still say "valid if the account has not rotated".
+7. **Light clients** (problem 1). **Settled for freeze:** `StateLeaf` (`XCR.LIGHT.ACCOUNT_LEAF.V3`) carries `key_record_commitment` (Account `aux_commitment`), and `LightAccountProof` / `InspectResult` return it so light clients can prove who may spend after rotation.
 
 This document lists every place that decides "may this key act for this address", and the design problems found while listing them, with what was built for each. A missed place would be a back door: after an account rotates away from a stolen key, any handler that still accepted "the key hashes to the address" would still accept the stolen key. A test now keeps the list (§2).
 
@@ -207,9 +207,9 @@ Each problem is followed by what was built for it.
 7. **In the scenario the escape root exists for, the ordinary rotation path is the attack.** If hybrid signatures can be forged, a forger makes a routine certificate (outgoing-key signature and proof of possession both forged) before the owner uses the escape key. The escape root only helps if the network can switch routine rotation off (a rule-table flag that makes `RotationAuth::OutgoingSpendKey` invalid from an epoch on), or if owners can opt into "escape-signed rotations only". Neither exists. The pure rule is ready for it: the handler would refuse the `OutgoingSpendKey` form when the flag is set.
 
     **Built:** both. `KeyRotationRules::escape_signed_only` (off by default, switched on by a later signalled entry, `KeyRotationRules::ESCAPE_SIGNED_ONLY`) and a per-account opt-in, `KeyRecord::escape_signed_only`, set when the escape key is registered with `--escape-only` (signed under its own digest). Either one refuses the `OutgoingSpendKey` form (`OutgoingKeyNotAccepted`).
-8. **The escape root is set once** in the rule as written (`check_escape_root_registration`). The reason is problem 7: if the ordinary key could replace the root, a forger would replace it first. The cost: a lost or leaked escape key can never be replaced, and FORS is a few-time signature (each use reveals 32 of 8,192 secrets; forging stays out of reach for a handful of uses but not for hundreds). If replacement is wanted it must be signed by the *current escape key*, and the record should then count escape signatures. This needs a decision before activation.
+8. **The escape root must not be replaceable by the ordinary key** (`check_escape_root_registration` refuses a second active-key registration). The reason is problem 7: if the ordinary key could replace the root, a forger would replace it first. FORS is a few-time signature (each use reveals 32 of 8,192 secrets). Replacement is escape-signed only (`ReplaceEscapeKey` / `check_escape_root_replacement`), consuming a FORS budget slot under the old root.
 
-    **Kept:** set once. Replacement is question 1 above.
+    **Built (flags OFF):** escape-signed replacement + light-client key-record commitment; activation still waits on a signalled upgrade.
 9. **The escape key comes from the same seed as the account key** (`escape_keypair`). It protects against broken algorithms, not against a stolen seed. For a stolen seed the only protection is rotating first, to a key from a new seed; the thief can do the same, and whoever's certificate reaches a seal first keeps the account. Rotation is not a recovery mechanism against a thief who is watching.
 
     **Unchanged:** a property of the design. The escape key is a defence against a broken algorithm, not against a stolen seed.

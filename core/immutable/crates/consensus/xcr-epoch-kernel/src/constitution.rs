@@ -54,7 +54,9 @@ use xcr_consensus::{
     NetworkProfile, ProtocolRules, RuleEntry, RuleSchedule, StateHygieneRules,
 };
 use xcr_crypto::domain_hash;
-use xcr_primitives::{Amount, EpochId, FeeSplit, Hash32};
+use xcr_primitives::{
+    Amount, EpochId, FEE_EMS_TIME_CONSTANT_EPOCHS, FeeSplit, Hash32, next_trailing_fee_ems_bits,
+};
 
 use crate::money::{
     HALVING_EPOCHS, IssuedBefore, check_restated_issuance, check_settlement_mint, epoch_emission,
@@ -151,6 +153,9 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         fast_pool_spends,
         supply_line,
         elastic_fee_rooms,
+        seal_lane_capacity,
+        shielded_lane_capacity,
+        fast_path_lane_capacity,
         cohort_committee_rotation,
         launch_equal_seat_epochs,
         state_hygiene,
@@ -255,6 +260,15 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         ("fast_pool_spends", fast_pool_spends.to_string()),
         ("supply_line", supply_line.to_string()),
         ("elastic_fee_rooms", elastic_fee_rooms.to_string()),
+        ("seal_lane_capacity", seal_lane_capacity.to_string()),
+        (
+            "shielded_lane_capacity",
+            shielded_lane_capacity.to_string(),
+        ),
+        (
+            "fast_path_lane_capacity",
+            fast_path_lane_capacity.to_string(),
+        ),
         (
             "cohort_committee_rotation",
             cohort_committee_rotation.to_string(),
@@ -360,6 +374,21 @@ fn split_line(kind: &str, input: &str, s: FeeSplit) -> String {
     )
 }
 
+fn supply_line_split_line(
+    input: &str,
+    s: FeeSplit,
+    relief: u64,
+) -> String {
+    format!(
+        "feesplit with_supply_line {input} = {} {} {} {} relief={}",
+        s.total.bits(),
+        s.worker_reward.bits(),
+        s.endurance_deposit.bits(),
+        s.burned.bits(),
+        relief
+    )
+}
+
 /// The settlements the money guard must refuse, and one it must accept: `(case, refused)`.
 fn guard_probes(challenge: &Hash32) -> Vec<(String, bool)> {
     let epoch = EpochId(1 + draw(challenge, "guard.epoch", 0) % (50 * HALVING_EPOCHS));
@@ -457,11 +486,57 @@ pub fn money_report(challenge: &Hash32) -> Vec<String> {
             &fee.bits().to_string(),
             FeeSplit::charged_for_seal(fee),
         ));
+        // Legacy floor path kept for pin coverage of dormant code; Mainnet/practice v2 are
+        // supply-line-only (`legacy_supply_floor_bps = 0`).
         out.push(split_line(
             "with_supply_guard",
             &format!("{}:{}:{}", fee.bits(), circulating.bits(), floor.bits()),
             FeeSplit::compute_with_legacy_supply_floor(fee, circulating, floor),
         ));
+        let emission = Amount::from_bits(draw(challenge, "line.emission", i) >> 20);
+        let live = u128::from(draw(challenge, "line.live", i));
+        let line = u128::from(draw(challenge, "line.ems", i));
+        let archived = (draw(challenge, "line.archived", i) >> 16) as u64;
+        let (line_split, relief) =
+            FeeSplit::compute_with_supply_line(fee, emission, live, line, archived);
+        out.push(supply_line_split_line(
+            &format!(
+                "{}:{}:{}:{}:{}",
+                fee.bits(),
+                emission.bits(),
+                live,
+                line,
+                archived
+            ),
+            line_split,
+            relief,
+        ));
+    }
+    // Pin A′ = A − ⌊A/Y⌋ + U across year-0→1→2 boundaries (freeze hardening I1).
+    let y = FEE_EMS_TIME_CONSTANT_EPOCHS;
+    let mut a_prime = 0u128;
+    for (label, settled) in [
+        ("year0_start", Amount::from_bits(0)),
+        ("year0_u", Amount::from_bits(1_000_000)),
+        ("year1_boundary", Amount::from_bits(5_000_000)),
+        ("year2_boundary", Amount::from_bits(2_500_000)),
+        ("drought_quiet", Amount::from_bits(1)),
+    ] {
+        a_prime = next_trailing_fee_ems_bits(a_prime, settled);
+        out.push(format!(
+            "trailing_fee_ems {label} Y={y} U={} A_prime={a_prime}",
+            settled.bits()
+        ));
+    }
+    // Multi-step walk spanning one full fee year then into year 2.
+    let mut walk = 0u128;
+    for step in 0..(y as u64 + 3) {
+        walk = next_trailing_fee_ems_bits(walk, Amount::from_bits(100));
+        if step == 0 || step + 1 == y as u64 || step == y as u64 || step == y as u64 + 2 {
+            out.push(format!(
+                "trailing_fee_ems walk step={step} A_prime={walk}"
+            ));
+        }
     }
     for (case, refused) in guard_probes(challenge) {
         out.push(format!(
@@ -830,13 +905,22 @@ mod tests {
             format!("{k} = {} {} {} {}", n[0], n[1], n[2], n[3])
         });
         assert!(matches!(refuse(fee), ConstitutionViolation::Differs { .. }));
-        // History rewritten: Mainnet's genesis supply floor changed.
+        // History rewritten: Mainnet's supply-line-only genesis floor changed away from 0.
         let history = edit(
             &|l| l.starts_with("rule mainnet 0 supply_floor_bps="),
-            &|_| "rule mainnet 0 supply_floor_bps=0".to_owned(),
+            &|_| "rule mainnet 0 supply_floor_bps=5000".to_owned(),
         );
         assert!(matches!(
             refuse(history),
+            ConstitutionViolation::Differs { .. }
+        ));
+        // Dual-path regression: supply_line must stay true beside a zero legacy floor.
+        let dual = edit(
+            &|l| l.starts_with("rule mainnet 0 supply_line="),
+            &|_| "rule mainnet 0 supply_line=false".to_owned(),
+        );
+        assert!(matches!(
+            refuse(dual),
             ConstitutionViolation::Differs { .. }
         ));
         // An answer to another challenge.

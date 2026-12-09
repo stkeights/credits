@@ -41,7 +41,7 @@
 
 use xcr_codec::struct_codec;
 use xcr_contracts::key_rotation::KeyRecord;
-use xcr_contracts::wire::{Addr, Amt, Epoch, ExactBytes, Flag, Hash, Opt, Pubkey, Sig, U32};
+use xcr_contracts::wire::{Addr, Amt, Epoch, ExactBytes, Flag, Hash, Opt, Pubkey, Sig, U8, U32};
 use xcr_crypto::{
     FORS_SIGNATURE_BYTES, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, PublicKey,
     RotationAuth, Signature,
@@ -122,6 +122,20 @@ pub struct EscapeKeyRegistrationWire {
     pub sig: Vec<u8>,
 }
 
+/// Replaces the account's escape root, signed by the **current** FORS escape key
+/// (`xcr_contracts::key_rotation::escape_root_replace_digest`). Consumes one FORS budget slot
+/// under the old root. Ordinary account keys cannot authorize this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscapeKeyReplacementWire {
+    pub tx_id: Hash32,
+    pub account: Address,
+    pub old_escape_root: Hash32,
+    pub new_escape_root: Hash32,
+    pub fee: Amount,
+    pub escape_sig_slot: u8,
+    pub escape_sig: Vec<u8>,
+}
+
 struct_codec! {
     /// A key rotation certificate.
     pub(crate) KeyRotation for KeyRotationWire {
@@ -136,6 +150,14 @@ struct_codec! {
     pub(crate) EscapeRegistration for EscapeKeyRegistrationWire {
         tx_id: Hash, account: Addr, pubkey: Pubkey, escape_root: Hash, fee: Amt,
         escape_signed_only: Flag, sig: Sig,
+    }
+}
+
+struct_codec! {
+    /// An escape key replacement (escape-signed).
+    pub(crate) EscapeReplacement for EscapeKeyReplacementWire {
+        tx_id: Hash, account: Addr, old_escape_root: Hash, new_escape_root: Hash, fee: Amt,
+        escape_sig_slot: U8, escape_sig: ExactBytes(FORS_SIGNATURE_BYTES),
     }
 }
 

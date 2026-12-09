@@ -224,6 +224,7 @@ mod tests {
             daily_limit: Amount::from_credits(250).unwrap(),
             daily_spent: Amount::ZERO,
             current_day: 0,
+            key_record_commitment: Hash32::ZERO,
         }]);
 
         let hdr = EpochStateHeader {

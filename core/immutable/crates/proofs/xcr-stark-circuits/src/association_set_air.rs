@@ -449,8 +449,8 @@ fn konst<E: FieldElement>(v: u64) -> E {
 impl Air for CleanOriginAir {
     fn id(&self) -> &'static str {
         match self.variant {
-            Variant::CleanOrigin => "xcr-stark-clean-origin-v3",
-            Variant::HolderSignal { .. } => "xcr-stark-holder-signal-v1",
+            Variant::CleanOrigin => crate::closed_pool_freeze::CLEAN_ORIGIN_AIR_ID,
+            Variant::HolderSignal { .. } => crate::closed_pool_freeze::HOLDER_SIGNAL_AIR_ID,
         }
     }
 

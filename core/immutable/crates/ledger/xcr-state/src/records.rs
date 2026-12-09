@@ -361,6 +361,56 @@ impl SignalTallyState {
     }
 }
 
+/// Holder-consent tallies the ledger keeps (`docs/UPGRADES.md` §12): one row per deployment
+/// whose holders have signalled, plus every signal nullifier counted. Empty until the first
+/// sealed holder signal, so a network with a closed pool keeps its prior state root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HolderTallyState {
+    /// `(version, yes weight, no weight, pool value at snapshot)`.
+    pub rows: Vec<(u16, u128, u128, u128)>,
+    /// `(version, signal nullifier)`.
+    pub nullifiers: Vec<(u16, Hash32)>,
+}
+
+impl HolderTallyState {
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.nullifiers.is_empty()
+    }
+
+    pub fn leaf_hash(&self) -> Hash32 {
+        let mut rows = self.rows.clone();
+        rows.sort_by_key(|row| row.0);
+        let mut nullifiers = self.nullifiers.clone();
+        nullifiers.sort_unstable();
+        let mut body = Vec::with_capacity(rows.len() * 50 + nullifiers.len() * 34);
+        for (version, yes, no, pool) in &rows {
+            body.extend_from_slice(&version.to_le_bytes());
+            body.extend_from_slice(&yes.to_le_bytes());
+            body.extend_from_slice(&no.to_le_bytes());
+            body.extend_from_slice(&pool.to_le_bytes());
+        }
+        for (version, nf) in &nullifiers {
+            body.extend_from_slice(&version.to_le_bytes());
+            body.extend_from_slice(nf.as_bytes());
+        }
+        xcr_crypto::domain_hash(
+            "XCR.STATE.HOLDER_TALLY.V1",
+            &[
+                &(rows.len() as u32).to_le_bytes(),
+                &(nullifiers.len() as u32).to_le_bytes(),
+                &body,
+            ],
+        )
+    }
+
+    pub fn to_record(&self) -> WalRecord {
+        WalRecord::SetHolderTally {
+            rows: self.rows.clone(),
+            nullifiers: self.nullifiers.clone(),
+        }
+    }
+}
+
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(

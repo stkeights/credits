@@ -72,9 +72,9 @@ fn state_empty_hashes() -> &'static [Hash32; MAX_STATE_TREE_DEPTH + 1] {
 }
 
 /// Canonical account state leaf committed inside `AuthenticatedStateTree`: an Account's balance
-/// and nonce, and its daily limit with what it has spent on its current day, so a proof shows
-/// what the Account may still spend today. The Account's key is pinned by its address (the
-/// address is the key's hash) until accounts can rotate keys.
+/// and nonce, its daily limit with what it has spent on its current day, and the key-record
+/// commitment (`AccountState::aux_commitment` / [`xcr_contracts::key_rotation::key_record_commitment`]),
+/// so a light client can prove who may spend after rotation without trusting RPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateLeaf {
     pub address: Address,
@@ -83,6 +83,8 @@ pub struct StateLeaf {
     pub daily_limit: Amount,
     pub daily_spent: Amount,
     pub current_day: u64,
+    /// [`Hash32::ZERO`] when the account has never rotated nor registered an escape root.
+    pub key_record_commitment: Hash32,
 }
 
 impl StateLeaf {
@@ -95,12 +97,13 @@ impl StateLeaf {
             daily_limit: state.daily_limit,
             daily_spent: state.daily_spent,
             current_day: state.current_day,
+            key_record_commitment: state.aux_commitment,
         }
     }
 
     pub fn hash(&self) -> Hash32 {
         domain_hash(
-            "XCR.LIGHT.ACCOUNT_LEAF.V2",
+            "XCR.LIGHT.ACCOUNT_LEAF.V3",
             &[
                 self.address.as_bytes(),
                 &self.balance.bits().to_le_bytes(),
@@ -108,6 +111,7 @@ impl StateLeaf {
                 &self.daily_limit.bits().to_le_bytes(),
                 &self.daily_spent.bits().to_le_bytes(),
                 &self.current_day.to_le_bytes(),
+                self.key_record_commitment.as_bytes(),
             ],
         )
     }
@@ -642,6 +646,7 @@ mod tests {
                 daily_limit: Amount::from_credits(25).unwrap(),
                 daily_spent: Amount::ZERO,
                 current_day: 20_000,
+                key_record_commitment: Hash32::ZERO,
             },
             StateLeaf {
                 address: bob,
@@ -650,6 +655,7 @@ mod tests {
                 daily_limit: Amount::from_credits(25).unwrap(),
                 daily_spent: Amount::ZERO,
                 current_day: 20_000,
+                key_record_commitment: Hash32::ZERO,
             },
             StateLeaf {
                 address: carol,
@@ -658,6 +664,7 @@ mod tests {
                 daily_limit: Amount::from_credits(25).unwrap(),
                 daily_spent: Amount::ZERO,
                 current_day: 20_000,
+                key_record_commitment: Hash32::ZERO,
             },
         ]);
         let state_root = tree.root();
@@ -935,6 +942,7 @@ mod tests {
                 daily_limit: Amount::ZERO,
                 daily_spent: Amount::ZERO,
                 current_day: 0,
+                key_record_commitment: Hash32::ZERO,
             },
             StateLeaf {
                 address: bob,
@@ -943,6 +951,7 @@ mod tests {
                 daily_limit: Amount::ZERO,
                 daily_spent: Amount::ZERO,
                 current_day: 0,
+                key_record_commitment: Hash32::ZERO,
             },
         ]);
         let (leaf, inc) = tree.prove(&alice).unwrap();

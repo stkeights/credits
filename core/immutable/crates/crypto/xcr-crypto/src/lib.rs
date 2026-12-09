@@ -54,6 +54,7 @@ pub mod blake2b;
 pub mod chacha20poly1305;
 pub mod constant_time;
 pub mod domain_hash;
+pub mod domain_inventory;
 pub mod edwards25519;
 pub mod fors;
 pub mod hybrid;
@@ -87,14 +88,16 @@ pub use argon2::{
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use constant_time::ct_eq_slice;
 pub use domain_hash::{chain_domain_hash, domain_hash};
+pub use domain_inventory::{ACTIVE as DOMAIN_INVENTORY_ACTIVE, RESERVED_SUCCESSORS};
 pub use edwards25519::{EdwardsPoint, PrecomputedPointTable, Scalar};
 pub use fors::{
     FORS_SIGNATURE_BYTES, FORS_TREES, ForsFewTimeKeypair, ForsFewTimePublicKey,
     ForsFewTimeSignature, MAX_FORS_ESCAPE_SIGNATURES,
 };
 pub use hybrid::{
-    HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_CONTEXT, HYBRID_SIGNATURE_BYTES,
-    HYBRID_SIGNATURE_WITH_KEY_BYTES, HybridKeyBundle, SpendSignatureError, verify_account_spend,
+    HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_CONTEXT, HYBRID_ML_DSA_SIG_BYTES, HYBRID_SIGNATURE_BYTES,
+    HYBRID_SIGNATURE_WITH_KEY_BYTES, HYBRID_SPEND_AUTH_POLICY, HybridKeyBundle,
+    SpendSignatureError, verify_account_spend,
 };
 pub use hybrid_handshake::{
     AuthenticatedPeer, HANDSHAKE_VERSION, HandshakeAuth, HandshakeAuthError, HandshakeInit,

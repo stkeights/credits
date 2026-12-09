@@ -109,6 +109,7 @@ pub struct LedgerState {
     pub pq_pool_fast: crate::PqPoolFastState,
     /// The upgrade-signalling tally (`docs/UPGRADES.md` §3). Empty until a window begins.
     pub signal_tally: crate::SignalTallyState,
+    pub holder_tally: crate::HolderTallyState,
     /// Exponential moving 1-year sum of settled fees (`docs/SUPPLY_MANAGEMENT.md` §2).
     pub trailing_fee_ems_bits: u128,
     /// Unreplenished balance (in bits) of cold-archived Accounts available to offset `O = min(B, M)`
@@ -205,6 +206,7 @@ impl LedgerState {
             pq_pool_frontier: Vec::new(),
             pq_pool_fast: crate::PqPoolFastState::default(),
             signal_tally: crate::SignalTallyState::default(),
+            holder_tally: crate::HolderTallyState::default(),
             trailing_fee_ems_bits: 0,
             unreplenished_archived_bits: 0,
             liquidity_pools: BTreeMap::new(),

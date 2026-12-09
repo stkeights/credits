@@ -26,7 +26,58 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(vm_line()?);
     lines.push(weight_line()?);
     lines.push(share_line()?);
+    lines.push(forwarding_pay_line()?);
     Ok(lines)
+}
+
+fn forwarding_pay_line() -> Result<String, String> {
+    use crate::forwarding_pay::{
+        EDGE_RELAY_ACTIVATED, FORWARDING_PAY_SIMS_GREEN, ForwardingPhi, PHI_GENESIS_BPS,
+        PHI_HARD_CAP_BPS, edge_relay_accepted, forwarding_weight, pin_state, refuse_edge_relay,
+        split_reward_pools,
+    };
+    if !FORWARDING_PAY_SIMS_GREEN {
+        return Err("ponc.forwarding_pay sims were not marked green".into());
+    }
+    if EDGE_RELAY_ACTIVATED || edge_relay_accepted() {
+        return Err("ponc.forwarding_pay EdgeRelay was accepted before activation".into());
+    }
+    if refuse_edge_relay() != Err(crate::ShareError::EdgeRelayDisabled) {
+        return Err("ponc.forwarding_pay the activation gate did not refuse EdgeRelay".into());
+    }
+    let (fwd, work) = split_reward_pools(10_000, PHI_HARD_CAP_BPS);
+    if fwd != 5_000 || work != 5_000 {
+        return Err("ponc.forwarding_pay the half-cap reward split drifted".into());
+    }
+    let (over_fwd, _) = split_reward_pools(10_000, PHI_HARD_CAP_BPS.saturating_add(1));
+    if over_fwd != 5_000 {
+        return Err("ponc.forwarding_pay φ above half was not clamped".into());
+    }
+    if forwarding_weight(10_000) != 100 || forwarding_weight(100) != 10 {
+        return Err("ponc.forwarding_pay √-credit weights drifted".into());
+    }
+    let g = ForwardingPhi::genesis();
+    if pin_state(&g).0 != PHI_GENESIS_BPS {
+        return Err("ponc.forwarding_pay genesis φ drifted".into());
+    }
+    let mut attack = ForwardingPhi::genesis();
+    for _ in 0..(365 * 30) {
+        let slow = attack
+            .target_ms
+            .saturating_mul(4)
+            .max(attack.target_ms.saturating_add(1));
+        attack.observe_day(slow);
+        if attack.phi_bps > PHI_HARD_CAP_BPS {
+            return Err("ponc.forwarding_pay a slow-raise attack breached ½".into());
+        }
+    }
+    if attack.phi_bps != PHI_HARD_CAP_BPS || attack.ceiling_bps != PHI_HARD_CAP_BPS {
+        return Err("ponc.forwarding_pay a long slow-raise did not pin at the hard cap".into());
+    }
+    Ok(
+        "ponc.forwarding_pay sims=green edge_relay=disabled phi_cap=half sqrt=pinned thermostat=pinned"
+            .to_owned(),
+    )
 }
 
 fn difficulty_line() -> Result<String, String> {

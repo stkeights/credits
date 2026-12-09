@@ -372,6 +372,9 @@ impl PersistentLedger {
         if !self.signal_tally.is_empty() {
             out.push(self.signal_tally.to_record());
         }
+        if !self.holder_tally.is_empty() {
+            out.push(self.holder_tally.to_record());
+        }
         if let Some(anchor_tx) = anchor {
             for st in self.session_states.values() {
                 let rec = WalRecord::UpsertSessionState {

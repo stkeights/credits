@@ -160,6 +160,7 @@ fn verify_remote_watch_balance(
         daily_limit,
         daily_spent,
         current_day,
+        key_record_commitment,
         inclusion_proof_bytes,
     } = resp
     else {
@@ -195,6 +196,7 @@ fn verify_remote_watch_balance(
         daily_limit,
         daily_spent,
         current_day,
+        key_record_commitment,
     };
     if !branch.verify(&leaf, &authenticated_root) {
         return Err(io::Error::new(

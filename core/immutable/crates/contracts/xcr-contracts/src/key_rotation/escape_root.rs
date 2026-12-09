@@ -31,15 +31,19 @@
 //                       :::---------------:::                                                    //
 //                            :::::::::::                                                         //
 // ============================================================================================== //
-//! **Registering an account's escape root.**
+//! **Registering and replacing an account's escape root.**
 //!
 //! The escape key is a hash-only key from the same seed as the account key. The owner registers
-//! its root once, for the day the account's ordinary signatures can be forged. Changing the
-//! account's key, including a change signed by this key, stays in `key_rotation`.
+//! its root for the day the account's ordinary signatures can be forged. First registration is
+//! signed by the active account key. Later **replacement** is signed only by the *current*
+//! escape key (FORS), never by the ordinary spend key — so a classical forger cannot swap the
+//! hatch. Each replacement consumes one FORS escape-signature budget slot under the old root.
+//! Changing the account's key stays in `key_rotation`.
 
 use super::{KeyRecord, authorised_spend_key};
 use xcr_crypto::{
-    ForsFewTimeKeypair, ForsFewTimePublicKey, PublicKey, Signature, chain_domain_hash, domain_hash,
+    FORS_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, PublicKey,
+    Signature, chain_domain_hash, domain_hash,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -128,17 +132,28 @@ pub fn escape_sig_use_nullifier(escape_root: &Hash32, slot: u8) -> Hash32 {
     )
 }
 
-/// Why registering an escape root is refused.
+/// Domain for escape-root replacement digests (signed by the current FORS escape key).
+pub const ESCAPE_ROOT_REPLACE_TAG: &str = "XCR.ACCOUNT.ESCAPE_ROOT_REPLACE.V1";
+
+/// Why registering or replacing an escape root is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeRootError {
     /// The key is not the account's active key.
     NotTheActiveKey,
     /// The signature is not the active key's over the registration.
     BadSignature,
-    /// The account already has an escape root. It is set once.
+    /// The account already has an escape root; use escape-signed replacement instead.
     AlreadyRegistered,
-    /// The escape root is all-zero or already registered to another account.
+    /// The escape root is all-zero, unchanged, or already registered to another account.
     InvalidEscapeRoot,
+    /// The account has no escape root to replace.
+    NoEscapeRoot,
+    /// The presented escape public key does not match the stored escape root.
+    WrongEscapeKey,
+    /// The FORS escape signature over the replacement digest is invalid.
+    BadEscapeSignature,
+    /// The FORS escape-signature budget under the old root is exhausted.
+    EscapeSignaturesExhausted,
 }
 
 impl core::fmt::Display for EscapeRootError {
@@ -146,17 +161,26 @@ impl core::fmt::Display for EscapeRootError {
         f.write_str(match self {
             Self::NotTheActiveKey => "that key may not act for this account",
             Self::BadSignature => "invalid escape key registration signature",
-            Self::AlreadyRegistered => "this account already has an escape key; it is set once",
+            Self::AlreadyRegistered => {
+                "this account already has an escape key; replace it with an escape-signed replace"
+            }
             Self::InvalidEscapeRoot => "invalid or already-claimed escape key root",
+            Self::NoEscapeRoot => "this account has no escape key to replace",
+            Self::WrongEscapeKey => "that escape key is not the one registered for this account",
+            Self::BadEscapeSignature => "invalid escape key replacement signature",
+            Self::EscapeSignaturesExhausted => {
+                "this escape key has no remaining signature budget for a replacement"
+            }
         })
     }
 }
 
-/// The key record to store when `account` registers `escape_root`.
+/// The key record to store when `account` first registers `escape_root`.
 ///
-/// The root is set once and never replaced. The reason: the escape key exists for the day the
-/// account's ordinary signatures can be forged. If the ordinary key could replace the root, a
-/// forger would replace it first.
+/// First registration is signed by the active account key. If an escape root is already present,
+/// this refuses with [`EscapeRootError::AlreadyRegistered`]: only
+/// [`check_escape_root_replacement`] (escape-signed) may change it afterward, so a classical
+/// forger of the ordinary key cannot swap the hatch.
 #[allow(clippy::too_many_arguments)]
 pub fn check_escape_root_registration(
     chain: &ChainDomain,
@@ -193,5 +217,110 @@ pub fn check_escape_root_registration(
         active_pubkey: *presented_pubkey,
         escape_root: Some(*escape_root),
         escape_signed_only,
+    })
+}
+
+/// Digest the current escape key signs to replace the registered root with `new_escape_root`.
+///
+/// `escape_sig_slot` is the FORS budget slot consumed under the **old** root (0..[`MAX_ESCAPE_SIGNATURES`]).
+pub fn escape_root_replace_digest(
+    chain: &ChainDomain,
+    account: &Address,
+    old_escape_root: &Hash32,
+    new_escape_root: &Hash32,
+    fee: Amount,
+    escape_sig_slot: u8,
+) -> Hash32 {
+    chain_domain_hash(
+        ESCAPE_ROOT_REPLACE_TAG,
+        chain,
+        &[
+            account.as_bytes(),
+            old_escape_root.as_bytes(),
+            new_escape_root.as_bytes(),
+            &fee.bits().to_le_bytes(),
+            &[escape_sig_slot],
+        ],
+    )
+}
+
+/// Signs replacing this wallet's escape root with `new_escape`'s root. Returns
+/// `(account, old_escape_pubkey, new_root, tx_id, escape_sig_bytes, slot)`.
+pub fn sign_escape_root_replace(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    new_escape: &ForsFewTimePublicKey,
+    fee: Amount,
+    escape_sig_slot: u8,
+) -> (Address, ForsFewTimePublicKey, Hash32, Hash32, Vec<u8>) {
+    let account = crate::keys::account_keypair(master_seed).address();
+    let old = escape_keypair(master_seed);
+    let old_pk = old.public_key();
+    let tx_id = escape_root_replace_digest(
+        chain,
+        &account,
+        &old_pk.root,
+        &new_escape.root,
+        fee,
+        escape_sig_slot,
+    );
+    let sig = old.sign(tx_id.as_bytes());
+    (
+        account,
+        old_pk,
+        new_escape.root,
+        tx_id,
+        sig.to_bytes(),
+    )
+}
+
+/// The key record to store when `account` replaces its escape root, signed by the **current**
+/// escape key. Consumes FORS budget slot `escape_sig_slot` under the old root (caller records the
+/// matching nullifier). Ordinary account keys cannot authorize replacement.
+#[allow(clippy::too_many_arguments)]
+pub fn check_escape_root_replacement(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: &KeyRecord,
+    current_escape_pubkey: &ForsFewTimePublicKey,
+    new_escape_root: &Hash32,
+    fee: Amount,
+    escape_sig_slot: u8,
+    escape_sig: &[u8],
+) -> Result<KeyRecord, EscapeRootError> {
+    let Some(old_root) = current_key_record.escape_root else {
+        return Err(EscapeRootError::NoEscapeRoot);
+    };
+    if current_escape_pubkey.root != old_root {
+        return Err(EscapeRootError::WrongEscapeKey);
+    }
+    if *new_escape_root == Hash32::ZERO || *new_escape_root == old_root {
+        return Err(EscapeRootError::InvalidEscapeRoot);
+    }
+    if escape_sig_slot >= MAX_ESCAPE_SIGNATURES {
+        return Err(EscapeRootError::EscapeSignaturesExhausted);
+    }
+    if escape_sig.len() != FORS_SIGNATURE_BYTES {
+        return Err(EscapeRootError::BadEscapeSignature);
+    }
+    let digest = escape_root_replace_digest(
+        chain,
+        account,
+        &old_root,
+        new_escape_root,
+        fee,
+        escape_sig_slot,
+    );
+    let Some(sig) = ForsFewTimeSignature::from_bytes(escape_sig) else {
+        return Err(EscapeRootError::BadEscapeSignature);
+    };
+    if !current_escape_pubkey.verify(digest.as_bytes(), &sig) {
+        return Err(EscapeRootError::BadEscapeSignature);
+    }
+    Ok(KeyRecord {
+        generation: current_key_record.generation,
+        active_pubkey: current_key_record.active_pubkey,
+        escape_root: Some(*new_escape_root),
+        escape_signed_only: current_key_record.escape_signed_only,
     })
 }

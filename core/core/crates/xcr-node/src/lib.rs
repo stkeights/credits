@@ -207,6 +207,7 @@ fn light_account_proof_reply(
         daily_limit: leaf.map_or(Amount::ZERO, |l| l.daily_limit),
         daily_spent: leaf.map_or(Amount::ZERO, |l| l.daily_spent),
         current_day: leaf.map_or(0, |l| l.current_day),
+        key_record_commitment: leaf.map_or(Hash32::ZERO, |l| l.key_record_commitment),
         inclusion_proof_bytes: branch,
     }
 }
@@ -226,6 +227,7 @@ fn account_inspect_result(
         daily_limit,
         daily_spent,
         current_day,
+        key_record_commitment,
         inclusion_proof_bytes,
     } = build_light_account_proof(ledger, &address)
     else {
@@ -240,6 +242,7 @@ fn account_inspect_result(
         daily_limit,
         daily_spent,
         current_day,
+        key_record_commitment,
         epoch,
         authenticated_root,
         inclusion_proof_bytes,
@@ -263,6 +266,7 @@ fn bare_inspect_result(
         daily_limit: Amount::ZERO,
         daily_spent: Amount::ZERO,
         current_day: 0,
+        key_record_commitment: Hash32::ZERO,
         epoch,
         authenticated_root: ledger.state_merkle_root(),
         inclusion_proof_bytes: Vec::new(),

@@ -408,6 +408,7 @@ fn inspect(found: Option<Hash32>) -> NodeRpcResponse {
         daily_limit: Amount::ZERO,
         daily_spent: Amount::ZERO,
         current_day: 0,
+        key_record_commitment: Hash32::ZERO,
         epoch: EpochId(0),
         authenticated_root: Hash32::ZERO,
         inclusion_proof_bytes: Vec::new(),

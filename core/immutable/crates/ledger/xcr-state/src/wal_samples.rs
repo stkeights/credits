@@ -303,6 +303,7 @@ const KINDS: &[(&str, Build, &[&str])] = &[
     ("RestoreReleaseHandover", restore_release_handover, &[]),
     ("SetPqPoolFastState", pool_fast_state, &[]),
     ("SetSignalTally", signal_tally, &[]),
+    ("SetHolderTally", holder_tally, &[]),
     ("SetFeeYear", trailing_fee_ems, &[]),
     (
         "UpsertRecurringMandate",

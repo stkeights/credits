@@ -512,7 +512,7 @@ This table is the authority on what works now.
 | Who may publish releases (§11): `k`-of-`n` policy, signed replacement policies checked from the pinned authority, and the compute vote before a node installs | **Built and enforced** by the node updater (`crates/xcr-self-update/src/handover.rs`). The keys are for a node binary only (§10). They decide when that binary can be sent. A concentrated window cannot veto it. A wide window also requires 85% and the grace period. The ledger measures every seal against the thresholds of §11 item 4 and records the epoch they were met (`crates/ledger/xcr-state/src/release_handover.rs`), on Mainnet and the local development network from genesis (`records_release_handover`); the practice network does not record it. That record does not change the install rule. Credits Desktop still checks the pinned keys before it offers Update now; a screen change that should not wait is published for download instead. |
 | Forward-version safety: framed catch-up sync items, and a write-ahead log that refuses records it doesn't know | **Built and tested.** |
 | Upgrades that can't touch the money (§12): the money-rule check before install, the money guard on every seal, the shadow run, automatic rollback, and the notice period with its countdown | **Built** (Sam's decision, 4 December 2026). Every node's updater runs them. |
-| Two-sided consent (§12 item 3): private holder signals over coins held at the snapshot | **Being built** (Sam's decision, 4 December 2026). The zero-knowledge signal and the refusal rule are written; signals are not yet carried in seals. Until they are, and while the shielded pool is closed on Mainnet, compute decides alone. |
+| Two-sided consent (§12 item 3): private holder signals over coins held at the snapshot | **Seal-encoded** (Sam's decision, 4 December 2026). Refusal rule `10% / 43_200 epochs / silence=consent / unspent-at-snapshot / nullifier-once`, STARK `holder_signal`, sealed-op bytes (`XCR.HOLDER.SIGNAL.OP.V1`) and `SetHolderTally` WAL are frozen. While the shielded pool is closed on Mainnet there are no notes to signal with, so compute decides alone until deposits open. |
 
 ---
 
@@ -781,10 +781,11 @@ or it rolls itself back after.
 
 **Where each stands.** Safeguards 1, 2, 4 and 5 run in every node's updater
 (`crates/xcr-self-update`), and the money guard of item 1 in the sealed rules layer.
-Safeguard 3, holder consent, is the one still being built: its private proof
-(`xcr_stark_circuits::holder_signal`) and its refusal rule (`xcr_consensus::holder_consent`) exist, and
-carrying signals in seals and counting them in deployments comes next (see item 3). The claims ledger tracks
-each one ([CLAIMS.md](CLAIMS.md), `CLAIM-UPG-01` to `CLAIM-UPG-06`).
+Safeguard 3, holder consent, is seal-encoded: its private proof
+(`xcr_stark_circuits::holder_signal`), refusal rule (`xcr_consensus::holder_consent`), sealed-op
+bytes (`XCR.HOLDER.SIGNAL.OP.V1`) and `SetHolderTally` WAL are frozen (see item 3). While the
+shielded pool is closed there are no notes to signal with. The claims ledger tracks
+each safeguard ([CLAIMS.md](CLAIMS.md), `CLAIM-UPG-01` to `CLAIM-UPG-06`).
 
 ### 1. The money rules can't be changed by any vote
 

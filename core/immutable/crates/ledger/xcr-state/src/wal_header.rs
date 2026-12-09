@@ -133,6 +133,7 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::release_handover::TAG_RESTORE_RELEASE_HANDOVER
         || tag == crate::wal_record::TAG_SET_PQ_POOL_FAST_STATE
         || tag == crate::wal_record::TAG_SET_SIGNAL_TALLY
+        || tag == crate::wal_record::TAG_SET_HOLDER_TALLY
         || tag == crate::wal_record::TAG_UPSERT_RECURRING_MANDATE
 }
 

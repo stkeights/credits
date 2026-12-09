@@ -88,8 +88,15 @@ pub use governance::{
     ProposalState, SUPERMAJORITY_COMPUTE_BPS, UpgradeGovernanceEngine, UpgradeProposal,
     effective_governance_weight,
 };
+pub use holder_consent::{
+    HOLDER_REFUSAL_BPS, HOLDER_SIGNAL_OP_DOMAIN, HOLDER_SNAPSHOT_EPOCHS, HolderChoiceWire,
+    HolderTally, HolderTallyRow, MAX_HOLDER_SIGNAL_PROOF_BYTES, SealedHolderSignal,
+    count_sealed_holder_signal, decode_holder_signal_op, encode_holder_signal_op,
+    holder_signal_op_id, holder_snapshot_epoch, holders_refuse,
+};
 pub use rules::{
-    Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, HEIR_CLAIM_WINDOW_EPOCHS,
+    Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, DEFAULT_FAST_PATH_LANE_CAPACITY,
+    DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SHIELDED_LANE_CAPACITY, HEIR_CLAIM_WINDOW_EPOCHS,
     HandleExpiryRules, KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS, LEGACY_SUPPLY_FLOOR_BPS,
     LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, PRACTICE_RULES_V2_EPOCH, ProtocolRules,
     RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_SHIFT, SignalTallyRow,

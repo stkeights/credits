@@ -46,8 +46,8 @@
 //!
 //! Every epoch it checks that money is conserved to the bit and that nothing overflows; at the
 //! end of each year it records a [`YearRow`], so a run can be kept as evidence and charted.
-//! Rules that are not built yet (the forwarding thermostat, handle expiry) join the simulator as
-//! they are built.
+//! The forwarding thermostat is locked in `xcr_ponc::forwarding_pay` (EdgeRelay still gated off);
+//! handle expiry joins the simulator as it is built.
 
 use xcr_ponc::EpochShareDag;
 use xcr_primitives::{Amount, BITS_PER_CREDIT, EpochId, FeeSplit, SecurityEndurancePool};
