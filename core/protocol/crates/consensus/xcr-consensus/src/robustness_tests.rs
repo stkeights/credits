@@ -173,6 +173,7 @@ fn hostile_seal_messages_never_panic() {
                 validator: Address::from_bytes([i; 32]),
                 state_root: id(i),
                 signature: vec![i; 65],
+                reported_unix: None,
             })
             .collect(),
     };

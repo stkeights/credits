@@ -802,11 +802,40 @@ fn seal_votes() -> Result<String, String> {
             validator: a.address(),
             state_root: precommit.state_root,
             signature: precommit.signature.clone(),
+                reported_unix: None,
         }],
     };
     yes(
         cert.verify(&CHAIN, &one),
         "consensus.seal_bft a single member above the quorum threshold was refused",
+    )?;
+    let mut cert_bytes = Vec::new();
+    cert.encode_into(&mut cert_bytes);
+    let mut cert_pos = 0usize;
+    yes(
+        SealCertificate::decode_from(&cert_bytes, &mut cert_pos).as_ref() == Some(&cert)
+            && cert_pos == cert_bytes.len()
+            && cert.precommits[0].reported_unix.is_none(),
+        "consensus.seal_bft a reserved-clock certificate did not round-trip with None",
+    )?;
+    yes(
+        SealCertificate::decode_from(
+            &cert_bytes[..cert_bytes.len().saturating_sub(1)],
+            &mut 0,
+        )
+        .is_none(),
+        "consensus.seal_bft a truncated reserved-clock certificate was decoded",
+    )?;
+    let mut with_clock = cert.clone();
+    with_clock.precommits[0].reported_unix = Some(1_800_000_000);
+    let mut clock_bytes = Vec::new();
+    with_clock.encode_into(&mut clock_bytes);
+    let mut clock_pos = 0usize;
+    yes(
+        SealCertificate::decode_from(&clock_bytes, &mut clock_pos).as_ref() == Some(&with_clock)
+            && clock_pos == clock_bytes.len()
+            && clock_bytes.len() == cert_bytes.len() + 8,
+        "consensus.seal_bft a reserved-clock certificate with a sample did not round-trip",
     )?;
     yes(
         !(SealCertificate {

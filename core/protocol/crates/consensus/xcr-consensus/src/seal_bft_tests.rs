@@ -966,6 +966,7 @@ fn a_certificate_must_carry_a_real_quorum() {
                     validator: vote.validator,
                     state_root: vote.state_root,
                     signature: vote.signature,
+                reported_unix: None,
                 }
             })
             .collect(),
@@ -986,6 +987,7 @@ fn a_certificate_must_carry_a_real_quorum() {
                     validator: vote.validator,
                     state_root: vote.state_root,
                     signature: vote.signature,
+                reported_unix: None,
                 }
             })
             .collect(),
@@ -1045,6 +1047,49 @@ fn messages_round_trip_and_reject_malformed_bytes() {
     let mut bad_kind = bytes.clone();
     bad_kind[12] = 9;
     assert!(SealVote::decode_from(&bad_kind, &mut 0).is_none());
+
+    // Reserved median ConsensusClock field: always present on the wire; None today.
+    let vote = sign_vote(&mut kp, 0, SealVoteKind::Precommit, Some(seal("x")));
+    let absent = SealCertificate {
+        epoch: EPOCH,
+        round: 0,
+        seal_id: seal("x"),
+        precommits: vec![SealPrecommit {
+            validator: vote.validator,
+            state_root: vote.state_root,
+            signature: vote.signature.clone(),
+            reported_unix: None,
+        }],
+    };
+    let mut absent_bytes = Vec::new();
+    absent.encode_into(&mut absent_bytes);
+    assert_eq!(absent_bytes.len(), absent.encoded_len());
+    assert_eq!(absent_bytes.last().copied(), Some(0));
+    let mut pos = 0;
+    assert_eq!(
+        SealCertificate::decode_from(&absent_bytes, &mut pos),
+        Some(absent.clone())
+    );
+    assert_eq!(pos, absent_bytes.len());
+    for len in 0..absent_bytes.len() {
+        assert!(SealCertificate::decode_from(&absent_bytes[..len], &mut 0).is_none());
+    }
+
+    let mut present = absent.clone();
+    present.precommits[0].reported_unix = Some(1_796_849_482);
+    let mut present_bytes = Vec::new();
+    present.encode_into(&mut present_bytes);
+    assert_eq!(present_bytes.len(), absent_bytes.len() + 8);
+    assert_eq!(present_bytes[absent_bytes.len() - 1], 1);
+    let mut pos = 0;
+    assert_eq!(
+        SealCertificate::decode_from(&present_bytes, &mut pos),
+        Some(present)
+    );
+    assert_eq!(pos, present_bytes.len());
+    let mut bad_flag = absent_bytes.clone();
+    *bad_flag.last_mut().expect("flag") = 2;
+    assert!(SealCertificate::decode_from(&bad_flag, &mut 0).is_none());
 }
 
 #[test]
@@ -1362,6 +1407,7 @@ fn hybrid_validator_precommits_need_their_key_bundle() {
                 validator: vote.validator,
                 state_root: vote.state_root,
                 signature: vote.signature,
+                reported_unix: None,
             }
         })
         .collect();
@@ -1402,6 +1448,7 @@ fn precommit_with_root(
         validator: kp.address(),
         state_root: root,
         signature: kp.sign(msg.as_bytes()).to_bytes(),
+                reported_unix: None,
     }
 }
 

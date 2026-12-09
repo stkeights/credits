@@ -167,6 +167,7 @@ impl SealEngine {
                     validator,
                     state_root,
                     signature: sig.clone(),
+                reported_unix: None,
                 });
             }
             if weight >= threshold {

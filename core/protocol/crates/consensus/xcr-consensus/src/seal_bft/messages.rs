@@ -189,11 +189,17 @@ impl SealVote {
 
 /// One member's precommit inside a [`SealCertificate`]: its signature, and the state root it
 /// signed with ([`SealVote::state_root`]).
+///
+/// `reported_unix` reserves the median [`crate::ConsensusClock`] certificate field (freeze
+/// SHOULD S-C2). Floor+cap seal-time bounds stay Active; honest median may fill this later
+/// without a further wire-format bump. Encode always writes the flag byte (`0` = absent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealPrecommit {
     pub validator: Address,
     pub state_root: Hash32,
     pub signature: Vec<u8>,
+    /// Reserved median-clock sample. `None` until median ConsensusClock activates.
+    pub reported_unix: Option<u64>,
 }
 
 /// Proof that the epoch committee decided one seal: precommits for `seal_id` in one `round`
@@ -300,7 +306,10 @@ impl SealCertificate {
     }
 
     /// `epoch (8) ‖ round (4) ‖ seal id (32) ‖ count (2) ‖ precommits`, each `validator (32) ‖
-    /// state root (32) ‖ signature length (2) ‖ signature`.
+    /// state root (32) ‖ signature length (2) ‖ signature ‖ clock_flag (1) [‖ reported_unix (8)]`.
+    ///
+    /// Always writes `clock_flag` (`0` = no sample, `1` = eight-byte unix follows). Decode
+    /// always requires the flag so a truncated certificate is never a valid shorter message.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
@@ -311,6 +320,13 @@ impl SealCertificate {
             out.extend_from_slice(p.state_root.as_bytes());
             out.extend_from_slice(&(p.signature.len() as u16).to_le_bytes());
             out.extend_from_slice(&p.signature);
+            match p.reported_unix {
+                Some(ts) => {
+                    out.push(1);
+                    out.extend_from_slice(&ts.to_le_bytes());
+                }
+                None => out.push(0),
+            }
         }
     }
 
@@ -321,7 +337,13 @@ impl SealCertificate {
             + self
                 .precommits
                 .iter()
-                .map(|p| 32 + 32 + 2 + p.signature.len())
+                .map(|p| {
+                    32 + 32
+                        + 2
+                        + p.signature.len()
+                        + 1
+                        + if p.reported_unix.is_some() { 8 } else { 0 }
+                })
                 .sum::<usize>()
     }
 
@@ -338,10 +360,16 @@ impl SealCertificate {
             let validator = Address::from_bytes(take_array::<32>(bytes, pos)?);
             let state_root = Hash32::from_bytes(take_array::<32>(bytes, pos)?);
             let signature = take_signature(bytes, pos)?;
+            let reported_unix = match take_u8(bytes, pos)? {
+                0 => None,
+                1 => Some(take_u64(bytes, pos)?),
+                _ => return None,
+            };
             precommits.push(SealPrecommit {
                 validator,
                 state_root,
                 signature,
+                reported_unix,
             });
         }
         Some(Self {
@@ -440,6 +468,10 @@ pub(super) fn take_array<const N: usize>(bytes: &[u8], pos: &mut usize) -> Optio
     let arr = bytes.get(*pos..pos.checked_add(N)?)?.try_into().ok()?;
     *pos += N;
     Some(arr)
+}
+
+pub(super) fn take_u8(bytes: &[u8], pos: &mut usize) -> Option<u8> {
+    take_array::<1>(bytes, pos).map(|a| a[0])
 }
 
 pub(super) fn take_u16(bytes: &[u8], pos: &mut usize) -> Option<u16> {

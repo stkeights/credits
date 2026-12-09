@@ -1053,6 +1053,7 @@ mod prolonged_silence_chain_tests {
                         validator: kp.address(),
                         state_root: root,
                         signature: kp.sign(msg.as_bytes()).to_bytes(),
+                reported_unix: None,
                     }
                 })
                 .collect();

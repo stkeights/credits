@@ -115,6 +115,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             validator: validator.address(),
             state_root: Hash32([7u8; 32]),
             signature: signature.clone(),
+                reported_unix: None,
         }],
     };
     for msg in [
