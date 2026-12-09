@@ -387,6 +387,14 @@ impl NodeState {
             self.swarm_updater
                 .ready_to_apply(self.active_epoch.0, &self.rules, &peer_hellos)
         {
+            // A second swap of the same build would copy the new image over `<exe>.prev`.
+            if crate::self_update::mainnet_build_already_staged(
+                self.cfg.network,
+                &self.cfg.data_dir,
+                manifest.build_number,
+            ) {
+                return Ok(None);
+            }
             eprintln!(
                 "[self-update] Applying verified release {} (build {}) via P2P swarm...",
                 manifest.version, manifest.build_number
@@ -417,6 +425,17 @@ impl NodeState {
                 &staged_path,
                 &manifest,
             )?;
+            // Signature checks stay inside `stage_atomic_binary_swap`. Mainnet then waits.
+            if !crate::self_update::exec_replaces_after_staged_release(self.cfg.network) {
+                eprintln!(
+                    "[self-update] Verified release {} (build {}) is staged at {}.",
+                    manifest.version,
+                    manifest.build_number,
+                    new_exe.display()
+                );
+                eprintln!("[self-update] The operator must restart the node to run it.");
+                return Ok(None);
+            }
             return Ok(Some(new_exe));
         }
         Ok(None)

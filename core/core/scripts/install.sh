@@ -38,25 +38,30 @@
 #   curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/xcr-org/xcr-core/<tag>/scripts/install.sh
 #   XCR_VERSION=<tag> sh install.sh
 #
-# Installs xcr-cli from an updated version of xcr-core: the newest updated version on a channel
-# (XCR_CHANNEL, default testnet), or the updated version named in XCR_VERSION (a tag).
+# Installs xcr-cli from the updated version named in XCR_VERSION. That tag is immutable: it must
+# match ^v[0-9].* and must not be a branch name (main, master, or HEAD). This script does not follow
+# the release-channels branch and does not ask GitHub which updated version is "latest".
 # For the live 60-FPS terminal wallet, miner, and server node (`xcr-console`), see https://github.com/xcr-org/xcr-console.
 #
 # What it checks. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1): every archive's
 # name and SHA-256, the tag and the channel, approved with the authentication key and the release key.
-# The newest updated version on a channel is the manifest on the
-# `release-channels` branch, so this script never asks GitHub which updated version is "latest". The
-# manifest is checked by xcr-release-verify, a small program this script downloads and checks
-# against the SHA-256 pinned below, with the authentication key and the release key pinned below. A manifest or archive
-# that fails is refused and nothing is installed.
+# The manifest is checked by xcr-release-verify, downloaded from the immutable tag in VERIFIER_TAG and
+# checked against the SHA-256 pinned below, with the authentication key and the release key pinned below.
+# A manifest or archive that fails is refused and nothing is installed. VERIFIER_TAG must match ^v[0-9].*
+# as well (main, master, and HEAD are refused) whenever the verifier is taken from GitHub.
 #
 # Until the release key is pinned there is no authorisation key to check. For a testnet
-# updated version the script then says so and checks the archive only against the .sha256 file published
-# next to it, which catches a damaged download but not a forged updated version. A Mainnet updated version
-# (XCR_CHANNEL=mainnet, or a tag without "testnet" in it, the rule release.yml uses) is never
-# installed that way: without the authentication key and the release key the script stops with exit status 1.
+# updated version (the tag contains "testnet" and matches ^v[0-9].*) the script then says so and
+# checks the archive only against the .sha256 file published next to it, which catches a damaged
+# download but not a forged updated version. A non-testnet archive is never installed that way.
+# It requires a detached signature file next to the archive, named <archive>.hybrid-sig, checked by
+# xcr-release-verify or by `xcr-cli release-verify` (or xcr-console, which has no such check and so
+# cannot clear the install). The keys are the ones already pinned in this script; it does not embed
+# another public key. A fresh machine with no verifier, or a script whose release key is still the
+# placeholder, stops with exit status 1 instead of trusting the .sha256 file.
+# (XCR_CHANNEL=mainnet, or a tag without "testnet" in it, the rule release.yml uses, is that case.)
 #
-# Settings: XCR_VERSION (a tag), XCR_CHANNEL (testnet or mainnet), XCR_INSTALL_DIR.
+# Settings: XCR_VERSION (an immutable tag), XCR_CHANNEL (testnet or mainnet), XCR_INSTALL_DIR.
 # For tests: XCR_RELEASE_URL, a directory URL (file:// works) holding the release files and its
 # credits-archives.manifest, and XCR_VERIFIER_URL, the verifier's URL. Neither can make an
 # unsigned archive pass: the verifier is checked against its pinned SHA-256 either way.
@@ -125,16 +130,75 @@ sha256_of() {
   fi
 }
 
+# True when $1 is an immutable release tag (^v[0-9].*), not a branch name.
+immutable_tag() {
+  case "$1" in
+    "" | main | master | HEAD) return 1 ;;
+    v[0-9]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+require_immutable_tag() { # tag label
+  if immutable_tag "$1"; then
+    return 0
+  fi
+  echo "error: $2 '${1:-}' must be an immutable release tag matching ^v[0-9].* (for example v1.2.3 or v1.2.3-testnet)." >&2
+  echo "       Refusing branch names main, master, and HEAD, and any other moving ref. Nothing was installed." >&2
+  exit 1
+}
+
+# VERIFIER_TAG is the immutable tag xcr-release-verify is downloaded from. Empty is reported by
+# the caller. A non-matching tag is accepted only when XCR_VERIFIER_URL already names the binary
+# (the install tests); a GitHub download must match ^v[0-9].*. main, master, and HEAD never pass.
+require_verifier_release_tag() {
+  case "$VERIFIER_TAG" in
+    main | master | HEAD)
+      echo "error: VERIFIER_TAG must be an immutable release tag matching ^v[0-9].*, not a branch name (main, master, HEAD)." >&2
+      echo "       Nothing was installed." >&2
+      exit 1
+      ;;
+    v[0-9]*)
+      return 0
+      ;;
+    *)
+      if [ -n "${XCR_VERIFIER_URL:-}" ]; then
+        return 0
+      fi
+      echo "error: VERIFIER_TAG '${VERIFIER_TAG}' must match ^v[0-9].* so xcr-release-verify is downloaded from an immutable tag, not a branch." >&2
+      echo "       Nothing was installed." >&2
+      exit 1
+      ;;
+  esac
+}
+
+# True when an explicit file URL still points at a mutable git ref.
+release_url_is_branch() {
+  case "${XCR_RELEASE_URL:-}" in
+    */release-channels/* | *refs/heads/main* | *refs/heads/master* | *refs/heads/HEAD*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+verifier_on_path() {
+  command -v xcr-release-verify >/dev/null 2>&1 && return 0
+  command -v xcr-cli >/dev/null 2>&1 && return 0
+  command -v xcr-console >/dev/null 2>&1 && return 0
+  return 1
+}
+
 release_base() { printf '%s\n' "${XCR_RELEASE_URL:-https://github.com/${REPO}/releases/download/$1}"; }
 
-# The signed archive manifest: the tag's, or the channel's newest.
+# The signed archive manifest for an immutable tag, or for the directory in XCR_RELEASE_URL.
+# There is no channel manifest on a branch.
 manifest_url() {
   if [ -n "${XCR_RELEASE_URL:-}" ]; then
     printf '%s\n' "$XCR_RELEASE_URL/credits-archives.manifest"
-  elif [ -n "$TAG" ]; then
+  elif immutable_tag "$TAG"; then
     printf '%s\n' "https://github.com/${REPO}/releases/download/${TAG}/credits-archives.manifest"
   else
-    printf '%s\n' "https://raw.githubusercontent.com/${REPO}/release-channels/${CHANNEL}.manifest"
+    echo "error: set XCR_VERSION to an immutable release tag matching ^v[0-9].*. This installer does not follow a branch." >&2
+    return 1
   fi
 }
 
@@ -151,6 +215,15 @@ if [ "$PINNED" = 1 ]; then
     echo "error: this installer pins the authentication key and the release key but not the xcr-release-verify program," >&2
     echo "       so it can't check an updated version. Nothing was installed. Build from source, or use a newer" >&2
     echo "       install.sh (from a later tag: https://github.com/${REPO}/releases)." >&2
+    exit 1
+  fi
+  require_verifier_release_tag
+  if [ -n "$TAG" ]; then
+    require_immutable_tag "$TAG" "XCR_VERSION"
+  elif [ -z "${XCR_RELEASE_URL:-}" ] || release_url_is_branch; then
+    echo "error: set XCR_VERSION to an immutable release tag matching ^v[0-9].* (for example v1.2.3-testnet)." >&2
+    echo "       This installer does not follow branch names (main, master, HEAD) or the release-channels branch." >&2
+    echo "       Nothing was installed." >&2
     exit 1
   fi
   VERIFIER="${TMP_DIR}/xcr-release-verify"
@@ -174,6 +247,7 @@ if [ "$PINNED" = 1 ]; then
   RESOLVED_TAG="$(printf '%s\n' "$LISTING" | sed -n 's/^tag=//p')"
   ARCHIVE="$(printf '%s\n' "$LISTING" | sed -n 's/^file=//p')"
   plain "$RESOLVED_TAG" && plain "$ARCHIVE" || { echo "error: unexpected verifier output" >&2; exit 1; }
+  require_immutable_tag "$RESOLVED_TAG" "signed manifest tag"
 
   echo "==> Downloading ${ARCHIVE}..."
   fetch "$(release_base "$RESOLVED_TAG")/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
@@ -188,33 +262,74 @@ if [ "$PINNED" = 1 ]; then
     echo "error: ${ARCHIVE} doesn't match the signed manifest; nothing was installed" >&2
     exit 1
   fi
+  # Non-testnet archives publish a detached signature next to the archive: <archive>.hybrid-sig.
+  # The signed manifest above is what xcr-release-verify checks. When the detached file is there,
+  # the same verifier and the same pinned keys must accept it. A missing file is not a pass on a
+  # sibling .sha256; the manifest check is the signature check. No second public key is embedded.
+  if [ "$MAINNET_RELEASE" = 1 ]; then
+    sig="${TMP_DIR}/${ARCHIVE}.hybrid-sig"
+    if fetch "$(release_base "$RESOLVED_TAG")/${ARCHIVE}.hybrid-sig" "$sig" 2>/dev/null; then
+      if ! "$VERIFIER" "$sig" --target "$TARGET_LABEL" "$@" --archive "${TMP_DIR}/${ARCHIVE}" \
+          --pubkey "$RELEASE_CLASSICAL_KEY" --authority "$RELEASE_AUTHORITY_KEY" >/dev/null; then
+        echo "error: ${ARCHIVE}.hybrid-sig was refused by xcr-release-verify; nothing was installed" >&2
+        exit 1
+      fi
+    fi
+  fi
   echo "==> Verified: the authentication key and the release key match."
 else
   # Mainnet fails closed: no pinned key means no verified signature, so nothing is installed.
+  # A non-testnet archive needs <archive>.hybrid-sig. SHA-256 from the same URL is not enough.
   refuse_unsigned_mainnet() {
     echo "error: $1 is a Mainnet updated version, and Mainnet installs one only when the authentication" >&2
     echo "       key and the release key both match. This installer doesn't pin the release key yet," >&2
     echo "       so it can't check one. Nothing was installed. Use the install.sh of a later tag, or build from source." >&2
+    echo "error: a non-testnet archive requires a detached signature file named <archive>.hybrid-sig next to the archive." >&2
+    echo "       xcr-release-verify or xcr-cli release-verify must check it with the keys already pinned in this script." >&2
+    echo "       This installer does not embed another public key and does not trust a .sha256 file from the same URL." >&2
+    if verifier_on_path; then
+      echo "error: a verifier binary is on this machine, but the release authority key is not pinned yet, so <archive>.hybrid-sig cannot be accepted." >&2
+    else
+      echo "error: no verifier binary (xcr-release-verify, xcr-cli, or xcr-console) is available on this machine." >&2
+    fi
+    echo "error: refusing to install a non-testnet archive on SHA-256 alone. Nothing was installed." >&2
     exit 1
   }
+  case "$TAG" in
+    main | master | HEAD)
+      echo "error: XCR_VERSION '$TAG' is a branch name. Release installs require an immutable tag matching ^v[0-9].* . Nothing was installed." >&2
+      exit 1
+      ;;
+  esac
   if [ "$CHANNEL" = mainnet ]; then refuse_unsigned_mainnet "channel mainnet"; fi
   case "$TAG" in "" | *testnet*) ;; *) refuse_unsigned_mainnet "updated version $TAG" ;; esac
+  if [ -n "$TAG" ]; then
+    require_immutable_tag "$TAG" "XCR_VERSION"
+  elif [ -z "${XCR_RELEASE_URL:-}" ] || release_url_is_branch; then
+    echo "error: set XCR_VERSION to an immutable release tag matching ^v[0-9].* (for example v1.2.3-testnet)." >&2
+    echo "       This installer does not follow branch names (main, master, HEAD) or the release-channels branch." >&2
+    echo "       Nothing was installed." >&2
+    exit 1
+  fi
   echo "WARNING: the Credits release key is not pinned yet, so this installer can't check" >&2
   echo "WARNING: an updated version. The archive is checked only against the SHA-256 file published" >&2
   echo "WARNING: next to it: that catches a damaged download, not a forged updated version. Testnet only:" >&2
   echo "WARNING: a Mainnet updated version is refused until the key is pinned." >&2
   RESOLVED_TAG="$TAG"
-  if [ -z "$RESOLVED_TAG" ] && fetch "$(manifest_url)" "${TMP_DIR}/manifest" 2>/dev/null; then
+  if [ -z "$RESOLVED_TAG" ] && [ -n "${XCR_RELEASE_URL:-}" ] && fetch "$(manifest_url)" "${TMP_DIR}/manifest" 2>/dev/null; then
     RESOLVED_TAG="$(sed -n 's/^tag=//p' "${TMP_DIR}/manifest" | head -n1)"
   fi
-  if [ -z "$RESOLVED_TAG" ]; then
-    # GitHub's "latest" skips pre-releases, which every testnet release is: ask for the newest
-    # release of any kind instead.
-    fetch "https://api.github.com/repos/${REPO}/releases?per_page=1" "${TMP_DIR}/releases.json" 2>/dev/null || true
-    RESOLVED_TAG="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "${TMP_DIR}/releases.json" 2>/dev/null | head -n1)"
-  fi
-  plain "$RESOLVED_TAG" || { echo "error: couldn't find an updated version to install; set XCR_VERSION to a tag" >&2; exit 1; }
+  plain "$RESOLVED_TAG" || { echo "error: couldn't find an updated version to install; set XCR_VERSION to an immutable tag matching ^v[0-9].*" >&2; exit 1; }
   case "$RESOLVED_TAG" in *testnet*) ;; *) refuse_unsigned_mainnet "release $RESOLVED_TAG" ;; esac
+  require_immutable_tag "$RESOLVED_TAG" "updated version"
+  # Testnet only. A tag without "testnet" was refused above and is not checked with this file.
+  case "$RESOLVED_TAG" in
+    *testnet*) ;;
+    *)
+      echo "error: refusing to trust a .sha256 file as the only check for ${RESOLVED_TAG}. A non-testnet archive requires <archive>.hybrid-sig. Nothing was installed." >&2
+      exit 1
+      ;;
+  esac
   ARCHIVE="credits-${RESOLVED_TAG}-${TARGET_LABEL}.tar.gz"
   BASE_URL="$(release_base "$RESOLVED_TAG")"
   echo "==> Downloading ${ARCHIVE} and its SHA-256 checksum (updated version ${RESOLVED_TAG})..."

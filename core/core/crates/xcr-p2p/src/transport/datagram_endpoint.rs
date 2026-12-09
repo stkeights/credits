@@ -42,13 +42,13 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use crate::transport::fragments::{
-    FRAG_AUTH_MAGIC, FRAG_MAGIC, FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES,
-    REASSEMBLY_TIMEOUT, Reassembler, canonical_peer_addr, send_packet, send_packet_authenticated,
-    send_to_peer, verify_authenticated_fragment,
+    FRAG_AUTH_MAGIC, FRAG_CHUNK_BYTES, FRAG_HEADER_LEN, FRAG_MAGIC, FragmentCookies,
+    FragmentHeader, MAX_DATAGRAM_BYTES, REASSEMBLY_TIMEOUT, Reassembler, canonical_peer_addr,
+    send_packet, send_packet_authenticated, send_to_peer, verify_authenticated_fragment,
 };
 use crate::transport::retry_cookie::{
-    StatelessCookieGuard, decode_cookie_reply, decode_cookie_request, encode_cookie_reply,
-    encode_cookie_request,
+    PreauthByteCount, PreauthSend, StatelessCookieGuard, decode_cookie_reply,
+    decode_cookie_request, encode_cookie_reply, encode_cookie_request,
 };
 use crate::transport::session::PeerSession;
 use crate::transport::xq02_header::{Xq02Header, write_quic_header};
@@ -66,6 +66,9 @@ pub struct DatagramEndpoint {
     next_fragment_id: u64,
     pub(crate) reassembler: Reassembler,
     pub(super) cookie_guard: StatelessCookieGuard,
+    /// Bytes received and sent per address until that address finishes the handshake.
+    /// Evicted with the peer slot, and dropped when the handshake completes. Not handshake state.
+    preauth_bytes: HashMap<SocketAddr, PreauthBytes>,
     /// The last fragmented packet sent to each peer that isn't authenticated yet, so that when
     /// the peer answers it with a cookie (`XQR1`) it goes out again at once, with the cookie.
     pub(super) retry_stash: VecDeque<StashedPacket>,
@@ -76,6 +79,38 @@ pub(crate) struct StashedPacket {
     pub(super) peer: SocketAddr,
     pub(super) packet: Vec<u8>,
     pub(super) sent: Instant,
+}
+
+struct PreauthBytes {
+    count: PreauthByteCount,
+    touched: Instant,
+}
+
+/// Bytes of one `XQ02` datagram before fragmentation: header, frame, and payload.
+fn xq02_packet_len(payload_len: usize) -> Option<usize> {
+    HEADER_LEN.checked_add(18)?.checked_add(payload_len)
+}
+
+/// UDP payload bytes [`send_packet`] will write for an encoded packet of `packet_len`.
+fn datagrams_on_wire(packet_len: usize) -> u64 {
+    if packet_len <= MAX_DATAGRAM_BYTES {
+        return u64::try_from(packet_len).unwrap_or(u64::MAX);
+    }
+    let chunks = packet_len.div_ceil(FRAG_CHUNK_BYTES);
+    let full = chunks.saturating_sub(1);
+    let last_chunk = packet_len - full * FRAG_CHUNK_BYTES;
+    let wire = full
+        .saturating_mul(MAX_DATAGRAM_BYTES)
+        .saturating_add(FRAG_HEADER_LEN)
+        .saturating_add(last_chunk);
+    u64::try_from(wire).unwrap_or(u64::MAX)
+}
+
+fn packet_channel(packet: &[u8]) -> Option<ChannelTag> {
+    packet
+        .get(HEADER_LEN + 5)
+        .copied()
+        .and_then(ChannelTag::from_u8)
 }
 
 /// Most fragmented packets kept for sending again with a cookie, and their total size.
@@ -216,6 +251,7 @@ impl DatagramEndpoint {
             },
             reassembler: Reassembler::default(),
             cookie_guard: StatelessCookieGuard::new(),
+            preauth_bytes: HashMap::new(),
             retry_stash: VecDeque::new(),
             receiver: None,
         })
@@ -352,6 +388,9 @@ impl DatagramEndpoint {
             session.established = true;
             session.last_active = now;
         }
+        if self.is_known_peer(&peer) {
+            self.preauth_bytes.remove(&peer);
+        }
         self.retry_stash.retain(|p| p.peer != peer);
     }
 
@@ -374,6 +413,9 @@ impl DatagramEndpoint {
             session.established = true;
             session.frag_auth_key = Some(frag_key);
             session.last_active = now;
+        }
+        if self.is_known_peer(&peer) {
+            self.preauth_bytes.remove(&peer);
         }
         self.retry_stash.retain(|p| p.peer != peer);
     }
@@ -436,6 +478,7 @@ impl DatagramEndpoint {
         let candidate = oldest(&self.peers, false).or_else(|| oldest(&self.peers, true));
         if let Some(evict_addr) = candidate {
             self.peers.remove(&evict_addr);
+            self.preauth_bytes.remove(&evict_addr);
             true
         } else {
             false
@@ -469,6 +512,108 @@ impl DatagramEndpoint {
         }
     }
 
+    /// Oldest pre-auth counter. When `spare_slots_first` is set, peer-table slots are kept
+    /// and an address that is only a counter is dropped first.
+    fn oldest_preauth(&self, spare_slots_first: bool) -> Option<SocketAddr> {
+        self.preauth_bytes
+            .iter()
+            .filter(|(addr, _)| !spare_slots_first || !self.peers.contains_key(addr))
+            .min_by_key(|(_, budget)| budget.touched)
+            .map(|(addr, _)| *addr)
+    }
+
+    fn ensure_preauth(&mut self, peer: SocketAddr, now: Instant) {
+        let peer = canonical_peer_addr(peer);
+        if self.preauth_bytes.contains_key(&peer) {
+            if let Some(budget) = self.preauth_bytes.get_mut(&peer) {
+                budget.touched = now;
+            }
+            return;
+        }
+        if self.preauth_bytes.len() >= MAX_TRACKED_PEERS {
+            let victim = self
+                .oldest_preauth(true)
+                .or_else(|| self.oldest_preauth(false));
+            if let Some(victim) = victim {
+                self.preauth_bytes.remove(&victim);
+            }
+        }
+        self.preauth_bytes.insert(
+            peer,
+            PreauthBytes {
+                count: PreauthByteCount::default(),
+                touched: now,
+            },
+        );
+    }
+
+    fn note_preauth_received(&mut self, src: SocketAddr, len: usize, now: Instant) {
+        if len == 0 {
+            return;
+        }
+        let src = canonical_peer_addr(src);
+        if self.is_known_peer(&src) {
+            return;
+        }
+        let add = u64::try_from(len).unwrap_or(u64::MAX);
+        self.ensure_preauth(src, now);
+        if let Some(budget) = self.preauth_bytes.get_mut(&src) {
+            budget.count.note_received(add);
+        }
+    }
+
+    /// One stateless retry cookie, refused when it would send more than three times the bytes
+    /// received. With nothing received, that cookie is the only send this check allows, and only
+    /// while it stays under 100 bytes.
+    fn allow_retry_cookie(&mut self, src: SocketAddr, nbytes: u64, now: Instant) -> bool {
+        let src = canonical_peer_addr(src);
+        if self.is_known_peer(&src) {
+            return true;
+        }
+        self.ensure_preauth(src, now);
+        self.preauth_bytes
+            .get_mut(&src)
+            .is_some_and(|budget| budget.count.allow(nbytes, PreauthSend::RetryCookie))
+    }
+
+    fn send_retry_cookie(&mut self, src: SocketAddr, echo: [u8; 8], now: Instant) {
+        let reply = encode_cookie_reply(echo, self.cookie_guard.cookie_for_at(src, now));
+        let nbytes = u64::try_from(reply.len()).unwrap_or(u64::MAX);
+        if !self.allow_retry_cookie(src, nbytes, now) {
+            return;
+        }
+        let _ = send_to_peer(&self.socket, self.local_addr.is_ipv6(), &reply, src);
+    }
+
+    /// Whether a handshake datagram of `wire_bytes` on the wire may go to an address that has
+    /// not finished the handshake.
+    ///
+    /// Authenticated peers are not counted. An address this node has asked for a cookie is one
+    /// it chose to dial: flight 1 is about 1,361 bytes after a 20-byte cookie, and flight 3 is
+    /// about 5,622 bytes after that cookie plus one datagram, so both are larger than three
+    /// times what the initiator has received. Those flights are not a reply pulled by a spoofed
+    /// source. An address that has not sent a datagram yet is not pulling a reply either (a hole
+    /// punch, or the first packet of a dial). Every other address stays inside three times the
+    /// bytes recorded from it.
+    fn allow_preauth_handshake(&mut self, peer: SocketAddr, wire_bytes: u64) -> bool {
+        let peer = canonical_peer_addr(peer);
+        if wire_bytes == 0 || self.is_known_peer(&peer) {
+            return true;
+        }
+        if self
+            .peers
+            .get(&peer)
+            .is_some_and(|session| session.cookie_requested.is_some())
+        {
+            return true;
+        }
+        let Some(budget) = self.preauth_bytes.get_mut(&peer) else {
+            return true;
+        };
+        budget.touched = Instant::now();
+        budget.count.allow(wire_bytes, PreauthSend::Handshake)
+    }
+
     /// Encodes and sends a 1-RTT UDP datagram directly into the endpoint's reusable `tx_buf`
     /// without allocating a `WireFrame` or cloning `payload`.
     pub fn send_1rtt_raw(
@@ -478,6 +623,16 @@ impl DatagramEndpoint {
         payload: &[u8],
     ) -> io::Result<u64> {
         let peer = canonical_peer_addr(peer);
+        if channel == ChannelTag::P2pHandshake {
+            let Some(packet_len) = xq02_packet_len(payload.len()) else {
+                return Err(io::Error::other("pre-auth handshake packet is too large"));
+            };
+            if !self.allow_preauth_handshake(peer, datagrams_on_wire(packet_len)) {
+                return Err(io::Error::other(
+                    "pre-auth handshake would send more than 3 times the bytes received",
+                ));
+            }
+        }
         let now = Instant::now();
         let pkt_num = if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
             let session = self
@@ -495,6 +650,9 @@ impl DatagramEndpoint {
         self.tx_buf.reserve(HEADER_LEN + 18 + payload.len());
         write_quic_header(&mut self.tx_buf, self.connection_id, pkt_num);
         WireFrame::encode_raw_into(channel, payload, &mut self.tx_buf);
+        if let Some(packet_len) = xq02_packet_len(payload.len()) {
+            debug_assert_eq!(self.tx_buf.len(), packet_len);
+        }
 
         let use_session_frag_auth = self.tx_buf.len() > MAX_DATAGRAM_BYTES
             && !matches!(
@@ -646,10 +804,9 @@ impl DatagramEndpoint {
         datagram: &[u8],
         now: Instant,
     ) -> Option<Xq02Header> {
+        self.note_preauth_received(src, datagram.len(), now);
         if let Some(requester_cookie) = decode_cookie_request(datagram) {
-            let reply =
-                encode_cookie_reply(requester_cookie, self.cookie_guard.cookie_for_at(src, now));
-            let _ = send_to_peer(&self.socket, self.local_addr.is_ipv6(), &reply, src);
+            self.send_retry_cookie(src, requester_cookie, now);
             return None;
         }
         if let Some((echo, cookie)) = decode_cookie_reply(datagram) {
@@ -680,11 +837,7 @@ impl DatagramEndpoint {
                     .verify_cookie_at(src, &header.cookies.echo, now)
                 {
                     if header.index == 0 && datagram.len() == MAX_DATAGRAM_BYTES {
-                        let reply = encode_cookie_reply(
-                            header.cookies.ret,
-                            self.cookie_guard.cookie_for_at(src, now),
-                        );
-                        let _ = send_to_peer(&self.socket, self.local_addr.is_ipv6(), &reply, src);
+                        self.send_retry_cookie(src, header.cookies.ret, now);
                     }
                     return None;
                 }
@@ -708,11 +861,7 @@ impl DatagramEndpoint {
                     }
                 } else if !known {
                     if header.index == 0 && datagram.len() == MAX_DATAGRAM_BYTES {
-                        let reply = encode_cookie_reply(
-                            header.cookies.ret,
-                            self.cookie_guard.cookie_for_at(src, now),
-                        );
-                        let _ = send_to_peer(&self.socket, self.local_addr.is_ipv6(), &reply, src);
+                        self.send_retry_cookie(src, header.cookies.ret, now);
                     }
                     return None;
                 }
@@ -734,9 +883,18 @@ impl DatagramEndpoint {
             return;
         }
         self.store_send_cookie(src, cookie, now);
-        if let Some(i) = self.retry_stash.iter().position(|p| p.peer == src)
-            && let Some(stashed) = self.retry_stash.remove(i)
-            && now.saturating_duration_since(stashed.sent) < REASSEMBLY_TIMEOUT
+        let Some(i) = self.retry_stash.iter().position(|p| p.peer == src) else {
+            return;
+        };
+        let fresh = now.saturating_duration_since(self.retry_stash[i].sent) < REASSEMBLY_TIMEOUT;
+        if fresh && packet_channel(&self.retry_stash[i].packet) == Some(ChannelTag::P2pHandshake) {
+            let wire = datagrams_on_wire(self.retry_stash[i].packet.len());
+            if !self.allow_preauth_handshake(src, wire) {
+                return;
+            }
+        }
+        if let Some(stashed) = self.retry_stash.remove(i)
+            && fresh
         {
             let cookies = self.fragment_cookies(src);
             let _ = send_packet(
@@ -757,3 +915,141 @@ impl DatagramEndpoint {
     note = "renamed to `DatagramEndpoint` (docs/NAMING_MIGRATION.md)"
 )]
 pub type UdpQuicEndpoint = DatagramEndpoint;
+
+#[cfg(test)]
+mod tests {
+    use std::net::{SocketAddr, UdpSocket};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::ChannelTag;
+    use crate::transport::MAX_TRACKED_PEERS;
+    use crate::transport::retry_cookie::encode_cookie_request;
+    use crate::transport::session::PeerSession;
+
+    fn recv_until_quiet(sock: &UdpSocket) -> Vec<u8> {
+        sock.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 2_048];
+        while let Ok((n, _)) = sock.recv_from(&mut buf) {
+            out.extend_from_slice(&buf[..n]);
+            sock.set_read_timeout(Some(Duration::from_millis(40)))
+                .unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn a_tiny_probe_cannot_pull_a_large_preauth_retry_reply() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x11, Duration::from_millis(30)).unwrap();
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let src = probe.local_addr().unwrap();
+        assert!(ep.on_datagram(src, &[0x5a; 8], Instant::now()).is_none());
+        let err = ep
+            .send_1rtt_raw(src, ChannelTag::P2pHandshake, &vec![0u8; 2_000])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("3 times"),
+            "refused for another reason: {err}"
+        );
+        assert!(
+            recv_until_quiet(&probe).is_empty(),
+            "a tiny probe pulled a datagram"
+        );
+        assert!(
+            !ep.peers.contains_key(&src),
+            "refusing the send allocated a peer slot"
+        );
+    }
+
+    #[test]
+    fn preauth_retry_budget_allows_up_to_three_times_bytes_received() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x12, Duration::from_millis(30)).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let src = peer.local_addr().unwrap();
+        let received = 80usize;
+        assert!(
+            ep.on_datagram(src, &vec![0x3c; received], Instant::now())
+                .is_none()
+        );
+        let limit = received * 3;
+        let overhead = xq02_packet_len(0).unwrap();
+        assert!(limit > overhead);
+        let exact = limit - overhead;
+        assert_eq!(
+            datagrams_on_wire(xq02_packet_len(exact).unwrap()),
+            limit as u64
+        );
+        let too_big = exact + 1;
+        assert!(
+            ep.send_1rtt_raw(src, ChannelTag::P2pHandshake, &vec![0u8; too_big])
+                .is_err()
+        );
+        assert!(recv_until_quiet(&peer).is_empty());
+        ep.send_1rtt_raw(src, ChannelTag::P2pHandshake, &vec![0x22; exact])
+            .unwrap();
+        assert_eq!(recv_until_quiet(&peer).len(), limit);
+        assert!(
+            ep.send_1rtt_raw(src, ChannelTag::P2pHandshake, &[0u8; 1])
+                .is_err()
+        );
+        assert!(recv_until_quiet(&peer).is_empty());
+    }
+
+    #[test]
+    fn authenticated_peers_are_not_capped_by_the_preauth_retry_counter() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x13, Duration::from_millis(30)).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let src = peer.local_addr().unwrap();
+        assert!(ep.on_datagram(src, &[0x5a; 8], Instant::now()).is_none());
+        assert!(ep.preauth_bytes.contains_key(&src));
+        assert!(
+            ep.send_1rtt_raw(src, ChannelTag::P2pHandshake, &vec![0u8; 2_000])
+                .is_err()
+        );
+        ep.mark_peer_authenticated(src);
+        assert!(!ep.preauth_bytes.contains_key(&src));
+        assert!(ep.is_known_peer(&src));
+        ep.send_1rtt_raw(src, ChannelTag::P2pHandshake, &vec![0u8; 2_000])
+            .unwrap();
+        assert!(!recv_until_quiet(&peer).is_empty());
+    }
+
+    #[test]
+    fn a_padded_cookie_request_still_receives_one_20_byte_retry_cookie() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x14, Duration::from_millis(40)).unwrap();
+        let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        asker
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let request = encode_cookie_request([9; 8]);
+        asker.send_to(&request, ep.local_addr()).unwrap();
+        assert!(ep.recv_packet().is_err());
+        let mut buf = [0u8; 64];
+        let (n, _) = asker.recv_from(&mut buf).unwrap();
+        assert_eq!(n, 20);
+        assert_eq!(&buf[..4], b"XQR1");
+        assert_eq!(&buf[4..12], &[9; 8]);
+        assert!(ep.peers.is_empty());
+    }
+
+    #[test]
+    fn preauth_retry_counters_drop_when_the_peer_slot_is_evicted() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x15, Duration::from_millis(20)).unwrap();
+        let victim: SocketAddr = "198.51.100.40:9400".parse().unwrap();
+        assert!(ep.on_datagram(victim, &[7u8; 40], Instant::now()).is_none());
+        assert!(ep.preauth_bytes.contains_key(&victim));
+        ep.peers.insert(victim, PeerSession::new(Instant::now()));
+        thread::sleep(Duration::from_millis(20));
+        for i in 0..MAX_TRACKED_PEERS {
+            let addr = SocketAddr::from(([198, 51, 100, 41], 1_000 + i as u16));
+            ep.peers.insert(addr, PeerSession::new(Instant::now()));
+        }
+        let newcomer: SocketAddr = "198.51.100.42:9".parse().unwrap();
+        assert!(ep.ensure_peer_capacity(newcomer));
+        assert!(!ep.peers.contains_key(&victim));
+        assert!(!ep.preauth_bytes.contains_key(&victim));
+    }
+}

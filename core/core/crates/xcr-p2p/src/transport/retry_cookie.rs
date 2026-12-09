@@ -33,6 +33,10 @@
 // ============================================================================================== //
 
 //! Stateless address cookies: a new peer must echo a cookie before the endpoint keeps any state for it.
+//!
+//! The byte counter next to the cookie is not peer state and not a handshake. It only answers
+//! whether another pre-authentication datagram would send more than three times the bytes already
+//! received from that address.
 
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -156,6 +160,13 @@ pub(crate) const COOKIE_REQUEST_MAGIC: [u8; 4] = *b"XQC1";
 pub(crate) const COOKIE_REPLY_MAGIC: [u8; 4] = *b"XQR1";
 pub(crate) const COOKIE_REPLY_LEN: usize = 4 + 8 + 8;
 
+/// A retry cookie sent before any byte has arrived from that address must be shorter than this.
+pub(crate) const PREAUTH_ZERO_RECEIVE_COOKIE_MAX: usize = 100;
+const _: () = assert!(COOKIE_REPLY_LEN < PREAUTH_ZERO_RECEIVE_COOKIE_MAX);
+
+/// Bytes that may be sent to an unauthenticated address for each byte received from it.
+pub(crate) const PREAUTH_AMPLIFICATION: u64 = 3;
+
 pub(crate) fn encode_cookie_request(requester_cookie: [u8; 8]) -> Vec<u8> {
     let mut out = vec![0u8; MAX_DATAGRAM_BYTES];
     out[..4].copy_from_slice(&COOKIE_REQUEST_MAGIC);
@@ -191,4 +202,110 @@ pub(crate) fn decode_cookie_reply(datagram: &[u8]) -> Option<([u8; 8], [u8; 8])>
         datagram[4..12].try_into().ok()?,
         datagram[12..].try_into().ok()?,
     ))
+}
+
+/// What a pre-authentication send is. The cookie is the only datagram allowed when nothing
+/// has been received yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreauthSend {
+    RetryCookie,
+    Handshake,
+}
+
+/// Bytes received from one unverified address, and bytes already sent back, before the
+/// handshake completes. This is a pair of counters: it does not allocate handshake state.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PreauthByteCount {
+    received: u64,
+    sent: u64,
+    zero_receive_cookie: bool,
+}
+
+impl PreauthByteCount {
+    pub(crate) fn note_received(&mut self, nbytes: u64) {
+        self.received = self.received.saturating_add(nbytes);
+    }
+
+    /// `true` when `outgoing` bytes may be sent.
+    ///
+    /// After at least one byte has arrived, the send is allowed when
+    /// `sent + outgoing <= 3 * received`. With nothing received, the only allowed send is one
+    /// retry cookie strictly shorter than [`PREAUTH_ZERO_RECEIVE_COOKIE_MAX`]. A refused send
+    /// does not change the counters.
+    pub(crate) fn allow(&mut self, outgoing: u64, kind: PreauthSend) -> bool {
+        if outgoing == 0 {
+            return true;
+        }
+        if self.received == 0 {
+            let first_cookie = kind == PreauthSend::RetryCookie
+                && !self.zero_receive_cookie
+                && outgoing < PREAUTH_ZERO_RECEIVE_COOKIE_MAX as u64;
+            if !first_cookie {
+                return false;
+            }
+            self.zero_receive_cookie = true;
+            self.sent = self.sent.saturating_add(outgoing);
+            return true;
+        }
+        let Some(sum) = self.sent.checked_add(outgoing) else {
+            return false;
+        };
+        let fits = match self.received.checked_mul(PREAUTH_AMPLIFICATION) {
+            Some(limit) => sum <= limit,
+            // `received` is already so large that three times it does not fit in `u64`.
+            None => true,
+        };
+        if fits {
+            self.sent = sum;
+        }
+        fits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_cookie_wire_bytes_stay_a_20_byte_reply() {
+        let reply = encode_cookie_reply([1; 8], [2; 8]);
+        assert_eq!(reply.len(), 20);
+        assert_eq!(reply.len(), COOKIE_REPLY_LEN);
+        assert!(COOKIE_REPLY_LEN < PREAUTH_ZERO_RECEIVE_COOKIE_MAX);
+        assert_eq!(&reply[..4], &COOKIE_REPLY_MAGIC);
+        assert_eq!(&reply[4..12], &[1; 8]);
+        assert_eq!(&reply[12..], &[2; 8]);
+        let request = encode_cookie_request([3; 8]);
+        assert_eq!(request.len(), super::super::MAX_DATAGRAM_BYTES);
+        assert_eq!(&request[..4], &COOKIE_REQUEST_MAGIC);
+        assert_eq!(&request[4..12], &[3; 8]);
+        assert!(request[12..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn a_zero_receive_retry_cookie_is_allowed_once() {
+        let mut count = PreauthByteCount::default();
+        assert!(count.allow(COOKIE_REPLY_LEN as u64, PreauthSend::RetryCookie));
+        assert!(!count.allow(COOKIE_REPLY_LEN as u64, PreauthSend::RetryCookie));
+        assert!(!count.allow(COOKIE_REPLY_LEN as u64, PreauthSend::Handshake));
+        assert!(!count.allow(500, PreauthSend::Handshake));
+        assert!(!count.allow(
+            PREAUTH_ZERO_RECEIVE_COOKIE_MAX as u64,
+            PreauthSend::RetryCookie
+        ));
+    }
+
+    #[test]
+    fn preauth_retry_count_allows_three_times_what_arrived_and_refuses_one_more() {
+        let mut count = PreauthByteCount::default();
+        count.note_received(100);
+        assert!(!count.allow(301, PreauthSend::Handshake));
+        assert!(count.allow(300, PreauthSend::Handshake));
+        assert!(!count.allow(1, PreauthSend::RetryCookie));
+
+        let mut tiny = PreauthByteCount::default();
+        tiny.note_received(4);
+        assert!(!tiny.allow(COOKIE_REPLY_LEN as u64, PreauthSend::RetryCookie));
+        assert!(!tiny.allow(1_000, PreauthSend::Handshake));
+    }
 }

@@ -689,3 +689,51 @@ fn staged_executable_rolls_back_to_the_previous_bytes_after_two_failed_boots() {
     assert!(!dir.join(super::BOOT_GUARD_FILE).exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mainnet_self_update_stages_without_exec_replace() {
+    assert!(!exec_replaces_after_staged_release(NetworkProfile::Mainnet));
+    assert!(exec_replaces_after_staged_release(
+        NetworkProfile::LocalDevnet
+    ));
+    assert!(exec_replaces_after_staged_release(
+        NetworkProfile::TestnetBeta
+    ));
+
+    let staged = "target_build=9\nattempts=0\n";
+    assert!(boot_guard_names_build(staged, 9));
+    assert!(!boot_guard_names_build(staged, 8));
+    assert!(!boot_guard_names_build("attempts=2\n", 9));
+    assert!(!boot_guard_names_build("prev_exe=/tmp/other\n", 9));
+
+    let dir = env::temp_dir().join(format!("xcr_mainnet_stage_policy_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::Mainnet,
+        &dir,
+        9
+    ));
+    fs::write(dir.join(super::BOOT_GUARD_FILE), staged).unwrap();
+    assert!(mainnet_build_already_staged(
+        NetworkProfile::Mainnet,
+        &dir,
+        9
+    ));
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::Mainnet,
+        &dir,
+        8
+    ));
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::LocalDevnet,
+        &dir,
+        9
+    ));
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::TestnetBeta,
+        &dir,
+        9
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}

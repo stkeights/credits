@@ -87,6 +87,36 @@ const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_millis(600);
 /// Boot-health marker written right before swapping `<exe>` and cleared once `READY` is reached.
 const BOOT_GUARD_FILE: &str = "update_boot_guard.txt";
 
+/// Whether a verified release that is already installed over the executable should replace this
+/// process. Mainnet stages that image and keeps running until the operator restarts. Devnet and
+/// testnet replace the process (`exec_or_spawn_updated_node`).
+pub fn exec_replaces_after_staged_release(network: NetworkProfile) -> bool {
+    match network {
+        NetworkProfile::Mainnet => false,
+        NetworkProfile::TestnetBeta | NetworkProfile::LocalDevnet => true,
+    }
+}
+
+/// `true` when `guard_text` is an `update_boot_guard.txt` whose `target_build` is `build`.
+pub(crate) fn boot_guard_names_build(guard_text: &str, build: u64) -> bool {
+    guard_text.lines().any(|line| {
+        line.split_once('=').is_some_and(|(k, v)| {
+            k.trim() == "target_build" && v.trim().parse::<u64>().ok() == Some(build)
+        })
+    })
+}
+
+/// Mainnet has already installed `build`: its boot guard names it. Swapping that build again
+/// would replace the previous binary. Devnet and testnet restart on the first swap, so this
+/// stays false for them.
+pub fn mainnet_build_already_staged(network: NetworkProfile, data_dir: &Path, build: u64) -> bool {
+    if exec_replaces_after_staged_release(network) {
+        return false;
+    }
+    let text = fs::read_to_string(data_dir.join(BOOT_GUARD_FILE)).unwrap_or_default();
+    boot_guard_names_build(&text, build)
+}
+
 mod binary_swap;
 pub mod constitution;
 mod handover;
