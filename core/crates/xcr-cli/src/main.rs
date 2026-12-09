@@ -193,6 +193,8 @@ struct CliOpts {
     /// `--units` (or `--supply`) when it was given: how many units a trade-only key's order
     /// is for. That command takes no default.
     units_arg: Option<u64>,
+    /// `--fee-bps <5|30|100>`: constant-product pool fee tier for `liquidity-add` / `liquidity-remove`.
+    pool_fee_bps: u16,
     /// The limits of a trade-only key, as `restricted-key-bind --role trade` takes them.
     band_args: TradeBandArgs,
 }
@@ -265,6 +267,12 @@ fn main() {
     }
     // Proofs of Innocence on pool payments read their own options (`innocence_cli.rs`).
     if let Some(code) = innocence_cli::main_command(&args) {
+        process::exit(code);
+    }
+    // Watch-only audit descriptors (`IFR-19`), non-custodial swap-maker (`IFR-15`), and bounded
+    // recurring mandates (`IFR-18`) read their own positional arguments and dedicated flags.
+    if let Some(code) = commands::main_command(&args) {
+        xcr_cli::silent_sos::finish_background();
         process::exit(code);
     }
     if matches!(cmd, "release-verify" | "node-release-verify") {
@@ -380,6 +388,7 @@ fn main() {
     let mut sos_delay_secs: u64 = 0;
     let mut not_before_unix: Option<u64> = None;
     let mut units_arg: Option<u64> = None;
+    let mut pool_fee_bps: u16 = xcr_sdk::POOL_FEE_TIER_STANDARD_BPS;
     let mut band_min_sell_bits: Option<u64> = None;
     let mut band_max_buy_bits: Option<u64> = None;
     let mut band_max_units_day: Option<u64> = None;
@@ -706,6 +715,14 @@ fn main() {
             }
             "--fee-token-units" if i + 1 < args.len() => {
                 fee_token_units = args[i + 1].parse().unwrap_or(1);
+                i += 2;
+            }
+            "--fee-bps" => {
+                let Some(raw) = args.get(i + 1) else {
+                    fail("--fee-bps requires a fee tier (5, 30, or 100)");
+                };
+                pool_fee_bps =
+                    commands::pools::parse_pool_fee_bps(raw).unwrap_or_else(|e| fail(&e));
                 i += 2;
             }
             "--out-asset" if i + 1 < args.len() => {
@@ -1100,6 +1117,7 @@ fn main() {
         now_unix,
         not_before_unix,
         units_arg,
+        pool_fee_bps,
         band_args: TradeBandArgs {
             min_sell_bits: band_min_sell_bits,
             max_buy_bits: band_max_buy_bits,
@@ -1442,7 +1460,7 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "Usage: xcr-cli <status|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|split-backup|combine-backup|export-pubkey|export-view-key|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|pay-multi|split-bill|sub-add|sub-list|sub-cancel|sub-run|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|light-verify|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|escape-key-register|key-record> [options]"
+        "Usage: xcr-cli <status|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|pay-multi|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|light-verify|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|escape-key-register|key-record> [options]"
     );
 }
 

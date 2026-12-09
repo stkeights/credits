@@ -8,10 +8,10 @@ repository.workspace = true
 description = "The link a node opens and keeps: the UDP session, peer discovery, Bitcoin genesis header fetch, and the wallet's request caller."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d13c21edf480e71d1340a9f31e142cafb8466426" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d13c21edf480e71d1340a9f31e142cafb8466426" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d13c21edf480e71d1340a9f31e142cafb8466426" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d13c21edf480e71d1340a9f31e142cafb8466426" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "c2435113e3dd70a469f6c90abb83bdc7da984280" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "c2435113e3dd70a469f6c90abb83bdc7da984280" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "c2435113e3dd70a469f6c90abb83bdc7da984280" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "c2435113e3dd70a469f6c90abb83bdc7da984280" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 xcr-net-socket = { path = "../xcr-net-socket" }
 

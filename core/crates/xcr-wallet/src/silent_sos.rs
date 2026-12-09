@@ -602,6 +602,10 @@ pub const SOS_COVERED_REQUESTS: &[(&str, &str)] = &[
         "OpenOfflineAllowance",
         "offline allowance (money another key can then spend offline)",
     ),
+    (
+        "CreateRecurringMandate",
+        "recurring mandate authorizing pulls from the account",
+    ),
     ("LockScriptVault", "script vault lock"),
     ("SpendScriptVault", "script vault spend"),
     (
@@ -663,6 +667,14 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
     ("ClosePayChannelSubBit", "the payee collecting"),
     ("ReclaimPayChannel", "returns the wallet's own money"),
     ("CancelCancellableSend", "takes back"),
+    (
+        "PullRecurringMandate",
+        "the payee collecting under a recurring mandate",
+    ),
+    (
+        "UndoOrCancelRecurringMandate",
+        "takes back an escrowed pull or cancels the mandate",
+    ),
     (
         "LaneAdvance",
         "cancels the wallet's own pre-signed payments; moves money to no one",

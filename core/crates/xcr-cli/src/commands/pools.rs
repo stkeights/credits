@@ -34,14 +34,27 @@
 
 //! Liquidity-pool commands.
 
-use xcr_cli::{cli_best_price_swap, cli_get_pools_and_prices, cli_pool_liquidity};
+use xcr_cli::{cli_best_price_swap, cli_get_pools_and_prices, cli_pool_liquidity_tiered};
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
+use xcr_sdk::is_canonical_pool_fee_tier;
 
 use crate::{CliOpts, fail};
 
-/// `xcr-cli liquidity-add`.
+/// Parses and validates `--fee-bps <5|30|100>` into one of the canonical constant-product fee tiers.
+pub(crate) fn parse_pool_fee_bps(raw: &str) -> Result<u16, String> {
+    let bps: u16 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("--fee-bps must be 5, 30, or 100 (got `{raw}`)"))?;
+    if !is_canonical_pool_fee_tier(bps) {
+        return Err(format!("--fee-bps must be 5, 30, or 100 (got `{bps}`)"));
+    }
+    Ok(bps)
+}
+
+/// `xcr-cli liquidity-add` / `xcr-cli liquidity-remove [--fee-bps <5|30|100>]`.
 pub(crate) fn cmd_liquidity_add(opts: &CliOpts) {
     let CliOpts {
         node_addr,
@@ -50,6 +63,7 @@ pub(crate) fn cmd_liquidity_add(opts: &CliOpts) {
         chips,
         contract_id_hex,
         asset_supply,
+        pool_fee_bps,
         ..
     } = opts.clone();
     let cmd = opts.cmd.as_str();
@@ -68,10 +82,11 @@ pub(crate) fn cmd_liquidity_add(opts: &CliOpts) {
         } else {
             resolved_amount()
         };
-        match cli_pool_liquidity(
+        match cli_pool_liquidity_tiered(
             &wallet_path,
             is_rem,
             &contract_id_hex,
+            pool_fee_bps,
             xcr_arg,
             asset_supply,
             salt,
@@ -85,6 +100,7 @@ pub(crate) fn cmd_liquidity_add(opts: &CliOpts) {
                 ..
             }) => {
                 println!("Pool liquidity : {accepted} ({message})");
+                println!("Fee tier       : {pool_fee_bps} bps");
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
@@ -172,4 +188,26 @@ pub(crate) fn cmd_liquidity_list(opts: &CliOpts) {
         }
         Err(e) => fail(&format!("{cmd} failed: {e}")),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_sdk::{
+        POOL_FEE_TIER_STABLE_BPS, POOL_FEE_TIER_STANDARD_BPS, POOL_FEE_TIER_VOLATILE_BPS,
+    };
+
+    #[test]
+    fn parse_pool_fee_bps_accepts_canonical_tiers_and_rejects_others() {
+        assert_eq!(parse_pool_fee_bps("5"), Ok(POOL_FEE_TIER_STABLE_BPS));
+        assert_eq!(parse_pool_fee_bps(" 30 "), Ok(POOL_FEE_TIER_STANDARD_BPS));
+        assert_eq!(parse_pool_fee_bps("100"), Ok(POOL_FEE_TIER_VOLATILE_BPS));
+
+        for invalid in ["0", "1", "25", "50", "250", "10000", "-5", "abc", ""] {
+            assert!(
+                parse_pool_fee_bps(invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
 }
