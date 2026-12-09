@@ -33,6 +33,12 @@
 // ============================================================================================== //
 
 //! Randomness from the operating system: the only source of secrets in the workspace.
+//!
+//! Freeze-adjacent contract (SHOULD S-C7): every secret draw goes through [`xcr_csprng`]
+//! ([`xcr_csprng::OS_RNG_CONTRACT`]); there is no clock / PID / path / `getrandom`-crate fallback.
+
+/// Re-export of the freeze-adjacent contract string pinned in release / constitution probes.
+pub use xcr_csprng::OS_RNG_CONTRACT;
 
 /// Fills `buf` from the operating system's CSPRNG (`BCryptGenRandom` / `/dev/urandom`).
 ///

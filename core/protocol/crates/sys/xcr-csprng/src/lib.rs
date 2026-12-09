@@ -58,5 +58,5 @@ mod release_probe;
 pub mod zeroize;
 
 pub use csprng::{fill_bytes, random_32};
-pub use release_probe::release_probe;
+pub use release_probe::{OS_RNG_CONTRACT, release_probe};
 pub use zeroize::{wipe_bytes, wipe_slice, wipe_vec, zeroize_bytes, zeroize_slice, zeroize_vec};

@@ -12,12 +12,18 @@ fn fail(what: &str) -> Result<(), String> {
     Err(what.to_owned())
 }
 
+/// Freeze-adjacent OS RNG contract (SHOULD S-C7): secrets only from this crate; crypto wipe via
+/// the same crate; no weaker fallback if the OS generator fails.
+pub const OS_RNG_CONTRACT: &str = "xcr_csprng_only_no_weaker_fallback";
+
 /// The operating-system generator's pre-sign report.
 pub fn release_probe() -> Result<Vec<String>, String> {
     wipes()?;
     fills()?;
     Ok(vec![
-        "component xcr-csprng wiped_bytes wiped_slice wiped_vec empty_fill fills_differ random_32_differ".to_owned(),
+        format!(
+            "component xcr-csprng wiped_bytes wiped_slice wiped_vec empty_fill fills_differ random_32_differ os_rng_contract={OS_RNG_CONTRACT}"
+        ),
     ])
 }
 
@@ -99,12 +105,28 @@ fn fills() -> Result<(), String> {
     filled(64, "a 64-byte fill")?;
     filled(32, "a 32-byte fill")?;
 
+    // Two independent OS fills must not collide (contract: live CSPRNG, not a constant/fallback).
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    fill_bytes(&mut a).map_err(|e| fill_error("fills_differ a", &e))?;
+    fill_bytes(&mut b).map_err(|e| fill_error("fills_differ b", &e))?;
+    if a == b {
+        return fail("two OS fills returned identical bytes (weaker fallback?)");
+    }
+    wipe_bytes(&mut a);
+    wipe_bytes(&mut b);
+
     let mut drawn = random_32().map_err(|e| fill_error("random_32", &e))?;
-    if drawn.len() != 32 {
+    let mut again = random_32().map_err(|e| fill_error("random_32 again", &e))?;
+    if drawn.len() != 32 || again.len() != 32 {
         return fail("random_32 did not return 32 bytes");
     }
+    if drawn == again {
+        return fail("two random_32 draws collided (weaker fallback?)");
+    }
     wipe_bytes(&mut drawn);
-    if drawn != [0; 32] {
+    wipe_bytes(&mut again);
+    if drawn != [0; 32] || again != [0; 32] {
         return fail("random_32 could not be wiped");
     }
     Ok(())

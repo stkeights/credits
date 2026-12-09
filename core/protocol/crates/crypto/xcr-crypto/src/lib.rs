@@ -117,7 +117,7 @@ pub use ml_kem::{
     MlKemError, MlKemParams, PreparedMlKemDecapsKey,
 };
 pub use multisig::{MAX_MULTISIG_MEMBERS, MAX_MULTISIG_SIGNATURE_BYTES, MultisigPolicy};
-pub use os_random::{os_random_16, os_random_32, os_random_fill};
+pub use os_random::{OS_RNG_CONTRACT, os_random_16, os_random_32, os_random_fill};
 pub use schnorr25519::{schnorr_sign, schnorr_sign_hedged, schnorr_verify};
 pub use session_cipher::SessionCipher;
 pub use sha256::{SHA256_IV, Sha256, sha256, sha256_compress_words};

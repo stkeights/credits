@@ -200,6 +200,11 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
             "intentional_signalable_premium".to_owned(),
         ),
         ("room_quiet_floor_bits", "1".to_owned()),
+        // Freeze SHOULD S-C7: secrets only from xcr-csprng; no weaker entropy fallback.
+        (
+            "os_rng_contract",
+            xcr_crypto::OS_RNG_CONTRACT.to_owned(),
+        ),
         ("max_committee_members", max_committee_members.to_string()),
         ("min_cpu_zero_bits", min_cpu_zero_bits.to_string()),
         ("ponc_vm", format!("{ponc_vm:?}")),
