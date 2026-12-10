@@ -62,9 +62,11 @@ impl PersistentLedger {
         total_burned: Amount,
         accounts: BTreeMap<Address, StoredAccount>,
         stealth_utxos: BTreeMap<Address, Amount>,
-        spent_nullifiers: BTreeSet<Hash32>,
-        finalized_txs: BTreeSet<Hash32>,
+        spent_nullifiers: impl Into<BTreeSet<Hash32>>,
+        finalized_txs: impl Into<BTreeSet<Hash32>>,
     ) -> io::Result<()> {
+        let spent_nullifiers = spent_nullifiers.into();
+        let finalized_txs = finalized_txs.into();
         // Keep only key bundles that still match an imported account, and re-record them in the
         // rewritten WAL so they survive a restart.
         let retained_bundles: BTreeMap<Address, HybridKeyBundle> = self

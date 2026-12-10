@@ -8,15 +8,15 @@ repository.workspace = true
 description = "The node's ledger: accounts, contracts, pools, vaults, and the other requests a seal applies."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
-xcr-stark = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "bfea9610f32367c4a54f50e56241e25a0db3ff52" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }

@@ -248,33 +248,42 @@ impl NodeState {
         // The supply the seal's outcome was computed with: before its own operations.
         let supply = supply_before_seal(&self.ledger);
         self.ledger.begin_group();
-        // Pool spends first: a certified spend is applied before any operation could touch its
-        // nullifiers (`docs/CONSENSUS_PONC.md` §4.3.1).
-        self.apply_sealed_pool_spends(epoch, reserves)?;
-        self.run_sealed_contract_ops(epoch, time_unix, ops, reserves)?;
-        apply_verified_seal(
-            &mut self.rules,
-            epoch,
-            settled_fees,
-            supply,
-            time_unix,
-            shares,
-            verified,
-            reserves,
-            &mut self.active_epoch,
-            &mut self.active_epoch_seed,
-            &mut self.share_dag,
-            &mut self.share_meta,
-            &mut self.unsettled_fee_bits,
-            &mut self.endurance_pool,
-            &mut self.ledger,
-            &mut self.stealth_announcements,
-            Some(&self.cfg.data_dir),
-            &mut self.committee,
-            &mut self.last_seal_shares,
-            &mut self.epoch_started_at,
-            &mut self.has_mined_current_epoch,
-        )?;
+        // Consensus-critical order lives in xcr-epoch-kernel (`docs/UPGRADES.md` §10).
+        let seal_ctx = xcr_epoch_kernel::SealApplyContext {
+            sealing_epoch: epoch,
+            seal_time_unix: time_unix,
+        };
+        xcr_epoch_kernel::run_seal_apply_order(seal_ctx, |step, _ctx| match step {
+            xcr_epoch_kernel::SealApplyStep::ApplyPoolSpends => {
+                self.apply_sealed_pool_spends(epoch, reserves)
+            }
+            xcr_epoch_kernel::SealApplyStep::RunContractOps => {
+                self.run_sealed_contract_ops(epoch, time_unix, ops, reserves)
+            }
+            xcr_epoch_kernel::SealApplyStep::ApplyVerifiedSeal => apply_verified_seal(
+                &mut self.rules,
+                epoch,
+                settled_fees,
+                supply,
+                time_unix,
+                shares,
+                verified,
+                reserves,
+                &mut self.active_epoch,
+                &mut self.active_epoch_seed,
+                &mut self.share_dag,
+                &mut self.share_meta,
+                &mut self.unsettled_fee_bits,
+                &mut self.endurance_pool,
+                &mut self.ledger,
+                &mut self.stealth_announcements,
+                Some(&self.cfg.data_dir),
+                &mut self.committee,
+                &mut self.last_seal_shares,
+                &mut self.epoch_started_at,
+                &mut self.has_mined_current_epoch,
+            ),
+        })?;
         self.refresh_reward_pubkey();
         self.last_epoch_difficulty_q8 = Some(sealed_epoch_q8);
         let next_bounded_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(

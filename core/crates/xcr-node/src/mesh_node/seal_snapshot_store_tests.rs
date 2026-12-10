@@ -49,15 +49,15 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn snapshot(epoch: u64) -> SealSnapshot {
-    SealSnapshot {
-        epoch: EpochId(epoch),
-        root: Hash32::from_bytes([epoch as u8; 32]),
-        items: Arc::new(
+    SealSnapshot::from_materialized_items(
+        EpochId(epoch),
+        Hash32::from_bytes([epoch as u8; 32]),
+        Arc::new(
             (0..50)
                 .map(|i| SyncItem::FinalizedTx(Hash32::from_bytes([i as u8 ^ epoch as u8; 32])))
                 .collect(),
         ),
-    }
+    )
 }
 
 fn epochs(kept: &VecDeque<SealSnapshot>) -> Vec<u64> {
@@ -71,7 +71,7 @@ fn a_snapshot_file_reads_back_whole_or_not_at_all() {
     let bytes = encode_snapshot(&original);
     let read = decode_snapshot(&bytes).expect("reads back");
     assert_eq!((read.epoch, read.root), (original.epoch, original.root));
-    assert_eq!(*read.items, *original.items);
+    assert_eq!(*read.items(), *original.items());
     for cut in [0, 7, 52, bytes.len() / 2, bytes.len() - 1] {
         assert!(decode_snapshot(&bytes[..cut]).is_none(), "torn at {cut}");
     }
@@ -107,7 +107,7 @@ fn a_restarted_node_finds_the_snapshots_it_pinned() {
     let loaded = load_seal_snapshots(&dir, EpochId(8));
     assert_eq!(epochs(&loaded), vec![6, 7]);
     assert_eq!(loaded[1].root, snapshot(7).root);
-    assert_eq!(*loaded[1].items, *snapshot(7).items);
+    assert_eq!(*loaded[1].items(), *snapshot(7).items());
     // The seal of Epoch 7 never reached the ledger: its snapshot is not loaded.
     assert_eq!(epochs(&load_seal_snapshots(&dir, EpochId(7))), vec![6]);
 

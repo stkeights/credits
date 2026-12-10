@@ -81,8 +81,8 @@ fn catch_up_import_keeps_every_spent_nullifier() {
             txs.clone(),
         )
         .unwrap();
-    assert_eq!(ledger.spent_nullifiers, nullifiers);
-    assert_eq!(ledger.finalized_txs, txs);
+    assert_eq!(&*ledger.spent_nullifiers, &nullifiers);
+    assert_eq!(&*ledger.finalized_txs, &txs);
     assert!(
         ledger.miner_balances.is_empty(),
         "memory matches the rewritten log"
@@ -90,7 +90,7 @@ fn catch_up_import_keeps_every_spent_nullifier() {
     let root = ledger.state_merkle_root();
     drop(ledger);
     let reopened = PersistentLedger::open(&wal_path).unwrap();
-    assert_eq!(reopened.spent_nullifiers, nullifiers);
+    assert_eq!(&*reopened.spent_nullifiers, &nullifiers);
     assert_eq!(reopened.state_merkle_root(), root);
 
     let rec = WalRecord::RecordSpentNullifiers {
