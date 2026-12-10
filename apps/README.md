@@ -59,7 +59,6 @@ cargo deny check advisories bans sources
 | [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) | Shared design system (`xcr-ui`) and Bitcoin/Litecoin library (`xcr-multichain`) |
 | [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) (this repository) | Shared phone engine + Android + iOS |
 | [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop |
-| [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android) / [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios) | Legacy sibling repos; development moved here |
 
 ## Contributing
 
