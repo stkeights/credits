@@ -16,16 +16,16 @@ default = []
 desktop-preview = ["dep:arboard", "winit/default"]
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
 # Design system and Other-assets library stay in xcr-ui; this monorepo path-depends them by pin.
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "90ded7e379978f7adbd74fc58694ba68e90b6e02" }
-xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "90ded7e379978f7adbd74fc58694ba68e90b6e02" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "4674ad97c82e339bc59d12ed12e529e8b25f16fe" }
+xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "4674ad97c82e339bc59d12ed12e529e8b25f16fe" }
 
 egui = "0.31"
 egui-winit = { version = "0.31", default-features = false, features = ["links"] }
