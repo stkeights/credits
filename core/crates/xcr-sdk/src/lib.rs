@@ -92,8 +92,8 @@ pub use xcr_contracts::{
     account_registration, amm_pools, atomic_swap_offers, bundles, burn_receipts, cancellable_sends,
     cheques, cosigner_cancel, credscript, deposit_filter, drops, fee_sponsorship, fiat_indexed_pay,
     free_transfers, group_pledges, held_payments, htlc, inheritance, lanes, metered_cheques,
-    milestone_pledges, offline_allowance, oracle_feeds, order_book, paychan, polls, session_keys,
-    smart_order_router, token_payments, tokens, vault,
+    milestone_pledges, offline_allowance, oracle_feeds, order_book, paychan, polls,
+    recurring_mandates, session_keys, smart_order_router, token_payments, tokens, vault,
 };
 pub use xcr_release::{desktop_update, node_update};
 pub use xcr_secrets::admin_cookie;
@@ -121,8 +121,10 @@ pub use admin_cookie::{
     register_local_admin_token, resolve_admin_token_for_node, set_explicit_admin_cookie_path,
 };
 pub use amm_pools::{
-    isqrt_u128, pool_liquidity_digest, pool_matching_units, pool_swap_out, sign_pool_liquidity,
-    verify_pool_sig,
+    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STABLE_BPS, POOL_FEE_TIER_STANDARD_BPS,
+    POOL_FEE_TIER_VOLATILE_BPS, is_canonical_pool_fee_tier, isqrt_u128, pool_key_for_tier,
+    pool_liquidity_digest, pool_matching_units, pool_swap_out, pool_swap_out_with_fee_bps,
+    resolve_base_asset_and_tier, sign_pool_liquidity, verify_pool_sig,
 };
 pub use atomic_swap_offers::{
     AtomicSwapOffer, EVM_SWAP_CONTRACT_AUDITED, EVM_SWAPS_CLOSED_ON_MAINNET,
@@ -336,6 +338,12 @@ pub use recipient_shield::{
     DEFAULT_SHIELD_WINDOW_SECS, InstantReason, KnownParty, ReceivedNote, ShieldDecision,
     ShieldPolicy, ShieldReason, ShieldedSend, ShieldedSendNote, UndoCode, Ward, clamp_window,
     network_window_limits, undo_token,
+};
+pub use recurring_mandates::{
+    MANDATE_DEPOSIT_BOND_BITS, MAX_MANDATE_PERIOD_SECS, MAX_MANDATE_UNDO_WINDOW_SECS,
+    MIN_MANDATE_PERIOD_SECS, RecurringMandateTerms, create_mandate_digest, pull_mandate_digest,
+    sign_create_mandate, sign_pull_mandate, sign_undo_or_cancel_mandate,
+    undo_or_cancel_mandate_digest, verify_mandate_sig, verify_mandate_sig_in,
 };
 pub use reed_solomon_backup::{
     CENTURY_BACKUP_DATA_GROUPS, CENTURY_BACKUP_PARITY_GROUPS, CENTURY_BACKUP_TOTAL_GROUPS,
