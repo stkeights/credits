@@ -1655,6 +1655,26 @@ mod tests {
         }
     }
 
+    /// Edge lock: a decided seal list that names an unheld body is incomplete.
+    #[test]
+    fn seal_list_reports_every_unheld_operation_edge() {
+        let mut ops = ContractOps::default();
+        let now = Instant::now();
+        assert!(ops.admit(id(1), vec![1], true, now));
+        assert!(ops.admit(id(2), vec![2], true, now));
+        assert_eq!(ops.missing(&[id(1), id(2)]), Vec::<Hash32>::new());
+        assert_eq!(
+            ops.missing(&[id(1), id(9), id(2), id(8)]),
+            vec![id(9), id(8)]
+        );
+        let listed = [id(3), id(1), id(2)];
+        assert!(ops.admit(id(3), vec![0x33], true, now));
+        assert!(ops.missing(&listed).is_empty());
+        assert_eq!(ops.body(&id(3)), Some(&[0x33][..]));
+        assert_eq!(ops.body(&id(1)), Some(&[1][..]));
+        assert_eq!(ops.body(&id(2)), Some(&[2][..]));
+    }
+
     #[test]
     fn same_pool_trades_order_by_epoch_seed_instead_of_fee_bracketing() {
         let mut ops = ContractOps::default();

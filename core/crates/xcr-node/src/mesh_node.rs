@@ -433,6 +433,10 @@ enum Flow {
 include!("mesh_node/mesh_component_lines.rs");
 
 #[cfg(test)]
+mod edge_case_seal_order_tests;
+#[cfg(test)]
+mod edge_case_snapshot_tests;
+#[cfg(test)]
 mod epoch_state_tests;
 #[cfg(test)]
 mod fee_conservation_tests;
