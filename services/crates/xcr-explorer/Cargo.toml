@@ -11,11 +11,11 @@ description = "Keyless read-only public network explorer and validator state sna
 # Local sibling path for coordinated workspace development; pin to xcr-org/xcr-gateway.git rev for standalone CI releases.
 # Security invariant: xcr-explorer MUST NOT depend on xcr-wallet.
 xcr-http-kit = { path = "../../../xcr-gateway/crates/xcr-http-kit" }
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
 
 [lints]
 workspace = true
