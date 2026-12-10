@@ -357,6 +357,21 @@ wire_table! {
     216 => ReplaceEscapeKey(replacement: EscapeReplacement),
     // Private payments (`docs/CONSENSUS_PONC.md` §4.3.1): where a pool spend stands.
     230 => GetPoolSpendStatus { tx_id: Hash },
+    // Bounded on-chain pull subscriptions (`IFR-18`).
+    231 => CreateRecurringMandate {
+        mandate_id: Hash, payer: Addr, payer_pubkey: Pubkey, payee: Addr,
+        max_amount_per_period: Amt, period_secs: U64, expires_unix: U64, undo_window_secs: U64,
+        fee: Amt, salt: Raw, signature_bytes: Sig,
+    },
+    232 => PullRecurringMandate {
+        pull_id: Hash, mandate_id: Hash, payee: Addr, payee_pubkey: Pubkey, amount: Amt, fee: Amt,
+        salt: Raw, signature_bytes: Sig,
+    },
+    233 => UndoOrCancelRecurringMandate {
+        tx_id: Hash, mandate_id: Hash, is_cancel: Flag, payer: Addr, payer_pubkey: Pubkey,
+        fee: Amt, salt: Raw, signature_bytes: Sig,
+    },
+    234 => GetRecurringMandates { address: Addr },
 }
 
 impl NodeRpcRequest {

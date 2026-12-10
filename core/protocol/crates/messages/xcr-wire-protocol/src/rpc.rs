@@ -920,7 +920,66 @@ pub enum NodeRpcRequest {
     /// Replaces an account's escape root, signed by the current escape key (tag 216). Refused
     /// until a signalled upgrade switches key rotation on.
     ReplaceEscapeKey(crate::rpc_key_rotation::EscapeKeyReplacementWire),
+    /// Opens a bounded recurring pull subscription mandate (`IFR-18`, `tag 231`).
+    CreateRecurringMandate {
+        mandate_id: Hash32,
+        payer: Address,
+        payer_pubkey: PublicKey,
+        payee: Address,
+        max_amount_per_period: Amount,
+        period_secs: u64,
+        expires_unix: u64,
+        undo_window_secs: u64,
+        fee: Amount,
+        salt: [u8; 16],
+        signature_bytes: Vec<u8>,
+    },
+    /// Payee pulls up to `max_amount_per_period` for the current billing period, or settles a
+    /// matured escrowed pull when `amount` is zero (`IFR-18`, `tag 232`).
+    PullRecurringMandate {
+        pull_id: Hash32,
+        mandate_id: Hash32,
+        payee: Address,
+        payee_pubkey: PublicKey,
+        amount: Amount,
+        fee: Amount,
+        salt: [u8; 16],
+        signature_bytes: Vec<u8>,
+    },
+    /// Payer undoes an escrowed pull within `undo_window_secs` (`is_cancel = false`) or cancels
+    /// the mandate outright and reclaims 100% of `deposit_bond` (`is_cancel = true`, `IFR-18`,
+    /// `tag 233`).
+    UndoOrCancelRecurringMandate {
+        tx_id: Hash32,
+        mandate_id: Hash32,
+        is_cancel: bool,
+        payer: Address,
+        payer_pubkey: PublicKey,
+        fee: Amount,
+        salt: [u8; 16],
+        signature_bytes: Vec<u8>,
+    },
+    /// Lists recurring mandates where `address` is the payer or payee (read-only, `IFR-18`,
+    /// `tag 234`), answered with [`NodeRpcResponse::RecurringMandateList`].
+    GetRecurringMandates {
+        address: Address,
+    },
 }
+
+/// `(mandate_id, payer, payee, max_amount_per_period, period_secs, expires_unix, undo_window_secs, deposit_bond, last_pulled_period, escrowed_pull: (pull_id, amount, pulled_at_unix), closed)`.
+pub type RecurringMandateWireRecord = (
+    Hash32,
+    Address,
+    Address,
+    Amount,
+    u64,
+    u64,
+    u64,
+    Amount,
+    Option<u64>,
+    Option<(Hash32, Amount, u64)>,
+    bool,
+);
 
 /// `(send_id, sender, recipient, amount, cancel_until_unix)` of a pending cancellable send.
 pub type CancellableSendWireRecord = (Hash32, Address, Address, Amount, u64);
@@ -1316,5 +1375,10 @@ pub enum NodeRpcResponse {
     KeyRecordInfo {
         account: Address,
         record: Option<xcr_contracts::key_rotation::KeyRecord>,
+    },
+    /// Recurring mandates where the queried address is payer or payee (`IFR-18`, `tag 141`).
+    RecurringMandateList {
+        now_unix: u64,
+        mandates: Vec<RecurringMandateWireRecord>,
     },
 }
