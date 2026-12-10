@@ -22,6 +22,6 @@ path = "src/bin/xcr-keys.rs"
 workspace = true
 
 [dependencies]
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-release = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-release = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
