@@ -1,5 +1,8 @@
 name: Credits (XCR) Cross-Platform Binary Release
 
+# GitHub does not run this file. Only .github/workflows at the repository root
+# is loaded. The console release is .github/workflows/build.yml.
+
 # Builds a release tag's binaries reproducibly, signs the Windows ones, and publishes the
 # archives. The binaries come from the locked environment of contrib/repro/ (docs/
 # REPRODUCIBLE_BUILDS.md), the same one independent builders use, so the Linux archives are

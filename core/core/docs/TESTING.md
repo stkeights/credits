@@ -79,13 +79,15 @@ A Valgrind-based check (ctgrind / TIMECOP, marking secrets as undefined memory) 
 
 ## When each layer runs
 
-| Layer | Every push | Every merge to `main` | Nightly | Before a release |
-| :--- | :---: | :---: | :---: | :---: |
-| 1. Claims ledger | Yes | Yes | Yes | Yes |
-| 2. Wiring tests | Yes | Yes | Yes | Yes |
-| 3. Network tests | | Yes | Yes | Yes |
-| 4. Attack tests and fuzzing | | Yes | Yes (longer fuzzing) | Yes |
-| 5. Long-horizon simulations | | | Yes | Yes |
+GitHub Actions reads workflows only from `.github/workflows` at the root of `xcr-console`. The files under `core/.github` and `immutable/.github` are not runs. `.github/workflows/protocol.yml` is layers 1 and 2 on every push to `main`: the claims ledger (`cargo test -p xcr-claims`), then the `immutable/` workspace and the `core/` workspace except `xcr-testnet`, `xcr-sim`, and `xcr-bench-fuzz`. Wiring tests are the node and executor tests inside that `core/` run. Layers 3–5 are not on that push. The chaos soak is manual (`.github/workflows/chaos-launch-soak.yml`). A `v*` tag builds the console (`.github/workflows/build.yml`).
+
+| Layer | Every push to `main` | Nightly | Before a release |
+| :--- | :---: | :---: | :---: |
+| 1. Claims ledger | Yes, `protocol.yml` | Not scheduled | Yes, the same job |
+| 2. Crate tests and wiring | Yes, `protocol.yml` | Not scheduled | Yes, the same job |
+| 3. Network tests | | Not scheduled | Manual soak only |
+| 4. Attack tests and fuzzing | | Not scheduled | Manual soak only |
+| 5. Long-horizon simulations | | Not scheduled | Not run by Actions |
 
 ## Launch readiness
 

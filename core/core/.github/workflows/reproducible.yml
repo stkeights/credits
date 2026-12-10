@@ -6,8 +6,8 @@
 # It also runs the cross-built binaries on the systems they are for: Windows, Linux x86-64 on
 # Ubuntu 22.04 (the oldest glibc the releases support) and Linux ARM64.
 #
-# It runs when anything that feeds the build changes, every night (any code change can break
-# reproducibility, for example a build script that reads the clock), and by hand.
+# GitHub does not run this file. Only .github/workflows at the repository root
+# is loaded. The schedule described below is not active from this path.
 name: Reproducible build
 
 on:

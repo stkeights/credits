@@ -1,5 +1,8 @@
 name: "CodeQL Security Scan"
 
+# GitHub does not run this file. Only .github/workflows at the repository root
+# is loaded.
+
 # Manual-only during active development sessions to conserve GitHub Actions minutes.
 on:
   workflow_dispatch:

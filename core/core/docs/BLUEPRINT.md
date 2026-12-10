@@ -86,56 +86,37 @@ flowchart TD
 
 ## 4. Ecosystem and repository layout
 
-Credits is organised across [`github.com/xcr-org`](https://github.com/xcr-org) (see [Release and operations](RELEASE_AND_OPERATIONS.md) for the release order and update tiers):
-
-- **`xcr-protocol`**: 14 deterministic protocol-rules crates (`xcr-primitives`, `xcr-codec`, `xcr-csprng`, `xcr-crypto`, `xcr-ponc`, `xcr-bulletproofs`, `xcr-stark`, `xcr-stark-circuits`, `xcr-consensus`, `xcr-epoch-kernel`, `xcr-state`, `xcr-wire-protocol`, `xcr-contracts`, `xcr-state-transition`) with **zero external dependencies** and zero network sockets.
-- **`xcr-core`** *(this repository)*: 17 Rust crates with **zero external dependencies**, protocol documentation, and CLI and validator installers.
-- **`xcr-console`**: Unified zero-third-party-dependency 60-FPS terminal application (`xcr-console`) combining the Wallet tab, Miner & Node tab, background node lifecycle, and full headless server mode (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), with `install.sh` and `install.ps1` source installers.
-- **`xcr-operator-keys`**: Air-gapped key-ceremony utility (`crates/xcr-operator-keys`) for custodian release keys and Shamir backups.
-- **`xcr-gateway`**, **`xcr-web-wallet`**, **`xcr-explorer`**, **`xcr-evm-swaps`**: Zero-dependency headless HTTP/JSON-RPC payment gateway workspace (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`), plus dedicated repositories for the loopback browser wallet (`xcr-web-wallet`), public status snapshotter (`xcr-explorer`), and immutable Solidity EVM atomic-swap contract (`xcr-evm-swaps/CreditAtomicSwap.sol`).
-- **`xcr-client-shared`**: Shared `#![forbid(unsafe_code)]` `egui` design system (`xcr-ui`), platform-independent mobile wallet engine (`xcr-mobile`), and unified feature-gated multi-chain library (`xcr-multichain`).
-- **`xcr-desktop`**: Credits Desktop for Linux and Windows (published after the text-app launch; macOS later), with `wgpu` prover, embedded background node, Safety Vault, built-in exchange, Bitcoin & Litecoin swaps, and signed updater.
-- **`xcr-android`**: Credits Mobile for Android (after Desktop; `NativeActivity`, Hardware Keystore JNI, NDK Camera2 QR scanner, 16 KB ELF page alignment).
-- **`xcr-ios`**: Credits Mobile for iPhone & iPad (with macOS after Android; UIKit, Keychain + Face ID/Touch ID, AVFoundation QR scanner).
-- **`xcr-web`**: Static websites (`xcr-credits.com`, `.org`, `.dev`, `.net`), brand kit, and source-generated reference checkers (`scripts/dev-site.rs`).
-
-### `xcr-core` workspace layout (zero external crates)
-
-The crates are kept in three layers: rules (`xcr-protocol`), node and client (`xcr-core`). A crate may depend on the layers above it and never on one below ([Upgrades](UPGRADES.md), section 10).
+The node, the protocol, and the console are one git repository, [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console). It contains three Cargo workspaces. A crate may depend on a layer above it and never on a layer below ([Upgrades](UPGRADES.md), section 10). Building from the repository root applies the root `[workspace.package]` table to path dependencies, so the three version tables stay aligned at `0.5.7`.
 
 ```text
-xcr-core/
-├── assets/brand/                   Shield mark, Double-Bar V symbol and PNG exports
-├── docs/                           Specifications, security guide, upgrade policy and operations runbook
-├── scripts/
-│   ├── enable-local-patch.{sh,ps1} Point Cargo at a sibling ../xcr-protocol checkout for offline work
-│   ├── install.sh, install.ps1     Installers for xcr-cli (signed archive manifest)
-│   ├── mainnet-genesis-watcher.py  Optional Bitcoin genesis header-chain helper
-│   ├── pin-release-authority.sh    Pins the 3-of-5 release authority commitment after the ceremony
-│   ├── pin-revs.sh, pin-revs.ps1   Updates pinned xcr-protocol / xcr-core commit revs across repos
-│   ├── publish-node-release.sh     Signs and publishes a release's archive manifest (key machine)
-│   ├── redeploy-testnet-node.sh    Installs or updates a practice-network Linux validator
-│   └── test-install-scripts.sh     CI check of install.sh against a release made locally
-├── crates/
-│   │                               Node: how a node talks, stores and updates itself
-│   ├── xcr-net-socket/             Dual-stack IPv4/IPv6 UDP socket configuration (dual_stack_udp)
-│   ├── xcr-p2p/                    XQ02 UDP datagram transport, Kademlia DHT, NAT traversal, mesh handshake and RPC client
-│   ├── xcr-durable-fs/             Crash-safe file replacement (temporary file, fsync, rename, folder fsync)
-│   ├── xcr-wal-store/              Crash-safe write-ahead log (wal_frame_io, wal_raid6_ecc), replay, compaction and snapshots
-│   ├── xcr-release/                Release manifests for nodes and apps, and who may sign them
-│   ├── xcr-secrets/                Master seed, per-network seed and the node's admin token
-│   ├── xcr-gpu-sys/                Optional OpenCL bridge for headless Linux servers
-│   ├── xcr-ledger-executor/        In-memory ledger executor and shielded-pool execution for the node
-│   ├── xcr-self-update/            Canary rollout, chunk verification and P2P swarm self-updater
-│   ├── xcr-node/                   Pure node library: fast-path coordinator, batched votes, gossip, Dandelion++ relay and sync
-│   │                               Client: wallets and tools
-│   ├── xcr-sdk/                    Self-custody wallet SDK: two-slot Argon2id XCRENC06 keystore (duress PIN), QR codes, swaps
-│   ├── xcr-wallet/                 Wallet library shared by the apps, the gateway and xcr-cli
-│   ├── xcr-cli/                    Command-line wallet, exchange, atomic swaps, release signing and seeding, and audit tools
-│   ├── xcr-bench-fuzz/             Wire, cryptography and zero-knowledge fuzzers, and Byzantine-fault simulations
-│   ├── xcr-claims/                 Claims ledger check: documented claims tied to their tests
-│   ├── xcr-sim/                    Deterministic 1,000-year simulations of the economic and permanent rules
-│   └── xcr-testnet/                Multi-process live-node network and adversarial harnesses
-├── BUILD_NUMBER
-└── Cargo.toml
+xcr-console/
+├── crates/                         Console workspace (the binary and its six crates)
+│   ├── xcr-console-sys/            Win32 and POSIX terminal FFI. The only console crate that may use unsafe.
+│   ├── xcr-console-render/         Palette, cell canvas, differential painter
+│   ├── xcr-console-node/           Data directory, node lifecycle, headless peer/daemon hooks
+│   ├── xcr-console-wallet/         Sealed wallet file, addresses, payments
+│   ├── xcr-console-ui/             Wallet and miner views. No I/O.
+│   └── xcr-console/                The binary: CLI routing and the event loop
+├── immutable/                      Protocol workspace. No sockets. No third-party crates.
+│   └── crates/                     primitives, messages, sys, crypto, proofs, consensus, ledger, contracts
+├── core/                           Node workspace. No third-party crates.
+│   ├── docs/                       Specifications, including this blueprint and TESTING.md
+│   ├── crates/                     p2p, wal, node, wallet, cli, claims, sim, testnet, and the rest
+│   └── scripts/                    install.sh, install.ps1, redeploy-testnet-node.sh
+├── .github/workflows/              The only workflows GitHub runs
+│   ├── protocol.yml                Test layers 1–2 on every push to main
+│   ├── build.yml                   Console release on a v* tag
+│   └── chaos-launch-soak.yml       Manual multi-process soak
+└── Cargo.toml                      Console workspace. Path-depends on core/ and immutable/.
 ```
+
+Other repositories, still separate:
+
+- **`xcr-gateway`**: HTTP gateway (`xcr-http-kit` and the payment workers).
+- **`xcr-ui`**: design system and the multi-chain library.
+- **`xcr-mobile`**: shared phone engine plus the Android and iOS workspaces. The old `xcr-android` and `xcr-ios` GitHub repositories have been removed.
+- **`xcr-desktop`**: windowed desktop app, after the console launch.
+- **`xcr-websites`**: `xcr-credits.com`, `.org`, `.dev`, and `.net`.
+- **`xcr-keys`**: air-gapped release-key ceremony.
+
+`core/.github` and `immutable/.github` are not executed. Do not add a job there and expect it to run.

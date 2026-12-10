@@ -71,7 +71,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 - status: 🟡 planned
 - launch: 🔶 required
 - proof: 🟩 network
-- doc: docs/CONSENSUS_PONC.md | "- **Status:** specified, being built; not active on any network." | "being built"
+- doc: docs/CONSENSUS_PONC.md | "**not yet active** on any network." | "not yet active"
 - doc: docs/WHITEPAPER.md | "**Forwarding traffic (specified, not yet active).**"
 - note: Specified in CONSENSUS_PONC.md §2.3 and UPGRADES.md §5 item 4. Requires adversarial tests (forged/colluding receipts and deliberate throttling) plus 1,000-year economic simulations prior to activation.
 
@@ -451,7 +451,7 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - status: 🟡 planned
 - launch: 🔹 not required
 - proof: ⬜ unit
-- doc: docs/UPGRADES.md | "| Two-sided consent (§12 item 3)" | "being built"
+- doc: docs/UPGRADES.md | "| Two-sided consent (§12 item 3)" | "not yet active"
 - note: Specified in UPGRADES.md §12. Uses zero-knowledge proofs over notes unspent as of the proposal snapshot rather than capital timelocks, avoiding liquidity lockups or identity exposure.
 
 ## CLAIM-UPG-04: Nodes automatically roll back to the prior verified binary if epoch sealing or fast-path confirmation latency degrades significantly after an upgrade

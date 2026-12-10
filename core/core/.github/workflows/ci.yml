@@ -1,5 +1,8 @@
 name: Credits (XCR) CI & Cross-Platform Verification
 
+# GitHub does not run this file. Only .github/workflows at the repository root
+# is loaded. Test layers 1–3 run from .github/workflows/protocol.yml.
+
 on:
   workflow_dispatch:
 

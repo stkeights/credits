@@ -45,7 +45,7 @@ A class that Mainnet does not accept at genesis can be switched on only by a sig
 - **Where it is accepted:** the practice network. Mainnet's genesis rules refuse this class (§2).
 
 ### 2.3 Forwarding traffic (`EdgeRelay`)
-- **Status:** formula locked and 1,000-year sims green (`crates/consensus/xcr-ponc/src/forwarding_pay.rs`); **not active on any network**. The share format has an `EdgeRelay` class that pays a node for forwarding other nodes' authenticated packets, but every node still refuses it (`ShareError::EdgeRelayDisabled` via `refuse_edge_relay`, gated on `FORWARDING_PAY_SIMS_GREEN && EDGE_RELAY_ACTIVATED`). `EDGE_RELAY_ACTIVATED` stays `false` at launch. Nodes forward traffic, but are not paid for it today; they earn through CPU work (§2.1).
+- **Status:** formula locked and 1,000-year sims green (`crates/consensus/xcr-ponc/src/forwarding_pay.rs`); **not yet active** on any network. The share format has an `EdgeRelay` class that pays a node for forwarding other nodes' authenticated packets, but every node still refuses it (`ShareError::EdgeRelayDisabled` via `refuse_edge_relay`, gated on `FORWARDING_PAY_SIMS_GREEN && EDGE_RELAY_ACTIVATED`). `EDGE_RELAY_ACTIVATED` stays `false` at launch. Nodes forward traffic, but are not paid for it today; they earn through CPU work (§2.1).
 
 **Locked integer formula** (joins [UPGRADES.md](UPGRADES.md) §5 on the first accepting seal):
 
