@@ -1059,8 +1059,8 @@ fn authority_keys() -> Result<(), String> {
     let seed = [0x61; 32];
     let single = ReleaseAuthority::single_signer(&seed);
     decision(
-        "xcr-release.authority a single signer was not pinned, or was treated as a threshold",
-        single.is_pinned() && !single.is_threshold() && !single.is_mainnet_ready(),
+        "xcr-release.authority a single launch key was not ready for Mainnet",
+        single.is_pinned() && !single.is_threshold() && single.is_mainnet_ready(),
     )?;
     decision(
         "xcr-release.authority a single signer did not parse back from hex",

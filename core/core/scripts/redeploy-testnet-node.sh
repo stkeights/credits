@@ -376,7 +376,7 @@ download_release_archive() {
             say "Couldn't download $NAME."
             return 1
         fi
-        # A Mainnet node or release must be signed by a k-of-n release policy, never a single key.
+        # Mainnet accepts a pinned launch key. A k-of-n policy, once pinned, does not.
         MAINNET_RELEASE=0
         case "$TAG" in *testnet*) ;; *) MAINNET_RELEASE=1 ;; esac
         if [ "$MAINNET" = 1 ]; then MAINNET_RELEASE=1; fi

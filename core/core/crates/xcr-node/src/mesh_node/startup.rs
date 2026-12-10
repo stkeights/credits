@@ -451,8 +451,8 @@ pub(super) fn build_mesh_node_state(
     let last_anti_entropy = Instant::now();
     let last_peer_gossip = Instant::now() - Duration::from_secs(1);
 
-    // Mainnet trusts only a pinned k-of-n release authority; without one its updater refuses
-    // every release, with no unsigned fallback (docs/UPGRADES.md §11).
+    // Mainnet trusts a pinned launch key. Without one its updater refuses every release,
+    // with no unsigned fallback (docs/UPGRADES.md §11).
     let release_authority = crate::self_update::release_authority_for_network(cfg.network)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut swarm_updater = match release_authority {
@@ -465,9 +465,9 @@ pub(super) fn build_mesh_node_state(
         .with_network(cfg.network),
         None => {
             eprintln!(
-                "[self-update] WARNING: this Mainnet build has no pinned k-of-n release authority. \
-                 Automatic updates are OFF and every release is refused. Install a release \
-                 built after the key ceremony (docs/KEY_CEREMONY.md)."
+                "[self-update] WARNING: this Mainnet build has no pinned release authority. \
+                 Automatic updates are OFF and every release is refused. Pin the launch key \
+                 and ship a build that contains it (docs/KEY_CEREMONY.md)."
             );
             crate::self_update::NodeSwarmUpdater::open_refusing(cfg.data_dir.clone(), local_address)
                 .with_network(cfg.network)

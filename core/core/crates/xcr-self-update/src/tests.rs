@@ -494,9 +494,9 @@ fn the_swap_installs_only_a_newer_build_whose_whole_binary_matches_the_manifest(
 
 /// Proves CLAIM-REL-05.
 #[test]
-fn a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release() {
-    // Which authority Mainnet trusts: only a pinned k-of-n policy compiled into the build, and
-    // never one an operator names.
+fn a_mainnet_node_without_a_pinned_launch_key_refuses_every_release() {
+    // Which authority Mainnet trusts: a pinned launch key compiled into the build, or a
+    // k-of-n policy once new keyholders are added. Never one an operator names.
     let placeholder = ReleaseAuthority::official();
     let single = ReleaseAuthority::single_signer(&[0x61; 32]);
     let member =
@@ -517,7 +517,10 @@ fn a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release() {
             Ok(None)
         );
     }
-    assert_eq!(settings::mainnet_release_authority(single, false), Ok(None));
+    assert_eq!(
+        settings::mainnet_release_authority(single, false),
+        Ok(Some(single))
+    );
     assert_eq!(
         settings::mainnet_release_authority(threshold, false),
         Ok(Some(threshold))
@@ -567,7 +570,7 @@ fn a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release() {
         "a stored release was loaded"
     );
     let why = refusing.ingest_manifest(&text, 1).unwrap_err();
-    assert!(why.contains("no pinned k-of-n release authority"), "{why}");
+    assert!(why.contains("no pinned release authority"), "{why}");
     assert!(refusing.ingest_release_document(&text, 1).is_err());
     let tree = BinaryChunkTree::build(&payload).unwrap();
     let chunk = SeedNodeReleaseChunkWire {

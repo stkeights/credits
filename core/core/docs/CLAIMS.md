@@ -379,16 +379,16 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - doc: README.md | "**A Mainnet updated version is never installed that way:**"
 - test: crates/xcr-release/tests/install_scripts.rs::unsigned_mainnet_installs_are_refused
 
-## CLAIM-REL-05: Mainnet node updaters and installers accept releases exclusively under a pinned k-of-n threshold authority, rejecting single-key or placeholder configurations
+## CLAIM-REL-05: Mainnet node updaters and installers accept a pinned launch key. One launch key can launch and send updates. Once new keyholders are added, a single key is refused
 
 - status: 🟢 active
 - launch: 🔶 required
 - proof: ⬜ unit
-- doc: docs/RELEASE_AND_OPERATIONS.md | "**Mainnet needs k of n.**"
-- test: crates/xcr-release/src/release_authority.rs::mainnet_trusts_only_a_pinned_threshold_authority
-- test: crates/xcr-self-update/src/tests.rs::a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release
-- test: crates/xcr-release/tests/verifier_program.rs::on_mainnet_the_verifier_refuses_a_single_key_or_the_placeholder
-- note: Verified end to end in CI by `scripts/test-install-scripts.sh` (accepting a 2-of-3 threshold Mainnet release while rejecting single-key signatures). Credits Desktop enforces the identical threshold check via `update_release_authority` in `xcr-desktop`.
+- doc: docs/RELEASE_AND_OPERATIONS.md | "**Mainnet needs a pinned launch key.**" | "active"
+- test: crates/xcr-release/src/release_authority.rs::mainnet_trusts_a_pinned_launch_key_until_new_keyholders_are_added
+- test: crates/xcr-self-update/src/tests.rs::a_mainnet_node_without_a_pinned_launch_key_refuses_every_release
+- test: crates/xcr-release/tests/verifier_program.rs::on_mainnet_the_verifier_accepts_a_launch_key_and_refuses_the_placeholder
+- note: A single pinned launch key is active for genesis and for updates. The all-zero placeholder is refused. After the authority is a k-of-n policy, one member's signature is not enough.
 
 ## CLAIM-REL-06: Desktop installer scripts verify every downloaded binary against the release authority's signed update manifest for that exact tag
 

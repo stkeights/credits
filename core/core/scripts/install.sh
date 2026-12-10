@@ -252,7 +252,7 @@ if [ "$PINNED" = 1 ]; then
   echo "==> Downloading ${ARCHIVE}..."
   fetch "$(release_base "$RESOLVED_TAG")/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
   echo "==> Checking it against the signed manifest..."
-  # A Mainnet updated version must be signed by a k-of-n release policy, never a single key.
+  # Mainnet accepts a pinned launch key. A k-of-n policy, once pinned, does not.
   MAINNET_RELEASE=0
   case "$RESOLVED_TAG" in *testnet*) ;; *) MAINNET_RELEASE=1 ;; esac
   if [ "$CHANNEL" = mainnet ]; then MAINNET_RELEASE=1; fi

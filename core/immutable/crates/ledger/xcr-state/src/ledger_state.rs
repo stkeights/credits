@@ -126,6 +126,8 @@ pub struct LedgerState {
     pub cancellable_sends: BTreeMap<Hash32, StoredCancellableSend>,
     /// Milestone pledges, by id (`milestone_pledges`).
     pub milestone_pledges: BTreeMap<Hash32, crate::milestone_pledges::StoredMilestonePledge>,
+    /// Bounded on-chain pull subscriptions, by `mandate_id` (`recurring_mandates`).
+    pub recurring_mandates: BTreeMap<Hash32, crate::recurring_mandates::StoredRecurringMandate>,
     /// Registered co-pilots for cancellable sends, by owner (`cancel_copilots`).
     pub cancel_copilots: BTreeMap<Address, StoredCopilot>,
     /// Protocol-native Heartbeat Legacy Split states, keyed by owner account.
@@ -217,6 +219,7 @@ impl LedgerState {
             offline_allowances: BTreeMap::new(),
             cancellable_sends: BTreeMap::new(),
             milestone_pledges: BTreeMap::new(),
+            recurring_mandates: BTreeMap::new(),
             cancel_copilots: BTreeMap::new(),
             legacy_states: BTreeMap::new(),
             key_records: BTreeMap::new(),

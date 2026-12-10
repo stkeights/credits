@@ -178,8 +178,8 @@ refused "a verifier that isn't the pinned one" "SHA-256 pinned in this installer
 pinned_script "" "$WORK/install-no-verifier.sh"
 refused "to run with the key pinned but no verifier pinned" "not the xcr-release-verify program" "$WORK/install-no-verifier.sh" "$REL"
 
-# 3. Mainnet: only a k-of-n release policy. A Mainnet release that one key signed is refused;
-# one that 2 of 3 members of a policy signed (the commands of docs/KEY_CEREMONY.md) installs.
+# 3. Mainnet: one launch key can launch and send an update. After keyholders are added,
+# that same single-key signature is refused and only the k-of-n policy installs.
 MTAG="v0.0.1"
 MSTAGE="credits-$MTAG-linux-x86_64"
 MREL="$WORK/mainnet-release"
@@ -189,8 +189,10 @@ tar -czf "$MREL/$MSTAGE.tar.gz" -C "$WORK" "$MSTAGE"
 (cd "$MREL" && sha256sum "$MSTAGE.tar.gz" > "$MSTAGE.tar.gz.sha256")
 "$BIN/xcr-cli" release-archives-sign --wallet "$WORK/release.wallet" --tag "$MTAG" --channel mainnet \
     --archive linux-x86_64 "$MREL/$MSTAGE.tar.gz" --out "$MREL/credits-archives.manifest" >/dev/null
-refused "a Mainnet release signed by a single key" "only under a pinned k-of-n release authority" \
-    "$WORK/install-pinned.sh" "$MREL" XCR_VERSION="$MTAG"
+cp "$MREL/credits-archives.manifest" "$WORK/single-key.manifest"
+run "$WORK/install-pinned.sh" "$MREL" XCR_VERSION="$MTAG" || { cat "$WORK/out.txt"; fail "Mainnet install of a launch-key release"; }
+installed || fail "the launch-key Mainnet release installed nothing"
+pass "pinned: a Mainnet release signed by the launch key installs"
 
 for m in 1 2 3; do keys "$WORK/member$m.wallet"; done
 CLASSICAL="$(cat "$WORK/release.wallet.classical")"
@@ -217,6 +219,9 @@ installed || fail "the 2-of-3 Mainnet release installed nothing"
 pass "pinned: a Mainnet release signed by 2 of 3 members of the release policy installs"
 run "$WORK/install-policy.sh" "$MREL" XCR_CHANNEL=mainnet || { cat "$WORK/out.txt"; fail "Mainnet channel install"; }
 pass "pinned: the mainnet channel installs it too"
+cp "$WORK/single-key.manifest" "$MREL/credits-archives.manifest"
+refused "the launch key after keyholders were added" "does not match the authentication key and the release key" \
+    "$WORK/install-policy.sh" "$MREL" XCR_VERSION="$MTAG"
 
 # 4. scripts/pin-release-authority.sh writes the release key into a copy of every file that pins it.
 PIN="$WORK/pin"
@@ -224,8 +229,12 @@ mkdir -p "$PIN/crates/xcr-release/src" "$PIN/scripts"
 cp "$ROOT/crates/xcr-release/src/release_authority.rs" "$PIN/crates/xcr-release/src/"
 cp "$ROOT/scripts/pin-release-authority.sh" "$ROOT/scripts/install.sh" "$ROOT/scripts/install.ps1" \
     "$ROOT/scripts/redeploy-testnet-node.sh" "$PIN/scripts/"
-if bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "$(cat "$WORK/member1.wallet.authority")" >/dev/null 2>&1; then
-    fail "pin-release-authority.sh pinned a single key"
+SINGLE="$(cat "$WORK/member1.wallet.authority")"
+case "$SINGLE" in 04*) ;; *) fail "a member authority key did not start with 04" ;; esac
+bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "$SINGLE" >/dev/null ||
+    fail "pin-release-authority.sh refused a launch key"
+if bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "040000000000000000000000000000000000000000000000000000000000000000" >/dev/null 2>&1; then
+    fail "pin-release-authority.sh pinned the all-zero placeholder"
 fi
 bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "$POLICY_KEY" >/dev/null ||
     fail "pin-release-authority.sh keys"
@@ -236,6 +245,6 @@ done
 grep -qx "\$ReleaseAuthorityKey = \"$POLICY_KEY\"" "$PIN/scripts/install.ps1" || fail "install.ps1: release key not pinned"
 grep -A1 "^pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX" "$PIN/crates/xcr-release/src/release_authority.rs" |
     grep -q "\"$POLICY_KEY\"" || fail "release_authority.rs: release key not pinned"
-pass "pin-release-authority.sh pins a release key everywhere, and refuses a single key"
+pass "pin-release-authority.sh pins a launch key or a k-of-n policy, and refuses the placeholder"
 
 echo "All install.sh checks passed."

@@ -161,7 +161,7 @@ try {
         $ArchivePath = Join-Path $TmpDir $Archive
         Write-Host "==> Downloading $Archive..."
         Get-Url "$(Get-ReleaseBase $ResolvedTag)/$Archive" $ArchivePath
-        # A Mainnet updated version must be signed by a k-of-n release policy, never a single key.
+        # Mainnet accepts a pinned launch key. A k-of-n policy, once pinned, does not.
         $Mainnet = if ($Channel -eq "mainnet" -or $ResolvedTag -notlike "*testnet*") { @("--mainnet") } else { @() }
         & $Verifier $Manifest --target $Target @Expect --archive $ArchivePath @Mainnet @Keys | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "$Archive doesn't match the signed manifest; nothing was installed." }

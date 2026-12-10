@@ -185,11 +185,12 @@ fn release_authority_overridden() -> bool {
 /// The release authority a node on `network` trusts. `Ok(None)` means its updater must refuse
 /// every release (see [`NodeSwarmUpdater::open_refusing`]).
 ///
-/// Mainnet trusts only the authority compiled into the build, and only once the key ceremony
-/// pinned a `k`-of-`n` policy there ([`ReleaseAuthority::is_mainnet_ready`]). Until then a
-/// Mainnet updater refuses every release: there is no fallback to an unsigned hash or to a key
-/// an operator names. Naming one on Mainnet is an error. Test and private networks keep
-/// [`active_release_authority`].
+/// Mainnet trusts only the authority compiled into the build, and only once a launch key is
+/// pinned there ([`ReleaseAuthority::is_mainnet_ready`]). One launch key is enough. The all-zero
+/// placeholder is not, and there is no fallback to an unsigned hash or to a key an operator
+/// names. Naming one on Mainnet is an error. After new keyholders are added, the compiled
+/// authority is their policy and the old launch key alone no longer verifies. Test and private
+/// networks keep [`active_release_authority`].
 pub fn release_authority_for_network(
     network: NetworkProfile,
 ) -> Result<Option<ReleaseAuthority>, String> {
