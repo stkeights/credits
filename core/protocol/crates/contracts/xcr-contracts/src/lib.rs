@@ -69,6 +69,7 @@ pub mod oracle_feeds;
 pub mod order_book;
 pub mod paychan;
 pub mod polls;
+pub mod recurring_mandates;
 pub mod restricted_keys;
 pub mod session_keys;
 pub mod smart_order_router;
