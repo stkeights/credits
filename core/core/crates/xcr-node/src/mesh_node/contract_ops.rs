@@ -118,6 +118,7 @@ pub(super) fn is_safety_contract_op(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
             | NodeRpcRequest::CloseOfflineAllowance { .. }
             | NodeRpcRequest::ReclaimDrop { .. }
+            | NodeRpcRequest::UndoOrCancelRecurringMandate { .. }
             | NodeRpcRequest::ExecuteLimitedKey {
                 is_revoke: true,
                 ..
@@ -166,7 +167,10 @@ pub(super) fn contract_op_fee_bits(req: &NodeRpcRequest) -> u64 {
         | NodeRpcRequest::BindTradeKey { fee, .. }
         | NodeRpcRequest::OpenOfflineAllowance { fee, .. }
         | NodeRpcRequest::CreateCancellableSend { fee, .. }
-        | NodeRpcRequest::RegisterCopilot { fee, .. } => fee.bits(),
+        | NodeRpcRequest::RegisterCopilot { fee, .. }
+        | NodeRpcRequest::CreateRecurringMandate { fee, .. }
+        | NodeRpcRequest::PullRecurringMandate { fee, .. }
+        | NodeRpcRequest::UndoOrCancelRecurringMandate { fee, .. } => fee.bits(),
         NodeRpcRequest::VaultDeposit(w) => w.fee.bits(),
         NodeRpcRequest::VaultQueueWithdrawal(w) => w.fee.bits(),
         NodeRpcRequest::SetLegacySplitPolicy(w) => w.fee.bits(),
@@ -330,7 +334,7 @@ impl ContractOps {
         log.rewrite(bodies.iter().map(Vec::as_slice));
     }
 
-    fn body(&self, id: &Hash32) -> Option<&[u8]> {
+    pub(crate) fn body(&self, id: &Hash32) -> Option<&[u8]> {
         self.held
             .get(id)
             .map(|op| op.encoded.as_slice())
@@ -444,9 +448,24 @@ impl ContractOps {
 
     /// The eligible operations in priority order (`SR-05`, `SR-17`): delegates to
     /// [`Self::eligible_in_order_for_epoch`] with [`Hash32::ZERO`] (no intra-pool seed permutation).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wanted_in_order(&self) -> Vec<Hash32> {
         self.eligible_in_order_for_epoch(&Hash32::ZERO)
+    }
+
+    /// Eligible held operation IDs ordered for sketch advertisement (`IFR-20`).
+    pub(crate) fn eligible_ids(&self) -> Vec<Hash32> {
+        self.wanted_in_order()
+    }
+
+    /// All held and recently sealed operation IDs whose bodies this node already has (`IFR-20`).
+    pub(crate) fn known_ids(&self) -> Vec<Hash32> {
+        let mut ids: Vec<Hash32> = self.held.keys().copied().collect();
+        for (_, id, _) in &self.sealed {
+            if !self.held.contains_key(id) {
+                ids.push(*id);
+            }
+        }
+        ids
     }
 
     /// Eligible operations ordered for a seal under `epoch_seed` (`SR-05`, `SR-17`, `SR-18`):
@@ -636,7 +655,24 @@ pub(super) fn explicit_operation_spenders(
         | NodeRpcRequest::CreateCancellableSend { sender, .. } => mark(sender),
         NodeRpcRequest::OpenPayChannel { payer, .. }
         | NodeRpcRequest::ConvertingPayment { payer, .. }
-        | NodeRpcRequest::LocalCurrencyPayment { payer, .. } => mark(payer),
+        | NodeRpcRequest::LocalCurrencyPayment { payer, .. }
+        | NodeRpcRequest::CreateRecurringMandate { payer, .. } => mark(payer),
+        NodeRpcRequest::PullRecurringMandate {
+            mandate_id, payee, ..
+        } => {
+            mark(payee);
+            if let Some(m) = ledger.recurring_mandates.get(mandate_id) {
+                mark(&m.payer);
+            }
+        }
+        NodeRpcRequest::UndoOrCancelRecurringMandate {
+            mandate_id, payer, ..
+        } => {
+            mark(payer);
+            if let Some(m) = ledger.recurring_mandates.get(mandate_id) {
+                mark(&m.payee);
+            }
+        }
         NodeRpcRequest::LockScriptVault { depositor, .. } => mark(depositor),
         NodeRpcRequest::ExecuteLimitedKey {
             grant_bytes,
@@ -1114,15 +1150,47 @@ impl NodeState {
             .admit(id, encoded_rpc.clone(), eligible, Instant::now())
             && eligible
         {
-            broadcast_reliable(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
+            self.broadcast_contract_op_gossip(
                 Some(src),
                 &P2pMessage::ContractOp { encoded_rpc },
             );
         }
         Ok(Flow::Continue)
+    }
+
+    /// Relays a contract operation across all peers on small meshes (`<= 4` sessions), or pushes
+    /// immediately to `EAGER_GOSSIP_FANOUT` (`3`) eager peers while marking `sketch_tracker`
+    /// dirty so remaining lazy peers reconcile via `64-bit` short-ID sketches (`IFR-20`).
+    pub(super) fn broadcast_contract_op_gossip(
+        &mut self,
+        exclude: Option<SocketAddr>,
+        msg: &P2pMessage,
+    ) {
+        self.sketch_tracker.mark_ops_dirty();
+        if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
+            broadcast_reliable(
+                &mut self.endpoint,
+                &mut self.sessions,
+                &mut self.gossip_outbox,
+                exclude,
+                msg,
+            );
+        } else {
+            let ready_peers: Vec<SocketAddr> = self
+                .sessions
+                .iter()
+                .filter(|(_, p)| p.hello.is_some())
+                .map(|(&a, _)| a)
+                .collect();
+            let (eager_peers, _) = self.sketch_tracker.partition_peers(&ready_peers, exclude);
+            send_reliable_to_peers(
+                &mut self.endpoint,
+                &mut self.sessions,
+                &mut self.gossip_outbox,
+                &eager_peers,
+                msg,
+            );
+        }
     }
 
     /// A peer asks for operations a seal names: send the ones held here.
@@ -1369,13 +1437,33 @@ impl NodeState {
                 resend.push(op.encoded.clone());
             }
         }
-        for encoded_rpc in resend {
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                None,
-                &P2pMessage::ContractOp { encoded_rpc },
-            );
+        if resend.is_empty() {
+            return;
+        }
+        if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
+            for encoded_rpc in resend {
+                broadcast_encrypted(
+                    &mut self.endpoint,
+                    &mut self.sessions,
+                    None,
+                    &P2pMessage::ContractOp { encoded_rpc },
+                );
+            }
+        } else {
+            self.sketch_tracker.mark_ops_dirty();
+            let ready_peers: Vec<SocketAddr> = self
+                .sessions
+                .iter()
+                .filter(|(_, p)| p.hello.is_some())
+                .map(|(&a, _)| a)
+                .collect();
+            let (eager_peers, _) = self.sketch_tracker.partition_peers(&ready_peers, None);
+            for encoded_rpc in resend {
+                let msg = P2pMessage::ContractOp { encoded_rpc };
+                for &peer_addr in &eager_peers {
+                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_addr, &msg);
+                }
+            }
         }
     }
 }
@@ -1763,5 +1851,141 @@ mod tests {
             saw_non_fee_order,
             "epoch-seeded intra-pool hash ordering must defeat fee-density bracketing"
         );
+    }
+
+    #[test]
+    fn recurring_mandates_route_track_seal_spenders_and_prioritize_undo_cancel_safety_lane() {
+        let dir = std::env::temp_dir().join(format!("xcr_node_mandate_ifr18_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ledger = PersistentLedger::open(dir.join("mandate.wal")).unwrap();
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+
+        let payer_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x51; 32]);
+        let payee_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x52; 32]);
+        let payer = payer_kp.address();
+        let payee = payee_kp.address();
+
+        for kp in [&payer_kp, &payee_kp] {
+            ledger
+                .append(WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(
+                        Amount::from_credits(50).unwrap(),
+                        Amount::from_credits(50).unwrap(),
+                    ),
+                })
+                .unwrap();
+        }
+
+        let mandate_id = id(0x71);
+        ledger
+            .append(WalRecord::UpsertRecurringMandate {
+                tx_id: mandate_id,
+                mandate: xcr_wal_store::StoredRecurringMandate {
+                    mandate_id,
+                    payer,
+                    payer_pubkey: payer_kp.public_key(),
+                    payee,
+                    max_amount_per_period: Amount::from_credits(5).unwrap(),
+                    period_secs: 30 * 86_400,
+                    created_unix: 1_700_000_000,
+                    expires_unix: 1_730_000_000,
+                    undo_window_secs: 86_400,
+                    deposit_bond: Amount::from_bits(100_000),
+                    last_pulled_period: None,
+                    escrowed_pull: None,
+                    closed: false,
+                },
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            })
+            .unwrap();
+
+        let create_req = NodeRpcRequest::CreateRecurringMandate {
+            mandate_id,
+            payer,
+            payer_pubkey: payer_kp.public_key(),
+            payee,
+            max_amount_per_period: Amount::from_credits(5).unwrap(),
+            period_secs: 30 * 86_400,
+            expires_unix: 1_730_000_000,
+            undo_window_secs: 86_400,
+            fee: Amount::from_bits(350),
+            salt: [1; 16],
+            signature_bytes: vec![0; 65],
+        };
+        let pull_req = NodeRpcRequest::PullRecurringMandate {
+            pull_id: id(0x72),
+            mandate_id,
+            payee,
+            payee_pubkey: payee_kp.public_key(),
+            amount: Amount::from_credits(3).unwrap(),
+            fee: Amount::from_bits(450),
+            salt: [2; 16],
+            signature_bytes: vec![0; 65],
+        };
+        let undo_req = NodeRpcRequest::UndoOrCancelRecurringMandate {
+            tx_id: id(0x73),
+            mandate_id,
+            is_cancel: false,
+            payer,
+            payer_pubkey: payer_kp.public_key(),
+            fee: Amount::from_bits(100),
+            salt: [3; 16],
+            signature_bytes: vec![0; 65],
+        };
+        let query_req = NodeRpcRequest::GetRecurringMandates { address: payer };
+
+        assert!(is_contract_request(&create_req) && is_contract_operation(&create_req));
+        assert!(is_contract_request(&pull_req) && is_contract_operation(&pull_req));
+        assert!(is_contract_request(&undo_req) && is_contract_operation(&undo_req));
+        assert!(is_contract_request(&query_req) && is_contract_query(&query_req));
+        assert!(!is_contract_operation(&query_req));
+
+        assert!(!is_safety_contract_op(&create_req));
+        assert!(!is_safety_contract_op(&pull_req));
+        assert!(is_safety_contract_op(&undo_req));
+
+        assert_eq!(contract_op_fee_bits(&create_req), 350);
+        assert_eq!(contract_op_fee_bits(&pull_req), 450);
+        assert_eq!(contract_op_fee_bits(&undo_req), 100);
+
+        assert_eq!(
+            explicit_operation_spenders(&chain, &create_req, &ledger),
+            BTreeSet::from([payer])
+        );
+        assert_eq!(
+            explicit_operation_spenders(&chain, &pull_req, &ledger),
+            BTreeSet::from([payer, payee])
+        );
+        assert_eq!(
+            explicit_operation_spenders(&chain, &undo_req, &ledger),
+            BTreeSet::from([payer, payee])
+        );
+
+        // Safety lane priority: low-fee `UndoOrCancelRecurringMandate` leads high-fee commercial ops!
+        let mut ops = ContractOps::default();
+        let now = Instant::now();
+        let high_commercial = NodeRpcRequest::CreateRecurringMandate {
+            mandate_id,
+            payer,
+            payer_pubkey: payer_kp.public_key(),
+            payee,
+            max_amount_per_period: Amount::from_credits(5).unwrap(),
+            period_secs: 30 * 86_400,
+            expires_unix: 1_730_000_000,
+            undo_window_secs: 86_400,
+            fee: Amount::from_bits(99_000),
+            salt: [1; 16],
+            signature_bytes: vec![0; 65],
+        }
+        .encode();
+        ops.admit(id(0x81), high_commercial, true, now);
+        ops.admit(id(0x82), undo_req.encode(), true, now);
+        assert_eq!(ops.eligible_ids(), vec![id(0x82), id(0x81)]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

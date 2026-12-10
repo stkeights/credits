@@ -937,11 +937,17 @@ fn full_scan_audit(ledger: &PersistentLedger) -> (u128, SupplyCheckReport, u32, 
         .filter(|s| s.is_pending())
         .map(|s| s.amount.bits() as u128)
         .sum();
+    let mandate_u128: u128 = ledger
+        .recurring_mandates
+        .values()
+        .map(|m| m.locked().bits() as u128)
+        .sum();
 
     let locked_u128 = vault_u128
         + pq_u128
         + allow_u128
         + cs_u128
+        + mandate_u128
         + htlc_u128
         + chan_u128
         + sv_u128
@@ -2961,6 +2967,167 @@ fn smuggled_wal_frames_inside_torn_eof_payload_are_truncated_cleanly_node_12() {
 }
 
 
+#[test]
+fn recurring_mandate_with_escrowed_pull_survives_compaction_and_reopen_with_exact_root_and_supply() {
+    let _: u8 = crate::TAG_UPSERT_RECURRING_MANDATE;
+    let dir = env::temp_dir().join(format!("xcr_wal_mandate_ifr18_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("credit.wal");
+
+    let payer_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xA1; 32]);
+    let payee_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xA2; 32]);
+    let payer = payer_kp.address();
+    let payee = payee_kp.address();
+
+    let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: EpochId(3),
+            minted_emission: Amount::from_credits(200).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+    ledger
+        .append(WalRecord::UpsertAccount {
+            address: payer,
+            public_key: payer_kp.public_key(),
+            state: AccountState::new(Amount::from_credits(150).unwrap(), NO_LIMIT),
+        })
+        .unwrap();
+    ledger
+        .append(WalRecord::UpsertAccount {
+            address: payee,
+            public_key: payee_kp.public_key(),
+            state: AccountState::new(Amount::from_credits(50).unwrap(), NO_LIMIT),
+        })
+        .unwrap();
+
+    let open_id = domain_hash("XCR.TEST.IFR18.MANDATE", &[b"open"]);
+    let pull_id = domain_hash("XCR.TEST.IFR18.PULL", &[b"p0"]);
+    let bond = Amount::from_bits(100_000); // 0.10 XCR
+    let pull_amt = Amount::from_credits(12).unwrap();
+    let fee_burned = Amount::from_bits(150);
+    let payer_after_pull = Amount::from_credits(150)
+        .unwrap()
+        .checked_sub(bond)
+        .unwrap()
+        .checked_sub(pull_amt)
+        .unwrap()
+        .checked_sub(fee_burned)
+        .unwrap();
+
+    let open_mandate = crate::StoredRecurringMandate {
+        mandate_id: open_id,
+        payer,
+        payer_pubkey: payer_kp.public_key(),
+        payee,
+        max_amount_per_period: Amount::from_credits(20).unwrap(),
+        period_secs: 30 * 86_400,
+        created_unix: 1_700_000_000,
+        expires_unix: 1_730_000_000,
+        undo_window_secs: 86_400,
+        deposit_bond: bond,
+        last_pulled_period: Some(0),
+        escrowed_pull: Some(crate::PendingMandatePull {
+            pull_id,
+            period_index: 0,
+            amount: pull_amt,
+            pulled_at_unix: 1_700_000_100,
+        }),
+        closed: false,
+    };
+    ledger
+        .append(WalRecord::UpsertRecurringMandate {
+            tx_id: pull_id,
+            mandate: open_mandate.clone(),
+            account_updates: vec![(payer, payer_after_pull)],
+            fee_burned,
+        })
+        .unwrap();
+
+    // Also open and cancel a second mandate to verify pruning + compaction discard closed mandates
+    // without changing `state_merkle_root()` or `supply_check_report()`.
+    let closed_id = domain_hash("XCR.TEST.IFR18.MANDATE", &[b"closed"]);
+    let mut second_mandate = crate::StoredRecurringMandate {
+        mandate_id: closed_id,
+        payer,
+        payer_pubkey: payer_kp.public_key(),
+        payee,
+        max_amount_per_period: Amount::from_credits(5).unwrap(),
+        period_secs: 7 * 86_400,
+        created_unix: 1_700_000_000,
+        expires_unix: 1_710_000_000,
+        undo_window_secs: 3_600,
+        deposit_bond: bond,
+        last_pulled_period: None,
+        escrowed_pull: None,
+        closed: false,
+    };
+    ledger
+        .append(WalRecord::UpsertRecurringMandate {
+            tx_id: closed_id,
+            mandate: second_mandate.clone(),
+            account_updates: vec![(payer, payer_after_pull.checked_sub(bond).unwrap())],
+            fee_burned: Amount::ZERO,
+        })
+        .unwrap();
+    second_mandate.closed = true;
+    let cancel_tx = domain_hash("XCR.TEST.IFR18.CANCEL", &[b"c2"]);
+    ledger
+        .append(WalRecord::UpsertRecurringMandate {
+            tx_id: cancel_tx,
+            mandate: second_mandate,
+            account_updates: vec![(payer, payer_after_pull)],
+            fee_burned: Amount::ZERO,
+        })
+        .unwrap();
+
+    assert_incremental_matches_full_scan(&ledger);
+    let expected_root = ledger.state_merkle_root();
+    let expected_supply = ledger.supply_check_report();
+    assert_eq!(
+        expected_supply.locked_contracts_total,
+        bond.checked_add(pull_amt).unwrap()
+    );
+    assert_eq!(
+        expected_supply
+            .accounts_total
+            .checked_add(expected_supply.locked_contracts_total)
+            .unwrap(),
+        expected_supply.circulating_supply
+    );
+
+    // Pruning evicts the closed mandate while preserving open_mandate, state root, and supply check:
+    assert_eq!(ledger.prune_closed_contracts(1_700_005_000, 3_600), 1);
+    assert_eq!(ledger.recurring_mandates.len(), 1);
+    assert_eq!(ledger.recurring_mandates.get(&open_id), Some(&open_mandate));
+    assert_eq!(ledger.state_merkle_root(), expected_root);
+    assert_eq!(ledger.supply_check_report(), expected_supply);
+    assert_incremental_matches_full_scan(&ledger);
+
+    // Compact checkpoint + reopen preserves bit-exact root, supply check, and escrowed_pull:
+    ledger.compact_checkpoint().unwrap();
+    assert_eq!(ledger.state_merkle_root(), expected_root);
+    assert_eq!(ledger.supply_check_report(), expected_supply);
+    drop(ledger);
+
+    let reopened = PersistentLedger::open(&wal_path).unwrap();
+    assert_eq!(reopened.recurring_mandates.len(), 1);
+    assert_eq!(
+        reopened.recurring_mandates.get(&open_id),
+        Some(&open_mandate)
+    );
+    assert_eq!(reopened.state_merkle_root(), expected_root);
+    assert_eq!(reopened.supply_check_report(), expected_supply);
+    assert_incremental_matches_full_scan(&reopened);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
 /// Unrecoverable RAID heal damage must fail [`PersistentLedger::open`], not be discarded.
 #[test]
 fn open_fails_closed_when_parity_heal_exceeds_two_bad_sectors() {
@@ -2971,8 +3138,6 @@ fn open_fails_closed_when_parity_heal_exceeds_two_bad_sectors() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let wal = dir.join("credit.wal");
-    // Arbitrary sector-aligned bytes: heal runs before WAL header validation when the file
-    // exists, so unrecoverable stripe damage must stop open before replay.
     let original: Vec<u8> = (0..3 * SCRUB_SECTOR_BYTES)
         .map(|i| (i.wrapping_mul(73) ^ (i >> 5)) as u8)
         .collect();
