@@ -85,7 +85,6 @@ pub mod subscriptions;
 pub mod vault_ledger;
 pub mod wallet_keys;
 pub mod wallet_notebook;
-pub mod watch_only;
 pub mod wots_leaf_store;
 
 pub use xcr_codec::hex;
@@ -93,8 +92,8 @@ pub use xcr_contracts::{
     account_registration, amm_pools, atomic_swap_offers, bundles, burn_receipts, cancellable_sends,
     cheques, cosigner_cancel, credscript, deposit_filter, drops, fee_sponsorship, fiat_indexed_pay,
     free_transfers, group_pledges, held_payments, htlc, inheritance, lanes, metered_cheques,
-    milestone_pledges, offline_allowance, oracle_feeds, order_book, paychan, polls,
-    recurring_mandates, session_keys, smart_order_router, token_payments, tokens, vault,
+    milestone_pledges, offline_allowance, oracle_feeds, order_book, paychan, polls, session_keys,
+    smart_order_router, token_payments, tokens, vault,
 };
 pub use xcr_release::{desktop_update, node_update};
 pub use xcr_secrets::admin_cookie;
@@ -122,10 +121,8 @@ pub use admin_cookie::{
     register_local_admin_token, resolve_admin_token_for_node, set_explicit_admin_cookie_path,
 };
 pub use amm_pools::{
-    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STABLE_BPS, POOL_FEE_TIER_STANDARD_BPS,
-    POOL_FEE_TIER_VOLATILE_BPS, is_canonical_pool_fee_tier, isqrt_u128, pool_key_for_tier,
-    pool_liquidity_digest, pool_matching_units, pool_swap_out, pool_swap_out_with_fee_bps,
-    resolve_base_asset_and_tier, sign_pool_liquidity, verify_pool_sig,
+    isqrt_u128, pool_liquidity_digest, pool_matching_units, pool_swap_out, sign_pool_liquidity,
+    verify_pool_sig,
 };
 pub use atomic_swap_offers::{
     AtomicSwapOffer, EVM_SWAP_CONTRACT_AUDITED, EVM_SWAPS_CLOSED_ON_MAINNET,
@@ -340,12 +337,6 @@ pub use recipient_shield::{
     ShieldPolicy, ShieldReason, ShieldedSend, ShieldedSendNote, UndoCode, Ward, clamp_window,
     network_window_limits, undo_token,
 };
-pub use recurring_mandates::{
-    MANDATE_DEPOSIT_BOND_BITS, MAX_MANDATE_PERIOD_SECS, MAX_MANDATE_UNDO_WINDOW_SECS,
-    MIN_MANDATE_PERIOD_SECS, RecurringMandateTerms, create_mandate_digest, pull_mandate_digest,
-    sign_create_mandate, sign_pull_mandate, sign_undo_or_cancel_mandate,
-    undo_or_cancel_mandate_digest, verify_mandate_sig, verify_mandate_sig_in,
-};
 pub use reed_solomon_backup::{
     CENTURY_BACKUP_DATA_GROUPS, CENTURY_BACKUP_PARITY_GROUPS, CENTURY_BACKUP_TOTAL_GROUPS,
     CENTURY_BACKUP_URI_PREFIX, CenturyBackupError, encode_century_backup_uri,
@@ -374,10 +365,10 @@ pub use session_keys::{
 };
 pub use shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
 pub use silent_sos::{
-    AlertState, CancelTicket, DEFAULT_SOS_TICKETS, GuardianBook, GuardianPack, MAX_SOS_GUARDIANS,
-    MAX_SOS_TICKETS, SOS_KIT_FILE_LEN, SOS_MEMO_CHARS, SOS_PACK_PREFIX, SosAlert, SosError,
-    SosGuardian, SosKit, SosMessage, SosReason, SosVerdict, Ward as SosWard, looks_like_sos_memo,
-    sos_courier_seed, sos_cover_bytes, sos_vault_tag,
+    AlertState, CancelTicket, DEFAULT_SOS_TICKETS, GuardianBook, GuardianPack, KitOpenError,
+    MAX_SOS_GUARDIANS, MAX_SOS_TICKETS, SOS_KIT_FILE_LEN, SOS_MEMO_CHARS, SOS_PACK_PREFIX,
+    SosAlert, SosError, SosGuardian, SosKit, SosMessage, SosReason, SosVerdict, Ward as SosWard,
+    looks_like_sos_memo, sos_courier_seed, sos_cover_bytes, sos_vault_tag,
 };
 pub use smart_order_router::{
     BestPriceQuote, BookLevel, SwapVenue, best_price_swap_digest, quote_best_price_swap,
@@ -410,11 +401,6 @@ pub use wallet_keys::{
 };
 pub use wallet_notebook::{
     AlertSettings, Contact, Envelope, LimitStatus, PaidTo, Spend, WalletNotebook, month_of,
-};
-pub use watch_only::{
-    AnnouncedStealthRecord, MAX_WATCH_HANDLE_BYTES, WATCH_ONLY_CHECKSUM_TAG,
-    WATCH_ONLY_FILE_MAGIC, WATCH_ONLY_URI_PREFIX, WATCH_ONLY_URI_VERSION, WatchOnlyDescriptor,
-    WatchedStealthReceipt,
 };
 pub use wots_leaf_store::FileLeafStore;
 pub use xcr_crypto::{
@@ -1019,89 +1005,6 @@ mod tests {
         assert_eq!((leaf(&a), leaf(&b)), (0, 1));
         assert!(guardian.verify(b"recover #1", &a));
         assert!(guardian.verify(b"recover #2", &b));
-    }
-
-    #[test]
-    fn reexports_multi_tier_pool_and_recurring_mandate_helpers() {
-        let base = Hash32([0x5a; 32]);
-        assert_eq!(
-            CANONICAL_POOL_FEE_TIERS_BPS,
-            [
-                POOL_FEE_TIER_STABLE_BPS,
-                POOL_FEE_TIER_STANDARD_BPS,
-                POOL_FEE_TIER_VOLATILE_BPS
-            ]
-        );
-        assert!(is_canonical_pool_fee_tier(POOL_FEE_TIER_STABLE_BPS));
-        let k5 = pool_key_for_tier(&base, POOL_FEE_TIER_STABLE_BPS).unwrap();
-        assert_eq!(
-            resolve_base_asset_and_tier(&k5, [&base]),
-            Some((base, POOL_FEE_TIER_STABLE_BPS))
-        );
-        assert!(
-            pool_swap_out_with_fee_bps(10_000_000, 10_000, 1_000_000, POOL_FEE_TIER_STABLE_BPS)
-                > pool_swap_out_with_fee_bps(
-                    10_000_000,
-                    10_000,
-                    1_000_000,
-                    POOL_FEE_TIER_VOLATILE_BPS
-                )
-        );
-
-        let payer_seed = [0x41; 32];
-        let payee_seed = [0x42; 32];
-        let payee = account_keypair(&payee_seed).address();
-        let fee = Amount::from_bits(120);
-        let (terms, mandate_id, sig) = sign_create_mandate(
-            &TEST_CHAIN,
-            &payer_seed,
-            &payee,
-            Amount::from_credits(10).unwrap(),
-            MIN_MANDATE_PERIOD_SECS.max(86_400).min(MAX_MANDATE_PERIOD_SECS),
-            1_950_000_000,
-            MAX_MANDATE_UNDO_WINDOW_SECS.min(86_400),
-            fee,
-            [3; 16],
-        )
-        .unwrap();
-        assert_eq!(terms.deposit_bond.bits(), MANDATE_DEPOSIT_BOND_BITS);
-        assert_eq!(create_mandate_digest(&TEST_CHAIN, &terms), mandate_id);
-        assert!(verify_mandate_sig(&terms.payer_pubkey, &terms.payer, &mandate_id, &sig));
-
-        let (puller, puller_pk, pull_id, pull_sig) = sign_pull_mandate(
-            &TEST_CHAIN,
-            &payee_seed,
-            &mandate_id,
-            Amount::from_credits(5).unwrap(),
-            fee,
-            [4; 16],
-        );
-        assert_eq!(
-            pull_mandate_digest(
-                &TEST_CHAIN,
-                &mandate_id,
-                &puller,
-                Amount::from_credits(5).unwrap(),
-                fee,
-                &[4; 16]
-            ),
-            pull_id
-        );
-        assert!(verify_mandate_sig_in(
-            &xcr_contracts::key_rotation::NotRotated,
-            &puller_pk,
-            &puller,
-            &pull_id,
-            &pull_sig
-        ));
-
-        let (canceller, canceller_pk, cancel_id, cancel_sig) =
-            sign_undo_or_cancel_mandate(&TEST_CHAIN, &payer_seed, &mandate_id, true, fee, [5; 16]);
-        assert_eq!(
-            undo_or_cancel_mandate_digest(&TEST_CHAIN, &mandate_id, true, &canceller, fee, &[5; 16]),
-            cancel_id
-        );
-        assert!(verify_mandate_sig(&canceller_pk, &canceller, &cancel_id, &cancel_sig));
     }
 
     type EphemeralStoreForTest = xcr_crypto::EphemeralLeafStore;

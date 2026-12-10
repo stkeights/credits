@@ -291,13 +291,13 @@ fn certified_payments_survive_a_restart_until_sealed_states_pass_them() {
     let sender = Address::from_bytes([0x11; 32]);
     let count = 600u64;
     {
-        let mut tracker = CommitTracker::open(&dir);
+        let mut tracker = CommitTracker::open(&dir).unwrap();
         for nonce in 0..count {
             tracker.record_committed(&certified(&transfer(nonce), &comm, &mut kps[..3]));
         }
         assert_eq!(tracker.by_sender_nonce.len(), count as usize);
     }
-    let mut tracker = CommitTracker::open(&dir);
+    let mut tracker = CommitTracker::open(&dir).unwrap();
     assert_eq!(tracker.by_sender_nonce.len(), count as usize);
     let first = tracker.by_sender_nonce[&(sender, 0)];
     assert_eq!(tracker.by_id[&first].tx.id, transfer(0).id);
@@ -316,7 +316,7 @@ fn certified_payments_survive_a_restart_until_sealed_states_pass_them() {
     assert!(tracker.by_sender_nonce.contains_key(&(sender, 100)));
     assert_eq!(tracker.by_id.len(), (count - 100) as usize);
     drop(tracker);
-    let tracker = CommitTracker::open(&dir);
+    let tracker = CommitTracker::open(&dir).unwrap();
     assert_eq!(tracker.by_sender_nonce.len(), (count - 100) as usize);
     let _ = fs::remove_dir_all(&dir);
 }

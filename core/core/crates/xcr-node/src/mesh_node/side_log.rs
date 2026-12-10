@@ -71,12 +71,18 @@ fn frame(domain: &str, body: &[u8], out: &mut Vec<u8>) {
 
 impl SideLog {
     /// Opens the file at `path` and reads its records, in the order they were written.
+    /// A missing file is an empty log. Any other read error is returned and the file is left
+    /// alone — never rewritten as empty from a permission or I/O failure.
     pub(super) fn open(
         path: PathBuf,
         magic: [u8; 8],
         domain: &'static str,
-    ) -> (Self, Vec<Vec<u8>>) {
-        let bytes = fs::read(&path).unwrap_or_default();
+    ) -> io::Result<(Self, Vec<Vec<u8>>)> {
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         let mut bodies = Vec::new();
         let mut kept = 0;
         if bytes.get(..magic.len()) == Some(&magic[..]) {
@@ -111,7 +117,7 @@ impl SideLog {
             // A torn or corrupt tail, or a file of another kind: keep what was read.
             log.rewrite(bodies.iter().map(Vec::as_slice));
         }
-        (log, bodies)
+        Ok((log, bodies))
     }
 
     /// Adds a record. A write that fails is dropped: the record is only lost on restart.

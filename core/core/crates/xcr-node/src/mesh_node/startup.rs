@@ -179,39 +179,18 @@ pub(super) fn build_mesh_node_state(
     let local_reward_pk =
         resolve_epoch_reward_pubkey(&cfg.data_dir, active_epoch, &ledger, &fallback_node_pubkey);
     let mut active_epoch_seed = derive_epoch_seed(cfg.network, active_epoch, &Hash32::ZERO);
-    let rehearse = genesis::devnet_genesis_standby_rehearsal(cfg.network);
-    let mut standby_locked = (cfg.network == NetworkProfile::Mainnet || rehearse)
+    let mut standby_locked = cfg.network == NetworkProfile::Mainnet
         && ledger.circulating_supply.is_zero()
         && ledger.latest_epoch == EpochId(0);
     // Mainnet leaves standby in exactly one way: a Bitcoin header chain that
     // `VerifiableGenesisBeacon::from_mainnet_bitcoin_chain` accepts against the checkpoint
     // compiled into this release. A proof kept from an earlier run is checked again like any
     // other; a bare block hash (the old `genesis_beacon.txt` and `--genesis-beacon`) unlocks
-    // nothing. The local-devnet rehearsal uses a separate easy checkpoint and never this path.
+    // nothing.
     let mut genesis_proof: Option<GenesisUnlock> = None;
     let beacon_file = cfg.data_dir.join("genesis_beacon.txt");
     let genesis_headers_file = cfg.data_dir.join("genesis_headers.bin");
-    if rehearse
-        && let Ok(raw_hdrs) = fs::read(&genesis_headers_file)
-        && let Some(proof) = BitcoinGenesisChainProof::from_bytes(&raw_hdrs)
-        && let Ok((b, crossing)) =
-            VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(
-                current_unix_secs(),
-                &proof,
-            )
-    {
-        if standby_locked {
-            active_epoch_seed = b.derive_epoch0_seed();
-            standby_locked = false;
-            println!(
-                "[GENESIS] devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"
-            );
-        }
-        genesis_proof = Some(GenesisUnlock {
-            proof: proof.canonical(&crossing),
-            crossing_hash: crossing.block_hash,
-        });
-    } else if cfg.network == NetworkProfile::Mainnet
+    if cfg.network == NetworkProfile::Mainnet
         && let Ok(raw_hdrs) = fs::read(&genesis_headers_file)
         && let Some(proof) = BitcoinGenesisChainProof::from_bytes(&raw_hdrs)
         && let Ok((b, crossing)) =
@@ -226,11 +205,6 @@ pub(super) fn build_mesh_node_state(
             proof: proof.canonical(&crossing),
             crossing_hash: crossing.block_hash,
         });
-    }
-    if rehearse && standby_locked {
-        println!(
-            "[GENESIS] devnet rehearsal standby: Epoch 0 is locked until the rehearsal Bitcoin header chain verifies"
-        );
     }
     let btc_proof_rx = if standby_locked && MAINNET_BTC_GENESIS_CHECKPOINT.is_some() {
         let (tx, rx) = mpsc::channel::<BitcoinGenesisChainProof>();
@@ -369,7 +343,7 @@ pub(super) fn build_mesh_node_state(
         cfg.network.chain_domain(),
         cfg.network,
         active_epoch,
-    );
+    )?;
     let epoch0_seed = match seal_chain.genesis() {
         Some(genesis) => genesis.header.epoch_seed,
         None if active_epoch == EpochId(0) => active_epoch_seed,
@@ -442,9 +416,9 @@ pub(super) fn build_mesh_node_state(
     let in_flight_peer_votes: BTreeMap<Hash32, Vec<(SocketAddr, u64)>> = BTreeMap::new();
     let in_flight_client_txs: BTreeSet<Hash32> = BTreeSet::new();
     let pool_book = PoolSpendBook::open(&cfg.data_dir);
-    let mut commit_tracker = CommitTracker::open(&cfg.data_dir);
+    let mut commit_tracker = CommitTracker::open(&cfg.data_dir)?;
     commit_tracker.note_epoch_opened(active_epoch, last_seal_time_unix);
-    let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir);
+    let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir)?;
     let mut handshake_counter = 1u64;
     let last_maintenance = Instant::now() - Duration::from_secs(1);
     let last_wal_flush = Instant::now();
@@ -616,7 +590,6 @@ pub(super) fn build_mesh_node_state(
         sessions,
         share_dag,
         share_meta,
-        sketch_tracker: xcr_p2p::GossipSketchTracker::for_node(&local_address),
         standby_locked,
         stark_pool: PoolStarkVerifierPool::new(),
         stealth_announcements,

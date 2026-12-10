@@ -84,8 +84,8 @@ use xcr_crypto::{
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, VaultCancelWire};
 use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::silent_sos::{
-    AlertState, GuardianBook, GuardianPack, SosAlert, SosGuardian, SosKit, SosMessage, SosReason,
-    SosVerdict, Ward, sos_courier_seed,
+    AlertState, GuardianBook, GuardianPack, KitOpenError, SosAlert, SosGuardian, SosKit, SosMessage,
+    SosReason, SosVerdict, Ward, sos_courier_seed,
 };
 use xcr_sdk::{
     EncryptedActivityLog, SOS_KIT_FILE_LEN, is_paired_wallet_bytes, open_paired_wallet,
@@ -146,18 +146,59 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 // Owner: the kit
 // ---------------------------------------------------------------------------------------------
 
-/// Makes sure a kit-sized file is at `kit_path`: random bytes if there is none (or something of
-/// the wrong size). Never touches a file that is already there, so it never changes a date.
+/// Makes sure a kit-sized file is at `kit_path`: random bytes if there is none. Never touches a
+/// file that is already there (including a wrong-sized or unreadable one), so a damaged kit is
+/// not silently replaced with cover bytes.
 pub fn ensure_cover(kit_path: &Path) {
-    let present = fs::metadata(kit_path).is_ok_and(|m| m.len() == SOS_KIT_FILE_LEN as u64);
-    if !present {
-        let _ = write_atomically(kit_path, &sos_cover_bytes());
+    match fs::metadata(kit_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let _ = write_atomically(kit_path, &sos_cover_bytes());
+        }
+        Err(_) | Ok(_) => {}
     }
 }
 
-/// The kit at `kit_path`, if `seed` opens it. `None` for anything else.
+/// How a kit file opened (or failed to), so callers can refuse to overwrite damaged I/O
+/// without collapsing that into “no kit” the way a cover file or wrong seed must.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KitOpen {
+    /// No file at the path.
+    Missing,
+    /// Read failed, wrong length, or AEAD succeeded and the plaintext would not decode — never
+    /// overwrite with a fresh kit.
+    Unreadable(String),
+    /// Correct length but this seed cannot open it (cover bytes, wrong seed, or bit-rot).
+    /// Those three stay cryptographically opaque by design.
+    WrongKey,
+    /// Opened with this seed.
+    Open(SosKit),
+}
+
+/// Classifies the kit at `kit_path` for `seed` without inventing an empty kit on I/O failure.
+pub fn classify_kit(kit_path: &Path, seed: &[u8; 32]) -> KitOpen {
+    match fs::read(kit_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => KitOpen::Missing,
+        Err(e) => KitOpen::Unreadable(e.to_string()),
+        Ok(raw) => match SosKit::try_open(&raw, seed) {
+            Ok(kit) => KitOpen::Open(kit),
+            Err(KitOpenError::WrongKey) => KitOpen::WrongKey,
+            Err(KitOpenError::WrongLength) => KitOpen::Unreadable(format!(
+                "kit file is {} bytes; expected {SOS_KIT_FILE_LEN}",
+                raw.len()
+            )),
+            Err(KitOpenError::Malformed) => KitOpen::Unreadable(String::from(
+                "kit opened under this seed but the plaintext would not decode",
+            )),
+        },
+    }
+}
+
+/// The kit at `kit_path`, if `seed` opens it. `None` for missing, wrong-key, or unreadable files.
 fn open_kit(kit_path: &Path, seed: &[u8; 32]) -> Option<SosKit> {
-    SosKit::open(&fs::read(kit_path).ok()?, seed)
+    match classify_kit(kit_path, seed) {
+        KitOpen::Open(kit) => Some(kit),
+        _ => None,
+    }
 }
 
 fn save_kit(kit_path: &Path, decoy_seed: &[u8; 32], kit: &SosKit) -> Result<(), String> {
@@ -211,7 +252,16 @@ pub fn enrol_guardian(
     tickets: u16,
     now_unix: u64,
 ) -> Result<Enrolment, String> {
-    let mut kit = open_kit(kit_path, decoy_seed).unwrap_or_default();
+    let mut kit = match classify_kit(kit_path, decoy_seed) {
+        // Cover bytes and a missing file may start a fresh kit. A damaged file must not.
+        KitOpen::Missing | KitOpen::WrongKey => SosKit::default(),
+        KitOpen::Open(kit) => kit,
+        KitOpen::Unreadable(why) => {
+            return Err(format!(
+                "SOS kit is unreadable and will not be overwritten: {why}"
+            ));
+        }
+    };
     let mut owner = xcr_sdk::account_keypair(decoy_seed);
     let vault_owner = owner.address();
     let key = os_random_32();
@@ -248,9 +298,14 @@ pub fn enrol_guardian(
 }
 
 /// The kit as the owner set it up: guardians and the payment size that raises the alarm.
-/// Empty when there is none.
-pub fn kit(kit_path: &Path, decoy_seed: &[u8; 32]) -> SosKit {
-    open_kit(kit_path, decoy_seed).unwrap_or_default()
+/// Empty when missing or WrongKey (cover / other seed) so a real-wallet open never learns that a
+/// decoy kit is present. Unreadable kits are an error — use [`classify_kit`] for typed detail.
+pub fn kit(kit_path: &Path, decoy_seed: &[u8; 32]) -> Result<SosKit, String> {
+    match classify_kit(kit_path, decoy_seed) {
+        KitOpen::Missing | KitOpen::WrongKey => Ok(SosKit::default()),
+        KitOpen::Open(kit) => Ok(kit),
+        KitOpen::Unreadable(why) => Err(format!("SOS kit is unreadable: {why}")),
+    }
 }
 
 /// Forgets a guardian. With the last one gone the file goes back to random bytes.
@@ -259,7 +314,15 @@ pub fn remove_guardian(
     decoy_seed: &[u8; 32],
     label: &str,
 ) -> Result<SosGuardian, String> {
-    let mut kit = open_kit(kit_path, decoy_seed).ok_or(xcr_sdk::SosError::NotFound.to_string())?;
+    let mut kit = match classify_kit(kit_path, decoy_seed) {
+        KitOpen::Open(kit) => kit,
+        KitOpen::Missing | KitOpen::WrongKey => {
+            return Err(xcr_sdk::SosError::NotFound.to_string());
+        }
+        KitOpen::Unreadable(why) => {
+            return Err(format!("SOS kit is unreadable: {why}"));
+        }
+    };
     let gone = kit.remove(label).map_err(|e| e.to_string())?;
     if kit.guardians.is_empty() {
         write_atomically(kit_path, &sos_cover_bytes())
@@ -276,9 +339,13 @@ pub fn set_transfer_threshold(
     decoy_seed: &[u8; 32],
     min_transfer: Amount,
 ) -> Result<(), String> {
-    let mut kit = open_kit(kit_path, decoy_seed)
-        .filter(|k| !k.guardians.is_empty())
-        .ok_or("Enrol a guardian first.")?;
+    let mut kit = match classify_kit(kit_path, decoy_seed) {
+        KitOpen::Open(kit) if !kit.guardians.is_empty() => kit,
+        KitOpen::Unreadable(why) => {
+            return Err(format!("SOS kit is unreadable: {why}"));
+        }
+        _ => return Err(String::from("Enrol a guardian first.")),
+    };
     kit.min_transfer = min_transfer;
     save_kit(kit_path, decoy_seed, &kit)
 }
@@ -1327,6 +1394,69 @@ mod tests {
     }
 
     #[test]
+    fn kit_open_classes_missing_wrong_key_and_refuses_unreadable_overwrite() {
+        let dir = temp("kit-class");
+        let kit_path = dir.join("credit.sos");
+        let decoy = [7u8; 32];
+        let other = [9u8; 32];
+
+        assert_eq!(classify_kit(&kit_path, &decoy), KitOpen::Missing);
+
+        // Wrong length is Unreadable: enrol must not invent a fresh kit over it.
+        fs::write(&kit_path, [0u8; 16]).unwrap();
+        assert!(matches!(
+            classify_kit(&kit_path, &decoy),
+            KitOpen::Unreadable(_)
+        ));
+        let before = fs::read(&kit_path).unwrap();
+        let ana = xcr_sdk::stealth_keypair(&[1u8; 32]);
+        let err = enrol_guardian(
+            &kit_path,
+            &decoy,
+            &ana.meta_address(),
+            "Ana",
+            "Sam",
+            1,
+            2,
+            1_800_000_000,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unreadable"),
+            "enrol must refuse unreadable kits: {err}"
+        );
+        assert_eq!(fs::read(&kit_path).unwrap(), before, "file must be untouched");
+        // ensure_cover must also leave wrong-sized damage alone.
+        ensure_cover(&kit_path);
+        assert_eq!(fs::read(&kit_path).unwrap(), before, "cover must not overwrite");
+
+        // Cover bytes are WrongKey (not Missing): enrol may replace them with a sealed kit.
+        fs::remove_file(&kit_path).unwrap();
+        ensure_cover(&kit_path);
+        assert_eq!(classify_kit(&kit_path, &decoy), KitOpen::WrongKey);
+        assert_eq!(classify_kit(&kit_path, &other), KitOpen::WrongKey);
+        enrol_guardian(
+            &kit_path,
+            &decoy,
+            &ana.meta_address(),
+            "Ana",
+            "Sam",
+            1,
+            2,
+            1_800_000_000,
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_kit(&kit_path, &decoy),
+            KitOpen::Open(_)
+        ));
+        assert_eq!(classify_kit(&kit_path, &other), KitOpen::WrongKey);
+        assert!(kit(&kit_path, &decoy).unwrap().guardians.len() == 1);
+        assert!(kit(&kit_path, &other).unwrap().guardians.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn kit_file_is_the_same_size_enrolled_or_not_and_is_left_alone_once_there() {
         let dir = temp("kit");
         let kit_path = dir.join("credit.sos");
@@ -1360,8 +1490,8 @@ mod tests {
         let sealed = fs::read(&kit_path).unwrap();
         assert_eq!(sealed.len(), SOS_KIT_FILE_LEN);
         // Only the decoy's seed opens it; the real wallet's doesn't.
-        assert_eq!(kit(&kit_path, &decoy).guardians.len(), 1);
-        assert!(kit(&kit_path, &real).guardians.is_empty());
+        assert_eq!(kit(&kit_path, &decoy).unwrap().guardians.len(), 1);
+        assert!(kit(&kit_path, &real).unwrap().guardians.is_empty());
         ensure_cover(&kit_path);
         assert_eq!(fs::read(&kit_path).unwrap(), sealed, "not rewritten");
 
@@ -1397,7 +1527,7 @@ mod tests {
 
         set_transfer_threshold(&kit_path, &decoy, Amount::from_credits(5).unwrap()).unwrap();
         assert_eq!(
-            kit(&kit_path, &decoy).min_transfer,
+            kit(&kit_path, &decoy).unwrap().min_transfer,
             Amount::from_credits(5).unwrap()
         );
         assert!(set_transfer_threshold(&kit_path, &real, Amount::ZERO).is_err());

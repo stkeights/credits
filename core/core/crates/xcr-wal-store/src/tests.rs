@@ -2959,3 +2959,39 @@ fn smuggled_wal_frames_inside_torn_eof_payload_are_truncated_cleanly_node_12() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+/// Unrecoverable RAID heal damage must fail [`PersistentLedger::open`], not be discarded.
+#[test]
+fn open_fails_closed_when_parity_heal_exceeds_two_bad_sectors() {
+    let dir = env::temp_dir().join(format!(
+        "xcr_wal_heal_fail_closed_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+    // Arbitrary sector-aligned bytes: heal runs before WAL header validation when the file
+    // exists, so unrecoverable stripe damage must stop open before replay.
+    let original: Vec<u8> = (0..3 * SCRUB_SECTOR_BYTES)
+        .map(|i| (i.wrapping_mul(73) ^ (i >> 5)) as u8)
+        .collect();
+    fs::write(&wal, &original).unwrap();
+    write_wal_parity_sidecar(&wal).unwrap();
+    let mut too_many = original.clone();
+    for sector in 0..3 {
+        too_many[sector * SCRUB_SECTOR_BYTES] ^= 0xff;
+    }
+    fs::write(&wal, &too_many).unwrap();
+    let err = match PersistentLedger::open(&wal) {
+        Ok(_) => panic!("unrecoverable heal must block open"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("exceeds 2"),
+        "unexpected open error: {err}"
+    );
+    assert_eq!(fs::read(&wal).unwrap(), too_many, "WAL must be left alone");
+    let _ = fs::remove_dir_all(&dir);
+}

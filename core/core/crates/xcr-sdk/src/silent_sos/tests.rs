@@ -231,6 +231,28 @@ fn guardian(label: &str, seed: u8) -> SosGuardian {
 }
 
 #[test]
+fn kit_try_open_classes_wrong_length_wrong_key_and_open() {
+    let seed = [1u8; 32];
+    let kit = SosKit::default();
+    let file = kit.seal(&seed, [5; 32]);
+    assert_eq!(SosKit::try_open(&file, &seed), Ok(kit));
+    assert_eq!(
+        SosKit::try_open(&file[..16], &seed),
+        Err(KitOpenError::WrongLength)
+    );
+    assert_eq!(
+        SosKit::try_open(&file, &[2u8; 32]),
+        Err(KitOpenError::WrongKey)
+    );
+    let mut flipped = file.clone();
+    flipped[100] ^= 1;
+    assert_eq!(
+        SosKit::try_open(&flipped, &seed),
+        Err(KitOpenError::WrongKey)
+    );
+}
+
+#[test]
 fn kit_file_is_one_size_and_opens_only_with_its_seed() {
     let empty = SosKit::default();
     let mut full = SosKit {
