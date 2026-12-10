@@ -254,6 +254,57 @@ fn rounds_for(len: usize) -> usize {
     }
 }
 
+/// Explicit reject paths (not only "never panic"): unknown tags, empty, and truncated frames.
+#[test]
+fn mesh_decode_rejects_unknown_tag_empty_and_truncated() {
+    assert_eq!(P2pMessage::decode(&[]), None, "empty");
+    assert_eq!(P2pMessage::decode(&[0xff]), None, "unknown single-byte tag");
+    assert_eq!(
+        P2pMessage::decode(&[0xfe, 0x00, 0x01, 0x02]),
+        None,
+        "unknown tag with trailing bytes"
+    );
+    // Take one valid sample and truncate every prefix: all must refuse.
+    let samples = all_messages();
+    let (_, sample) = samples.first().expect("at least one P2P sample");
+    let valid = sample.encode();
+    assert!(P2pMessage::decode(&valid).is_some());
+    for cut in 0..valid.len() {
+        assert_eq!(
+            P2pMessage::decode(&valid[..cut]),
+            None,
+            "truncated at {cut} of {}",
+            valid.len()
+        );
+    }
+}
+
+/// Sync-item framed decode must refuse truncated frames; unknown tags become Unrecognized.
+#[test]
+fn sync_item_decode_rejects_truncated_and_marks_unknown_tag() {
+    let item = SyncItem::FinalizedTx(xcr_primitives::Hash32::from_bytes([7; 32]));
+    let mut framed = Vec::new();
+    item.encode_framed(&mut framed);
+    assert!(SyncItem::decode_framed(&framed, &mut 0).is_some());
+    for cut in 0..framed.len() {
+        let mut pos = 0;
+        assert!(
+            SyncItem::decode_framed(&framed[..cut], &mut pos).is_none(),
+            "truncated sync frame at {cut}"
+        );
+    }
+    // flags (1) + len (4) + body: first body byte is the tag.
+    let mut unknown = framed.clone();
+    if let Some(tag) = unknown.get_mut(5) {
+        *tag = 0xff;
+    }
+    let mut pos = 0;
+    match SyncItem::decode_framed(&unknown, &mut pos) {
+        Some(SyncItem::Unrecognized { .. }) => {}
+        other => panic!("unknown sync-item tag must become Unrecognized, got {other:?}"),
+    }
+}
+
 /// Every P2P message decoder, fed random bytes, truncations, changed bytes and huge declared
 /// lengths derived from every sample, returns `None` or a message; none of them panics.
 #[test]

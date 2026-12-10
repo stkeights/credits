@@ -960,4 +960,59 @@ mod tests {
             dust_pile.bits()
         );
     }
+
+    /// Edge pins the comprehensive review called out for fee / supply math: zero fee, zero
+    /// live supply, zero trailing EMS line, archived >> O, emission >> fee burn, and u64::MAX.
+    #[test]
+    fn supply_line_edge_inputs_conserve_and_never_overflow() {
+        let emission = Amount::from_credits(5).unwrap();
+        let line = 52_560_000u128 * 1_000_000;
+        let fee = Amount::from_credits(100).unwrap();
+
+        let check = |label: &str, fee: Amount, live: u128, trail: u128, archived: u64| {
+            let (split, relief) =
+                FeeSplit::compute_with_supply_line(fee, emission, live, trail, archived);
+            assert_eq!(
+                split.worker_reward.bits() as u128
+                    + split.endurance_deposit.bits() as u128
+                    + split.burned.bits() as u128,
+                fee.bits() as u128,
+                "{label}: conservation"
+            );
+            assert!(
+                relief <= archived,
+                "{label}: relief never exceeds archived bits"
+            );
+            let nominal = FeeSplit::compute(fee).burned.bits();
+            let offset = nominal.min(emission.bits());
+            assert!(
+                relief <= offset,
+                "{label}: relief never exceeds O=min(B,M) ({relief} > {offset})"
+            );
+        };
+
+        check("zero fee", Amount::ZERO, line / 2, line, 10_000_000);
+        check("zero live supply", fee, 0, line, 10_000_000);
+        check("zero trailing EMS", fee, line, 0, 10_000_000);
+        check("archived >> O", fee, line / 2, line, u64::MAX);
+        check("u64::MAX fee", Amount::from_bits(u64::MAX), line * 2, line, 0);
+        check(
+            "live >> line",
+            fee,
+            u128::MAX / 2,
+            line,
+            0,
+        );
+
+        // Emission larger than the fee's nominal burn: O = B, not M.
+        let tiny = Amount::from_bits(3);
+        let (split, relief) =
+            FeeSplit::compute_with_supply_line(tiny, emission, line / 2, line, 0);
+        assert_eq!(relief, 0);
+        assert_eq!(
+            split.worker_reward.bits() + split.endurance_deposit.bits() + split.burned.bits(),
+            tiny.bits()
+        );
+        assert!(split.burned.bits() <= tiny.bits());
+    }
 }
