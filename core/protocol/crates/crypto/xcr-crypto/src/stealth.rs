@@ -258,6 +258,11 @@ fn open_output(
     if ct_eq_slice(&shared, &[0u8; 32]) {
         return None;
     }
+    // SR-21: discard ~255/256 candidates before ML-KEM-768 decapsulation.
+    if !matches_view_tag(output.view_tag, &shared) {
+        zeroize_bytes(&mut shared);
+        return None;
+    }
     let mut kem_shared = ML_KEM_768
         .decapsulate_prepared(prepared_kem_dk, &output.kem_ciphertext)
         .ok()?;
@@ -268,9 +273,7 @@ fn open_output(
         &output.kem_ciphertext,
         spend_pub,
     );
-    if stealth_tweak.0[0] != output.view_tag
-        || one_time_address(spend_pub, &stealth_tweak.0) != output.one_time_address
-    {
+    if one_time_address(spend_pub, &stealth_tweak.0) != output.one_time_address {
         zeroize_bytes(&mut shared);
         zeroize_bytes(&mut kem_shared);
         return None;
@@ -607,13 +610,16 @@ pub fn derive_stealth_output_with_memo_key(
         &kem_ciphertext,
         &recipient.spend_pub,
     );
+    // SR-21: tag is derived from the X25519 shared secret only so scanners can early-reject
+    // before ML-KEM decapsulation.
+    let view_tag = compute_view_tag(&shared);
     zeroize_bytes(&mut shared);
     zeroize_bytes(&mut kem_shared);
     Some((
         StealthOutput {
             ephemeral_pub,
             kem_ciphertext,
-            view_tag: stealth_tweak.0[0],
+            view_tag,
             one_time_address: one_time_address(&recipient.spend_pub, &stealth_tweak.0),
         },
         stealth_tweak.0,
@@ -863,5 +869,26 @@ mod memo_tests {
             (4..=36).contains(&false_positives),
             "expected ~16/4096 (~1/256) scan-tag collisions, observed {false_positives}"
         );
+    }
+
+    #[test]
+    fn sr21_view_tag_is_set_from_x25519_shared_secret() {
+        let (kp, out, _, _) = output(0x11);
+        let eph = [0x11u8 ^ 0x5a; 32];
+        let mut eph_sk = domain_hash("XCR.STEALTH.EPH_SK.V1", &[&eph]).0;
+        let shared = x25519(&eph_sk, &kp.meta_address().scan_pub);
+        crate::zeroize_bytes(&mut eph_sk);
+        assert_eq!(out.view_tag, compute_view_tag(&shared));
+        assert!(kp.scan_and_open(&out).is_some());
+    }
+
+    #[test]
+    fn sr21_mismatched_view_tag_rejects_before_opening() {
+        let (kp, mut out, _, _) = output(0x33);
+        out.view_tag ^= 1;
+        assert!(kp.scan_and_open(&out).is_none());
+        assert!(StealthViewKey::from_seed(&[0x33; 32])
+            .scan_and_open_with_memo_key(&out)
+            .is_none());
     }
 }

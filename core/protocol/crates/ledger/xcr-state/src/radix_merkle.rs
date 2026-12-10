@@ -48,6 +48,8 @@
 //! SHA-256 hashes for uniform digests), `root()` is `O(1)`, and the root is 100% invariant under
 //! arbitrary insertion/removal permutations.
 
+use std::sync::Arc;
+
 use xcr_crypto::domain_hash;
 use xcr_primitives::Hash32;
 
@@ -149,9 +151,13 @@ impl RadixInclusionProof {
 }
 
 /// Order-independent 256-bit Compressed Binary Radix Merkle Set backed by a contiguous slab arena.
+///
+/// The arena (`nodes`) is held behind an [`Arc`] so [`Clone`] is `O(1)` until the first mutating
+/// insert/remove (`Arc::make_mut`). Seal-path ledger staging relies on this so a full
+/// [`crate::LedgerState`] checkpoint does not deep-copy the merkle arena.
 #[derive(Clone, Debug)]
 pub struct RadixMerkleSet {
-    nodes: Vec<Node>,
+    nodes: Arc<Vec<Node>>,
     free_list: Vec<u32>,
     root_idx: u32,
     len: usize,
@@ -175,9 +181,9 @@ impl Eq for RadixMerkleSet {}
 impl RadixMerkleSet {
     /// Creates an empty [`RadixMerkleSet`] with root [`Hash32::ZERO`].
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: Arc::new(Vec::new()),
             free_list: Vec::new(),
             root_idx: NONE,
             len: 0,
@@ -188,11 +194,22 @@ impl RadixMerkleSet {
     pub fn with_capacity(leaf_capacity: usize) -> Self {
         let node_cap = leaf_capacity.saturating_mul(2);
         Self {
-            nodes: Vec::with_capacity(node_cap),
+            nodes: Arc::new(Vec::with_capacity(node_cap)),
             free_list: Vec::new(),
             root_idx: NONE,
             len: 0,
         }
+    }
+
+    /// True when this handle uniquely owns the arena (the next mutation will not copy nodes).
+    #[inline]
+    pub fn arena_is_unique(&self) -> bool {
+        Arc::strong_count(&self.nodes) == 1
+    }
+
+    #[inline]
+    fn nodes_mut(&mut self) -> &mut Vec<Node> {
+        Arc::make_mut(&mut self.nodes)
     }
 
     /// Returns the canonical 256-bit Merkle root in `O(1)`.
@@ -219,7 +236,7 @@ impl RadixMerkleSet {
 
     /// Removes all leaves from the set, resetting `root()` to [`Hash32::ZERO`].
     pub fn clear(&mut self) {
-        self.nodes.clear();
+        self.nodes_mut().clear();
         self.free_list.clear();
         self.root_idx = NONE;
         self.len = 0;
@@ -449,11 +466,12 @@ impl RadixMerkleSet {
     #[inline]
     fn alloc_node(&mut self, node: Node) -> u32 {
         if let Some(idx) = self.free_list.pop() {
-            self.nodes[idx as usize] = node;
+            self.nodes_mut()[idx as usize] = node;
             idx
         } else {
-            let idx = u32::try_from(self.nodes.len()).expect("RadixMerkleSet arena overflow");
-            self.nodes.push(node);
+            let nodes = self.nodes_mut();
+            let idx = u32::try_from(nodes.len()).expect("RadixMerkleSet arena overflow");
+            nodes.push(node);
             idx
         }
     }
@@ -465,7 +483,7 @@ impl RadixMerkleSet {
 
     #[inline]
     fn set_branch_child(&mut self, branch_id: u32, right_side: bool, child_id: u32) {
-        if let NodeKind::Branch { left, right, .. } = &mut self.nodes[branch_id as usize].kind {
+        if let NodeKind::Branch { left, right, .. } = &mut self.nodes_mut()[branch_id as usize].kind {
             if right_side {
                 *right = child_id;
             } else {
@@ -486,7 +504,7 @@ impl RadixMerkleSet {
             };
             let lh = self.nodes[left as usize].hash;
             let rh = self.nodes[right as usize].hash;
-            self.nodes[branch_id as usize].hash = smt_branch_hash(bit_idx, &lh, &rh);
+            self.nodes_mut()[branch_id as usize].hash = smt_branch_hash(bit_idx, &lh, &rh);
         }
     }
 }
@@ -658,5 +676,22 @@ mod tests {
         assert_eq!(p.steps.len(), 1);
         assert_eq!(p.steps[0].bit_idx, 255);
         assert!(p.verify(&Hash32(lsb_b), &lsb_tree.root()));
+    }
+
+    #[test]
+    fn clone_shares_arena_until_mutation() {
+        let mut tree = RadixMerkleSet::new();
+        for i in 0..128u64 {
+            assert!(tree.insert(sample_hash("XCR.SMT.COW", i)));
+        }
+        let shared = tree.clone();
+        assert!(!tree.arena_is_unique());
+        assert_eq!(tree.root(), shared.root());
+        assert_eq!(tree.len(), shared.len());
+        assert!(tree.insert(sample_hash("XCR.SMT.COW", 999)));
+        assert!(tree.arena_is_unique());
+        assert_ne!(tree.root(), shared.root());
+        assert_eq!(shared.len(), 128);
+        assert!(!shared.contains(&sample_hash("XCR.SMT.COW", 999)));
     }
 }

@@ -158,8 +158,10 @@ pub struct LedgerState {
     pub limited_key_limits: BTreeMap<Hash32, StoredLimitedKeyLimits>,
     /// Each limited key's latest payments, newest first (a query index, not state).
     pub limited_key_spends: BTreeMap<Hash32, VecDeque<StoredLimitedKeySpend>>,
-    pub spent_nullifiers: BTreeSet<Hash32>,
-    pub finalized_txs: BTreeSet<Hash32>,
+    /// Spent nullifiers (CoW-shared on [Clone] until the next insert).
+    pub spent_nullifiers: crate::shared_set::SharedSet<Hash32>,
+    /// Finalized transaction ids (CoW-shared on [Clone] until the next insert/remove).
+    pub finalized_txs: crate::shared_set::SharedSet<Hash32>,
 }
 
 impl LedgerState {
@@ -229,8 +231,8 @@ impl LedgerState {
             guardian_keys: BTreeMap::new(),
             limited_key_limits: BTreeMap::new(),
             limited_key_spends: BTreeMap::new(),
-            spent_nullifiers: BTreeSet::new(),
-            finalized_txs: BTreeSet::new(),
+            spent_nullifiers: crate::shared_set::SharedSet::new(),
+            finalized_txs: crate::shared_set::SharedSet::new(),
         }
     }
 }

@@ -66,6 +66,7 @@ pub mod pq_pool_check;
 pub mod radix_merkle;
 pub mod records;
 pub mod release_handover;
+pub mod shared_set;
 pub mod state_leaves;
 pub mod state_root;
 pub mod trade_keys;
@@ -109,6 +110,7 @@ pub use radix_merkle::{
     RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,
 };
 pub use records::*;
+pub use shared_set::SharedSet;
 pub use state_leaves::*;
 pub use trade_keys::StoredTradeKey;
 pub use wal_record::*;
