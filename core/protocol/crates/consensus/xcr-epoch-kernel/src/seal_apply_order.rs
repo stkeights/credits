@@ -10,28 +10,20 @@ use xcr_primitives::EpochId;
 /// One step of the sealed-epoch apply pipeline. Nodes must run these in [`SEAL_APPLY_ORDER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SealApplyStep {
-    /// Apply certified pool spends before any sealed contract op can touch their nullifiers.
+    /// Apply certified pool spends before any sealed contract op can touch their nullifiers
+    /// (`docs/CONSENSUS_PONC.md` §4.3.1).
     ApplyPoolSpends,
     /// Run the seal's listed contract operations under the seal's reserved accounts.
     RunContractOps,
-    /// Pay epoch rewards / settle fees / advance epoch seed and committee (`apply_verified_seal`).
-    ApplySettlement,
-    /// Advance heartbeat-legacy policies at the newly opened epoch.
-    AdvanceLegacyPolicies,
-    /// Release abandoned on-chain handles at the newly opened epoch.
-    ReleaseAbandonedHandles,
-    /// Daily dormant-account archival and superseded fast-tx id pruning when the schedule says so.
-    ArchiveAndPrune,
+    /// Settlement, epoch advance, legacy/handle/archival hygiene (`apply_verified_seal`).
+    ApplyVerifiedSeal,
 }
 
 /// The only legal order for applying a sealed epoch. Changing this is Tier 3.
 pub const SEAL_APPLY_ORDER: &[SealApplyStep] = &[
     SealApplyStep::ApplyPoolSpends,
     SealApplyStep::RunContractOps,
-    SealApplyStep::ApplySettlement,
-    SealApplyStep::AdvanceLegacyPolicies,
-    SealApplyStep::ReleaseAbandonedHandles,
-    SealApplyStep::ArchiveAndPrune,
+    SealApplyStep::ApplyVerifiedSeal,
 ];
 
 /// Facts the node supplies for one seal apply. Pure rules do not open sockets or clocks.
@@ -68,10 +60,11 @@ mod tests {
             .unwrap();
         let settle = SEAL_APPLY_ORDER
             .iter()
-            .position(|s| *s == SealApplyStep::ApplySettlement)
+            .position(|s| *s == SealApplyStep::ApplyVerifiedSeal)
             .unwrap();
         assert!(pool < ops);
         assert!(ops < settle);
+        assert_eq!(SEAL_APPLY_ORDER.len(), 3);
     }
 
     #[test]
