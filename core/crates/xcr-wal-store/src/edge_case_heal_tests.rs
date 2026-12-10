@@ -77,10 +77,8 @@ fn raid6_heal_missing_parity_is_zero_healed() {
 }
 
 /// Lock: when heal reports unrecoverable stripe damage, `PersistentLedger::open` must fail
-/// closed rather than discard the Result and continue. Ignored until silent-error / WAL open
-/// hardening lands the hard-fail path.
+/// closed rather than discard the Result and continue (silent-error hardening).
 #[test]
-#[ignore = "WAL open hard-fail on unrecoverable heal pending silent-error land"]
 fn persistent_ledger_open_hard_fails_on_unrecoverable_heal() {
     let dir = temp_dir("open_hard");
     let wal = dir.join("credit.wal");

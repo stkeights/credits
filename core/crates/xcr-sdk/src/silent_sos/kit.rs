@@ -229,3 +229,26 @@ pub enum KitOpenError {
     /// The file opened under this seed but the plaintext would not decode.
     Malformed,
 }
+
+#[cfg(test)]
+mod edge_try_open {
+    use super::*;
+    use xcr_crypto::chacha20poly1305::seal_in_place;
+
+    /// AEAD can succeed while the plaintext length/decode is junk → Malformed (not WrongKey).
+    #[test]
+    fn kit_try_open_malformed_plaintext_after_valid_aead() {
+        let seed = [9u8; 32];
+        let nonce = [3u8; 12];
+        // Claim a body length larger than the ciphertext payload so decode cannot slice it.
+        let mut body = vec![0u8; KIT_BODY_LEN];
+        body[..4].copy_from_slice(&(KIT_BODY_LEN as u32).to_le_bytes());
+        let tag = seal_in_place(&kit_key(&seed), &nonce, KIT_AAD, &mut body);
+        let mut raw = Vec::with_capacity(SOS_KIT_FILE_LEN);
+        raw.extend_from_slice(&nonce);
+        raw.extend_from_slice(&body);
+        raw.extend_from_slice(&tag);
+        assert_eq!(raw.len(), SOS_KIT_FILE_LEN);
+        assert_eq!(SosKit::try_open(&raw, &seed), Err(KitOpenError::Malformed));
+    }
+}
