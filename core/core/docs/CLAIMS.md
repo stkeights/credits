@@ -69,7 +69,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 ## CLAIM-MINE-02: Nodes earn rewards for relaying peer traffic via verified receipts, bounded by anti-collusion limits, square-root diminishing returns, and a self-adjusting relay share capped at 50%
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟩 network
 - doc: docs/CONSENSUS_PONC.md | "**not yet active** on any network." | "not yet active"
 - doc: docs/WHITEPAPER.md | "**Forwarding traffic (specified, not yet active).**"
@@ -177,7 +177,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 ## CLAIM-CONS-01: Shared multi-party contract state is ordered by the epoch seal; the BFT DAG that can order it is library-only
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟩 network
 - doc: docs/CONSENSUS_PONC.md | "**Status: library only.** The engine is implemented in `xcr-consensus`"
 - note: Any active DAG ordering path must carry quorum certification—certified epoch seals replaced the earlier uncertified DAG path under audit fix XCR-02.
@@ -542,21 +542,23 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 ## CLAIM-SAFE-05: Minimum base fees step down dynamically to a single bit (`0.000001 XCR`) under low network utilisation
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **5** | Fee floor |"
+- note: Not a genesis behaviour; it stays planned until after launch.
 
 ## CLAIM-SAFE-06: Long-term purchasing-power references anchor to verified PoNC compute cost rather than sovereign fiat currencies
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **6** | Price references |"
+- note: Not a genesis behaviour; it stays planned until after launch.
 
 ## CLAIM-SAFE-07: Nodes peer natively over IPv6 and bridge seamlessly across dual-stack IPv4/IPv6 topologies
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **7** | Networking |" | "not yet active"
 - note: Implemented alongside `crates/xcr-node/tests/ipv6_peers.rs::nodes_peer_over_ipv6_and_dial_no_unreachable_address` (requiring IPv6 loopback, enforced in CI via `XCR_REQUIRE_IPV6=1` on `ubuntu-latest`). Ready for promotion to `active` once CI IPv6 runs are confirmed green.
@@ -564,7 +566,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 ## CLAIM-SAFE-07b: Nodes support censorship-resistant overlay transports, packet radio meshes, and delay-tolerant bundle links
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **7** | Networking |" | "library only"
 - note: `TransportLocator` and `LocalityBridgeCommit` exist at the library layer; hardware/OS link drivers for LoRa, BLE, and DTN bundle protocols are not yet wired into `xcr-node` / `xcr-console`.
@@ -572,7 +574,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 ## CLAIM-SAFE-08: Custodial proof-of-reserves attestations use curve-free, post-quantum STARKs binding individual customer balances to total liabilities
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **8** | Proof of reserves |"
 - note: Upgraded in `xcr-protocol` (`crates/proofs/xcr-stark-circuits/src/pq_reserves.rs`) to a domain-separated `RPO-256` Merkle-sum tree (`PqCustomerTree`, `merge_customer_sum_nodes`) and two-cycle deterministic `PqSolvencyAir` that algebraically binds `customer_tree_root` and `liability_commitment` to `left_sum + right_sum` with 3×60-bit boolean range proofs. Remains `planned` until `xcr-sdk::reserves` / `xcr-cli` switch the user-facing `xcrreserves1_` report format over to `PqSolvencyProof`.
@@ -608,7 +610,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 ## CLAIM-SAFE-10b: Consensus seal timestamps derive from a compute-weighted median-time-past validator clock
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **10** | Timekeeping |" | "library only"
 - note: Requires extending precommit votes and seal certificates to carry signed validator clock readings (a wire/certificate schema update specified in CONSENSUS_PONC.md §4.2.5).
@@ -640,9 +642,10 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 ## CLAIM-SAFE-14: Ledger state commitments support seamless widening to 384-bit and 512-bit cryptographic digests
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **14** | Digest width |"
+- note: Not a genesis behaviour; it stays planned until after launch.
 
 ## CLAIM-SAFE-15: Language-independent Reed-Solomon century paper/metal backups reconstruct wallet seeds bit-exactly
 
@@ -675,7 +678,7 @@ Tracks each of the 27 century-scale protocol risks documented in [LONG_TERM_SUST
 ## CLAIM-SAFE-17b: Wallets bypass trial decryption on unrelated shielded notes via a lightweight 1-byte view tag
 
 - status: 🟡 planned
-- launch: 🔶 required
+- launch: 🔹 not required
 - proof: 🟦 wiring
 - doc: docs/LONG_TERM_SUSTAINABILITY.md | "| **17** | Shielded pool |" | "library only"
 - note: Currently `note_view_tag` derives from the `ML-KEM-768` shared secret, which still requires running KEM decapsulation first. Achieving true scan acceleration requires pairing a lightweight pre-filter key exchange in a revised note format.
