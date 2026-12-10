@@ -743,11 +743,13 @@ impl HeadlessGateway {
             return;
         };
         let mut income = Vec::new();
-        hub.drain_income(|paid| {
+        if let Err(e) = hub.drain_income(|paid| {
             let from = format!("channel {}", &paid.channel_id.to_hex()[..12]);
             let memo = format!("stream {}", paid.resource);
             income.push((paid.amount, from, memo));
-        });
+        }) {
+            eprintln!("stream income persistence remove failed: {e}");
+        }
         for (amount, from, memo) in income {
             self.record_income(&seed, "received", amount, from.clone(), &memo);
             self.notify_webhook(amount, from, memo, false);
