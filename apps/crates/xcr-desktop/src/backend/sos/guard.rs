@@ -237,7 +237,21 @@ fn refresh_with(
     if st.account_address != me {
         return;
     }
-    let book = guardian_book(&book_path(dir, &me, st.active_mode), seed).unwrap_or_default();
+    let book = match guardian_book(&book_path(dir, &me, st.active_mode), seed) {
+        Ok(book) => book,
+        Err(why) => {
+            mutate_state(state, |s| {
+                if s.account_address == me {
+                    set_toast(
+                        s,
+                        format!("Could not read the guardian book: {why}"),
+                        false,
+                    );
+                }
+            });
+            return;
+        }
+    };
     let name = |owner: &Address| {
         book.ward(owner)
             .map_or_else(|| owner.short_hex(), |w| w.label.clone())
@@ -294,11 +308,19 @@ pub(in crate::backend) fn poll(
         return;
     }
     let path = book_path(dir, &me, st.active_mode);
-    if guardian_book(&path, seed).map_or(true, |b| b.wards.is_empty()) {
-        if !st.sos.loaded {
-            refresh(state, dir, seed);
+    match guardian_book(&path, seed) {
+        Ok(book) if book.wards.is_empty() => {
+            if !st.sos.loaded {
+                refresh(state, dir, seed);
+            }
+            return;
         }
-        return;
+        Ok(_) => {}
+        Err(_) => {
+            // Surface via refresh; do not treat an unreadable book as "no wards".
+            refresh(state, dir, seed);
+            return;
+        }
     }
     let history = notes_log(&notes_stub(dir, &me, st.active_mode));
     let delay = load_delay(&delay_path(dir, &me, st.active_mode));

@@ -411,7 +411,21 @@ pub(in crate::backend) fn poll(
         return;
     }
     let stub = notes_stub(dir, &me, st.active_mode);
-    let report = recipient_shield::sync(&path, seed, Some(&stub), node).unwrap_or_default();
+    let report = match recipient_shield::sync(&path, seed, Some(&stub), node) {
+        Ok(report) => report,
+        Err(why) => {
+            mutate_state(state, |s| {
+                if s.account_address == me {
+                    set_toast(
+                        s,
+                        format!("Could not sync the scam shield: {why}"),
+                        false,
+                    );
+                }
+            });
+            return;
+        }
+    };
     refresh(state, dir, seed, Some(node));
     mutate_state(state, |s| {
         if s.account_address != me {
