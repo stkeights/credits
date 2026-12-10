@@ -104,4 +104,4 @@ GitHub Actions reads workflows only from `.github/workflows` at the repository r
 
 ## Not part of this standard
 
-Pinning the release authority key, the Bitcoin checkpoint, introducers, Windows signing, and Cloudflare secrets are operations. They are not part of this standard.
+Pinning the release authority key, the Bitcoin checkpoint, introducers, and Cloudflare secrets are operations. They are not part of this standard. Windows Authenticode is not required for the console release: `.github/workflows/build.yml` publishes the unsigned `xcr-console.exe` archive. Signing stays a later step for the desktop and the node installers.

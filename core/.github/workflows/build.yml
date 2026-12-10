@@ -3,7 +3,9 @@ name: Build and release xcr-console
 # Builds the Credits Console binary from this repository. The protocol and node
 # crates are already in the tree, so this job does not clone another repository.
 # A tag named v* also publishes the archives on that GitHub release.
-# The older node release under core/.github does not run here.
+# The Windows archive is the unsigned xcr-console.exe. Authenticode is not
+# required for this console release. The older node release under core/.github
+# does not run here.
 
 on:
   workflow_dispatch:
