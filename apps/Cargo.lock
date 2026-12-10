@@ -128,9 +128,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ahash"
-version = "0.8.16"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.4",
@@ -797,9 +797,9 @@ dependencies = [
 
 [[package]]
 name = "cpufeatures"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
@@ -904,7 +904,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "fiat-crypto",
@@ -1035,9 +1035,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -1793,9 +1793,9 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hybrid-array"
-version = "0.4.15"
+version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "subtle",
  "typenum",
@@ -3274,7 +3274,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "digest 0.11.3",
 ]
 
@@ -4530,6 +4530,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 [[package]]
 name = "xcr-bulletproofs"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4538,10 +4539,12 @@ dependencies = [
 [[package]]
 name = "xcr-codec"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 
 [[package]]
 name = "xcr-consensus"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -4551,6 +4554,7 @@ dependencies = [
 [[package]]
 name = "xcr-contracts"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4560,6 +4564,7 @@ dependencies = [
 [[package]]
 name = "xcr-crypto"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 dependencies = [
  "xcr-csprng",
  "xcr-primitives",
@@ -4568,10 +4573,12 @@ dependencies = [
 [[package]]
 name = "xcr-csprng"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 
 [[package]]
 name = "xcr-durable-fs"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=451169eb69f13c89762d06f3bbc1b731ef24106c#451169eb69f13c89762d06f3bbc1b731ef24106c"
 
 [[package]]
 name = "xcr-multichain"
@@ -4593,6 +4600,7 @@ dependencies = [
 [[package]]
 name = "xcr-ponc"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4601,10 +4609,12 @@ dependencies = [
 [[package]]
 name = "xcr-primitives"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 
 [[package]]
 name = "xcr-release"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=451169eb69f13c89762d06f3bbc1b731ef24106c#451169eb69f13c89762d06f3bbc1b731ef24106c"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4614,6 +4624,7 @@ dependencies = [
 [[package]]
 name = "xcr-sdk"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=451169eb69f13c89762d06f3bbc1b731ef24106c#451169eb69f13c89762d06f3bbc1b731ef24106c"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -4630,6 +4641,7 @@ dependencies = [
 [[package]]
 name = "xcr-secrets"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-core.git?rev=451169eb69f13c89762d06f3bbc1b731ef24106c#451169eb69f13c89762d06f3bbc1b731ef24106c"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4640,6 +4652,7 @@ dependencies = [
 [[package]]
 name = "xcr-state"
 version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=753b2a2e0b0cc5b192d7933de270ef455a45ad45#753b2a2e0b0cc5b192d7933de270ef455a45ad45"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -4979,59 +4992,3 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[patch.unused]]
-name = "xcr-epoch-kernel"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-stark"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-stark-circuits"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-state-transition"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-wire-protocol"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-cli"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-gpu-sys"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-ledger-executor"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-net-socket"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-node"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-p2p"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-self-update"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-wal-store"
-version = "0.5.7"
-
-[[patch.unused]]
-name = "xcr-wallet"
-version = "0.5.7"
