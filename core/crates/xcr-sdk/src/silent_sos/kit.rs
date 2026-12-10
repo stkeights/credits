@@ -182,19 +182,50 @@ impl SosKit {
         out
     }
 
-    /// Opens a kit file with `seed`. `None` for random bytes, another wallet's kit, or a file
-    /// that was changed: the three can't be told apart.
+    /// Opens a kit file with `seed`. `None` for a wrong-sized file, random cover bytes, another
+    /// wallet's kit, or a file that was changed: those failure modes collapse here. Prefer
+    /// [`Self::try_open`] when the caller must refuse to treat decode damage as empty.
     pub fn open(raw: &[u8], seed: &[u8; 32]) -> Option<Self> {
+        Self::try_open(raw, seed).ok()
+    }
+
+    /// Opens a kit file with `seed`, distinguishing wrong length, AEAD failure, and a seal that
+    /// opened but whose plaintext would not decode.
+    pub fn try_open(raw: &[u8], seed: &[u8; 32]) -> Result<Self, KitOpenError> {
         if raw.len() != SOS_KIT_FILE_LEN {
-            return None;
+            return Err(KitOpenError::WrongLength);
         }
-        let nonce: [u8; 12] = raw[..12].try_into().ok()?;
-        let tag: [u8; 16] = raw[SOS_KIT_FILE_LEN - 16..].try_into().ok()?;
+        let nonce: [u8; 12] = raw[..12]
+            .try_into()
+            .map_err(|_| KitOpenError::WrongLength)?;
+        let tag: [u8; 16] = raw[SOS_KIT_FILE_LEN - 16..]
+            .try_into()
+            .map_err(|_| KitOpenError::WrongLength)?;
         let mut body = raw[12..SOS_KIT_FILE_LEN - 16].to_vec();
         if !open_in_place(&kit_key(seed), &nonce, KIT_AAD, &mut body, &tag) {
-            return None;
+            return Err(KitOpenError::WrongKey);
         }
-        let len = u32::from_le_bytes(body[..4].try_into().ok()?) as usize;
-        Self::decode(body.get(4..4usize.checked_add(len)?)?)
+        let len = u32::from_le_bytes(
+            body[..4]
+                .try_into()
+                .map_err(|_| KitOpenError::Malformed)?,
+        ) as usize;
+        let Some(plain) = body.get(4..4usize.checked_add(len).ok_or(KitOpenError::Malformed)?)
+        else {
+            return Err(KitOpenError::Malformed);
+        };
+        Self::decode(plain).ok_or(KitOpenError::Malformed)
     }
+}
+
+/// Why [`SosKit::try_open`] refused a kit file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KitOpenError {
+    /// The file is not exactly [`SOS_KIT_FILE_LEN`] bytes.
+    WrongLength,
+    /// AEAD failed: cover bytes, the wrong seed, or a bit-flipped ciphertext — those three
+    /// cannot be told apart.
+    WrongKey,
+    /// The file opened under this seed but the plaintext would not decode.
+    Malformed,
 }

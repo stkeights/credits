@@ -54,7 +54,9 @@ use super::{CliOpts, fail};
 
 /// The decoy's seed, from the wallet password and `--duress-pin`.
 fn decoy(opts: &CliOpts) -> [u8; 32] {
-    let raw = std::fs::read(opts.wallet_path.path()).unwrap_or_default();
+    let raw = std::fs::read(opts.wallet_path.path()).unwrap_or_else(|e| {
+        fail(&format!("could not read the wallet file: {e}"))
+    });
     let password = opts
         .wallet_path
         .passphrase_for(&raw)
@@ -123,9 +125,10 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
             );
             println!("Pack           : written to {}", out.display());
             // Keep the courier able to pay for a few alarms; the real wallet pays for that.
-            let count = kit(&sos_kit_path(&opts.wallet_path), &decoy_seed)
-                .guardians
-                .len();
+            let count = match kit(&sos_kit_path(&opts.wallet_path), &decoy_seed) {
+                Ok(k) => k.guardians.len(),
+                Err(e) => fail(&e),
+            };
             let low = courier_balance(&decoy_seed, opts.node_addr)
                 .is_ok_and(|(_, held)| held < sos_cost(count.saturating_mul(2)));
             if low {
@@ -156,7 +159,10 @@ pub(crate) fn cmd_sos_status(opts: &CliOpts) {
         return;
     }
     let decoy_seed = decoy(opts);
-    let kit = kit(&sos_kit_path(&opts.wallet_path), &decoy_seed);
+    let kit = match kit(&sos_kit_path(&opts.wallet_path), &decoy_seed) {
+        Ok(k) => k,
+        Err(e) => fail(&e),
+    };
     let vault = xcr_sdk::account_keypair(&decoy_seed).address();
     if kit.guardians.is_empty() {
         println!("Silent SOS     : off (no guardians)");

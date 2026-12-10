@@ -365,10 +365,10 @@ pub use session_keys::{
 };
 pub use shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
 pub use silent_sos::{
-    AlertState, CancelTicket, DEFAULT_SOS_TICKETS, GuardianBook, GuardianPack, MAX_SOS_GUARDIANS,
-    MAX_SOS_TICKETS, SOS_KIT_FILE_LEN, SOS_MEMO_CHARS, SOS_PACK_PREFIX, SosAlert, SosError,
-    SosGuardian, SosKit, SosMessage, SosReason, SosVerdict, Ward as SosWard, looks_like_sos_memo,
-    sos_courier_seed, sos_cover_bytes, sos_vault_tag,
+    AlertState, CancelTicket, DEFAULT_SOS_TICKETS, GuardianBook, GuardianPack, KitOpenError,
+    MAX_SOS_GUARDIANS, MAX_SOS_TICKETS, SOS_KIT_FILE_LEN, SOS_MEMO_CHARS, SOS_PACK_PREFIX,
+    SosAlert, SosError, SosGuardian, SosKit, SosMessage, SosReason, SosVerdict, Ward as SosWard,
+    looks_like_sos_memo, sos_courier_seed, sos_cover_bytes, sos_vault_tag,
 };
 pub use smart_order_router::{
     BestPriceQuote, BookLevel, SwapVenue, best_price_swap_digest, quote_best_price_swap,

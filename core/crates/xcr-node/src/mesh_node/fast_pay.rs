@@ -1475,7 +1475,7 @@ mod tests {
         };
         let hop2_tx = sign_direct_stealth_tx(&chain, &bob_stealth_seed, hop2_kind);
 
-        let mut tracker = CommitTracker::open(&dir);
+        let mut tracker = CommitTracker::open(&dir).unwrap();
         tracker.note_epoch_opened(EpochId(4), 100 * 86_400);
 
         let split_hop2 = crate::charge_split(0, hop2_fee);

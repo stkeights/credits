@@ -343,7 +343,7 @@ pub(super) fn build_mesh_node_state(
         cfg.network.chain_domain(),
         cfg.network,
         active_epoch,
-    );
+    )?;
     let epoch0_seed = match seal_chain.genesis() {
         Some(genesis) => genesis.header.epoch_seed,
         None if active_epoch == EpochId(0) => active_epoch_seed,
@@ -416,9 +416,9 @@ pub(super) fn build_mesh_node_state(
     let in_flight_peer_votes: BTreeMap<Hash32, Vec<(SocketAddr, u64)>> = BTreeMap::new();
     let in_flight_client_txs: BTreeSet<Hash32> = BTreeSet::new();
     let pool_book = PoolSpendBook::open(&cfg.data_dir);
-    let mut commit_tracker = CommitTracker::open(&cfg.data_dir);
+    let mut commit_tracker = CommitTracker::open(&cfg.data_dir)?;
     commit_tracker.note_epoch_opened(active_epoch, last_seal_time_unix);
-    let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir);
+    let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir)?;
     let mut handshake_counter = 1u64;
     let last_maintenance = Instant::now() - Duration::from_secs(1);
     let last_wal_flush = Instant::now();

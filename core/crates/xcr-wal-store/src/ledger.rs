@@ -222,7 +222,19 @@ impl PersistentLedger {
         }
 
         if wal_path.exists() {
-            let _ = wal_raid6_ecc::verify_and_heal_wal_file(&wal_path);
+            // Heal bit-rot when the parity sidecar can. Hard-fail only on unrecoverable
+            // stripe damage (more than two bad sectors). Missing or junk sidecars stay soft
+            // so a bad `.parity` file cannot brick an otherwise intact WAL.
+            match wal_raid6_ecc::verify_and_heal_wal_file(&wal_path) {
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::InvalidData
+                        && e.to_string().contains("exceeds 2") =>
+                {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
         }
 
         let mut file = OpenOptions::new()
