@@ -84,7 +84,7 @@ fn catch_up_import_keeps_every_spent_nullifier() {
     assert_eq!(&*ledger.spent_nullifiers, &nullifiers);
     assert_eq!(&*ledger.finalized_txs, &txs);
     assert!(
-        ledger.miner_balances.is_empty(),
+        ledger.compute_balances.is_empty(),
         "memory matches the rewritten log"
     );
     let root = ledger.state_merkle_root();
@@ -2702,7 +2702,7 @@ fn snapshot_roundtrip_preserves_root_across_closed_orders_key_records_miners_and
         )
         .unwrap();
     let payouts: Vec<(Address, Amount)> = ledger
-        .miner_balances
+        .compute_balances
         .iter()
         .map(|(&a, &amt)| (a, amt))
         .collect();
@@ -2719,7 +2719,7 @@ fn snapshot_roundtrip_preserves_root_across_closed_orders_key_records_miners_and
 
     assert_eq!(synced.max_order_seq, 77);
     assert_eq!(synced.key_records.get(&archived_addr), Some(&kr));
-    assert_eq!(synced.miner_balances, ledger.miner_balances);
+    assert_eq!(synced.compute_balances, ledger.compute_balances);
     assert_eq!(
         synced.free_transfers_used_today,
         ledger.free_transfers_used_today

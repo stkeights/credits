@@ -132,7 +132,7 @@ fn money_rule_broken(
     }
 }
 
-/// Runs `xcr-headless-node --shadow-replay`: follows `wal` read-only and prints a checkpoint before every
+/// Runs `xcr-node --shadow-replay`: follows `wal` read-only and prints a checkpoint before every
 /// seal of `from_epoch` or later, until the node that started it stops reading. Returns the
 /// process exit status.
 pub fn run_shadow_replay(wal: &Path, network: NetworkProfile, from_epoch: u64) -> i32 {
@@ -180,7 +180,7 @@ pub fn run_shadow_replay(wal: &Path, network: NetworkProfile, from_epoch: u64) -
     }
 }
 
-/// `xcr-headless-node shadow-replay <wal> --network <name> --from-epoch <n>`: parses the arguments and
+/// `xcr-node shadow-replay <wal> --network <name> --from-epoch <n>`: parses the arguments and
 /// runs [`run_shadow_replay`]. Returns the process exit status.
 pub fn shadow_replay_command(args: &[String]) -> i32 {
     let mut wal = None;

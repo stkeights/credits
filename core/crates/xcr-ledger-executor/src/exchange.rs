@@ -35,7 +35,7 @@
 //! Exchange and identity contracts: the order book, converting payments and fees paid in
 //! tokens, `@name.xcr` handles, payment lanes and bundles, and deeds and endorsements.
 //!
-//! The operations themselves are sealed rules in `xcr-request-handlers` (`orders`, `token_payments`,
+//! The operations themselves are sealed rules in `xcr-state-transition` (`orders`, `token_payments`,
 //! `handles`, `lanes`, `bundles`, `deeds`, `endorsements`). Advisory polls and deposit filters
 //! are [`crate::polls`]. Freeing the handles of abandoned wallets at a seal stays here
 //! ([`release_abandoned_handles_at_epoch`]).

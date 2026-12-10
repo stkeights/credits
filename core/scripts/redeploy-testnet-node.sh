@@ -42,7 +42,7 @@
 #
 # What it does:
 #   1. Finds the validator listening on $XCR_PORT (default 9501), whatever its binary is called
-#      (older installs run `xcr-headless-node` or `/usr/local/bin/credit-node`), and remembers its arguments, working
+#      (older installs run `xcr-node` / `xcr-console` or `/usr/local/bin/credit-node`), and remembers its arguments, working
 #      directory and, if it runs under systemd, its unit.
 #   2. Gets the new xcr-console. By default it downloads the prebuilt one from the newest updated version
 #      on the channel (a few MB; no source or Rust needed), checks it (see below), and keeps it in
@@ -177,7 +177,7 @@ fetch() {
     esac
 }
 
-# Prints "<major>.<minor>.<build>.<sha>" for an xcr-console (or legacy xcr-headless-node) binary, or nothing.
+# Prints "<major>.<minor>.<build>.<sha>" for an xcr-console (or legacy xcr-node) binary, or nothing.
 version_of() {
     [ -x "$1" ] || return 0
     timeout 10 "$1" --version 2>/dev/null |

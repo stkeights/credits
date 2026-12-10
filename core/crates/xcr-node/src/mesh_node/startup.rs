@@ -49,7 +49,7 @@ pub(super) fn prune_spent_stealth_entries(
     memos.retain(|addr, _| unspent(addr));
 }
 
-/// Runs a live distributed P2P Credits node (`xcr-headless-node peer`).
+/// Runs a live distributed P2P Credits node (`xcr-node peer / xcr-console`).
 pub fn run_mesh_peer(cfg: MeshPeerConfig) -> io::Result<()> {
     run_mesh_peer_with_reward_pubkey(cfg, None)
 }

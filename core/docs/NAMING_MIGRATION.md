@@ -126,3 +126,33 @@ Two names avoid existing items: `verify_pocket_sig` → `verify_address_sig` and
 | `xcr-cli`, `xcr-bench-fuzz`, `xcr-claims`, `xcr-sim`, `xcr-testnet` | **`xcr-cli`**, **`xcr-bench-fuzz`**, **`xcr-claims`**, **`xcr-sim`**, **`xcr-testnet`** | Command-line tool and verification suites (`xcr-testnet`: `network_impairment.rs`) |
 
 <!-- xcr-rename: keep-end -->
+
+## Live repository / crate names (2026-12-10)
+
+The `0.5.8` table above records a rename wave that briefly taught `xcr-protocol` / `xcr-client-shared` / repo `xcr-operator-keys` as canonical. **Current GitHub checkouts and new docs use:**
+
+| Live | Notes |
+| :--- | :--- |
+| **`xcr-immutable`** | Rules repo (`https://github.com/xcr-org/xcr-immutable`). Legacy docs/`protocol-X.Y.Z` tags may still say `xcr-protocol`. |
+| **`xcr-ui`** (+ **`xcr-mobile`**) | Design system and phone engine. Legacy `xcr-client-shared` name retired. |
+| **`xcr-keys`** repo / **`xcr-operator-keys`** crate (+ bins `xcr-keys`, `xcr-operator-keys`) | Product string is the repo; crate keeps the operator role name. |
+| **`xcr-node`** library / **`xcr-console`** product | Replaces lore around `xcr-headless-node`. |
+| **`xcr-wal-store`** | Successor of `xcr-storage`. |
+| **`xcr-state-transition`** | Successor of `xcr-request-handlers`. |
+
+Product brand stays **Credits**, ticker **XCR**, code prefix **`xcr-`**. Do not add a second `credits-` prefix.
+
+## Mining → computing (`0.5.9`)
+
+Live runtime vocabulary moves off “mining” where safe. **Frozen wire / WAL / domain tags are unchanged.**
+
+| Old | New | Notes |
+| :--- | :--- | :--- |
+| `mesh_node::ponc_miner` | `mesh_node::ponc_compute` | Module + probe label `mesh.ponc_compute` |
+| `set_ponc_miner_threads` / `current_ponc_miner_threads` | `set_ponc_compute_threads` / `current_ponc_compute_threads` | Deprecated aliases kept one release |
+| `default_miner_threads` | `default_compute_threads` | |
+| `LedgerState::miner_balances` | `LedgerState::compute_balances` | Rust field only; `#[doc(alias = "miner_balances")]` |
+| `miner_balance_leaf_hash` | `compute_balance_leaf_hash` | Domain string stays `XCR.STATE_LEAF.MINER_BAL.V1` |
+| `SyncItem::MinerBalance` (tag 14) | **keep** | Wire tag + variant name frozen |
+| RPC `active_miners` | **keep** | Wire field; means active compute nodes |
+| `GetMiningJob` / `MiningJob` | **keep forever** | Retired phone-mining tag reservation |

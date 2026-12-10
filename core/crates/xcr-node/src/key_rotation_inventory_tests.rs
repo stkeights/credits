@@ -196,7 +196,7 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
         .and_then(|lock| {
             lock.lines().find_map(|l| {
                 let s = l
-                    .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                    .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-immutable.git")
                     .or_else(|| {
                         l.strip_prefix(
                             "source = \"git+https://github.com/xcr-org/xcr-immutable.git",

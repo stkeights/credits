@@ -32,12 +32,12 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-use super::default_miner_threads;
+use super::default_compute_threads;
 
 #[test]
-fn default_mining_leaves_half_the_cores_for_validation() {
-    assert_eq!(default_miner_threads(1), 1);
-    assert_eq!(default_miner_threads(2), 1);
-    assert_eq!(default_miner_threads(16), 8);
-    assert_eq!(default_miner_threads(128), 32);
+fn default_compute_leaves_half_the_cores_for_validation() {
+    assert_eq!(default_compute_threads(1), 1);
+    assert_eq!(default_compute_threads(2), 1);
+    assert_eq!(default_compute_threads(16), 8);
+    assert_eq!(default_compute_threads(128), 32);
 }

@@ -32,29 +32,29 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Background CPU mining: the thread count setting, the hashrate gauges and the worker pool.
+//! Background PoNC compute: the thread count setting, the hashrate gauges and the worker pool.
 
 use super::*;
 
-pub(super) static PONC_MINER_THREADS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PONC_COMPUTE_THREADS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static PONC_HASHRATE_HPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static PONC_LOCAL_EPOCH_WEIGHT: AtomicU64 = AtomicU64::new(0);
 
-/// Dynamically sets the number of background CPU compute threads (`1..=32`) used for PoNC mining.
-pub fn set_ponc_miner_threads(threads: usize) {
-    PONC_MINER_THREADS_OVERRIDE.store(threads.clamp(1, 32), Ordering::Relaxed);
+/// Dynamically sets the number of background CPU compute threads (`1..=32`) used for PoNC shares.
+pub fn set_ponc_compute_threads(threads: usize) {
+    PONC_COMPUTE_THREADS_OVERRIDE.store(threads.clamp(1, 32), Ordering::Relaxed);
 }
 
-/// Returns the active number of CPU compute threads used by the background PoNC miner.
-pub fn current_ponc_miner_threads() -> usize {
-    let ov = PONC_MINER_THREADS_OVERRIDE.load(Ordering::Relaxed);
+/// Returns the active number of CPU compute threads used by the background PoNC pool.
+pub fn current_ponc_compute_threads() -> usize {
+    let ov = PONC_COMPUTE_THREADS_OVERRIDE.load(Ordering::Relaxed);
     if ov > 0 {
         return ov;
     }
     if cfg!(debug_assertions) {
         1
     } else {
-        default_miner_threads(
+        default_compute_threads(
             thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1),
@@ -62,10 +62,10 @@ pub fn current_ponc_miner_threads() -> usize {
     }
 }
 
-/// Mining threads used when none are configured: half the cores, so the other half stays
-/// free for checking proofs and signatures. Mining on every core slowed a three-node
+/// Compute threads used when none are configured: half the cores, so the other half stays
+/// free for checking proofs and signatures. Computing on every core slowed a three-node
 /// test mesh from about 380 to 235 payments a second (`docs/CODE_EFFICIENCY_AND_QUALITY.md`).
-pub(super) fn default_miner_threads(cores: usize) -> usize {
+pub(super) fn default_compute_threads(cores: usize) -> usize {
     (cores / 2).clamp(1, 32)
 }
 
@@ -79,7 +79,7 @@ pub fn local_ponc_epoch_weight() -> u64 {
     PONC_LOCAL_EPOCH_WEIGHT.load(Ordering::Relaxed)
 }
 
-pub(super) struct MinerTargetState {
+pub(super) struct ComputeTargetState {
     pub(super) epoch: EpochId,
     pub(super) epoch_seed: Hash32,
     /// The reward address shares commit to (`ComputeShare::reward`), per the epoch's rules.
@@ -94,19 +94,19 @@ pub(super) struct MinerTargetState {
 }
 
 pub(super) struct BackgroundPoncPool {
-    pub(super) target: Arc<Mutex<MinerTargetState>>,
+    pub(super) target: Arc<Mutex<ComputeTargetState>>,
     pub(super) rx: mpsc::Receiver<ComputeShare>,
 }
 
 impl BackgroundPoncPool {
     pub(super) fn spawn(author: Address, enable_pool: bool) -> Self {
         let (tx, rx) = mpsc::channel::<ComputeShare>();
-        let target = Arc::new(Mutex::new(MinerTargetState {
+        let target = Arc::new(Mutex::new(ComputeTargetState {
             epoch: EpochId(0),
             epoch_seed: Hash32::ZERO,
             reward: None,
             signal_bits: 0,
-            // Replaced by `sync_epoch` before mining is enabled.
+            // Replaced by `sync_epoch` before compute is enabled.
             min_difficulty_q8: 0,
             vm_cfg: PoncVmConfig::devnet_profile(),
             enabled: false,
@@ -159,7 +159,7 @@ impl BackgroundPoncPool {
                         if stop_all {
                             break;
                         }
-                        let active_limit = current_ponc_miner_threads();
+                        let active_limit = current_ponc_compute_threads();
                         if !enabled || worker_idx >= active_limit {
                             thread::sleep(Duration::from_millis(50));
                             continue;
@@ -302,3 +302,21 @@ impl Drop for BackgroundPoncPool {
         PONC_LOCAL_EPOCH_WEIGHT.store(0, Ordering::Relaxed);
     }
 }
+
+// xcr-rename: keep-begin (deprecated aliases for mining → computing; docs/NAMING_MIGRATION.md)
+#[deprecated(
+    since = "0.5.9",
+    note = "renamed to `set_ponc_compute_threads` (docs/NAMING_MIGRATION.md)"
+)]
+pub fn set_ponc_miner_threads(threads: usize) {
+    set_ponc_compute_threads(threads)
+}
+
+#[deprecated(
+    since = "0.5.9",
+    note = "renamed to `current_ponc_compute_threads` (docs/NAMING_MIGRATION.md)"
+)]
+pub fn current_ponc_miner_threads() -> usize {
+    current_ponc_compute_threads()
+}
+// xcr-rename: keep-end

@@ -21,13 +21,13 @@ Everything in this repository is free and open-source software, licensed under t
 ## Third-party code
 
 This core repository builds with zero external Rust crates (`Cargo.lock` contains only the 17
-workspace crates and the 14 rules crates from [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol)).
+workspace crates and the 14 rules crates from [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable)).
 Reference files and test vectors copied from other projects keep their own licences, as noted
-beside them (for example the [RPO reference files](https://github.com/xcr-org/xcr-protocol/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
+beside them (for example the [RPO reference files](https://github.com/xcr-org/xcr-immutable/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
 The brand-asset renderer in `assets/brand/render` is a separate workspace that uses the
 third-party `resvg` crate; it is not part of the Credits build. Third-party UI and platform
 libraries used by Credits Desktop and Credits Mobile are documented in
 [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop),
 [`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios),
 [`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android), and
-[`xcr-org/xcr-client-shared`](https://github.com/xcr-org/xcr-client-shared).
+[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui).

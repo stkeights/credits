@@ -35,7 +35,7 @@
 //!
 //! Accounts, contracts, the exchange, pools, the shielded pool, cancellable sends,
 //! guardians, vaults and legacy, and the Bitcoin genesis unlock. The rules of each
-//! request live in `xcr-request-handlers`. This crate writes the records. It does not open a socket
+//! request live in `xcr-state-transition`. This crate writes the records. It does not open a socket
 //! to another node.
 
 pub mod account_ops;

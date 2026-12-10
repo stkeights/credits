@@ -69,7 +69,7 @@ impl NodeState {
     /// authors take turns in address order, a few seconds apart, so that one seal is made and
     /// passed on before a second.
     ///
-    /// A node that runs a network alone (`xcr-headless-node daemon`: Epoch 0 needs its own work only,
+    /// A node that runs a network alone (`xcr-node / xcr-console daemon`: Epoch 0 needs its own work only,
     /// and it has no peers and no seeds) has nobody to agree with, so it seals at once: a
     /// development node confirms within a second (`docs/CONSENSUS_PONC.md` §4.2.1).
     pub(super) fn genesis_seal_turn(&self) -> bool {

@@ -45,9 +45,9 @@ use std::time::Duration;
 
 use xcr_consensus::NetworkProfile;
 use xcr_node::{
-    AutoUpdateMode, MeshPeerConfig, check_startup_boot_watchdog, current_ponc_miner_threads,
+    AutoUpdateMode, MeshPeerConfig, check_startup_boot_watchdog, current_ponc_compute_threads,
     execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer, run_node_daemon,
-    set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_miner_threads,
+    set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_compute_threads,
 };
 
 fn resolve_peer_endpoint(spec: &str) -> Result<Vec<SocketAddr>, String> {
@@ -187,7 +187,7 @@ fn main() {
                         eprintln!("invalid --threads integer '{}': {e}", args[i + 1]);
                         process::exit(2);
                     });
-                    set_ponc_miner_threads(t.max(1));
+                    set_ponc_compute_threads(t.max(1));
                     i += 2;
                 }
                 "--no-gpu" => {
@@ -225,7 +225,7 @@ fn main() {
 
         eprintln!(
             "[PoNC] Active CPU compute threads: {} (proportional difficulty-weighted Share-DAG)",
-            current_ponc_miner_threads()
+            current_ponc_compute_threads()
         );
         if is_gpu_zk_boost_enabled()
             && let Some(gpu_name) = start_opencl_gpu_worker()

@@ -252,7 +252,7 @@ pub fn verified_staged_binary(
     Ok(bytes)
 }
 
-/// Atomically swaps `staged_bin` over the current `xcr-headless-node` executable (preserving `<exe>.prev`
+/// Atomically swaps `staged_bin` over the current `xcr-node` / `xcr-console` executable (preserving `<exe>.prev`
 /// and arming `update_boot_guard.txt`) and, strictly on `TestnetBeta` when `practice_network_run`
 /// increments, backs up `<data_dir>` while preserving `node_identity.bin`, `node.wallet`,
 /// an earlier `miner.wallet`, `peers.txt`, and `releases/`.

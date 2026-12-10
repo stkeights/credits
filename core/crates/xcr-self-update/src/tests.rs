@@ -344,7 +344,7 @@ fn https_fallback_never_blocks_the_event_loop_and_stages_the_binary_when_done() 
     .unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let url = "https://releases.example/xcr-headless-node";
+    let url = "https://releases.example/xcr-node";
     let (mut updater, target) = stalled_download(&dir, url, &payload);
     updater.curl_program = curl.into_os_string();
 
@@ -398,7 +398,7 @@ fn https_fallback_refuses_wrong_bytes_and_non_https_urls() {
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
 
     for url in [
-        "http://releases.example/xcr-headless-node",
+        "http://releases.example/xcr-node",
         "file:///etc/passwd",
         "https://releases.example/a b",
         "-o/tmp/x",
@@ -447,7 +447,7 @@ fn the_swap_installs_only_a_newer_build_whose_whole_binary_matches_the_manifest(
     let dir = std::env::temp_dir().join(format!("xcr-swap-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let staged = dir.join("xcr-headless-node.staged");
+    let staged = dir.join("xcr-node.staged");
     let binary = vec![0x7E; 50_000];
     fs::write(&staged, &binary).unwrap();
     let manifest = |build: u64, target: PlatformTarget| {
