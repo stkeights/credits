@@ -21,7 +21,7 @@ members = [
 version = "0.5.7"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-protocol"
+repository = "https://github.com/xcr-org/xcr-immutable"
 # Never published to crates.io. xcr-core takes these crates from this repository.
 publish = false
 

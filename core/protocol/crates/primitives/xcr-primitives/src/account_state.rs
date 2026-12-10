@@ -198,7 +198,7 @@ impl AccountState {
     /// fast-path sequence `nonce` (contracts carry their own signed domain IDs), while strictly
     /// enforcing `daily_limit` and advancing `current_day`. The ledger applies this rule to every
     /// contract record that lowers an Account's balance, on the day of the seal it runs in
-    /// (`xcr_storage::account_spending`).
+    /// (`xcr_state::account_spending`).
     pub fn debit_contract(
         &mut self,
         total_debit: Amount,
