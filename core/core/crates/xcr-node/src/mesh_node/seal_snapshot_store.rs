@@ -61,13 +61,13 @@ fn snapshot_path(dir: &Path, epoch: EpochId) -> PathBuf {
 
 /// `snapshot` as its file's bytes.
 pub(super) fn encode_snapshot(snapshot: &SealSnapshot) -> Vec<u8> {
-    let items_len: usize = snapshot.items.iter().map(SyncItem::framed_len).sum();
+    let items_len: usize = snapshot.items().iter().map(SyncItem::framed_len).sum();
     let mut out = Vec::with_capacity(8 + 8 + 32 + 4 + items_len + 32);
     out.extend_from_slice(&SNAPSHOT_MAGIC);
     out.extend_from_slice(&snapshot.epoch.0.to_le_bytes());
     out.extend_from_slice(snapshot.root.as_bytes());
-    out.extend_from_slice(&(snapshot.items.len() as u32).to_le_bytes());
-    for item in snapshot.items.iter() {
+    out.extend_from_slice(&(snapshot.items().len() as u32).to_le_bytes());
+    for item in snapshot.items().iter() {
         item.encode_framed(&mut out);
     }
     let check = domain_hash(SNAPSHOT_CHECK_TAG, &[&out]);
@@ -93,10 +93,8 @@ pub(super) fn decode_snapshot(bytes: &[u8]) -> Option<SealSnapshot> {
     for _ in 0..count {
         items.push(SyncItem::decode_framed(body, &mut pos)?);
     }
-    (pos == body.len()).then(|| SealSnapshot {
-        epoch,
-        root,
-        items: Arc::new(items),
+    (pos == body.len()).then(|| {
+        SealSnapshot::from_materialized_items(epoch, root, Arc::new(items))
     })
 }
 
@@ -176,12 +174,14 @@ impl SealSnapshotWriter {
 
     /// Writes `snapshot` (just pinned) and removes the files of snapshots no longer in `kept`.
     pub(super) fn save(&self, snapshot: &SealSnapshot, kept: &VecDeque<SealSnapshot>) {
+        // Materialize once on the node thread so the writer encodes a stable Vec; CoW sets stay
+        // shared until that expansion.
         self.send(SnapshotWrite {
-            write: Some(SealSnapshot {
-                epoch: snapshot.epoch,
-                root: snapshot.root,
-                items: Arc::clone(&snapshot.items),
-            }),
+            write: Some(SealSnapshot::from_materialized_items(
+                snapshot.epoch,
+                snapshot.root,
+                snapshot.items(),
+            )),
             keep: kept.iter().map(|s| s.epoch).collect(),
         });
     }

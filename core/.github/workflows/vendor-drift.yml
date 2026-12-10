@@ -1,0 +1,50 @@
+name: vendor-drift
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  fail-on-vendored-rs-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve pinned revs
+        id: revs
+        run: |
+          imm=$(grep -hE '^[0-9a-f]{40}$' contrib/repro/xcr-immutable.rev core/contrib/repro/xcr-immutable.rev 2>/dev/null | head -n1)
+          core=$(grep -hE '^[0-9a-f]{40}$' contrib/repro/xcr-core.rev 2>/dev/null | head -n1 || true)
+          echo "imm=$imm" >> "$GITHUB_OUTPUT"
+          echo "core=$core" >> "$GITHUB_OUTPUT"
+      - name: Clone canonical tips
+        run: |
+          set -euo pipefail
+          git clone https://github.com/xcr-org/xcr-immutable.git _canonical/immutable
+          git -C _canonical/immutable checkout "$IMM"
+          git clone https://github.com/xcr-org/xcr-core.git _canonical/core
+          if [ -n "$CORE" ]; then git -C _canonical/core checkout "$CORE"; fi
+        env:
+          IMM: ${{ steps.revs.outputs.imm }}
+          CORE: ${{ steps.revs.outputs.core }}
+      - name: Diff vendored .rs trees
+        run: |
+          set -euo pipefail
+          fail=0
+          compare() {
+            local label=$1 left=$2 right=$3
+            [ -d "$left" ] && [ -d "$right" ] || return 0
+            mapfile -t diffs < <(diff -qr "$left" "$right" | grep '\.rs' || true)
+            if [ ${#diffs[@]} -gt 0 ]; then
+              echo "::error::Vendored drift in $label"
+              printf '%s\n' "${diffs[@]}"
+              fail=1
+            fi
+          }
+          compare immutable/xcr-state immutable/crates/ledger/xcr-state _canonical/immutable/crates/ledger/xcr-state
+          compare immutable/xcr-crypto immutable/crates/crypto/xcr-crypto _canonical/immutable/crates/crypto/xcr-crypto
+          compare immutable/xcr-epoch-kernel immutable/crates/consensus/xcr-epoch-kernel _canonical/immutable/crates/consensus/xcr-epoch-kernel
+          compare core/xcr-wal-store core/crates/xcr-wal-store _canonical/core/crates/xcr-wal-store
+          compare core/xcr-node core/crates/xcr-node _canonical/core/crates/xcr-node
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          echo "No .rs drift in gated vendor crates."

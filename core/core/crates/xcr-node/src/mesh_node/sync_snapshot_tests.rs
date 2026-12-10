@@ -200,3 +200,49 @@ fn a_joiner_digests_the_served_pages_as_the_server_digested_its_items() {
     }
     assert_eq!(joiner.digest, digest_of(&state));
 }
+
+
+/// Streaming digest used on the seal critical path matches digesting the materialized item list.
+#[test]
+fn streamed_seal_digest_matches_materialized_items() {
+    let dir = std::env::temp_dir().join(format!("xcr_seal_digest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wal = dir.join("credit.wal");
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    for i in 0..64u8 {
+        ledger
+            .append_nosync(WalRecord::RecordSpentNullifiers {
+                nullifiers: vec![Hash32::from_bytes([i; 32])],
+            })
+            .unwrap();
+    }
+    ledger.flush_wal().unwrap();
+    let body = SyncItem::SealBody {
+        epoch: EpochId(1),
+        ops: vec![Hash32::from_bytes([9; 32])],
+        reserves: Default::default(),
+        settled_fees: Amount::ZERO,
+        shares: Vec::new(),
+    };
+    let pool = SecurityEndurancePool::default();
+    let streamed = digest_seal_snapshot(
+        EpochId(2),
+        Hash32::from_bytes([3; 32]),
+        &pool,
+        0,
+        1_700_000_000,
+        &ledger,
+        &body,
+    );
+    let items = build_sync_items(
+        EpochId(2),
+        Hash32::from_bytes([3; 32]),
+        &pool,
+        0,
+        1_700_000_000,
+        &ledger,
+        body,
+    );
+    assert_eq!(streamed, digest_of(&items));
+    let _ = std::fs::remove_dir_all(&dir);
+}

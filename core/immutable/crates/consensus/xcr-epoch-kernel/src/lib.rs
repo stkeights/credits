@@ -51,6 +51,7 @@ pub mod epoch;
 pub mod money;
 pub mod seal;
 pub mod seal_chain;
+pub mod seal_apply_order;
 pub mod seal_shares;
 
 mod release_probe;
@@ -61,4 +62,5 @@ pub use consensus_edges_freeze::{
     quorum_threshold as consensus_edge_quorum_threshold,
 };
 pub use epoch::{MAX_UPWARD_EPOCH_STEP_Q8, derive_epoch_difficulty_bounded_q8};
+pub use seal_apply_order::{SEAL_APPLY_ORDER, SealApplyContext, SealApplyStep, run_seal_apply_order};
 pub use release_probe::release_probe;

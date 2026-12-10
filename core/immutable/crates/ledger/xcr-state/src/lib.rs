@@ -65,8 +65,8 @@ pub mod offline_allowances;
 pub mod pq_pool_check;
 pub mod radix_merkle;
 pub mod records;
-pub mod recurring_mandates;
 pub mod release_handover;
+pub mod shared_set;
 pub mod state_leaves;
 pub mod state_root;
 pub mod trade_keys;
@@ -104,15 +104,13 @@ pub use milestone_pledges::{
     StoredMilestonePledge,
 };
 pub use offline_allowances::{
-    MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS, MergedOfflineAllowances, OfflineAllowanceMergeReject,
-    OfflineAllowancePartition, OfflineAllowanceSpend, StoredOfflineAllowance, StoredOfflineClaim,
-    heal_allowance_replicas, merge_offline_allowances, merge_partitioned_allowances,
+    StoredOfflineAllowance, StoredOfflineClaim, merge_partitioned_allowances,
 };
 pub use radix_merkle::{
     RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,
 };
 pub use records::*;
-pub use recurring_mandates::{PendingMandatePull, StoredRecurringMandate};
+pub use shared_set::SharedSet;
 pub use state_leaves::*;
 pub use trade_keys::StoredTradeKey;
 pub use wal_record::*;

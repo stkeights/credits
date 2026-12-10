@@ -53,7 +53,6 @@ use crate::records::{
     StoredGroupPledge, StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle,
     StoredOrder, StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
-use crate::recurring_mandates::StoredRecurringMandate;
 use crate::state_root::StateRootCacheKey;
 
 /// Everything a node holds about the ledger: every account and contract, the totals, and the
@@ -127,8 +126,6 @@ pub struct LedgerState {
     pub cancellable_sends: BTreeMap<Hash32, StoredCancellableSend>,
     /// Milestone pledges, by id (`milestone_pledges`).
     pub milestone_pledges: BTreeMap<Hash32, crate::milestone_pledges::StoredMilestonePledge>,
-    /// Bounded on-chain pull subscriptions, by `mandate_id` (`recurring_mandates`).
-    pub recurring_mandates: BTreeMap<Hash32, StoredRecurringMandate>,
     /// Registered co-pilots for cancellable sends, by owner (`cancel_copilots`).
     pub cancel_copilots: BTreeMap<Address, StoredCopilot>,
     /// Protocol-native Heartbeat Legacy Split states, keyed by owner account.
@@ -161,8 +158,10 @@ pub struct LedgerState {
     pub limited_key_limits: BTreeMap<Hash32, StoredLimitedKeyLimits>,
     /// Each limited key's latest payments, newest first (a query index, not state).
     pub limited_key_spends: BTreeMap<Hash32, VecDeque<StoredLimitedKeySpend>>,
-    pub spent_nullifiers: BTreeSet<Hash32>,
-    pub finalized_txs: BTreeSet<Hash32>,
+    /// Spent nullifiers (CoW-shared on [Clone] until the next insert).
+    pub spent_nullifiers: crate::shared_set::SharedSet<Hash32>,
+    /// Finalized transaction ids (CoW-shared on [Clone] until the next insert/remove).
+    pub finalized_txs: crate::shared_set::SharedSet<Hash32>,
 }
 
 impl LedgerState {
@@ -218,7 +217,6 @@ impl LedgerState {
             offline_allowances: BTreeMap::new(),
             cancellable_sends: BTreeMap::new(),
             milestone_pledges: BTreeMap::new(),
-            recurring_mandates: BTreeMap::new(),
             cancel_copilots: BTreeMap::new(),
             legacy_states: BTreeMap::new(),
             key_records: BTreeMap::new(),
@@ -233,8 +231,8 @@ impl LedgerState {
             guardian_keys: BTreeMap::new(),
             limited_key_limits: BTreeMap::new(),
             limited_key_spends: BTreeMap::new(),
-            spent_nullifiers: BTreeSet::new(),
-            finalized_txs: BTreeSet::new(),
+            spent_nullifiers: crate::shared_set::SharedSet::new(),
+            finalized_txs: crate::shared_set::SharedSet::new(),
         }
     }
 }

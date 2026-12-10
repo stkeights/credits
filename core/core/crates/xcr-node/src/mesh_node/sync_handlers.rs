@@ -116,7 +116,7 @@ impl NodeState {
             };
             certificate
                 .attests_state_root(&at.elected_committee(), &snapshot.root)
-                .then(|| (snapshot.epoch, snapshot.root, Arc::clone(&snapshot.items)))
+                .then(|| (snapshot.epoch, snapshot.root, snapshot.items()))
         })
     }
 
@@ -142,7 +142,20 @@ impl NodeState {
             settled_fees,
             shares: shares.to_vec(),
         };
-        let items = build_sync_items(
+        // Digest first without materializing O(|nullifiers|+|txs|) SyncItems.
+        let items_digest = digest_seal_snapshot(
+            self.active_epoch,
+            self.active_epoch_seed,
+            &self.endurance_pool,
+            self.unsettled_fee_bits,
+            time_unix,
+            &self.ledger,
+            &body,
+        );
+        let root = attested_snapshot_root(&ledger_root, &items_digest);
+        self.seal_snapshots.push_back(build_seal_snapshot(
+            epoch,
+            root,
             self.active_epoch,
             self.active_epoch_seed,
             &self.endurance_pool,
@@ -150,17 +163,7 @@ impl NodeState {
             time_unix,
             &self.ledger,
             body,
-        );
-        let mut digest = SnapshotDigest::new();
-        for item in &items {
-            digest.add(item);
-        }
-        let root = attested_snapshot_root(&ledger_root, &digest.finish());
-        self.seal_snapshots.push_back(SealSnapshot {
-            epoch,
-            root,
-            items: Arc::new(items),
-        });
+        ));
         while self.seal_snapshots.len() > SEAL_SNAPSHOTS_KEPT {
             self.seal_snapshots.pop_front();
         }

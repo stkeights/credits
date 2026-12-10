@@ -40,11 +40,70 @@ use xcr_crypto::Sha256;
 
 /// The ledger as it stood right after one seal this node applied, kept to serve joiners once
 /// the next seal's certificate attests its root.
+///
+/// Spent nullifiers and finalized txs are held as CoW [`xcr_state::SharedSet`]s frozen at pin
+/// time (`O(1)` clone) so sealing does not materialize one [`SyncItem`] per historical entry
+/// until a joiner is served or a snapshot file is written.
 pub(super) struct SealSnapshot {
     /// The epoch of the seal it was taken right after.
     pub(super) epoch: EpochId,
     pub(super) root: Hash32,
-    pub(super) items: Arc<Vec<SyncItem>>,
+    /// Header through stealth UTXOs (before spent nullifiers in serve order).
+    pub(super) head: Arc<Vec<SyncItem>>,
+    pub(super) spent_nullifiers: xcr_state::SharedSet<Hash32>,
+    /// Contract records and miner balances (between nullifiers and finalized txs).
+    pub(super) mid: Arc<Vec<SyncItem>>,
+    pub(super) finalized_txs: xcr_state::SharedSet<Hash32>,
+    /// Lazily expanded full item list for serving / disk encode.
+    materialized: std::sync::OnceLock<Arc<Vec<SyncItem>>>,
+}
+
+impl SealSnapshot {
+    /// Full sync item list in attested order (builds once).
+    pub(super) fn items(&self) -> Arc<Vec<SyncItem>> {
+        Arc::clone(self.materialized.get_or_init(|| {
+            let mut all = Vec::with_capacity(
+                self.head.len()
+                    + self.spent_nullifiers.len()
+                    + self.mid.len()
+                    + self.finalized_txs.len(),
+            );
+            all.extend(self.head.iter().cloned());
+            all.extend(
+                self.spent_nullifiers
+                    .iter()
+                    .copied()
+                    .map(SyncItem::SpentNullifier),
+            );
+            all.extend(self.mid.iter().cloned());
+            all.extend(
+                self.finalized_txs
+                    .iter()
+                    .copied()
+                    .map(SyncItem::FinalizedTx),
+            );
+            Arc::new(all)
+        }))
+    }
+
+    /// Snapshot whose full item list is already known (disk load / tests).
+    pub(super) fn from_materialized_items(
+        epoch: EpochId,
+        root: Hash32,
+        items: Arc<Vec<SyncItem>>,
+    ) -> Self {
+        let snap = Self {
+            epoch,
+            root,
+            head: Arc::clone(&items),
+            spent_nullifiers: xcr_state::SharedSet::new(),
+            mid: Arc::new(Vec::new()),
+            finalized_txs: xcr_state::SharedSet::new(),
+            materialized: std::sync::OnceLock::new(),
+        };
+        let _ = snap.materialized.set(items);
+        snap
+    }
 }
 
 /// Snapshots kept: the one the latest certificate attests, and the one the next will.
@@ -109,6 +168,63 @@ impl SnapshotDigest {
     pub(super) fn finish(self) -> Hash32 {
         Hash32(self.hasher.finalize())
     }
+}
+
+/// Digests a sealed catch-up snapshot without allocating SyncItems for every nullifier / tx.
+/// Item order matches [`build_seal_snapshot`] / historical [`build_sync_items`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn digest_seal_snapshot(
+    active_epoch: EpochId,
+    active_epoch_seed: Hash32,
+    endurance_pool: &SecurityEndurancePool,
+    unsettled_fee_bits: i64,
+    seal_time_unix: u64,
+    ledger: &PersistentLedger,
+    body: &SyncItem,
+) -> Hash32 {
+    let mut digest = SnapshotDigest::new();
+    let header = SyncItem::Header {
+        active_epoch,
+        settled_epoch: ledger.latest_epoch,
+        active_epoch_seed,
+        circulating_supply: ledger.circulating_supply,
+        total_burned: ledger.total_burned,
+        endurance_balance: endurance_pool.balance,
+        unsettled_fee_bits,
+        seal_time_unix,
+    };
+    digest.add(&header);
+    digest.add(body);
+    for (&address, sp) in &ledger.accounts {
+        digest.add(&SyncItem::Account {
+            address,
+            public_key: sp.public_key,
+            state: sp.state.clone(),
+        });
+    }
+    // Key bundles are excluded from the digest (`SnapshotDigest::covers`).
+    for (&address, &amount) in &ledger.stealth_utxos {
+        digest.add(&SyncItem::StealthUtxo { address, amount });
+    }
+    for &nullifier in &ledger.spent_nullifiers {
+        digest.add(&SyncItem::SpentNullifier(nullifier));
+    }
+    let anchor = ledger
+        .spent_nullifiers
+        .iter()
+        .find(|h| ledger.finalized_txs.contains(h))
+        .or_else(|| ledger.spent_nullifiers.iter().next())
+        .copied();
+    for rec in ledger.contract_snapshot_records(anchor) {
+        digest.add(&SyncItem::ContractRecord(rec.to_tagged_bytes()));
+    }
+    for (&address, &amount) in &ledger.miner_balances {
+        digest.add(&SyncItem::MinerBalance { address, amount });
+    }
+    for &tx_id in &ledger.finalized_txs {
+        digest.add(&SyncItem::FinalizedTx(tx_id));
+    }
+    digest.finish()
 }
 
 /// How long a catch-up snapshot stays pinned after its last page was requested.
@@ -202,9 +318,76 @@ impl<K: PartialEq, V> SyncSnapshotCache<K, V> {
     }
 }
 
-/// The state a catch-up snapshot carries, taken right after the seal of epoch
-/// `active_epoch - 1` (`body`) was applied: the epoch the seal opened, the ledger, and the seal's
-/// contents. The chain of seals that proves it is added when the snapshot is served.
+/// Builds a catch-up [`SealSnapshot`] body (without root) using CoW-frozen nullifier / tx sets.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_seal_snapshot(
+    epoch: EpochId,
+    root: Hash32,
+    active_epoch: EpochId,
+    active_epoch_seed: Hash32,
+    endurance_pool: &SecurityEndurancePool,
+    unsettled_fee_bits: i64,
+    seal_time_unix: u64,
+    ledger: &PersistentLedger,
+    body: SyncItem,
+) -> SealSnapshot {
+    let mut head = Vec::with_capacity(2 + ledger.accounts.len() + ledger.stealth_utxos.len() + 8);
+    head.push(SyncItem::Header {
+        active_epoch,
+        settled_epoch: ledger.latest_epoch,
+        active_epoch_seed,
+        circulating_supply: ledger.circulating_supply,
+        total_burned: ledger.total_burned,
+        endurance_balance: endurance_pool.balance,
+        unsettled_fee_bits,
+        seal_time_unix,
+    });
+    head.push(body);
+    for (&address, sp) in &ledger.accounts {
+        head.push(SyncItem::Account {
+            address,
+            public_key: sp.public_key,
+            state: sp.state.clone(),
+        });
+    }
+    for (&address, bundle) in &ledger.key_bundles {
+        head.push(SyncItem::KeyBundle {
+            address,
+            bundle: bundle.clone(),
+        });
+    }
+    for (&address, &amount) in &ledger.stealth_utxos {
+        head.push(SyncItem::StealthUtxo { address, amount });
+    }
+
+    let spent_nullifiers = ledger.spent_nullifiers.clone();
+    let finalized_txs = ledger.finalized_txs.clone();
+
+    let anchor = spent_nullifiers
+        .iter()
+        .find(|h| finalized_txs.contains(h))
+        .or_else(|| spent_nullifiers.iter().next())
+        .copied();
+    let mut mid = Vec::new();
+    for rec in ledger.contract_snapshot_records(anchor) {
+        mid.push(SyncItem::ContractRecord(rec.to_tagged_bytes()));
+    }
+    for (&address, &amount) in &ledger.miner_balances {
+        mid.push(SyncItem::MinerBalance { address, amount });
+    }
+
+    SealSnapshot {
+        epoch,
+        root,
+        head: Arc::new(head),
+        spent_nullifiers,
+        mid: Arc::new(mid),
+        finalized_txs,
+        materialized: std::sync::OnceLock::new(),
+    }
+}
+
+/// Compatibility: materialize the full item list (tests / callers that still want a Vec).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_sync_items(
     active_epoch: EpochId,
@@ -215,54 +398,16 @@ pub(super) fn build_sync_items(
     ledger: &PersistentLedger,
     body: SyncItem,
 ) -> Vec<SyncItem> {
-    let mut items = Vec::with_capacity(2 + ledger.accounts.len() + ledger.stealth_utxos.len() + 8);
-    items.push(SyncItem::Header {
+    let snap = build_seal_snapshot(
+        EpochId(0),
+        Hash32::ZERO,
         active_epoch,
-        settled_epoch: ledger.latest_epoch,
         active_epoch_seed,
-        circulating_supply: ledger.circulating_supply,
-        total_burned: ledger.total_burned,
-        endurance_balance: endurance_pool.balance,
+        endurance_pool,
         unsettled_fee_bits,
         seal_time_unix,
-    });
-    items.push(body);
-    for (&address, sp) in &ledger.accounts {
-        items.push(SyncItem::Account {
-            address,
-            public_key: sp.public_key,
-            state: sp.state.clone(),
-        });
-    }
-    for (&address, bundle) in &ledger.key_bundles {
-        items.push(SyncItem::KeyBundle {
-            address,
-            bundle: bundle.clone(),
-        });
-    }
-    for (&address, &amount) in &ledger.stealth_utxos {
-        items.push(SyncItem::StealthUtxo { address, amount });
-    }
-    for &nullifier in &ledger.spent_nullifiers {
-        items.push(SyncItem::SpentNullifier(nullifier));
-    }
-    // Every contract's state, as the same records WAL compaction writes. They are anchored to a
-    // transaction id the joiner already gets as both spent and finalized, so applying them
-    // changes nothing but the contract state.
-    let anchor = ledger
-        .spent_nullifiers
-        .iter()
-        .find(|h| ledger.finalized_txs.contains(h))
-        .or_else(|| ledger.spent_nullifiers.iter().next())
-        .copied();
-    for rec in ledger.contract_snapshot_records(anchor) {
-        items.push(SyncItem::ContractRecord(rec.to_tagged_bytes()));
-    }
-    for (&address, &amount) in &ledger.miner_balances {
-        items.push(SyncItem::MinerBalance { address, amount });
-    }
-    for &tx_id in &ledger.finalized_txs {
-        items.push(SyncItem::FinalizedTx(tx_id));
-    }
-    items
+        ledger,
+        body,
+    );
+    snap.items().as_ref().clone()
 }
