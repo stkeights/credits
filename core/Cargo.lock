@@ -18,7 +18,7 @@ dependencies = [
 [[package]]
 name = "xcr-bulletproofs"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -48,12 +48,12 @@ dependencies = [
 [[package]]
 name = "xcr-codec"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 
 [[package]]
 name = "xcr-consensus"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -63,7 +63,7 @@ dependencies = [
 [[package]]
 name = "xcr-contracts"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "xcr-crypto"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-csprng",
  "xcr-primitives",
@@ -82,7 +82,7 @@ dependencies = [
 [[package]]
 name = "xcr-csprng"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 
 [[package]]
 name = "xcr-durable-fs"
@@ -91,7 +91,7 @@ version = "0.5.7"
 [[package]]
 name = "xcr-epoch-kernel"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -168,7 +168,7 @@ dependencies = [
 [[package]]
 name = "xcr-ponc"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -177,7 +177,7 @@ dependencies = [
 [[package]]
 name = "xcr-primitives"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 
 [[package]]
 name = "xcr-release"
@@ -242,7 +242,7 @@ dependencies = [
 [[package]]
 name = "xcr-stark"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -251,7 +251,7 @@ dependencies = [
 [[package]]
 name = "xcr-stark-circuits"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -261,7 +261,7 @@ dependencies = [
 [[package]]
 name = "xcr-state"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -273,7 +273,7 @@ dependencies = [
 [[package]]
 name = "xcr-state-transition"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-consensus",
  "xcr-contracts",
@@ -329,7 +329,7 @@ dependencies = [
 [[package]]
 name = "xcr-wire-protocol"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=b74b362de9ca9d6fd83c04d7fb72e9cafe522672#b74b362de9ca9d6fd83c04d7fb72e9cafe522672"
+source = "git+https://github.com/xcr-org/xcr-immutable.git?rev=e520826ace68feb940d6950a3278f50ae3c5c500#e520826ace68feb940d6950a3278f50ae3c5c500"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",
