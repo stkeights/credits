@@ -983,4 +983,34 @@ mod tests {
         spliced.statement.customer_tree_root = real_tree.root;
         assert!(verify_pq_solvency(&spliced).is_err());
     }
+
+    #[test]
+    fn wrong_liability_total_and_swapped_customer_leaf_are_rejected() {
+        let (tree, entries) = build_pq_customer_tree(&sample_customers()).unwrap();
+        let seed = [0x11; 32];
+
+        let mut short = tree;
+        short.total_liabilities = tree.total_liabilities - 1;
+        assert!(prove_pq_solvency(&short, 150_000_000, &seed).is_err());
+
+        // Sums that add up, but not to the published root, are still a wrong total.
+        let mut rewritten = tree;
+        rewritten.total_liabilities = 1;
+        rewritten.left_sum_bits = 1;
+        rewritten.right_sum_bits = 0;
+        assert!(prove_pq_solvency(&rewritten, 1_000, &seed).is_err());
+
+        let mut swapped = entries[0].clone();
+        swapped.customer_tag = entries[1].customer_tag;
+        swapped.balance_bits = entries[1].balance_bits;
+        swapped.salt = entries[1].salt;
+        assert!(!swapped.verify_against_root(&tree.root));
+
+        let mut swapped_index = entries[0].clone();
+        swapped_index.leaf_index = entries[1].leaf_index;
+        assert!(!swapped_index.verify_against_root(&tree.root));
+
+        assert!(entries[0].verify_against_root(&tree.root));
+        assert!(entries[1].verify_against_root(&tree.root));
+    }
 }

@@ -171,6 +171,37 @@ pub fn create_note(
     ))
 }
 
+/// Domain of the reserved cheap-scan tag. Hashes the recipient's public key bytes only.
+/// Distinct from [`note_view_tag`], which hashes the ML-KEM shared secret.
+pub const RECIPIENT_VIEW_TAG_DOMAIN: &str = "XCR.POOL.NOTE.CHEAPKEX.V1";
+
+/// 1-byte scan tag from the recipient's public key bytes. Does not use the ML-KEM shared secret.
+pub fn recipient_view_tag(recipient_public_key: &[u8]) -> u8 {
+    domain_hash(RECIPIENT_VIEW_TAG_DOMAIN, &[recipient_public_key]).0[0]
+}
+
+/// Same note as [`create_note`], with [`recipient_view_tag`] written into the reserved byte.
+/// [`create_note`] itself still writes `0`.
+pub fn create_note_with_recipient_view_tag(
+    to: &ShieldedAddress,
+    value: u64,
+    memo: &[u8],
+    entropy: &[u8; 32],
+) -> Option<(Note, EncryptedNote)> {
+    let (note, mut encrypted) = create_note(to, value, memo, entropy)?;
+    encrypted.view_tag = recipient_view_tag(&to.kem_ek);
+    Some((note, encrypted))
+}
+
+/// `true` when `note`'s tag is not the recipient's public-key tag, so a scanner can skip it
+/// before ML-KEM decapsulation.
+pub fn scanner_rejects_recipient_view_tag(
+    note: &EncryptedNote,
+    recipient_public_key: &[u8],
+) -> bool {
+    note.view_tag != recipient_view_tag(recipient_public_key)
+}
+
 pub(super) fn xor_keystream(ss: &[u8; 32], data: &[u8]) -> Vec<u8> {
     let mut x = Shake256::new();
     x.update(b"XCR.POOL.NOTE.ENC.V1").update(ss);
@@ -208,4 +239,41 @@ pub fn digest_from_bytes(b: &[u8]) -> Option<[Fp; 4]> {
 #[inline]
 pub fn note_view_tag(ss: &[u8; 32]) -> u8 {
     domain_hash("XCR.POOL.NOTE.VIEWTAG.V1", &[ss]).0[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::keys::SpendingKey;
+
+    #[test]
+    fn scanner_rejects_a_note_whose_view_tag_does_not_match_its_public_key_without_ml_kem() {
+        let bob = SpendingKey::from_seed(&[0x17; 32]);
+        let address = bob.address();
+        let public_key = address.kem_ek.clone();
+        // The encapsulation key is not a 32-byte ML-KEM shared secret.
+        assert_ne!(public_key.len(), 32);
+        let entropy = [0x44; 32];
+        let (plain, genesis) = create_note(&address, 9, b"scan", &entropy).unwrap();
+        let (plain_tagged, tagged) =
+            create_note_with_recipient_view_tag(&address, 9, b"scan", &entropy).unwrap();
+        assert_eq!(plain, plain_tagged);
+        assert_eq!(genesis.view_tag, 0);
+        assert_eq!(genesis.cm, tagged.cm);
+        assert_eq!(genesis.payload, tagged.payload);
+        assert_eq!(genesis.mac, tagged.mac);
+        assert_eq!(genesis.kem_ciphertext, tagged.kem_ciphertext);
+        assert_eq!(tagged.view_tag, recipient_view_tag(&public_key));
+        assert!(!scanner_rejects_recipient_view_tag(&tagged, &public_key));
+
+        let mut mismatched = tagged.clone();
+        mismatched.view_tag = tagged.view_tag.wrapping_add(1);
+        assert!(scanner_rejects_recipient_view_tag(&mismatched, &public_key));
+
+        let carol = SpendingKey::from_seed(&[0x18; 32]);
+        let carol_key = carol.address().kem_ek;
+        if recipient_view_tag(&carol_key) != tagged.view_tag {
+            assert!(scanner_rejects_recipient_view_tag(&tagged, &carol_key));
+        }
+    }
 }

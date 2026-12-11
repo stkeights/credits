@@ -125,9 +125,10 @@ pub use note_tree::{
     root_from_path,
 };
 pub use notes::{
-    CM_DOMAIN, EncryptedNote, MAX_MEMO_BYTES, MAX_NOTE_VALUE, NF_DOMAIN, Note, VALUE_BITS,
-    create_note, digest_bytes, digest_from_bytes, global_position, note_commitment, note_view_tag,
-    nullifier, nullifier_domain, nullifier_in_era,
+    CM_DOMAIN, EncryptedNote, MAX_MEMO_BYTES, MAX_NOTE_VALUE, NF_DOMAIN, Note,
+    RECIPIENT_VIEW_TAG_DOMAIN, VALUE_BITS, create_note, create_note_with_recipient_view_tag,
+    digest_bytes, digest_from_bytes, global_position, note_commitment, note_view_tag, nullifier,
+    nullifier_domain, nullifier_in_era, recipient_view_tag, scanner_rejects_recipient_view_tag,
 };
 pub use viewing_keys::{FullViewingKey, IncomingViewingKey};
 

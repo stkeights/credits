@@ -887,8 +887,10 @@ mod memo_tests {
         let (kp, mut out, _, _) = output(0x33);
         out.view_tag ^= 1;
         assert!(kp.scan_and_open(&out).is_none());
-        assert!(StealthViewKey::from_seed(&[0x33; 32])
-            .scan_and_open_with_memo_key(&out)
-            .is_none());
+        assert!(
+            StealthViewKey::from_seed(&[0x33; 32])
+                .scan_and_open_with_memo_key(&out)
+                .is_none()
+        );
     }
 }

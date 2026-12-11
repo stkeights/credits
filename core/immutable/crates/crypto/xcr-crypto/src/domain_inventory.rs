@@ -142,5 +142,8 @@ pub const RESERVED_SUCCESSORS: &[&str] = &[
 
 /// Every active and reserved domain string (for uniqueness checks).
 pub fn all_listed() -> impl Iterator<Item = &'static str> {
-    ACTIVE.iter().copied().chain(RESERVED_SUCCESSORS.iter().copied())
+    ACTIVE
+        .iter()
+        .copied()
+        .chain(RESERVED_SUCCESSORS.iter().copied())
 }

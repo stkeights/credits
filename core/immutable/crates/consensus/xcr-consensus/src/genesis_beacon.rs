@@ -38,8 +38,8 @@ use xcr_crypto::domain_hash;
 use xcr_primitives::{ChainDomain, EpochId, Hash32, MonetaryPhase};
 
 use crate::btc_genesis::{
-    BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules, GENESIS_CROSSING_CONFIRMATIONS,
-    GenesisCrossing, verify_mainnet_genesis_chain,
+    BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules,
+    GENESIS_CROSSING_CONFIRMATIONS, GenesisCrossing, verify_mainnet_genesis_chain,
 };
 
 /// Canonical Mainnet `Epoch 0` Fair-Launch unlock timestamp:

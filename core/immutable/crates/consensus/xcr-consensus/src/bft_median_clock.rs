@@ -146,4 +146,74 @@ mod tests {
             Some(1_800_000_061)
         );
     }
+
+    #[test]
+    fn median_of_signed_samples_is_chosen() {
+        let median_unix = 1_700_000_000u64;
+        let mut clk = ConsensusClock::new(median_unix - 30);
+        let samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 10,
+                reported_unix: median_unix - 10_000,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 10,
+                reported_unix: median_unix,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([3; 32]),
+                weight: 10,
+                reported_unix: median_unix + 10_000,
+            },
+        ];
+        let mtp = clk
+            .advance_from_quorum(EpochId(1), &samples, 1)
+            .expect("quorum");
+        assert_eq!(mtp, median_unix);
+    }
+
+    #[test]
+    fn a_minority_outlier_cannot_move_the_clock_more_than_one_step() {
+        let start = 1_700_000_000u64;
+        let mut clk = ConsensusClock::new(start);
+        let samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 100,
+                reported_unix: start + 20,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 100,
+                reported_unix: start + 20,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([3; 32]),
+                weight: 100,
+                reported_unix: start + 20,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([4; 32]),
+                weight: 10,
+                reported_unix: start + 1_000_000,
+            },
+        ];
+        let mtp = clk
+            .advance_from_quorum(EpochId(1), &samples, 200)
+            .expect("quorum");
+        assert_eq!(mtp, start + 20);
+        assert!(mtp - start <= MAX_CLOCK_STEP_PER_EPOCH_SECS);
+        assert_ne!(mtp, start + 1_000_000);
+    }
+
+    #[test]
+    fn an_empty_sample_set_does_not_move_the_clock() {
+        let start = 1_700_000_000u64;
+        let mut clk = ConsensusClock::new(start);
+        assert_eq!(clk.advance_from_quorum(EpochId(1), &[], 1), None);
+        assert_eq!(clk.current_mtp_unix, start);
+        assert_eq!(clk.last_epoch, EpochId(0));
+    }
 }

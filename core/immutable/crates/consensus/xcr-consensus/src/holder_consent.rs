@@ -163,9 +163,8 @@ pub const MAX_HOLDER_SIGNAL_PROOF_BYTES: usize = 256 * 1024;
 
 /// Encodes a holder signal as sealed-operation bytes: statement ‖ version ‖ pool ‖ proof.
 pub fn encode_holder_signal_op(signal: &SealedHolderSignal) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        SealedHolderSignal::STATEMENT_BYTES + 2 + 16 + 4 + signal.proof.len(),
-    );
+    let mut out =
+        Vec::with_capacity(SealedHolderSignal::STATEMENT_BYTES + 2 + 16 + 4 + signal.proof.len());
     out.extend_from_slice(&signal.snapshot_root);
     out.extend_from_slice(&signal.unspent_root);
     out.extend_from_slice(&signal.proposal);
@@ -342,7 +341,10 @@ mod tests {
         assert_eq!(restored.yes_weight, tally.yes_weight);
         assert_eq!(restored.no_weight, tally.no_weight);
         assert!(restored.refuses(signal.pool_value_at_snapshot));
-        assert!(!count_sealed_holder_signal(&mut HolderTally::from_row(&row), &signal));
+        assert!(!count_sealed_holder_signal(
+            &mut HolderTally::from_row(&row),
+            &signal
+        ));
     }
 
     /// Refusal boundary pins: exact tenth, silence, yes≥no, unspent-at-snapshot params frozen.
@@ -354,12 +356,30 @@ mod tests {
         assert!(holders_refuse(0, tenth, POOL));
         assert!(!holders_refuse(0, tenth - 1, POOL));
         assert!(!holders_refuse(0, 0, POOL), "silence is consent");
-        assert!(!holders_refuse(tenth, tenth, POOL), "yes == no is not refuse");
+        assert!(
+            !holders_refuse(tenth, tenth, POOL),
+            "yes == no is not refuse"
+        );
         assert!(holders_refuse(tenth - 1, tenth, POOL));
-        assert_eq!(holder_snapshot_epoch(EpochId(HOLDER_SNAPSHOT_EPOCHS)), EpochId(0));
+        assert_eq!(
+            holder_snapshot_epoch(EpochId(HOLDER_SNAPSHOT_EPOCHS)),
+            EpochId(0)
+        );
         assert_eq!(
             holder_snapshot_epoch(EpochId(HOLDER_SNAPSHOT_EPOCHS + 7)),
             EpochId(7)
         );
+    }
+
+    #[test]
+    fn a_tally_under_the_ten_percent_line_does_not_trip_and_silence_is_not_a_refusal() {
+        const POOL: u128 = 1_000_000;
+        let line = POOL * HOLDER_REFUSAL_BPS / 10_000;
+        assert_eq!(line, 100_000);
+        assert!(!holders_refuse(0, line - 1, POOL), "under the 10% line");
+        assert!(holders_refuse(0, line, POOL), "at the 10% line");
+        assert!(holders_refuse(0, line + 1, POOL), "above the 10% line");
+        assert!(!holders_refuse(0, 0, POOL), "silence is not a refusal");
+        assert!(!HolderTally::default().refuses(POOL));
     }
 }

@@ -330,6 +330,39 @@ impl ForwardingPhi {
     }
 }
 
+/// Why [`relay_reward_if_activated`] paid nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayPayError {
+    /// The claimed receipt is not the verified receipt, or the receipt root is zero.
+    ForgedReceipt,
+}
+
+/// Relay reward for one epoch when `activated` is passed in explicitly.
+///
+/// Returns zero when `activated` is false. When `activated` is true, returns the forwarding
+/// share of `total_reward_bits` at `phi_bps`, clamped to the 50% hard cap, or
+/// [`RelayPayError::ForgedReceipt`] when the claimed receipt does not match.
+/// [`EDGE_RELAY_ACTIVATED`] is not read and is not changed. The node does not call this.
+pub fn relay_reward_if_activated(
+    activated: bool,
+    total_reward_bits: u64,
+    phi_bps: u16,
+    verified_receipt_root: &xcr_primitives::Hash32,
+    claimed_receipt_root: &xcr_primitives::Hash32,
+) -> Result<u64, RelayPayError> {
+    if !activated {
+        return Ok(0);
+    }
+    if claimed_receipt_root != verified_receipt_root
+        || *verified_receipt_root == xcr_primitives::Hash32::ZERO
+    {
+        return Err(RelayPayError::ForgedReceipt);
+    }
+    let (forwarding, _) = split_reward_pools(total_reward_bits, phi_bps);
+    let half = total_reward_bits / 2;
+    Ok(forwarding.min(half))
+}
+
 /// Compact pin vector for a formula state (release probes / output pins).
 pub fn pin_state(phi: &ForwardingPhi) -> (u16, u16, u16, u64) {
     (phi.phi_bps, phi.floor_bps, phi.ceiling_bps, phi.target_ms)
@@ -340,8 +373,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_reward_pays_at_most_half_when_activated_and_rejects_a_forged_receipt() {
+        assert!(!EDGE_RELAY_ACTIVATED);
+        let receipt = xcr_primitives::Hash32::from_bytes([0xab; 32]);
+        let forged = xcr_primitives::Hash32::from_bytes([0xcd; 32]);
+        assert_eq!(
+            relay_reward_if_activated(false, 1_000_000, PHI_HARD_CAP_BPS, &receipt, &receipt),
+            Ok(0)
+        );
+        assert_eq!(
+            relay_reward_if_activated(false, 1_000_000, PHI_HARD_CAP_BPS, &receipt, &forged),
+            Ok(0)
+        );
+        let paid =
+            relay_reward_if_activated(true, 1_000_000, u16::MAX, &receipt, &receipt).unwrap();
+        assert_eq!(paid, 500_000);
+        assert!(paid * 2 <= 1_000_000);
+        assert_eq!(
+            relay_reward_if_activated(true, 1_000_000, PHI_GENESIS_BPS, &receipt, &forged),
+            Err(RelayPayError::ForgedReceipt)
+        );
+        assert_eq!(
+            relay_reward_if_activated(
+                true,
+                1_000_000,
+                PHI_GENESIS_BPS,
+                &xcr_primitives::Hash32::ZERO,
+                &xcr_primitives::Hash32::ZERO
+            ),
+            Err(RelayPayError::ForgedReceipt)
+        );
+        assert!(!EDGE_RELAY_ACTIVATED);
+        assert!(FORWARDING_PAY_SIMS_GREEN);
+    }
+
+    #[test]
     fn edge_relay_stays_disabled_while_activation_latch_is_off() {
-        assert!(FORWARDING_PAY_SIMS_GREEN, "sims must be green in this commit");
+        assert!(
+            FORWARDING_PAY_SIMS_GREEN,
+            "sims must be green in this commit"
+        );
         assert!(!EDGE_RELAY_ACTIVATED);
         assert!(!edge_relay_accepted());
     }
@@ -433,7 +504,10 @@ mod tests {
         // ~40 years: climb to ceiling, then raise the ceiling to the hard cap (~25y of
         // bound windows from 20% → 50%, plus climb time).
         for _ in 0..(365 * 40) {
-            let slow = phi.target_ms.saturating_mul(4).max(phi.target_ms.saturating_add(1));
+            let slow = phi
+                .target_ms
+                .saturating_mul(4)
+                .max(phi.target_ms.saturating_add(1));
             phi.observe_day(slow);
             assert!(phi.phi_bps <= PHI_HARD_CAP_BPS);
             assert!(phi.ceiling_bps <= PHI_HARD_CAP_BPS);
@@ -472,12 +546,15 @@ mod tests {
                 let ms = match scenario {
                     Scenario::Steady => TARGET_GENESIS_MS,
                     Scenario::CollapseFast => 50,
-                    Scenario::GrowthSlow => {
-                        phi.target_ms.saturating_mul(3).max(phi.target_ms.saturating_add(1))
-                    }
+                    Scenario::GrowthSlow => phi
+                        .target_ms
+                        .saturating_mul(3)
+                        .max(phi.target_ms.saturating_add(1)),
                     Scenario::Oscillating => {
                         if day % 2 == 0 {
-                            phi.target_ms.saturating_mul(10).max(phi.target_ms.saturating_add(1))
+                            phi.target_ms
+                                .saturating_mul(10)
+                                .max(phi.target_ms.saturating_add(1))
                         } else {
                             1
                         }

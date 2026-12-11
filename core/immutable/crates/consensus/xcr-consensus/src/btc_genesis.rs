@@ -132,12 +132,13 @@ pub const BITCOIN_MAINNET_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules 
 ///     PERIOD_START_TIME,   // "time" of the block at height HEIGHT - HEIGHT % 2016
 /// ))
 /// ```
-pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> =
-    Some(BitcoinCheckpoint::from_header_hex(
+pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> = Some(
+    BitcoinCheckpoint::from_header_hex(
         979_261,
         "00c00f202b4a50b26aaeb78f26dbb8151f071eb5b429afc1a4b300000000000000000000a3928055831d30db924b54517fbec7415393b0dedb704da8fb65b1c541f6f9080ac5176ba3f00117f9d5f58c",
         1_795_756_640,
-    ));
+    ),
+);
 
 /// The Bitcoin block Mainnet's `Epoch 0` was seeded from, for releases cut **after** launch.
 ///

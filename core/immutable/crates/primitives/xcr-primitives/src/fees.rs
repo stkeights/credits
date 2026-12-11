@@ -321,10 +321,7 @@ impl DynamicFeeController {
     pub const fn step_up_escape(fee_bits: u64, min_fee_bits: u64) -> u64 {
         let floor_escape = min_fee_bits.saturating_add(1);
         // ⌈fee·9/8⌉ = (fee·9 + 7) / 8 in integers; u128 avoids overflow near u64::MAX.
-        let ceil_nine_eighths = (fee_bits as u128)
-            .saturating_mul(9)
-            .saturating_add(7)
-            / 8;
+        let ceil_nine_eighths = (fee_bits as u128).saturating_mul(9).saturating_add(7) / 8;
         let next = if ceil_nine_eighths > floor_escape as u128 {
             ceil_nine_eighths
         } else {
@@ -655,8 +652,7 @@ mod tests {
         assert_eq!(base.burned.bits(), 15_000_000);
 
         // Below the line with unreplenished=0: O burns in full (spam cannot fake archival relief).
-        let (below, r0) =
-            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
+        let (below, r0) = FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
         assert_eq!(r0, 0);
         assert_eq!(below.worker_reward.bits(), 70_000_000);
         assert_eq!(below.burned.bits(), 5_000_000); // O = min(B, M) = emission
@@ -667,15 +663,13 @@ mod tests {
         );
 
         // On the line, unreplenished ignored when 0: same O burn.
-        let (on_line, r1) =
-            FeeSplit::compute_with_supply_line(fee, emission, line, line, 0);
+        let (on_line, r1) = FeeSplit::compute_with_supply_line(fee, emission, line, line, 0);
         assert_eq!(r1, 0);
         assert_eq!(on_line.burned.bits(), 5_000_000);
         assert_eq!(on_line.endurance_deposit.bits(), 25_000_000);
 
         // Above the line: O + proportional extra of (B−O).
-        let (above, r2) =
-            FeeSplit::compute_with_supply_line(fee, emission, line * 2, line, 0);
+        let (above, r2) = FeeSplit::compute_with_supply_line(fee, emission, line * 2, line, 0);
         assert_eq!(r2, 0);
         // extra = (15M−5M) * (2L−L) / 2L = 10M * 1/2 = 5M; burned = 5M+5M = 10M
         assert_eq!(above.burned.bits(), 10_000_000);
@@ -893,7 +887,11 @@ mod tests {
             let charged = FeeSplit::charged_for_seal(Amount::from_bits(fee));
             assert!(charged.burned.is_zero(), "fee={fee} charged burn");
             assert_eq!(charged.unburned().bits(), fee, "fee={fee} charged unburned");
-            assert_eq!(charged.worker_reward.bits(), worker, "fee={fee} charged worker");
+            assert_eq!(
+                charged.worker_reward.bits(),
+                worker,
+                "fee={fee} charged worker"
+            );
         }
     }
 
@@ -912,17 +910,17 @@ mod tests {
             let fee_sum = Amount::from_bits(n as u64); // n × 1-bit fees
             // Seal settles the sum once (as `settle_epoch` does with the unsettled fee total).
             let (split, relief) = FeeSplit::compute_with_supply_line(
-                fee_sum,
-                emission,
-                line, // S_live == L: on the line, burn O = min(B, M) only
-                line,
-                0,
+                fee_sum, emission, line, // S_live == L: on the line, burn O = min(B, M) only
+                line, 0,
             );
             worker = worker.saturating_add(split.worker_reward.bits());
             endurance = endurance.saturating_add(split.endurance_deposit.bits());
             burned = burned.saturating_add(split.burned.bits());
             relief_total = relief_total.saturating_add(relief);
-            assert_eq!(relief_total, 0, "n={n}: spam/on-line has no archival relief");
+            assert_eq!(
+                relief_total, 0,
+                "n={n}: spam/on-line has no archival relief"
+            );
             assert_eq!(
                 worker + endurance + burned,
                 n as u64,
@@ -947,13 +945,8 @@ mod tests {
 
         // Above the line with a pile of dust fees: proportional burn of B−O still conserves.
         let dust_pile = Amount::from_bits(20); // fees 1..=20 summed once each would be 210; use 20 ones
-        let (above, relief) = FeeSplit::compute_with_supply_line(
-            dust_pile,
-            emission,
-            line + line / 2,
-            line,
-            0,
-        );
+        let (above, relief) =
+            FeeSplit::compute_with_supply_line(dust_pile, emission, line + line / 2, line, 0);
         assert_eq!(relief, 0);
         assert_eq!(
             above.worker_reward.bits() + above.endurance_deposit.bits() + above.burned.bits(),
@@ -1135,9 +1128,7 @@ mod tests {
             u64::MAX.checked_sub(2).expect("u64::MAX - 2"),
             u64::MAX.checked_sub(1).expect("u64::MAX - 1"),
             u64::MAX,
-            largest_aligned
-                .checked_sub(1)
-                .expect("aligned fee - 1"),
+            largest_aligned.checked_sub(1).expect("aligned fee - 1"),
             largest_aligned,
             largest_aligned.checked_add(1).expect("aligned fee + 1"),
         ];

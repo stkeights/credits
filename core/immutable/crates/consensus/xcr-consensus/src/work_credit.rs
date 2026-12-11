@@ -10,6 +10,40 @@ use xcr_primitives::{Amount, BITS_PER_CREDIT};
 /// Fixed-point unit `1.000000`.
 pub const MICRO_SCALE: u64 = 1_000_000;
 
+/// Credits paid and work units for one observation, packed as 16 bytes so a ledger record
+/// can store the rate later. Not a WAL tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkCreditRecord {
+    pub credits_paid: u64,
+    pub work_units: u64,
+}
+
+impl WorkCreditRecord {
+    pub const ENCODED_LEN: usize = 16;
+
+    /// Little-endian `credits_paid` then little-endian `work_units`.
+    pub const fn to_bytes(self) -> [u8; Self::ENCODED_LEN] {
+        let credits = self.credits_paid.to_le_bytes();
+        let work = self.work_units.to_le_bytes();
+        [
+            credits[0], credits[1], credits[2], credits[3], credits[4], credits[5], credits[6],
+            credits[7], work[0], work[1], work[2], work[3], work[4], work[5], work[6], work[7],
+        ]
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return None;
+        }
+        let credits_paid = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+        let work_units = u64::from_le_bytes(bytes[8..].try_into().ok()?);
+        Some(Self {
+            credits_paid,
+            work_units,
+        })
+    }
+}
+
 /// Verified work per credit, in micro-units of work per credit.
 ///
 /// A sample is `work * MICRO_SCALE / credits`. The stored rate blends that sample over 64
@@ -79,6 +113,28 @@ mod tests {
         let down = rate.observe_epoch(1, Amount::from_credits(1_000_000).unwrap());
         assert!(down < next);
         assert!(down >= next - next / 100);
+    }
+
+    #[test]
+    fn work_credit_record_round_trips_as_sixteen_bytes() {
+        let sample = WorkCreditRecord {
+            credits_paid: 12,
+            work_units: 0x0102_0304_0506_0708,
+        };
+        let bytes = sample.to_bytes();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes[..8], 12u64.to_le_bytes());
+        assert_eq!(bytes[8..], 0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(WorkCreditRecord::from_bytes(&bytes), Some(sample));
+        assert!(WorkCreditRecord::from_bytes(&bytes[..15]).is_none());
+        let extreme = WorkCreditRecord {
+            credits_paid: u64::MAX,
+            work_units: 0,
+        };
+        assert_eq!(
+            WorkCreditRecord::from_bytes(&extreme.to_bytes()),
+            Some(extreme)
+        );
     }
 
     #[test]
