@@ -40,7 +40,7 @@
 use std::time::Duration;
 
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::Amount;
+use xcr_primitives::{Amount, Hash32};
 use xcr_testnet::{Config, LinkConditions, Testnet, recipient, wait_for};
 use xcr_wallet::pq_wallet::{
     cli_pool_audit, cli_pool_keys, cli_pool_received, wait_pool_spend_settled,
@@ -438,6 +438,62 @@ fn twenty_nodes_over_lossy_links_keep_one_state() {
     assert_eq!(agreed.finalized_tx_count, 3);
     net.wait_for_sealed_epochs(&all, 2, long);
     net.wait_for_agreement(&all, long);
+}
+
+/// Shorter sibling of [`twenty_nodes_over_lossy_links_keep_one_state`]. Five nodes over lossy
+/// links, one payment, one crash and restart, then one agreed epoch and state root. The
+/// twenty-node rehearsal stays ignored.
+#[test]
+fn five_nodes_over_lossy_links_pay_restart_and_agree() {
+    let mut config = Config::new("lossy-five", 5);
+    config.epoch_ms = 1_500;
+    let mut net = Testnet::start(config);
+    let all = net.all();
+    assert!(all.len() >= 5, "expected multiple node processes");
+    net.set_conditions(LinkConditions {
+        latency: Duration::from_millis(20),
+        jitter: Duration::from_millis(20),
+        loss_ppm: 20_000,
+    });
+    net.wait_for_agreement(&all, WAIT);
+    let (alice, alice_addr) = net.new_wallet("alice", [0x51; 32], 1);
+    net.wait_for_balance(&alice_addr, xcr(20), &all, WAIT);
+
+    net.kill(3);
+    let amount = xcr(1);
+    let fee = Amount::from_bits(1_000);
+    let left = xcr(20)
+        .checked_sub(amount)
+        .and_then(|balance| balance.checked_sub(fee))
+        .expect("the payment fits in the granted balance");
+    let receipt = net
+        .pay(&alice, &recipient("lossy-five"), amount, fee, 0)
+        .expect("node 0 answers");
+    assert!(
+        matches!(
+            receipt,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ),
+        "{receipt:?}"
+    );
+    let others = net.running();
+    assert!(others.len() >= 4, "the surviving nodes are still up");
+    net.wait_for_balance(&alice_addr, left, &others, WAIT);
+    net.wait_for_sealed_epochs(&others, 1, WAIT);
+    net.restart(3);
+    let agreed = net.wait_for_agreement(&all, WAIT);
+    assert_eq!(agreed.finalized_tx_count, 1);
+    assert!(agreed.epoch.0 >= 1);
+    assert_ne!(
+        agreed.state_root,
+        Hash32::ZERO,
+        "the five nodes did not agree on a state root"
+    );
+    eprintln!(
+        "lossy five-node rehearsal agreed epoch={} state_root={}",
+        agreed.epoch.0,
+        agreed.state_root.to_hex()
+    );
 }
 
 /// Proves CLAIM-NET-05: seven nodes that start a network at the same moment, as Mainnet's nodes

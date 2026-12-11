@@ -36,11 +36,14 @@
 
 //! End-to-end multi-process adversarial launch and recovery chaos soak (`IFR-16`).
 
+use std::fs;
 use std::process::Command;
+use std::time::Duration;
 
-use xcr_primitives::Hash32;
+use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Amount, Hash32};
 use xcr_testnet::chaos_soak::{ChaosSoakConfig, run_chaos_launch_soak};
-use xcr_testnet::node_binary;
+use xcr_testnet::{Config, Testnet, node_binary, recipient};
 
 #[test]
 fn chaos_soak_defaults_and_cli_validation_guards_hold() {
@@ -126,5 +129,123 @@ fn chaos_launch_soak_survives_loss_partition_sigkill_and_conserves_supply() {
     assert!(
         report.supply_delta_conserved,
         "bit-exact supply conservation must hold on every node"
+    );
+}
+
+/// Debug-build bound for the short rehearsal. Each wait returns as soon as it holds.
+const BOUNDED_WAIT: Duration = Duration::from_secs(120);
+
+fn xcr(credits: u64) -> Amount {
+    Amount::from_credits(credits).expect("valid whole-XCR test amount")
+}
+
+/// Counts `READY` lines in a node's stdout log. A restart appends another one.
+fn ready_lines(log: &str) -> usize {
+    log.lines()
+        .filter(|line| line.starts_with("READY bind="))
+        .count()
+}
+
+/// Five live node processes, one payment, one hard kill, and a restart that replays that
+/// node's on-disk `XCRWAL01` log. The nodes that stay up agree while the killed node is down,
+/// and after it restarts every live process agrees on one epoch and one state root.
+///
+/// This is the bounded sibling of [`chaos_launch_soak_survives_loss_partition_sigkill_and_conserves_supply`].
+/// It does not replace that soak or its assertions.
+#[test]
+fn bounded_five_nodes_pay_kill_restart_and_agree() {
+    let mut config = Config::new("bounded-rehearsal", 5);
+    config.founders = 3;
+    config.min_quorum_peers = 3;
+    config.epoch_ms = 1_500;
+    let mut net = Testnet::start(config);
+    let all = net.all();
+    assert_eq!(all.len(), 5, "the rehearsal starts five node processes");
+    assert_eq!(net.running().len(), 5, "all five processes are live");
+
+    let (payer, payer_addr) = net.new_wallet("payer", [0xB5; 32], 0);
+    net.wait_for_balance(&payer_addr, xcr(20), &all, BOUNDED_WAIT);
+
+    let amount = xcr(1);
+    let fee = Amount::from_bits(1_000);
+    let left = xcr(20)
+        .checked_sub(amount)
+        .and_then(|b| b.checked_sub(fee))
+        .expect("the payment fits in the granted balance");
+    let receipt = net
+        .pay(&payer, &recipient("bounded-rehearsal"), amount, fee, 1)
+        .expect("node 1 answers the payment");
+    assert!(
+        matches!(
+            receipt,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ),
+        "the payment was refused: {receipt:?}"
+    );
+    net.wait_for_balance(&payer_addr, left, &all, BOUNDED_WAIT);
+
+    const KILLED: usize = 4;
+    let wal_path = net.data_dir(KILLED).join("credit.wal");
+    let wal = fs::read(&wal_path)
+        .unwrap_or_else(|err| panic!("node {KILLED} has no credit.wal to restart from: {err}"));
+    assert!(
+        wal.starts_with(b"XCRWAL01"),
+        "node {KILLED} must restart from its XCRWAL01 log (len={})",
+        wal.len()
+    );
+    let ready_before = ready_lines(&net.log(KILLED));
+    assert!(
+        ready_before >= 1,
+        "node {KILLED} did not log a start before the kill"
+    );
+
+    net.kill(KILLED);
+    let survivors = net.running();
+    assert_eq!(
+        survivors.len(),
+        4,
+        "one killed node leaves four survivors, got {survivors:?}"
+    );
+    assert!(
+        !survivors.contains(&KILLED),
+        "the killed node is still running"
+    );
+    let downed = net.wait_for_agreement(&survivors, BOUNDED_WAIT);
+    assert!(downed.epoch.0 >= 1);
+    assert_ne!(downed.state_root, Hash32::ZERO);
+    assert!(
+        downed.finalized_tx_count >= 1,
+        "survivors dropped the payment while node {KILLED} was down"
+    );
+
+    net.restart(KILLED);
+    assert!(
+        ready_lines(&net.log(KILLED)) > ready_before,
+        "node {KILLED} did not append a READY line when restarted from its log"
+    );
+    assert_eq!(net.running().len(), 5, "the killed node did not come back");
+
+    let agreed = net.wait_for_agreement(&all, BOUNDED_WAIT);
+    assert!(
+        agreed.epoch.0 >= downed.epoch.0,
+        "the cluster moved backwards after the restart: {} -> {}",
+        downed.epoch.0,
+        agreed.epoch.0
+    );
+    assert_ne!(
+        agreed.state_root,
+        Hash32::ZERO,
+        "the agreed state root must be non-zero"
+    );
+    assert!(
+        agreed.finalized_tx_count >= 1,
+        "the payment is missing after the restart"
+    );
+    eprintln!(
+        "bounded rehearsal agreed epoch={} state_root={} finalized_tx_count={} survivors_during_outage={}",
+        agreed.epoch.0,
+        agreed.state_root.to_hex(),
+        agreed.finalized_tx_count,
+        survivors.len()
     );
 }
