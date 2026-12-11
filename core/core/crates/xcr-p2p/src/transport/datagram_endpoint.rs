@@ -490,26 +490,11 @@ impl DatagramEndpoint {
     /// IPv4-mapped addresses. A multicast, broadcast or unspecified address is never a peer (an
     /// unspecified one would reach this very host).
     pub fn can_dial(&self, peer: &SocketAddr) -> bool {
-        let family_ok = self.local_addr.is_ipv6() || canonical_peer_addr(*peer).is_ipv4();
-        family_ok && peer.port() != 0 && Self::is_unicast_peer(&canonical_peer_addr(*peer))
+        crate::transport::fragments::can_dial(self.local_addr.is_ipv6(), *peer)
     }
 
     fn is_unicast_peer(peer: &SocketAddr) -> bool {
-        let peer = canonical_peer_addr(*peer);
-        if peer.port() == 0 {
-            return false;
-        }
-        match peer.ip() {
-            std::net::IpAddr::V4(v4) => {
-                let o = v4.octets();
-                !v4.is_broadcast()
-                    && !v4.is_multicast()
-                    && !v4.is_unspecified()
-                    && o[0] != 0
-                    && o[0] < 240
-            }
-            std::net::IpAddr::V6(v6) => !v6.is_multicast() && !v6.is_unspecified(),
-        }
+        crate::transport::fragments::is_unicast_peer(peer)
     }
 
     /// Oldest pre-auth counter. When `spare_slots_first` is set, peer-table slots are kept
