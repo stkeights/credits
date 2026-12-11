@@ -46,6 +46,9 @@
 //!
 //! Every epoch it checks that money is conserved to the bit and that nothing overflows; at the
 //! end of each year it records a [`YearRow`], so a run can be kept as evidence and charted.
+//! [`run_all_features`] keeps that supply floor and records the other planned Credits features
+//! once a year: forwarding pay stays off, the 1-bit fee floor is a counterfactual, archival is
+//! a label, and the rest do not move coins.
 //! The forwarding thermostat is locked in `xcr_ponc::forwarding_pay` (EdgeRelay still gated off);
 //! handle expiry joins the simulator as it is built.
 
@@ -334,6 +337,9 @@ pub fn to_svg(title: &str, rows: &[YearRow]) -> String {
         line(&|r| r.pool_bits),
     )
 }
+
+mod all_features;
+pub use all_features::{AllFeaturesYearRow, run_all_features};
 
 mod release_probe;
 pub use release_probe::release_probe;

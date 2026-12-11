@@ -10,8 +10,6 @@ description = "Deterministic long-horizon simulations of the Credits (XCR) econo
 [dependencies]
 xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
 xcr-ponc = { path = "../../../immutable/crates/consensus/xcr-ponc" }
-
-[dev-dependencies]
 xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
 
 [lints]
