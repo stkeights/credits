@@ -891,4 +891,26 @@ mod memo_tests {
             .scan_and_open_with_memo_key(&out)
             .is_none());
     }
+
+    /// Source lock: `open_output` must filter with `matches_view_tag` before ML-KEM (`SR-21`).
+    #[test]
+    fn sr21_view_tag_must_be_checked_before_ml_kem_decapsulation() {
+        let src = include_str!("stealth.rs");
+        let open = src
+            .split("fn open_output(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn ").next())
+            .expect("open_output body");
+        let tag_pos = open
+            .find("matches_view_tag")
+            .or_else(|| open.find("compute_view_tag"))
+            .expect("SR-21 helpers must be used inside open_output");
+        let kem_pos = open
+            .find("decapsulate_prepared")
+            .expect("ML-KEM decapsulation must remain in open_output");
+        assert!(
+            tag_pos < kem_pos,
+            "view-tag filter must run before ML-KEM decapsulation"
+        );
+    }
 }
