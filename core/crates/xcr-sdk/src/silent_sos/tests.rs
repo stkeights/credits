@@ -241,6 +241,10 @@ fn kit_try_open_classes_wrong_length_wrong_key_and_open() {
         Err(KitOpenError::WrongLength)
     );
     assert_eq!(
+        SosKit::try_open(&[], &seed),
+        Err(KitOpenError::WrongLength)
+    );
+    assert_eq!(
         SosKit::try_open(&file, &[2u8; 32]),
         Err(KitOpenError::WrongKey)
     );
@@ -248,6 +252,11 @@ fn kit_try_open_classes_wrong_length_wrong_key_and_open() {
     flipped[100] ^= 1;
     assert_eq!(
         SosKit::try_open(&flipped, &seed),
+        Err(KitOpenError::WrongKey)
+    );
+    // Cover bytes are AEAD failures, not Missing — same class as a wrong seed.
+    assert_eq!(
+        SosKit::try_open(&sos_cover_bytes(), &seed),
         Err(KitOpenError::WrongKey)
     );
 }
