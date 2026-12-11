@@ -218,7 +218,7 @@ impl SealChainStore {
         chain: ChainDomain,
         network: NetworkProfile,
         active_epoch: EpochId,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let mut store = Self {
             path: data_dir.join(SEAL_CHAIN_FILE),
             chain,
@@ -228,7 +228,12 @@ impl SealChainStore {
             bundles: BTreeMap::new(),
             last_root: Hash32::ZERO,
         };
-        let bytes = fs::read(&store.path).unwrap_or_default();
+        // Missing file → virgin store. Any other I/O error must not look like empty and rewrite.
+        let bytes = match fs::read(&store.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         let mut pos = SEAL_CHAIN_MAGIC.len();
         let mut kept = pos;
         if bytes.get(..pos) == Some(&SEAL_CHAIN_MAGIC[..]) {
@@ -269,7 +274,7 @@ impl SealChainStore {
         {
             store.last_root = root;
         }
-        store
+        Ok(store)
     }
 
     /// Forgets handovers to checkpoint seals this node does not hold.

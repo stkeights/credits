@@ -106,7 +106,7 @@ fn epochs(links: &[SealLink]) -> Vec<u64> {
 fn a_node_keeps_checkpoints_and_recent_seals_once_handovers_cover_them() {
     let chain = NETWORK.chain_domain();
     let dir = temp_dir("xcr_seal_chain_prune");
-    let mut store = SealChainStore::open(&dir, chain, NETWORK, EpochId(0));
+    let mut store = SealChainStore::open(&dir, chain, NETWORK, EpochId(0)).unwrap();
     let mut all: Vec<SealLink> = Vec::new();
     for epoch in 0..=30 {
         let link = link_after(&chain, all.last(), epoch);
@@ -141,7 +141,7 @@ fn a_node_keeps_checkpoints_and_recent_seals_once_handovers_cover_them() {
 
     // The same after a restart, from the file alone.
     drop(store);
-    let mut store = SealChainStore::open(&dir, chain, NETWORK, EpochId(31));
+    let mut store = SealChainStore::open(&dir, chain, NETWORK, EpochId(31)).unwrap();
     assert_eq!(
         epochs(&store.chain_for(EpochId(29)).expect("after a restart")),
         epochs(&served)
@@ -180,8 +180,8 @@ fn a_seal_no_longer_kept_is_proven_by_a_link_the_asker_checks_from_its_own_chain
     let (server_dir, asker_dir) = (dir.join("server"), dir.join("asker"));
     fs::create_dir_all(&server_dir).unwrap();
     fs::create_dir_all(&asker_dir).unwrap();
-    let mut server = SealChainStore::open(&server_dir, chain, NETWORK, EpochId(0));
-    let mut asker = SealChainStore::open(&asker_dir, chain, NETWORK, EpochId(0));
+    let mut server = SealChainStore::open(&server_dir, chain, NETWORK, EpochId(0)).unwrap();
+    let mut asker = SealChainStore::open(&asker_dir, chain, NETWORK, EpochId(0)).unwrap();
     let mut all: Vec<SealLink> = Vec::new();
     for epoch in 0..=30 {
         let link = link_after(&chain, all.last(), epoch);
@@ -229,7 +229,7 @@ fn a_seal_no_longer_kept_is_proven_by_a_link_the_asker_checks_from_its_own_chain
 fn segmented_handovers_prune_later_intervals_even_when_an_earlier_checkpoint_missed_handover() {
     let chain = NETWORK.chain_domain();
     let dir = temp_dir("xcr_seal_chain_segmented_gap");
-    let mut store = SealChainStore::open(&dir, chain, NETWORK, EpochId(0));
+    let mut store = SealChainStore::open(&dir, chain, NETWORK, EpochId(0)).unwrap();
     let mut all: Vec<SealLink> = Vec::new();
     for epoch in 0..=30 {
         let link = link_after(&chain, all.last(), epoch);
@@ -250,5 +250,30 @@ fn segmented_handovers_prune_later_intervals_even_when_an_earlier_checkpoint_mis
         epochs(&served),
         vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 25, 26, 27, 28, 29, 30]
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A path that cannot be read as a file must not be treated as an empty chain and rewritten.
+#[test]
+fn seal_chain_open_fails_closed_on_unreadable_path() {
+    let chain = NETWORK.chain_domain();
+    let dir = temp_dir("xcr_seal_chain_unreadable");
+    let path = dir.join(super::seal_chain_store::SEAL_CHAIN_FILE);
+    fs::create_dir(&path).unwrap();
+    let err = match SealChainStore::open(&dir, chain, NETWORK, EpochId(0)) {
+        Ok(_) => panic!("unreadable seal chain path must fail open"),
+        Err(e) => e,
+    };
+    assert_ne!(err.kind(), io::ErrorKind::NotFound);
+    assert!(path.is_dir(), "must not rewrite an unreadable path into a file");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seal_chain_open_missing_file_is_empty_not_error() {
+    let chain = NETWORK.chain_domain();
+    let dir = temp_dir("xcr_seal_chain_missing");
+    let store = SealChainStore::open(&dir, chain, NETWORK, EpochId(0)).unwrap();
+    assert!(store.last().is_none());
     let _ = fs::remove_dir_all(&dir);
 }
