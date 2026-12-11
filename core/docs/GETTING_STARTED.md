@@ -12,7 +12,7 @@ Credits Desktop groups its screens in a sidebar: **Home**, **Activity**, **Pay**
 
 ## 1. Build Credits Console (terminal wallet, miner and node)
 
-At launch you build **Credits Console** (`xcr-console`) from source — one unified terminal binary with zero third-party Rust dependencies that combines the interactive Wallet tab, Miner & Node tab, background node daemon, and full headless server mode (`xcr-console peer`). You need Rust 1.88 or later and [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) (plus sibling checkouts of [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-core`](https://github.com/xcr-org/xcr-core) if building offline with `enable-local-patch`).
+At launch you build **Credits Console** (`xcr-console`) from source — one unified terminal binary with zero third-party Rust dependencies that combines the interactive Wallet tab, Miner & Node tab, background node daemon, and full headless server mode (`xcr-console peer`). You need Rust 1.88 or later and [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) (plus sibling checkouts of [`xcr-protocol`](https://github.com/xcr-org/xcr-immutable) and [`xcr-core`](https://github.com/xcr-org/xcr-core) if building offline with `enable-local-patch`).
 
 On Linux:
 

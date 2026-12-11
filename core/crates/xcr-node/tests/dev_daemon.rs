@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! A development node (`xcr-headless-node daemon`) runs a network by itself: it seals Epoch 0 at once,
+//! A development node (`xcr-node / xcr-console daemon`) runs a network by itself: it seals Epoch 0 at once,
 //! so the first thing a wallet sees is a sealed network (`docs/CONSENSUS_PONC.md` §4.2.1).
 
 use std::net::{SocketAddr, UdpSocket};

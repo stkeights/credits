@@ -37,7 +37,7 @@
 //!
 //! On a headless Linux server the GPU is driven by OpenCL, whose vendor compilers and drivers are
 //! native code this project cannot check. The node therefore never loads OpenCL itself: it runs
-//! `xcr-headless-node gpu-worker` as a separate process ([`start_gpu_worker`], protocol in
+//! `xcr-node gpu-worker` as a separate process ([`start_gpu_worker`], protocol in
 //! `xcr_gpu_sys::worker`) with an empty environment, `/` as its working directory and nothing
 //! but pipes for input and output. A worker that crashes, hangs or answers nonsense is stopped
 //! and, after a pause, started again a few times; CPU work never waits for it. Whatever nonce a
@@ -229,7 +229,7 @@ struct WorkerSlot {
     retry_at: Instant,
 }
 
-/// The GPU as seen through an `xcr-headless-node gpu-worker` process. Safe to share between threads.
+/// The GPU as seen through an `xcr-node gpu-worker` process. Safe to share between threads.
 pub struct GpuWorkerProver {
     device_name: String,
     program: PathBuf,
@@ -340,7 +340,7 @@ pub(super) static GPU_PROVER_SLOT: OnceLock<Mutex<Option<Arc<dyn GpuZkBatchProve
     OnceLock::new();
 
 pub(super) fn prover_slot() -> &'static Mutex<Option<Arc<dyn GpuZkBatchProver>>> {
-    // Empty until a prover is registered: `xcr-headless-node` registers its OpenCL worker process
+    // Empty until a prover is registered: `xcr-node` / `xcr-console` registers its OpenCL worker process
     // (`start_gpu_worker`), Credits Desktop its `wgpu` prover. OpenCL is never loaded here.
     GPU_PROVER_SLOT.get_or_init(|| Mutex::new(None))
 }
@@ -668,7 +668,7 @@ mod tests {
         assert!(worker(&format!("printf '{newer}'"), quick()).is_none());
         assert!(worker("exit 0", quick()).is_none());
         assert!(
-            GpuWorkerProver::start(Path::new("/nonexistent/xcr-headless-node"), &[], quick())
+            GpuWorkerProver::start(Path::new("/nonexistent/xcr-node"), &[], quick())
                 .is_none()
         );
     }

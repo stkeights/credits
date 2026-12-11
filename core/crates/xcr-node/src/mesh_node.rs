@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **True Distributed Multi-Peer P2P Node Engine (`xcr-headless-node peer`)**.
+//! **True Distributed Multi-Peer P2P Node Engine (`xcr-node peer / xcr-console`)**.
 //!
 //! Each `MeshPeerConfig` instance holds **only its own persistent node identity** (`node_identity.bin`)
 //! and auto-generated spendable **`node.wallet`** (`XCRSEED1`), discovers peers via Kademlia XOR DHT
@@ -132,7 +132,7 @@ mod payment_guards;
 mod payment_verify;
 mod peer_handlers;
 mod peers;
-mod ponc_miner;
+mod ponc_compute;
 mod pool_spend_handlers;
 mod pool_spends;
 mod rate_limits;
@@ -169,7 +169,7 @@ use identity::*;
 use payment_guards::check_reserves;
 use payment_verify::*;
 pub use peers::*;
-pub use ponc_miner::*;
+pub use ponc_compute::*;
 use pool_spend_handlers::*;
 pub(crate) use pool_spends::*;
 use rate_limits::*;
@@ -445,7 +445,7 @@ mod hostile_sync_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]
-mod miner_thread_tests;
+mod compute_thread_tests;
 #[cfg(test)]
 mod paged_sync_tests;
 #[cfg(test)]

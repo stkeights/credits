@@ -667,10 +667,10 @@ impl PersistentLedger {
             if self.state.latest_epoch.0 > 0
                 || !self.state.circulating_supply.is_zero()
                 || !self.state.total_burned.is_zero()
-                || !self.state.miner_balances.is_empty()
+                || !self.state.compute_balances.is_empty()
             {
                 let payouts: Vec<(Address, Amount)> = self
-                    .miner_balances
+                    .compute_balances
                     .iter()
                     .map(|(&a, &amt)| (a, amt))
                     .collect();

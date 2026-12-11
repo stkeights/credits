@@ -1118,7 +1118,7 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
     as a `ContractRecord` sync item (tag 13). The joiner applies them through the normal WAL
     path, anchored to a transaction id it already has. The mesh test fails if the records
     are left out of sync, and also fails with the old 800-byte gossip cap.
-  - **Miner reward tallies now sync too (fixed 2026-11-30).** `miner_balances`, each
+  - **Miner reward tallies now sync too (fixed 2026-11-30).** `compute_balances`, each
     validator's lifetime record of epoch rewards, didn't reach late joiners, which kept only
     the epochs settled after they joined. The rewards themselves are paid straight into
     Accounts, which already synced, so no balance was ever wrong, and nothing reads the tally

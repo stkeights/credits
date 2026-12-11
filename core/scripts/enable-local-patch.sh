@@ -21,8 +21,8 @@ resolve_repo() {
     fi
 }
 
-PROTO_REPO="$(resolve_repo xcr-protocol xcr-immutable)"
-SHARED_REPO="$(resolve_repo xcr-client-shared xcr-ui)"
+PROTO_REPO="$(resolve_repo xcr-immutable xcr-protocol)"
+SHARED_REPO="$(resolve_repo xcr-ui xcr-client-shared)"
 
 discover_entries() {
     src_repo="$1"
@@ -72,7 +72,7 @@ xcr-consensus = { path = "../$PROTO_REPO/crates/consensus/xcr-consensus" }
 xcr-net-operator = { path = "../$PROTO_REPO/crates/seal/xcr-net-operator" }
 xcr-state = { path = "../$PROTO_REPO/crates/ledger/xcr-state" }
 xcr-contracts = { path = "../$PROTO_REPO/crates/contracts/xcr-contracts" }
-xcr-request-handlers = { path = "../$PROTO_REPO/crates/contracts/xcr-request-handlers" }
+xcr-state-transition = { path = "../$PROTO_REPO/crates/contracts/xcr-state-transition" }
 EOF
     fi
 }

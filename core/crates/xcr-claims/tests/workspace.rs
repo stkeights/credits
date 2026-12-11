@@ -400,10 +400,11 @@ fn naming_conventions_hold_across_the_workspace() {
         "xcr-tui-windows",
         "xcr-chain-review",
     ];
+    // Skip a legacy checkout name when the current sibling repo is also on disk.
     const RENAMED: [(&str, &str); 3] = [
-        ("xcr-immutable", "xcr-protocol"),
-        ("xcr-ui", "xcr-client-shared"),
-        ("xcr-keys", "xcr-operator-keys"),
+        ("xcr-protocol", "xcr-immutable"),
+        ("xcr-client-shared", "xcr-ui"),
+        ("xcr-operator-keys", "xcr-keys"),
     ];
     let parent = root().join("..");
     let mut siblings: Vec<PathBuf> = fs::read_dir(&parent)

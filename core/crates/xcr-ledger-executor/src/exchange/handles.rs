@@ -34,7 +34,7 @@
 
 //! Freeing the handles of abandoned wallets at a seal (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
 //! The handle requests themselves (register, transfer, release, resolve) are sealed operations
-//! in `xcr-request-handlers/src/handles.rs`.
+//! in `xcr-state-transition/src/handles.rs`.
 
 use super::*;
 

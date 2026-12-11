@@ -112,7 +112,7 @@ xcr-core/
 │   ├── install.sh, install.ps1     Installers for xcr-cli (signed archive manifest)
 │   ├── mainnet-genesis-watcher.py  Optional Bitcoin genesis header-chain helper
 │   ├── pin-release-authority.sh    Pins the 3-of-5 release authority commitment after the ceremony
-│   ├── pin-revs.sh, pin-revs.ps1   Updates pinned xcr-protocol / xcr-core commit revs across repos
+│   ├── pin-revs.sh, pin-revs.ps1   Updates pinned xcr-immutable / xcr-core commit revs across repos
 │   ├── publish-node-release.sh     Signs and publishes a release's archive manifest (key machine)
 │   ├── redeploy-testnet-node.sh    Installs or updates a practice-network Linux validator
 │   └── test-install-scripts.sh     CI check of install.sh against a release made locally

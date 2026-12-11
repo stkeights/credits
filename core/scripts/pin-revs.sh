@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
-# to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
-# `xcr-client-shared` (fallback `xcr-ui`), `xcr-operator-keys` (fallback `xcr-keys`), and `xcr-console`.
+# to match the current `HEAD` commit SHA of `xcr-immutable` (legacy `xcr-protocol`), `xcr-core`,
+# `xcr-ui` (legacy `xcr-client-shared`), `xcr-keys` (crate `xcr-operator-keys`; legacy repo name), and `xcr-console`.
 
 set -eu
 
@@ -24,14 +24,14 @@ preferred_head() {
     fi
 }
 
-PROTO_SHA="$(preferred_head xcr-protocol xcr-immutable)"
+PROTO_SHA="$(preferred_head xcr-immutable xcr-protocol)"
 CORE_SHA="$(repo_head xcr-core)"
-SHARED_SHA="$(preferred_head xcr-client-shared xcr-ui)"
-KEYS_SHA="$(preferred_head xcr-operator-keys xcr-keys)"
+SHARED_SHA="$(preferred_head xcr-ui xcr-client-shared)"
+KEYS_SHA="$(preferred_head xcr-keys xcr-operator-keys)"
 CONSOLE_SHA="$(repo_head xcr-console)"
 
 if [ -n "$PROTO_SHA" ]; then
-    for rev_name in xcr-protocol xcr-immutable; do
+    for rev_name in xcr-immutable xcr-protocol; do
         rev_file="$CORE_ROOT/contrib/repro/$rev_name.rev"
         if [ -f "$rev_file" ]; then
             cat > "$rev_file" <<EOF

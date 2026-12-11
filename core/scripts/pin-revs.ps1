@@ -1,6 +1,6 @@
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
-# to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
-# `xcr-client-shared` (fallback `xcr-ui`), `xcr-operator-keys` (fallback `xcr-keys`), and `xcr-console`.
+# to match the current `HEAD` commit SHA of `xcr-immutable` (legacy `xcr-protocol`), `xcr-core`,
+# `xcr-ui` (legacy `xcr-client-shared`), `xcr-keys` (crate `xcr-operator-keys`; legacy repo name), and `xcr-console`.
 
 $ErrorActionPreference = "Stop"
 $CoreRoot = Split-Path -Parent $PSScriptRoot
@@ -41,10 +41,10 @@ function Get-RepoManifests([string]$RepoDir) {
     return $out
 }
 
-$ProtoSha = Get-PreferredHead "xcr-protocol" "xcr-immutable"
+$ProtoSha = Get-PreferredHead "xcr-immutable" "xcr-protocol"
 $CoreSha = Get-RepoHead "xcr-core"
-$SharedSha = Get-PreferredHead "xcr-client-shared" "xcr-ui"
-$KeysSha = Get-PreferredHead "xcr-operator-keys" "xcr-keys"
+$SharedSha = Get-PreferredHead "xcr-ui" "xcr-client-shared"
+$KeysSha = Get-PreferredHead "xcr-keys" "xcr-operator-keys"
 $ConsoleSha = Get-RepoHead "xcr-console"
 
 $Revs = [ordered]@{

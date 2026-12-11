@@ -48,7 +48,7 @@ pub enum AutoUpdateMode {
     /// Applies maintenance releases via Canary Waves, and applies protocol-upgrade releases once
     /// PoNC compute supermajority (`>= 85%`) locks in or `required_by_epoch` is set.
     LockedIn,
-    /// Default for `xcr-headless-node peer`: applies verified releases through deterministic `1% -> 10% -> 100%`
+    /// Default for `xcr-node peer / xcr-console`: applies verified releases through deterministic `1% -> 10% -> 100%`
     /// Canary Health Waves with pre-flight `--self-check` and automatic `.prev` crash rollback.
     Canary,
     /// Applies verified releases immediately after `--self-check` with zero wave delay.
@@ -84,7 +84,7 @@ pub const AUTO_UPDATE_ENV: &str = "XCR_AUTO_UPDATE";
 /// Reads the mode an operator set in [`AUTO_UPDATE_ENV`]: `Ok(None)` if it is unset or empty.
 ///
 /// A value that isn't a mode is an error, not a silent fall back to the default. The default
-/// for `xcr-headless-node peer` installs updates by itself, so an operator who meant to turn that off
+/// for `xcr-node peer / xcr-console` installs updates by itself, so an operator who meant to turn that off
 /// and mistyped the value must be told, not updated anyway.
 pub fn auto_update_mode_from_env_value(
     value: Option<&str>,
@@ -111,7 +111,7 @@ pub fn set_node_auto_update_mode(mode: AutoUpdateMode) {
 
 /// Active auto-update policy. Library callers (`MeshPeerConfig` in tests) default to `StageOnly`
 /// so `cargo test` runners never overwrite their own test harness binary unless `Canary`/`Eager`
-/// is explicitly enabled via `xcr-headless-node peer` or `XCR_AUTO_UPDATE`.
+/// is explicitly enabled via `xcr-node peer / xcr-console` or `XCR_AUTO_UPDATE`.
 pub fn current_node_auto_update_mode() -> AutoUpdateMode {
     if let Some(cell) = AUTO_UPDATE_MODE_OVERRIDE.get()
         && let Ok(g) = cell.lock()

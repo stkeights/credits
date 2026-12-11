@@ -176,7 +176,7 @@ mesh.payment_handlers socket-loop
 mesh.payment_verify proof_ok=true proof_bad=true
 mesh.peer_handlers socket-loop
 mesh.peers missing=0 parsed=1 heard_empty=0
-mesh.ponc_miner one_core=1 many_cores=32
+mesh.ponc_compute one_core=1 many_cores=32
 mesh.pool_spend_handlers socket-loop
 mesh.pool_spends empty_refused=true cap_one=3072 cap_eight=384 digest_stable=true
 mesh.rate_limits allowed=12 cap=12

@@ -72,7 +72,7 @@ function Build-PatchSection([string]$GitUrl, [string[]]$Lines) {
     return "[patch.`"$GitUrl`"]`n" + ($Lines -join "`n")
 }
 
-$ProtoRepo = Resolve-SiblingRepo "xcr-protocol" "xcr-immutable"
+$ProtoRepo = Resolve-SiblingRepo "xcr-immutable" "xcr-protocol"
 $ProtoEntries = Get-PackageEntries $ProtoRepo
 if ($ProtoEntries.Count -eq 0) {
     $ProtoEntries = @(
@@ -88,7 +88,7 @@ if ($ProtoEntries.Count -eq 0) {
         "xcr-net-operator = { path = `"../$ProtoRepo/crates/seal/xcr-net-operator`" }",
         "xcr-state = { path = `"../$ProtoRepo/crates/ledger/xcr-state`" }",
         "xcr-contracts = { path = `"../$ProtoRepo/crates/contracts/xcr-contracts`" }",
-        "xcr-request-handlers = { path = `"../$ProtoRepo/crates/contracts/xcr-request-handlers`" }"
+        "xcr-state-transition = { path = `"../$ProtoRepo/crates/contracts/xcr-state-transition`" }"
     )
 }
 
@@ -108,7 +108,7 @@ $CoreEntries = @(
     'xcr-cli = { path = "../xcr-core/crates/xcr-cli" }'
 )
 
-$SharedRepo = Resolve-SiblingRepo "xcr-client-shared" "xcr-ui"
+$SharedRepo = Resolve-SiblingRepo "xcr-ui" "xcr-client-shared"
 $SharedEntries = Get-PackageEntries $SharedRepo
 # Drop any leftover xcr-mobile entry if an old checkout still has that crate under xcr-ui.
 $SharedEntries = @($SharedEntries | Where-Object { $_ -notmatch '^xcr-mobile\s*=' })

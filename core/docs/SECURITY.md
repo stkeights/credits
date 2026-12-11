@@ -115,8 +115,8 @@ These are open at `core-0.5.8`. None of them is solved by a mitigation above.
 ## 4. Verifying the code
 
 ```bash
-# Confirm that xcr-core's Cargo.lock names no third-party crate (only xcr-org/xcr-protocol is permitted)
-grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'
+# Confirm that xcr-core's Cargo.lock names no third-party crate (only xcr-org/xcr-immutable is permitted)
+grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-immutable'
 
 # Formatting, Clippy with warnings as errors, and the full workspace test suite
 cargo fmt --all -- --check
