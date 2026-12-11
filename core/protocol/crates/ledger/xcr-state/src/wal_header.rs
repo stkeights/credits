@@ -34,7 +34,7 @@
 
 //! Shared pieces of the record format: list counts, the record checksum, and which tags a record may
 //! carry. The layout of each record is in `wal_table`; the log file around them is
-//! `xcr-storage`.
+//! `xcr-wal-store`.
 
 use xcr_crypto::domain_hash;
 

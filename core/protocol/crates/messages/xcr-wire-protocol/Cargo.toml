@@ -16,7 +16,7 @@ xcr-ponc = { path = "../../consensus/xcr-ponc" }
 xcr-consensus = { path = "../../consensus/xcr-consensus" }
 
 [features]
-# Compiles the pinned message checks into the library so `xcr-headless-node --release-suite` can run them.
+# Compiles the pinned message checks into the library so `xcr-node --release-suite` can run them.
 release-suite = []
 
 [lints]

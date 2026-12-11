@@ -483,8 +483,11 @@ pub fn key_record_leaf_hash(
     )
 }
 
+/// Leaf hash for a share author's settled PoNC reward tally.
+///
+/// Domain string stays `XCR.STATE_LEAF.MINER_BAL.V1` (frozen).
 #[inline]
-pub fn miner_balance_leaf_hash(address: &Address, amount: Amount) -> Hash32 {
+pub fn compute_balance_leaf_hash(address: &Address, amount: Amount) -> Hash32 {
     domain_hash(
         "XCR.STATE_LEAF.MINER_BAL.V1",
         &[address.as_bytes(), &amount.bits().to_le_bytes()],
@@ -522,5 +525,14 @@ pub fn htlc_opened_marker(escrow_id: &[u8; 32]) -> Hash32 {
 #[inline]
 pub fn pocket_leaf_hash(addr: &Address, state: &xcr_primitives::AccountState) -> Hash32 {
     account_leaf_hash(addr, state)
+}
+
+#[deprecated(
+    since = "0.5.9",
+    note = "renamed to `compute_balance_leaf_hash` (docs/NAMING_MIGRATION.md)"
+)]
+#[inline]
+pub fn miner_balance_leaf_hash(address: &Address, amount: Amount) -> Hash32 {
+    compute_balance_leaf_hash(address, amount)
 }
 // xcr-rename: keep-end

@@ -61,7 +61,7 @@ const _: () = assert!(
 );
 
 /// Streams one `32 KiB` Merkle-authenticated binary chunk (plus `manifest_text` on chunk `0`) into
-/// a running `xcr-headless-node` so it can verify, cache, and immediately seed the release across the
+/// a running `xcr-node` / `xcr-console` so it can verify, cache, and immediately seed the release across the
 /// encrypted P2P swarm without relying on GitHub or any central CDN.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeedNodeReleaseChunkWire {

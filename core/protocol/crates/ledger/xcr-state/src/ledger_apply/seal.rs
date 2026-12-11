@@ -38,7 +38,7 @@ use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::release_handover::HandoverSummary;
-use crate::state_leaves::{account_leaf_hash, miner_balance_leaf_hash};
+use crate::state_leaves::{account_leaf_hash, compute_balance_leaf_hash};
 
 impl LedgerState {
     pub(super) fn apply_open_seal(&mut self, epoch: EpochId, time_unix: u64) {
@@ -132,15 +132,15 @@ impl LedgerState {
         self.total_burned = self.total_burned.saturating_add(burned_fees);
         for (addr, amt) in payouts {
             let old_amt = self
-                .miner_balances
+                .compute_balances
                 .get(&addr)
                 .copied()
                 .unwrap_or(Amount::ZERO);
             let new_amt = old_amt.saturating_add(amt);
-            self.miner_balances.insert(addr, new_amt);
+            self.compute_balances.insert(addr, new_amt);
             if update_acc && new_amt != old_amt {
-                let old_h = (!old_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, old_amt));
-                let new_h = (!new_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, new_amt));
+                let old_h = (!old_amt.is_zero()).then(|| compute_balance_leaf_hash(&addr, old_amt));
+                let new_h = (!new_amt.is_zero()).then(|| compute_balance_leaf_hash(&addr, new_amt));
                 self.state_tree.replace(old_h.as_ref(), new_h);
             }
         }

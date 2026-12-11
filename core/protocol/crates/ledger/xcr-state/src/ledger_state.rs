@@ -79,7 +79,9 @@ pub struct LedgerState {
     /// that account's `PublicKey`, so the state root already covers it.
     pub key_bundles: BTreeMap<Address, HybridKeyBundle>,
     pub stealth_utxos: BTreeMap<Address, Amount>,
-    pub miner_balances: BTreeMap<Address, Amount>,
+    /// Settled PoNC compute rewards by share author.
+    #[doc(alias = "miner_balances")]
+    pub compute_balances: BTreeMap<Address, Amount>,
     pub vaults: BTreeMap<Address, VaultState>,
     pub htlcs: BTreeMap<Hash32, StoredHtlc>,
     pub pay_channels: BTreeMap<Hash32, StoredPayChannel>,
@@ -182,7 +184,7 @@ impl LedgerState {
             accounts: BTreeMap::new(),
             key_bundles: BTreeMap::new(),
             stealth_utxos: BTreeMap::new(),
-            miner_balances: BTreeMap::new(),
+            compute_balances: BTreeMap::new(),
             vaults: BTreeMap::new(),
             htlcs: BTreeMap::new(),
             pay_channels: BTreeMap::new(),

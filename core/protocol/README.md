@@ -1,4 +1,4 @@
-# xcr-protocol
+# xcr-immutable
 
 Rules every Credits node must compute identically.
 

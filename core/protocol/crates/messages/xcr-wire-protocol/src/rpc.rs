@@ -70,7 +70,7 @@ pub fn contract_op_id(encoded_rpc: &[u8]) -> Hash32 {
     xcr_crypto::domain_hash("XCR.CONTRACT.OP.V1", &[encoded_rpc])
 }
 
-/// Requests sent from `xcr-cli` (or wallet SDKs) to a running `xcr-headless-node daemon`.
+/// Requests sent from `xcr-cli` (or wallet SDKs) to a running `xcr-node / xcr-console daemon`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeRpcRequest {
     GetStatus,
@@ -773,7 +773,7 @@ pub enum NodeRpcRequest {
     UnlockGenesisWithHeaders {
         headers: Vec<[u8; 80]>,
     },
-    /// Streams a `32 KiB` Merkle-verified `xcr-headless-node` binary chunk into the node's P2P release
+    /// Streams a `32 KiB` Merkle-verified `xcr-node` / `xcr-console` binary chunk into the node's P2P release
     /// swarm store and broadcasts `AnnounceNodeRelease` (`tag 191`).
     SeedNodeReleaseChunk(crate::rpc_node_update::SeedNodeReleaseChunkWire),
     /// Queries live P2P self-update, canary wave, and Phase B signalling status (`tag 192`).
@@ -1049,7 +1049,7 @@ pub type StealthOutputRecord = (Address, Amount, [u8; 32], u8, Vec<u8>);
 
 pub type StealthOutputRecordV2 = (Address, Amount, [u8; 32], u8, Vec<u8>, Vec<u8>);
 
-/// Responses returned by `xcr-headless-node daemon` in 1 UDP round-trip.
+/// Responses returned by `xcr-node / xcr-console daemon` in 1 UDP round-trip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeRpcResponse {
     Status {
@@ -1119,6 +1119,7 @@ pub enum NodeRpcResponse {
         validator_address: Address,
         /// Distinct peers heard from in the last few minutes.
         connected_peers: u32,
+        /// Active PoNC compute nodes (wire field name kept).
         active_miners: u32,
         /// Distinct peers heard from in the last 24 hours. Older nodes don't send it; it then
         /// decodes as `connected_peers`.

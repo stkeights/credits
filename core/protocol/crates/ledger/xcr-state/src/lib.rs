@@ -42,7 +42,7 @@
 //! every record are pinned by `tests/vectors/wal_records.txt`, and the state leaves built from
 //! them by `tests/vectors/wal_leaf_hashes.txt`.
 //!
-//! It holds no file: the log, replay and compaction are `xcr-storage`, whose `PersistentLedger`
+//! It holds no file: the log, replay and compaction are `xcr-wal-store`, whose `PersistentLedger`
 //! dereferences to a [`LedgerState`].
 
 #![forbid(unsafe_code)]
@@ -76,7 +76,8 @@ pub mod wal_record;
 mod wal_structs;
 mod wal_table;
 
-/// Sample records of every kind, for tests here and in `xcr-storage` (feature `samples`).
+/// Sample records of every kind, for tests here and in `xcr-wal-store` (feature `samples`).
+/// (Formerly documented as `xcr-storage`.)
 #[cfg(any(test, feature = "samples"))]
 pub mod wal_samples;
 
