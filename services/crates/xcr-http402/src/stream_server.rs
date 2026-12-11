@@ -290,7 +290,8 @@ impl StreamHub {
                 capacity_bits: settled.bits().saturating_add(left.bits()),
                 expiry_unix,
             };
-            self.remember_channel(&chan_state, resource);
+            self.remember_channel(&chan_state, resource)
+                .map_err(|e| format!("could not persist stream channel: {e}"))?;
             let mut st = self.lock();
             if st.channels.len() >= MAX_KNOWN_CHANNELS {
                 st.channels.retain(|_, k| k.expiry_unix > now);
@@ -408,11 +409,11 @@ impl StreamHub {
                 .collect()
         };
         for channel_id in done {
-            self.forget_channel(&channel_id);
+            let _ = self.forget_channel(&channel_id);
         }
     }
 
-    fn remember_channel(&self, channel: &ChannelState, resource: &str) {
+    fn remember_channel(&self, channel: &ChannelState, resource: &str) -> io::Result<()> {
         let mut st = self.lock();
         let record = st
             .open_channels
@@ -425,14 +426,14 @@ impl StreamHub {
         record.resource = resource.to_owned();
         let line = record.to_line();
         drop(st);
-        self.store.write_channel(&channel.channel_id, &line);
+        self.store.write_channel(&channel.channel_id, &line)
     }
 
-    fn forget_channel(&self, channel_id: &Hash32) {
+    fn forget_channel(&self, channel_id: &Hash32) -> io::Result<()> {
         let mut st = self.lock();
         st.open_channels.remove(channel_id);
         drop(st);
-        self.store.remove_channel(channel_id);
+        self.store.remove_channel(channel_id)
     }
 
     /// Channels this gateway still remembers: those whose payer may not reclaim them yet.
@@ -441,11 +442,23 @@ impl StreamHub {
     }
 
     /// Hands every settled payment not yet in the seller's history to `record`, once each.
-    pub fn drain_income(&self, mut record: impl FnMut(&StreamIncome)) {
+    /// Persistence remove errors are returned after `record` has already seen the income so the
+    /// seller history is not lost; callers should retry or alert.
+    pub fn drain_income(
+        &self,
+        mut record: impl FnMut(&StreamIncome),
+    ) -> io::Result<()> {
         let queued: Vec<StreamIncome> = self.lock().income.drain(..).collect();
+        let mut first_err = None;
         for paid in queued {
             record(&paid);
-            self.store.remove_income(&paid);
+            if let Err(e) = self.store.remove_income(&paid) {
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -632,7 +645,8 @@ impl StreamHub {
     pub fn open_session(&self, req: &StreamOpenRequest, now: u64) -> Result<String, String> {
         let (res, channel_id) = self.check_open(req, now)?;
         let channel = self.open_on_chain(req, channel_id, res.settle_margin_secs, now)?;
-        self.remember_channel(&channel, &res.name);
+        self.remember_channel(&channel, &res.name)
+            .map_err(|e| format!("could not persist stream channel: {e}"))?;
         let challenge_id = StreamChallenge::parse_header(&req.challenge_header)
             .map(|c| c.challenge_id)
             .unwrap_or_default();
@@ -993,9 +1007,14 @@ impl StreamHub {
             }
         }
         if let Some(paid) = &paid {
-            self.store.write_income(paid);
-            if let Some(line) = &record_line {
-                self.store.write_channel(channel_id, line);
+            // Persist before mutating in-memory queues so a disk failure does not look settled.
+            if self.store.write_income(paid).is_err() {
+                return;
+            }
+            if let Some(line) = &record_line
+                && self.store.write_channel(channel_id, line).is_err()
+            {
+                return;
             }
             if st.income.len() >= MAX_QUEUED_INCOME {
                 st.income.pop_front();
@@ -1010,7 +1029,7 @@ impl StreamHub {
                     .values()
                     .any(|s| s.channel.channel_id == *channel_id)
                 {
-                    self.store.remove_voucher(channel_id);
+                    let _ = self.store.remove_voucher(channel_id);
                 }
             }
             if let Some(k) = st.channels.get_mut(channel_id) {
@@ -1635,7 +1654,7 @@ mod tests {
             capacity_bits: 100,
             expiry_unix: NOW + 100,
         };
-        hub.remember_channel(&channel, "v1/tokens");
+        hub.remember_channel(&channel, "v1/tokens").unwrap();
         let paid = StreamIncome {
             channel_id,
             resource: "v1/tokens".to_owned(),
@@ -1656,9 +1675,10 @@ mod tests {
             }
         );
         let mut got = Vec::new();
-        hub.drain_income(|p| got.push(p.clone()));
+        hub.drain_income(|p| got.push(p.clone())).unwrap();
         assert_eq!(got, vec![paid.clone()]);
-        hub.drain_income(|p| panic!("handed over twice: {p:?}"));
+        hub.drain_income(|p| panic!("handed over twice: {p:?}"))
+            .unwrap();
         assert!(!dir.join(paid.file_name()).exists());
 
         hub.housekeeping(NOW + 99);
@@ -1668,7 +1688,8 @@ mod tests {
         drop(hub);
         let hub = make();
         assert_eq!(hub.channels_awaiting_expiry(), 1);
-        hub.drain_income(|p| panic!("handed over twice: {p:?}"));
+        hub.drain_income(|p| panic!("handed over twice: {p:?}"))
+            .unwrap();
         hub.housekeeping(paychan_reclaim_opens_at(NOW + 100));
         assert_eq!(hub.channels_awaiting_expiry(), 0);
         assert_eq!(make().channels_awaiting_expiry(), 0);
