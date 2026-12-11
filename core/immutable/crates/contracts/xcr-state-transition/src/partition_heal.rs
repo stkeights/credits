@@ -39,9 +39,7 @@
 //! one allowance. It returns the allowance record both sides can keep. It does not credit an
 //! account, burn a fee, or write the ledger. Short partitions are not handled here.
 
-use xcr_state::offline_allowances::{
-    OfflineAllowanceMergeReject, StoredOfflineAllowance, StoredOfflineClaim,
-};
+use xcr_state::offline_allowances::{OfflineAllowanceMergeReject, StoredOfflineAllowance};
 
 const _: () = assert!(
     xcr_state::offline_allowances::MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS
@@ -64,7 +62,9 @@ pub fn apply_partition_heal(
 mod tests {
     use xcr_crypto::{PublicKey, SignatureScheme};
     use xcr_primitives::{Address, Amount, Hash32};
-    use xcr_state::offline_allowances::{CLAIM_PAID, OfflineAllowanceMergeReject};
+    use xcr_state::offline_allowances::{
+        CLAIM_PAID, OfflineAllowanceMergeReject, StoredOfflineClaim,
+    };
 
     use super::*;
 

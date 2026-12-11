@@ -105,7 +105,7 @@ impl NodeState {
         }
         // One vote interval of grace, and only while a datagram is already waiting. A socket
         // that stays full past that still times out, so a silent proposer is replaced.
-        let hold_ms = seal_timeouts(self.cfg.epoch_interval).prevote_ms;
+        let hold_ms = seal_timeouts(self.cfg.epoch_interval, self.seal_committee_len()).prevote_ms;
         let defer = !due.is_empty()
             && self.endpoint.has_pending_datagram()
             && self
@@ -174,39 +174,134 @@ impl NodeState {
 
         // Send this round's messages again at intervals: the vote only stays live if what one
         // honest member has seen reaches them all, including a member that was briefly cut off.
-        let gossip_every =
+        // A large committee waits out one vote step between repeats, and skips a repeat while
+        // datagrams are still unread, unless the repair is overdue.
+        let members = self.seal_committee_len();
+        let vote_ms = seal_timeouts(self.cfg.epoch_interval, members).prevote_ms;
+        let mut gossip_every =
             (self.cfg.epoch_interval / 4).clamp(Duration::from_millis(100), Duration::from_secs(1));
-        if let Some(round) = self.seal.round.as_mut()
-            && now.saturating_duration_since(round.last_gossip) >= gossip_every
-        {
-            round.last_gossip = now;
-            let (proposal, votes) = round.engine.gossip_messages();
-            let mut messages = Vec::with_capacity(votes.len() + 2);
-            if let Some(body) = proposal.and_then(|p| round.bodies.get(&p.seal_id)) {
-                if let Some(list) = body
-                    .reserves
-                    .pool
-                    .and_then(|named| self.pool_book.lists.get(&named.digest))
-                {
-                    messages.push(P2pMessage::SealPoolSpends {
-                        spends: list.spends.clone(),
-                        releases: list.releases.clone(),
+        if members > SEAL_DIRECT_MESH {
+            gossip_every = gossip_every.max(Duration::from_millis(vote_ms));
+        }
+        let socket_busy = self.endpoint.has_pending_datagram();
+        let gossip_due = self.seal.round.as_ref().is_some_and(|round| {
+            let elapsed = now.saturating_duration_since(round.last_gossip);
+            elapsed >= gossip_every && (!socket_busy || elapsed >= gossip_every.saturating_mul(2))
+        });
+        if gossip_due {
+            let targets = self.seal_mesh_is_wide().then(|| self.seal_relay_targets(None));
+            let messages = if let Some(round) = self.seal.round.as_mut() {
+                round.last_gossip = now;
+                let (proposal, votes) = round.engine.gossip_messages();
+                let mut messages = Vec::with_capacity(votes.len() + 2);
+                if let Some(body) = proposal.and_then(|p| round.bodies.get(&p.seal_id)) {
+                    if let Some(list) = body
+                        .reserves
+                        .pool
+                        .and_then(|named| self.pool_book.lists.get(&named.digest))
+                    {
+                        messages.push(P2pMessage::SealPoolSpends {
+                            spends: list.spends.clone(),
+                            releases: list.releases.clone(),
+                        });
+                    }
+                    messages.push(body.message());
+                }
+                messages.extend(votes.into_iter().map(|vote| P2pMessage::SealVote { vote }));
+                if let Some(certificate) = &round.certificate {
+                    messages.push(P2pMessage::RequestSeal {
+                        epoch: certificate.epoch,
+                        seal_id: certificate.seal_id,
                     });
                 }
-                messages.push(body.message());
-            }
-            messages.extend(votes.into_iter().map(|vote| P2pMessage::SealVote { vote }));
-            if let Some(certificate) = &round.certificate {
-                messages.push(P2pMessage::RequestSeal {
-                    epoch: certificate.epoch,
-                    seal_id: certificate.seal_id,
-                });
-            }
-            for message in &messages {
-                broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, message);
+                Some(messages)
+            } else {
+                None
+            };
+            if let Some(messages) = messages {
+                match targets {
+                    Some(targets) => {
+                        for message in &messages {
+                            for &addr in &targets {
+                                let _ = send_encrypted(
+                                    &mut self.endpoint,
+                                    &mut self.sessions,
+                                    addr,
+                                    message,
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        for message in &messages {
+                            broadcast_encrypted(
+                                &mut self.endpoint,
+                                &mut self.sessions,
+                                None,
+                                message,
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// How many members are voting on the active epoch's seal.
+    fn seal_committee_len(&self) -> usize {
+        self.seal
+            .round
+            .as_ref()
+            .map(|round| round.engine.committee().members().len())
+            .unwrap_or(0)
+    }
+
+    /// A mesh that is too wide, and a committee that is too large, to hand every seal vote to
+    /// every peer on receipt. The voter still sends its own vote to every peer it is connected
+    /// to; everyone else forwards a window of peers and the window rotates.
+    fn seal_mesh_is_wide(&self) -> bool {
+        self.seal_committee_len() > SEAL_DIRECT_MESH && self.sessions.len() > SEAL_DIRECT_MESH
+    }
+
+    /// Peers that should hear `msg` from this node now, excluding `exclude`.
+    fn seal_relay_targets(&mut self, exclude: Option<SocketAddr>) -> Vec<SocketAddr> {
+        let mut peers: Vec<SocketAddr> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|addr| Some(*addr) != exclude)
+            .collect();
+        if peers.len() <= SEAL_DIRECT_MESH {
+            return peers;
+        }
+        peers.sort_unstable();
+        let n = peers.len();
+        let start = self
+            .seal
+            .round
+            .as_ref()
+            .map(|round| round.relay_cursor % n)
+            .unwrap_or(0);
+        if let Some(round) = self.seal.round.as_mut() {
+            round.relay_cursor = start.wrapping_add(SEAL_RELAY_FANOUT);
+        }
+        (0..SEAL_RELAY_FANOUT.min(n))
+            .map(|i| peers[(start + i) % n])
+            .collect()
+    }
+
+    /// Passes a seal proposal or vote on. A small mesh sends it to every other peer. A wide
+    /// mesh sends it to the next window of peers, so the copies do not crowd out the votes
+    /// this node has already checked.
+    pub(super) fn relay_seal(&mut self, exclude: Option<SocketAddr>, msg: &P2pMessage) {
+        if !self.seal_mesh_is_wide() {
+            broadcast_encrypted(&mut self.endpoint, &mut self.sessions, exclude, msg);
+            return;
+        }
+        for addr in self.seal_relay_targets(exclude) {
+            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, addr, msg);
+        }
     }
 }
 
@@ -380,12 +475,13 @@ impl NodeState {
             .as_ref()
             .is_none_or(|round| round.engine.epoch() != self.active_epoch)
         {
+            let members = committee.members().len();
             self.seal.round = SealEngine::new(
                 self.chain,
                 committee.clone(),
                 &self.active_epoch_seed,
                 Some(self.local_address),
-                seal_timeouts(self.cfg.epoch_interval),
+                seal_timeouts(self.cfg.epoch_interval, members),
             )
             .map(|engine| SealRound {
                 engine,
@@ -397,6 +493,7 @@ impl NodeState {
                 timers: Vec::new(),
                 timeout_hold_until: None,
                 last_gossip: Instant::now(),
+                relay_cursor: 0,
                 certificate: None,
                 complained: BTreeSet::new(),
                 deferred_proposals: BTreeMap::new(),

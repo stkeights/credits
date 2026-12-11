@@ -105,7 +105,9 @@ pub use milestone_pledges::{
     StoredMilestonePledge,
 };
 pub use offline_allowances::{
-    StoredOfflineAllowance, StoredOfflineClaim, merge_partitioned_allowances,
+    MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS, MergedOfflineAllowances, OfflineAllowanceMergeReject,
+    OfflineAllowancePartition, OfflineAllowanceSpend, StoredOfflineAllowance, StoredOfflineClaim,
+    heal_allowance_replicas, merge_offline_allowances, merge_partitioned_allowances,
 };
 pub use radix_merkle::{
     RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,

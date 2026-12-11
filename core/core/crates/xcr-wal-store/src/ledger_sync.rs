@@ -304,6 +304,10 @@ impl PersistentLedger {
         self.cancellable_sends.retain(|_, s| s.is_pending());
         evicted += before - self.cancellable_sends.len();
 
+        let before = self.recurring_mandates.len();
+        self.recurring_mandates.retain(|_, m| !m.closed);
+        evicted += before - self.recurring_mandates.len();
+
         evicted
     }
 
@@ -633,6 +637,7 @@ impl PersistentLedger {
             out.extend(self.cancellable_send_snapshot(anchor_tx));
             self.push_copilot_snapshot(anchor_tx, &mut out);
             self.push_milestone_pledge_snapshot(anchor_tx, &mut out);
+            self.push_recurring_mandate_snapshot(anchor_tx, &mut out);
         }
         self.push_guardian_snapshot(anchor, &mut out);
         self.push_family_snapshot(anchor, &mut out);
