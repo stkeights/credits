@@ -435,6 +435,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     // Refused, and nothing enrolled: the file beside the wallet is the random one every wallet has.
     assert!(
         xcr_cli::silent_sos::kit(&sos_kit_path(&sam.wallet), &sam.decoy_seed)
+            .unwrap()
             .guardians
             .is_empty()
     );
@@ -950,6 +951,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     };
     let alerts = || guardian_book(&ana_book, &ana_seed).unwrap().alerts.len();
     let guardians = xcr_cli::silent_sos::kit(&sos_kit_path(&sam.wallet), &sam.decoy_seed)
+        .unwrap()
         .guardians
         .len();
     assert!(guardians >= 1);

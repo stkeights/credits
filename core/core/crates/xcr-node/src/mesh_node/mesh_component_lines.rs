@@ -68,7 +68,7 @@ fn client_rpc_line() -> String {
 }
 
 fn commits_line(dir: &Path) -> Result<String, String> {
-    let mut tracker = CommitTracker::open(dir);
+    let mut tracker = CommitTracker::open(dir).unwrap();
     let missing = tracker.payment_day(EpochId(4));
     tracker.note_epoch_opened(EpochId(4), 1_700_000_000);
     let day = tracker.payment_day(EpochId(4));
@@ -372,21 +372,36 @@ fn seal_snapshot_line() -> String {
 fn side_log_line(dir: &Path) -> Result<String, String> {
     let path = dir.join("probe.side");
     fs::write(&path, b"BADMAGIC more").map_err(|e| e.to_string())?;
-    let (_log, bodies) = side_log::SideLog::open(path, *b"GOODMAG1", "XCR.RELEASE.SUITE");
+    let (_log, bodies) = side_log::SideLog::open(path, *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
     if !bodies.is_empty() {
         return Err("mesh.side_log read records from a file with the wrong magic".to_owned());
     }
     let fresh = dir.join("probe-fresh.side");
-    let (mut log, bodies) = side_log::SideLog::open(fresh.clone(), *b"GOODMAG1", "XCR.RELEASE.SUITE");
+    let (mut log, bodies) = side_log::SideLog::open(fresh.clone(), *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
     if !bodies.is_empty() {
         return Err("mesh.side_log invented records".to_owned());
     }
     log.append(b"one");
-    let (_log, bodies) = side_log::SideLog::open(fresh, *b"GOODMAG1", "XCR.RELEASE.SUITE");
+    let (_log, bodies) = side_log::SideLog::open(fresh, *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
     if bodies != vec![b"one".to_vec()] {
         return Err("mesh.side_log did not read back the record it wrote".to_owned());
     }
-    Ok("mesh.side_log bad_magic=empty append=read_back".to_owned())
+    // A directory where the log file should be must fail closed, not rewrite as empty.
+    let blocked = dir.join("probe-blocked.side");
+    fs::create_dir(&blocked).map_err(|e| e.to_string())?;
+    match side_log::SideLog::open(blocked.clone(), *b"GOODMAG1", "XCR.RELEASE.SUITE") {
+        Ok(_) => {
+            return Err("mesh.side_log treated an unreadable path as an empty log".to_owned());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err("mesh.side_log misclassified unreadable as missing".to_owned());
+        }
+        Err(_) => {}
+    }
+    if !blocked.is_dir() {
+        return Err("mesh.side_log rewrote an unreadable path".to_owned());
+    }
+    Ok("mesh.side_log bad_magic=empty append=read_back unreadable=fail_closed".to_owned())
 }
 
 fn startup_line() -> String {

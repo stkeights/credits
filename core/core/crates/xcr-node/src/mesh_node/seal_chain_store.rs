@@ -214,7 +214,11 @@ fn decode_record(bytes: &[u8], pos: &mut usize) -> Option<(Entry, Vec<HybridKeyB
 /// Interior seals of a handed-over checkpoint interval are absent once [`SealChainStore::prune`]
 /// has rewritten the file.
 pub fn retained_seal_epochs(data_dir: &Path) -> Vec<u64> {
-    let bytes = fs::read(data_dir.join(SEAL_CHAIN_FILE)).unwrap_or_default();
+    let bytes = match fs::read(data_dir.join(SEAL_CHAIN_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
     if bytes.get(..SEAL_CHAIN_MAGIC.len()) != Some(&SEAL_CHAIN_MAGIC[..]) {
         return Vec::new();
     }
@@ -237,7 +241,7 @@ impl SealChainStore {
         chain: ChainDomain,
         network: NetworkProfile,
         active_epoch: EpochId,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let mut store = Self {
             path: data_dir.join(SEAL_CHAIN_FILE),
             chain,
@@ -247,7 +251,11 @@ impl SealChainStore {
             bundles: BTreeMap::new(),
             last_root: Hash32::ZERO,
         };
-        let bytes = fs::read(&store.path).unwrap_or_default();
+        let bytes = match fs::read(&store.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         let mut pos = SEAL_CHAIN_MAGIC.len();
         let mut kept = pos;
         if bytes.get(..pos) == Some(&SEAL_CHAIN_MAGIC[..]) {
@@ -288,7 +296,7 @@ impl SealChainStore {
         {
             store.last_root = root;
         }
-        store
+        Ok(store)
     }
 
     /// Forgets handovers to checkpoint seals this node does not hold.

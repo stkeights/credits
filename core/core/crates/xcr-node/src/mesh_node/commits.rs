@@ -122,9 +122,9 @@ fn sender_nonce(tx: &Transaction) -> Option<(Address, u64)> {
 impl CommitTracker {
     /// The tracker of a node whose data directory is `data_dir`, with the certified payments
     /// it kept before it last stopped.
-    pub(super) fn open(data_dir: &Path) -> Self {
+    pub(super) fn open(data_dir: &Path) -> io::Result<Self> {
         let (log, bodies) =
-            side_log::SideLog::open(data_dir.join(COMMITS_FILE), COMMITS_MAGIC, COMMITS_DOMAIN);
+            side_log::SideLog::open(data_dir.join(COMMITS_FILE), COMMITS_MAGIC, COMMITS_DOMAIN)?;
         let mut tracker = Self::default();
         for body in &bodies {
             match body.split_first() {
@@ -154,7 +154,7 @@ impl CommitTracker {
         }
         tracker.store = Some(log);
         tracker.compact_store();
-        tracker
+        Ok(tracker)
     }
 
     pub(super) fn record_committed(&mut self, commit: &CertifiedCommit) {

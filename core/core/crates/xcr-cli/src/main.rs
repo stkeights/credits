@@ -225,6 +225,14 @@ fn number_flag(flag: &str, value: &str) -> Option<u64> {
     }
 }
 
+/// Parses a required whole-number flag value. Typos must not become `0`.
+fn parse_flag<T: std::str::FromStr>(flag: &str, value: &str) -> T {
+    match value.parse() {
+        Ok(n) => n,
+        Err(_) => fail(&format!("{flag} takes a whole number, got `{value}`")),
+    }
+}
+
 /// The network a run is for: `--testnet`, `--devnet` or `--mainnet`, mainnet when none is given.
 fn network_from_args(args: &[String]) -> Result<xcr_consensus::NetworkProfile, String> {
     use xcr_consensus::NetworkProfile;
@@ -691,11 +699,11 @@ fn main() {
                 i += 1;
             }
             "--their-expiry" if i + 1 < args.len() => {
-                their_expiry_unix = args[i + 1].parse().unwrap_or(0);
+                their_expiry_unix = parse_flag("--their-expiry", &args[i + 1]);
                 i += 2;
             }
             "--confirmations" if i + 1 < args.len() => {
-                their_confirmations = args[i + 1].parse().unwrap_or(0);
+                their_confirmations = parse_flag("--confirmations", &args[i + 1]);
                 i += 2;
             }
             "--check" if i + 1 < args.len() => {
@@ -841,7 +849,7 @@ fn main() {
                 i += 2;
             }
             "--deeds-index" if i + 1 < args.len() => {
-                deeds_recipient_index = args[i + 1].parse().unwrap_or(0);
+                deeds_recipient_index = parse_flag("--deeds-index", &args[i + 1]);
                 i += 2;
             }
             "--headers" if i + 1 < args.len() => {
@@ -873,15 +881,15 @@ fn main() {
                 i += 2;
             }
             "--tickets" if i + 1 < args.len() => {
-                sos_tickets = args[i + 1].parse().unwrap_or(0);
+                sos_tickets = parse_flag("--tickets", &args[i + 1]);
                 i += 2;
             }
             "--first-id" if i + 1 < args.len() => {
-                sos_first_id = args[i + 1].parse().unwrap_or(0);
+                sos_first_id = parse_flag("--first-id", &args[i + 1]);
                 i += 2;
             }
             "--delay-secs" if i + 1 < args.len() => {
-                sos_delay_secs = args[i + 1].parse().unwrap_or(0);
+                sos_delay_secs = parse_flag("--delay-secs", &args[i + 1]);
                 i += 2;
             }
             "--not-before" if i + 1 < args.len() => {
@@ -955,7 +963,7 @@ fn main() {
                 i += 3;
             }
             "--protocol-version" if i + 1 < args.len() => {
-                protocol_version_arg = args[i + 1].parse().unwrap_or(0);
+                protocol_version_arg = parse_flag("--protocol-version", &args[i + 1]);
                 i += 2;
             }
             "--required-by-epoch" if i + 1 < args.len() => {

@@ -388,7 +388,16 @@ fn find_intact_frame(
 ///
 /// I/O errors, and [`io::ErrorKind::InvalidData`] for a file that is not a WAL.
 pub fn cut_wal_at_damage(wal_path: &Path) -> io::Result<Option<WalDamageCut>> {
-    let _ = wal_raid6_ecc::verify_and_heal_wal_file(wal_path);
+    // Heal first when the sidecar can; unrecoverable WAL stripe damage fails closed.
+    // A missing or junk sidecar is ignored so the operator cut of the WAL itself can proceed.
+    match wal_raid6_ecc::verify_and_heal_wal_file(wal_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                && (e.to_string().contains("sidecar") || e.to_string().contains("parity")) => {}
+        Err(e) => return Err(e),
+    }
     let file = OpenOptions::new().read(true).write(true).open(wal_path)?;
     let file_len = file.metadata()?.len();
     let walk = walk_wal(&file, file_len, |_| Ok(()))?;

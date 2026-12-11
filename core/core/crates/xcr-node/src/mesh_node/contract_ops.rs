@@ -256,12 +256,12 @@ impl ContractOps {
     /// The operations of a node whose data directory is `data_dir`, with the receipts it kept
     /// before it last stopped: a client that sent an operation before a restart still gets
     /// its result.
-    pub(crate) fn open(data_dir: &Path) -> Self {
+    pub(crate) fn open(data_dir: &Path) -> io::Result<Self> {
         let (log, bodies) = side_log::SideLog::open(
             data_dir.join(RECEIPTS_FILE),
             RECEIPTS_MAGIC,
             RECEIPTS_DOMAIN,
-        );
+        )?;
         let mut ops = Self::default();
         for body in &bodies {
             let (Some(&kind), Some(id)) = (
@@ -283,7 +283,7 @@ impl ContractOps {
         }
         ops.receipt_log = Some(log);
         ops.compact_receipts();
-        ops
+        Ok(ops)
     }
 
     fn keep_receipt(&mut self, id: Hash32, receipt: NodeRpcResponse) {
@@ -1536,12 +1536,12 @@ mod tests {
             message: "ran".to_owned(),
         };
         {
-            let mut ops = ContractOps::open(&dir);
+            let mut ops = ContractOps::open(&dir).unwrap();
             ops.record(EpochId(1), id(1), vec![1], ran.clone());
             ops.record(EpochId(1), id(2), vec![2], ran.clone());
             ops.drop_receipt(&id(2));
         }
-        let ops = ContractOps::open(&dir);
+        let ops = ContractOps::open(&dir).unwrap();
         assert_eq!(ops.receipt(&id(1)), Some(&ran));
         assert_eq!(ops.receipt(&id(2)), None);
         // A torn last record is dropped, and what came before it is kept.
@@ -1549,7 +1549,7 @@ mod tests {
         let mut bytes = fs::read(&path).unwrap();
         bytes.extend_from_slice(&[200, 0, 0, 0, 1, 2]);
         fs::write(&path, &bytes).unwrap();
-        let ops = ContractOps::open(&dir);
+        let ops = ContractOps::open(&dir).unwrap();
         assert_eq!(ops.receipt(&id(1)), Some(&ran));
         let _ = fs::remove_dir_all(&dir);
     }
