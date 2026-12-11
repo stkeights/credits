@@ -505,3 +505,91 @@ mod v1_fast_pay_wire_tests {
         }
     }
 }
+
+mod recurring_mandate_wire_tests {
+    use super::*;
+
+    #[test]
+    fn recurring_mandate_requests_and_list_reply_round_trip() {
+        let kp = xcr_crypto::Keypair::from_seed(
+            xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+            [0x31; 32],
+        );
+        let pk = kp.public_key();
+        let payer = kp.address();
+        let payee = Address::from_bytes([0x42; 32]);
+
+        let create = NodeRpcRequest::CreateRecurringMandate {
+            mandate_id: Hash32([0x11; 32]),
+            payer,
+            payer_pubkey: pk,
+            payee,
+            max_amount_per_period: Amount::from_bits(5_000_000),
+            period_secs: 30 * 86_400,
+            expires_unix: 1_950_000_000,
+            undo_window_secs: 86_400,
+            fee: Amount::from_bits(10),
+            salt: [1; 16],
+            signature_bytes: vec![2; 65],
+        };
+        let pull = NodeRpcRequest::PullRecurringMandate {
+            pull_id: Hash32([0x22; 32]),
+            mandate_id: Hash32([0x11; 32]),
+            payee,
+            payee_pubkey: pk,
+            amount: Amount::from_bits(5_000_000),
+            fee: Amount::from_bits(10),
+            salt: [3; 16],
+            signature_bytes: vec![4; 65],
+        };
+        let undo_or_cancel = NodeRpcRequest::UndoOrCancelRecurringMandate {
+            tx_id: Hash32([0x33; 32]),
+            mandate_id: Hash32([0x11; 32]),
+            is_cancel: true,
+            payer,
+            payer_pubkey: pk,
+            fee: Amount::from_bits(10),
+            salt: [5; 16],
+            signature_bytes: vec![6; 65],
+        };
+        let list = NodeRpcRequest::GetRecurringMandates { address: payer };
+
+        for (req, tag) in [
+            (create, 231u8),
+            (pull, 232),
+            (undo_or_cancel, 233),
+            (list, 234),
+        ] {
+            let bytes = req.encode();
+            assert_eq!(bytes[0], tag);
+            assert_eq!(bytes.len(), req.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&bytes), Some(req));
+            assert!(NodeRpcRequest::decode(&bytes[..bytes.len() - 1]).is_none());
+        }
+
+        let resp = NodeRpcResponse::RecurringMandateList {
+            now_unix: 1_900_000_000,
+            mandates: vec![(
+                Hash32([0x11; 32]),
+                payer,
+                payee,
+                Amount::from_bits(5_000_000),
+                30 * 86_400,
+                1_950_000_000,
+                86_400,
+                Amount::from_bits(100_000),
+                Some(0),
+                Some((
+                    Hash32([0x22; 32]),
+                    Amount::from_bits(5_000_000),
+                    1_900_000_000,
+                )),
+                false,
+            )],
+        };
+        let resp_bytes = resp.encode();
+        assert_eq!(resp_bytes[0], 141);
+        assert_eq!(resp_bytes.len(), resp.encoded_size_hint());
+        assert_eq!(NodeRpcResponse::decode(&resp_bytes), Some(resp));
+    }
+}

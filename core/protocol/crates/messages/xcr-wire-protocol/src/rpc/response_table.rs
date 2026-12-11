@@ -44,7 +44,8 @@ use super::NodeRpcResponse;
 use super::offline_wire::{Allowance, MAX_OFFLINE_ALLOWANCE_QUERY};
 use super::wire::{
     MAX_CANCELLABLE_SENDS_REPLY, MAX_LIMITED_KEY_QUERY, MAX_MILESTONE_PLEDGE_LIST,
-    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, PQ_POOL_NOTES_PER_PAGE,
+    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, MAX_RECURRING_MANDATES_REPLY,
+    PQ_POOL_NOTES_PER_PAGE,
 };
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
@@ -192,6 +193,13 @@ wire_table! {
         backer_pledged: Amt, backer_vetoed: Flag, backer_refund: Amt, backer_owed: Amt,
     },
     126 => KeyRecordInfo { account: Addr, record: Opt(KeyRec) },
+    141 => RecurringMandateList {
+        now_unix: U64,
+        mandates: List32(
+            0..=MAX_RECURRING_MANDATES_REPLY,
+            (Hash, Addr, Addr, Amt, U64, U64, U64, Amt, Opt(U64), Opt((Hash, Amt, U64)), Flag),
+        ),
+    },
 }
 
 impl NodeRpcResponse {
