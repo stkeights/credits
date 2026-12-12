@@ -1,6 +1,6 @@
 # What this repository runs
 
-The testing standard — claims ledger, wiring, network, attack, and long-horizon layers — lives with the protocol notes in [xcr-core `docs/TESTING.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md).
+The testing standard — claims ledger, wiring, network, attack, and long-horizon layers — lives with the protocol notes in [xcr-core `docs/TESTING.md`](https://github.com/xcr-org/.github/blob/main/docs/TESTING.md).
 
 GitHub Actions reads workflows only from `.github/workflows` at the root of this repository. The files under `core/.github` are not runs.
 

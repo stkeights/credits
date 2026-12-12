@@ -135,6 +135,7 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
         }
     }
     let n = members.len();
+    let docs_root = xcr_claims::document_root(&root());
     for (doc, phrase) in [
         (
             "README.md",
@@ -153,8 +154,13 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
         // A line break may fall inside the phrase.
         ("LICENSING.md", format!("only the {n} workspace crates")),
     ] {
-        let text = fs::read_to_string(root().join(doc))
-            .unwrap()
+        let path = if doc.starts_with("docs/") {
+            docs_root.join(doc)
+        } else {
+            root().join(doc)
+        };
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {} ({}): {e}", path.display(), doc))
             .replace("\r\n", "\n")
             .replace('\n', " ");
         assert!(text.contains(&phrase), "{doc} must say \"{phrase}\"");

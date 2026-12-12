@@ -44,6 +44,7 @@ fn main() -> ExitCode {
     let root = std::env::var_os("XCR_CORE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let docs = xcr_claims::document_root(&root);
     let problems = xcr_claims::check(&root);
     for p in &problems {
         eprintln!("{p}");
@@ -58,7 +59,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("report") => {
-            let text = std::fs::read_to_string(root.join(xcr_claims::LEDGER_PATH))
+            let text = std::fs::read_to_string(docs.join(xcr_claims::LEDGER_PATH))
                 .expect("ledger read during check");
             let ledger = xcr_claims::parse_ledger(&text).expect("ledger parsed during check");
             print!("{}", xcr_claims::readiness_report(&ledger));
