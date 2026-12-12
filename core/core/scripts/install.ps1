@@ -75,7 +75,7 @@ $Target     = "windows-x86_64"
 
 # The release authority (crates/xcr-release/src/release_authority.rs; a test keeps these equal).
 $ReleaseClassicalKey = "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
-$ReleaseAuthorityKey = "040000000000000000000000000000000000000000000000000000000000000000"
+$ReleaseAuthorityKey = ""
 # xcr-release-verify.exe: the release it is downloaded from and its SHA-256
 # (docs/RELEASE_AND_OPERATIONS.md, "Signed release archives").
 $VerifierTag    = ""
@@ -119,7 +119,7 @@ function Get-ManifestUrl {
     throw "Set XCR_VERSION to an immutable release tag matching ^v[0-9].* . This installer does not follow a branch."
 }
 
-$Pinned = ($ReleaseAuthorityKey.Substring(2) -match '[^0]')
+$Pinned = ($ReleaseAuthorityKey.Length -gt 2 -and ($ReleaseAuthorityKey.Substring(2) -match '[^0]'))
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xcr_install_" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null

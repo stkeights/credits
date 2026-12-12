@@ -1045,10 +1045,8 @@ fn authority_keys() -> Result<(), String> {
     )?;
     decision(
         "xcr-release.authority the placeholder hex did not parse back",
-        ReleaseAuthority::from_hex(
-            &official.classical_pubkey_hex(),
-            &official.authority_key_hex(),
-        ) == Some(official),
+        official.authority_key_hex().is_empty()
+            && ReleaseAuthority::from_hex(&official.classical_pubkey_hex(), "").is_none(),
     )?;
     decision(
         "xcr-release.authority garbage hex was accepted",
