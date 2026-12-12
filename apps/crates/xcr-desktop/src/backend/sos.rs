@@ -444,7 +444,9 @@ impl Worker<'_> {
         let Some(decoy) = self.open_decoy() else {
             return;
         };
-        let kit = silent_sos::kit(&self.settings_kit(), &decoy);
+        let Ok(kit) = silent_sos::kit(&self.settings_kit(), &decoy) else {
+            return;
+        };
         let ep = self.endpoint();
         let courier = courier_balance(&decoy, ep).ok().map(|(_, held)| held);
         let owner = xcr_sdk::account_keypair(&decoy).address();
