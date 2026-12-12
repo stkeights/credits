@@ -6,15 +6,15 @@
 
 This standard sets out how the repository is divided, which way a crate may depend, and where a new change is added. How a change is proved is the [testing standard](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md). Which workflow runs each layer in this repository is [testing.md](testing.md). The layers here are dependency layers. The five layers in that document are the proofs.
 
-The console, the node, and the protocol rules are in this repository as three Cargo workspaces. `immutable/` is the rules workspace, so a rule change is reviewed in this repository beside the node that runs it. They stay separate workspaces so a protocol crate cannot open a socket or take a third-party crate, and so the differential tests cannot put a crates.io dependency into the other builds.
+The console, the node, and the protocol rules are in this repository as three Cargo workspaces. `protocol/` is the rules workspace, so a rule change is reviewed in this repository beside the node that runs it. They stay separate workspaces so a protocol crate cannot open a socket or take a third-party crate, and so the differential tests cannot put a crates.io dependency into the other builds.
 
 ---
 
 ## 1. Three workspaces
 
-The console workspace is the `Cargo.toml` at the repository root. Its members are the six crates under `crates/`. It links `core/` and `immutable/` by path. It does not list those crates as its own members.
+The console workspace is the `Cargo.toml` at the repository root. Its members are the six crates under `crates/`. It links `core/` and `protocol/` by path. It does not list those crates as its own members.
 
-`immutable/` is the protocol workspace. It holds the rules every node must compute the same way: primitives, cryptography, proofs, consensus, ledger state, wire messages, and contracts. It depends on no third-party crate and opens no socket.
+`protocol/` is the rules workspace. It holds the rules every node must compute the same way: primitives, cryptography, proofs, consensus, ledger state, wire messages, and contracts. It depends on no third-party crate and opens no socket.
 
 `core/` is the node workspace. It holds the node, the wallet, the command-line tool, the claims ledger, the long-horizon simulator, and the testnet harness, and the storage, network, and release crates those are built on. It depends on no third-party crate.
 
@@ -27,7 +27,7 @@ Phone apps are `xcr-mobile`. Do not add `xcr-ios` or `xcr-android`.
 ```text
 xcr-console/
 ├── Cargo.toml                              console workspace
-├── immutable/                              protocol workspace
+├── protocol/                               rules workspace
 │   └── crates/                             layers 0–2
 ├── crates/                                 layer 5, six crates
 │   ├── xcr-console-sys/                    OS terminal edge
@@ -69,11 +69,11 @@ Downward means toward layer 0. A crate depends only downward. It does not depend
 
 Layer 0 is primitives, codec, and csprng: `xcr-primitives`, `xcr-codec`, `xcr-csprng`. Layer 1 is crypto and the proofs: `xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-stark-circuits`. Layer 2 is consensus, epoch-kernel, ponc, contracts, state, state-transition, and wire: `xcr-consensus`, `xcr-epoch-kernel`, `xcr-ponc`, `xcr-contracts`, `xcr-state`, `xcr-state-transition`, `xcr-wire-protocol`. Layer 3 is durable-fs, wal, net, p2p, secrets, release, and gpu: `xcr-durable-fs`, `xcr-wal-store`, `xcr-net-socket`, `xcr-p2p`, `xcr-secrets`, `xcr-release`, `xcr-gpu-sys`. Layer 4 is ledger-executor, node, self-update, sdk, and wallet: `xcr-ledger-executor`, `xcr-node`, `xcr-self-update`, `xcr-sdk`, `xcr-wallet`. Layer 5 is the command-line tool, the console crates, testnet, sim, claims, and bench-fuzz: `xcr-cli`, the six crates under `crates/`, `xcr-testnet`, `xcr-sim`, `xcr-claims`, `xcr-bench-fuzz`.
 
-`unsafe` is forbidden. The console workspace, the core workspace, and the `immutable/` workspace set `unsafe_code = "forbid"`. The exceptions are the operating-system and GPU edges that already exist: `xcr-csprng` (the operating-system random source and the memory wipe), `xcr-net-socket` (sockets), `xcr-secrets` (only `owner_only::windows_acl`), `xcr-gpu-sys` (OpenCL), and `xcr-console-sys` (the terminal). `xcr-gpu-sys` and `xcr-console-sys` allow `unsafe` for the whole crate, because the crate is the edge. The other three deny it and allow it only on those calls. A new crate does not relax the forbid.
+`unsafe` is forbidden. The console workspace, the core workspace, and the `protocol/` workspace set `unsafe_code = "forbid"`. The exceptions are the operating-system and GPU edges that already exist: `xcr-csprng` (the operating-system random source and the memory wipe), `xcr-net-socket` (sockets), `xcr-secrets` (only `owner_only::windows_acl`), `xcr-gpu-sys` (OpenCL), and `xcr-console-sys` (the terminal). `xcr-gpu-sys` and `xcr-console-sys` allow `unsafe` for the whole crate, because the crate is the edge. The other three deny it and allow it only on those calls. A new crate does not relax the forbid.
 
 The release profile in the console workspace and in `core/` sets `overflow-checks = true`.
 
-A wire tag or a WAL tag changes only with a new version and a blessed vector. Those vectors live in `immutable/`, beside `xcr-wire-protocol` (`rpc_wire.txt`, `p2p_wire.txt`) and `xcr-state` (`wal_records.txt`). Blessing a vector means running the pinning test with `XCR_BLESS_VECTORS=1` and committing that file in the same change.
+A wire tag or a WAL tag changes only with a new version and a blessed vector. Those vectors live in `protocol/`, beside `xcr-wire-protocol` (`rpc_wire.txt`, `p2p_wire.txt`) and `xcr-state` (`wal_records.txt`). Blessing a vector means running the pinning test with `XCR_BLESS_VECTORS=1` and committing that file in the same change.
 
 ## 3. Where a change is added
 

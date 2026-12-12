@@ -1,6 +1,6 @@
 name: Nightly
 
-# GitHub only runs workflows from the repository root. core/.github and immutable/.github
+# GitHub only runs workflows from the repository root. core/.github and protocol/.github
 # do not run. Layers 3–5 in docs/testing.md run from this file. Layers 1–2 stay on
 # protocol.yml. 16:00 UTC daily is 02:00 Australia/Sydney (UTC+10) on the following
 # calendar day.

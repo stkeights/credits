@@ -1,6 +1,6 @@
 name: Protocol and node
 
-# GitHub only runs workflows from the repository root. core/.github and immutable/.github
+# GitHub only runs workflows from the repository root. core/.github and protocol/.github
 # do not run. This workflow is test layers 1–2 in docs/testing.md:
 # the claims ledger, the protocol and node crate tests, and the node wiring tests
 # that live in those crates. It does not start the multi-process harness
@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo test --manifest-path immutable/Cargo.toml --locked -p xcr-consensus --lib -- --ignored --exact \
+          cargo test --manifest-path protocol/Cargo.toml --locked -p xcr-consensus --lib -- --ignored --exact \
             btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned
           btc=$?
           cargo test --manifest-path core/Cargo.toml --locked -p xcr-release --lib -- --ignored --exact \

@@ -8,15 +8,15 @@ repository.workspace = true
 description = "Crash-safe append-only Write-Ahead Log (WAL), torn-write recovery, and state Merkle store."
 
 [dependencies]
-xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
-xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
-xcr-codec = { path = "../../../immutable/crates/messages/xcr-codec" }
-xcr-contracts = { path = "../../../immutable/crates/contracts/xcr-contracts" }
+xcr-primitives = { path = "../../../protocol/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "../../../protocol/crates/crypto/xcr-crypto" }
+xcr-codec = { path = "../../../protocol/crates/messages/xcr-codec" }
+xcr-contracts = { path = "../../../protocol/crates/contracts/xcr-contracts" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
-xcr-state = { path = "../../../immutable/crates/ledger/xcr-state" }
+xcr-state = { path = "../../../protocol/crates/ledger/xcr-state" }
 
 [dev-dependencies]
-xcr-state = { path = "../../../immutable/crates/ledger/xcr-state", features = ["samples"] }
+xcr-state = { path = "../../../protocol/crates/ledger/xcr-state", features = ["samples"] }
 
 [lints]
 workspace = true

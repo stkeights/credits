@@ -1,6 +1,6 @@
 # Protocol rules
 
-Rules every Credits node must compute identically. This workspace is `immutable/` inside the console repository. The gateway, phone, and desktop still pin [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) until those builds are pointed here.
+Rules every Credits node must compute identically. This workspace is `protocol/` inside the console repository. The gateway, phone, and desktop still pin [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) until those builds are pointed here.
 
 The code that computes a rule can change. The hard-coded rule values, and the bytes each function returns for a fixed input, must stay the same. A change to either of those breaks the network.
 

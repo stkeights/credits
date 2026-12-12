@@ -97,7 +97,7 @@ xcr-console/
 │   ├── xcr-console-wallet/         Sealed wallet file, addresses, payments
 │   ├── xcr-console-ui/             Wallet and miner views. No I/O.
 │   └── xcr-console/                The binary: CLI routing and the event loop
-├── immutable/                      Protocol workspace. No sockets. No third-party crates.
+├── protocol/                       Rules workspace. No sockets. No third-party crates.
 │   └── crates/                     primitives, messages, sys, crypto, proofs, consensus, ledger, contracts
 ├── core/                           Node workspace. No third-party crates.
 │   ├── docs/                       Specifications, including this blueprint and TESTING.md
@@ -107,7 +107,7 @@ xcr-console/
 │   ├── protocol.yml                Test layers 1–2 on every push to main
 │   ├── build.yml                   Console release on a v* tag
 │   └── chaos-launch-soak.yml       Manual multi-process soak
-└── Cargo.toml                      Console workspace. Path-depends on core/ and immutable/.
+└── Cargo.toml                      Console workspace. Path-depends on core/ and protocol/.
 ```
 
 Other repositories, still separate:
@@ -119,4 +119,4 @@ Other repositories, still separate:
 - **`xcr-websites`**: `xcr-credits.com`, `.org`, `.dev`, and `.net`.
 - **`xcr-keys`**: air-gapped release-key ceremony.
 
-`core/.github` and `immutable/.github` are not executed. Do not add a job there and expect it to run.
+`core/.github` and `protocol/.github` are not executed. Do not add a job there and expect it to run.

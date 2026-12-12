@@ -8,10 +8,10 @@ repository.workspace = true
 description = "The link a node opens and keeps: the UDP session, peer discovery, Bitcoin genesis header fetch, and the wallet's request caller."
 
 [dependencies]
-xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
-xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
-xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
-xcr-wire-protocol = { path = "../../../immutable/crates/messages/xcr-wire-protocol" }
+xcr-primitives = { path = "../../../protocol/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "../../../protocol/crates/crypto/xcr-crypto" }
+xcr-consensus = { path = "../../../protocol/crates/consensus/xcr-consensus" }
+xcr-wire-protocol = { path = "../../../protocol/crates/messages/xcr-wire-protocol" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 xcr-net-socket = { path = "../xcr-net-socket" }
 

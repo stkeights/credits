@@ -8,9 +8,9 @@ repository.workspace = true
 description = "Deterministic long-horizon simulations of the Credits (XCR) economic and permanent rules over 1,000 years and more (docs/TESTING.md §5)."
 
 [dependencies]
-xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
-xcr-ponc = { path = "../../../immutable/crates/consensus/xcr-ponc" }
-xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
+xcr-primitives = { path = "../../../protocol/crates/primitives/xcr-primitives" }
+xcr-ponc = { path = "../../../protocol/crates/consensus/xcr-ponc" }
+xcr-consensus = { path = "../../../protocol/crates/consensus/xcr-consensus" }
 
 [lints]
 workspace = true

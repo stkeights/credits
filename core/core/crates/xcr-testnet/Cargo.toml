@@ -12,10 +12,10 @@ name = "xcr-testnet-node"
 path = "src/bin/xcr-testnet-node.rs"
 
 [dependencies]
-xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
-xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
-xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
-xcr-contracts = { path = "../../../immutable/crates/contracts/xcr-contracts" }
+xcr-primitives = { path = "../../../protocol/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "../../../protocol/crates/crypto/xcr-crypto" }
+xcr-consensus = { path = "../../../protocol/crates/consensus/xcr-consensus" }
+xcr-contracts = { path = "../../../protocol/crates/contracts/xcr-contracts" }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
 xcr-node = { path = "../xcr-node" }
 xcr-p2p = { path = "../xcr-p2p" }

@@ -115,7 +115,7 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
             "missing workspace member in Cargo.lock"
         );
     } else {
-        // Protocol crates are path dependencies in ../immutable, so they show up
+        // Protocol crates are path dependencies in ../protocol, so they show up
         // in this lockfile as local packages alongside the core workspace members.
         for &pkg in &local_names {
             assert!(

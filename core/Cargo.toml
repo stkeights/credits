@@ -36,11 +36,11 @@ xcr-console-node = { path = "crates/xcr-console-node" }
 xcr-console-wallet = { path = "crates/xcr-console-wallet" }
 xcr-console-ui = { path = "crates/xcr-console-ui" }
 
-# Protocol crates live in immutable/. core/ keeps its own Cargo workspace.
+# Protocol crates live in protocol/. core/ keeps its own Cargo workspace.
 # These declarations are how the console links them.
-xcr-types = { path = "immutable/crates/primitives/xcr-primitives", package = "xcr-primitives" }
-xcr-crypto = { path = "immutable/crates/crypto/xcr-crypto" }
-xcr-consensus = { path = "immutable/crates/consensus/xcr-consensus" }
+xcr-types = { path = "protocol/crates/primitives/xcr-primitives", package = "xcr-primitives" }
+xcr-crypto = { path = "protocol/crates/crypto/xcr-crypto" }
+xcr-consensus = { path = "protocol/crates/consensus/xcr-consensus" }
 xcr-p2p = { path = "core/crates/xcr-p2p" }
 xcr-secrets = { path = "core/crates/xcr-secrets" }
 xcr-sdk = { path = "core/crates/xcr-sdk" }

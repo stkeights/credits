@@ -8,12 +8,12 @@ repository.workspace = true
 description = "Stage-3 adversarial wire/crypto fuzzers, 33% Byzantine attacker simulations, and TPS benchmarks."
 
 [dependencies]
-xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
-xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
-xcr-ponc = { path = "../../../immutable/crates/consensus/xcr-ponc" }
-xcr-bulletproofs = { path = "../../../immutable/crates/proofs/xcr-bulletproofs" }
-xcr-state = { path = "../../../immutable/crates/ledger/xcr-state" }
-xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
+xcr-primitives = { path = "../../../protocol/crates/primitives/xcr-primitives" }
+xcr-crypto = { path = "../../../protocol/crates/crypto/xcr-crypto" }
+xcr-ponc = { path = "../../../protocol/crates/consensus/xcr-ponc" }
+xcr-bulletproofs = { path = "../../../protocol/crates/proofs/xcr-bulletproofs" }
+xcr-state = { path = "../../../protocol/crates/ledger/xcr-state" }
+xcr-consensus = { path = "../../../protocol/crates/consensus/xcr-consensus" }
 xcr-p2p = { path = "../xcr-p2p" }
 
 [lints]

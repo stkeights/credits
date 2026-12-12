@@ -401,7 +401,7 @@ mod btc_genesis {
                 panic!(
                     "MAINNET_BTC_GENESIS_CHECKPOINT is not pinned: this build can never unlock Mainnet \
                      Epoch 0. Pin a Bitcoin block 24 to 48 hours older than {MAINNET_GENESIS_ISO8601} in \
-                     xcr-immutable/crates/consensus/xcr-consensus/src/btc_genesis.rs before the final \
+                     protocol/crates/consensus/xcr-consensus/src/btc_genesis.rs before the final \
                      readiness release (docs/RELEASE_AND_OPERATIONS.md, \"Pinning the Bitcoin genesis checkpoint\")."
                 );
             };
