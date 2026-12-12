@@ -4,7 +4,7 @@ The testing standard — claims ledger, wiring, network, attack, and long-horizo
 
 GitHub Actions reads workflows only from `.github/workflows` at the root of this repository. The files under `core/.github` are not runs.
 
-`.github/workflows/protocol.yml` is layers 1 and 2 on every push to `main`: the claims ledger (`cargo test -p xcr-claims`), then the `core/` workspace except `xcr-testnet`, `xcr-sim`, and `xcr-bench-fuzz`. The protocol crates come from the pinned `xcr-protocol` revision. Wiring tests are the node and executor tests inside that `core/` run.
+`.github/workflows/protocol.yml` is layers 1 and 2 on every push to `main`: the claims ledger (`cargo test -p xcr-claims`), then the `core/` workspace except `xcr-testnet`, `xcr-sim`, and `xcr-bench-fuzz`. The protocol crates are the `immutable/` workspace. Wiring tests are the node and executor tests inside that `core/` run.
 
 Layers 3–5 run from `.github/workflows/nightly.yml` (16:00 UTC daily, which is 02:00 Australia/Brisbane on the following calendar day, and on demand):
 

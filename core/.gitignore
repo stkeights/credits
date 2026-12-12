@@ -1,5 +1,4 @@
 /target/
-/immutable/
 /.cargo/local-patch.toml
 *.log
 *.tmp

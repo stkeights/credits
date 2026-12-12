@@ -36,9 +36,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch the private protocol repository
-        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/xcr-org/xcr-protocol".insteadOf "https://github.com/xcr-org/xcr-protocol"
-
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -67,9 +64,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch the private protocol repository
-        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/xcr-org/xcr-protocol".insteadOf "https://github.com/xcr-org/xcr-protocol"
-
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -82,7 +76,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo test --manifest-path core/Cargo.toml --locked -p xcr-consensus --lib -- --ignored --exact \
+          cargo test --manifest-path immutable/Cargo.toml --locked -p xcr-consensus --lib -- --ignored --exact \
             btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned
           btc=$?
           cargo test --manifest-path core/Cargo.toml --locked -p xcr-release --lib -- --ignored --exact \

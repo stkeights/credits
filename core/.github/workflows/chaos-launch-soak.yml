@@ -22,9 +22,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch the private protocol repository
-        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/xcr-org/xcr-protocol".insteadOf "https://github.com/xcr-org/xcr-protocol"
-
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:

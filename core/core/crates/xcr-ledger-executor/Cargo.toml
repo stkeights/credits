@@ -8,15 +8,15 @@ repository.workspace = true
 description = "The node's ledger: accounts, contracts, pools, vaults, and the other requests a seal applies."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-primitives = { path = "../../../immutable/crates/primitives/xcr-primitives" }
+xcr-consensus = { path = "../../../immutable/crates/consensus/xcr-consensus" }
+xcr-crypto = { path = "../../../immutable/crates/crypto/xcr-crypto" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-contracts = { path = "../../../immutable/crates/contracts/xcr-contracts" }
+xcr-state-transition = { path = "../../../immutable/crates/contracts/xcr-state-transition" }
+xcr-stark = { path = "../../../immutable/crates/proofs/xcr-stark" }
+xcr-stark-circuits = { path = "../../../immutable/crates/proofs/xcr-stark-circuits" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }
