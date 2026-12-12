@@ -203,6 +203,7 @@ impl LiveWalletGateway {
                 daily_limit,
                 daily_spent,
                 current_day,
+                key_record_commitment,
                 inclusion_proof_bytes,
             }) => {
                 let verified =
@@ -215,6 +216,7 @@ impl LiveWalletGateway {
                                 daily_limit,
                                 daily_spent,
                                 current_day,
+                                key_record_commitment,
                             },
                             &authenticated_root,
                         )

@@ -13,20 +13,20 @@ xcr-http-kit = { path = "../../../xcr-gateway/crates/xcr-http-kit" }
 xcr-tx-broadcaster = { path = "../../../xcr-gateway/crates/xcr-tx-broadcaster" }
 xcr-merchant-pos = { path = "../../../xcr-gateway/crates/xcr-merchant-pos" }
 xcr-http402 = { path = "../../../xcr-gateway/crates/xcr-http402" }
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d9c379f6217314c9af6bf21d6056aebcc51afe13" }
-xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "884fd21dd998dc82586291a11eee87ef1df6bf6e" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
