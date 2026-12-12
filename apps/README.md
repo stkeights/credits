@@ -62,7 +62,7 @@ cargo deny check advisories bans sources
 
 ## Contributing
 
-Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and [governance](https://github.com/xcr-org/xcr-core/blob/main/docs/GOVERNANCE.md). Report security issues privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
+Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and [governance](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md). Report security issues privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
 
 ## Licence
 
