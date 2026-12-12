@@ -374,6 +374,7 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
         daily_limit,
         daily_spent,
         current_day,
+        key_record_commitment,
         epoch,
         authenticated_root,
         inclusion_proof_bytes,
@@ -399,6 +400,7 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
                         daily_limit,
                         daily_spent,
                         current_day,
+                        key_record_commitment,
                     },
                     &authenticated_root,
                 )
