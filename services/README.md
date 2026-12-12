@@ -22,7 +22,7 @@ npm test
 
 ## Related repositories
 
-- [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) — Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol crates
+- [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) — Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol crates
 - [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) — Runtime node (`xcr-node`), CLI wallet (`xcr-cli`), and wallet SDK (`xcr-sdk`)
 - [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) — Headless merchant POS, HTTP 402, MCP, and payment-relay workspace
 - [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) — Loopback browser wallet and standalone practice-chain UI
