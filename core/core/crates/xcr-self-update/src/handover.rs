@@ -223,29 +223,22 @@ impl NodeSwarmUpdater {
         }
     }
 
-    /// Whether the keys (or, after 5 years of total custodian silence, an 85% compute
-    /// supermajority under `SR-13`) have allowed this update to be sent.
+    /// Whether the current release authority has signed this update.
+    ///
+    /// `last_custodian_activity_epoch` is a counter in this node's own `handover.txt`. It is not
+    /// a ledger record of custodian silence, so it is ignored here. [`NodeReleaseManifest::verify_signatures`]
+    /// under the current authority stays required (including the founder-key sunset applied by
+    /// [`verify_release_authority_at_epoch`]).
     pub(super) fn release_authorized(&self, manifest: &NodeReleaseManifest, epoch: u64) -> bool {
-        if verify_release_authority_at_epoch(
-            epoch,
-            manifest,
-            self.chain.head(),
-            ReleaseAuthorityPhase::Keyholders,
-            None,
-        ) {
-            return true;
-        }
-        // `SR-13` Custodian-Extinction Sunset: if all `k`-of-`n` custodians have been silent for
-        // `>= 5 years` (`2,628,000` epochs) AND the 30-day decentralized compute vote is active
-        // and backs `manifest`'s reproducible build at `>= 85%`, allow the release to proceed
-        // through the full 30-day grace, constitution, and shadow-run checks so the network can
-        // never permanently freeze.
-        self.compute_window.requires_supermajority()
-            && epoch
-                >= self
-                    .last_custodian_activity_epoch
-                    .saturating_add(xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS)
-            && self.build_backed(&manifest.reproducible_build_hash())
+        let authority = self.chain.head();
+        manifest.verify_signatures(authority)
+            && verify_release_authority_at_epoch(
+                epoch,
+                manifest,
+                authority,
+                ReleaseAuthorityPhase::Keyholders,
+                None,
+            )
     }
 
     /// Whether `manifest` may replace the running binary at `epoch`.

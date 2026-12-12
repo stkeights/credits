@@ -5,11 +5,18 @@ name: Protocol and node
 # the claims ledger, the protocol and node crate tests, and the node wiring tests
 # that live in those crates. It does not start the multi-process harness
 # (xcr-testnet), the long-horizon simulator (xcr-sim), or the fuzzer (xcr-bench-fuzz).
+# Pushes to main keep the Mainnet pin check as a warning. A tag ref, or workflow_dispatch
+# with require_mainnet_pins, fails that job when the check fails.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      require_mainnet_pins:
+        description: Fail the job if the Bitcoin genesis checkpoint or the release authority key is not pinned
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -83,6 +90,8 @@ jobs:
 
       - name: Pinned checkpoint and release authority
         shell: bash
+        env:
+          REQUIRE_MAINNET_PINS: ${{ inputs.require_mainnet_pins }}
         run: |
           set +e
           cargo test --manifest-path protocol/Cargo.toml --locked -p xcr-consensus --lib -- --ignored --exact \
@@ -91,8 +100,20 @@ jobs:
           cargo test --manifest-path core/Cargo.toml --locked -p xcr-release --lib -- --ignored --exact \
             release_authority::tests::official_release_authority_is_pinned
           rel=$?
+          strict=0
+          case "$GITHUB_REF" in
+            refs/tags/*) strict=1 ;;
+          esac
+          if [ "$REQUIRE_MAINNET_PINS" = "true" ]; then
+            strict=1
+          fi
           if [ "$btc" -ne 0 ] || [ "$rel" -ne 0 ]; then
-            echo "::warning title=Not ready for Mainnet::The Bitcoin genesis checkpoint or the release authority key is not pinned yet. A Mainnet release cannot be published until both are (core/docs/RELEASE_AND_OPERATIONS.md)."
+            msg="The Bitcoin genesis checkpoint or the release authority key is not pinned yet. A Mainnet release cannot be published until both are (core/docs/RELEASE_AND_OPERATIONS.md)."
+            if [ "$strict" -eq 1 ]; then
+              echo "::error title=Not ready for Mainnet::$msg"
+              exit 1
+            fi
+            echo "::warning title=Not ready for Mainnet::$msg"
           fi
 
       - name: Checkout the document library

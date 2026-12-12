@@ -69,9 +69,9 @@ pub use mesh_node::{
     local_gpu_zk_evals_per_sec, local_ponc_epoch_weight, local_ponc_hashrate_hps, pay_to_bytes,
     pay_to_handle_bytes, pay_to_pubkey, pay_to_target, read_pay_to_target, register_gpu_zk_prover,
     resolve_epoch_reward_pubkey, reward_policy_digest, run_mesh_peer,
-    set_devnet_genesis_standby_rehearsal,
     run_mesh_peer_with_reward_pubkey, save_reward_policy_to_dir, set_aside_refused_data_folder,
-    set_gpu_zk_boost_enabled, set_ponc_miner_threads, start_gpu_worker,
+    set_devnet_genesis_standby_rehearsal, set_gpu_zk_boost_enabled, set_ponc_miner_threads,
+    start_gpu_worker,
 };
 pub use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 pub use xcr_crypto::format_payable_address as format_node_payable_address;
@@ -379,11 +379,11 @@ pub fn handle_inspect_query(
 }
 
 #[cfg(test)]
-mod offline_partition_heal_tests;
-#[cfg(test)]
 mod key_rotation_inventory_tests;
 #[cfg(test)]
 mod key_rotation_tests;
+#[cfg(test)]
+mod offline_partition_heal_tests;
 
 #[cfg(test)]
 mod btc_genesis {

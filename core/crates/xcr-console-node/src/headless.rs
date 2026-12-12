@@ -140,14 +140,26 @@ pub fn configure_runtime_and_watchdog(
     set_node_auto_update_mode(chosen_mode);
 
     let _ = fs::create_dir_all(data_dir);
-    if let Ok(true) = check_startup_boot_watchdog(data_dir)
-        && let Ok(restored_exe) = env::current_exe()
-    {
-        match xcr_node::self_update::exec_or_spawn_updated_node(&restored_exe) {
-            Ok(()) => return Err(ExitCode::SUCCESS),
-            Err(err) => {
-                eprintln!("failed re-launching rolled-back node binary: {err}");
-                return Err(ExitCode::from(1));
+    match check_startup_boot_watchdog(data_dir) {
+        Err(err) => {
+            eprintln!("boot watchdog failed: {err}");
+            return Err(ExitCode::from(1));
+        }
+        Ok(false) => {}
+        Ok(true) => {
+            let restored_exe = match env::current_exe() {
+                Ok(exe) => exe,
+                Err(err) => {
+                    eprintln!("failed re-launching rolled-back node binary: {err}");
+                    return Err(ExitCode::from(1));
+                }
+            };
+            match xcr_node::self_update::exec_or_spawn_updated_node(&restored_exe) {
+                Ok(()) => return Err(ExitCode::SUCCESS),
+                Err(err) => {
+                    eprintln!("failed re-launching rolled-back node binary: {err}");
+                    return Err(ExitCode::from(1));
+                }
             }
         }
     }

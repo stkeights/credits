@@ -42,7 +42,10 @@ use std::time::Duration;
 use crate::node_rpc::PersistentRpcChannel;
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
-use xcr_crypto::{Scalar, derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo};
+use xcr_crypto::{
+    Scalar, derive_stealth_output_with_memo_key, domain_hash, os_random_32, seal_stealth_memo,
+    zeroize_bytes,
+};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32, Transaction, TransactionKind};
 use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, parse_decimal_xcr};
@@ -165,11 +168,15 @@ pub fn cli_send_multi_payout(
             let seq_nonce = base_nonce + idx as u64;
             let m_copy = master;
             handles.push(s.spawn(move || {
+                // Same domain as a batch output. Fresh OS entropy so a replacement at this
+                // account nonce is not the same ephemeral. The recipient scans `ephemeral_pub`.
+                let mut os_ent = os_random_32();
                 let eph_seed = domain_hash(
                     "XCR.CLI.BATCH_EPH.V1",
-                    &[&m_copy, &seq_nonce.to_le_bytes(), dest.as_bytes()],
+                    &[&m_copy, &seq_nonce.to_le_bytes(), dest.as_bytes(), &os_ent],
                 )
                 .0;
+                zeroize_bytes(&mut os_ent);
                 // Recipients were parsed (and their ML-KEM keys checked) above.
                 let (stealth_out, _stealth_tweak, memo_key) =
                     derive_stealth_output_with_memo_key(&meta, &eph_seed)

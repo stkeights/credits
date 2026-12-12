@@ -269,12 +269,27 @@ fn main() {
         }
 
         let _ = fs::create_dir_all(&data_dir);
-        if let Ok(true) = check_startup_boot_watchdog(&data_dir)
-            && let Ok(restored_exe) = env::current_exe()
-            && let Err(err) = xcr_node::self_update::exec_or_spawn_updated_node(&restored_exe)
-        {
-            eprintln!("failed re-launching rolled-back node binary: {err}");
-            process::exit(1);
+        match check_startup_boot_watchdog(&data_dir) {
+            Err(err) => {
+                eprintln!("boot watchdog failed: {err}");
+                process::exit(1);
+            }
+            Ok(false) => {}
+            Ok(true) => {
+                let restored_exe = match env::current_exe() {
+                    Ok(exe) => exe,
+                    Err(err) => {
+                        eprintln!("failed re-launching rolled-back node binary: {err}");
+                        process::exit(1);
+                    }
+                };
+                if let Err(err) = xcr_node::self_update::exec_or_spawn_updated_node(&restored_exe) {
+                    eprintln!("failed re-launching rolled-back node binary: {err}");
+                    process::exit(1);
+                }
+                // A successful spawn must not fall through into the mesh loop on the old image.
+                process::exit(0);
+            }
         }
 
         if let Err(err) = run_mesh_peer(MeshPeerConfig {
@@ -326,11 +341,7 @@ fn main() {
     process::exit(2);
 }
 
-fn parse_flag_value<'a>(
-    flag: &str,
-    args: &'a [String],
-    i: &mut usize,
-) -> Option<&'a str> {
+fn parse_flag_value<'a>(flag: &str, args: &'a [String], i: &mut usize) -> Option<&'a str> {
     if args[*i] == flag {
         if *i + 1 >= args.len() {
             eprintln!("missing value for {flag}");
@@ -339,7 +350,10 @@ fn parse_flag_value<'a>(
         let val = args[*i + 1].as_str();
         *i += 2;
         Some(val)
-    } else if let Some(rest) = args[*i].strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+    } else if let Some(rest) = args[*i]
+        .strip_prefix(flag)
+        .and_then(|s| s.strip_prefix('='))
+    {
         *i += 1;
         Some(rest)
     } else {
@@ -403,10 +417,7 @@ fn run_chaos_soak_cli(args: &[String]) {
         process::exit(2);
     }
     if cfg.packet_loss_ppm >= 1_000_000 {
-        eprintln!(
-            "--loss-ppm must be < 1000000 (got {})",
-            cfg.packet_loss_ppm
-        );
+        eprintln!("--loss-ppm must be < 1000000 (got {})", cfg.packet_loss_ppm);
         process::exit(2);
     }
 

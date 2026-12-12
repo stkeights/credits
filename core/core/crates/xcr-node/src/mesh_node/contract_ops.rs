@@ -1019,7 +1019,10 @@ impl NodeState {
             one_time_address, ..
         } = req
         {
-            if self.unapplied_stealth_payment_vote(*one_time_address).is_some() {
+            if self
+                .unapplied_stealth_payment_vote(*one_time_address)
+                .is_some()
+            {
                 self.adopt_unfinished_payment(*one_time_address, 0);
                 return false;
             }
@@ -1150,10 +1153,7 @@ impl NodeState {
             .admit(id, encoded_rpc.clone(), eligible, Instant::now())
             && eligible
         {
-            self.broadcast_contract_op_gossip(
-                Some(src),
-                &P2pMessage::ContractOp { encoded_rpc },
-            );
+            self.broadcast_contract_op_gossip(Some(src), &P2pMessage::ContractOp { encoded_rpc });
         }
         Ok(Flow::Continue)
     }
@@ -1855,7 +1855,8 @@ mod tests {
 
     #[test]
     fn recurring_mandates_route_track_seal_spenders_and_prioritize_undo_cancel_safety_lane() {
-        let dir = std::env::temp_dir().join(format!("xcr_node_mandate_ifr18_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("xcr_node_mandate_ifr18_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("mandate.wal")).unwrap();

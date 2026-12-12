@@ -409,6 +409,78 @@ pub(crate) fn check_reserves(
     check
 }
 
+/// A direct stealth spend applies only while the live output holds the signed input.
+/// After a credit changes that amount the certified spend can never apply, and its vote
+/// must be dropped so a replacement spend and a seal claim can use the coins.
+fn direct_stealth_spend_cannot_apply(ledger: &PersistentLedger, tx: &Transaction) -> bool {
+    let TransactionKind::DirectStealthTransfer {
+        input_one_time_address,
+        input_amount,
+        ..
+    } = &tx.kind
+    else {
+        return false;
+    };
+    ledger
+        .stealth_utxos
+        .get(input_one_time_address)
+        .is_some_and(|live| live != input_amount)
+}
+
+/// Drops payment votes that have been applied or can no longer be applied.
+fn release_applied_payment_votes(
+    chain: &ChainDomain,
+    ledger: &PersistentLedger,
+    locked: &mut BTreeMap<(Address, u64), LockedPayment>,
+    equivocation: &mut BTreeMap<(Address, u64), Hash32>,
+    adopted_at: &mut BTreeMap<(Address, u64), Instant>,
+) {
+    let signed_by_an_old_key: Vec<((Address, u64), Hash32)> = locked
+        .iter()
+        .filter(|((account, _), _)| ledger.key_records.contains_key(account))
+        .filter(|(_, payment)| {
+            SenderKey::of(&payment.tx, ledger)
+                .is_none_or(|key| check_fast_transfer_signature(chain, &payment.tx, &key).is_err())
+        })
+        .map(|(slot, payment)| (*slot, payment.tx.id))
+        .collect();
+    for (slot, tx_id) in signed_by_an_old_key {
+        locked.remove(&slot);
+        if equivocation.get(&slot) == Some(&tx_id) {
+            equivocation.remove(&slot);
+        }
+    }
+    // The output is still live, so the spent-nullifier check below does not see this vote.
+    let amount_moved: Vec<((Address, u64), Hash32)> = locked
+        .iter()
+        .filter(|(_, payment)| direct_stealth_spend_cannot_apply(ledger, &payment.tx))
+        .map(|(slot, payment)| (*slot, payment.tx.id))
+        .collect();
+    for (slot, tx_id) in amount_moved {
+        locked.remove(&slot);
+        if equivocation.get(&slot) == Some(&tx_id) {
+            equivocation.remove(&slot);
+        }
+    }
+    let slot_spent = |addr: &Address, number: u64, tx_id: &Hash32| {
+        if ledger.finalized_txs.contains(tx_id) {
+            return true;
+        }
+        if let Some(held) = ledger.accounts.get(addr) {
+            return held.state.nonce > number;
+        }
+        number == 0
+            && !ledger.stealth_utxos.contains_key(addr)
+            && ledger.spent_nullifiers.contains(&domain_hash(
+                "XCR.STEALTH.CLAIM_NULL.V1",
+                &[addr.as_bytes()],
+            ))
+    };
+    locked.retain(|(addr, number), payment| !slot_spent(addr, *number, &payment.tx.id));
+    equivocation.retain(|(addr, number), tx_id| !slot_spent(addr, *number, tx_id));
+    adopted_at.retain(|slot, _| locked.contains_key(slot));
+}
+
 impl NodeState {
     /// Notes a payment this validator is about to vote for. The vote is signed only after
     /// [`Self::save_payment_guards`] has put the note on disk.
@@ -437,56 +509,27 @@ impl NodeState {
     }
 
     /// Drops from memory the payment votes that no longer bind: the payment has been applied,
-    /// or can no longer be (the Account has moved past its number, or its key has changed).
+    /// or can no longer be (the Account has moved past its number, its key has changed, or a
+    /// direct stealth output no longer holds the signed amount).
     ///
     /// A key change runs in a seal that reserves the Account, so no seal that changed the key
     /// was decided while members holding a quorum had voted for one of its later payments
     /// (rule 1). Every member checks a payment against the Account's key as the ledger holds it
     /// now, so a payment signed by the old key and not yet final can never gather a quorum
     /// after the change: it is dropped (`docs/KEY_ROTATION_PLAN.md` §4, problem 3).
+    ///
+    /// A direct stealth spend is applied only while the output still holds the signed amount.
+    /// A credit that arrives after a quorum has voted changes the amount and that spend can
+    /// never apply. The vote and its equivocation lock are dropped then, so the coins can be
+    /// spent again or claimed in a seal.
     fn forget_applied_payment_votes(&mut self) {
-        let signed_by_an_old_key: Vec<((Address, u64), Hash32)> = self
-            .payment_guards
-            .locked
-            .iter()
-            .filter(|((account, _), _)| self.ledger.key_records.contains_key(account))
-            .filter(|(_, payment)| {
-                SenderKey::of(&payment.tx, &self.ledger).is_none_or(|key| {
-                    check_fast_transfer_signature(&self.chain, &payment.tx, &key).is_err()
-                })
-            })
-            .map(|(slot, payment)| (*slot, payment.tx.id))
-            .collect();
-        for (slot, tx_id) in signed_by_an_old_key {
-            self.payment_guards.locked.remove(&slot);
-            if self.non_equivocation_locks.get(&slot) == Some(&tx_id) {
-                self.non_equivocation_locks.remove(&slot);
-            }
-        }
-        let ledger = &self.ledger;
-        let slot_spent = |addr: &Address, number: u64, tx_id: &Hash32| {
-            if ledger.finalized_txs.contains(tx_id) {
-                return true;
-            }
-            if let Some(held) = ledger.accounts.get(addr) {
-                return held.state.nonce > number;
-            }
-            number == 0
-                && !ledger.stealth_utxos.contains_key(addr)
-                && ledger.spent_nullifiers.contains(&domain_hash(
-                    "XCR.STEALTH.CLAIM_NULL.V1",
-                    &[addr.as_bytes()],
-                ))
-        };
-        self.payment_guards
-            .locked
-            .retain(|(addr, number), payment| !slot_spent(addr, *number, &payment.tx.id));
-        self.non_equivocation_locks
-            .retain(|(addr, number), tx_id| !slot_spent(addr, *number, tx_id));
-        let locked = &self.payment_guards.locked;
-        self.payment_guards
-            .adopted_at
-            .retain(|slot, _| locked.contains_key(slot));
+        release_applied_payment_votes(
+            &self.chain,
+            &self.ledger,
+            &mut self.payment_guards.locked,
+            &mut self.non_equivocation_locks,
+            &mut self.payment_guards.adopted_at,
+        );
     }
 
     /// Forgets the votes that no longer bind (payments applied or overtaken, and Accounts or
@@ -814,10 +857,8 @@ mod tests {
 
     #[test]
     fn direct_stealth_locks_and_frozen_stealth_reserves_survive_restart_and_release_on_new_epoch() {
-        let dir = std::env::temp_dir().join(format!(
-            "xcr_payment_guards_stealth_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xcr_payment_guards_stealth_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -883,6 +924,165 @@ mod tests {
             next.frozen_stealth_in(EpochId(13)).cloned(),
             Some(BTreeSet::from([out_ot]))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn direct_locked(input: Address, amount: Amount, out_seed: u8) -> LockedPayment {
+        let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
+        let kind = TransactionKind::DirectStealthTransfer {
+            input_one_time_address: input,
+            input_amount: amount,
+            spend_pub: [0x51; 32],
+            stealth_tweak: [0x52; 32],
+            outputs: vec![xcr_primitives::StealthTransferOutput {
+                to_stealth: Address::from_bytes([out_seed; 32]),
+                stealth_view_tag: 1,
+                amount: amount.checked_sub(fee).unwrap(),
+            }],
+            fee,
+            expires_epoch: EpochId(10),
+        };
+        let id = tx_signing_digest(&crate::test_chain(), &kind);
+        LockedPayment {
+            tx: Transaction {
+                id,
+                kind,
+                signature_bytes: vec![out_seed; 64],
+            },
+            value_commitment: xcr_consensus::plain_wire_value_commitment(&id),
+            bulletproof_672: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn apply_finalized_direct_stealth_lock_drops_when_a_credit_changes_the_amount() {
+        let dir =
+            std::env::temp_dir().join(format!("xcr_payment_guards_credit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+
+        let signed = Amount::from_bits(5_000);
+        let extra = Amount::from_bits(250);
+        let credited = Address::from_bytes([0x11; 32]);
+        let exact = Address::from_bytes([0x22; 32]);
+        let pending = Address::from_bytes([0x33; 32]);
+        let spent = Address::from_bytes([0x44; 32]);
+        ledger
+            .append_batch(vec![
+                WalRecord::KeepStealthRemainder {
+                    one_time_address: credited,
+                    amount: signed,
+                },
+                WalRecord::KeepStealthRemainder {
+                    one_time_address: credited,
+                    amount: extra,
+                },
+                WalRecord::KeepStealthRemainder {
+                    one_time_address: exact,
+                    amount: signed,
+                },
+                WalRecord::RecordSpentNullifiers {
+                    nullifiers: vec![domain_hash(
+                        "XCR.STEALTH.CLAIM_NULL.V1",
+                        &[spent.as_bytes()],
+                    )],
+                },
+            ])
+            .unwrap();
+        let live = signed.checked_add(extra).unwrap();
+        assert_eq!(ledger.stealth_utxos.get(&credited).copied(), Some(live));
+        assert_eq!(ledger.stealth_utxos.get(&exact).copied(), Some(signed));
+        assert!(!ledger.stealth_utxos.contains_key(&pending));
+        assert!(!ledger.stealth_utxos.contains_key(&spent));
+
+        let credited_vote = direct_locked(credited, signed, 0x71);
+        let exact_vote = direct_locked(exact, signed, 0x72);
+        let pending_vote = direct_locked(pending, signed, 0x73);
+        let spent_vote = direct_locked(spent, signed, 0x74);
+        let account_vote = payment(1, 5);
+        let mut guards = PaymentGuards::default();
+        let mut equivocation = BTreeMap::new();
+        for vote in [
+            credited_vote.clone(),
+            exact_vote.clone(),
+            pending_vote.clone(),
+            spent_vote.clone(),
+            account_vote.clone(),
+        ] {
+            let slot = vote.slot().unwrap();
+            equivocation.insert(slot, vote.tx.id);
+            guards.adopted_at.insert(slot, Instant::now());
+            guards.lock(vote);
+        }
+
+        let replacement = direct_locked(credited, live, 0x99);
+        let chain = crate::test_chain();
+        let judge = |locks: &mut BTreeMap<(Address, u64), Hash32>| {
+            validate_fast_transfer_state(
+                &chain,
+                &replacement.tx,
+                &replacement.value_commitment,
+                &[],
+                &ledger,
+                locks,
+                false,
+                xcr_primitives::MIN_BASE_FEE_BITS,
+                EpochId(4),
+                100,
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            judge(&mut equivocation),
+            Err(PaymentRejection::EquivocationLock)
+        );
+
+        release_applied_payment_votes(
+            &chain,
+            &ledger,
+            &mut guards.locked,
+            &mut equivocation,
+            &mut guards.adopted_at,
+        );
+
+        assert!(!guards.has_locked_stealth(&credited));
+        assert!(!equivocation.contains_key(&(credited, 0)));
+        assert!(!guards.adopted_at.contains_key(&(credited, 0)));
+        assert_eq!(
+            guards.blocked_stealth_reserve(&xcr_p2p::SealReserves {
+                account_nonce_pins: Vec::new(),
+                stealth: vec![(credited, live)],
+                pool: None,
+            }),
+            None
+        );
+        assert!(
+            !matches!(
+                judge(&mut equivocation),
+                Err(PaymentRejection::EquivocationLock)
+            ),
+            "a replacement spend of the credited output is no longer refused"
+        );
+
+        // The output still holds the signed amount, so that vote stays.
+        assert!(guards.has_locked_stealth(&exact));
+        assert_eq!(equivocation.get(&(exact, 0)), Some(&exact_vote.tx.id));
+        // Not funded yet: the certified spend can still apply once the output arrives.
+        assert!(guards.has_locked_stealth(&pending));
+        assert_eq!(equivocation.get(&(pending, 0)), Some(&pending_vote.tx.id));
+        // Already claimed: the base nullifier is spent and the output is gone.
+        assert!(!guards.has_locked_stealth(&spent));
+        assert!(!equivocation.contains_key(&(spent, 0)));
+        // An unrelated account vote is left in place.
+        let account_slot = account_vote.slot().unwrap();
+        assert!(guards.locked.contains_key(&account_slot));
+        assert_eq!(equivocation.get(&account_slot), Some(&account_vote.tx.id));
+        assert!(guards.adopted_at.contains_key(&account_slot));
+        assert!(guards.adopted_at.contains_key(&(exact, 0)));
+        assert!(!guards.adopted_at.contains_key(&(spent, 0)));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

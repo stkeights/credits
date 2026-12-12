@@ -61,6 +61,7 @@ mod prices;
 mod recurring_mandates;
 mod script_vaults;
 mod seal;
+pub use seal::EpochSettlementRefused;
 mod session_keys;
 mod tokens;
 mod vault;

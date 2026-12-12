@@ -95,8 +95,9 @@ fn check_directory_permissions(layout: &Layout) -> ReadinessCheck {
         return ReadinessCheck {
             label: LABEL,
             ok: false,
-            detail: "Wallet or node data directory does not exist yet (initialized on first start)."
-                .to_owned(),
+            detail:
+                "Wallet or node data directory does not exist yet (initialized on first start)."
+                    .to_owned(),
         };
     }
     if !xcr_secrets::is_owner_only(&layout.root) {
@@ -197,8 +198,9 @@ fn check_reward_routing(layout: &Layout, network: NetworkProfile) -> ReadinessCh
         ReadinessCheck {
             label: LABEL,
             ok: true,
-            detail: "Rewards go to the node's own wallet (set pay_to or pay_to.policy before Mainnet)."
-                .to_owned(),
+            detail:
+                "Rewards go to the node's own wallet (set pay_to or pay_to.policy before Mainnet)."
+                    .to_owned(),
         }
     }
 }
@@ -517,9 +519,7 @@ fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
     ReadinessCheck {
         label: LABEL,
         ok: true,
-        detail: format!(
-            "credit.wal verified ({verified_records} records, {file_len} bytes)."
-        ),
+        detail: format!("credit.wal verified ({verified_records} records, {file_len} bytes)."),
     }
 }
 
@@ -549,8 +549,7 @@ mod tests {
 
         // Create a real verified WAL with 1 record:
         {
-            let mut ledger =
-                PersistentLedger::open(layout.node_dir().join("credit.wal")).unwrap();
+            let mut ledger = PersistentLedger::open(layout.node_dir().join("credit.wal")).unwrap();
             ledger
                 .append(WalRecord::RecordEpochSettlement {
                     epoch: NodeEpochId(0),

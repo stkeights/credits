@@ -86,6 +86,8 @@ const MAX_IN_FLIGHT_SWARM_CHUNKS: usize = 3;
 const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_millis(600);
 /// Boot-health marker written right before swapping `<exe>` and cleared once `READY` is reached.
 const BOOT_GUARD_FILE: &str = "update_boot_guard.txt";
+/// SHA-256 of the bytes moved to `<exe>.prev`, written beside [`BOOT_GUARD_FILE`] at swap time.
+const PREV_IMAGE_HASH_FILE: &str = "update_boot_prev.sha256";
 
 /// Whether a verified release that is already installed over the executable should replace this
 /// process. Mainnet stages that image and keeps running until the operator restarts. Devnet and

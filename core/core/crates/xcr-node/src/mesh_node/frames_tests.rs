@@ -155,11 +155,7 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     // so Node B must recover BOTH the share and the contract op solely via salted sketches!
     assert!(!node_a.share_dag.shares().is_empty());
     let share_id = node_a.share_dag.shares()[0].id;
-    node_b.share_dag = new_share_dag(
-        &node_b.rules,
-        node_b.active_epoch,
-        node_b.active_epoch_seed,
-    );
+    node_b.share_dag = new_share_dag(&node_b.rules, node_b.active_epoch, node_b.active_epoch_seed);
     node_b.share_meta.clear();
     assert!(node_b.share_dag.shares().is_empty());
 
@@ -178,11 +174,7 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
         let _ = node_b.step().unwrap();
     }
     node_b.contract_ops = contract_ops::ContractOps::default();
-    node_b.share_dag = new_share_dag(
-        &node_b.rules,
-        node_b.active_epoch,
-        node_b.active_epoch_seed,
-    );
+    node_b.share_dag = new_share_dag(&node_b.rules, node_b.active_epoch, node_b.active_epoch_seed);
     node_b.share_meta.clear();
 
     let share_sketch = xcr_p2p::build_sketch(
@@ -201,8 +193,20 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
         102,
         &[op_id],
     );
-    send_encrypted(&mut node_a.endpoint, &mut node_a.sessions, bind_b, &share_sketch).unwrap();
-    send_encrypted(&mut node_a.endpoint, &mut node_a.sessions, bind_b, &op_sketch).unwrap();
+    send_encrypted(
+        &mut node_a.endpoint,
+        &mut node_a.sessions,
+        bind_b,
+        &share_sketch,
+    )
+    .unwrap();
+    send_encrypted(
+        &mut node_a.endpoint,
+        &mut node_a.sessions,
+        bind_b,
+        &op_sketch,
+    )
+    .unwrap();
 
     let recon_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < recon_deadline {

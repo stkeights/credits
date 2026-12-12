@@ -48,7 +48,7 @@ use crate::wallet_file::{WalletFile, cli_sidecar_path, load_wallet_seed};
 use xcr_consensus::{plain_wire_value_commitment, tx_signing_digest};
 use xcr_crypto::{
     StealthKeypair, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash,
-    one_time_address_for, os_random_32, seal_stealth_memo, verify_stealth_claim,
+    one_time_address_for, os_random_32, seal_stealth_memo, verify_stealth_claim, zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{
@@ -111,6 +111,26 @@ fn publish_stealth_announcements(
     }
 }
 
+/// Ephemeral seed for one batch output. The domain label stays `XCR.CLI.BATCH_EPH.V1`. Fresh
+/// operating-system entropy is mixed in so two payments at the same account nonce and output
+/// index are not the same ephemeral. The recipient finds the output from the ephemeral public
+/// key on the announcement, not by recomputing this seed.
+fn batch_output_ephemeral_seed(master: &[u8; 32], nonce: u64, output_index: u32) -> [u8; 32] {
+    let mut os_ent = os_random_32();
+    let seed = domain_hash(
+        "XCR.CLI.BATCH_EPH.V1",
+        &[
+            master,
+            &nonce.to_le_bytes(),
+            &output_index.to_le_bytes(),
+            &os_ent,
+        ],
+    )
+    .0;
+    zeroize_bytes(&mut os_ent);
+    seed
+}
+
 /// Builds a signed expiring 1-RTT `BatchFastTransfer` (`1..=8` stealth outputs under one
 /// `(from, nonce)` lock and one account signature, `IFR-12` / `IFR-13`) offline without network I/O.
 ///
@@ -155,15 +175,7 @@ pub fn build_signed_batch_fast_transfer(
     let mut outputs = Vec::with_capacity(resolved_outputs.len());
     let mut announcements = Vec::with_capacity(resolved_outputs.len());
     for (idx, (target_meta, amount, memo)) in resolved_outputs.iter().enumerate() {
-        let eph_seed = domain_hash(
-            "XCR.CLI.BATCH_EPH.V1",
-            &[
-                master_seed,
-                &nonce.to_le_bytes(),
-                &(idx as u32).to_le_bytes(),
-            ],
-        )
-        .0;
+        let eph_seed = batch_output_ephemeral_seed(master_seed, nonce, idx as u32);
         let (stealth_out, _stealth_tweak, memo_key) =
             derive_stealth_output_with_memo_key(target_meta, &eph_seed).ok_or_else(|| {
                 io::Error::new(
@@ -930,6 +942,32 @@ mod tests {
         assert!(tx1.check_expiry_at(EpochId(121)).is_err());
         assert_eq!(vc1, plain_wire_value_commitment(&tx1.id));
         assert_eq!(ann1.len(), 1);
+
+        let (tx1_again, _, ann1_again) = build_signed_batch_fast_transfer(
+            &chain,
+            &sender_seed,
+            3,
+            EpochId(120),
+            &single_out,
+            None,
+        )
+        .expect("rebuilt 1-recipient batch");
+        assert_ne!(tx1.id, tx1_again.id);
+        assert_ne!(ann1[0].1, ann1_again[0].1);
+        assert_ne!(ann1[0].0, ann1_again[0].0);
+        let again = StealthOutput {
+            one_time_address: ann1_again[0].0,
+            ephemeral_pub: ann1_again[0].1,
+            view_tag: ann1_again[0].2,
+            kem_ciphertext: ann1_again[0].4.clone(),
+        };
+        let (_, again_memo_key) = r0_kp
+            .scan_and_open_with_memo_key(&again)
+            .expect("recipient scans the fresh ephemeral");
+        assert_eq!(
+            open_stealth_memo(&again_memo_key, &ann1_again[0].3).as_deref(),
+            Some("invoice #1")
+        );
 
         let sig1 = Signature::from_bytes(&tx1.signature_bytes).expect("valid signature");
         assert!(

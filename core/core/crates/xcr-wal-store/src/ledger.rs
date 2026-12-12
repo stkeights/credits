@@ -214,6 +214,17 @@ impl PersistentLedger {
     /// was written by a newer version of Credits) or its payload does not parse. Such a frame was
     /// written whole, so the file is left exactly as it is rather than truncated.
     pub fn open(wal_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_legacy_supply_floor(wal_path, 0, 0)
+    }
+
+    /// Opens the log the way [`Self::open`] does, and checks each settlement against the supply
+    /// floor `legacy_supply_floor_bps` from `legacy_supply_floor_from_epoch` onward. `0` is the
+    /// networks that have no floor: their settlements replay exactly as before.
+    pub fn open_with_legacy_supply_floor(
+        wal_path: impl AsRef<Path>,
+        legacy_supply_floor_bps: u16,
+        legacy_supply_floor_from_epoch: u64,
+    ) -> io::Result<Self> {
         let wal_path = wal_path.as_ref().to_path_buf();
         if let Some(parent) = wal_path.parent()
             && !parent.as_os_str().is_empty()
@@ -262,7 +273,12 @@ impl PersistentLedger {
             pruned_at_unix: 0,
             staged_op: None,
             spend_guard: None,
-            state: LedgerState::new(),
+            state: {
+                let mut state = LedgerState::new();
+                state.legacy_supply_floor_bps = legacy_supply_floor_bps;
+                state.legacy_supply_floor_from_epoch = legacy_supply_floor_from_epoch;
+                state
+            },
         };
 
         if file_len == 0 {
@@ -297,6 +313,16 @@ impl PersistentLedger {
             // A record that would create money in the shielded pool stops the node: the
             // WAL is damaged or was written by a faulty build (E18).
             ledger.check_pq_pool_record(&record).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "WAL {} record seq {seq} (byte offset {offset}): {e}; the file has been \
+                         left untouched",
+                        wal_path.display()
+                    ),
+                )
+            })?;
+            ledger.refuse_epoch_settlement(&record).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -734,6 +760,7 @@ impl PersistentLedger {
     pub fn append(&mut self, record: WalRecord) -> io::Result<u64> {
         self.refuse_unknown_accounts(&record)?;
         self.check_pq_pool_record(&record).map_err(refused_data)?;
+        self.refuse_epoch_settlement(&record).map_err(refused_data)?;
         self.guard_spending(&record)?;
         self.refuse_over_daily_limit(&record)
             .map_err(refused_input)?;
@@ -770,6 +797,7 @@ impl PersistentLedger {
     pub fn append_nosync(&mut self, record: WalRecord) -> io::Result<u64> {
         self.refuse_unknown_accounts(&record)?;
         self.check_pq_pool_record(&record).map_err(refused_data)?;
+        self.refuse_epoch_settlement(&record).map_err(refused_data)?;
         self.guard_spending(&record)?;
         self.refuse_over_daily_limit(&record)
             .map_err(refused_input)?;
@@ -828,6 +856,7 @@ impl PersistentLedger {
         for rec in &records {
             Self::refuse_unknown_accounts_in(&staged, rec)?;
             staged.check_pq_pool_record(rec).map_err(refused_data)?;
+            staged.refuse_epoch_settlement(rec).map_err(refused_data)?;
             if let Err(e) = Self::guard_spending_with_state(&mut staged_guard, &staged, rec) {
                 self.spend_guard = staged_guard;
                 return Err(e);

@@ -311,8 +311,8 @@ impl NodeState {
     /// Applies a seal and moves this node to the next epoch: runs the contract operations it
     /// lists, in order and at its time, pays out what has fallen due by then, then pays the
     /// epoch's rewards. All of it is written to the WAL together. `link` is the seal with what
-    /// proves it; it is recorded in the chain of applied seals first, so the record is never
-    /// behind the ledger.
+    /// proves it; it is recorded in the chain of applied seals only after that ledger group
+    /// commits, so a later failure does not leave a seal for a group that did not commit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_seal(
         &mut self,
@@ -341,7 +341,6 @@ impl NodeState {
             &self.last_seal_shares,
         );
         let elects = link.header.next_committee_root;
-        self.seal_chain.append(link, &self.validator_bundles)?;
         // The supply the seal's outcome was computed with: before its own operations.
         let supply = supply_before_seal(&self.ledger);
         self.ledger.begin_group();
@@ -391,6 +390,7 @@ impl NodeState {
         self.share_dag.set_min_difficulty_q8(next_bounded_q8);
         self.after_seal_pool_spends(epoch)?;
         self.ledger.commit_group()?;
+        self.seal_chain.append(link, &self.validator_bundles)?;
         tidy_ledger_after_seal(&mut self.ledger, epoch, time_unix);
         self.tidy_pool_spends(epoch);
         self.fee_rooms

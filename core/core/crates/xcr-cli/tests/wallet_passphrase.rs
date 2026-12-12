@@ -249,9 +249,9 @@ fn an_old_keystore_is_rewritten_in_the_current_format_when_opened() {
     let dir = temp_dir("legacy");
     let wallet = dir.join("old.wallet");
     let seed = new_master_seed();
-    fs::write(
+    xcr_sdk::owner_only::write_owner_only_file(
         &wallet,
-        seal_legacy_xcrenc03(&seed, "pw", xcr_crypto::os_random_16(), 1).unwrap(),
+        &seal_legacy_xcrenc03(&seed, "pw", xcr_crypto::os_random_16(), 1).unwrap(),
     )
     .unwrap();
     let w = WalletFile::with_passphrase(&wallet, pass("pw"));
@@ -268,9 +268,9 @@ fn changing_the_password_keeps_the_duress_decoy() {
     let wallet = dir.join("w.wallet");
     let (real, decoy) = (new_master_seed(), new_master_seed());
     let file = xcr_sdk::seal_paired_wallet(&real, "real pass").unwrap();
-    fs::write(
+    xcr_sdk::owner_only::write_owner_only_file(
         &wallet,
-        set_decoy(&file, "real pass", &decoy, "2580").unwrap(),
+        &set_decoy(&file, "real pass", &decoy, "2580").unwrap(),
     )
     .unwrap();
 
