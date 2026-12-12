@@ -86,7 +86,7 @@ PINNED_TAG=""
 # crates/xcr-release/src/release_authority.rs, set by the key ceremony in its
 # docs/KEY_CEREMONY.md). A test keeps these equal to the keys the app is built with.
 RELEASE_CLASSICAL_KEY="595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
-RELEASE_AUTHORITY_KEY="040000000000000000000000000000000000000000000000000000000000000000"
+RELEASE_AUTHORITY_KEY=""
 # xcr-release-verify for Linux x86-64: the xcr-core release it is downloaded from and its SHA-256.
 VERIFIER_TAG=""
 VERIFIER_SHA256=""
