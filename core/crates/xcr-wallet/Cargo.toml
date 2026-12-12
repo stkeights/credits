@@ -8,15 +8,15 @@ repository.workspace = true
 description = "Wallet library for Credits (XCR): holds a wallet file and talks to a node over UDP. Shared by the apps, the gateway and xcr-cli."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-sdk = { path = "../xcr-sdk" }
-xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [lints]

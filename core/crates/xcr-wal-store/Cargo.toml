@@ -8,15 +8,15 @@ repository.workspace = true
 description = "Crash-safe append-only Write-Ahead Log (WAL), torn-write recovery, and state Merkle store."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 
 [dev-dependencies]
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98", features = ["samples"] }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", features = ["samples"] }
 
 [lints]
 workspace = true
