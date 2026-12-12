@@ -531,7 +531,7 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
                     .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
                     .or_else(|| {
                         l.strip_prefix(
-                            "source = \"git+https://github.com/xcr-org/xcr-immutable.git",
+                            "source = \"git+https://github.com/xcr-org/xcr-protocol.git",
                         )
                     })?;
                 let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;

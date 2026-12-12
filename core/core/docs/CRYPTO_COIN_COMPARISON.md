@@ -6,7 +6,7 @@
 
 This document compares Credits (`XCR`) with the 50 largest cryptocurrencies by market capitalisation: what each one does well, where it falls short, and how big it is next to Credits. It is meant for planning and positioning, not for deciding what to buy. Prices move daily, so treat every number as a snapshot.
 
-For protocols (DeFi, bridges, staking) see [CRYPTO_PROTOCOL_COMPARISON.md](CRYPTO_PROTOCOL_COMPARISON.md). For a closer look at Bitcoin, Ethereum and XRP, and how Credits can work with them legally, see [BITCOIN_ETHEREUM_XRP.md](BITCOIN_ETHEREUM_XRP.md).
+For protocols (DeFi, bridges, staking) see [CRYPTO_PROTOCOL_COMPARISON.md](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_PROTOCOL_COMPARISON.md). For a closer look at Bitcoin, Ethereum and XRP, and how Credits can work with them legally, see [BITCOIN_ETHEREUM_XRP.md](BITCOIN_ETHEREUM_XRP.md).
 
 ---
 
@@ -15,7 +15,7 @@ For protocols (DeFi, bridges, staking) see [CRYPTO_PROTOCOL_COMPARISON.md](CRYPT
 - **Sources.** Ranks 1–20 come from CoinMarketCap's historical snapshot for 20 November 2026, which includes circulating supply. Ranks 21–50 come from cv.cm's top-100 ranking for 29 November 2026, which gives price and market cap but no supply. For those rows, supply is **derived as market cap ÷ price** and marked `≈`. The two dates differ by nine days, so some ranks near the boundary may have swapped.
 - **Market share** is each coin's market cap as a share of the whole crypto market, about **$2.06 trillion** on 28 November 2026. Bitcoin's share was about 58.5–58.7%.
 - **"Size vs Credits."** Credits has no market cap: Mainnet has not launched (it launches on 1 January 2027, or earlier if the network is ready), nothing has been issued, and XCR is not traded anywhere. So size is compared on **supply** instead. The table shows each coin's circulating supply as a multiple of Credits' **first-year issuance, 52.56 million XCR**. A figure below 1× means fewer coins than Credits will have after its first year.
-- **Quantum status** refers to the signatures that protect ordinary accounts. See [QUANTUM_READINESS.md](QUANTUM_READINESS.md) for why that matters.
+- **Quantum status** refers to the signatures that protect ordinary accounts. See [QUANTUM_READINESS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/QUANTUM_READINESS.md) for why that matters.
 
 ---
 
@@ -367,7 +367,7 @@ Each entry gives the main advantages, the main disadvantages, and how Credits co
 
 1. **Post-quantum accounts from day one.** None of the top 50 has this for ordinary accounts by default. Bitcoin and Ethereum need multi-year migrations, and coins with exposed public keys may never fully migrate.
 2. **Speed with participation open to laptops.** Solana, Sui, Avalanche and Hedera are as fast but need servers or permissioned nodes. Credits aims for sub-second finality with ordinary computers taking part.
-3. **Privacy that stays listable.** Monero and Zcash show the demand for privacy, and their delistings show the cost. Credits' private stealth addresses and shielded pool, plus transparent public Accounts for exchanges, are its answer. A lawyer has to confirm it works under AMLR (see [FINANCIAL_REGULATION.md](FINANCIAL_REGULATION.md)).
+3. **Privacy that stays listable.** Monero and Zcash show the demand for privacy, and their delistings show the cost. Credits' private stealth addresses and shielded pool, plus transparent public Accounts for exchanges, are its answer. A lawyer has to confirm it works under AMLR (see [FINANCIAL_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md)).
 4. **A fair launch and no issuer.** Most of the top 50 have a company, foundation or insiders holding large supply.
 
 **Where Credits is behind, honestly:**

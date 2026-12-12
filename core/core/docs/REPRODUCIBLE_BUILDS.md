@@ -167,7 +167,7 @@ in `SHA256SUMS`. Best of all, build it yourself (§3).
    runs `check-builds.sh` on the release's files and stops unless at least three listed builders
    agree and every file matches. A Mainnet release can't ask for fewer than three; a testnet
    release may (`--min-builders`). Each keyholder co-signs only after that check passed
-   ([KEY_CEREMONY.md](KEY_CEREMONY.md) §7). The k-of-n signature on the archive manifest
+   ([KEY_CEREMONY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/KEY_CEREMONY.md) §7). The k-of-n signature on the archive manifest
    therefore lands only on reproduced bytes.
 
 Credits Desktop uses the same reproducible setup in `xcr-desktop` (prepared for when windowed desktop releases begin after the text-app launch): its own `contrib/repro/` builds the app for

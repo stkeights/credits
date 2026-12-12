@@ -18,7 +18,7 @@ default-members = [
 ]
 
 [workspace.package]
-# Keep this aligned with core/ and immutable/. Cargo applies this table to path
+# Keep this aligned with core/. Cargo applies this table to path
 # dependencies when the build is started from this directory.
 version = "0.5.7"
 edition = "2024"
@@ -36,11 +36,11 @@ xcr-console-node = { path = "crates/xcr-console-node" }
 xcr-console-wallet = { path = "crates/xcr-console-wallet" }
 xcr-console-ui = { path = "crates/xcr-console-ui" }
 
-# Protocol and node crates live in this repository. core/ and immutable/ keep
-# their own Cargo workspaces; these paths are how the console links them.
-xcr-types = { package = "xcr-primitives", path = "immutable/crates/primitives/xcr-primitives" }
-xcr-crypto = { path = "immutable/crates/crypto/xcr-crypto" }
-xcr-consensus = { path = "immutable/crates/consensus/xcr-consensus" }
+# Protocol crates are pinned from xcr-protocol. core/ keeps its own Cargo workspace.
+# These declarations are how the console links them.
+xcr-types = { package = "xcr-primitives", git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
 xcr-p2p = { path = "core/crates/xcr-p2p" }
 xcr-secrets = { path = "core/crates/xcr-secrets" }
 xcr-sdk = { path = "core/crates/xcr-sdk" }

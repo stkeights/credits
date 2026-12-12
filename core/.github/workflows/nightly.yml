@@ -1,7 +1,7 @@
 name: Nightly
 
 # GitHub only runs workflows from the repository root. core/.github and immutable/.github
-# do not run. Layers 3–5 in core/docs/TESTING.md run from this file. Layers 1–2 stay on
+# do not run. Layers 3–5 in docs/testing.md run from this file. Layers 1–2 stay on
 # protocol.yml. 16:00 UTC daily is 02:00 Australia/Sydney (UTC+10) on the following
 # calendar day.
 #
@@ -36,6 +36,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch the private protocol repository
+        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/xcr-org/xcr-protocol".insteadOf "https://github.com/xcr-org/xcr-protocol"
+
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -61,6 +64,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch the private protocol repository
+        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/xcr-org/xcr-protocol".insteadOf "https://github.com/xcr-org/xcr-protocol"
+
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -85,6 +91,9 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+
+      - name: Fetch the private protocol repository
+        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/xcr-org/xcr-protocol".insteadOf "https://github.com/xcr-org/xcr-protocol"
 
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca

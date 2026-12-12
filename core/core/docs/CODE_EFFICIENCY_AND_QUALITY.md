@@ -6,7 +6,7 @@
 
 This review covers how fast the code runs, where it slows down as the network grows, and how easy it is to change safely. All measurements come from release builds on one 16-core Windows machine, including a three-node mesh on that machine. A real network over the internet will see longer round trips, so the network figures here are a best case.
 
-Each finding is listed with its status. The measured figures are those recorded at the time of each review or fix; they have not been re-measured since. This document is updated as items are fixed, in the same way as [QUANTUM_READINESS.md](QUANTUM_READINESS.md).
+Each finding is listed with its status. The measured figures are those recorded at the time of each review or fix; they have not been re-measured since. This document is updated as items are fixed, in the same way as [QUANTUM_READINESS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/QUANTUM_READINESS.md).
 
 ---
 

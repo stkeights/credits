@@ -37,7 +37,7 @@ Data lives under `CREDITS_HOME` when set (with optional `CREDITS_NODE_DIR` overr
 
 ## Workspace layout
 
-This repository is the console and everything it links. `core/` is the node, wallet, and network crates (formerly `xcr-core`). `immutable/` is the protocol crates (formerly `xcr-immutable`). Both keep their own Cargo workspaces and are wired in with path dependencies, so a clone of this repo builds without fetching those git pins.
+This repository is the console and the node it links. `core/` is the node, wallet, and network crates. The protocol crates live in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and are pinned by commit, so a change to the console does not change a rule.
 
 Every console crate lives under `crates/` and is named `xcr-console-*`, layered bottom-up (each crate only depends on the ones above it):
 
@@ -49,6 +49,8 @@ Every console crate lives under `crates/` and is named `xcr-console-*`, layered 
 | `xcr-console-wallet` | Sealed `wallet.xcr`, recovery words, addresses, balance, payments, reward binding | forbidden |
 | `xcr-console-ui` | Pure zero-I/O `Wallet` and `Miner & Node` tab views plus modal overlay | forbidden |
 | `xcr-console` | The binary: CLI routing, app state, action dispatch, modal state machine, event loop | forbidden |
+
+How those workspaces depend on each other is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Which GitHub workflow runs which test layer is [docs/testing.md](docs/testing.md). Protocol, economics, and cryptography notes live in [`xcr-core`](https://github.com/xcr-org/xcr-core/tree/main/docs) and [`xcr-immutable`](https://github.com/xcr-org/xcr-immutable).
 
 ## Build and install from source
 

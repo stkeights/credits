@@ -156,7 +156,7 @@ foreach ($entry in $RepoKinds.GetEnumerator()) {
     foreach ($kind in $entry.Value) {
         switch ($kind) {
             "proto" {
-                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-immutable.git")) {
+                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-protocol.git")) {
                     if ($combinedText.Contains($url)) {
                         $sections += (Build-PatchSection $url $ProtoEntries)
                     }

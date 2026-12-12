@@ -8,7 +8,7 @@ This document looks at the financial rules a payment network like Credits is lik
 
 It is a map for planning and for conversations with lawyers, not a legal opinion. It reflects the rules as they stood in late November 2026. Several are still changing, so please check the current position before relying on any of it, and take advice from a lawyer who works on crypto-assets before mainnet.
 
-For the hacks, frauds and collapses that produced most of these rules, see [HARD_LESSONS.md](HARD_LESSONS.md).
+For the hacks, frauds and collapses that produced most of these rules, see [HARD_LESSONS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/HARD_LESSONS.md).
 
 ---
 
@@ -105,7 +105,7 @@ Each item lists the rule, why it matters to Credits, and the response. Status is
 - **Why it matters.** If one key signs desktop and mobile releases, that key is the obvious place to apply pressure for a backdoor.
 - **Response.**
   - Sign releases with a k-of-n hybrid multisig. Every desktop and node updater already refuses a release without a signature under one pinned quantum-safe key, and that key may be a `k`-of-`n` policy requiring up to six signatures (`xcr-release/src/release_authority.rs`, `xcr-cli release-policy`). The key is not yet pinned, and whether it will be a single signer or a policy is still to be decided. *(Built in code; pinning is an operator step, see [RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md))*
-  - Make builds reproducible, so anyone can check that a binary matches the source: done in December 2026 ([REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)); independent builders' signed hashes are kept on the `build-attestations` branch, and keyholders sign only reproduced releases. Publishing release hashes in a public, append-only transparency log. *(Planned)*
+  - Make builds reproducible, so anyone can check that a binary matches the source: done in December 2026 ([REPRODUCIBLE_BUILDS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/REPRODUCIBLE_BUILDS.md)); independent builders' signed hashes are kept on the `build-attestations` branch, and keyholders sign only reproduced releases. Publishing release hashes in a public, append-only transparency log. *(Planned)*
 
   Together these turn "trust the developer" into "check it yourself", which protects both users and developers.
 

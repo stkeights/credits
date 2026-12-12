@@ -4,7 +4,7 @@
 
 **Snapshot:** 30 November 2026 (DefiLlama live data); Credits column checked against the code on 4 December 2026 · **Status:** research notes, not investment advice
 
-This document compares Credits (`XCR`) with the 50 largest DeFi and infrastructure protocols by **total value locked (TVL)**: lending markets, liquid staking, bridges, exchanges and the rest. For each one it covers what it does, its advantages and disadvantages, how big it is, and whether Credits has an equivalent. The companion documents are [CRYPTO_COIN_COMPARISON.md](CRYPTO_COIN_COMPARISON.md) (the coins themselves) and [BITCOIN_ETHEREUM_XRP.md](BITCOIN_ETHEREUM_XRP.md).
+This document compares Credits (`XCR`) with the 50 largest DeFi and infrastructure protocols by **total value locked (TVL)**: lending markets, liquid staking, bridges, exchanges and the rest. For each one it covers what it does, its advantages and disadvantages, how big it is, and whether Credits has an equivalent. The companion documents are [CRYPTO_COIN_COMPARISON.md](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_COIN_COMPARISON.md) (the coins themselves) and [BITCOIN_ETHEREUM_XRP.md](BITCOIN_ETHEREUM_XRP.md).
 
 ---
 
@@ -127,7 +127,7 @@ This document compares Credits (`XCR`) with the 50 largest DeFi and infrastructu
 - **What it is.** Dollar-like tokens created against collateral (Sky, USDD), or against crypto hedged with short futures positions (Ethena, Falcon, known as "basis trading").
 - **Advantages:** Dollar exposure without a bank-backed issuer (in Sky's original design). Ethena pays holders the futures funding rate.
 - **Disadvantages:** Sky came to rely heavily on USDC and real-world assets, reintroducing central dependencies. USDD has lost its peg before. Basis-trading designs depend on positive funding rates and on centralised exchanges holding the hedges. All risk being treated as regulated stablecoins.
-- **Credits.** **None.** The over-collateralised vault and the price basket are withdrawn. Credits publishes verified work per credit and does not mint a second coin (see [FINANCIAL_REGULATION.md](FINANCIAL_REGULATION.md), 2.6).
+- **Credits.** **None.** The over-collateralised vault and the price basket are withdrawn. Credits publishes verified work per credit and does not mint a second coin (see [FINANCIAL_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md), 2.6).
 
 ### 3.6 Decentralised exchanges
 **Uniswap V3 and V4, PancakeSwap, Curve**

@@ -24,7 +24,7 @@ This policy governs the word marks, currency identifiers, and visual symbols ass
 
 You may use the Credits Marks without prior written approval in any of the following scenarios:
 
-1. **Unmodified Canonical Software:** Compiling unmodified official source releases from [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), or [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console), or redistributing verbatim, cryptographically verified official binaries that connect exclusively to the canonical Credits Mainnet (`xcr-mainnet-2027`, genesis `2027-01-01T00:00:00Z`, zero premine) or official Practice Testnet (`xcr-testnet-beta-2027`).
+1. **Unmodified Canonical Software:** Compiling unmodified official source releases from [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), or [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console), or redistributing verbatim, cryptographically verified official binaries that connect exclusively to the canonical Credits Mainnet (`xcr-mainnet-2027`, genesis `2027-01-01T00:00:00Z`, zero premine) or official Practice Testnet (`xcr-testnet-beta-2027`).
 2. **Ecosystem Integrations (Nominative Fair Use):** Truthfully stating that your wallet, merchant POS, payment gateway, hardware signer, exchange, or analytics service supports or integrates with **Credits (`XCR`)**, provided your product uses its own distinct brand identity and does not imply official endorsement or authorship.
 3. **Research, Audits & Commentary:** Referencing the Credits Marks in security audits, benchmarks, documentation, academic papers, news coverage, or community education.
 

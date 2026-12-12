@@ -441,7 +441,7 @@ advance, and still favours those doing more work. Rewards stay with every miner.
   `xcr-crypto/src/chacha20poly1305.rs`), written in safe Rust and checked against the RFC test
   vectors and a big-integer model of Poly1305. It runs about four times faster. With 256-bit
   keys it keeps 128-bit security against Grover's algorithm, so the transport stays
-  quantum-safe. Old and new nodes can't talk to each other ([CODE_EFFICIENCY_AND_QUALITY.md](CODE_EFFICIENCY_AND_QUALITY.md)
+  quantum-safe. Old and new nodes can't talk to each other ([CODE_EFFICIENCY_AND_QUALITY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/CODE_EFFICIENCY_AND_QUALITY.md)
   §4.1).
 - **State gossip is acknowledged (2026-11-30).** Account registrations, contract operations,
   private-pool transactions and stealth announcements were sent once. Hybrid-sized messages
@@ -549,7 +549,7 @@ advance, and still favours those doing more work. Rewards stay with every miner.
 | k-of-n multisig spend | 65 B (FROST) | policy (2 + 33n B) + k × about 5.4 KB; 2-of-3 is about 10.8 KB, 8-of-8 at most 43,164 B |
 | Shielded pool spend (2 in, 2 out) | about 1.1 KB (the removed RingCT pool) | about **53 KB** STARK proof; about 55 KB for the whole transaction |
 | Cold-signing reply (`xcrsigned2_`, item 16) | 97 B, one QR code (Schnorr-only) | **5,391 B** with the key bundle: 7,199 characters, shown as 9 QR codes in turn. A 2-of-3 multisig reply is 19 QR codes, an 8-of-8 one at most 73 |
-| Offline payment, or relayed payment ([OFFLINE.md](OFFLINE.md)) | — | about **5.5 KB** with the key bundle, so it checks with no network: about 7,400 characters, shown as about 10 QR codes in turn or sent as about 57 text messages |
+| Offline payment, or relayed payment ([OFFLINE.md](https://github.com/xcr-org/xcr-core/blob/main/docs/OFFLINE.md)) | — | about **5.5 KB** with the key bundle, so it checks with no network: about 7,400 characters, shown as about 10 QR codes in turn or sent as about 57 text messages |
 
 ---
 
@@ -763,7 +763,7 @@ with no dependencies, for all three parameter sets (Credits uses ML-KEM-768).
   wiped on drop. The subtraction's mask goes through `black_box`: without it LLVM's x86 cmov
   converter compiled it into data-dependent branches in the NTT, and decapsulation time
   depended on the decrypted message (found December 2026 by the `ct_timing` statistical test,
-  which CI now runs; [TESTING.md](TESTING.md)).
+  which CI now runs; [TESTING.md](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md)).
 - **Hybrid handshake:** the initiator sends a fresh ML-KEM-768 encapsulation key in `Init`;
   the responder answers with a ciphertext in `Resp`. (With the validator signatures added
   later, the flights were 6,674 and 6,578 bytes; they were 129 bytes each before item 8.
@@ -828,7 +828,7 @@ with no dependencies, for all three parameter sets (Credits uses ML-KEM-768).
   - **Listings are paged (fixed 2026-11-30):** nodes used to list only the first 32 unspent
     outputs, so wallets could miss any beyond them. Listings now come 64 at a time
     (`GetStealthOutputsAfter`), about 80 KB a page, and wallets fetch every page
-    ([CODE_EFFICIENCY_AND_QUALITY.md](CODE_EFFICIENCY_AND_QUALITY.md) §4.4).
+    ([CODE_EFFICIENCY_AND_QUALITY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/CODE_EFFICIENCY_AND_QUALITY.md) §4.4).
   - **Wire change:** old wallets and nodes can't exchange stealth payments with new ones.
 
 **Item 10 (done 2026-11-30):** FROST is replaced by k-of-n multisig of separate hybrid signatures.
@@ -1167,7 +1167,7 @@ verifier, the base of the quantum-safe shielded pool (§6.7).
       Mainnet accepts no deposits into the pool; a signalled rule entry opens them afterwards
       ([ZK_COMPLIANCE.md](ZK_COMPLIANCE.md) §3).
     - Mobile, desktop and gateway screens (CLI only so far).
-    - Light-wallet scanning: a wallet's first scan downloads every note; later scans download only new ones, from an encrypted scan cache ([CODE_EFFICIENCY_AND_QUALITY.md](CODE_EFFICIENCY_AND_QUALITY.md) §4.3).
+    - Light-wallet scanning: a wallet's first scan downloads every note; later scans download only new ones, from an encrypted scan cache ([CODE_EFFICIENCY_AND_QUALITY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/CODE_EFFICIENCY_AND_QUALITY.md) §4.3).
 
 **Item 15 (required in code since 2026-12-03; the release key must be pinned before the next release):** quantum-safe release signing for desktop and node updates.
 - **What was classical:** Credits Desktop originally verified updates solely against the Curve25519

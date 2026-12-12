@@ -4,13 +4,13 @@
 
 **Applies to:** `core-0.5.8` / `immutable-0.5.8` · **Last updated:** 8 December 2026 · **Living specification:** update §5 as each `IFR-*` item lands across `xcr-immutable`, `xcr-core`, `xcr-console` and `xcr-gateway`
 
-Credits (`XCR`) already enforces self-regulating difficulty, sliding-window committee continuity, resilient checkpoint handovers, priority safety lanes, ledger conservation checks and binary canary rollbacks ([SELF_REGULATION.md](SELF_REGULATION.md) `SR-01`..`SR-21`). Before Epoch `0` seals on Mainnet, two classes of work carry the highest leverage in the life of the protocol:
+Credits (`XCR`) already enforces self-regulating difficulty, sliding-window committee continuity, resilient checkpoint handovers, priority safety lanes, ledger conservation checks and binary canary rollbacks ([SELF_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/SELF_REGULATION.md) `SR-01`..`SR-21`). Before Epoch `0` seals on Mainnet, two classes of work carry the highest leverage in the life of the protocol:
 
 1. **Same-day launch polish (`IFR-01`..`IFR-08`, `IFR-21` — now Active):** surgical improvements in `xcr-console`, `xcr-wallet`, `xcr-sdk`, `xcr-node` and `xcr-gateway` that close real Day-1 operator traps, multi-user shared-node login dilemmas, remote-RPC trust gaps and user-onboarding friction without destabilising consensus.
 2. **Pre-Genesis wire and Epoch-0 hardening (`IFR-09`..`IFR-14` — now Active):** compact wire-format refinements and launch-hour Sybil defences frozen before Genesis across `xcr-immutable`, `xcr-core` and `xcr-console`.
 3. **Launch-week liquidity, utility and scale multipliers (`IFR-15`..`IFR-20` — now Active):** turnkey tools that give Credits immediate two-way liquidity, machine-to-machine HTTP payments, recurring commerce and low-bandwidth gossip from Week 1.
 
-All terminology in this document follows Credits-native naming ([NAMING_MIGRATION.md](NAMING_MIGRATION.md)): plain, general engineering terms with no borrowed slang from other chains.
+All terminology in this document follows Credits-native naming ([NAMING_MIGRATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/NAMING_MIGRATION.md)): plain, general engineering terms with no borrowed slang from other chains.
 
 ---
 

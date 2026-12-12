@@ -4,7 +4,7 @@
 
 **Applies to:** the `xcr-console` repository (December 2026) · **Status:** active · **Mainnet genesis:** 9 December 2026, 20:51:22 UTC (`MAINNET_GENESIS_UNIX` in `genesis_beacon.rs`)
 
-This standard sets out how the repository is divided, which way a crate may depend, and where a new change is added. How a change is proved is [TESTING.md](TESTING.md). The layers here are dependency layers. The five layers in that document are the proofs.
+This standard sets out how the repository is divided, which way a crate may depend, and where a new change is added. How a change is proved is the [testing standard](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md). Which workflow runs each layer in this repository is [testing.md](testing.md). The layers here are dependency layers. The five layers in that document are the proofs.
 
 The protocol, the node, and the console are one git repository. They stay three Cargo workspaces through launch, so a protocol crate cannot open a socket or take a third-party crate, and so the differential tests cannot put a crates.io dependency into the other builds.
 

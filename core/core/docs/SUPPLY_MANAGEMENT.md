@@ -17,7 +17,7 @@ The guard that came before was a fixed floor: no burning while supply was below 
 ## 2. The rule
 
 A seal settles the fees `U` of its epoch. Every node that applies it agrees on three values:
-- `S`, the live supply the seal finds before its own operations run: circulating supply (everything issued less everything burned, with the pool and the unsettled fees included) minus unreplenished archived dormant balances (`SupplyBeforeSeal` in `xcr-epoch-kernel` and `unreplenished_archived_bits`, [SELF_REGULATION.md](SELF_REGULATION.md) §3.1 `SR-07`);
+- `S`, the live supply the seal finds before its own operations run: circulating supply (everything issued less everything burned, with the pool and the unsettled fees included) minus unreplenished archived dormant balances (`SupplyBeforeSeal` in `xcr-epoch-kernel` and `unreplenished_archived_bits`, [SELF_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/SELF_REGULATION.md) §3.1 `SR-07`);
 - `M`, the seal's own issuance;
 - `A`, the fee year, which the ledger keeps.
 
@@ -30,7 +30,7 @@ The rule uses only these values.
    Under steady fees `f` an epoch, `A` settles at `f · Y`, the fees the network pays in a year. The line is `L = A` as the seal finds it, before its own update. A new network starts with `A = 0`.
 
 2. **The burn tapers as supply nears the line** (`FeeSplit::compute_with_supply_line`, `crates/primitives/xcr-primitives/src/fees.rs` in `xcr-protocol`). The seal splits `U` by `FeeSplit::compute`: workers `U_w`, the pool `U_p`, and the burn share `B = U − U_w − U_p`. Workers always keep `U_w` (70%) and the pool always keeps `U_p` (15%). Of the burn share `B`:
-   - the part that offsets this epoch's issuance, `O = min(B, M)`, **always burns** when `unreplenished_archived_bits == 0` (including every spam scenario), and is relieved up to `min(O, unreplenished_archived_bits, floor(O · (L − S) / L))` into the Security Endurance Pool when `S < L` and archived dormant coins await replenishment ([SELF_REGULATION.md](SELF_REGULATION.md) §3.1);
+   - the part that offsets this epoch's issuance, `O = min(B, M)`, **always burns** when `unreplenished_archived_bits == 0` (including every spam scenario), and is relieved up to `min(O, unreplenished_archived_bits, floor(O · (L − S) / L))` into the Security Endurance Pool when `S < L` and archived dormant coins await replenishment ([SELF_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/SELF_REGULATION.md) §3.1);
    - above the line (`S > L`), the part beyond `O` burns in proportion to how far live supply stands above the line:
 
      $$\text{burned} = O + \left\lfloor \frac{(B - O)\cdot \max(0,\ S - L)}{S} \right\rfloor \quad (\text{and } O \text{ when } S = 0);$$
@@ -189,6 +189,6 @@ Manipulation, measured against the steady run:
 
 ## 8. What the line does not cover
 
-- **Coins lost before dormant archival.** Once an account sits inactive for 25 years on Mainnet, periodic checkpoint archival moves it out of live supply and bounded archival replenishment (`SR-07` in [SELF_REGULATION.md](SELF_REGULATION.md) §3.1) lets tail issuance replace it; before that 25-year window, the ledger cannot distinguish a lost key from cold savings, so those coins still count inside `S`.
+- **Coins lost before dormant archival.** Once an account sits inactive for 25 years on Mainnet, periodic checkpoint archival moves it out of live supply and bounded archival replenishment (`SR-07` in [SELF_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/SELF_REGULATION.md) §3.1) lets tail issuance replace it; before that 25-year window, the ledger cannot distinguish a lost key from cold savings, so those coins still count inside `S`.
 - **Demand that responds to price or to the fee level.** The simulations take demand from outside the model.
 - **The five-way comparison** uses a model that steps an hour at a time in floating point. The bit-exact, per-epoch evidence for the chosen rule is §5, from `crates/xcr-sim`.

@@ -27,7 +27,7 @@ The framework has five layers. Each change to the code or the documents must kee
 2. Each wiring test checks both sides: the case the rule must allow, and the case it must refuse. Examples:
    - a guardian action the rule must refuse is refused by the node;
    - a handle on an empty wallet dormant for five years is freed, and a handle on a funded wallet is kept;
-   - once supply nears the supply line (a year of fees), the burn beyond issuance goes to the Security Endurance Pool instead ([SUPPLY_MANAGEMENT.md](SUPPLY_MANAGEMENT.md)).
+   - once supply nears the supply line (a year of fees), the burn beyond issuance goes to the Security Endurance Pool instead ([SUPPLY_MANAGEMENT.md](https://github.com/xcr-org/xcr-core/blob/main/docs/SUPPLY_MANAGEMENT.md)).
 3. A safeguard is listed as active in [LONG_TERM_SUSTAINABILITY.md](LONG_TERM_SUSTAINABILITY.md) only when its wiring test passes.
 
 ## 3. Network tests: real nodes, end to end

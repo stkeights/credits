@@ -20,7 +20,7 @@ jobs:
       - name: Clone canonical tips
         run: |
           set -euo pipefail
-          git clone https://github.com/xcr-org/xcr-immutable.git _canonical/immutable
+          git clone https://github.com/xcr-org/xcr-protocol.git _canonical/immutable
           git -C _canonical/immutable checkout "$IMM"
           git clone https://github.com/xcr-org/xcr-core.git _canonical/core
           if [ -n "$CORE" ]; then git -C _canonical/core checkout "$CORE"; fi
