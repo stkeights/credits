@@ -140,7 +140,7 @@ cargo deny check advisories bans sources
 
 `.github/workflows/ci.yml` runs these checks on Linux, Windows and macOS.
 
-- **Dependency pins:** `crates/xcr-desktop/Cargo.toml` pins [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) and [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) by commit `rev`. After you change a pin, run `cargo fetch` so that `Cargo.lock` follows.
+- **Dependency pins:** `crates/xcr-desktop/Cargo.toml` pins [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) and [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) by commit `rev`. After you change a pin, run `cargo fetch` so that `Cargo.lock` follows.
 - **Build number:** `BUILD_NUMBER` is the sequential desktop build. It is compiled into the version that the app shows, and the updater compares it with the build number of a release.
 
 ## Updates and security
@@ -182,7 +182,7 @@ xcr-cli release-verify desktop-update.manifest <file>
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
+| [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
 | [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node library (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
 | [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, explorer snapshotter and the EVM atomic-swap contract |
 | [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) | Unified zero-third-party-dependency 60-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |

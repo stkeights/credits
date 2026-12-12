@@ -23,7 +23,7 @@ Everything in this repository is free and open-source software, licensed under t
 Unlike the zero-dependency rules and node repositories (`xcr-immutable` and `xcr-core`), Credits
 Desktop links permissively licensed Rust UI, windowing, GPU, and TLS crates (including
 `eframe`/`egui`, `wgpu`, `winit`, `rustls`, `arboard`, and `uds_windows`) alongside
-[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable),
+[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol),
 [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), and
 [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui). Exact crate versions and hashes are pinned
 in `Cargo.lock` and checked by `cargo deny` (`deny.toml`), which bans OpenSSL and non-permissive
