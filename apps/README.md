@@ -50,7 +50,7 @@ cargo run -p xcr-ui --example gallery
 
 ## Maintain
 
-- **Protocol pins:** each crate's `Cargo.toml` pins [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) by commit `rev`. Change the `rev` across crates together.
+- **Protocol pins:** each crate's `Cargo.toml` pins [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) by commit `rev`. Change the `rev` across crates together.
 - **Releases:** after a change is on `main`, downstream repositories (including `xcr-mobile`) update their `xcr-ui` commit `rev` (or `ui-X.Y.Z` tag).
 - **Live servers:** to verify every default Bitcoin and Litecoin server and price source of `xcr-multichain` against live endpoints, run `cargo test -p xcr-multichain --test live -- --ignored --nocapture`.
 - **Independent updates:** a release of these crates never affects validator consensus and never requires a node upgrade.
@@ -65,7 +65,7 @@ cargo run -p xcr-ui --example gallery
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
+| [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
 | [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node library (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
 | [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, explorer snapshotter and the EVM atomic-swap contract |
 | [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) | Unified zero-third-party-dependency 60-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |

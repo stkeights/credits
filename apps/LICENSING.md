@@ -23,7 +23,7 @@ Everything in this repository is free and open-source software, licensed under t
 Unlike the zero-dependency rules and node repositories (`xcr-immutable` and `xcr-core`), this
 workspace links permissively licensed Rust UI, GPU, windowing, QR, and TLS crates (including
 `egui`, `egui-phosphor`, `wgpu`, `winit`, `rustls`, `rqrr`, and `arboard`) alongside
-[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and
+[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and
 [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core). Complete third-party notices and
 licence texts for the phone apps are bundled in
 [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) (shown in the apps under
