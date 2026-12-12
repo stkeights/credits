@@ -61,8 +61,8 @@ pub const PIN_NEXT_EPOCH: EpochId = EpochId(2);
 
 /// Golden pre-delay seed for the pin inputs.
 pub const PIN_PRE_DELAY: [u8; 32] = [
-    58, 246, 2, 215, 250, 34, 37, 218, 192, 204, 47, 44, 56, 19, 126, 0, 249, 93, 158, 24, 232, 143,
-    200, 75, 6, 157, 192, 77, 140, 235, 182, 200,
+    58, 246, 2, 215, 250, 34, 37, 218, 192, 204, 47, 44, 56, 19, 126, 0, 249, 93, 158, 24, 232,
+    143, 200, 75, 6, 157, 192, 77, 140, 235, 182, 200,
 ];
 
 /// Golden delayed output after [`DEFAULT_SEED_VDF_ITERATIONS`].

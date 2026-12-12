@@ -76,6 +76,10 @@ pub mod rpo;
 pub mod rpo_air;
 pub mod soundness;
 pub mod transcript;
+
+#[cfg(test)]
+mod transcript_binding_tests;
+
 pub mod verifier;
 
 mod release_probe;

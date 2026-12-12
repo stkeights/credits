@@ -342,6 +342,8 @@ fn archive_root_leaf_hash(root: &Hash32, outstanding: u32) -> Hash32 {
 pub struct ArchivedBatch {
     pub tree: DormantArchiveTree,
     pub evicted_key_bundles: BTreeMap<Address, HybridKeyBundle>,
+    /// Commitment of each key bundle listed for eviction. Empty when bundles stay in hot state.
+    pub evicted_key_commitments: BTreeMap<Address, Hash32>,
 }
 
 impl LedgerState {
@@ -391,6 +393,7 @@ impl LedgerState {
         let distinct: BTreeSet<Address> = addresses.iter().copied().collect();
         let mut leaves = Vec::with_capacity(distinct.len());
         let mut evicted_key_bundles = BTreeMap::new();
+        let mut evicted_key_commitments = BTreeMap::new();
         for addr in &distinct {
             let Some(StoredAccount { public_key, state }) = self.accounts.get(addr) else {
                 continue;
@@ -405,6 +408,7 @@ impl LedgerState {
                 aux_commitment: state.aux_commitment,
             });
             if evict_key_bundles && let Some(bundle) = self.key_bundles.get(addr) {
+                evicted_key_commitments.insert(*addr, bundle.commitment());
                 evicted_key_bundles.insert(*addr, bundle.clone());
             }
         }
@@ -426,8 +430,30 @@ impl LedgerState {
             ArchivedBatch {
                 tree,
                 evicted_key_bundles,
+                evicted_key_commitments,
             },
         )))
+    }
+
+    /// Puts an evicted key bundle back onto a revived account.
+    ///
+    /// The account must already be hot, and `bundle` must commit to that account's key.
+    /// Planning and this restore do not run on the live genesis path.
+    pub fn restore_evicted_key_bundle(
+        &mut self,
+        address: Address,
+        bundle: HybridKeyBundle,
+    ) -> Result<(), RevivalError> {
+        let Some(hot) = self.accounts.get(&address) else {
+            return Err(RevivalError::NotArchived(address));
+        };
+        if hot.public_key.scheme != SignatureScheme::HybridSchnorr25519MlDsa65
+            || bundle.commitment() != hot.public_key.merkle_root
+        {
+            return Err(RevivalError::InvalidKeyBundleCommitment);
+        }
+        self.key_bundles.insert(address, bundle);
+        Ok(())
     }
 
     /// The record that wakes an archived account, after checking its `<1 KB` inclusion proof and
@@ -1118,5 +1144,95 @@ mod tests {
         assert_eq!(remaining_fast, 4);
         assert_eq!(state.state_merkle_root(), root_before);
         assert_eq!(state.prune_superseded_fast_tx_ids(4), 0);
+    }
+
+    #[test]
+    fn a_dormant_account_is_planned_a_recent_payment_is_not_and_balances_stay() {
+        use xcr_crypto::Keypair;
+
+        let mut state = LedgerState::new();
+        let limit = Amount::from_bits(1_000_000);
+        let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x5a; 32]);
+        let dormant_pk = kp.public_key();
+        let dormant = dormant_pk.to_address();
+        let bundle = kp.hybrid_key_bundle().expect("hybrid bundle").clone();
+        let dormant_balance = Amount::from_bits(42_000);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: dormant,
+                public_key: dormant_pk,
+                state: AccountState::new(dormant_balance, limit),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::PublishKeyBundle {
+                address: dormant,
+                bundle: bundle.clone(),
+            },
+            true,
+        );
+
+        let (recent, recent_pk) = test_pubkey(2);
+        let mut recent_state = AccountState::new(Amount::from_bits(7_000), limit);
+        recent_state.current_day = 1;
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: recent,
+                public_key: recent_pk,
+                state: recent_state,
+            },
+            true,
+        );
+
+        let dormancy = 1_000u64;
+        let excluded = BTreeSet::new();
+        let planned = state.dormant_archivable_accounts(
+            dormancy,
+            dormancy * 60,
+            dormancy,
+            MAX_ARCHIVE_BATCH,
+            &excluded,
+        );
+        assert_eq!(planned, vec![dormant]);
+        assert!(!planned.contains(&recent));
+
+        let dormant_before = state.accounts[&dormant].state.balance;
+        let recent_before = state.accounts[&recent].state.balance;
+        let (record, batch) = state
+            .archive_plan(&planned, EpochId(dormancy), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.accounts[&dormant].state.balance, dormant_before);
+        assert_eq!(state.accounts[&recent].state.balance, recent_before);
+        assert_eq!(
+            batch.evicted_key_commitments.get(&dormant),
+            Some(&bundle.commitment())
+        );
+        assert!(state.key_bundles.contains_key(&dormant));
+
+        state.apply_in_memory(record, true);
+        assert!(state.accounts.get(&dormant).is_none());
+        assert!(!state.key_bundles.contains_key(&dormant));
+        assert_eq!(state.accounts[&recent].state.balance, recent_before);
+        assert_eq!(
+            state.archived_stub(&dormant).unwrap().archived_bits,
+            dormant_balance.bits()
+        );
+
+        let (leaf, proof) = batch.tree.prove(&dormant).unwrap();
+        let revive = state
+            .revival_record(batch.tree.root(), &leaf, &proof, Some(&bundle))
+            .unwrap();
+        state.apply_in_memory(revive, true);
+        state
+            .restore_evicted_key_bundle(dormant, bundle.clone())
+            .unwrap();
+        assert_eq!(state.accounts[&dormant].state.balance, dormant_balance);
+        assert_eq!(
+            state.key_bundles[&dormant].commitment(),
+            bundle.commitment()
+        );
+        assert_eq!(state.accounts[&recent].state.balance, recent_before);
     }
 }

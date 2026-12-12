@@ -134,6 +134,14 @@ wire_table! {
     },
     63 => RequestSealPoolSpends { digest: Hash },
     64 => RequestPoolSpends { ids: Unique32(1..=MAX_REQUESTED_POOL_SPENDS, Hash) },
+    65 => GossipSketch {
+        kind: U8, epoch: Epoch, salt_nonce: U64,
+        short_ids: List32(0..=MAX_GOSSIP_SKETCH_IDS, U64),
+    },
+    66 => RequestSketchMissing {
+        kind: U8, epoch: Epoch, salt_nonce: U64,
+        missing_short_ids: List32(1..=MAX_GOSSIP_SKETCH_IDS, U64),
+    },
     26 | 44 => [Hello, GenesisSeal] via super::message_special,
 }
 

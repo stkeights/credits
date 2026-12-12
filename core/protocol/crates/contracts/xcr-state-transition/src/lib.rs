@@ -75,10 +75,12 @@ pub mod metered_cheques;
 pub mod milestone_pledges;
 pub mod offline_allowance;
 pub mod orders;
+pub mod partition_heal;
 pub mod paychan;
 pub mod polls;
 pub mod pq_pool;
 pub mod prices;
+pub mod recurring_mandates;
 pub mod restricted_keys;
 pub mod script_vaults;
 pub mod session_keys;
@@ -207,7 +209,10 @@ pub fn operation_weight_units(req: &NodeRpcRequest, encoded_len: usize) -> u64 {
         | NodeRpcRequest::CloseOfflineAllowance { .. }
         | NodeRpcRequest::ReclaimDrop { .. }
         | NodeRpcRequest::RefundHtlc { .. }
-        | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. } => 1,
+        | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
+        | NodeRpcRequest::UndoOrCancelRecurringMandate {
+            is_cancel: true, ..
+        } => 1,
         NodeRpcRequest::PqPoolTransact { .. } => (encoded_len.max(1) as u64)
             .div_ceil(512)
             .max(1)
@@ -512,6 +517,16 @@ pub fn execute(
         NodeRpcRequest::GetPollSummary => polls::summary(req, state),
         NodeRpcRequest::SetDepositFilter { .. } => deposit_filter::set(chain, req, state),
         NodeRpcRequest::GetDepositFilter { .. } => deposit_filter::get(req, state),
+        NodeRpcRequest::CreateRecurringMandate { .. } => {
+            recurring_mandates::create(chain, req, state, ctx)
+        }
+        NodeRpcRequest::PullRecurringMandate { .. } => {
+            recurring_mandates::pull(chain, req, state, ctx)
+        }
+        NodeRpcRequest::UndoOrCancelRecurringMandate { .. } => {
+            recurring_mandates::undo_or_cancel(chain, req, state, ctx)
+        }
+        NodeRpcRequest::GetRecurringMandates { .. } => recurring_mandates::list(req, state, ctx),
         _ => return None,
     })
 }
@@ -613,6 +628,8 @@ mod pq_pool_tests;
 #[cfg(test)]
 mod prices_tests;
 #[cfg(test)]
+mod recurring_mandates_tests;
+#[cfg(test)]
 mod restricted_keys_tests;
 #[cfg(test)]
 mod script_vaults_tests;
@@ -691,6 +708,16 @@ mod tests {
                 claim_id: Hash32::ZERO,
                 actor: addr,
                 actor_pubkey: pk,
+                signature_bytes: vec![0u8; 5_359],
+            },
+            NodeRpcRequest::UndoOrCancelRecurringMandate {
+                tx_id: Hash32::ZERO,
+                mandate_id: Hash32::ZERO,
+                is_cancel: true,
+                payer: addr,
+                payer_pubkey: pk,
+                fee: base,
+                salt: [0u8; 16],
                 signature_bytes: vec![0u8; 5_359],
             },
         ];

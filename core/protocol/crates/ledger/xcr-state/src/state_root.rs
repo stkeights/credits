@@ -44,7 +44,7 @@ use crate::state_leaves::{
     account_leaf_hash, amm_lp_leaf_hash, amm_pool_leaf_hash, asset_bal_leaf_hash, deed_leaf_hash,
     delegate_leaf_hash, drop_leaf_hash, endorsement_leaf_hash, free_transfer_slot_leaf_hash,
     group_pledge_leaf_hash, handle_leaf_hash, held_payment_leaf_hash, htlc_leaf_hash,
-    key_record_leaf_hash, lane_leaf_hash, max_order_seq_leaf_hash, compute_balance_leaf_hash,
+    key_record_leaf_hash, lane_leaf_hash, max_order_seq_leaf_hash, miner_balance_leaf_hash,
     null_leaf_hash, order_leaf_hash, paychan_leaf_hash, poll_leaf_hash, pq_bal_leaf_hash,
     pq_frontier_leaf_hash, pq_note_leaf_hash, pq_root_leaf_hash, price_feed_leaf_hash,
     restricted_key_leaf_hash, script_vault_leaf_hash, session_state_leaf_hash, shield_leaf_hash,
@@ -115,6 +115,7 @@ impl LedgerState {
             + self.cancellable_sends.len()
             + self.cancel_copilots.len()
             + self.milestone_pledges.len()
+            + self.recurring_mandates.len()
             + self.legacy_states.len()
             + self.estate_escrows.len();
         let mut tree = RadixMerkleSet::with_capacity(approx_leaves);
@@ -131,9 +132,9 @@ impl LedgerState {
         for (addr, rec) in &self.key_records {
             tree.insert(key_record_leaf_hash(addr, rec));
         }
-        for (addr, &amt) in &self.compute_balances {
+        for (addr, &amt) in &self.miner_balances {
             if !amt.is_zero() {
-                tree.insert(compute_balance_leaf_hash(addr, amt));
+                tree.insert(miner_balance_leaf_hash(addr, amt));
             }
         }
         for (&(snd, day), &used) in &self.free_transfers_used_today {
@@ -292,6 +293,7 @@ impl LedgerState {
         locked_bits += cancellable_sends::accumulate(&self.cancellable_sends, &mut tree);
         self.add_copilot_leaves(&mut tree);
         locked_bits += self.milestone_pledges_into_tree(&mut tree);
+        locked_bits += self.recurring_mandates_into_tree(&mut tree);
         self.archived_total_bits = self.add_archive_leaves(&mut tree);
         self.release_handover.add_leaves(&mut tree);
         self.state_tree = tree;
@@ -313,7 +315,7 @@ mod state_completeness_tests {
     use xcr_primitives::{Address, Amount, EpochId};
 
     #[test]
-    fn state_merkle_root_commits_key_records_compute_balances_free_slots_and_order_seq() {
+    fn state_merkle_root_commits_key_records_miner_balances_free_slots_and_order_seq() {
         let mut st = LedgerState::new();
         let root0 = st.state_merkle_root();
 
@@ -341,7 +343,7 @@ mod state_completeness_tests {
         let root_kr = st.state_merkle_root();
         assert_ne!(root_kr, root0);
 
-        // STATE-01: compute_balances payout distribution changes state_merkle_root.
+        // STATE-01: miner_balances payout distribution changes state_merkle_root.
         let miner_a = Address::from_bytes([0x51; 32]);
         let miner_b = Address::from_bytes([0x52; 32]);
         let mut st_alt = st.clone();

@@ -305,6 +305,11 @@ const KINDS: &[(&str, Build, &[&str])] = &[
     ("SetSignalTally", signal_tally, &[]),
     ("SetHolderTally", holder_tally, &[]),
     ("SetFeeYear", trailing_fee_ems, &[]),
+    (
+        "UpsertRecurringMandate",
+        recurring_mandate,
+        &["last_pulled", "escrowed_pull"],
+    ),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.

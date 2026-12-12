@@ -42,7 +42,7 @@
 //! every record are pinned by `tests/vectors/wal_records.txt`, and the state leaves built from
 //! them by `tests/vectors/wal_leaf_hashes.txt`.
 //!
-//! It holds no file: the log, replay and compaction are `xcr-wal-store`, whose `PersistentLedger`
+//! It holds no file: the log, replay and compaction are `xcr-storage`, whose `PersistentLedger`
 //! dereferences to a [`LedgerState`].
 
 #![forbid(unsafe_code)]
@@ -65,6 +65,7 @@ pub mod offline_allowances;
 pub mod pq_pool_check;
 pub mod radix_merkle;
 pub mod records;
+pub mod recurring_mandates;
 pub mod release_handover;
 pub mod shared_set;
 pub mod state_leaves;
@@ -76,8 +77,7 @@ pub mod wal_record;
 mod wal_structs;
 mod wal_table;
 
-/// Sample records of every kind, for tests here and in `xcr-wal-store` (feature `samples`).
-/// (Formerly documented as `xcr-storage`.)
+/// Sample records of every kind, for tests here and in `xcr-storage` (feature `samples`).
 #[cfg(any(test, feature = "samples"))]
 pub mod wal_samples;
 
@@ -105,12 +105,15 @@ pub use milestone_pledges::{
     StoredMilestonePledge,
 };
 pub use offline_allowances::{
-    StoredOfflineAllowance, StoredOfflineClaim, merge_partitioned_allowances,
+    MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS, MergedOfflineAllowances, OfflineAllowanceMergeReject,
+    OfflineAllowancePartition, OfflineAllowanceSpend, StoredOfflineAllowance, StoredOfflineClaim,
+    heal_allowance_replicas, merge_offline_allowances, merge_partitioned_allowances,
 };
 pub use radix_merkle::{
     RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,
 };
 pub use records::*;
+pub use recurring_mandates::{PendingMandatePull, StoredRecurringMandate};
 pub use shared_set::SharedSet;
 pub use state_leaves::*;
 pub use trade_keys::StoredTradeKey;

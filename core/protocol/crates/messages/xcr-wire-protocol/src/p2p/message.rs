@@ -312,7 +312,31 @@ pub enum P2pMessage {
     RequestPoolSpends {
         ids: Vec<Hash32>,
     },
+    /// Salted 64-bit short-ID sketch of items known to the sender for low-overhead set
+    /// reconciliation (`IFR-20`, `tag 65`).
+    GossipSketch {
+        kind: u8,
+        epoch: EpochId,
+        salt_nonce: u64,
+        short_ids: Vec<u64>,
+    },
+    /// Requests full items from a peer's `GossipSketch` whose salted short IDs are missing
+    /// locally (`IFR-20`, `tag 66`).
+    RequestSketchMissing {
+        kind: u8,
+        epoch: EpochId,
+        salt_nonce: u64,
+        missing_short_ids: Vec<u64>,
+    },
 }
+
+/// Maximum number of salted 64-bit short IDs carried in one [`P2pMessage::GossipSketch`] or
+/// [`P2pMessage::RequestSketchMissing`] (`IFR-20`).
+pub const MAX_GOSSIP_SKETCH_IDS: usize = 256;
+/// Gossip sketch domain `0`: PoNC compute shares.
+pub const GOSSIP_SKETCH_KIND_SHARES: u8 = 0;
+/// Gossip sketch domain `1`: pending contract operations.
+pub const GOSSIP_SKETCH_KIND_CONTRACT_OPS: u8 = 1;
 
 /// The network commitment carried in [`P2pMessage::Hello`]: the chain id and which run of that
 /// network the sender is on (`NetworkProfile::run`), so two runs of the practice network, which

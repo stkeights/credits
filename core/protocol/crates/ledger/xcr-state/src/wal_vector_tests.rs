@@ -104,6 +104,7 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::UpsertCancellableSend { .. } => "UpsertCancellableSend",
         WalRecord::UpsertCopilot { .. } => "UpsertCopilot",
         WalRecord::UpsertMilestonePledge { .. } => "UpsertMilestonePledge",
+        WalRecord::UpsertRecurringMandate { .. } => "UpsertRecurringMandate",
         WalRecord::UpsertLegacyState { .. } => "UpsertLegacyState",
         WalRecord::UpsertEstateEscrow { .. } => "UpsertEstateEscrow",
         WalRecord::SetKeyRecord { .. } => "SetKeyRecord",
@@ -115,7 +116,7 @@ fn kind(record: &WalRecord) -> &'static str {
     }
 }
 
-const KIND_COUNT: usize = 48;
+const KIND_COUNT: usize = 49;
 
 /// One line per sample: its name, size, tag, length and the SHA-256 of `tag ‖ payload`, and
 /// the bytes themselves when there are few.
@@ -225,6 +226,7 @@ pub(super) fn leaf_lines() -> String {
                 Some(crate::estate_escrow_leaf_hash(owner, escrow))
             }
             WalRecord::UpsertOfflineAllowance { allowance, .. } => allowance.leaf_hash(),
+            WalRecord::UpsertRecurringMandate { mandate, .. } => mandate.leaf_hash(),
             // A key record is committed through its Account's slot, not as a leaf of its own.
             WalRecord::SetKeyRecord {
                 address, record, ..

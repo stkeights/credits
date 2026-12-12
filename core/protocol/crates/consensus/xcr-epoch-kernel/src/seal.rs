@@ -51,7 +51,8 @@ use xcr_wire_protocol::p2p::{P2pMessage, SealHeader, SealReserves};
 
 use crate::epoch::{
     MAX_UPWARD_EPOCH_STEP_Q8, derive_decayed_difficulty_bounded_q8, derive_decayed_difficulty_q8,
-    derive_epoch_seed, new_share_dag, share_reward_key_allowed,
+    EpochSeedDelay, derive_epoch_seed, derive_epoch_seed_with_delay_proof, new_share_dag,
+    share_reward_key_allowed,
 };
 use crate::seal_shares::{AuthorShares, author_shares, omission_is_justified, select_seal_shares};
 
@@ -419,24 +420,35 @@ pub fn seal_outcome_with_context(
             &[&step.to_le_bytes(), seal_digest.as_bytes()],
         );
     }
-    // SR-21: On networks with `supply_line` enabled, pass the canonical Share-DAG entropy digest
-    // through the sequential delay function (`DEFAULT_SEED_VDF_ITERATIONS` = 4,096 steps) before
-    // deriving `next_epoch_seed`, keeping `LocalDevnet` fast and unchanged.
-    let seed_entropy = if r_sealing.supply_line {
-        xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
+    // SR-21: On networks with `supply_line` enabled, the next seed is the output of a full
+    // sequential delay, checked by `derive_epoch_seed_with_delay_proof`. A proof that skips
+    // steps does not become a seed. `LocalDevnet` stays on the undelayed digest.
+    let next_epoch_seed = if r_sealing.supply_line {
+        let proof = xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
             epoch_seed,
             next_epoch,
             &seal_digest,
             &seal_digest,
             xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS,
+        );
+        derive_epoch_seed_with_delay_proof(
+            rules.network(),
+            next_epoch,
+            &seal_digest,
+            Some(EpochSeedDelay {
+                prev_seed: epoch_seed,
+                quorum_cert_digest: &seal_digest,
+                sorted_share_root: &seal_digest,
+                proof: &proof,
+            }),
         )
-        .output_seed
+        .expect("the delay proof this seal just built verifies")
     } else {
-        seal_digest
+        derive_epoch_seed(rules.network(), next_epoch, &seal_digest)
     };
     SealOutcome {
         settlement,
-        next_epoch_seed: derive_epoch_seed(rules.network(), next_epoch, &seed_entropy),
+        next_epoch_seed,
         next_committee,
         endurance_after,
         trailing_fee_ems_after_bits,
@@ -1347,6 +1359,7 @@ mod tests {
         );
     }
 
+    /// CLAIM-SAFE-18
     #[test]
     fn supply_line_sequential_seed_delay_and_bounded_difficulty_verification() {
         // 1. SR-21: Networks with `supply_line` enabled run `DEFAULT_SEED_VDF_ITERATIONS` (4,096)

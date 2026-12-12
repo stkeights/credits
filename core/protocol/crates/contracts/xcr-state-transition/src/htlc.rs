@@ -173,7 +173,13 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let Some(rcv_sp) = state.accounts.get(&existing.recipient) else {
         return reject(state, *escrow_id, "recipient Pocket missing");
     };
-    let new_rcv_bal = rcv_sp.state.balance.saturating_add(existing.amount);
+    let Some(new_rcv_bal) = rcv_sp.state.balance.checked_add(existing.amount) else {
+        return reject(
+            state,
+            *escrow_id,
+            "HTLC claim does not fit in the recipient balance",
+        );
+    };
     let mut updated = existing.clone();
     updated.status = 1;
     updated.revealed_preimage = Some(*preimage);
@@ -211,7 +217,13 @@ pub fn refund(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let Some(snd_sp) = state.accounts.get(&existing.sender) else {
         return reject(state, *escrow_id, "sender Pocket missing");
     };
-    let new_snd_bal = snd_sp.state.balance.saturating_add(existing.amount);
+    let Some(new_snd_bal) = snd_sp.state.balance.checked_add(existing.amount) else {
+        return reject(
+            state,
+            *escrow_id,
+            "HTLC refund does not fit in the sender balance",
+        );
+    };
     let mut updated = existing.clone();
     updated.status = 2;
     Change::receipt(

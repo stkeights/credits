@@ -34,7 +34,7 @@
 
 //! Shared pieces of the record format: list counts, the record checksum, and which tags a record may
 //! carry. The layout of each record is in `wal_table`; the log file around them is
-//! `xcr-wal-store`.
+//! `xcr-storage`.
 
 use xcr_crypto::domain_hash;
 
@@ -134,6 +134,7 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_SET_PQ_POOL_FAST_STATE
         || tag == crate::wal_record::TAG_SET_SIGNAL_TALLY
         || tag == crate::wal_record::TAG_SET_HOLDER_TALLY
+        || tag == crate::wal_record::TAG_UPSERT_RECURRING_MANDATE
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)

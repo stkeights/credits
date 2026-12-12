@@ -58,6 +58,7 @@ mod paychan;
 mod polls;
 mod pq_pool;
 mod prices;
+mod recurring_mandates;
 mod script_vaults;
 mod seal;
 mod session_keys;
@@ -382,6 +383,18 @@ impl LedgerState {
             } => self.apply_upsert_milestone_pledge(
                 tx_id,
                 pledge,
+                account_updates,
+                fee_burned,
+                update_acc,
+            ),
+            WalRecord::UpsertRecurringMandate {
+                tx_id,
+                mandate,
+                account_updates,
+                fee_burned,
+            } => self.apply_upsert_recurring_mandate(
+                tx_id,
+                mandate,
                 account_updates,
                 fee_burned,
                 update_acc,

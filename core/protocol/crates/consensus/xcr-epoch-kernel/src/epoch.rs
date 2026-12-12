@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 
+use xcr_consensus::sequential_seed_delay::VdfSeedProof;
 use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_ponc::{
@@ -47,6 +48,9 @@ use xcr_primitives::{Address, EpochId, Hash32};
 
 /// The seed of `epoch`: fixed for Epoch 0, and otherwise drawn from the state root the previous
 /// seal left.
+///
+/// Callers without a delay proof keep this hash. A seal on a `supply_line` network uses
+/// [`derive_epoch_seed_with_delay_proof`] so the same domain is taken from the proof's output.
 pub fn derive_epoch_seed(
     network: NetworkProfile,
     epoch: EpochId,
@@ -70,6 +74,51 @@ pub fn derive_epoch_seed(
             ],
         )
     }
+}
+
+/// Previous epoch seed, outgoing quorum certificate, and sorted Share-DAG root, with the delay
+/// proof bound to those three.
+#[derive(Clone, Copy, Debug)]
+pub struct EpochSeedDelay<'a> {
+    pub prev_seed: &'a Hash32,
+    pub quorum_cert_digest: &'a Hash32,
+    pub sorted_share_root: &'a Hash32,
+    pub proof: &'a VdfSeedProof,
+}
+
+/// Next-epoch seed bound to a sequential-delay proof when `delay` is present.
+///
+/// With no proof this returns [`derive_epoch_seed`]: the genesis constant at Epoch 0, and
+/// otherwise the domain hash of the undelayed previous-seal digest `prev_state_root`. With a
+/// proof, the seed is [`derive_epoch_seed`] of the output of
+/// [`xcr_consensus::sequential_seed_delay::committed_seed_after_delay`]. A proof that fails that
+/// check, a proof for another epoch, or any proof offered for Epoch 0 returns `None`. Epoch 0
+/// stays the genesis constant from [`derive_epoch_seed`].
+pub fn derive_epoch_seed_with_delay_proof(
+    network: NetworkProfile,
+    epoch: EpochId,
+    prev_state_root: &Hash32,
+    delay: Option<EpochSeedDelay<'_>>,
+) -> Option<Hash32> {
+    let Some(delay) = delay else {
+        return Some(derive_epoch_seed(network, epoch, prev_state_root));
+    };
+    if epoch == EpochId(0) || delay.proof.epoch != epoch {
+        return None;
+    }
+    let committed = xcr_consensus::sequential_seed_delay::committed_seed_after_delay(
+        delay.prev_seed,
+        delay.quorum_cert_digest,
+        delay.sorted_share_root,
+        delay.proof,
+    )?;
+    let seed = derive_epoch_seed(network, epoch, &committed);
+    let skipped_seal = derive_epoch_seed(network, epoch, prev_state_root);
+    let skipped_preimage = derive_epoch_seed(network, epoch, &delay.proof.pre_delay_seed);
+    if seed == skipped_seal || seed == skipped_preimage {
+        return None;
+    }
+    Some(seed)
 }
 
 /// The reward address this node's own shares commit to under `rules`: its reward key's, once
@@ -368,5 +417,199 @@ mod tests {
             derive_epoch_difficulty_bounded_q8(&rules, None, &burst_shares),
             raw_q8
         );
+    }
+
+    /// Two delay proofs, and a missing proof beside a proof, must not yield the seed hashed
+    /// from the previous seal with no sequential delay. The same proof yields the same seed.
+    #[test]
+    fn epoch_seed_delay_proof_cannot_skip_the_delay() {
+        use xcr_consensus::sequential_seed_delay::{
+            DEFAULT_SEED_VDF_ITERATIONS, prove_ungrindable_epoch_seed,
+            verify_ungrindable_epoch_seed,
+        };
+
+        let network = NetworkProfile::Mainnet;
+        let epoch = EpochId(4);
+        let prev_seed = Hash32::from_bytes([0x11; 32]);
+        let prev_state_root = Hash32::from_bytes([0x55; 32]);
+        let certificate = Hash32::from_bytes([0x22; 32]);
+        let shares_a = Hash32::from_bytes([0x33; 32]);
+        let shares_b = Hash32::from_bytes([0x44; 32]);
+
+        let epoch0 = derive_epoch_seed(network, EpochId(0), &prev_state_root);
+        assert_eq!(epoch0, derive_epoch_seed(network, EpochId(0), &prev_seed));
+        assert_eq!(
+            epoch0,
+            domain_hash(
+                "XCR.MESH.EPOCH0_SEED.V1",
+                &[
+                    network.chain_id().as_bytes(),
+                    b"Credits-Fair-Genesis-Epoch-0",
+                ],
+            )
+        );
+        let skipped = derive_epoch_seed(network, epoch, &prev_state_root);
+        assert_eq!(
+            skipped,
+            domain_hash(
+                "XCR.MESH.NEXT_EPOCH_SEED.V1",
+                &[
+                    network.chain_id().as_bytes(),
+                    &epoch.0.to_le_bytes(),
+                    prev_state_root.as_bytes(),
+                ],
+            )
+        );
+        assert_ne!(skipped, derive_epoch_seed(network, epoch, &shares_b));
+        assert_eq!(
+            derive_epoch_seed_with_delay_proof(network, epoch, &prev_state_root, None),
+            Some(skipped)
+        );
+        assert_eq!(
+            derive_epoch_seed_with_delay_proof(network, EpochId(0), &prev_state_root, None),
+            Some(epoch0)
+        );
+
+        let proof_a = prove_ungrindable_epoch_seed(
+            &prev_seed,
+            epoch,
+            &certificate,
+            &shares_a,
+            DEFAULT_SEED_VDF_ITERATIONS,
+        );
+        let proof_a_again = prove_ungrindable_epoch_seed(
+            &prev_seed,
+            epoch,
+            &certificate,
+            &shares_a,
+            DEFAULT_SEED_VDF_ITERATIONS,
+        );
+        let proof_b = prove_ungrindable_epoch_seed(
+            &prev_seed,
+            epoch,
+            &certificate,
+            &shares_b,
+            DEFAULT_SEED_VDF_ITERATIONS,
+        );
+        let delay_a = EpochSeedDelay {
+            prev_seed: &prev_seed,
+            quorum_cert_digest: &certificate,
+            sorted_share_root: &shares_a,
+            proof: &proof_a,
+        };
+        let seed_a =
+            derive_epoch_seed_with_delay_proof(network, epoch, &prev_state_root, Some(delay_a))
+                .expect("a full delay proof binds the next epoch seed");
+        assert_eq!(
+            seed_a,
+            derive_epoch_seed_with_delay_proof(network, epoch, &prev_state_root, Some(delay_a))
+                .unwrap()
+        );
+        assert_eq!(
+            seed_a,
+            derive_epoch_seed_with_delay_proof(
+                network,
+                epoch,
+                &prev_state_root,
+                Some(EpochSeedDelay {
+                    proof: &proof_a_again,
+                    ..delay_a
+                }),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            seed_a,
+            derive_epoch_seed(network, epoch, &proof_a.output_seed)
+        );
+        assert_ne!(seed_a, skipped);
+        assert_ne!(
+            seed_a,
+            derive_epoch_seed(network, epoch, &proof_a.pre_delay_seed)
+        );
+        assert_ne!(seed_a, derive_epoch_seed(network, epoch, &prev_seed));
+
+        let seed_b = derive_epoch_seed_with_delay_proof(
+            network,
+            epoch,
+            &prev_state_root,
+            Some(EpochSeedDelay {
+                sorted_share_root: &shares_b,
+                proof: &proof_b,
+                ..delay_a
+            }),
+        )
+        .expect("withholding a share binds a different seed");
+        assert_ne!(seed_a, seed_b);
+        assert_ne!(seed_b, skipped);
+        assert_ne!(
+            seed_b,
+            derive_epoch_seed(network, epoch, &proof_b.pre_delay_seed)
+        );
+        assert!(
+            derive_epoch_seed_with_delay_proof(
+                network,
+                epoch,
+                &prev_state_root,
+                Some(EpochSeedDelay {
+                    proof: &proof_b,
+                    ..delay_a
+                }),
+            )
+            .is_none()
+        );
+
+        let skipped_steps =
+            prove_ungrindable_epoch_seed(&prev_seed, epoch, &certificate, &shares_a, 0);
+        assert!(verify_ungrindable_epoch_seed(
+            &prev_seed,
+            &certificate,
+            &shares_a,
+            &skipped_steps
+        ));
+        assert!(
+            derive_epoch_seed_with_delay_proof(
+                network,
+                epoch,
+                &prev_state_root,
+                Some(EpochSeedDelay {
+                    proof: &skipped_steps,
+                    ..delay_a
+                }),
+            )
+            .is_none()
+        );
+        assert_ne!(
+            seed_a,
+            derive_epoch_seed(network, epoch, &skipped_steps.output_seed)
+        );
+
+        assert!(
+            derive_epoch_seed_with_delay_proof(
+                network,
+                EpochId(0),
+                &prev_state_root,
+                Some(delay_a)
+            )
+            .is_none()
+        );
+        assert!(
+            derive_epoch_seed_with_delay_proof(
+                network,
+                EpochId(epoch.0 + 1),
+                &prev_state_root,
+                Some(delay_a),
+            )
+            .is_none()
+        );
+
+        let practice = derive_epoch_seed_with_delay_proof(
+            NetworkProfile::TestnetBeta,
+            epoch,
+            &prev_state_root,
+            Some(delay_a),
+        )
+        .expect("the same proof binds a seed on the practice network");
+        assert_ne!(practice, seed_a);
     }
 }

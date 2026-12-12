@@ -40,16 +40,18 @@
 
 pub mod bft_median_clock;
 pub mod btc_genesis;
+pub mod compute_price;
 pub mod epoch_state_machine;
+pub mod fee_floor;
 pub mod genesis_beacon;
 pub mod governance;
 pub mod holder_consent;
 pub mod rules;
-pub mod upgrade_weight_freeze;
 pub mod seal_bft;
 pub mod seed_delay_freeze;
 pub mod sequential_seed_delay;
 pub mod sharding;
+pub mod upgrade_weight_freeze;
 pub mod vote_batch;
 pub mod work_credit;
 
@@ -78,7 +80,9 @@ pub use seal_bft::{
 };
 
 pub use bft_median_clock::{ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample};
+pub use compute_price::hashes_per_credit;
 pub use epoch_state_machine::{EpochLifecycleEngine, EpochTransitionReport};
+pub use fee_floor::{FEE_FLOOR_MIN_BITS, LOW_UTILISATION_PPT, step_fee_floor};
 pub use genesis_beacon::{
     BOOTSTRAP_INTRODUCER_HINTS_MAINNET, BOOTSTRAP_INTRODUCER_HINTS_TESTNET, GenesisStandbyStatus,
     MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX, MAINNET_SEED_NODES, NetworkProfile,
@@ -94,10 +98,6 @@ pub use holder_consent::{
     HolderTally, HolderTallyRow, MAX_HOLDER_SIGNAL_PROOF_BYTES, SealedHolderSignal,
     count_sealed_holder_signal, decode_holder_signal_op, encode_holder_signal_op,
     holder_signal_op_id, holder_snapshot_epoch, holders_refuse,
-};
-pub use upgrade_weight_freeze::{
-    AUTHORS_TO_HALF, MAINNET_MAX_ZK_WORK_SHARE_BPS, MAX_AUTHOR_SHARE_BPS,
-    mainnet_recursive_zk_class_is_capped, pin_vector as upgrade_weight_pin_vector,
 };
 pub use rules::{
     Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, DEFAULT_FAST_PATH_LANE_CAPACITY,
@@ -119,7 +119,11 @@ pub use sharding::{
     MIN_SAFE_VALIDATORS_PER_SHARD, ShardConfig, ShardSettlementRoot, ShardedFastPathCluster,
     WaveExecutionSummary, assign_validators_to_shards, compute_shard_merkle_root, partition_safe,
 };
-pub use work_credit::WorkPerCreditEma;
+pub use upgrade_weight_freeze::{
+    AUTHORS_TO_HALF, MAINNET_MAX_ZK_WORK_SHARE_BPS, MAX_AUTHOR_SHARE_BPS,
+    mainnet_recursive_zk_class_is_capped, pin_vector as upgrade_weight_pin_vector,
+};
+pub use work_credit::{WorkCreditRecord, WorkPerCreditEma};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

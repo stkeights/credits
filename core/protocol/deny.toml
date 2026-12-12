@@ -32,8 +32,8 @@
 ##                            :::::::::::                                                         ##
 ## ============================================================================================== ##
 
-# Supply-chain rules for xcr-immutable, checked in CI by `cargo deny check`.
-# Every crate in xcr-immutable is a zero-dependency workspace crate under Apache-2.0.
+# Supply-chain rules for xcr-protocol, checked in CI by `cargo deny check`.
+# Every crate in xcr-protocol is a zero-dependency workspace crate under Apache-2.0.
 
 [graph]
 targets = [

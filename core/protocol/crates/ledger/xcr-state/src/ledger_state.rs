@@ -79,9 +79,7 @@ pub struct LedgerState {
     /// that account's `PublicKey`, so the state root already covers it.
     pub key_bundles: BTreeMap<Address, HybridKeyBundle>,
     pub stealth_utxos: BTreeMap<Address, Amount>,
-    /// Settled PoNC compute rewards by share author.
-    #[doc(alias = "miner_balances")]
-    pub compute_balances: BTreeMap<Address, Amount>,
+    pub miner_balances: BTreeMap<Address, Amount>,
     pub vaults: BTreeMap<Address, VaultState>,
     pub htlcs: BTreeMap<Hash32, StoredHtlc>,
     pub pay_channels: BTreeMap<Hash32, StoredPayChannel>,
@@ -128,6 +126,8 @@ pub struct LedgerState {
     pub cancellable_sends: BTreeMap<Hash32, StoredCancellableSend>,
     /// Milestone pledges, by id (`milestone_pledges`).
     pub milestone_pledges: BTreeMap<Hash32, crate::milestone_pledges::StoredMilestonePledge>,
+    /// Bounded on-chain pull subscriptions, by `mandate_id` (`recurring_mandates`).
+    pub recurring_mandates: BTreeMap<Hash32, crate::recurring_mandates::StoredRecurringMandate>,
     /// Registered co-pilots for cancellable sends, by owner (`cancel_copilots`).
     pub cancel_copilots: BTreeMap<Address, StoredCopilot>,
     /// Protocol-native Heartbeat Legacy Split states, keyed by owner account.
@@ -184,7 +184,7 @@ impl LedgerState {
             accounts: BTreeMap::new(),
             key_bundles: BTreeMap::new(),
             stealth_utxos: BTreeMap::new(),
-            compute_balances: BTreeMap::new(),
+            miner_balances: BTreeMap::new(),
             vaults: BTreeMap::new(),
             htlcs: BTreeMap::new(),
             pay_channels: BTreeMap::new(),
@@ -219,6 +219,7 @@ impl LedgerState {
             offline_allowances: BTreeMap::new(),
             cancellable_sends: BTreeMap::new(),
             milestone_pledges: BTreeMap::new(),
+            recurring_mandates: BTreeMap::new(),
             cancel_copilots: BTreeMap::new(),
             legacy_states: BTreeMap::new(),
             key_records: BTreeMap::new(),

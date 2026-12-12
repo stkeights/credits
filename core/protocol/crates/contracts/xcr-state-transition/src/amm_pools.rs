@@ -36,7 +36,10 @@
 //! units to a token's pool for newly minted LP shares, or burns LP shares for the pool's coins
 //! and units in proportion. The provider pays the network's fee either way.
 
-use xcr_contracts::amm_pools::{isqrt_u128, pool_liquidity_digest, verify_pool_sig_in};
+use xcr_contracts::amm_pools::{
+    POOL_FEE_TIER_STANDARD_BPS, isqrt_u128, pool_liquidity_digest, resolve_base_asset_and_tier,
+    verify_pool_sig_in,
+};
 use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_state::{LedgerState, StoredLiquidityPool, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
@@ -84,21 +87,33 @@ pub fn pool_liquidity(
             *fee,
             salt,
         );
+        let resolved_tier = if state.tokens.contains_key(asset_id) {
+            Some((*asset_id, POOL_FEE_TIER_STANDARD_BPS))
+        } else {
+            resolve_base_asset_and_tier(asset_id, state.tokens.keys())
+        };
+        let Some((base_asset_id, tier_bps)) = resolved_tier else {
+            return reject(state, *tx_id, "invalid pool liquidity signature or token");
+        };
         if expected != *tx_id
             || !verify_pool_sig_in(state, provider_pubkey, provider, tx_id, signature_bytes)
             || *fee < min_fee
             || *asset_units_or_lp_shares == 0
-            || !state.tokens.contains_key(asset_id)
         {
             return reject(state, *tx_id, "invalid pool liquidity signature or token");
         }
-        let ticker = state.tokens[asset_id].ticker.clone();
+        let base_ticker = &state.tokens[&base_asset_id].ticker;
+        let ticker_label = if tier_bps == POOL_FEE_TIER_STANDARD_BPS {
+            base_ticker.clone()
+        } else {
+            format!("{base_ticker}@{tier_bps}bps")
+        };
         let Some(cur_xcr) = state.accounts.get(provider).map(|p| p.state.balance) else {
-            return reject(state, *tx_id, "provider Pocket not found");
+            return reject(state, *tx_id, "provider Account not found");
         };
         let cur_units = state
             .asset_balances
-            .get(&(*provider, *asset_id))
+            .get(&(*provider, base_asset_id))
             .copied()
             .unwrap_or(0);
         let cur_lp = state
@@ -218,7 +233,7 @@ pub fn pool_liquidity(
                 pool: Some(pool),
                 lp_updates,
                 order_updates: Vec::new(),
-                asset_updates: vec![(*provider, *asset_id, cur_units - actual_token_in)],
+                asset_updates: vec![(*provider, base_asset_id, cur_units - actual_token_in)],
                 account_updates: vec![(*provider, new_xcr)],
                 fee_burned: fs.burned,
             });
@@ -228,7 +243,7 @@ pub fn pool_liquidity(
                 *tx_id,
                 actual_xcr_in,
                 format!(
-                    "added {} + {actual_token_in} `{ticker}` -> minted {minted_lp} LP shares",
+                    "added {} + {actual_token_in} `{ticker_label}` -> minted {minted_lp} LP shares",
                     actual_xcr_in.format_symbolic()
                 ),
             )
@@ -268,7 +283,11 @@ pub fn pool_liquidity(
                 pool: Some(pool),
                 lp_updates: vec![(*provider, *asset_id, cur_lp - burn_lp)],
                 order_updates: Vec::new(),
-                asset_updates: vec![(*provider, *asset_id, cur_units.saturating_add(out_units))],
+                asset_updates: vec![(
+                    *provider,
+                    base_asset_id,
+                    cur_units.saturating_add(out_units),
+                )],
                 account_updates: vec![(*provider, new_xcr)],
                 fee_burned: fs.burned,
             });
@@ -278,7 +297,7 @@ pub fn pool_liquidity(
                 *tx_id,
                 out_xcr,
                 format!(
-                    "burned {burn_lp} LP -> withdrew {} + {out_units} `{ticker}`",
+                    "burned {burn_lp} LP -> withdrew {} + {out_units} `{ticker_label}`",
                     out_xcr.format_symbolic()
                 ),
             )

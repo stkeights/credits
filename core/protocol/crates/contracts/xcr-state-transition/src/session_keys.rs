@@ -272,7 +272,14 @@ pub fn execute(
             "the recipient has no Pocket to be paid into",
         );
     };
-    bal_map.insert(*recipient, rcv_cur.saturating_add(*amount));
+    let Some(credited) = rcv_cur.checked_add(*amount) else {
+        return reject(
+            state,
+            *spend_id,
+            "the payment does not fit in the recipient balance",
+        );
+    };
+    bal_map.insert(*recipient, credited);
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let sponsored_tag = if sponsor.is_some() {

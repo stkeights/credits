@@ -966,7 +966,7 @@ fn a_certificate_must_carry_a_real_quorum() {
                     validator: vote.validator,
                     state_root: vote.state_root,
                     signature: vote.signature,
-                reported_unix: None,
+                    reported_unix: None,
                 }
             })
             .collect(),
@@ -987,7 +987,7 @@ fn a_certificate_must_carry_a_real_quorum() {
                     validator: vote.validator,
                     state_root: vote.state_root,
                     signature: vote.signature,
-                reported_unix: None,
+                    reported_unix: None,
                 }
             })
             .collect(),
@@ -1448,7 +1448,7 @@ fn precommit_with_root(
         validator: kp.address(),
         state_root: root,
         signature: kp.sign(msg.as_bytes()).to_bytes(),
-                reported_unix: None,
+        reported_unix: None,
     }
 }
 

@@ -1,6 +1,6 @@
-# xcr-immutable
+# xcr-protocol
 
-Rules every Credits node must compute identically.
+Rules every Credits node must compute identically. This repository is the only copy of those rules. The console, gateway, and phone builds pin a commit here and do not keep a second writable copy.
 
 The code that computes a rule can change. The hard-coded rule values, and the bytes each function returns for a fixed input, must stay the same. A change to either of those breaks the network.
 

@@ -379,3 +379,31 @@ pub(super) fn milestone_pledge(m: &mut Maker) -> WalRecord {
         fee_burned: m.amt(),
     }
 }
+
+pub(super) fn recurring_mandate(m: &mut Maker) -> WalRecord {
+    WalRecord::UpsertRecurringMandate {
+        tx_id: m.hash(),
+        mandate: crate::recurring_mandates::StoredRecurringMandate {
+            mandate_id: m.hash(),
+            payer: m.addr(),
+            payer_pubkey: m.pubkey(),
+            payee: m.addr(),
+            max_amount_per_period: m.amt(),
+            period_secs: m.u64(),
+            created_unix: m.u64(),
+            expires_unix: m.u64(),
+            undo_window_secs: m.u64(),
+            deposit_bond: m.amt(),
+            last_pulled_period: m.opt(Maker::u64),
+            escrowed_pull: m.opt(|m| crate::recurring_mandates::PendingMandatePull {
+                pull_id: m.hash(),
+                period_index: m.u64(),
+                amount: m.amt(),
+                pulled_at_unix: m.u64(),
+            }),
+            closed: m.flag(),
+        },
+        account_updates: m.accounts(m.many()),
+        fee_burned: m.amt(),
+    }
+}

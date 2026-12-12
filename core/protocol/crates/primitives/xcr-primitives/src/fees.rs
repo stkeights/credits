@@ -321,10 +321,7 @@ impl DynamicFeeController {
     pub const fn step_up_escape(fee_bits: u64, min_fee_bits: u64) -> u64 {
         let floor_escape = min_fee_bits.saturating_add(1);
         // ⌈fee·9/8⌉ = (fee·9 + 7) / 8 in integers; u128 avoids overflow near u64::MAX.
-        let ceil_nine_eighths = (fee_bits as u128)
-            .saturating_mul(9)
-            .saturating_add(7)
-            / 8;
+        let ceil_nine_eighths = (fee_bits as u128).saturating_mul(9).saturating_add(7) / 8;
         let next = if ceil_nine_eighths > floor_escape as u128 {
             ceil_nine_eighths
         } else {
@@ -655,8 +652,7 @@ mod tests {
         assert_eq!(base.burned.bits(), 15_000_000);
 
         // Below the line with unreplenished=0: O burns in full (spam cannot fake archival relief).
-        let (below, r0) =
-            FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
+        let (below, r0) = FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
         assert_eq!(r0, 0);
         assert_eq!(below.worker_reward.bits(), 70_000_000);
         assert_eq!(below.burned.bits(), 5_000_000); // O = min(B, M) = emission
@@ -667,15 +663,13 @@ mod tests {
         );
 
         // On the line, unreplenished ignored when 0: same O burn.
-        let (on_line, r1) =
-            FeeSplit::compute_with_supply_line(fee, emission, line, line, 0);
+        let (on_line, r1) = FeeSplit::compute_with_supply_line(fee, emission, line, line, 0);
         assert_eq!(r1, 0);
         assert_eq!(on_line.burned.bits(), 5_000_000);
         assert_eq!(on_line.endurance_deposit.bits(), 25_000_000);
 
         // Above the line: O + proportional extra of (B−O).
-        let (above, r2) =
-            FeeSplit::compute_with_supply_line(fee, emission, line * 2, line, 0);
+        let (above, r2) = FeeSplit::compute_with_supply_line(fee, emission, line * 2, line, 0);
         assert_eq!(r2, 0);
         // extra = (15M−5M) * (2L−L) / 2L = 10M * 1/2 = 5M; burned = 5M+5M = 10M
         assert_eq!(above.burned.bits(), 10_000_000);
@@ -893,7 +887,11 @@ mod tests {
             let charged = FeeSplit::charged_for_seal(Amount::from_bits(fee));
             assert!(charged.burned.is_zero(), "fee={fee} charged burn");
             assert_eq!(charged.unburned().bits(), fee, "fee={fee} charged unburned");
-            assert_eq!(charged.worker_reward.bits(), worker, "fee={fee} charged worker");
+            assert_eq!(
+                charged.worker_reward.bits(),
+                worker,
+                "fee={fee} charged worker"
+            );
         }
     }
 
@@ -912,17 +910,17 @@ mod tests {
             let fee_sum = Amount::from_bits(n as u64); // n × 1-bit fees
             // Seal settles the sum once (as `settle_epoch` does with the unsettled fee total).
             let (split, relief) = FeeSplit::compute_with_supply_line(
-                fee_sum,
-                emission,
-                line, // S_live == L: on the line, burn O = min(B, M) only
-                line,
-                0,
+                fee_sum, emission, line, // S_live == L: on the line, burn O = min(B, M) only
+                line, 0,
             );
             worker = worker.saturating_add(split.worker_reward.bits());
             endurance = endurance.saturating_add(split.endurance_deposit.bits());
             burned = burned.saturating_add(split.burned.bits());
             relief_total = relief_total.saturating_add(relief);
-            assert_eq!(relief_total, 0, "n={n}: spam/on-line has no archival relief");
+            assert_eq!(
+                relief_total, 0,
+                "n={n}: spam/on-line has no archival relief"
+            );
             assert_eq!(
                 worker + endurance + burned,
                 n as u64,
@@ -947,13 +945,8 @@ mod tests {
 
         // Above the line with a pile of dust fees: proportional burn of B−O still conserves.
         let dust_pile = Amount::from_bits(20); // fees 1..=20 summed once each would be 210; use 20 ones
-        let (above, relief) = FeeSplit::compute_with_supply_line(
-            dust_pile,
-            emission,
-            line + line / 2,
-            line,
-            0,
-        );
+        let (above, relief) =
+            FeeSplit::compute_with_supply_line(dust_pile, emission, line + line / 2, line, 0);
         assert_eq!(relief, 0);
         assert_eq!(
             above.worker_reward.bits() + above.endurance_deposit.bits() + above.burned.bits(),
@@ -961,58 +954,187 @@ mod tests {
         );
     }
 
-    /// Edge pins the comprehensive review called out for fee / supply math: zero fee, zero
-    /// live supply, zero trailing EMS line, archived >> O, emission >> fee burn, and u64::MAX.
-    #[test]
-    fn supply_line_edge_inputs_conserve_and_never_overflow() {
-        let emission = Amount::from_credits(5).unwrap();
-        let line = 52_560_000u128 * 1_000_000;
-        let fee = Amount::from_credits(100).unwrap();
+    /// `worker_reward + endurance_deposit + burned`, or `None` if that sum would wrap.
+    fn checked_parts_sum(split: FeeSplit) -> Option<Amount> {
+        split
+            .worker_reward
+            .checked_add(split.endurance_deposit)
+            .and_then(|sum| sum.checked_add(split.burned))
+    }
 
-        let check = |label: &str, fee: Amount, live: u128, trail: u128, archived: u64| {
-            let (split, relief) =
-                FeeSplit::compute_with_supply_line(fee, emission, live, trail, archived);
-            assert_eq!(
-                split.worker_reward.bits() as u128
-                    + split.endurance_deposit.bits() as u128
-                    + split.burned.bits() as u128,
-                fee.bits() as u128,
-                "{label}: conservation"
-            );
-            assert!(
-                relief <= archived,
-                "{label}: relief never exceeds archived bits"
-            );
-            let nominal = FeeSplit::compute(fee).burned.bits();
-            let offset = nominal.min(emission.bits());
-            assert!(
-                relief <= offset,
-                "{label}: relief never exceeds O=min(B,M) ({relief} > {offset})"
-            );
-        };
-
-        check("zero fee", Amount::ZERO, line / 2, line, 10_000_000);
-        check("zero live supply", fee, 0, line, 10_000_000);
-        check("zero trailing EMS", fee, line, 0, 10_000_000);
-        check("archived >> O", fee, line / 2, line, u64::MAX);
-        check("u64::MAX fee", Amount::from_bits(u64::MAX), line * 2, line, 0);
-        check(
-            "live >> line",
-            fee,
-            u128::MAX / 2,
-            line,
-            0,
-        );
-
-        // Emission larger than the fee's nominal burn: O = B, not M.
-        let tiny = Amount::from_bits(3);
-        let (split, relief) =
-            FeeSplit::compute_with_supply_line(tiny, emission, line / 2, line, 0);
-        assert_eq!(relief, 0);
+    /// 70% worker and 15% endurance, both rounded down. The rounding remainder — under 2 bits
+    /// above the exact 15% burn share — goes to `burned`, and the three parts sum to the fee.
+    fn assert_compute_conserves(bits: u64) {
+        let fee = Amount::from_bits(bits);
+        let split = FeeSplit::compute(fee);
+        assert_eq!(split.total, fee, "fee {bits}: total");
         assert_eq!(
-            split.worker_reward.bits() + split.endurance_deposit.bits() + split.burned.bits(),
-            tiny.bits()
+            checked_parts_sum(split),
+            Some(fee),
+            "fee {bits}: worker_reward + endurance_deposit + burned must equal the fee"
         );
-        assert!(split.burned.bits() <= tiny.bits());
+
+        let fee_bits = bits as u128;
+        let worker = fee_bits
+            .checked_mul(FEE_WORKER_SHARE_BPS as u128)
+            .expect("fee * 70% bps fits in u128")
+            / 10_000;
+        let endurance = fee_bits
+            .checked_mul(FEE_ENDURANCE_SHARE_BPS as u128)
+            .expect("fee * 15% bps fits in u128")
+            / 10_000;
+        assert_eq!(
+            split.worker_reward.bits() as u128,
+            worker,
+            "fee {bits}: worker is 70% rounded down"
+        );
+        assert_eq!(
+            split.endurance_deposit.bits() as u128,
+            endurance,
+            "fee {bits}: endurance is 15% rounded down"
+        );
+        let remainder = fee_bits
+            .checked_sub(worker)
+            .and_then(|left| left.checked_sub(endurance))
+            .expect("floored 70% + 15% must fit in the fee");
+        assert_eq!(
+            split.burned.bits() as u128,
+            remainder,
+            "fee {bits}: rounding remainder must go to the burn"
+        );
+
+        // Exact burn share is the other 15% (`10_000 - 7_000 - 1_500`). Burn may sit up to,
+        // but not including, 2 bits above that exact share — the two truncated fractions.
+        let burn_share_bps =
+            10_000u128 - FEE_WORKER_SHARE_BPS as u128 - FEE_ENDURANCE_SHARE_BPS as u128;
+        let exact_burn_units = fee_bits
+            .checked_mul(burn_share_bps)
+            .expect("fee * burn bps fits in u128");
+        let burn_units = remainder
+            .checked_mul(10_000)
+            .expect("burn * 10_000 fits in u128");
+        let excess = burn_units.checked_sub(exact_burn_units).unwrap_or_else(|| {
+            panic!("fee {bits}: burn is below the exact 15% share");
+        });
+        assert!(
+            excess < 20_000,
+            "fee {bits}: rounding remainder above the exact 15% burn is under 2 bits \
+             (excess {excess} in 1/10_000-bit units)"
+        );
+    }
+
+    /// Supply-line inputs covering every branch, including magnitudes where the proportion
+    /// multiply saturates a `u128`. Relief is not a fourth share of the fee.
+    fn assert_supply_line_conserves(bits: u64) {
+        // (live_supply_bits, trailing_fee_ems_bits, unreplenished_archived_bits)
+        const SUPPLY_LINE_CASES: &[(u128, u128, u64)] = &[
+            (0, 0, 0),
+            (0, 1, 0),
+            (0, 1, u64::MAX),
+            (0, u128::MAX, u64::MAX),
+            (1, 2, 0),
+            (1, 2, 1),
+            (1, 2, u64::MAX),
+            (1, u128::MAX, u64::MAX),
+            (5, 5, 0),
+            (5, 5, u64::MAX),
+            (9, 4, 0),
+            (9, 4, u64::MAX),
+            (1, 0, 0),
+            (u128::MAX, 0, 0),
+            (u128::MAX, u128::MAX, 0),
+            (u128::MAX - 1, u128::MAX, 1),
+            (u128::MAX / 2, u128::MAX, u64::MAX),
+            ((1u128 << 64) + 1, 1, 0),
+            (u128::MAX, (1u128 << 64) + 1, 0),
+        ];
+        let fee = Amount::from_bits(bits);
+        let base = FeeSplit::compute(fee);
+        let emissions = [0u64, 1, bits, u64::MAX];
+        for &(live, trailing, archived) in SUPPLY_LINE_CASES {
+            for emission_bits in emissions {
+                let (split, relief) = FeeSplit::compute_with_supply_line(
+                    fee,
+                    Amount::from_bits(emission_bits),
+                    live,
+                    trailing,
+                    archived,
+                );
+                assert_eq!(split.total, fee, "fee {bits}: supply-line total");
+                assert_eq!(
+                    split.worker_reward, base.worker_reward,
+                    "fee {bits}: supply line keeps the floored 70% worker share \
+                     (emission {emission_bits}, live {live}, line {trailing}, archived {archived})"
+                );
+                assert_eq!(
+                    checked_parts_sum(split),
+                    Some(fee),
+                    "fee {bits}: supply-line worker + endurance + burn must equal the fee \
+                     (emission {emission_bits}, live {live}, line {trailing}, \
+                     archived {archived}, relief {relief})"
+                );
+                // The base burn is only relocated into the pool. `relief` is already inside
+                // `endurance_deposit`, so it must not be added to the three parts.
+                let moved_to_pool = split
+                    .endurance_deposit
+                    .bits()
+                    .checked_sub(base.endurance_deposit.bits());
+                assert_eq!(
+                    moved_to_pool.and_then(|moved| moved.checked_add(split.burned.bits())),
+                    Some(base.burned.bits()),
+                    "fee {bits}: burn portion must be burned or pooled, not created or lost \
+                     (emission {emission_bits}, live {live}, line {trailing}, archived {archived})"
+                );
+                assert!(
+                    moved_to_pool.is_some_and(|moved| relief <= moved),
+                    "fee {bits}: relief {relief} must already sit in the endurance pool \
+                     (emission {emission_bits}, live {live}, line {trailing}, archived {archived})"
+                );
+            }
+        }
+    }
+
+    /// Every fee from 0 through 10_000, every power of two a `u64` amount can hold, and fees
+    /// next to `u64::MAX`. `compute` applies the 70/15/15 dust rule; `compute_with_supply_line`
+    /// may move burn into the endurance pool; neither creates nor loses a bit.
+    #[test]
+    fn fee_split_conserves_the_deterministic_domain() {
+        assert_eq!(FEE_WORKER_SHARE_BPS, 7_000);
+        assert_eq!(FEE_ENDURANCE_SHARE_BPS, 1_500);
+        assert_eq!(
+            FEE_WORKER_SHARE_BPS + FEE_ENDURANCE_SHARE_BPS + FEE_ENDURANCE_SHARE_BPS,
+            10_000,
+            "the third share is the 15% burn; its rounding remainder stays in that bucket"
+        );
+
+        for bits in 0u64..=10_000 {
+            assert_compute_conserves(bits);
+            assert_supply_line_conserves(bits);
+        }
+        for shift in 0..u64::BITS {
+            let bits = 1u64
+                .checked_shl(shift)
+                .expect("power of two fits in the u64 amount");
+            assert_compute_conserves(bits);
+            assert_supply_line_conserves(bits);
+        }
+        let decade = 10_000u64;
+        let largest_aligned = u64::MAX
+            .checked_div(decade)
+            .and_then(|quot| quot.checked_mul(decade))
+            .expect("largest multiple of 10_000 fits in u64");
+        let near_max = [
+            u64::MAX.checked_sub(decade).expect("u64::MAX - 10_000"),
+            u64::MAX.checked_sub(2).expect("u64::MAX - 2"),
+            u64::MAX.checked_sub(1).expect("u64::MAX - 1"),
+            u64::MAX,
+            largest_aligned.checked_sub(1).expect("aligned fee - 1"),
+            largest_aligned,
+            largest_aligned.checked_add(1).expect("aligned fee + 1"),
+        ];
+        for bits in near_max {
+            assert_compute_conserves(bits);
+            assert_supply_line_conserves(bits);
+        }
     }
 }

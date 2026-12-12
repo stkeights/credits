@@ -21,8 +21,8 @@ members = [
 version = "0.5.7"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-immutable"
-# Never published to crates.io. xcr-core takes these crates from this repository.
+repository = "https://github.com/xcr-org/xcr-protocol"
+# Never published to crates.io. The node crates in core/ link these by path.
 publish = false
 
 [workspace.lints.rust]

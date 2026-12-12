@@ -257,3 +257,85 @@ fn amm_locks_minimum_liquidity_debits_proportionally_and_rejects_dust_drain_stat
     let dust_withdraw = liquidity(&chain, true, &m.asset_id, Amount::ZERO, 1, fee);
     assert!(!accepted(&run(&chain, &dust_withdraw, &mut state, &ctx)));
 }
+
+#[test]
+fn canonical_5_30_100_bps_tier_pools_debit_base_asset_and_report_tickers() {
+    use xcr_contracts::amm_pools::pool_key_for_tier;
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx = ctx(0);
+    let fee = ctx.min_fee;
+    let mut state = with_accounts(&[ISSUER], xcr(100));
+    let m = TokenIssue::sign_new(&chain, &ISSUER, "USDX", 100_000, 0, fee, [8; 16]).unwrap();
+    let issue = NodeRpcRequest::IssueToken {
+        asset_id: m.asset_id,
+        issuer: m.issuer,
+        issuer_pubkey: m.issuer_pubkey,
+        ticker: m.ticker,
+        total_supply: m.total_supply,
+        decimals: m.decimals,
+        fee: m.fee,
+        salt: m.salt,
+        signature_bytes: m.signature_bytes,
+    };
+    assert!(accepted(&run(&chain, &issue, &mut state, &ctx)));
+    let provider = account_keypair(&ISSUER).address();
+
+    let k5 = pool_key_for_tier(&m.asset_id, 5).unwrap();
+    let k30 = pool_key_for_tier(&m.asset_id, 30).unwrap();
+    let k100 = pool_key_for_tier(&m.asset_id, 100).unwrap();
+
+    // Deposit into 5 bps, 30 bps, and 100 bps pools of the same base token.
+    for (idx, key) in [(1u8, k5), (2u8, k30), (3u8, k100)] {
+        let salt = [idx + 20; 16];
+        let (_, provider_pubkey, tx_id, signature_bytes) =
+            sign_pool_liquidity(&chain, &ISSUER, false, &key, xcr(10), 10_000, fee, salt).unwrap();
+        let req = NodeRpcRequest::PoolLiquidity {
+            is_remove: false,
+            tx_id,
+            provider,
+            provider_pubkey,
+            asset_id: key,
+            xcr_amount: xcr(10),
+            asset_units_or_lp_shares: 10_000,
+            fee,
+            salt,
+            signature_bytes,
+        };
+        assert!(accepted(&run(&chain, &req, &mut state, &ctx)));
+    }
+
+    // All three pools debited the base token units (100,000 - 30,000 = 70,000).
+    assert_eq!(state.asset_balances[&(provider, m.asset_id)], 70_000);
+    assert!(state.liquidity_pools.contains_key(&k5));
+    assert!(state.liquidity_pools.contains_key(&k30));
+    assert!(state.liquidity_pools.contains_key(&k100));
+
+    // Snapshot formats 5 and 100 bps tiers as `USDX@5bps` and `USDX@100bps`, while 30 bps stays `USDX`.
+    let snap = crate::execute(&chain, &NodeRpcRequest::GetPoolsAndPrices, &state, &ctx).unwrap();
+    let Outcome::Answer(NodeRpcResponse::PoolsAndPricesSnapshot { pools, .. }) = snap else {
+        panic!("expected snapshot");
+    };
+    let mut labels: Vec<String> = pools.into_iter().map(|(_, t, ..)| t).collect();
+    labels.sort();
+    assert_eq!(labels, vec!["USDX", "USDX@100bps", "USDX@5bps"]);
+
+    // Withdraw from the 5 bps tier pool and confirm base token units come back.
+    let lp5 = state.amm_lp_shares[&(provider, k5)];
+    let (_, provider_pubkey, tx_id, signature_bytes) =
+        sign_pool_liquidity(&chain, &ISSUER, true, &k5, Amount::ZERO, lp5, fee, [55; 16]).unwrap();
+    let withdraw5 = NodeRpcRequest::PoolLiquidity {
+        is_remove: true,
+        tx_id,
+        provider,
+        provider_pubkey,
+        asset_id: k5,
+        xcr_amount: Amount::ZERO,
+        asset_units_or_lp_shares: lp5,
+        fee,
+        salt: [55; 16],
+        signature_bytes,
+    };
+    assert!(accepted(&run(&chain, &withdraw5, &mut state, &ctx)));
+    assert!(state.asset_balances[&(provider, m.asset_id)] > 79_000);
+}

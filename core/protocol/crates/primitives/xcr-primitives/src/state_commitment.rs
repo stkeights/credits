@@ -147,7 +147,10 @@ mod freeze_pins {
         let v1 = StateCommitment::v1(h);
         assert_eq!(v1.bit_width(), 256);
         assert_eq!(v1.as_v1_hash32(), Some(&h));
-        assert_eq!(v1.to_bytes(), StateCommitment::v1_envelope_bytes(&h).to_vec());
+        assert_eq!(
+            v1.to_bytes(),
+            StateCommitment::v1_envelope_bytes(&h).to_vec()
+        );
         assert_eq!(StateCommitment::from_bytes(&v1.to_bytes()), Some(v1));
         assert_eq!(StateCommitment::from(h), v1);
 

@@ -216,3 +216,125 @@ fn with_no_orders_a_swap_goes_to_the_pool_at_its_price() {
             .unwrap()
     );
 }
+
+#[test]
+fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal_record() {
+    use xcr_contracts::amm_pools::{pool_key_for_tier, pool_swap_out_with_fee_bps};
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx = ctx(0);
+    let fee = ctx.min_fee;
+    let mut state = with_accounts(&[ISSUER], xcr(500));
+    state.circulating_supply = xcr(500);
+
+    let m = TokenIssue::sign_new(&chain, &ISSUER, "TIER", 1_000_000, 0, fee, [9; 16]).unwrap();
+    let issue = NodeRpcRequest::IssueToken {
+        asset_id: m.asset_id,
+        issuer: m.issuer,
+        issuer_pubkey: m.issuer_pubkey,
+        ticker: m.ticker,
+        total_supply: m.total_supply,
+        decimals: m.decimals,
+        fee: m.fee,
+        salt: m.salt,
+        signature_bytes: m.signature_bytes,
+    };
+    assert!(accepted(&run(&chain, &issue, &mut state, &ctx)));
+    let trader = account_keypair(&ISSUER).address();
+
+    // Seed three tier pools (5, 30, 100 bps) with 20 XCR : 20,000 units each.
+    for (idx, tier_bps) in [(1u8, 5u16), (2u8, 30u16), (3u8, 100u16)] {
+        let key = pool_key_for_tier(&m.asset_id, tier_bps).unwrap();
+        let salt = [30 + idx; 16];
+        let (provider, provider_pubkey, tx_id, signature_bytes) =
+            sign_pool_liquidity(&chain, &ISSUER, false, &key, xcr(20), 20_000, fee, salt).unwrap();
+        let add = NodeRpcRequest::PoolLiquidity {
+            is_remove: false,
+            tx_id,
+            provider,
+            provider_pubkey,
+            asset_id: key,
+            xcr_amount: xcr(20),
+            asset_units_or_lp_shares: 20_000,
+            fee,
+            salt,
+            signature_bytes,
+        };
+        assert!(accepted(&run(&chain, &add, &mut state, &ctx)));
+    }
+
+    // Buy with 15 XCR: splitting across all 3 tier pools strictly outperforms any single tier pool!
+    let dx_buy = xcr(15).bits();
+    let single_best_buy = [5u16, 30, 100]
+        .into_iter()
+        .filter_map(|bps| pool_swap_out_with_fee_bps(xcr(20).bits(), 20_000, dx_buy, bps))
+        .max()
+        .unwrap();
+
+    let buy_req = swap(&chain, &m.asset_id, true, dx_buy, single_best_buy + 1, fee, 77);
+    let outcome = crate::execute(&chain, &buy_req, &state, &ctx).unwrap();
+    let Outcome::Write(change) = outcome else {
+        panic!("multi-tier split buy should outperform every single tier pool");
+    };
+    assert!(change.records.len() >= 2, "expected multi-leg split records");
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+
+    // Verify supply conservation after EVERY individual WAL record!
+    let units_before = state.asset_balances[&(trader, m.asset_id)];
+    for (leg_idx, rec) in change.records.iter().cloned().enumerate() {
+        let accounted_before = state.total_live_accounted_bits();
+        let supply_before = state.circulating_supply.bits();
+        state.apply_in_memory(rec, true);
+        let accounted_after = state.total_live_accounted_bits();
+        let supply_after = state.circulating_supply.bits();
+        if leg_idx == 0 {
+            assert_eq!(accounted_before - accounted_after, fee.bits() as u128);
+            assert_eq!(supply_before - supply_after, fs.burned.bits());
+        } else {
+            assert_eq!(accounted_after, accounted_before);
+            assert_eq!(supply_after, supply_before);
+        }
+    }
+    let bought_units = state.asset_balances[&(trader, m.asset_id)] - units_before;
+    assert!(bought_units > single_best_buy);
+
+    // Verify full tree recomputation matches incremental state root.
+    let inc_root = state.state_merkle_root();
+    let mut recomputed = state.clone();
+    recomputed.recompute_state_tree();
+    assert_eq!(recomputed.state_merkle_root(), inc_root);
+
+    // Sell 15,000 units back across the tier pools and check per-record supply conservation too.
+    let single_best_sell = [5u16, 30, 100]
+        .into_iter()
+        .filter_map(|bps| {
+            let p = &state.liquidity_pools[&pool_key_for_tier(&m.asset_id, bps).unwrap()];
+            pool_swap_out_with_fee_bps(p.reserve_asset, p.reserve_xcr.bits(), 15_000, bps)
+        })
+        .max()
+        .unwrap();
+    let sell_req = swap(
+        &chain,
+        &m.asset_id,
+        false,
+        15_000,
+        single_best_sell + 1,
+        fee,
+        78,
+    );
+    let Outcome::Write(sell_change) = crate::execute(&chain, &sell_req, &state, &ctx).unwrap()
+    else {
+        panic!("multi-tier split sell should outperform every single tier pool");
+    };
+    assert!(sell_change.records.len() >= 2);
+    for (leg_idx, rec) in sell_change.records.iter().cloned().enumerate() {
+        let accounted_before = state.total_live_accounted_bits();
+        state.apply_in_memory(rec, true);
+        let accounted_after = state.total_live_accounted_bits();
+        if leg_idx == 0 {
+            assert_eq!(accounted_before - accounted_after, fee.bits() as u128);
+        } else {
+            assert_eq!(accounted_after, accounted_before);
+        }
+    }
+}

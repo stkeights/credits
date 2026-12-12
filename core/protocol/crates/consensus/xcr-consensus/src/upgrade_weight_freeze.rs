@@ -38,10 +38,10 @@
 //! RecursiveZk work class (`max_zk_work_share_bps`); it must not redefine CPU weight or the 85% /
 //! 30-day legitimacy thresholds.
 
+use crate::genesis_beacon::NetworkProfile;
 use crate::governance::{
     DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS, SUPERMAJORITY_COMPUTE_BPS,
 };
-use crate::genesis_beacon::NetworkProfile;
 use crate::rules::RuleSchedule;
 use xcr_primitives::EpochId;
 
@@ -58,14 +58,8 @@ pub const MAINNET_MAX_ZK_WORK_SHARE_BPS: u16 = 3_000;
 pub fn pin_vector() -> Vec<(&'static str, u64)> {
     vec![
         ("supermajority_compute_bps", SUPERMAJORITY_COMPUTE_BPS),
-        (
-            "signaling_window_epochs",
-            DEFAULT_SIGNALING_WINDOW_EPOCHS,
-        ),
-        (
-            "activation_grace_epochs",
-            DEFAULT_ACTIVATION_GRACE_EPOCHS,
-        ),
+        ("signaling_window_epochs", DEFAULT_SIGNALING_WINDOW_EPOCHS),
+        ("activation_grace_epochs", DEFAULT_ACTIVATION_GRACE_EPOCHS),
         ("authors_to_half", AUTHORS_TO_HALF),
         ("max_author_share_bps", MAX_AUTHOR_SHARE_BPS),
         (
@@ -83,16 +77,13 @@ pub fn pin_vector() -> Vec<(&'static str, u64)> {
 pub fn mainnet_recursive_zk_class_is_capped() -> bool {
     let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let rules = schedule.rules_at(EpochId(0));
-    !rules.recursive_zk_fold_enabled
-        && rules.max_zk_work_share_bps == MAINNET_MAX_ZK_WORK_SHARE_BPS
+    !rules.recursive_zk_fold_enabled && rules.max_zk_work_share_bps == MAINNET_MAX_ZK_WORK_SHARE_BPS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::governance::{
-        ProposalState, UpgradeGovernanceEngine, effective_governance_weight,
-    };
+    use crate::governance::{ProposalState, UpgradeGovernanceEngine, effective_governance_weight};
     use xcr_ponc::{
         EpochShareDag, PoncVmConfig, canonical_cpu_share_weight, canonical_zk_share_weight,
     };

@@ -51,6 +51,7 @@ use crate::records::{
     StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle, StoredOrder,
     StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
+use crate::recurring_mandates::StoredRecurringMandate;
 use crate::trade_keys::StoredTradeKey;
 
 /// 8-byte binary header identifying a Credits v1 Write-Ahead Log.
@@ -105,6 +106,9 @@ pub const TAG_SET_PQ_POOL_FAST_STATE: u8 = 61;
 pub const TAG_SET_SIGNAL_TALLY: u8 = 62;
 /// WAL record tag for [`WalRecord::SetHolderTally`] (`docs/UPGRADES.md` §12).
 pub const TAG_SET_HOLDER_TALLY: u8 = 63;
+/// WAL record tag for [`WalRecord::UpsertRecurringMandate`] (`IFR-18`).
+/// Tag 63 is the frozen holder-consent tally, so this record takes the next tag.
+pub const TAG_UPSERT_RECURRING_MANDATE: u8 = 64;
 /// Most signalled deployments one [`WalRecord::SetSignalTally`] may carry.
 pub const MAX_SIGNAL_TALLY_ROWS: usize = 64;
 /// Most deployments one [`WalRecord::SetHolderTally`] may carry.
@@ -474,6 +478,14 @@ pub enum WalRecord {
     /// Dormant accounts moved to the cold archive, one revived from it, or the archive's whole
     /// state for compaction and sync (`TAG_ARCHIVE = 47`, `archival`).
     Archive(ArchiveRecord),
+    /// A recurring pull mandate created, pulled, undone, settled or cancelled
+    /// (`TAG_UPSERT_RECURRING_MANDATE = 64`, `recurring_mandates`).
+    UpsertRecurringMandate {
+        tx_id: Hash32,
+        mandate: StoredRecurringMandate,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+    },
 }
 
 impl WalRecord {
@@ -569,6 +581,9 @@ impl WalRecord {
                 account_updates, ..
             }
             | Self::UpsertMilestonePledge {
+                account_updates, ..
+            }
+            | Self::UpsertRecurringMandate {
                 account_updates, ..
             }
             | Self::UpsertVaultState {

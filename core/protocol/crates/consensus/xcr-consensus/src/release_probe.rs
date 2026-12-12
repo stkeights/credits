@@ -12,11 +12,10 @@ use xcr_primitives::{
 use crate::bft_dag::{BftDagEngine, DagVertex};
 use crate::btc_genesis::{
     BITCOIN_HEADER_BYTES, BITCOIN_MAINNET_POW_LIMIT_BITS, BitcoinCheckpoint,
-    MAINNET_BTC_GENESIS_CHECKPOINT,
     BitcoinGenesisChainProof, BitcoinHeaderRules, GENESIS_CHECKPOINT_MIN_LEAD_SECS,
-    MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS, bitcoin_next_work_required,
-    compact_from_bitcoin_target, expand_bitcoin_compact_target, mine_bitcoin_header_for_test,
-    verify_bitcoin_header_pow, verify_mainnet_genesis_chain,
+    MAINNET_BTC_GENESIS_CHECKPOINT, MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS,
+    bitcoin_next_work_required, compact_from_bitcoin_target, expand_bitcoin_compact_target,
+    mine_bitcoin_header_for_test, verify_bitcoin_header_pow, verify_mainnet_genesis_chain,
 };
 use crate::committee::{QuorumCommittee, QuorumMember};
 use crate::fast_path::{ConsensusError, FastPathEngine};
@@ -27,9 +26,7 @@ use crate::governance::{
 use crate::holder_consent::{
     HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS, HolderTally, holder_snapshot_epoch, holders_refuse,
 };
-use crate::rules::{
-    PRACTICE_RULES_V2_EPOCH, RuleSchedule, signalled_protocol_version,
-};
+use crate::rules::{PRACTICE_RULES_V2_EPOCH, RuleSchedule, signalled_protocol_version};
 use crate::seal_bft::{
     HandoverCertificate, HandoverVote, MAX_SEAL_TIMEOUT_MS, SealCertificate, SealEngine,
     SealEquivocation, SealPrecommit, SealProposal, SealSafetyState, SealStep, SealTimeouts,
@@ -345,8 +342,7 @@ fn holder_consent() -> Result<String, String> {
     let enc = crate::holder_consent::encode_holder_signal_op(&sealed);
     yes(
         crate::holder_consent::decode_holder_signal_op(&enc).as_ref() == Some(&sealed)
-            && crate::holder_consent::holder_signal_op_id(&enc)
-                != xcr_primitives::Hash32::ZERO,
+            && crate::holder_consent::holder_signal_op_id(&enc) != xcr_primitives::Hash32::ZERO,
         "consensus.holder_consent sealed signal bytes did not round-trip",
     )?;
     yes(
@@ -555,7 +551,9 @@ fn upgrade_weight() -> Result<String, String> {
         "consensus.upgrade_weight RecursiveZk class was not capped while the flag stays false",
     )?;
     yes(
-        pin_vector().iter().any(|(k, v)| *k == "supermajority_compute_bps" && *v == 8_500),
+        pin_vector()
+            .iter()
+            .any(|(k, v)| *k == "supermajority_compute_bps" && *v == 8_500),
         "consensus.upgrade_weight pin vector missed 85%",
     )?;
     Ok(
@@ -802,7 +800,7 @@ fn seal_votes() -> Result<String, String> {
             validator: a.address(),
             state_root: precommit.state_root,
             signature: precommit.signature.clone(),
-                reported_unix: None,
+            reported_unix: None,
         }],
     };
     yes(
@@ -819,11 +817,8 @@ fn seal_votes() -> Result<String, String> {
         "consensus.seal_bft a reserved-clock certificate did not round-trip with None",
     )?;
     yes(
-        SealCertificate::decode_from(
-            &cert_bytes[..cert_bytes.len().saturating_sub(1)],
-            &mut 0,
-        )
-        .is_none(),
+        SealCertificate::decode_from(&cert_bytes[..cert_bytes.len().saturating_sub(1)], &mut 0)
+            .is_none(),
         "consensus.seal_bft a truncated reserved-clock certificate was decoded",
     )?;
     let mut with_clock = cert.clone();

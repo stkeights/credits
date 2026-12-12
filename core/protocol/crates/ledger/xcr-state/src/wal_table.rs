@@ -59,6 +59,7 @@ use crate::inheritance::{
 use crate::key_records::{KeyRec, TAG_SET_KEY_RECORD};
 use crate::milestone_pledges::{MilestonePledge, TAG_UPSERT_MILESTONE_PLEDGE};
 use crate::offline_allowances::{Allowance, TAG_UPSERT_OFFLINE_ALLOWANCE};
+use crate::recurring_mandates::RecurringMandate;
 use crate::release_handover::{
     DAY_COMPUTE, Summary, TAG_RECORD_SEAL_COMPUTE, TAG_RESTORE_RELEASE_HANDOVER,
 };
@@ -211,6 +212,9 @@ payload_table! {
     },
     TAG_UPSERT_MILESTONE_PLEDGE => UpsertMilestonePledge {
         tx_id: Hash, pledge: MilestonePledge, fee_burned: Amt, account_updates: ACCOUNTS,
+    },
+    TAG_UPSERT_RECURRING_MANDATE => UpsertRecurringMandate {
+        tx_id: Hash, mandate: RecurringMandate, fee_burned: Amt, account_updates: ACCOUNTS,
     },
 }
 

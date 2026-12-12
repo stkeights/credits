@@ -40,6 +40,7 @@
 //! reference price, up to the payer's limit. [`NodeRpcRequest::GetPoolsAndPrices`] lists the
 //! liquidity pools and the feeds' reference prices.
 
+use xcr_contracts::amm_pools::resolve_base_asset_and_tier;
 use xcr_contracts::fiat_indexed_pay::local_currency_pay_digest;
 use xcr_contracts::free_transfers::FREE_TRANSFER_MIN_BALANCE_BITS;
 use xcr_contracts::oracle_feeds::{
@@ -65,11 +66,15 @@ pub fn pools_and_prices(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
             .filter(|p| p.total_lp_shares > 0)
             .take(24)
             .map(|p| {
-                let ticker = state
-                    .tokens
-                    .get(&p.asset_id)
-                    .map(|a| a.ticker.clone())
-                    .unwrap_or_else(|| "ASSET".to_owned());
+                let ticker = if let Some(tok) = state.tokens.get(&p.asset_id) {
+                    tok.ticker.clone()
+                } else if let Some((base_id, tier_bps)) =
+                    resolve_base_asset_and_tier(&p.asset_id, state.tokens.keys())
+                {
+                    format!("{}@{}bps", state.tokens[&base_id].ticker, tier_bps)
+                } else {
+                    "ASSET".to_owned()
+                };
                 (
                     p.asset_id,
                     ticker,
