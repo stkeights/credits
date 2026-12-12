@@ -12,7 +12,7 @@ The seed carries the version mark `xcr-cli` expects, so that program accepts the
 
 ## Build
 
-`crates/xcr-operator-keys/Cargo.toml` pins `xcr-org/xcr-immutable` and `xcr-org/xcr-core` by commit `rev` (keep sibling `xcr-immutable` and `xcr-core` checkouts alongside this directory when building with local patches).
+`crates/xcr-operator-keys/Cargo.toml` pins `xcr-org/xcr-protocol` and `xcr-org/xcr-core` by commit `rev` (keep sibling `xcr-immutable` and `xcr-core` checkouts alongside this directory when building with local patches).
 
 ```
 cargo build --release
