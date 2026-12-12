@@ -252,8 +252,8 @@ impl PreauthByteCount {
         };
         let fits = match self.received.checked_mul(PREAUTH_AMPLIFICATION) {
             Some(limit) => sum <= limit,
-            // `received` is already so large that three times it does not fit in `u64`.
-            None => true,
+            // Three times `received` does not fit. Allowing the send would drop the cap.
+            None => false,
         };
         if fits {
             self.sent = sum;
@@ -307,5 +307,12 @@ mod tests {
         tiny.note_received(4);
         assert!(!tiny.allow(COOKIE_REPLY_LEN as u64, PreauthSend::RetryCookie));
         assert!(!tiny.allow(1_000, PreauthSend::Handshake));
+    }
+
+    #[test]
+    fn preauth_refuses_when_three_times_received_does_not_fit() {
+        let mut count = PreauthByteCount::default();
+        count.note_received(u64::MAX / PREAUTH_AMPLIFICATION + 1);
+        assert!(!count.allow(1, PreauthSend::Handshake));
     }
 }

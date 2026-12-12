@@ -14,7 +14,7 @@ force today and parts are not active yet:
   two approvals, code-owner review). Until it is switched on, the maintainer commits directly to
   `main`. §10 lists the exact GitHub settings that switch it on.
 - **In force since December 2026:** reproducible builds checked by several builders (§7,
-  [REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)), and the release rule (§8,
+  [REPRODUCIBLE_BUILDS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/REPRODUCIBLE_BUILDS.md)), and the release rule (§8,
   [UPGRADES.md](UPGRADES.md) §11): the keys decide when an update can be sent. While a node's
   window is too small or too concentrated, it installs after the shadow run and compute cannot
   veto. Once the window is full and broad, it installs only with 85% of compute, a 30-day grace,
@@ -104,7 +104,7 @@ A node release, and an add, remove, or update of a core maintainer, each need au
 
 ### How a proposal works
 
-1. **Draft.** Copy [proposals/TEMPLATE.md](proposals/TEMPLATE.md) to
+1. **Draft.** Copy [proposals/TEMPLATE.md](https://github.com/xcr-org/xcr-core/blob/main/docs/proposals/TEMPLATE.md) to
    `docs/proposals/xip-draft-<short-name>.md` and open a pull request. Discussion happens on that
    pull request.
 2. **Numbered.** A maintainer gives it the next number (`XIP-0001`, `XIP-0002`, …) and renames
@@ -251,7 +251,7 @@ on any machine, CI builds every binary twice on separate machines and fails on a
 builders sign their `SHA256SUMS` with SSH keys listed in `contrib/repro/builders/allowed_signers`,
 and `scripts/publish-node-release.sh` and `publish-desktop-release.ps1` sign nothing until at
 least three listed builders agree with the release's files. Windows executables are compared
-before their Authenticode signature. [REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md) has the
+before their Authenticode signature. [REPRODUCIBLE_BUILDS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/REPRODUCIBLE_BUILDS.md) has the
 details and the steps for builders and users. Reproducible builds are a condition of every
 release ([UPGRADES.md](UPGRADES.md) §11).
 
@@ -260,7 +260,7 @@ release ([UPGRADES.md](UPGRADES.md) §11).
 ## 8. Signing and activation
 
 **From launch.** An updated version is sent only when the pinned authentication
-key and the release key have both approved it ([KEY_CEREMONY.md](KEY_CEREMONY.md) §7). The
+key and the release key have both approved it ([KEY_CEREMONY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/KEY_CEREMONY.md) §7). The
 publish script checks the builders' hashes and stops if they disagree. More than half of the
 key custodians then each approve it on their own offline machine. The ceremony starts with five, so
 that is three. The founder is spot 0 and keeps that vote. The keys are made once in an offline key ceremony and stored apart, with Shamir

@@ -32,7 +32,7 @@ Related specifications: [Whitepaper](WHITEPAPER.md) · [Consensus (`PoNC`)](CONS
 | **Quantum safety** | N/A | Institution-dependent | Draft (`BIP-360`) | Roadmapped | None | Chain-dependent | **Hybrid PQ from genesis** |
 | **Purchasing power** | Local fiat | Local fiat | Fixed 21 M cap | Variable issuance | Tail emission | Pegged to 1 fiat | **Declining schedule; work per credit** |
 
-For granular evaluations against top networks and DeFi infrastructure, see [Coin Comparison](CRYPTO_COIN_COMPARISON.md) and [Protocol Comparison](CRYPTO_PROTOCOL_COMPARISON.md).
+For granular evaluations against top networks and DeFi infrastructure, see [Coin Comparison](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_COIN_COMPARISON.md) and [Protocol Comparison](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_PROTOCOL_COMPARISON.md).
 
 ---
 

@@ -153,8 +153,9 @@ impl NodeState {
                         | NodeRpcRequest::GetSwapOffers
                         | NodeRpcRequest::GetOrderBook { .. }
                         | NodeRpcRequest::GetPoolsAndPrices
-                        | NodeRpcRequest::GetPollSummary
+                        |                     NodeRpcRequest::GetPollSummary
                         | NodeRpcRequest::GetSupplyAndContractsSummary
+                        | NodeRpcRequest::GetPeers { .. }
                 );
             if needs_cookie && !cookie_verified {
                 let cookie = self.endpoint.cookie_for(src);

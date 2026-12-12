@@ -244,14 +244,14 @@ threshold change only through a signalled deployment in a release (§3).
 
 **Why:**
 - **Coins can be bought or borrowed.** In 2022 Beanstalk lost $182 million when a flash loan
-  bought enough votes to pass a proposal paying the attacker ([HARD_LESSONS.md](HARD_LESSONS.md)).
+  bought enough votes to pass a proposal paying the attacker ([HARD_LESSONS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/HARD_LESSONS.md)).
   Compute can't be borrowed for one transaction.
 - **A vote shouldn't change your node's rules without you.** An on-chain vote that changes
   parameters changes consensus even for operators who never installed anything and disagree.
   With signalling, a change needs a release that each operator chooses to install.
 - **A lever that exists gets pulled.** On-chain control over parameters is exactly what a large
   holder, or anyone able to pressure large holders, would try to use. With no such lever, there
-  is nothing to demand ([FINANCIAL_REGULATION.md](FINANCIAL_REGULATION.md)).
+  is nothing to demand ([FINANCIAL_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md)).
 - **One route, not two.** Two mechanisms able to change the same rules could disagree, and
   operators would have to follow both.
 - **A fair launch should stay fair.** Coins are earned through compute. Letting the largest
@@ -499,7 +499,7 @@ This table is the authority on what works now.
 
 | Part | Status |
 | :--- | :--- |
-| Per-network rule schedule (`RuleSchedule`, `crates/consensus/xcr-consensus/src/rules.rs`) | **Built and enforced.** Every check reads the rules of the epoch it concerns. Mainnet's and the local development network's tables hold one entry, their genesis rules, which include recording the release handover (`records_release_handover`, §11 item 4). The practice network's adds a second (version 2, fixed at epoch 1,000,000, `PRACTICE_RULES_V2_EPOCH`) with safeguards Mainnet has from genesis: the supply line of [SUPPLY_MANAGEMENT.md](SUPPLY_MANAGEMENT.md), the pool fast path of [CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.3.1, handle release and expiry, stateless guardian keys, the heirs' claim window, pool note eras and the seal-time cap ([LONG_TERM_SUSTAINABILITY.md](LONG_TERM_SUSTAINABILITY.md) §3). |
+| Per-network rule schedule (`RuleSchedule`, `crates/consensus/xcr-consensus/src/rules.rs`) | **Built and enforced.** Every check reads the rules of the epoch it concerns. Mainnet's and the local development network's tables hold one entry, their genesis rules, which include recording the release handover (`records_release_handover`, §11 item 4). The practice network's adds a second (version 2, fixed at epoch 1,000,000, `PRACTICE_RULES_V2_EPOCH`) with safeguards Mainnet has from genesis: the supply line of [SUPPLY_MANAGEMENT.md](https://github.com/xcr-org/xcr-core/blob/main/docs/SUPPLY_MANAGEMENT.md), the pool fast path of [CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.3.1, handle release and expiry, stateless guardian keys, the heirs' claim window, pool note eras and the seal-time cap ([LONG_TERM_SUSTAINABILITY.md](LONG_TERM_SUSTAINABILITY.md) §3). |
 | Planned Mainnet deployment: shielded-pool deposits | **Decided, not defined yet.** Mainnet launches with `shielded_pool_deposits: false`, so its nodes refuse deposits into the shielded pool ([ZK_COMPLIANCE.md](ZK_COMPLIANCE.md) §3). Once an external audit of `xcr-stark` and `xcr-stark-circuits` signs off, a release adds a second `MAINNET_TABLE` entry, a signalled one (§3) that changes nothing but `shielded_pool_deposits: true`, and deposits open at the epoch it activates. The practice network and local devnets have deposits open from genesis. |
 | Fixed-epoch activation (§4) | **Built and tested** with local test schedules. Used once, on the practice network only, for the entry above; no release defines a signalled deployment yet (below). No Mainnet entry uses one. |
 | Signalled activation: 85% over 30 days, then 30 days of grace (§3) | **Built and tested; no release defines a deployment yet.** Miners set `signal_bits` in their shares, and the node adds them up at every seal (`record_epoch_share_signals`), locks in at 8,500 basis points and activates after `grace_epochs`. From the first seal of a window the tally is a ledger record (`SetSignalTally`, tag 62) and a leaf of the state root, so a restart, a compaction and a catch-up all keep it, and a node that has not seen the window cannot invent one. Before any window the record is absent and the state root is unchanged. No release defines a deployment today. |
@@ -628,7 +628,7 @@ when a node installs it, from the seals that node has seen
 
 The keys are made once, in a short session on a computer that has never been online, so
 that no private key ever touches a networked machine. Decided December 2026: the policy is 3 of
-5 hybrid keys (classical and post-quantum). [KEY_CEREMONY.md](KEY_CEREMONY.md) is the
+5 hybrid keys (classical and post-quantum). [KEY_CEREMONY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/KEY_CEREMONY.md) is the
 step-by-step script and checklist for the session, and the list of what it must produce is in
 [RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) §1, *Turning it on*.
 
@@ -651,7 +651,7 @@ step-by-step script and checklist for the session, and the list of what it must 
 Until the real policy is pinned, the key in the code is an all-zero placeholder, which no
 signature matches: no updated version installs, and the release workflow refuses to publish a Mainnet
 updated version (`official_release_authority_is_pinned`). Each later updated version follows
-[KEY_CEREMONY.md](KEY_CEREMONY.md) §7: the publish script checks that three builders reproduced
+[KEY_CEREMONY.md](https://github.com/xcr-org/xcr-core/blob/main/docs/KEY_CEREMONY.md) §7: the publish script checks that three builders reproduced
 the files, the pinned authentication key approves it, three key custodians each send one
 authorisation key, and the same script publishes. The ceremony has not been held yet.
 
@@ -753,7 +753,7 @@ Credits keeps what works there and avoids what doesn't:
   compute cannot veto. Once the window is full and broad, it installs only with 85% of compute
   and the grace period.
 - **Many builders.** Releases are built reproducibly and checked by several builders before
-  anyone signs ([GOVERNANCE.md](GOVERNANCE.md) §7, [REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)).
+  anyone signs ([GOVERNANCE.md](GOVERNANCE.md) §7, [REPRODUCIBLE_BUILDS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/REPRODUCIBLE_BUILDS.md)).
 - **Automatic updates for nodes.** Credits nodes update themselves, so that ordinary people who
   connect a computer and leave it running are not left on old software. That is only safe
   because no single stolen key or account can publish a release.

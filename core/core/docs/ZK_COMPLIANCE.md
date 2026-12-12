@@ -20,7 +20,7 @@ Regulated merchants, employers and institutions, for their part, often need assu
 - **The base layer offers private payments** (stealth addresses, section 2, and a shielded pool, section 3) and has no `freeze()` or `blacklist()` keys.
 - **Users prove what's needed, when it's needed.** A Proof of Innocence (section 4) shows that funds come from a published set of clean deposits, without revealing balances, counterparties or identity. Viewing keys let a user show an auditor their history, by choice.
 
-The regulatory side of this is covered in [FINANCIAL_REGULATION.md](FINANCIAL_REGULATION.md).
+The regulatory side of this is covered in [FINANCIAL_REGULATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md).
 
 ---
 

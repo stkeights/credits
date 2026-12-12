@@ -266,9 +266,13 @@ pub(super) fn append_stealth_memo(
         return;
     }
     let path = data_dir.join("stealth_memos.bin");
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(one_time_address.as_bytes());
-        let _ = f.write_all(&[encrypted_memo.len() as u8]);
-        let _ = f.write_all(encrypted_memo);
-    }
+    let mut bytes = match fs::read(&path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return,
+    };
+    bytes.extend_from_slice(one_time_address.as_bytes());
+    bytes.push(encrypted_memo.len() as u8);
+    bytes.extend_from_slice(encrypted_memo);
+    let _ = xcr_secrets::write_owner_only_file(&path, &bytes);
 }

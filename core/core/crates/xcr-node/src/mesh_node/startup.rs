@@ -61,9 +61,22 @@ pub fn run_mesh_peer_with_reward_pubkey(
     reward_pubkey_override: Option<PublicKey>,
 ) -> io::Result<()> {
     let mut node = build_mesh_node_state(cfg, reward_pubkey_override)?;
+    // The boot guard stays until this process has sealed, or has stayed up for one epoch.
+    // Clearing it at process start let a binary that dies in the mesh loop stay installed.
+    let boot_epoch = node.active_epoch;
+    let boot_started = Instant::now();
+    let boot_window = node.cfg.epoch_interval.max(Duration::from_secs(1));
+    let mut boot_marked = false;
     loop {
         match node.step()? {
-            Flow::Continue => {}
+            Flow::Continue => {
+                if !boot_marked
+                    && (node.active_epoch > boot_epoch || boot_started.elapsed() >= boot_window)
+                {
+                    crate::self_update::mark_boot_healthy(&node.cfg.data_dir);
+                    boot_marked = true;
+                }
+            }
             Flow::Stop => return Ok(()),
             Flow::UpgradeRestart(new_exe) => {
                 // Drop `node` first so `endpoint` closes `bind_addr` and worker pools stop cleanly!
@@ -279,7 +292,7 @@ pub(super) fn build_mesh_node_state(
     // Maps validator `author` -> `(validator_pubkey, miner_reward_account_pubkey)`.
     let mut share_meta: BTreeMap<Address, (PublicKey, PublicKey)> = BTreeMap::new();
     let non_equivocation_locks: BTreeMap<(Address, u64), Hash32> = BTreeMap::new();
-    let payment_guards = payment_guards::PaymentGuards::load(&cfg.data_dir);
+    let payment_guards = payment_guards::PaymentGuards::load(&cfg.data_dir)?;
     let mut committee: Option<QuorumCommittee> = None;
     let mut endurance_pool = SecurityEndurancePool::new();
     let mut unsettled_fee_bits: i64 = 0;
@@ -474,7 +487,6 @@ pub(super) fn build_mesh_node_state(
         }
     };
     swarm_updater.adopt_ledger_handover(ledger.release_keys_retired_at_epoch());
-    crate::self_update::mark_boot_healthy(&cfg.data_dir);
 
     println!(
         "READY bind={} peer_id={} state_root={}",

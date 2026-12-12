@@ -19,7 +19,7 @@
 
 | Item | Where |
 | :--- | :--- |
-| The rule: `KeyRecord`, `authorised_spend_key`, `may_act`, `verify_account_sig_in`, `check_key_rotation`, `check_escape_root_registration`, `key_record_commitment` | `xcr-contracts/src/key_rotation.rs` and `xcr-contracts/src/key_rotation/` (in `xcr-protocol`), specified in [FORMAL_SPECIFICATION.md](FORMAL_SPECIFICATION.md) §8.5 |
+| The rule: `KeyRecord`, `authorised_spend_key`, `may_act`, `verify_account_sig_in`, `check_key_rotation`, `check_escape_root_registration`, `key_record_commitment` | `xcr-contracts/src/key_rotation.rs` and `xcr-contracts/src/key_rotation/` (in `xcr-protocol`), specified in [FORMAL_SPECIFICATION.md](https://github.com/xcr-org/xcr-core/blob/main/docs/FORMAL_SPECIFICATION.md) §8.5 |
 | Ledger-aware forms of every helper in §2.1 (`verify_address_sig_in`, `DigitalCheque::from_bytes_in`, …); the stateless forms stay for wallets | `xcr-contracts` (in `xcr-protocol`) |
 | The record in the ledger, `LedgerState::key_records`, and its write-ahead-log record `SetKeyRecord` (tag 57) | `xcr-state/src/key_records.rs` (in `xcr-protocol`) |
 | The requests `RotateAccountKey` (213), `RegisterEscapeKey` (214), `GetKeyRecord` (215) and the reply `KeyRecordInfo` (126) | `xcr-wire-protocol/src/rpc_key_rotation.rs`, `xcr-state-transition/src/key_rotation.rs` (in `xcr-protocol`) |

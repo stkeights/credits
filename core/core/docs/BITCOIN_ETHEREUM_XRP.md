@@ -7,7 +7,7 @@
 
 This document compares **Credits (`XCR`)** against the three digital assets that define the major design archetypes in cryptocurrency: **Bitcoin** (scarce store of value), **Ethereum** (general-purpose smart-contract platform), and **XRP** (fast institutional payment rail). Sections 1–4 examine each network's architecture, where Credits improves upon it, and—just as importantly—where the incumbent holds clear advantages. Section 5 details **how a cross-chain trade stays trustless without Credits becoming an exchange, broker, or custodian**. Launch offers Bitcoin and Litecoin. Ethereum, XRP and the other coins in this section are written up here and are not offered until they have been reviewed.
 
-Related documents: [Financial Regulation](FINANCIAL_REGULATION.md) · [Quantum Readiness](QUANTUM_READINESS.md) · [Coin Comparison](CRYPTO_COIN_COMPARISON.md) · [Protocol Comparison](CRYPTO_PROTOCOL_COMPARISON.md)
+Related documents: [Financial Regulation](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md) · [Quantum Readiness](https://github.com/xcr-org/xcr-core/blob/main/docs/QUANTUM_READINESS.md) · [Coin Comparison](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_COIN_COMPARISON.md) · [Protocol Comparison](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_PROTOCOL_COMPARISON.md)
 
 ---
 
@@ -83,7 +83,7 @@ Validators stake 32 ETH each to propose and attest to blocks on a 12-second slot
 ### Weaknesses
 * **L2 fragmentation & UX friction:** End users must juggle disparate rollups, gas tokens, bridge risks, and fragmented liquidity.
 * **L1 latency & fee spikes:** ~13 minutes to finality and unpredictable base-layer gas costs during market volatility.
-* **Liquid-staking centralisation:** A handful of staking derivatives and custodial exchanges control a disproportionate share of staked ETH (see [Protocol Comparison](CRYPTO_PROTOCOL_COMPARISON.md)).
+* **Liquid-staking centralisation:** A handful of staking derivatives and custodial exchanges control a disproportionate share of staked ETH (see [Protocol Comparison](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_PROTOCOL_COMPARISON.md)).
 * **Transparent mempool & MEV extraction:** Public transaction broadcasting exposes everyday traders to sandwich attacks and predatory front-running.
 * **Smart-contract & bridge exploit surface:** Arbitrary user bytecode drives the vast majority of industry losses—FATF attributed ~76% of 2026 crypto theft volume to just two April DeFi exploits.
 * **Multi-year quantum exposure window:** Classical `secp256k1` EOAs remain exposed until at least ~2029, and indefinitely for unmigrated accounts.
@@ -150,14 +150,14 @@ Global financial regulation overwhelmingly targets **intermediaries in the flow 
 | Jurisdiction / Body | Status *(Late 2026)* | Architectural Requirement for Credits |
 | :--- | :--- | :--- |
 | **EU — MiCA** | In force since Dec 2024; licenses Crypto-Asset Service Providers (CASPs) across custody, exchange, execution, and trading platforms. Exempts services provided in a *"fully decentralised manner without any intermediary"* (currently under EC/AMLA/ECB review as of Oct 2026). | Contributors must never operate, control, curate, or monetise a trading venue. Because *"fully decentralised"* lacks a bright-line statutory test, front-end and relay boundaries require formal legal sign-off. |
-| **EU — AMLR** | Enters application **10 July 2027**; prohibits EU CASPs from maintaining accounts for anonymity-enhancing coins. | Regulated exchanges integrate exclusively with transparent **Public Accounts** (see [Financial Regulation §2.1](FINANCIAL_REGULATION.md)). |
+| **EU — AMLR** | Enters application **10 July 2027**; prohibits EU CASPs from maintaining accounts for anonymity-enhancing coins. | Regulated exchanges integrate exclusively with transparent **Public Accounts** (see [Financial Regulation §2.1](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md)). |
 | **FATF *(Global)*** | July 2026 targeted DeFi update brings arrangements into VASP scope wherever any party exercises **"control or sufficient influence"**, and flags unhosted P2P transfers for heightened scrutiny. | Eliminate all protocol control vectors over cross-chain swaps: zero admin keys, zero upgrade proxies, zero fee switches, and zero token-listing gates. |
 | **US — Developer Liability** | FinCEN (2019) exempts non-custodial software from money transmission, but recent DOJ prosecutions (Tornado Cash partial conviction in 2025 with pending retrial; Samourai guilty pleas) underscore criminal exposure where control or illicit facilitation is alleged. The *Blockchain Regulatory Certainty Act* (Jan 2026) remains unpassed. | Highest personal risk vector for contributors. Never touch keys or funds, never collect swap fees, and maintain explicit architectural documentation proving zero operational control. |
 | **US — Market Structure** | The *CLARITY Act* failed Senate cloture (49–50 on 15 Sep 2026) and expires 3 Jan 2027. The SEC's March 2026 token taxonomy and proposed *Regulation Crypto Assets* (Aug 2026) explore developer safe harbours, but federal statute remains unsettled. | Engineer strictly for the most conservative regulatory interpretation. |
 | **US — Stablecoins *(GENIUS Act)*** | OCC final rule published 21 Oct 2026 (effective **18 Jan 2027**); mandates technical freeze/seizure capabilities for permitted stablecoin issuers. | Regulated USD stablecoins cannot be issued natively on Credits' freeze-free base layer. Interoperate via **cross-chain atomic swaps** against stablecoins on their home chains instead. |
 | **United Kingdom *(FCA)*** | Final cryptoasset rules published June 2026 (authorisation gateway: 30 Sep 2026 – 28 Feb 2027; regime live **25 Oct 2027**). DeFi guidance remains under consultation. | Maintain zero regulated intermediary activities; monitor forthcoming FCA DeFi perimeter guidance. |
 
-> **Core Engineering Rule ([Financial Regulation](FINANCIAL_REGULATION.md)):** Cross-chain features belong **at the client edge**, empower users to **prove compliance selectively** rather than granting third-party protocol backdoors, and **never place contributors in possession, coordination, or profit of user trades**.
+> **Core Engineering Rule ([Financial Regulation](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md)):** Cross-chain features belong **at the client edge**, empower users to **prove compliance selectively** rather than granting third-party protocol backdoors, and **never place contributors in possession, coordination, or profit of user trades**.
 
 ---
 
@@ -207,7 +207,7 @@ The secret generator (initiator) always locks first with the **longer** timeout;
 * Because GENIUS Act and MiCA rules require regulated stablecoin issuers to maintain freeze keys—which Credits omits by principle—the later path, once a coin is offered, is an atomic swap on that coin's own network rather than a wrapped or native stablecoin on Credits.
 
 #### 6. Local Tax Disposal Exports
-* **Status:** **Built** inside the `xcr-multichain` companion wallet; **Proposed** for unified XCR wallet export ([Financial Regulation §2.7](FINANCIAL_REGULATION.md)).
+* **Status:** **Built** inside the `xcr-multichain` companion wallet; **Proposed** for unified XCR wallet export ([Financial Regulation §2.7](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md)).
 * Because cross-chain swaps constitute taxable disposals in most jurisdictions, local CSV/JSON exports pair both legs of every completed HTLC swap with timestamps and exact amounts.
 
 #### 7. Cryptographic Self-Custody Ownership Proofs (Travel Rule)
@@ -226,7 +226,7 @@ The secret generator (initiator) always locks first with the **longer** timeout;
 | **Charge UI fees, protocol spreads, or order-flow rebates on swaps** | Direct monetisation of exchange facilitation pierces non-custodial software exemptions. |
 | **Market-make or seed swap liquidity from project-controlled funds** | Constitutes dealing on own account / broker-dealer activity. |
 | **Operate fiat on-ramps or off-ramps** | Triggers money-transmission and e-money licensing. |
-| **Bundle default counterparties, escrow arbiters, or "recommended" venues** | Places contributors as active intermediaries in user transactions ([Financial Regulation §§2.4, 4.5](FINANCIAL_REGULATION.md)). |
+| **Bundle default counterparties, escrow arbiters, or "recommended" venues** | Places contributors as active intermediaries in user transactions ([Financial Regulation §§2.4, 4.5](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md)). |
 | **Promote swaps as tools to evade KYC, sanctions, or reporting** | Developer intent and marketing claims weigh heavily in criminal and civil enforcement. |
 | **Retain admin keys, pause switches, or upgrade proxies on swap contracts** | Demonstrates ongoing operational control; `CreditAtomicSwap.sol` must remain permanently ownerless and immutable. |
 
@@ -247,7 +247,7 @@ The secret generator (initiator) always locks first with the **longer** timeout;
 
 ### 5.5 Open Legal Questions *(Pre-Activation Counsel Review)*
 
-Extending the formal counsel checklist in [Financial Regulation §4](FINANCIAL_REGULATION.md), the following questions require jurisdiction-specific legal review prior to enabling P2P cross-chain offer gossip or Mainnet EVM swap contracts:
+Extending the formal counsel checklist in [Financial Regulation §4](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md), the following questions require jurisdiction-specific legal review prior to enabling P2P cross-chain offer gossip or Mainnet EVM swap contracts:
 
 1. **Unranked P2P Offer Relay:** Does gossiping peer-signed `xcroffer1_` payloads across `xcr-console` peers—with zero matching, ranking, or fee extraction—risk classification as *"operating a trading platform"* under EU MiCA or *"arranging deals in investments"* under the UK FCA perimeter?
 2. **Immutable Contract Publication:** Does authoring and publishing verified source code or deterministic deployment addresses for an ownerless, immutable `CreditAtomicSwap.sol` contract create ongoing statutory duties for contributors?

@@ -199,22 +199,22 @@ Run it as the user that owns the node; run it as root only to have it install th
 | [Upgrades](docs/UPGRADES.md) | How the rules change after launch: 85% compute signalling, P2P Merkle-swarm self-updates, emergency fixes, immutable rules, and the three workspace layers |
 | [Key rotation plan](docs/KEY_ROTATION_PLAN.md) | Key rotation as built into every node, dormant until a signalled upgrade: the switch, the inventory of who-may-act checks, and the questions to settle before activation. Not available on any network until then. |
 | [Release and operations](docs/RELEASE_AND_OPERATIONS.md) | Multi-repository release DAG, update tiers, CI invariants, `admin.cookie` IPC, and rapid-response security runbook |
-| [Naming migration](docs/NAMING_MIGRATION.md) | Canonical repository, crate, module and Rust identifier naming architecture across the 14-repository ecosystem |
-| [Key ceremony](docs/KEY_CEREMONY.md) | Step-by-step script and checklist for making the 3-of-5 release keys offline, and pinning them afterwards |
-| [Reproducible builds](docs/REPRODUCIBLE_BUILDS.md) | How anyone rebuilds a release byte for byte, how independent builders sign their hashes, and how to check a release yourself |
+| [Naming migration](https://github.com/xcr-org/xcr-core/blob/main/docs/NAMING_MIGRATION.md) | Canonical repository, crate, module and Rust identifier naming architecture across the 14-repository ecosystem |
+| [Key ceremony](https://github.com/xcr-org/xcr-core/blob/main/docs/KEY_CEREMONY.md) | Step-by-step script and checklist for making the 3-of-5 release keys offline, and pinning them afterwards |
+| [Reproducible builds](https://github.com/xcr-org/xcr-core/blob/main/docs/REPRODUCIBLE_BUILDS.md) | How anyone rebuilds a release byte for byte, how independent builders sign their hashes, and how to check a release yourself |
 | [Governance and release process](docs/GOVERNANCE.md) | Improvement proposals, pull request review, release branches and candidates, reproducible builds, signing, and the private security-fix route |
-| [Testing](docs/TESTING.md) | How the project proves the code does what the documents say: claims ledger, wiring, network, attack and long-horizon tests |
-| [Supply management](docs/SUPPLY_MANAGEMENT.md) | The supply line: why fee burns never take supply below a year of fees, its proofs and 1,000-year simulations, and the designs compared before it was chosen |
-| [Self-regulation and simulations](docs/SELF_REGULATION.md) | Living specification and 29.4-billion-epoch simulations from launch to Year 1,000 across difficulty, committee cohorts, handovers, fee rooms, endurance rationing and state hygiene |
+| [Testing](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md) | How the project proves the code does what the documents say: claims ledger, wiring, network, attack and long-horizon tests |
+| [Supply management](https://github.com/xcr-org/xcr-core/blob/main/docs/SUPPLY_MANAGEMENT.md) | The supply line: why fee burns never take supply below a year of fees, its proofs and 1,000-year simulations, and the designs compared before it was chosen |
+| [Self-regulation and simulations](https://github.com/xcr-org/xcr-core/blob/main/docs/SELF_REGULATION.md) | Living specification and 29.4-billion-epoch simulations from launch to Year 1,000 across difficulty, committee cohorts, handovers, fee rooms, endurance rationing and state hygiene |
 | [Long-term sustainability](docs/LONG_TERM_SUSTAINABILITY.md) | The long-horizon risks a currency faces over 50 to 1,000 years, the safeguard for each, and whether it is active, library only or reserved |
-| [Formal specification](docs/FORMAL_SPECIFICATION.md) | Language-independent mathematical Yellowpaper and pinned golden test vectors for future client re-implementations |
-| [Offline payments](docs/OFFLINE.md) | In-person offline payments, pre-funded allowances, and mesh relay |
-| [Quantum readiness](docs/QUANTUM_READINESS.md) | Which parts are quantum-safe, the decisions behind the migration, and the status of every item |
-| [Code efficiency and quality](docs/CODE_EFFICIENCY_AND_QUALITY.md) | Measured performance, bottlenecks, bugs found and code-quality findings, with the status of each |
-| [Financial regulation](docs/FINANCIAL_REGULATION.md) | The rules a network like Credits meets, and how it works with them without freeze keys or custody |
-| [Hard lessons](docs/HARD_LESSONS.md) | A timeline of crypto's hacks, frauds, pump-and-dumps and failed coins since 1983, the laws each produced, and what Credits takes from them |
-| [Coin comparison](docs/CRYPTO_COIN_COMPARISON.md) | The 50 largest cryptocurrencies compared with Credits |
-| [Protocol comparison](docs/CRYPTO_PROTOCOL_COMPARISON.md) | The 50 largest DeFi and infrastructure protocols, and which have Credits equivalents |
+| [Formal specification](https://github.com/xcr-org/xcr-core/blob/main/docs/FORMAL_SPECIFICATION.md) | Language-independent mathematical Yellowpaper and pinned golden test vectors for future client re-implementations |
+| [Offline payments](https://github.com/xcr-org/xcr-core/blob/main/docs/OFFLINE.md) | In-person offline payments, pre-funded allowances, and mesh relay |
+| [Quantum readiness](https://github.com/xcr-org/xcr-core/blob/main/docs/QUANTUM_READINESS.md) | Which parts are quantum-safe, the decisions behind the migration, and the status of every item |
+| [Code efficiency and quality](https://github.com/xcr-org/xcr-core/blob/main/docs/CODE_EFFICIENCY_AND_QUALITY.md) | Measured performance, bottlenecks, bugs found and code-quality findings, with the status of each |
+| [Financial regulation](https://github.com/xcr-org/xcr-core/blob/main/docs/FINANCIAL_REGULATION.md) | The rules a network like Credits meets, and how it works with them without freeze keys or custody |
+| [Hard lessons](https://github.com/xcr-org/xcr-core/blob/main/docs/HARD_LESSONS.md) | A timeline of crypto's hacks, frauds, pump-and-dumps and failed coins since 1983, the laws each produced, and what Credits takes from them |
+| [Coin comparison](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_COIN_COMPARISON.md) | The 50 largest cryptocurrencies compared with Credits |
+| [Protocol comparison](https://github.com/xcr-org/xcr-core/blob/main/docs/CRYPTO_PROTOCOL_COMPARISON.md) | The 50 largest DeFi and infrastructure protocols, and which have Credits equivalents |
 | [Bitcoin, Ethereum and XRP](docs/BITCOIN_ETHEREUM_XRP.md) | A closer comparison. Launch works with Bitcoin, and a trade never leaves your wallet |
 
 ---

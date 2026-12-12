@@ -2,7 +2,7 @@
 
 # Credits (`XCR`) — Claims Ledger
 
-This ledger maps every protocol, security, and operational guarantee made across the Credits documentation to its current implementation state and the automated tests that verify it. Serving as **Layer 1** of the verification suite ([TESTING.md](TESTING.md) §1), it is enforced on every `cargo test --workspace` run by `crates/xcr-claims`—ensuring documentation can never promise behaviour that the test suite does not prove.
+This ledger maps every protocol, security, and operational guarantee made across the Credits documentation to its current implementation state and the automated tests that verify it. Serving as **Layer 1** of the verification suite ([TESTING.md](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md) §1), it is enforced on every `cargo test --workspace` run by `crates/xcr-claims`—ensuring documentation can never promise behaviour that the test suite does not prove.
 
 **Entry Schema & Colour Legend**
 
@@ -184,7 +184,7 @@ Consequently, changing a guarantee's status requires an atomic commit updating t
 
 # Network
 
-Verified across multi-process local networks of live node instances (`crates/xcr-testnet`, [TESTING.md](TESTING.md) §3).
+Verified across multi-process local networks of live node instances (`crates/xcr-testnet`, [TESTING.md](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md) §3).
 
 ## CLAIM-NET-01: Valid fast-path payments reach unanimous finality across all peers, while underfunded transfers are rejected network-wide
 
@@ -250,7 +250,7 @@ Verified across multi-process local networks of live node instances (`crates/xcr
 
 # Attacks
 
-Adversarial exploit regressions executed against live node processes ([TESTING.md](TESTING.md) §4), covering all findings from the December 2026 security review and localnet harness testing.
+Adversarial exploit regressions executed against live node processes ([TESTING.md](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md) §4), covering all findings from the December 2026 security review and localnet harness testing.
 
 ## CLAIM-ATK-01: Catch-up synchronisation rejects uncertified state snapshots outright, preventing malicious peers from injecting forged ledgers
 
@@ -421,7 +421,7 @@ Adversarial exploit regressions executed against live node processes ([TESTING.m
 - test: crates/xcr-release/tests/reproducible_builds.rs::builders_who_disagree_stop_the_release
 - test: crates/xcr-release/tests/reproducible_builds.rs::a_release_file_that_is_not_the_reproduced_build_is_refused
 - test: crates/xcr-release/tests/reproducible_builds.rs::the_publishing_script_checks_the_builders_before_it_signs
-- note: Determinism across independent runners is verified nightly and on every build-affecting commit by `.github/workflows/reproducible.yml` (docs/REPRODUCIBLE_BUILDS.md). Mainnet release signing additionally requires ≥3 independent builder keys populated in `contrib/repro/builders/allowed_signers` (currently empty pending builder onboarding).
+- note: Determinism across independent runners is verified nightly and on every build-affecting commit by `.github/workflows/reproducible.yml` ([REPRODUCIBLE_BUILDS.md](https://github.com/xcr-org/xcr-core/blob/main/docs/REPRODUCIBLE_BUILDS.md)). Mainnet release signing additionally requires ≥3 independent builder keys populated in `contrib/repro/builders/allowed_signers` (currently empty pending builder onboarding).
 
 # Upgrades
 
