@@ -72,9 +72,9 @@ pub const CODE_PREFIX: &str = "xcrlnpay1_";
 pub const MAX_INVOICE_LEN: usize = 2_000;
 /// The longest code read: the prefix, the lock, the amount and an invoice.
 pub const MAX_CODE_LEN: usize = 2_120;
-/// How long before the invoice runs out the XCR time limit ends (core's margin in
-/// `cli_lock_xcr_to_bolt11`).
-pub const INVOICE_MARGIN_SECS: u64 = 60;
+/// How long before the invoice runs out the XCR time limit ends. 3_600 seconds is
+/// Lightning's safe inclusion gap (`SwapChain::Lightning::min_timeout_gap_secs`).
+pub const INVOICE_MARGIN_SECS: u64 = 3_600;
 /// The shortest time limit a payer locks for: with less, nobody has time to pay the invoice
 /// and claim (core's shortest swap lock, `xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS`).
 pub const MIN_LOCK_SECS: u64 = xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS;
