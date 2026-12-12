@@ -206,7 +206,7 @@ fn only_the_two_operating_system_crates_may_use_unsafe_code() {
                 if path.is_dir() {
                     dirs.push(path);
                 } else {
-                    let text = fs::read_to_string(&path).unwrap();
+                    let text = read_text(&path);
                     allows += text.matches("#[allow(unsafe_code)]").count();
                     assert!(
                         !text.contains("#![allow(unsafe_code)]"),
