@@ -16,16 +16,16 @@ default = []
 desktop-preview = ["dep:arboard", "winit/default"]
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "fbd452be87c4f98e7886e746c04302e0df2ce122" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git" }
 # Design system and Other-assets library stay in xcr-ui; this monorepo path-depends them by pin.
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "5a193ef71e28f77d24f5d3dd785ae6169e93ee71" }
-xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "5a193ef71e28f77d24f5d3dd785ae6169e93ee71" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git" }
+xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git" }
 
 egui = "0.31"
 egui-winit = { version = "0.31", default-features = false, features = ["links"] }
