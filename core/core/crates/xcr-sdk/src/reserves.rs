@@ -46,8 +46,11 @@
 //!   signed over a challenge that names this report's liability root and asset total, so a
 //!   proof can't be lifted from another report. Their balances are on chain for anyone to read.
 //!
-//! A last Bulletproof shows that assets minus liabilities is not negative, still without
-//! revealing the total owed. Each customer gets an entry ([`ReservesEntry`], `xcrreserve1_…`)
+//! A last proof shows that assets minus liabilities is not negative, still without
+//! revealing the total owed. That proof is the post-quantum STARK
+//! ([`xcr_stark_circuits::PqSolvencyProof`]), not a Curve25519 Bulletproof: a quantum
+//! computer that can open a Pedersen commitment must not be able to make an insolvent
+//! report look solvent. Each customer gets an entry ([`ReservesEntry`], `xcrreserve1_…`)
 //! that opens their own leaf, so they can check their balance was counted as it should be.
 //!
 //! Anyone can run [`verify_reserves`]; a customer also runs [`check_entry`]. Neither needs
@@ -290,6 +293,50 @@ fn check_label(label: &str) -> Result<&str, ReservesError> {
     Ok(l)
 }
 
+/// The solvency proof a published report carries: the post-quantum STARK that the hidden
+/// total owed is at most the accounts, built from the same customer balances as the leaves.
+fn pq_solvency_proof(
+    set: &LiabilitySet,
+    asset_bits: u64,
+    entropy: &[u8; 32],
+) -> Result<Vec<u8>, ReservesError> {
+    use xcr_stark::field::Fp;
+    use xcr_stark::rpo::Digest;
+
+    fn canonical_digest(bytes: &[u8; 32]) -> Digest {
+        let mut out = [Fp::ZERO; 4];
+        for (slot, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            let value = u64::from_le_bytes(*chunk) & 0xFFFF_FFFF;
+            out[slot] = Fp::new(value);
+        }
+        if out == [Fp::ZERO; 4] {
+            out[0] = Fp::new(1);
+        }
+        out
+    }
+
+    fn salt_fp(salt: &[u8; 16]) -> [Fp; 3] {
+        let a = u64::from_le_bytes(salt[..8].try_into().expect("8")) & 0xFFFF_FFFF;
+        let b = u64::from_le_bytes(salt[8..].try_into().expect("8")) & 0xFFFF_FFFF;
+        let c = (a.wrapping_mul(0x9E37) ^ b) & 0xFFFF_FFFF;
+        [Fp::new(a), Fp::new(b), Fp::new(c)]
+    }
+
+    let mut customers = Vec::with_capacity(set.entries.len());
+    for entry in &set.entries {
+        customers.push((
+            canonical_digest(&entry.tag().0),
+            entry.balance.bits(),
+            salt_fp(&entry.salt),
+        ));
+    }
+    let (tree, _) = xcr_stark_circuits::build_pq_customer_tree(&customers)
+        .map_err(|_| ReservesError::BadSurplusProof)?;
+    let proof = xcr_stark_circuits::prove_pq_solvency(&tree, asset_bits, entropy)
+        .map_err(|_| ReservesError::BadSurplusProof)?;
+    Ok(proof.to_bytes())
+}
+
 impl ReservesEntry {
     pub fn tag(&self) -> Hash32 {
         customer_tag(&self.label, self.as_of_unix, &self.salt, &self.customer_id)
@@ -524,12 +571,12 @@ impl ReservesReport {
                 .checked_add(*b)
                 .ok_or_else(|| ReservesError::Invalid("The pockets add up to too much.".into()))?;
         }
-        let surplus = asset_total
-            .checked_sub(set.total)
-            .ok_or(ReservesError::Short {
+        if asset_total < set.total {
+            return Err(ReservesError::Short {
                 assets: asset_total,
                 liabilities: set.total,
-            })?;
+            });
+        }
         let challenge = Self::challenge(&set.label, set.as_of_unix, &root, asset_total);
         let mut assets = Vec::with_capacity(wallets.len());
         for (seed, balance) in wallets {
@@ -547,16 +594,18 @@ impl ReservesReport {
                 ownership_proof,
             });
         }
-        let proof_seed = domain_hash("XCR.RESERVES.SURPLUS_SEED.V1", &[&entropy]).0;
-        let (_, surplus_proof) =
-            BulletproofRange64::prove(surplus, -set.blinding_sum, BITS, &proof_seed)
-                .ok_or(ReservesError::BadSurplusProof)?;
+        let proof_seed = domain_hash(
+            "XCR.RESERVES.SURPLUS_SEED.V1",
+            &[&entropy, set.blinding_sum.as_bytes()],
+        )
+        .0;
+        let surplus_proof = pq_solvency_proof(set, asset_total.bits(), &proof_seed)?;
         Ok(Self {
             label: set.label.clone(),
             as_of_unix: set.as_of_unix,
             leaves: set.leaves.clone(),
             assets,
-            surplus_proof: surplus_proof.to_bytes(),
+            surplus_proof,
         })
     }
 
@@ -628,8 +677,10 @@ impl ReservesReport {
                 ownership_proof,
             });
         }
-        let surplus_proof = r.take(PROOF_BYTES)?.to_vec();
-        r.end()?;
+        let surplus_proof = r.rest()?.to_vec();
+        if surplus_proof.is_empty() {
+            return Err(ReservesError::Malformed);
+        }
         Ok(Self {
             label,
             as_of_unix,
@@ -699,7 +750,7 @@ pub fn verify_reserves(
             return Err(ReservesError::BadLiabilityProof(chunk_no * 64 + bad));
         }
     }
-    let (root, liabilities) = liabilities_root(&report.leaves).ok_or(ReservesError::Malformed)?;
+    let (root, _) = liabilities_root(&report.leaves).ok_or(ReservesError::Malformed)?;
 
     // Each account counts once. Every ownership proof in a report signs the same challenge, so
     // without this an account listed ten times with one proof would count ten times.
@@ -734,13 +785,13 @@ pub fn verify_reserves(
         addresses.push(a.address);
     }
 
-    // assets·B − Σ C_i commits to assets − liabilities; its proof shows that is not negative.
-    let surplus_commit = PedersenCommitment(
-        EdwardsPoint::commit_pedersen_ct(asset_total.bits(), &Scalar::ZERO) - liabilities,
-    );
-    let surplus = BulletproofRange64::from_bytes(&report.surplus_proof, BITS)
+    // The post-quantum solvency proof: the hidden total owed is at most the accounts.
+    let proof = xcr_stark_circuits::PqSolvencyProof::from_bytes(&report.surplus_proof)
         .ok_or(ReservesError::BadSurplusProof)?;
-    if !surplus.verify(&surplus_commit, BITS) {
+    if proof.statement.public_assets_bits != asset_total.bits() {
+        return Err(ReservesError::BadSurplusProof);
+    }
+    if xcr_stark_circuits::verify_pq_solvency(&proof).is_err() {
         return Err(ReservesError::BadSurplusProof);
     }
 
@@ -867,6 +918,11 @@ impl<'a> Reader<'a> {
         (self.pos == self.raw.len())
             .then_some(())
             .ok_or(ReservesError::Malformed)
+    }
+    fn rest(&mut self) -> Result<&'a [u8], ReservesError> {
+        let s = self.raw.get(self.pos..).ok_or(ReservesError::Malformed)?;
+        self.pos = self.raw.len();
+        Ok(s)
     }
 }
 

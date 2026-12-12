@@ -48,24 +48,54 @@ impl NodeState {
 
         self.flush_log()?;
 
+        // A seal round times out only after votes that have already arrived are checked.
+        // Checking them afterwards is what drops a large committee's quorum (`CLAIM-NET-07`).
+        if let Flow::UpgradeRestart(path) = self.drain_waiting_datagrams()? {
+            return Ok(Flow::UpgradeRestart(path));
+        }
+
         if let Some(new_exe) = self.maintenance()? {
             return Ok(Flow::UpgradeRestart(new_exe));
         }
 
         self.sign_votes()?;
 
-        let (src, pkt) = match self.endpoint.recv_packet() {
-            Ok(pair) => pair,
+        match self.recv_one()? {
+            Some((src, frame)) => self.dispatch_frame(src, frame),
+            None => Ok(Flow::Continue),
+        }
+    }
+
+    /// Reads and applies every datagram already waiting, up to one round of a large committee.
+    fn drain_waiting_datagrams(&mut self) -> io::Result<Flow> {
+        for _ in 0..128 {
+            if !self.endpoint.has_pending_datagram() {
+                break;
+            }
+            match self.recv_one()? {
+                Some((src, frame)) => match self.dispatch_frame(src, frame)? {
+                    Flow::Continue => {}
+                    other => return Ok(other),
+                },
+                None => break,
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn recv_one(&mut self) -> io::Result<Option<(SocketAddr, WireFrame)>> {
+        match self.endpoint.recv_packet() {
+            Ok((src, pkt)) => Ok(Some((src, pkt.frame))),
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                return Ok(Flow::Continue);
+                Ok(None)
             }
-            Err(e) => return Err(e),
-        };
+            Err(e) => Err(e),
+        }
+    }
 
-        let frame = pkt.frame;
-
+    fn dispatch_frame(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
         match frame.channel {
             ChannelTag::P2pHandshake => self.on_handshake(src, frame),
             ChannelTag::P2pEncryptedMesh => self.on_mesh_frame(src, frame),
