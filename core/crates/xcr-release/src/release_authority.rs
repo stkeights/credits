@@ -58,17 +58,13 @@ use xcr_primitives::Hash32;
 use crate::desktop_update::{derive_hybrid_release_keypair, derive_release_signing_keypair};
 use xcr_codec::hex::{hex_decode_array, hex_encode};
 
-/// The pinned authentication key (64 hex). The field in code is `classical_pubkey`.
+/// The Curve25519 half of the launch key from `xcr-operator-keys launch-key` (64 hex).
 pub const OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX: &str =
     "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9";
 
-/// The release key (66 hex). The keyholders make it from their authentication keys. It starts
-/// with `05` when they made it together, or `04` when it is still a single authentication key.
-///
-/// `xcr-cli release-keygen` prints one keyholder's authentication key, and
-/// `xcr-cli release-policy` prints the release key.
-pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX: &str =
-    "040000000000000000000000000000000000000000000000000000000000000000";
+/// The quantum-safe half of the same `xcr-operator-keys launch-key` line (66 hex). Empty
+/// until that half is copied here. A later `k`-of-`n` release key starts with `05`.
+pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX: &str = "";
 
 /// Most signatures a `k`-of-`n` release policy may require. A manifest for an updated version of
 /// the node travels between nodes in one packet together with a chunk of the binary, and six
@@ -94,13 +90,25 @@ impl ReleaseAuthority {
         })
     }
 
-    /// The authority compiled into this build.
+    /// The authority compiled into this build. An empty release-key field keeps the launch
+    /// key and leaves the quantum-safe half absent.
     pub fn official() -> Self {
-        Self::from_hex(
+        if let Some(authority) = Self::from_hex(
             OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
             OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,
+        ) {
+            return authority;
+        }
+        let classical_pubkey = hex_decode_array::<32>(OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX)
+            .expect("the launch key is 64 hex");
+        Self::new(
+            classical_pubkey,
+            PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([0u8; 32]),
+            },
         )
-        .expect("pinned release authority is well formed")
+        .expect("the launch key is a curve point")
     }
 
     /// The authority of a single signer holding `master_seed`.
@@ -178,8 +186,12 @@ impl ReleaseAuthority {
         hex_encode(&self.classical_pubkey)
     }
 
-    /// The quantum-safe key as pinned in [`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`].
+    /// The quantum-safe key as pinned in [`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`]. Empty when
+    /// that field is empty.
     pub fn authority_key_hex(&self) -> String {
+        if self.commitment() == &[0u8; 32] {
+            return String::new();
+        }
         let mut raw = [0u8; 33];
         raw[0] = self.quantum_safe_key.scheme as u8;
         raw[1..].copy_from_slice(self.commitment());

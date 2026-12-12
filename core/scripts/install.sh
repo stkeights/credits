@@ -69,7 +69,7 @@ INSTALL_DIR="${XCR_INSTALL_DIR:-$HOME/.local/bin}"
 
 # The release authority (crates/xcr-release/src/release_authority.rs; a test keeps these equal).
 RELEASE_CLASSICAL_KEY="595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
-RELEASE_AUTHORITY_KEY="040000000000000000000000000000000000000000000000000000000000000000"
+RELEASE_AUTHORITY_KEY=""
 # xcr-release-verify for this machine: the release it is downloaded from and its SHA-256
 # (docs/RELEASE_AND_OPERATIONS.md, "Signed release archives").
 VERIFIER_TAG=""
