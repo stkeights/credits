@@ -5,7 +5,7 @@
 Credits Desktop is built the way xcr-core is: in a locked environment that gives the same bytes
 on any machine, checked by independent builders before the release keys sign anything. The
 method, what is pinned and why, is in xcr-core
-[`docs/REPRODUCIBLE_BUILDS.md`](https://github.com/xcr-org/xcr-core/blob/main/docs/REPRODUCIBLE_BUILDS.md).
+[`docs/REPRODUCIBLE_BUILDS.md`](https://github.com/xcr-org/.github/blob/main/docs/REPRODUCIBLE_BUILDS.md).
 This page lists what differs for the app.
 
 ## What is reproduced
