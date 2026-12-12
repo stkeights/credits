@@ -73,6 +73,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     daily_limit,
                     daily_spent,
                     current_day,
+                    key_record_commitment,
                     epoch,
                     authenticated_root,
                     inclusion_proof_bytes,
@@ -87,6 +88,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                                     daily_limit,
                                     daily_spent,
                                     current_day,
+                                    key_record_commitment,
                                 },
                                 &authenticated_root,
                             )
