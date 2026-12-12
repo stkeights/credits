@@ -19,7 +19,7 @@ Who decides what goes into a release, the `release/X.Y` branches, release candid
 Credits is split across dedicated repositories. The rules layer, the node and the gateway build without third-party Rust crates, shared interface code is written once, and the iOS and Android bindings are kept apart from each other and from the desktop code:
 
 ```text
-xcr-org/xcr-immutable  (tag: protocol-X.Y.Z; 14 rules crates, no external crates in Cargo.lock)
+xcr-org/xcr-protocol  (tag: protocol-X.Y.Z; 14 rules crates, no external crates in Cargo.lock)
  └──► xcr-org/xcr-core  (tag: core-X.Y.Z; 17 crates, no external third-party crates in Cargo.lock)
        ├──► xcr-org/xcr-console        (unified terminal wallet, miner & server node; install.sh / install.ps1)
        ├──► xcr-org/xcr-keys  (air-gapped custodian key utility: crates/xcr-operator-keys)
@@ -45,7 +45,7 @@ Follow these steps for a release `X.Y.Z` that crosses repositories.
    2. Commit, push `main`, tag `protocol-X.Y.Z`, and run `scripts/pin-revs.sh` in `xcr-core` (updating `Cargo.toml`, `Cargo.lock` and `contrib/repro/xcr-protocol.rev`).
 1. **`xcr-core`**
    1. Set `[workspace.package] version = "X.Y.Z"` in `Cargo.toml` and add one to `BUILD_NUMBER`.
-   2. Confirm that `Cargo.lock` contains no third-party crate (`grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-immutable'`).
+   2. Confirm that `Cargo.lock` contains no third-party crate (`grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'`).
    3. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Until the two values above are pinned, expect exactly those two tests to fail.
    4. Commit, push `main`, and push the tag `core-X.Y.Z`. Downstream repositories pin this tag.
    5. To publish CLI binaries, also push a tag that starts with `v`. `.github/workflows/release.yml` runs only on `v*` tags. It publishes `credits-<tag>-<platform>.tar.gz` (with `xcr-cli` and docs) to a GitHub Release, each with a `.sha256` file, and the verifier `xcr-release-verify-<platform>` the install scripts use. Its packaging job runs the workspace's library tests first, so it fails until both values are pinned.
@@ -154,7 +154,7 @@ Each release has an archive manifest, `credits-archives.manifest` (`XCR_ARCHIVES
 ## 2. Repository and CI invariants
 
 1. **No external crates in the rules, node or gateway.**
-   - `xcr-protocol/Cargo.lock` must contain no `source =` line, `xcr-core/Cargo.lock` only `xcr-org/xcr-immutable`, and `xcr-gateway/Cargo.lock` no `registry+` entry (its only sources are `xcr-protocol` and `xcr-core`). For `xcr-core`, the CI job `supply-chain` runs `cargo deny check` with `deny.toml`, which refuses any crate from a registry or an unlisted Git repository and any workspace crate not under Apache-2.0. For `xcr-gateway` it is a release step (§1) and can be checked by hand (`rg "registry+" Cargo.lock`).
+   - `xcr-protocol/Cargo.lock` must contain no `source =` line, `xcr-core/Cargo.lock` only `xcr-org/xcr-protocol`, and `xcr-gateway/Cargo.lock` no `registry+` entry (its only sources are `xcr-protocol` and `xcr-core`). For `xcr-core`, the CI job `supply-chain` runs `cargo deny check` with `deny.toml`, which refuses any crate from a registry or an unlisted Git repository and any workspace crate not under Apache-2.0. For `xcr-gateway` it is a release step (§1) and can be checked by hand (`rg "registry+" Cargo.lock`).
    - `xcr-protocol` and `xcr-core` both set `unsafe_code = "forbid"` for the workspace (`[workspace.lints.rust]` in `Cargo.toml`). Four crates opt out or scope `unsafe` to call the operating system: `xcr-csprng` in `xcr-protocol` (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix, and the volatile writes that wipe secrets from memory), `xcr-net-socket` in `xcr-core` (`unsafe_code = "deny"` with scoped dual-stack UDP socket setup), `xcr-gpu-sys` in `xcr-core` (optional OpenCL through `dlopen` on Linux), and `xcr-secrets` in `xcr-core` (`unsafe_code = "deny"` and allowed on one module only, `owner_only::windows_acl`, for owner-only access-control lists on Windows; a test checks that no other file in the crate uses `unsafe`). Platform bindings also live in `xcr-ios` (UIKit, Keychain, AVFoundation) and `xcr-android` (JNI, Keystore, NDK Camera2).
 2. **Bundled open-source licence notices (`cargo fetch`, not `cargo update`).**
    - `xcr-mobile`, `xcr-ios` and `xcr-android` each have `tests/licence_notices.rs` (`bundled_notices_match_*`), which checks `assets/licences.txt` against `Cargo.lock` on every `cargo test`.

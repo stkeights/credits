@@ -119,8 +119,8 @@ RULES="${XCR_IMMUTABLE_HOST:-$(dirname "$ROOT")/xcr-immutable}"
 if [ ! -f "$RULES/Cargo.toml" ]; then
     RULES="$OUT/xcr-immutable-src"
     if [ ! -d "$RULES/.git" ]; then
-        echo "==> Cloning https://github.com/xcr-org/xcr-immutable.git into $RULES"
-        git clone --quiet https://github.com/xcr-org/xcr-immutable.git "$RULES"
+        echo "==> Cloning https://github.com/xcr-org/xcr-protocol.git into $RULES"
+        git clone --quiet https://github.com/xcr-org/xcr-protocol.git "$RULES"
     fi
     if [ "$IMM_REV" != HEAD ] && ! git -C "$RULES" cat-file -e "$IMM_REV^{commit}" 2>/dev/null; then
         git -C "$RULES" fetch --quiet origin "$IMM_REV"

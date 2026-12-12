@@ -49,7 +49,7 @@ jobs:
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
-            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-immutable.git
+            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-protocol.git
             git -C ../xcr-immutable fetch --depth 1 origin "$rev"
             git -C ../xcr-immutable checkout --detach FETCH_HEAD
             [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
@@ -58,7 +58,7 @@ jobs:
               echo "::error::Release tag ${GITHUB_REF_NAME} must pin a 40-hex SHA in contrib/repro/xcr-immutable.rev"
               exit 1
             fi
-            git clone --depth 1 https://github.com/xcr-org/xcr-immutable.git ../xcr-immutable
+            git clone --depth 1 https://github.com/xcr-org/xcr-protocol.git ../xcr-immutable
           else
             echo "::error::Invalid revision '$rev' in contrib/repro/xcr-immutable.rev"
             exit 1

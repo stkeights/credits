@@ -8,7 +8,7 @@
 
 ## Overview
 
-Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **17 crates in this core repository** and the 14 rules crates in [`xcr-protocol`](https://github.com/xcr-org/xcr-immutable) (protocol primitives, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
+Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **17 crates in this core repository** and the 14 rules crates in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) (protocol primitives, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
 
 | | |
 | :--- | :--- |
@@ -25,7 +25,7 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 
 | Repository | Contents |
 | :--- | :--- |
-| **[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable)** | Zero-dependency deterministic protocol rules layer (14 crates: primitives, codecs, OS CSPRNG, post-quantum cryptography, `PoNC`, Bulletproofs, STARK engine & circuits, consensus, epoch sealing kernel, ledger state, wire protocol, contracts and state transitions; zero network sockets) |
+| **[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol)** | Zero-dependency deterministic protocol rules layer (14 crates: primitives, codecs, OS CSPRNG, post-quantum cryptography, `PoNC`, Bulletproofs, STARK engine & circuits, consensus, epoch sealing kernel, ledger state, wire protocol, contracts and state transitions; zero network sockets) |
 | **[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)** *(this repository)* | Zero-dependency core runtime (17 crates): dual-stack UDP sockets (`xcr-net-socket`), P2P mesh (`xcr-p2p`), crash-safe WAL (`xcr-wal-store`), pure node library (`xcr-node`), ledger executor (`xcr-ledger-executor`), P2P self-updater (`xcr-self-update`), wallet libraries (`xcr-sdk`, `xcr-wallet`), `xcr-cli`, verification suites and specifications (`docs/`) |
 | **[`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console)** | Unified zero-third-party-dependency 60-FPS terminal application (`xcr-console`): Wallet + Miner/Node tabs, background daemon, and headless server (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), plus Linux (`install.sh`) and Windows (`install.ps1`) source installers |
 | **[`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys)** | Air-gapped custodian key-ceremony utility (`crates/xcr-operator-keys`) |
@@ -69,7 +69,7 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 
 ## Core workspace (zero external dependencies)
 
-The rules every node must compute identically live in [xcr-immutable](https://github.com/xcr-org/xcr-immutable). This workspace keeps the node, the wallets and the verification suites, and calls those rules crates by the same names. `xcr-protocol` checks that its crates stay pure on the deterministic rules layer with zero network sockets.
+The rules every node must compute identically live in [xcr-immutable](https://github.com/xcr-org/xcr-protocol). This workspace keeps the node, the wallets and the verification suites, and calls those rules crates by the same names. `xcr-protocol` checks that its crates stay pure on the deterministic rules layer with zero network sockets.
 
 | Crate | Purpose |
 | :--- | :--- |
@@ -143,7 +143,7 @@ Building from source, described below, needs no download other than the source i
 
 ### Build from source (Rust 1.88 or later)
 
-When building offline against a sibling `../xcr-protocol` checkout instead of fetching `xcr-org/xcr-immutable` from GitHub, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1` on Windows) first.
+When building offline against a sibling `../xcr-protocol` checkout instead of fetching `xcr-org/xcr-protocol` from GitHub, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1` on Windows) first.
 
 ```bash
 # Run the full test suite, including fuzzing and multi-process network tests
@@ -225,6 +225,6 @@ Thank you for your interest in Credits. Code reviews, security reports, bug repo
 
 Credits is free and open-source software, licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`), including an explicit patent grant. Individuals, wallets, merchants, exchanges, hardware signers and app-store publishers can use, study, modify, integrate and distribute it without copyleft restrictions or a separate contributor licence agreement; see [LICENSING.md](LICENSING.md).
 
-Files copied from other projects keep their own licences, as noted beside them (for example the [RPO reference files](https://github.com/xcr-org/xcr-immutable/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
+Files copied from other projects keep their own licences, as noted beside them (for example the [RPO reference files](https://github.com/xcr-org/xcr-protocol/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
 
 Apache-2.0 does not grant trademark rights (Section 6). Use of the **Credits** and **XCR** names and the `∀` mark is covered by the [trademark and brand policy](TRADEMARK.md).

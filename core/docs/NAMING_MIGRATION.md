@@ -133,7 +133,7 @@ The `0.5.8` table above records a rename wave that briefly taught `xcr-protocol`
 
 | Live | Notes |
 | :--- | :--- |
-| **`xcr-immutable`** | Rules repo (`https://github.com/xcr-org/xcr-immutable`). Legacy docs/`protocol-X.Y.Z` tags may still say `xcr-protocol`. |
+| **`xcr-immutable`** | Rules repo (`https://github.com/xcr-org/xcr-protocol`). Legacy docs/`protocol-X.Y.Z` tags may still say `xcr-protocol`. |
 | **`xcr-ui`** (+ **`xcr-mobile`**) | Design system and phone engine. Legacy `xcr-client-shared` name retired. |
 | **`xcr-keys`** repo / **`xcr-operator-keys`** crate (+ bins `xcr-keys`, `xcr-operator-keys`) | Product string is the repo; crate keeps the operator role name. |
 | **`xcr-node`** library / **`xcr-console`** product | Replaces lore around `xcr-headless-node`. |

@@ -124,7 +124,7 @@ if [ -d "$IMMUTABLE_SRC/.git" ] || [ -f "$IMMUTABLE_SRC/HEAD" ]; then
     git -c core.autocrlf=false -c advice.detachedHead=false clone --quiet --no-local --no-checkout "$IMMUTABLE_SRC" "$IMMUTABLE_BUILD"
     git -C "$IMMUTABLE_BUILD" -c core.autocrlf=false checkout --quiet --detach "$imm_commit"
 else
-    git -c core.autocrlf=false -c advice.detachedHead=false clone --quiet https://github.com/xcr-org/xcr-immutable.git "$IMMUTABLE_BUILD"
+    git -c core.autocrlf=false -c advice.detachedHead=false clone --quiet https://github.com/xcr-org/xcr-protocol.git "$IMMUTABLE_BUILD"
     imm_commit="$(git -C "$IMMUTABLE_BUILD" rev-parse --verify "$imm_rev^{commit}")" ||
         die "xcr-immutable revision $imm_rev is not in upstream xcr-immutable"
     git -C "$IMMUTABLE_BUILD" -c core.autocrlf=false checkout --quiet --detach "$imm_commit"
@@ -188,14 +188,14 @@ glibc_check() { # <objdump> <binary>
 }
 
 # 2. Populate Cargo cache from /build/xcr-immutable when git dependencies are locked, then build offline.
-if grep -q '^source = "git+https://github.com/xcr-org/xcr-immutable.git' "$BUILD/Cargo.lock"; then
+if grep -q '^source = "git+https://github.com/xcr-org/xcr-protocol.git' "$BUILD/Cargo.lock"; then
     if [ "$imm_rev" != HEAD ] && ! grep -q "#$imm_rev\"" "$BUILD/Cargo.lock"; then
         die "Cargo.lock xcr-immutable commit does not match contrib/repro/xcr-immutable.rev ($imm_rev)"
     fi
     say "Populating Cargo git cache from $IMMUTABLE_BUILD ($imm_commit)"
     GIT_CONFIG_GLOBAL="$TMPDIR/gitconfig"
     export GIT_CONFIG_GLOBAL CARGO_NET_GIT_FETCH_WITH_CLI=true
-    git config --file "$GIT_CONFIG_GLOBAL" "url.file://$IMMUTABLE_BUILD.insteadOf" "https://github.com/xcr-org/xcr-immutable.git"
+    git config --file "$GIT_CONFIG_GLOBAL" "url.file://$IMMUTABLE_BUILD.insteadOf" "https://github.com/xcr-org/xcr-protocol.git"
     (cd "$BUILD" && cargo fetch --locked)
 fi
 

@@ -68,7 +68,7 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
         .lines()
         .filter(|l| l.starts_with("source ="))
         .filter(|l| {
-            !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-immutable.git")
+            !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
                 && !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
         })
         .collect();

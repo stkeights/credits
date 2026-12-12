@@ -1,4 +1,4 @@
-﻿# Enables (or with `-Disable`, removes) gitignored `.cargo/local-patch.toml` overrides across
+# Enables (or with `-Disable`, removes) gitignored `.cargo/local-patch.toml` overrides across
 # sibling Credits (`XCR`) repositories so local multi-repo builds use sibling checkouts offline
 # while committed `Cargo.toml` manifests stay pinned to immutable `xcr-org` Git commit SHAs.
 
@@ -165,7 +165,7 @@ foreach ($entry in $RepoKinds.GetEnumerator()) {
     foreach ($kind in $entry.Value) {
         switch ($kind) {
             "proto" {
-                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-immutable.git")) {
+                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-protocol.git")) {
                     if ($combinedText.Contains($url)) {
                         $sections += (Build-PatchSection $url $ProtoEntries)
                     }

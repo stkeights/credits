@@ -64,8 +64,8 @@ file and refuses to compile one that has two, or one whose value is not a licenc
 Run the same checks that continuous integration runs, with a stable Rust toolchain (1.88 or later). If you are developing alongside a local `../xcr-protocol` checkout, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1`) during local iteration and `sh scripts/pin-revs.sh` before opening a pull request:
 
 ```sh
-# 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-immutable is permitted)
-grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-immutable'
+# 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-protocol is permitted)
+grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'
 
 # 2. Check formatting, run Clippy on all targets with warnings as errors, and run the full test suite
 cargo fmt --all -- --check
