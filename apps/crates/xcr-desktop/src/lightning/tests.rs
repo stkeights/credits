@@ -147,19 +147,20 @@ fn an_invoices_description_is_shown_as_one_safe_line() {
 
 #[test]
 fn the_time_limit_ends_inside_the_invoice_and_within_a_day() {
-    let inv = decode_invoice(INVOICE, Network::PracticeTestnet).unwrap();
-    // A minute before the invoice runs out.
-    assert_eq!(lock_expiry(&inv, MADE + 60), Ok(MADE + 3_600 - 60));
-    // Too little left to pay safely, and after it ran out.
+    let (long, _, _) = fresh(1_000, "Rent", 0, 2 * INVOICE_MARGIN_SECS + MIN_LOCK_SECS);
+    let inv = decode_invoice(&long, Network::PracticeTestnet).unwrap();
+    let now = inv.created_unix;
+    let their = inv.expires_unix;
+    assert_eq!(lock_expiry(&inv, now), Ok(their - INVOICE_MARGIN_SECS));
     assert_eq!(
-        lock_expiry(&inv, MADE + 3_600 - 60 - MIN_LOCK_SECS + 1),
+        lock_expiry(&inv, their - INVOICE_MARGIN_SECS - MIN_LOCK_SECS + 1),
         Err(InvoiceError::TooSoon)
     );
     assert_eq!(
-        lock_expiry(&inv, MADE + 3_600 - 60 - MIN_LOCK_SECS),
-        Ok(MADE + 3_600 - 60)
+        lock_expiry(&inv, their - INVOICE_MARGIN_SECS - MIN_LOCK_SECS),
+        Ok(their - INVOICE_MARGIN_SECS)
     );
-    assert_eq!(lock_expiry(&inv, MADE + 3_600), Err(InvoiceError::Expired));
+    assert_eq!(lock_expiry(&inv, their), Err(InvoiceError::Expired));
     // An invoice for a week holds the XCR for at most a day.
     let (week, _, _) = fresh(1_000, "Rent", 0, 7 * 86_400);
     let inv = decode_invoice(&week, Network::PracticeTestnet).unwrap();
