@@ -22,7 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 xcr-mobile = { path = "../../../crates/xcr-mobile" }
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "4674ad97c82e339bc59d12ed12e529e8b25f16fe" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "5a193ef71e28f77d24f5d3dd785ae6169e93ee71" }
 log = "0.4"
 
 [target.'cfg(target_os = "ios")'.dependencies]
