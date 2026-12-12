@@ -23,5 +23,5 @@ Everything in this repository is free and open-source software, licensed under t
 `xcr-web-wallet` builds with **zero external crates.io dependencies** and **zero CDN or third-party
 JavaScript dependencies** (`Cargo.lock` contains only `xcr-web-wallet` and the pinned workspace
 crates of [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway),
-[`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable), and
+[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol), and
 [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)).

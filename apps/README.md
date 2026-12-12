@@ -54,7 +54,7 @@ xcr-web-wallet --wallet-http 127.0.0.1:8080 --open
 
 ## Related repositories
 
-- [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) — Consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates
+- [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) — Consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates
 - [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) — Runtime node (`xcr-node`), CLI (`xcr-cli`), and wallet SDK (`xcr-sdk`)
 - [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) — Headless merchant POS, HTTP 402, MCP, and payment-relay workspace (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`)
 - [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) — Keyless public network explorer and snapshotter
