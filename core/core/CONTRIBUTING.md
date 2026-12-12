@@ -5,16 +5,16 @@
 Thank you for your interest in Credits. Code reviews, security reports, bug reports and benchmark
 results are all welcome through GitHub issues and pull requests. Please report security issues
 privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new),
-never in a public issue or pull request (see [docs/SECURITY.md](docs/SECURITY.md) §5 and
-[docs/GOVERNANCE.md](docs/GOVERNANCE.md) §9).
+never in a public issue or pull request (see [docs/SECURITY.md](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) §5 and
+[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) §9).
 
 ## How changes are made
 
-[docs/GOVERNANCE.md](docs/GOVERNANCE.md) is the full process. In short:
+[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process. In short:
 
 - **Consensus changes start as a proposal.** Anything that changes what nodes compute, a message
   or record format, a parameter or the release rule needs an improvement proposal in
-  [docs/proposals/](docs/proposals/README.md) before code is merged. Apps, websites, the gateway
+  [docs/proposals/](https://github.com/xcr-org/.github/blob/main/docs/proposals/README.md) before code is merged. Apps, websites, the gateway
   and node changes outside consensus don't.
 - **Work in a fork and open a pull request against `main`.** Sign every commit
   (`git config commit.gpgsign true`, with a GPG or SSH signing key added to your GitHub
@@ -75,11 +75,11 @@ cargo test --workspace
 
 A new rules crate must be listed in `xcr-protocol`'s `crates/contracts/xcr-contracts/tests/layers.rs`, and a new crate in `xcr-core` must be added to the workspace and pass `crates/xcr-claims/tests/workspace.rs` (`unsafe_code` is forbidden everywhere except `xcr-gpu-sys`, scoped dual-stack UDP FFI modules in `xcr-net-socket`, `xcr-secrets`'s `owner_only::windows_acl` module, and `xcr-csprng` in `xcr-protocol`). A change that
 alters a message or record format that nodes already exchange or store needs network coordination;
-see [docs/UPGRADES.md](docs/UPGRADES.md), section 10.
+see [docs/UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md), section 10.
 
 Some changes span several repositories (`xcr-protocol`, `xcr-core`, `xcr-console`,
 `xcr-operator-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`,
 `xcr-client-shared`, `xcr-desktop`, `xcr-ios`, `xcr-android` and
 `xcr-web`). For the tag order (`protocol-X.Y.Z`, then `core-X.Y.Z`, then downstream consumers), keeping the bundled `assets/licences.txt` notices current with
 `cargo fetch`, and regenerating the `xcr-web` reference documents (`scripts/dev-site.rs` and
-`web/org/tools/build.rs`), see [docs/RELEASE_AND_OPERATIONS.md](docs/RELEASE_AND_OPERATIONS.md).
+`web/org/tools/build.rs`), see [docs/RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md).

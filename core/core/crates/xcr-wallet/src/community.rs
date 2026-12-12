@@ -73,7 +73,7 @@ pub use crate::community_book::{
 pub use xcr_sdk::BurnReceipt;
 
 /// Where people read how Credits' rules really change. Every poll screen links here.
-pub const UPGRADES_DOC_URL: &str = "https://github.com/xcr-org/xcr-core/blob/main/docs/UPGRADES.md";
+pub const UPGRADES_DOC_URL: &str = "https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md";
 
 /// What every poll screen says, in these words, before anything else.
 pub const POLLS_CHANGE_NO_RULE: &str = "Polls only record what people think. A poll changes no rule, and its result is never applied. Credits' rules change only through upgrades that miners signal for.";
