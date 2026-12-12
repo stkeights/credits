@@ -50,7 +50,7 @@ Every console crate lives under `crates/` and is named `xcr-console-*`, layered 
 | `xcr-console-ui` | Pure zero-I/O `Wallet` and `Miner & Node` tab views plus modal overlay | forbidden |
 | `xcr-console` | The binary: CLI routing, app state, action dispatch, modal state machine, event loop | forbidden |
 
-How those workspaces depend on each other is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Which GitHub workflow runs which test layer is [docs/testing.md](docs/testing.md). Protocol, economics, and cryptography notes live in [`xcr-core`](https://github.com/xcr-org/xcr-core/tree/main/docs) and [`xcr-immutable`](https://github.com/xcr-org/xcr-immutable).
+How those workspaces depend on each other is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Which GitHub workflow runs which test layer is [docs/testing.md](docs/testing.md). Protocol, economics, and cryptography notes live in [`xcr-core` `docs/`](https://github.com/xcr-org/xcr-core/tree/main/docs). The rules crates are the pinned [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) checkout.
 
 ## Build and install from source
 

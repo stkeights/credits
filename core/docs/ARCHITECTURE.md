@@ -1,4 +1,4 @@
-<p align="center"><img src="../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="../core/assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Credits (`XCR`) architecture standard
 
@@ -6,23 +6,19 @@
 
 This standard sets out how the repository is divided, which way a crate may depend, and where a new change is added. How a change is proved is the [testing standard](https://github.com/xcr-org/xcr-core/blob/main/docs/TESTING.md). Which workflow runs each layer in this repository is [testing.md](testing.md). The layers here are dependency layers. The five layers in that document are the proofs.
 
-The protocol, the node, and the console are one git repository. They stay three Cargo workspaces through launch, so a protocol crate cannot open a socket or take a third-party crate, and so the differential tests cannot put a crates.io dependency into the other builds.
+The console and the node are in this repository as two Cargo workspaces. The protocol crates are pinned from [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol), so a console change does not change a rule. They stay separate workspaces so a protocol crate cannot open a socket or take a third-party crate, and so the differential tests cannot put a crates.io dependency into the other builds.
 
 ---
 
-## 1. One repository, three workspaces
+## 1. Two workspaces here, protocol pinned
 
-The console, the protocol, and the node are the three Cargo workspaces. `core/tools/differential` is a fourth workspace. It is the differential tests of `xcr-crypto`.
-
-The console workspace is the `Cargo.toml` at the repository root. Its members are the six crates under `crates/`. It links `immutable/` and `core/` by path. It does not list their crates as its own members.
-
-`immutable/` is the protocol workspace: 14 crates. It opens no sockets and depends on no third-party crate. `xcr-state` does not open a socket.
+The console workspace is the `Cargo.toml` at the repository root. Its members are the six crates under `crates/`. It links `core/` by path and the protocol crates by the pinned `xcr-protocol` revision. It does not list `core/` crates as its own members.
 
 `core/` is the node workspace. It holds the node, the wallet, the command-line tool, the claims ledger, the long-horizon simulator, and the testnet harness, and the storage, network, and release crates those are built on. It depends on no third-party crate.
 
-`core/tools/differential` (package `xcr-differential`) is its own workspace, with its own `Cargo.toml` and its own `Cargo.lock`. It may depend on crates.io. It is not a member of the console workspace, of `immutable/`, or of `core/`, and it is not added to any of them.
+`core/tools/differential` (package `xcr-differential`) is its own workspace, with its own `Cargo.toml` and its own `Cargo.lock`. It may depend on crates.io. It is not a member of the console workspace or of `core/`.
 
-Do not collapse the three workspaces before launch. A later change may join those three. `core/tools/differential` stays its own workspace after that.
+Do not fold the protocol crates back into this repository. `core/tools/differential` stays its own workspace.
 
 Phone apps are `xcr-mobile`. Do not add `xcr-ios` or `xcr-android`.
 
@@ -36,23 +32,6 @@ xcr-console/
 │   ├── xcr-console-wallet/
 │   ├── xcr-console-ui/
 │   └── xcr-console/
-├── immutable/                              protocol workspace, 14 crates
-│   ├── Cargo.toml                          no sockets, no third-party crates
-│   └── crates/
-│       ├── primitives/xcr-primitives/      layer 0
-│       ├── messages/xcr-codec/             layer 0
-│       ├── sys/xcr-csprng/                 layer 0, OS edge
-│       ├── crypto/xcr-crypto/              layer 1
-│       ├── proofs/xcr-bulletproofs/        layer 1
-│       ├── proofs/xcr-stark/               layer 1
-│       ├── proofs/xcr-stark-circuits/      layer 1
-│       ├── consensus/xcr-ponc/             layer 2
-│       ├── consensus/xcr-consensus/        layer 2
-│       ├── consensus/xcr-epoch-kernel/     layer 2
-│       ├── ledger/xcr-state/               layer 2
-│       ├── contracts/xcr-contracts/        layer 2
-│       ├── contracts/xcr-state-transition/ layer 2
-│       └── messages/xcr-wire-protocol/     layer 2
 ├── core/                                   node workspace
 │   ├── Cargo.toml
 │   ├── crates/
@@ -86,11 +65,11 @@ Downward means toward layer 0. A crate depends only downward. It does not depend
 
 Layer 0 is primitives, codec, and csprng: `xcr-primitives`, `xcr-codec`, `xcr-csprng`. Layer 1 is crypto and the proofs: `xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-stark-circuits`. Layer 2 is consensus, epoch-kernel, ponc, contracts, state, state-transition, and wire: `xcr-consensus`, `xcr-epoch-kernel`, `xcr-ponc`, `xcr-contracts`, `xcr-state`, `xcr-state-transition`, `xcr-wire-protocol`. Layer 3 is durable-fs, wal, net, p2p, secrets, release, and gpu: `xcr-durable-fs`, `xcr-wal-store`, `xcr-net-socket`, `xcr-p2p`, `xcr-secrets`, `xcr-release`, `xcr-gpu-sys`. Layer 4 is ledger-executor, node, self-update, sdk, and wallet: `xcr-ledger-executor`, `xcr-node`, `xcr-self-update`, `xcr-sdk`, `xcr-wallet`. Layer 5 is the command-line tool, the console crates, testnet, sim, claims, and bench-fuzz: `xcr-cli`, the six crates under `crates/`, `xcr-testnet`, `xcr-sim`, `xcr-claims`, `xcr-bench-fuzz`.
 
-`unsafe` is forbidden. Each of the three workspaces sets `unsafe_code = "forbid"`. The exceptions are the operating-system and GPU edges that already exist: `xcr-csprng` (the operating-system random source and the memory wipe), `xcr-net-socket` (sockets), `xcr-secrets` (only `owner_only::windows_acl`), `xcr-gpu-sys` (OpenCL), and `xcr-console-sys` (the terminal). `xcr-gpu-sys` and `xcr-console-sys` allow `unsafe` for the whole crate, because the crate is the edge. The other three deny it and allow it only on those calls. A new crate does not relax the forbid.
+`unsafe` is forbidden. The console workspace and the core workspace set `unsafe_code = "forbid"`, and so does `xcr-protocol`. The exceptions are the operating-system and GPU edges that already exist: `xcr-csprng` (the operating-system random source and the memory wipe), `xcr-net-socket` (sockets), `xcr-secrets` (only `owner_only::windows_acl`), `xcr-gpu-sys` (OpenCL), and `xcr-console-sys` (the terminal). `xcr-gpu-sys` and `xcr-console-sys` allow `unsafe` for the whole crate, because the crate is the edge. The other three deny it and allow it only on those calls. A new crate does not relax the forbid.
 
-The release profile in the console workspace, in `immutable/`, and in `core/` sets `overflow-checks = true`.
+The release profile in the console workspace and in `core/` sets `overflow-checks = true`.
 
-A wire tag or a WAL tag changes only with a new version and a blessed vector. The wire vectors are `immutable/crates/messages/xcr-wire-protocol/tests/vectors/rpc_wire.txt` and `p2p_wire.txt` beside it. The WAL vector is `immutable/crates/ledger/xcr-state/tests/vectors/wal_records.txt`. Blessing the vector means running the pinning test with `XCR_BLESS_VECTORS=1` and committing that file in the same change.
+A wire tag or a WAL tag changes only with a new version and a blessed vector. Those vectors live in the pinned `xcr-protocol` repository, beside `xcr-wire-protocol` (`rpc_wire.txt`, `p2p_wire.txt`) and `xcr-state` (`wal_records.txt`). Blessing a vector means running the pinning test with `XCR_BLESS_VECTORS=1` and committing that file in the same change.
 
 ## 3. Where a change is added
 
@@ -98,7 +77,7 @@ New node behaviour goes through an existing module under `core/crates/xcr-node/s
 
 ## 4. What GitHub runs
 
-GitHub Actions reads workflows only from `.github/workflows` at the repository root. The files under `core/.github` and `immutable/.github` are not runs.
+GitHub Actions reads workflows only from `.github/workflows` at the repository root. The files under `core/.github` are not runs.
 
 `.github/workflows/protocol.yml` runs the claims ledger and the crate tests. `.github/workflows/nightly.yml`, when that file is present, runs the simulator, the differential workspace, and the network harness. It is not in the tree above. `.github/workflows/build.yml` builds the console on a tag that matches `v*`. `.github/workflows/chaos-launch-soak.yml` is started by hand.
 
