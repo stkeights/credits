@@ -77,6 +77,14 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout the document library
+        shell: bash
+        run: |
+          set -eu
+          if [ ! -f ../.github/docs/CLAIMS.md ]; then
+            git clone --depth 1 https://github.com/xcr-org/.github.git ../.github
+          fi
+
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
         with:

@@ -104,7 +104,7 @@ The rules every node must compute identically live in [xcr-immutable](https://gi
 | `crates/xcr-wallet` | Wallet library that holds a wallet file and talks to a node; shared by the apps, the gateway and `xcr-cli` |
 | `crates/xcr-cli` | Command-line wallet, exchange, swap, release-signing, P2P swarm release seeding, and audit tools |
 | `crates/xcr-bench-fuzz` | Fuzzing and Byzantine-fault simulations |
-| `crates/xcr-claims` | The claims ledger check: every documented claim in `docs/CLAIMS.md` names its status and the tests that prove it (testing layer 1) |
+| `crates/xcr-claims` | The claims ledger check: every documented claim in the [claims ledger](https://github.com/xcr-org/.github/blob/main/docs/CLAIMS.md) names its status and the tests that prove it (testing layer 1) |
 | `crates/xcr-sim` | Deterministic long-horizon simulations of the economic and permanent rules over 1,000 years and more (testing layer 5) |
 | `crates/xcr-testnet` | Network and attack tests: a private network of real node processes on one machine, behind an impairment relay (`network_impairment`) that adds latency and packet loss and splits the network (testing layers 3 and 4) |
 
@@ -135,7 +135,7 @@ notepad install.ps1                  # read it
 $env:XCR_VERSION = "<tag>"; powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Credits Console (`xcr-console`, the terminal wallet, miner, and server node) is built from source. Clone [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console), then run `sh install.sh` on Linux or `.\install.ps1` on Windows. The steps are in [Getting started](docs/GETTING_STARTED.md).
+Credits Console (`xcr-console`, the terminal wallet, miner, and server node) is built from source. Clone [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console), then run `sh install.sh` on Linux or `.\install.ps1` on Windows. The steps are in [Getting started](https://github.com/xcr-org/.github/blob/main/docs/GETTING_STARTED.md).
 
 What these commands trust: the script as it is at that tag. It installs the updated version `XCR_VERSION` names (without it, the newest updated version on a channel, `XCR_CHANNEL`, `testnet` until Mainnet launches, named by a signed archive manifest), and checks the manifest and the archive with `xcr-release-verify`, a small program whose SHA-256 the script pins, under the authentication key and the release key the script pins. A forged or changed archive is refused even if whoever changed it also changed the checksum next to it. **Until the release key is pinned** (it is not yet) there is no authorisation key to check: for a testnet updated version the script says so in a warning and checks the archive only against the SHA-256 file published with that [updated version](https://github.com/xcr-org/xcr-core/releases), which catches a damaged download but not a forged one. **A Mainnet updated version is never installed that way:** asked for the `mainnet` channel or a tag without `testnet` in it, a script that can't check the authentication key and the release key installs nothing and exits with status 1.
 
@@ -190,38 +190,38 @@ Run it as the user that owns the node; run it as root only to have it install th
 
 | Document | What it covers |
 | :--- | :--- |
-| [Getting started](docs/GETTING_STARTED.md) | Installing and using Credits wallets, exchange, Safety Vault and earning |
-| [Whitepaper](docs/WHITEPAPER.md) | The full technical design: money, consensus, cryptography and self-custody |
-| [Blueprint](docs/BLUEPRINT.md) | The architecture, how Credits compares with other payment systems, and the code layout |
-| [Consensus](docs/CONSENSUS_PONC.md) | Proof of Network Compute, the reward ledger, committees and settlement |
-| [Privacy and compliance](docs/ZK_COMPLIANCE.md) | Stealth addresses, confidential amounts, the shielded pool, Proofs of Innocence and receipts |
-| [Security](docs/SECURITY.md) | Memory safety, constant-time cryptography, the threat model and how to verify it |
-| [Upgrades](docs/UPGRADES.md) | How the rules change after launch: 85% compute signalling, P2P Merkle-swarm self-updates, emergency fixes, immutable rules, and the three workspace layers |
-| [Key rotation plan](docs/KEY_ROTATION_PLAN.md) | Key rotation as built into every node, dormant until a signalled upgrade: the switch, the inventory of who-may-act checks, and the questions to settle before activation. Not available on any network until then. |
-| [Release and operations](docs/RELEASE_AND_OPERATIONS.md) | Multi-repository release DAG, update tiers, CI invariants, `admin.cookie` IPC, and rapid-response security runbook |
-| [Naming migration](docs/NAMING_MIGRATION.md) | Canonical repository, crate, module and Rust identifier naming architecture across the 14-repository ecosystem |
-| [Key ceremony](docs/KEY_CEREMONY.md) | Step-by-step script and checklist for making the 3-of-5 release keys offline, and pinning them afterwards |
-| [Reproducible builds](docs/REPRODUCIBLE_BUILDS.md) | How anyone rebuilds a release byte for byte, how independent builders sign their hashes, and how to check a release yourself |
-| [Governance and release process](docs/GOVERNANCE.md) | Improvement proposals, pull request review, release branches and candidates, reproducible builds, signing, and the private security-fix route |
-| [Testing](docs/TESTING.md) | How the project proves the code does what the documents say: claims ledger, wiring, network, attack and long-horizon tests |
-| [Supply management](docs/SUPPLY_MANAGEMENT.md) | The supply line: why fee burns never take supply below a year of fees, its proofs and 1,000-year simulations, and the designs compared before it was chosen |
-| [Self-regulation and simulations](docs/SELF_REGULATION.md) | Living specification and 29.4-billion-epoch simulations from launch to Year 1,000 across difficulty, committee cohorts, handovers, fee rooms, endurance rationing and state hygiene |
-| [Long-term sustainability](docs/LONG_TERM_SUSTAINABILITY.md) | The long-horizon risks a currency faces over 50 to 1,000 years, the safeguard for each, and whether it is active, library only or reserved |
-| [Formal specification](docs/FORMAL_SPECIFICATION.md) | Language-independent mathematical Yellowpaper and pinned golden test vectors for future client re-implementations |
-| [Offline payments](docs/OFFLINE.md) | In-person offline payments, pre-funded allowances, and mesh relay |
-| [Quantum readiness](docs/QUANTUM_READINESS.md) | Which parts are quantum-safe, the decisions behind the migration, and the status of every item |
-| [Code efficiency and quality](docs/CODE_EFFICIENCY_AND_QUALITY.md) | Measured performance, bottlenecks, bugs found and code-quality findings, with the status of each |
-| [Financial regulation](docs/FINANCIAL_REGULATION.md) | The rules a network like Credits meets, and how it works with them without freeze keys or custody |
-| [Hard lessons](docs/HARD_LESSONS.md) | A timeline of crypto's hacks, frauds, pump-and-dumps and failed coins since 1983, the laws each produced, and what Credits takes from them |
-| [Coin comparison](docs/CRYPTO_COIN_COMPARISON.md) | The 50 largest cryptocurrencies compared with Credits |
-| [Protocol comparison](docs/CRYPTO_PROTOCOL_COMPARISON.md) | The 50 largest DeFi and infrastructure protocols, and which have Credits equivalents |
-| [Bitcoin, Ethereum and XRP](docs/BITCOIN_ETHEREUM_XRP.md) | A closer comparison. Launch works with Bitcoin, and a trade never leaves your wallet |
+| [Getting started](https://github.com/xcr-org/.github/blob/main/docs/GETTING_STARTED.md) | Installing and using Credits wallets, exchange, Safety Vault and earning |
+| [Whitepaper](https://github.com/xcr-org/.github/blob/main/docs/WHITEPAPER.md) | The full technical design: money, consensus, cryptography and self-custody |
+| [Blueprint](https://github.com/xcr-org/.github/blob/main/docs/BLUEPRINT.md) | The architecture, how Credits compares with other payment systems, and the code layout |
+| [Consensus](https://github.com/xcr-org/.github/blob/main/docs/CONSENSUS_PONC.md) | Proof of Network Compute, the reward ledger, committees and settlement |
+| [Privacy and compliance](https://github.com/xcr-org/.github/blob/main/docs/ZK_COMPLIANCE.md) | Stealth addresses, confidential amounts, the shielded pool, Proofs of Innocence and receipts |
+| [Security](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) | Memory safety, constant-time cryptography, the threat model and how to verify it |
+| [Upgrades](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md) | How the rules change after launch: 85% compute signalling, P2P Merkle-swarm self-updates, emergency fixes, immutable rules, and the three workspace layers |
+| [Key rotation plan](https://github.com/xcr-org/.github/blob/main/docs/KEY_ROTATION_PLAN.md) | Key rotation as built into every node, dormant until a signalled upgrade: the switch, the inventory of who-may-act checks, and the questions to settle before activation. Not available on any network until then. |
+| [Release and operations](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md) | Multi-repository release DAG, update tiers, CI invariants, `admin.cookie` IPC, and rapid-response security runbook |
+| [Naming migration](https://github.com/xcr-org/.github/blob/main/docs/NAMING_MIGRATION.md) | Canonical repository, crate, module and Rust identifier naming architecture across the 14-repository ecosystem |
+| [Key ceremony](https://github.com/xcr-org/.github/blob/main/docs/KEY_CEREMONY.md) | Step-by-step script and checklist for making the 3-of-5 release keys offline, and pinning them afterwards |
+| [Reproducible builds](https://github.com/xcr-org/.github/blob/main/docs/REPRODUCIBLE_BUILDS.md) | How anyone rebuilds a release byte for byte, how independent builders sign their hashes, and how to check a release yourself |
+| [Governance and release process](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) | Improvement proposals, pull request review, release branches and candidates, reproducible builds, signing, and the private security-fix route |
+| [Testing](https://github.com/xcr-org/.github/blob/main/docs/TESTING.md) | How the project proves the code does what the documents say: claims ledger, wiring, network, attack and long-horizon tests |
+| [Supply management](https://github.com/xcr-org/.github/blob/main/docs/SUPPLY_MANAGEMENT.md) | The supply line: why fee burns never take supply below a year of fees, its proofs and 1,000-year simulations, and the designs compared before it was chosen |
+| [Self-regulation and simulations](https://github.com/xcr-org/.github/blob/main/docs/SELF_REGULATION.md) | Living specification and 29.4-billion-epoch simulations from launch to Year 1,000 across difficulty, committee cohorts, handovers, fee rooms, endurance rationing and state hygiene |
+| [Long-term sustainability](https://github.com/xcr-org/.github/blob/main/docs/LONG_TERM_SUSTAINABILITY.md) | The long-horizon risks a currency faces over 50 to 1,000 years, the safeguard for each, and whether it is active, library only or reserved |
+| [Formal specification](https://github.com/xcr-org/.github/blob/main/docs/FORMAL_SPECIFICATION.md) | Language-independent mathematical Yellowpaper and pinned golden test vectors for future client re-implementations |
+| [Offline payments](https://github.com/xcr-org/.github/blob/main/docs/OFFLINE.md) | In-person offline payments, pre-funded allowances, and mesh relay |
+| [Quantum readiness](https://github.com/xcr-org/.github/blob/main/docs/QUANTUM_READINESS.md) | Which parts are quantum-safe, the decisions behind the migration, and the status of every item |
+| [Code efficiency and quality](https://github.com/xcr-org/.github/blob/main/docs/CODE_EFFICIENCY_AND_QUALITY.md) | Measured performance, bottlenecks, bugs found and code-quality findings, with the status of each |
+| [Financial regulation](https://github.com/xcr-org/.github/blob/main/docs/FINANCIAL_REGULATION.md) | The rules a network like Credits meets, and how it works with them without freeze keys or custody |
+| [Hard lessons](https://github.com/xcr-org/.github/blob/main/docs/HARD_LESSONS.md) | A timeline of crypto's hacks, frauds, pump-and-dumps and failed coins since 1983, the laws each produced, and what Credits takes from them |
+| [Coin comparison](https://github.com/xcr-org/.github/blob/main/docs/CRYPTO_COIN_COMPARISON.md) | The 50 largest cryptocurrencies compared with Credits |
+| [Protocol comparison](https://github.com/xcr-org/.github/blob/main/docs/CRYPTO_PROTOCOL_COMPARISON.md) | The 50 largest DeFi and infrastructure protocols, and which have Credits equivalents |
+| [Bitcoin, Ethereum and XRP](https://github.com/xcr-org/.github/blob/main/docs/BITCOIN_ETHEREUM_XRP.md) | A closer comparison. Launch works with Bitcoin, and a trade never leaves your wallet |
 
 ---
 
 ## Contributing and licence
 
-Thank you for your interest in Credits. Code reviews, security reports, bug reports and benchmark results are all welcome through GitHub issues and pull requests. Please report security issues privately (see [docs/SECURITY.md](docs/SECURITY.md)). Before contributing, read [CONTRIBUTING.md](CONTRIBUTING.md); [docs/GOVERNANCE.md](docs/GOVERNANCE.md) describes how changes are proposed, reviewed and released.
+Thank you for your interest in Credits. Code reviews, security reports, bug reports and benchmark results are all welcome through GitHub issues and pull requests. Please report security issues privately (see [docs/SECURITY.md](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md)). Before contributing, read [CONTRIBUTING.md](CONTRIBUTING.md); [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) describes how changes are proposed, reviewed and released.
 
 Credits is free and open-source software, licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`), including an explicit patent grant. Individuals, wallets, merchants, exchanges, hardware signers and app-store publishers can use, study, modify, integrate and distribute it without copyleft restrictions or a separate contributor licence agreement; see [LICENSING.md](LICENSING.md).
 

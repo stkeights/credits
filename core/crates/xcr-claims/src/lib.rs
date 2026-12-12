@@ -434,9 +434,53 @@ fn block_around(lines: &[&str], at: usize) -> String {
     lines[start..end].join("\n")
 }
 
+/// Where the protocol documents live.
+///
+/// A tree that still has `docs/CLAIMS.md` (the temporary fixtures included) is its own document
+/// root. A code checkout does not keep a second copy: it reads `xcr-org/.github` from
+/// `XCR_ORG_DOCS`, or from a sibling or ancestor `.github` directory that has `profile/` and the
+/// ledger. Fixture directories have no `Cargo.toml`, so the search stays inside them.
+pub fn document_root(code_root: &Path) -> PathBuf {
+    if code_root.join(LEDGER_PATH).is_file() || !code_root.join("Cargo.toml").is_file() {
+        return code_root.to_path_buf();
+    }
+    if let Some(from_env) = std::env::var_os("XCR_ORG_DOCS") {
+        let path = PathBuf::from(from_env);
+        if path.join(LEDGER_PATH).is_file() {
+            return path;
+        }
+        if path.join("CLAIMS.md").is_file()
+            && let Some(parent) = path.parent()
+        {
+            return parent.to_path_buf();
+        }
+    }
+    let mut dir = code_root.to_path_buf();
+    for _ in 0..8 {
+        let org = dir.join(".github");
+        if org.join(LEDGER_PATH).is_file() && org.join("profile").is_dir() {
+            return org;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    code_root.to_path_buf()
+}
+
+/// A document path from the ledger. Files that still live in the code repository (its README,
+/// licence and trademark) are read there. Protocol documents are read from [`document_root`].
+fn resolve_doc(code_root: &Path, rel: &str) -> PathBuf {
+    let local = code_root.join(rel);
+    if local.is_file() {
+        return local;
+    }
+    document_root(code_root).join(rel)
+}
+
 fn check_doc(root: &Path, claim: &Claim, doc: &DocRef, problems: &mut Vec<String>) {
     let who = format!("{} ({})", claim.id, doc.path);
-    let Ok(text) = fs::read_to_string(root.join(&doc.path)) else {
+    let Ok(text) = fs::read_to_string(resolve_doc(root, &doc.path)) else {
         problems.push(format!("{who}: the document does not exist"));
         return;
     };
@@ -744,7 +788,7 @@ fn tagged_tests(root: &Path, problems: &mut Vec<String>, ledger: &Ledger) {
 
 /// Runs every check against the repository at `root`. An empty list means the ledger holds.
 pub fn check(root: &Path) -> Vec<String> {
-    let text = match fs::read_to_string(root.join(LEDGER_PATH)) {
+    let text = match fs::read_to_string(document_root(root).join(LEDGER_PATH)) {
         Ok(t) => t,
         Err(e) => return vec![format!("{LEDGER_PATH}: {e}")],
     };
@@ -805,8 +849,9 @@ pub fn check_ledger(root: &Path, ledger: &Ledger) -> Vec<String> {
         }
     }
     tagged_tests(root, &mut problems, ledger);
-    for doc in markdown_files(&root.join("docs")) {
-        let rel = relative(root, &doc);
+    let docs = document_root(root);
+    for doc in markdown_files(&docs.join("docs")) {
+        let rel = relative(&docs, &doc);
         let Ok(text) = fs::read_to_string(&doc) else {
             continue;
         };
