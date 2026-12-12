@@ -194,18 +194,59 @@ impl NodeState {
                     },
                 );
                 self.ask_for_genesis_proof();
-                for sh in self.share_dag.shares() {
-                    if let Some(&(val_pk, rew_pk)) = self.share_meta.get(&sh.author) {
-                        broadcast_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            None,
-                            &P2pMessage::GossipShare {
-                                share: sh.clone(),
-                                author_pubkey: val_pk,
-                                reward_pubkey: rew_pk,
-                            },
-                        );
+                if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
+                    for sh in self.share_dag.shares() {
+                        if let Some(&(val_pk, rew_pk)) = self.share_meta.get(&sh.author) {
+                            broadcast_encrypted(
+                                &mut self.endpoint,
+                                &mut self.sessions,
+                                None,
+                                &P2pMessage::GossipShare {
+                                    share: sh.clone(),
+                                    author_pubkey: val_pk,
+                                    reward_pubkey: rew_pk,
+                                },
+                            );
+                        }
+                    }
+                } else if !self.standby_locked {
+                    let share_ids: Vec<Hash32> = self
+                        .share_dag
+                        .shares()
+                        .iter()
+                        .filter(|sh| self.share_meta.contains_key(&sh.author))
+                        .map(|sh| sh.id)
+                        .collect();
+                    if !share_ids.is_empty() {
+                        let ready_socks: Vec<SocketAddr> = self
+                            .sessions
+                            .iter()
+                            .filter(|(_, p)| p.hello.is_some())
+                            .map(|(&a, _)| a)
+                            .collect();
+                        let (eager_socks, _) =
+                            self.sketch_tracker.partition_peers(&ready_socks, None);
+                        for peer_sock in eager_socks {
+                            if let Some(remote_peer) =
+                                self.sessions.get(&peer_sock).map(|p| p.address)
+                            {
+                                let salt_nonce = self.sketch_tracker.alloc_salt_nonce();
+                                let sketch = xcr_p2p::build_sketch(
+                                    &self.local_address,
+                                    &remote_peer,
+                                    xcr_p2p::GOSSIP_SKETCH_KIND_SHARES,
+                                    self.active_epoch,
+                                    salt_nonce,
+                                    &share_ids,
+                                );
+                                let _ = send_encrypted(
+                                    &mut self.endpoint,
+                                    &mut self.sessions,
+                                    peer_sock,
+                                    &sketch,
+                                );
+                            }
+                        }
                     }
                 }
             } else {

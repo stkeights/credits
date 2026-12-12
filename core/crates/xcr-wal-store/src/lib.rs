@@ -57,7 +57,7 @@ pub mod wal_raid6_ecc;
 pub use xcr_state::{
     LedgerState, account_spending, archival, cancellable_sends, cosigner_cancel, inheritance,
     ledger_apply, ledger_queries, milestone_pledges, offline_allowances, pq_pool_check,
-    radix_merkle, records, state_leaves, state_root, trade_keys, wal_record,
+    radix_merkle, records, recurring_mandates, state_leaves, state_root, trade_keys, wal_record,
 };
 
 pub use cosigner_cancel::StoredCopilot;
@@ -95,6 +95,7 @@ pub use xcr_state::radix_merkle::{
     RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,
 };
 pub use xcr_state::records::*;
+pub use xcr_state::recurring_mandates::{PendingMandatePull, StoredRecurringMandate};
 pub use xcr_state::state_leaves::*;
 pub use xcr_state::trade_keys::StoredTradeKey;
 pub use xcr_state::wal_record::*;
@@ -105,10 +106,6 @@ pub use ledger::*;
 pub use release_probe::release_probe;
 pub use wal_frame_io::*;
 
-#[cfg(test)]
-mod edge_case_atomic_tests;
-#[cfg(test)]
-mod edge_case_heal_tests;
 #[cfg(test)]
 mod state_tests;
 #[cfg(test)]

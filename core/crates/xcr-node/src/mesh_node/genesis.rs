@@ -34,7 +34,26 @@
 
 //! Epoch 0 unlock: the Bitcoin genesis proof, asking peers for it and the unlock RPCs.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
+
+/// Set for this process by `--rehearse-genesis-standby`. Mainnet and Testnet ignore it.
+static DEVNET_GENESIS_STANDBY_REHEARSAL: AtomicBool = AtomicBool::new(false);
+
+/// Enables the LocalDevnet genesis-standby rehearsal for this process.
+///
+/// A rehearsal node stays at Epoch 0 with zero supply until a header chain verifies against the
+/// compiled-in devnet rehearsal checkpoint. Mainnet still unlocks only through
+/// [`VerifiableGenesisBeacon::from_mainnet_bitcoin_chain`].
+pub fn set_devnet_genesis_standby_rehearsal(enabled: bool) {
+    DEVNET_GENESIS_STANDBY_REHEARSAL.store(enabled, Ordering::Relaxed);
+}
+
+pub(super) fn devnet_genesis_standby_rehearsal(network: NetworkProfile) -> bool {
+    DEVNET_GENESIS_STANDBY_REHEARSAL.load(Ordering::Relaxed)
+        && network == NetworkProfile::LocalDevnet
+}
 
 /// A node in genesis standby asks one peer for the genesis proof this often.
 pub(super) const GENESIS_PROOF_ASK_INTERVAL: Duration = Duration::from_secs(5);
@@ -74,11 +93,21 @@ impl NodeState {
         proof: &BitcoinGenesisChainProof,
         heard_from: Option<SocketAddr>,
     ) -> Result<GenesisProofVerdict, &'static str> {
+        let rehearse = devnet_genesis_standby_rehearsal(self.cfg.network);
         let verdict = judge_genesis_proof(
             self.standby_locked,
             self.genesis_proof.as_ref(),
             proof,
-            |p| VerifiableGenesisBeacon::from_mainnet_bitcoin_chain(current_unix_secs(), p),
+            |p| {
+                if rehearse {
+                    VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(
+                        current_unix_secs(),
+                        p,
+                    )
+                } else {
+                    VerifiableGenesisBeacon::from_mainnet_bitcoin_chain(current_unix_secs(), p)
+                }
+            },
         )?;
         if let GenesisProofVerdict::Unlock { beacon, unlock, .. } = &verdict {
             self.unlock_epoch0(beacon, unlock.clone());

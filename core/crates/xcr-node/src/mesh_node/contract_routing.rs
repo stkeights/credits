@@ -228,6 +228,10 @@ pub(super) fn is_contract_request(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::RotateAccountKey(_)
             | NodeRpcRequest::RegisterEscapeKey(_)
             | NodeRpcRequest::GetKeyRecord { .. }
+            | NodeRpcRequest::CreateRecurringMandate { .. }
+            | NodeRpcRequest::PullRecurringMandate { .. }
+            | NodeRpcRequest::UndoOrCancelRecurringMandate { .. }
+            | NodeRpcRequest::GetRecurringMandates { .. }
     )
 }
 
@@ -257,6 +261,7 @@ pub(super) fn is_contract_query(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::GetGuardianKey { .. }
             | NodeRpcRequest::GetFamilyAccount { .. }
             | NodeRpcRequest::GetKeyRecord { .. }
+            | NodeRpcRequest::GetRecurringMandates { .. }
     ) || crate::vault::is_vault_read_rpc(req)
         || crate::inheritance::is_legacy_read_rpc(req)
 }

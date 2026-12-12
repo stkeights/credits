@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
-# to match the current `HEAD` commit SHA of `xcr-immutable` (legacy `xcr-protocol`), `xcr-core`,
+# to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
 # `xcr-ui` (legacy `xcr-client-shared`), `xcr-keys` (crate `xcr-operator-keys`; legacy repo name), and `xcr-console`.
 
 set -eu
@@ -24,7 +24,7 @@ preferred_head() {
     fi
 }
 
-PROTO_SHA="$(preferred_head xcr-immutable xcr-protocol)"
+PROTO_SHA="$(preferred_head xcr-protocol xcr-immutable)"
 CORE_SHA="$(repo_head xcr-core)"
 SHARED_SHA="$(preferred_head xcr-ui xcr-client-shared)"
 KEYS_SHA="$(preferred_head xcr-keys xcr-operator-keys)"
@@ -44,7 +44,7 @@ EOF
     done
 fi
 
-for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-mobile xcr-web-wallet xcr-explorer; do
+for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-mobile xcr-web-wallet xcr-explorer xcr-tui xcr-tui-windows xcr-tui-linux; do
     repo_dir="$PARENT_ROOT/$repo"
     [ -d "$repo_dir" ] || continue
     for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust" "$repo_dir/android" "$repo_dir/ios" "$repo_dir/android/crates" "$repo_dir/ios/crates"; do

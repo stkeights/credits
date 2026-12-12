@@ -481,7 +481,6 @@ fn no_handler_splits_a_fee_outside_charge_split() {
         if renamed.is_dir() {
             renamed
         } else {
-            // Legacy checkout path before the crate rename.
             immutable_crates.join("contracts/xcr-request-handlers/src")
         }
     };
@@ -504,7 +503,7 @@ fn no_handler_splits_a_fee_outside_charge_split() {
         fs::read_to_string(handlers.join("lib.rs"))
             .unwrap()
             .contains("FeeSplit::compute(fee)"),
-        "the one rule is still in xcr-state-transition"
+        "the one rule is still in xcr-request-handlers"
     );
 }
 

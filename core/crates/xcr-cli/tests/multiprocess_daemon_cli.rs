@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Multi-Process End-to-End Integration Test:
-//! Spawns a real OS child daemon process (`xcr-node / xcr-console daemon`), executes `xcr-cli` UDP
+//! Spawns a real OS child daemon process (`xcr-headless-node daemon`), executes `xcr-cli` UDP
 //! operations (including a 672-byte 64-bit Logarithmic Bulletproof `FastTransfer`), shuts down
 //! the daemon process, spawns a SECOND OS daemon process over the same disk WAL directory, and
 //! verifies bit-identical crash-safe state persistence across OS process restarts.

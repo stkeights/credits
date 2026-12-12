@@ -457,7 +457,7 @@ impl NodeState {
                 }
             }
             import_synced_contracts(&mut staged, contract_records)?;
-            let deltas = tally_deltas(&staged.compute_balances, &finished.compute_balances);
+            let deltas = tally_deltas(&staged.miner_balances, &finished.miner_balances);
             if !deltas.is_empty() {
                 staged.append_nosync(WalRecord::RecordEpochSettlement {
                     epoch: staged.latest_epoch,

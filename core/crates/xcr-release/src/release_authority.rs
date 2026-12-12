@@ -163,11 +163,15 @@ impl ReleaseAuthority {
         self.commitment() != &[0u8; 32]
     }
 
-    /// `true` when Mainnet may trust this authority: pinned, and a `k`-of-`n` policy. A Mainnet
-    /// updater or installer never accepts a release from a single key or the placeholder.
+    /// `true` when Mainnet may trust this authority.
+    ///
+    /// A single pinned launch key is enough to launch and to send updates. The all-zero
+    /// placeholder is not. Once new keyholders are added, the compiled authority is a `k`-of-`n`
+    /// policy: a signature from the old launch key alone no longer verifies, because the
+    /// signature's scheme and commitment must be this policy's.
     #[inline]
     pub fn is_mainnet_ready(&self) -> bool {
-        self.is_pinned() && self.is_threshold()
+        self.is_pinned()
     }
 
     pub fn classical_pubkey_hex(&self) -> String {
@@ -314,16 +318,15 @@ mod tests {
             "pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to the value printed by `xcr-cli release-policy` at the key ceremony (docs/KEY_CEREMONY.md)"
         );
         assert!(
-            official.is_threshold(),
-            "Mainnet needs a k-of-n release policy (prefix 05), not a single key: pin the value `xcr-cli release-policy` printed at the key ceremony (docs/KEY_CEREMONY.md)"
+            official.is_mainnet_ready(),
+            "a pinned launch key (one key, or a k-of-n policy) is what Mainnet trusts"
         );
-        assert!(official.is_mainnet_ready());
     }
 
     /// Proves CLAIM-REL-05.
     #[test]
-    fn mainnet_trusts_only_a_pinned_threshold_authority() {
-        // The placeholder compiled in until the ceremony is not pinned.
+    fn mainnet_trusts_a_pinned_launch_key_until_new_keyholders_are_added() {
+        // The placeholder compiled in until a launch key is pinned.
         let placeholder = ReleaseAuthority::from_hex(
             OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
             "040000000000000000000000000000000000000000000000000000000000000000",
@@ -332,17 +335,23 @@ mod tests {
         assert!(!placeholder.is_pinned());
         assert!(!placeholder.is_mainnet_ready());
 
-        // A single key is pinned, but not enough for Mainnet.
+        // One real launch key is enough to launch and to send updates.
         let single = ReleaseAuthority::single_signer(&[7u8; 32]);
         assert!(single.is_pinned());
-        assert!(!single.is_mainnet_ready());
+        assert!(!single.is_threshold());
+        assert!(single.is_mainnet_ready());
 
-        // A k-of-n policy is.
-        let (a, b, c) = (member(1), member(2), member(3));
+        // Adding keyholders replaces that key with a k-of-n policy. The policy is ready, and a
+        // signature from one member is not the policy's signature.
+        let (mut a, b, c) = (member(1), member(2), member(3));
         let policy =
             MultisigPolicy::new(2, vec![a.public_key(), b.public_key(), c.public_key()]).unwrap();
-        let classical = *ReleaseAuthority::single_signer(&[8u8; 32]).classical_pubkey();
+        let classical = *single.classical_pubkey();
         let authority = ReleaseAuthority::threshold(classical, &policy).unwrap();
+        assert!(authority.is_threshold());
         assert!(authority.is_mainnet_ready());
+        let msg = b"release digest";
+        let share = policy.sign_share(&mut a, msg).unwrap();
+        assert!(!authority.verify_quantum_safe(msg, &share.1.to_bytes()));
     }
 }

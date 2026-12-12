@@ -295,20 +295,24 @@ impl PaymentGuards {
         Some(guards)
     }
 
-    /// The guards a validator saved before it last stopped. A file that cannot be read is
-    /// reported: without it the validator has forgotten votes it is bound by.
-    pub(crate) fn load(data_dir: &Path) -> Self {
+    /// The guards a validator saved before it last stopped.
+    ///
+    /// A missing file is an empty journal. A file that is present and will not decode is an
+    /// error: starting with an empty journal would forget votes this validator is bound by.
+    pub(crate) fn load(data_dir: &Path) -> io::Result<Self> {
         let path = data_dir.join(PAYMENT_GUARDS_FILE);
         match fs::read(&path) {
-            Ok(bytes) => Self::decode(&bytes).unwrap_or_else(|| {
-                eprintln!(
-                    "[guards] {} cannot be read; this validator no longer knows which payments \
-                     it voted for before it stopped",
-                    path.display()
-                );
-                Self::default()
+            Ok(bytes) => Self::decode(&bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} cannot be read; restore it before this validator votes again",
+                        path.display()
+                    ),
+                )
             }),
-            Err(_) => Self::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
         }
     }
 
@@ -752,7 +756,7 @@ mod tests {
         guards.freeze(EpochId(9), [Address::from_bytes([3; 32])]);
         guards.save(&dir).unwrap();
 
-        let restored = PaymentGuards::load(&dir);
+        let restored = PaymentGuards::load(&dir).unwrap();
         assert_eq!(
             restored.locked.keys().copied().collect::<Vec<_>>(),
             vec![
@@ -781,16 +785,16 @@ mod tests {
         again.save(&dir).unwrap();
         let path = dir.join(PAYMENT_GUARDS_FILE);
         let whole = fs::read(&path).unwrap();
-        let reread = PaymentGuards::load(&dir);
+        let reread = PaymentGuards::load(&dir).unwrap();
         assert_eq!(reread.locked.len(), 4);
         assert_eq!(reread.frozen_in(EpochId(9)).map(BTreeSet::len), Some(2));
         fs::write(&path, &whole[..whole.len() - 7]).unwrap();
-        let torn = PaymentGuards::load(&dir);
+        let torn = PaymentGuards::load(&dir).unwrap();
         assert_eq!(torn.locked.len(), 4);
         assert_eq!(torn.frozen_in(EpochId(9)).map(BTreeSet::len), Some(1));
-        // A file that is not a journal at all holds no votes.
+        // A file that is not a journal at all must not be treated as "no votes".
         fs::write(&path, b"not a journal").unwrap();
-        assert!(PaymentGuards::load(&dir).locked.is_empty());
+        assert!(PaymentGuards::load(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -852,7 +856,7 @@ mod tests {
         guards.freeze_reserves(EpochId(12), [frozen_account], [frozen_stealth_ot]);
         guards.save(&dir).unwrap();
 
-        let restored = PaymentGuards::load(&dir);
+        let restored = PaymentGuards::load(&dir).unwrap();
         assert!(restored.has_locked_stealth(&input_ot));
         assert_eq!(
             restored.blocked_stealth_reserve(&xcr_p2p::SealReserves {

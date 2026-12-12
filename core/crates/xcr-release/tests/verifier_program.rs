@@ -402,13 +402,14 @@ fn the_verifier_checks_a_desktop_build_against_its_signed_update_manifest() {
 
 /// Proves CLAIM-REL-05.
 #[test]
-fn on_mainnet_the_verifier_refuses_a_single_key_or_the_placeholder() {
-    // A release that verifies, but under one key: fine for testnet, refused for Mainnet.
+fn on_mainnet_the_verifier_accepts_a_launch_key_and_refuses_the_placeholder() {
+    // One launch key is enough for Mainnet. The all-zero placeholder is not.
     let r = Release::new("mainnet");
     assert!(r.verify(&["--target", "linux-x86_64"]).status.success());
-    refused(
-        &r.verify(&["--target", "linux-x86_64", "--mainnet"]),
-        "only under a pinned k-of-n release authority",
+    assert!(
+        r.verify(&["--target", "linux-x86_64", "--mainnet"])
+            .status
+            .success()
     );
     // The placeholder compiled in until the key ceremony.
     let placeholder = Command::new(env!("CARGO_BIN_EXE_xcr-release-verify"))
@@ -424,7 +425,7 @@ fn on_mainnet_the_verifier_refuses_a_single_key_or_the_placeholder() {
         ])
         .output()
         .unwrap();
-    refused(&placeholder, "only under a pinned k-of-n release authority");
+    refused(&placeholder, "only under a pinned launch key");
     // A desktop release under a 2-of-3 policy passes.
     let d = DesktopRelease::new("mainnet");
     assert!(

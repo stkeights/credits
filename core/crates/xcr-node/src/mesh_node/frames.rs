@@ -249,6 +249,12 @@ impl NodeState {
                 msg @ P2pMessage::RequestContractOps { .. } => {
                     return self.on_request_contract_ops(src, msg);
                 }
+                msg @ P2pMessage::GossipSketch { .. } => {
+                    return self.on_gossip_sketch(src, msg);
+                }
+                msg @ P2pMessage::RequestSketchMissing { .. } => {
+                    return self.on_request_sketch_missing(src, msg);
+                }
                 msg @ P2pMessage::AnnounceGenesisProof { .. } => {
                     return self.on_announce_genesis_proof(src, msg);
                 }

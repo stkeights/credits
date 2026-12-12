@@ -344,7 +344,7 @@ fn https_fallback_never_blocks_the_event_loop_and_stages_the_binary_when_done() 
     .unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let url = "https://releases.example/xcr-node";
+    let url = "https://releases.example/xcr-headless-node";
     let (mut updater, target) = stalled_download(&dir, url, &payload);
     updater.curl_program = curl.into_os_string();
 
@@ -398,7 +398,7 @@ fn https_fallback_refuses_wrong_bytes_and_non_https_urls() {
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
 
     for url in [
-        "http://releases.example/xcr-node",
+        "http://releases.example/xcr-headless-node",
         "file:///etc/passwd",
         "https://releases.example/a b",
         "-o/tmp/x",
@@ -447,7 +447,7 @@ fn the_swap_installs_only_a_newer_build_whose_whole_binary_matches_the_manifest(
     let dir = std::env::temp_dir().join(format!("xcr-swap-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let staged = dir.join("xcr-node.staged");
+    let staged = dir.join("xcr-headless-node.staged");
     let binary = vec![0x7E; 50_000];
     fs::write(&staged, &binary).unwrap();
     let manifest = |build: u64, target: PlatformTarget| {
@@ -494,9 +494,9 @@ fn the_swap_installs_only_a_newer_build_whose_whole_binary_matches_the_manifest(
 
 /// Proves CLAIM-REL-05.
 #[test]
-fn a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release() {
-    // Which authority Mainnet trusts: only a pinned k-of-n policy compiled into the build, and
-    // never one an operator names.
+fn a_mainnet_node_without_a_pinned_launch_key_refuses_every_release() {
+    // Which authority Mainnet trusts: a pinned launch key compiled into the build, or a
+    // k-of-n policy once new keyholders are added. Never one an operator names.
     let placeholder = ReleaseAuthority::official();
     let single = ReleaseAuthority::single_signer(&[0x61; 32]);
     let member =
@@ -517,7 +517,10 @@ fn a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release() {
             Ok(None)
         );
     }
-    assert_eq!(settings::mainnet_release_authority(single, false), Ok(None));
+    assert_eq!(
+        settings::mainnet_release_authority(single, false),
+        Ok(Some(single))
+    );
     assert_eq!(
         settings::mainnet_release_authority(threshold, false),
         Ok(Some(threshold))
@@ -567,7 +570,7 @@ fn a_mainnet_node_without_a_pinned_threshold_authority_refuses_every_release() {
         "a stored release was loaded"
     );
     let why = refusing.ingest_manifest(&text, 1).unwrap_err();
-    assert!(why.contains("no pinned k-of-n release authority"), "{why}");
+    assert!(why.contains("no pinned release authority"), "{why}");
     assert!(refusing.ingest_release_document(&text, 1).is_err());
     let tree = BinaryChunkTree::build(&payload).unwrap();
     let chunk = SeedNodeReleaseChunkWire {
@@ -661,5 +664,79 @@ fn boot_watchdog_ignores_forged_prev_exe_in_guard_file_and_writes_atomically() {
     super::binary_swap::write_executable_atomically(&atom_target, b"VERIFIED_NODE_BYTES").unwrap();
     assert_eq!(fs::read(&atom_target).unwrap(), b"VERIFIED_NODE_BYTES");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn staged_executable_rolls_back_to_the_previous_bytes_after_two_failed_boots() {
+    let dir = env::temp_dir().join(format!("xcr_canary_rollback_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("node.exe");
+    let previous = b"PREVIOUS-NODE-BYTES".to_vec();
+    fs::write(&exe, &previous).unwrap();
+    let candidate = b"CANDIDATE-NODE-BYTES";
+    super::install_staged_executable(&exe, candidate, &dir, 9_001).unwrap();
+    assert_eq!(fs::read(&exe).unwrap(), candidate);
+    assert_eq!(fs::read(dir.join("node.exe.prev")).unwrap(), previous);
+    assert!(
+        !super::rollback_unhealthy_boot(&dir, &exe).unwrap(),
+        "the first failed boot only counts"
+    );
+    assert!(
+        !super::rollback_unhealthy_boot(&dir, &exe).unwrap(),
+        "the second failed boot only counts"
+    );
+    assert!(super::rollback_unhealthy_boot(&dir, &exe).unwrap());
+    assert_eq!(fs::read(&exe).unwrap(), previous);
+    assert!(!dir.join(super::BOOT_GUARD_FILE).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mainnet_self_update_stages_without_exec_replace() {
+    assert!(!exec_replaces_after_staged_release(NetworkProfile::Mainnet));
+    assert!(exec_replaces_after_staged_release(
+        NetworkProfile::LocalDevnet
+    ));
+    assert!(exec_replaces_after_staged_release(
+        NetworkProfile::TestnetBeta
+    ));
+
+    let staged = "target_build=9\nattempts=0\n";
+    assert!(boot_guard_names_build(staged, 9));
+    assert!(!boot_guard_names_build(staged, 8));
+    assert!(!boot_guard_names_build("attempts=2\n", 9));
+    assert!(!boot_guard_names_build("prev_exe=/tmp/other\n", 9));
+
+    let dir = env::temp_dir().join(format!("xcr_mainnet_stage_policy_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::Mainnet,
+        &dir,
+        9
+    ));
+    fs::write(dir.join(super::BOOT_GUARD_FILE), staged).unwrap();
+    assert!(mainnet_build_already_staged(
+        NetworkProfile::Mainnet,
+        &dir,
+        9
+    ));
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::Mainnet,
+        &dir,
+        8
+    ));
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::LocalDevnet,
+        &dir,
+        9
+    ));
+    assert!(!mainnet_build_already_staged(
+        NetworkProfile::TestnetBeta,
+        &dir,
+        9
+    ));
     let _ = fs::remove_dir_all(&dir);
 }

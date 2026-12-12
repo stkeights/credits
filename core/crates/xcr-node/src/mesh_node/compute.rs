@@ -65,10 +65,10 @@ impl NodeState {
             self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
             self.last_epoch_difficulty_q8 = None;
         }
-        let active_rules = self.rules.rules_at(self.active_epoch);
-        let raw_epoch_q8 = derive_epoch_difficulty_q8(active_rules, &self.last_seal_shares);
+        let active_rules = *self.rules.rules_at(self.active_epoch);
+        let raw_epoch_q8 = derive_epoch_difficulty_q8(&active_rules, &self.last_seal_shares);
         let bounded_epoch_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
-            active_rules,
+            &active_rules,
             self.last_epoch_difficulty_q8,
             &self.last_seal_shares,
         )
@@ -89,13 +89,13 @@ impl NodeState {
                 round,
             );
             xcr_epoch_kernel::epoch::derive_decayed_difficulty_bounded_q8(
-                active_rules,
+                &active_rules,
                 self.last_epoch_difficulty_q8,
                 &self.last_seal_shares,
                 silence,
             )
             .min(derive_decayed_difficulty_q8(
-                active_rules,
+                &active_rules,
                 &self.last_seal_shares,
                 silence,
             ))
@@ -108,16 +108,16 @@ impl NodeState {
         self.bg_ponc_pool.sync_epoch(
             self.active_epoch,
             self.active_epoch_seed,
-            own_share_reward(active_rules, &self.local_reward_pk),
+            own_share_reward(&active_rules, &self.local_reward_pk),
             self.rules.share_signal_bits_at(self.active_epoch),
             active_min_q8,
-            active_rules,
+            &active_rules,
             mining_active,
         );
         self.bg_gpu_zk_pool.sync_state(
             self.active_epoch,
             self.active_epoch_seed,
-            own_share_reward(active_rules, &self.local_reward_pk),
+            own_share_reward(&active_rules, &self.local_reward_pk),
             self.ledger.state_merkle_root(),
             epoch_tx_delta,
             mining_active,
@@ -157,9 +157,7 @@ impl NodeState {
                         self.share_dag.worker_weight(&self.local_address),
                         Ordering::Relaxed,
                     );
-                    broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                    self.broadcast_share_gossip(
                         None,
                         &P2pMessage::GossipShare {
                             share: own_share,
@@ -174,7 +172,7 @@ impl NodeState {
             while let Ok(upgraded_share) = self.bg_ponc_pool.rx.try_recv() {
                 if upgraded_share.epoch == self.active_epoch
                     && xcr_epoch_kernel::epoch::share_reward_key_allowed(
-                        active_rules,
+                        &active_rules,
                         &upgraded_share,
                         &self.local_val_pk,
                         &self.local_reward_pk,
@@ -190,9 +188,7 @@ impl NodeState {
                         self.share_dag.worker_weight(&self.local_address),
                         Ordering::Relaxed,
                     );
-                    broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                    self.broadcast_share_gossip(
                         None,
                         &P2pMessage::GossipShare {
                             share: upgraded_share,
@@ -207,7 +203,7 @@ impl NodeState {
             while let Ok(zk_share) = self.bg_gpu_zk_pool.rx.try_recv() {
                 if zk_share.epoch == self.active_epoch
                     && xcr_epoch_kernel::epoch::share_reward_key_allowed(
-                        active_rules,
+                        &active_rules,
                         &zk_share,
                         &self.local_val_pk,
                         &self.local_reward_pk,
@@ -223,9 +219,7 @@ impl NodeState {
                         self.share_dag.worker_weight(&self.local_address),
                         Ordering::Relaxed,
                     );
-                    broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                    self.broadcast_share_gossip(
                         None,
                         &P2pMessage::GossipShare {
                             share: zk_share,

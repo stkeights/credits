@@ -142,6 +142,29 @@ impl GossipOutbox {
     }
 }
 
+/// Sends state gossip to `targets`, each copy tracked until acknowledged.
+pub(super) fn send_reliable_to_peers(
+    endpoint: &mut DatagramEndpoint,
+    sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
+    outbox: &mut GossipOutbox,
+    targets: &[SocketAddr],
+    msg: &P2pMessage,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let payload = Arc::new(msg.encode());
+    let now = Instant::now();
+    for &addr in targets {
+        let id = outbox.track(addr, Arc::clone(&payload), now);
+        let wrapped = P2pMessage::ReliableGossip {
+            id,
+            payload: (*payload).clone(),
+        };
+        let _ = send_encrypted(endpoint, sessions, addr, &wrapped);
+    }
+}
+
 /// Sends state gossip to every session except `exclude`, each copy tracked until acknowledged.
 pub(super) fn broadcast_reliable(
     endpoint: &mut DatagramEndpoint,
@@ -150,21 +173,12 @@ pub(super) fn broadcast_reliable(
     exclude: Option<SocketAddr>,
     msg: &P2pMessage,
 ) {
-    let payload = Arc::new(msg.encode());
-    let now = Instant::now();
     let targets: Vec<SocketAddr> = sessions
         .keys()
         .copied()
         .filter(|&a| Some(a) != exclude)
         .collect();
-    for addr in targets {
-        let id = outbox.track(addr, Arc::clone(&payload), now);
-        let wrapped = P2pMessage::ReliableGossip {
-            id,
-            payload: (*payload).clone(),
-        };
-        let _ = send_encrypted(endpoint, sessions, addr, &wrapped);
-    }
+    send_reliable_to_peers(endpoint, sessions, outbox, &targets, msg);
 }
 
 pub(super) fn broadcast_encrypted(

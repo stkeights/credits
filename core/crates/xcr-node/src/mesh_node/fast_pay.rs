@@ -502,9 +502,9 @@ impl NodeState {
                         fee_burned: Amount::ZERO,
                         new_state_root: self.ledger.state_merkle_root(),
                         message: format!(
-                            "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
-                        )
-                            .to_owned(),
+                        "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
+                    )
+                        .to_owned(),
                     },
                 );
                 return Ok(Flow::Continue);

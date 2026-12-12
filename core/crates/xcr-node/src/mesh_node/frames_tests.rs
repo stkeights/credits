@@ -61,3 +61,170 @@ fn an_unreadable_packet_prompts_a_handshake_only_toward_a_known_silent_peer() {
     // Too short to be an encrypted frame.
     assert!(!should_rehandshake(now, 23, true, None, None));
 }
+
+#[test]
+fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches() {
+    let dir = std::env::temp_dir().join(format!("xcr_sketch_frames_ifr20_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let dir_a = dir.join("node_a");
+    let dir_b = dir.join("node_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let mut node_a = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir_a,
+            seed_peers: Vec::new(),
+            min_quorum_peers: 2,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    let bind_a = node_a.actual_bind;
+
+    let mut node_b = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir_b,
+            seed_peers: vec![bind_a],
+            min_quorum_peers: 2,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    let bind_b = node_b.actual_bind;
+
+    // Drive handshake + Hello until both nodes have an authenticated session:
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let _ = node_a.step().unwrap();
+        let _ = node_b.step().unwrap();
+        let a_ready = node_a
+            .sessions
+            .get(&bind_b)
+            .is_some_and(|p| p.hello.is_some());
+        let b_ready = node_b
+            .sessions
+            .get(&bind_a)
+            .is_some_and(|p| p.hello.is_some());
+        if a_ready && b_ready {
+            break;
+        }
+    }
+    assert!(
+        node_a
+            .sessions
+            .get(&bind_b)
+            .is_some_and(|p| p.hello.is_some())
+            && node_b
+                .sessions
+                .get(&bind_a)
+                .is_some_and(|p| p.hello.is_some()),
+        "nodes A and B must complete Noise handshake + Hello"
+    );
+
+    // Seed Node A with a valid Registration contract op that Node B does not yet hold:
+    let chain = node_a.chain;
+    let limit = Amount::from_credits(25).unwrap();
+    let (reg_addr, reg_pk, reg_sig) =
+        xcr_contracts::account_registration::sign_account_registration(
+            &chain,
+            &[0x77; 32],
+            limit,
+            Amount::ZERO,
+        );
+    let reg_req = NodeRpcRequest::RegisterAccount {
+        address: reg_addr,
+        public_key: reg_pk,
+        grant_from_miner: Amount::ZERO,
+        daily_limit: limit,
+        signature: reg_sig,
+    };
+    let encoded_op = reg_req.encode();
+    let op_id = xcr_p2p::contract_op_id(&encoded_op);
+    assert!(node_b.contract_ops.missing(&[op_id]) == vec![op_id]);
+
+    // Ensure Node A also holds its genesis Epoch-0 PoNC share, while clearing Node B's Share-DAG
+    // so Node B must recover BOTH the share and the contract op solely via salted sketches!
+    assert!(!node_a.share_dag.shares().is_empty());
+    let share_id = node_a.share_dag.shares()[0].id;
+    node_b.share_dag = new_share_dag(
+        &node_b.rules,
+        node_b.active_epoch,
+        node_b.active_epoch_seed,
+    );
+    node_b.share_meta.clear();
+    assert!(node_b.share_dag.shares().is_empty());
+
+    // Insert the held op directly into Node A's `contract_ops` without eager broadcast:
+    let _ = node_a
+        .on_contract_op(
+            "127.0.0.1:9".parse().unwrap(),
+            P2pMessage::ContractOp {
+                encoded_rpc: encoded_op.clone(),
+            },
+        )
+        .unwrap();
+    // Wait: `on_contract_op` broadcasts on `<= 4` peers, so reset Node B's `contract_ops` to empty
+    // after draining any in-flight packet, then reconcile purely via `GossipSketch`:
+    for _ in 0..8 {
+        let _ = node_b.step().unwrap();
+    }
+    node_b.contract_ops = contract_ops::ContractOps::default();
+    node_b.share_dag = new_share_dag(
+        &node_b.rules,
+        node_b.active_epoch,
+        node_b.active_epoch_seed,
+    );
+    node_b.share_meta.clear();
+
+    let share_sketch = xcr_p2p::build_sketch(
+        &node_a.local_address,
+        &node_b.local_address,
+        xcr_p2p::GOSSIP_SKETCH_KIND_SHARES,
+        node_a.active_epoch,
+        101,
+        &[share_id],
+    );
+    let op_sketch = xcr_p2p::build_sketch(
+        &node_a.local_address,
+        &node_b.local_address,
+        xcr_p2p::GOSSIP_SKETCH_KIND_CONTRACT_OPS,
+        node_a.active_epoch,
+        102,
+        &[op_id],
+    );
+    send_encrypted(&mut node_a.endpoint, &mut node_a.sessions, bind_b, &share_sketch).unwrap();
+    send_encrypted(&mut node_a.endpoint, &mut node_a.sessions, bind_b, &op_sketch).unwrap();
+
+    let recon_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < recon_deadline {
+        let _ = node_b.step().unwrap();
+        let _ = node_a.step().unwrap();
+        let got_share = node_b.share_dag.shares().iter().any(|s| s.id == share_id);
+        let got_op = node_b.contract_ops.missing(&[op_id]).is_empty();
+        if got_share && got_op {
+            break;
+        }
+    }
+
+    assert!(
+        node_b.share_dag.shares().iter().any(|s| s.id == share_id),
+        "Node B must recover missing PoNC share via RequestSketchMissing"
+    );
+    assert!(
+        node_b.contract_ops.missing(&[op_id]).is_empty(),
+        "Node B must recover missing ContractOp via RequestSketchMissing"
+    );
+
+    drop(node_a);
+    drop(node_b);
+    let _ = fs::remove_dir_all(&dir);
+}

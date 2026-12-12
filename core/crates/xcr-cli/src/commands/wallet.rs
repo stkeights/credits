@@ -34,17 +34,20 @@
 
 //! Wallet file commands: create, encrypt, check, move, prove an address, back up and recover.
 
+use std::path::{Path, PathBuf};
 use std::process;
 
 use xcr_cli::{
     cli_combine_shamir_backup, cli_decrypt_wallet_file, cli_encrypt_wallet_file,
     cli_export_account_identity, cli_export_backup_words, cli_export_century_backup,
-    cli_init_wallet, cli_recover_from_century_backup, cli_recover_from_words,
-    cli_split_shamir_backup,
+    cli_export_watch_descriptor, cli_import_watch_descriptor, cli_init_wallet,
+    cli_recover_from_century_backup, cli_recover_from_words, cli_split_shamir_backup,
+    cli_watch_audit_report, cli_watch_export_tax_csv,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 
+use crate::passphrase_input::PassphraseInput;
 use crate::{CliOpts, fail};
 
 /// `xcr-cli init-wallet`.
@@ -430,6 +433,308 @@ pub(crate) fn cmd_account_id(opts: &CliOpts) {
         }
         Err(e) => fail(&format!("pocket-id failed: {e}")),
     };
+}
+
+// ============================================================================================== //
+// IFR-19: Watch-Only & Treasury Audit Descriptor CLI Commands                                    //
+// ============================================================================================== //
+
+const WATCH_COMMANDS: [&str; 4] = [
+    "export-watch-key",
+    "import-watch-key",
+    "watch-balance",
+    "watch-tax-export",
+];
+
+/// Intercepts watch-only commands (`export-watch-key`, `import-watch-key`, `watch-balance`,
+/// `watch-tax-export`) that accept positional `<watch_file>` / `<xcrwatch1:...>` / `<out.csv>`
+/// arguments as well as standard `--wallet`, `--node`, `--handle`, `--out`, and `--password-stdin`
+/// flags.
+#[allow(dead_code)]
+pub(crate) fn main_command(args: &[String]) -> Option<i32> {
+    let cmd = args.first()?.as_str();
+    if !WATCH_COMMANDS.contains(&cmd) {
+        return None;
+    }
+    let res = match run_watch_cli(cmd, &args[1..]) {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            1
+        }
+    };
+    Some(res)
+}
+
+fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
+    let mut node_addr: std::net::SocketAddr = "127.0.0.1:9400".parse().unwrap();
+    let mut use_testnet = false;
+    let mut node_given = false;
+    let mut wallet_path = PathBuf::from("./credit.wallet");
+    let mut handle_hint: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut viewing_uri: Option<String> = None;
+    let mut password_stdin = false;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--testnet" => {
+                use_testnet = true;
+                if !node_given {
+                    node_addr = xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap();
+                }
+                i += 1;
+            }
+            "--devnet" | "--mainnet" => {
+                use_testnet = false;
+                i += 1;
+            }
+            "--password-stdin" => {
+                password_stdin = true;
+                i += 1;
+            }
+            flag @ ("--node" | "--wallet" | "--handle" | "--out" | "--viewing-key" | "--code") => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                match flag {
+                    "--node" => {
+                        node_given = true;
+                        node_addr = val
+                            .parse()
+                            .map_err(|e| format!("invalid --node socket address: {e}"))?;
+                    }
+                    "--wallet" => wallet_path = PathBuf::from(val),
+                    "--handle" => handle_hint = Some(val.clone()),
+                    "--out" => out_path = Some(PathBuf::from(val)),
+                    "--viewing-key" | "--code" => viewing_uri = Some(val.clone()),
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option `{other}` for {cmd}"));
+            }
+            pos => {
+                positionals.push(pos.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    let input = if password_stdin {
+        PassphraseInput::from_stdin().map_err(|e| e.to_string())?
+    } else {
+        PassphraseInput::Terminal
+    };
+
+    if !node_given && (use_testnet || tail.iter().any(|a| a == "--mainnet")) {
+        node_addr = xcr_cli::cli_wallet_node(&wallet_path);
+    }
+
+    match cmd {
+        "export-watch-key" => {
+            let wallet = input.wallet(wallet_path).map_err(|e| e.to_string())?;
+            let hint = handle_hint
+                .as_deref()
+                .or_else(|| positionals.first().map(String::as_str));
+            let uri = cli_export_watch_descriptor(&wallet, hint)
+                .map_err(|e| format!("export-watch-key failed: {e}"))?;
+            let desc = xcr_sdk::WatchOnlyDescriptor::decode_uri(&uri)
+                .map_err(|e| format!("export-watch-key internal check failed: {e}"))?;
+            if let Some(ref save_to) = out_path {
+                desc.save_watch_file(save_to)
+                    .map_err(|e| format!("failed to write {}: {e}", save_to.display()))?;
+                println!("Saved Watch File   : {}", save_to.display());
+            }
+            print_exported_watch_descriptor(&desc, &uri);
+            Ok(())
+        }
+        "import-watch-key" => {
+            let watch_file = positionals
+                .first()
+                .map(PathBuf::from)
+                .or(out_path)
+                .ok_or_else(|| {
+                    String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
+                })?;
+            let mut raw_uri = positionals
+                .get(1)
+                .cloned()
+                .or(viewing_uri)
+                .ok_or_else(|| {
+                    String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
+                })?;
+            if raw_uri == "-" {
+                raw_uri = input
+                    .resolve_secret_arg("xcrwatch1", "-")
+                    .map_err(|e| e.to_string())?;
+            }
+            let desc = cli_import_watch_descriptor(&watch_file, &raw_uri)
+                .map_err(|e| format!("import-watch-key failed: {e}"))?;
+            print_imported_watch_descriptor(&watch_file, &desc);
+            Ok(())
+        }
+        "watch-balance" => {
+            let watch_file = positionals
+                .first()
+                .map(PathBuf::from)
+                .or(out_path)
+                .unwrap_or(wallet_path);
+            let report = cli_watch_audit_report(&watch_file, node_addr)
+                .map_err(|e| format!("watch-balance failed: {e}"))?;
+            print_watch_audit_report(&watch_file, &report);
+            Ok(())
+        }
+        "watch-tax-export" => {
+            let watch_file = positionals
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or(wallet_path);
+            let csv_path = positionals
+                .get(1)
+                .map(PathBuf::from)
+                .or(out_path)
+                .ok_or_else(|| {
+                    String::from("usage: xcr-cli watch-tax-export <watch_file> <out.csv>")
+                })?;
+            let rows = cli_watch_export_tax_csv(&watch_file, &csv_path, node_addr)
+                .map_err(|e| format!("watch-tax-export failed: {e}"))?;
+            println!(
+                "Exported {rows} watch-only treasury audit row(s) -> {}",
+                csv_path.display()
+            );
+            Ok(())
+        }
+        _ => Err(format!("unknown watch command `{cmd}`")),
+    }
+}
+
+fn print_exported_watch_descriptor(desc: &xcr_sdk::WatchOnlyDescriptor, uri: &str) {
+    println!("Account Address    : {}", desc.account_address);
+    println!("Stealth Short Code : {}", desc.stealth_short_code());
+    println!(
+        "Handle Hint        : {}",
+        desc.handle_hint.as_deref().unwrap_or("(none)")
+    );
+    println!("Watch-Only URI     : {uri}");
+    println!(
+        "Contains zero spending keys: auditors can verify Account and private stealth balances + memos, never spend or claim."
+    );
+}
+
+fn print_imported_watch_descriptor(watch_file: &Path, desc: &xcr_sdk::WatchOnlyDescriptor) {
+    println!("Saved Watch File   : {}", watch_file.display());
+    println!("Account Address    : {}", desc.account_address);
+    println!("Stealth Short Code : {}", desc.stealth_short_code());
+    println!(
+        "Handle Hint        : {}",
+        desc.handle_hint.as_deref().unwrap_or("(none)")
+    );
+}
+
+fn print_watch_audit_report(watch_file: &Path, report: &xcr_cli::WatchAuditReport) {
+    println!("Watch File         : {}", watch_file.display());
+    println!("Account Address    : {}", report.account_address);
+    println!("Stealth Short Code : {}", report.stealth_short_code);
+    if let Some(ref h) = report.handle_hint {
+        println!("Handle Hint        : {h}");
+    }
+    println!(
+        "Account Balance    : {} (nonce {})",
+        report.account_balance.format_symbolic(),
+        report.account_nonce
+    );
+    println!(
+        "Unspent Stealth    : {} ({} output(s))",
+        report.unspent_stealth_balance.format_symbolic(),
+        report.stealth_outputs.len()
+    );
+    println!(
+        "Total Balance      : {}",
+        report.total_balance.format_symbolic()
+    );
+    for out in &report.stealth_outputs {
+        let memo_suffix = out
+            .memo
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(" | Memo: \"{m}\""))
+            .unwrap_or_default();
+        println!(
+            "  [STEALTH] {} : {}{memo_suffix}",
+            out.one_time_address,
+            out.amount.format_symbolic()
+        );
+    }
+}
+
+/// `xcr-cli export-watch-key [--handle @name.xcr]`.
+#[allow(dead_code)]
+pub(crate) fn cmd_export_watch_key(opts: &CliOpts) {
+    let hint = (!opts.handle_arg.trim().is_empty()).then_some(opts.handle_arg.as_str());
+    match cli_export_watch_descriptor(&opts.wallet_path, hint) {
+        Ok(uri) => {
+            let desc = xcr_sdk::WatchOnlyDescriptor::decode_uri(&uri)
+                .unwrap_or_else(|e| fail(&format!("export-watch-key failed: {e}")));
+            if let Some(ref save_to) = opts.out_path
+                && let Err(e) = desc.save_watch_file(save_to)
+            {
+                fail(&format!("export-watch-key failed: {e}"));
+            }
+            print_exported_watch_descriptor(&desc, &uri);
+        }
+        Err(e) => fail(&format!("export-watch-key failed: {e}")),
+    }
+}
+
+/// `xcr-cli import-watch-key <watch_file> <xcrwatch1:...>`.
+#[allow(dead_code)]
+pub(crate) fn cmd_import_watch_key(opts: &CliOpts) {
+    let Some(ref watch_file) = opts.out_path else {
+        fail("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...> (or --out <watch_file> --viewing-key <xcrwatch1:...>)");
+    };
+    let uri = if !opts.viewing_key.trim().is_empty() {
+        opts.viewing_key.as_str()
+    } else if !opts.code_arg.trim().is_empty() {
+        opts.code_arg.as_str()
+    } else {
+        fail("pass the `xcrwatch1:...` descriptor URI");
+    };
+    match cli_import_watch_descriptor(watch_file, uri) {
+        Ok(desc) => print_imported_watch_descriptor(watch_file, &desc),
+        Err(e) => fail(&format!("import-watch-key failed: {e}")),
+    }
+}
+
+/// `xcr-cli watch-balance <watch_file>`.
+#[allow(dead_code)]
+pub(crate) fn cmd_watch_balance(opts: &CliOpts) {
+    let watch_file = opts
+        .out_path
+        .as_deref()
+        .unwrap_or_else(|| opts.wallet_path.path());
+    match cli_watch_audit_report(watch_file, opts.node_addr) {
+        Ok(report) => print_watch_audit_report(watch_file, &report),
+        Err(e) => fail(&format!("watch-balance failed: {e}")),
+    }
+}
+
+/// `xcr-cli watch-tax-export <watch_file> <out.csv>`.
+#[allow(dead_code)]
+pub(crate) fn cmd_watch_tax_export(opts: &CliOpts) {
+    let Some(ref csv_path) = opts.out_path else {
+        fail("usage: xcr-cli watch-tax-export <watch_file> <out.csv> (or --wallet <watch_file> --out <out.csv>)");
+    };
+    match cli_watch_export_tax_csv(opts.wallet_path.path(), csv_path, opts.node_addr) {
+        Ok(rows) => println!(
+            "Exported {rows} watch-only treasury audit row(s) -> {}",
+            csv_path.display()
+        ),
+        Err(e) => fail(&format!("watch-tax-export failed: {e}")),
+    }
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)

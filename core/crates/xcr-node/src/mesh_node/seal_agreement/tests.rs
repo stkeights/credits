@@ -782,12 +782,31 @@ fn a_validators_votes_survive_a_restart() {
 
 #[test]
 fn round_timeouts_follow_the_epoch_length() {
-    let fast = seal_timeouts(Duration::from_millis(700));
+    let fast = seal_timeouts(Duration::from_millis(700), 4);
     assert_eq!(
         (fast.propose_ms, fast.prevote_ms, fast.precommit_ms),
         (400, 150, 150)
     );
-    let mainnet = seal_timeouts(Duration::from_secs(60));
+    // A committee of three waits no longer than one of four: a silent proposer is still replaced
+    // on the short step.
+    assert_eq!(
+        seal_timeouts(Duration::from_millis(2_000), 1).prevote_ms,
+        150
+    );
+    assert_eq!(
+        seal_timeouts(Duration::from_millis(2_000), 3).propose_ms,
+        400
+    );
+    let wide = seal_timeouts(Duration::from_millis(2_000), 20);
+    let extra = 16 * SEAL_TIMEOUT_PER_MEMBER_MS;
+    assert_eq!(
+        (wide.propose_ms, wide.prevote_ms, wide.round_delta_ms),
+        (400 + extra, 150 + extra, (150 + extra) / 2)
+    );
+    let capped = seal_timeouts(Duration::from_secs(60), 10_000);
+    assert_eq!(capped.prevote_ms, 1_000 + SEAL_TIMEOUT_MEMBER_CAP_MS);
+    assert_eq!(capped.propose_ms, 3_000 + SEAL_TIMEOUT_MEMBER_CAP_MS);
+    let mainnet = seal_timeouts(Duration::from_secs(60), 4);
     assert_eq!(
         (
             mainnet.propose_ms,

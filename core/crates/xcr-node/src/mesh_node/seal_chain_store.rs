@@ -209,6 +209,29 @@ fn decode_record(bytes: &[u8], pos: &mut usize) -> Option<(Entry, Vec<HybridKeyB
     Some((entry, bundles))
 }
 
+/// Epochs whose seals `data_dir`'s `seal_chain.bin` still holds, in file order.
+///
+/// Interior seals of a handed-over checkpoint interval are absent once [`SealChainStore::prune`]
+/// has rewritten the file.
+pub fn retained_seal_epochs(data_dir: &Path) -> Vec<u64> {
+    let bytes = match fs::read(data_dir.join(SEAL_CHAIN_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    if bytes.get(..SEAL_CHAIN_MAGIC.len()) != Some(&SEAL_CHAIN_MAGIC[..]) {
+        return Vec::new();
+    }
+    let mut pos = SEAL_CHAIN_MAGIC.len();
+    let mut epochs = Vec::new();
+    while let Some((entry, _)) = decode_record(&bytes, &mut pos) {
+        if let Entry::Link(link) = entry {
+            epochs.push(link.header.epoch.0);
+        }
+    }
+    epochs
+}
+
 impl SealChainStore {
     /// Opens the chain in `data_dir`, keeping only seals before `active_epoch` (the epoch the
     /// ledger resumes in): a seal recorded just before a crash that kept it from the ledger is
@@ -228,7 +251,6 @@ impl SealChainStore {
             bundles: BTreeMap::new(),
             last_root: Hash32::ZERO,
         };
-        // Missing file → virgin store. Any other I/O error must not look like empty and rewrite.
         let bytes = match fs::read(&store.path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),

@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Multi-process node harness binary spawned by `xcr-testnet` network/attack tests and GPU worker
 //! pipe tests (`peer`, `daemon`, and `gpu-worker`). Production operators run `xcr-console`
 //! (`https://github.com/xcr-org/xcr-console`).
@@ -45,9 +47,9 @@ use std::time::Duration;
 
 use xcr_consensus::NetworkProfile;
 use xcr_node::{
-    AutoUpdateMode, MeshPeerConfig, check_startup_boot_watchdog, current_ponc_compute_threads,
+    AutoUpdateMode, MeshPeerConfig, check_startup_boot_watchdog, current_ponc_miner_threads,
     execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer, run_node_daemon,
-    set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_compute_threads,
+    set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_miner_threads,
 };
 
 fn resolve_peer_endpoint(spec: &str) -> Result<Vec<SocketAddr>, String> {
@@ -115,6 +117,13 @@ fn main() {
             &args[1..],
         ));
     }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--chaos-launch-soak" | "chaos-launch-soak")
+    ) {
+        run_chaos_soak_cli(&args[1..]);
+        return;
+    }
     if args.first().map(String::as_str) == Some("peer") {
         let mut network = NetworkProfile::LocalDevnet;
         let mut bind_addr: SocketAddr = "127.0.0.1:9500".parse().unwrap();
@@ -123,6 +132,7 @@ fn main() {
         let mut min_quorum_peers: usize = 3;
         let mut epoch_ms: u64 = 60_000;
         let mut auto_update_mode: Option<AutoUpdateMode> = None;
+        let mut rehearse_genesis_standby = false;
 
         let mut i = 1usize;
         while i < args.len() {
@@ -187,7 +197,7 @@ fn main() {
                         eprintln!("invalid --threads integer '{}': {e}", args[i + 1]);
                         process::exit(2);
                     });
-                    set_ponc_compute_threads(t.max(1));
+                    set_ponc_miner_threads(t.max(1));
                     i += 2;
                 }
                 "--no-gpu" => {
@@ -205,6 +215,10 @@ fn main() {
                         },
                     ));
                     i += 2;
+                }
+                "--rehearse-genesis-standby" => {
+                    rehearse_genesis_standby = true;
+                    i += 1;
                 }
                 arg if arg.starts_with("--auto-update=") => {
                     let val = arg.trim_start_matches("--auto-update=");
@@ -225,7 +239,7 @@ fn main() {
 
         eprintln!(
             "[PoNC] Active CPU compute threads: {} (proportional difficulty-weighted Share-DAG)",
-            current_ponc_compute_threads()
+            current_ponc_miner_threads()
         );
         if is_gpu_zk_boost_enabled()
             && let Some(gpu_name) = start_opencl_gpu_worker()
@@ -246,6 +260,13 @@ fn main() {
             }
         });
         set_node_auto_update_mode(chosen_mode);
+        if rehearse_genesis_standby {
+            if network != NetworkProfile::LocalDevnet {
+                eprintln!("--rehearse-genesis-standby is only valid with --network devnet");
+                process::exit(2);
+            }
+            xcr_node::set_devnet_genesis_standby_rehearsal(true);
+        }
 
         let _ = fs::create_dir_all(&data_dir);
         if let Ok(true) = check_startup_boot_watchdog(&data_dir)
@@ -299,6 +320,114 @@ fn main() {
         }
         return;
     }
-    eprintln!("usage: xcr-testnet-node <peer|daemon|gpu-worker|version> [flags]");
+    eprintln!(
+        "usage: xcr-testnet-node <peer|daemon|gpu-worker|version|--self-check|--shadow-replay|--chaos-launch-soak> [flags]"
+    );
     process::exit(2);
+}
+
+fn parse_flag_value<'a>(
+    flag: &str,
+    args: &'a [String],
+    i: &mut usize,
+) -> Option<&'a str> {
+    if args[*i] == flag {
+        if *i + 1 >= args.len() {
+            eprintln!("missing value for {flag}");
+            process::exit(2);
+        }
+        let val = args[*i + 1].as_str();
+        *i += 2;
+        Some(val)
+    } else if let Some(rest) = args[*i].strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        *i += 1;
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn run_chaos_soak_cli(args: &[String]) {
+    let mut cfg = xcr_testnet::chaos_soak::ChaosSoakConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(val) = parse_flag_value("--nodes", args, &mut i) {
+            cfg.nodes = val.parse().unwrap_or_else(|e| {
+                eprintln!("invalid --nodes integer '{val}': {e}");
+                process::exit(2);
+            });
+        } else if let Some(val) = parse_flag_value("--rounds", args, &mut i) {
+            cfg.rounds = val.parse().unwrap_or_else(|e| {
+                eprintln!("invalid --rounds integer '{val}': {e}");
+                process::exit(2);
+            });
+        } else if let Some(val) = parse_flag_value("--loss-ppm", args, &mut i) {
+            cfg.packet_loss_ppm = val.parse().unwrap_or_else(|e| {
+                eprintln!("invalid --loss-ppm integer '{val}': {e}");
+                process::exit(2);
+            });
+        } else if let Some(val) = parse_flag_value("--epoch-ms", args, &mut i) {
+            cfg.epoch_ms = val.parse().unwrap_or_else(|e| {
+                eprintln!("invalid --epoch-ms integer '{val}': {e}");
+                process::exit(2);
+            });
+        } else if let Some(val) = parse_flag_value("--latency-ms", args, &mut i) {
+            cfg.latency_ms = val.parse().unwrap_or_else(|e| {
+                eprintln!("invalid --latency-ms integer '{val}': {e}");
+                process::exit(2);
+            });
+        } else if let Some(val) = parse_flag_value("--jitter-ms", args, &mut i) {
+            cfg.jitter_ms = val.parse().unwrap_or_else(|e| {
+                eprintln!("invalid --jitter-ms integer '{val}': {e}");
+                process::exit(2);
+            });
+        } else {
+            eprintln!(
+                "unknown --chaos-launch-soak flag '{}' (expected --nodes|--rounds|--loss-ppm|--epoch-ms|--latency-ms|--jitter-ms)",
+                args[i]
+            );
+            process::exit(2);
+        }
+    }
+
+    if !(5..=12).contains(&cfg.nodes) {
+        eprintln!("--nodes must be between 5 and 12 (got {})", cfg.nodes);
+        process::exit(2);
+    }
+    if cfg.rounds < 1 {
+        eprintln!("--rounds must be >= 1 (got {})", cfg.rounds);
+        process::exit(2);
+    }
+    if cfg.epoch_ms < 200 {
+        eprintln!("--epoch-ms must be >= 200 (got {})", cfg.epoch_ms);
+        process::exit(2);
+    }
+    if cfg.packet_loss_ppm >= 1_000_000 {
+        eprintln!(
+            "--loss-ppm must be < 1000000 (got {})",
+            cfg.packet_loss_ppm
+        );
+        process::exit(2);
+    }
+
+    if let Ok(exe) = env::current_exe() {
+        xcr_testnet::set_node_binary(exe);
+    }
+
+    let report = xcr_testnet::chaos_soak::run_chaos_launch_soak(cfg);
+    println!(
+        "CHAOS_LAUNCH_SOAK_OK final_epoch={} finalized_tx_count={} final_state_root={} circulating_supply=\"{}\" total_burned=\"{}\" dropped_packets={} wal_crash_restarts={} canary_shadow_replay_verified={} genesis_standby_unlocked={} seal_chain_pruned={} binary_canary_rolled_back={} supply_delta_conserved={}",
+        report.final_epoch,
+        report.finalized_tx_count,
+        report.final_state_root.to_hex(),
+        report.circulating_supply.format_symbolic(),
+        report.total_burned.format_symbolic(),
+        report.dropped_packets,
+        report.wal_crash_restarts,
+        report.canary_shadow_replay_verified,
+        report.genesis_standby_unlocked,
+        report.seal_chain_pruned,
+        report.binary_canary_rolled_back,
+        report.supply_delta_conserved,
+    );
 }

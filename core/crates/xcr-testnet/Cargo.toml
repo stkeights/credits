@@ -1,4 +1,4 @@
-package]
+[package]
 name = "xcr-testnet"
 version.workspace = true
 edition.workspace = true
@@ -12,10 +12,10 @@ name = "xcr-testnet-node"
 path = "src/bin/xcr-testnet-node.rs"
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
 xcr-node = { path = "../xcr-node" }
 xcr-p2p = { path = "../xcr-p2p" }

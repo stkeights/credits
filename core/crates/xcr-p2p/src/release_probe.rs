@@ -48,6 +48,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     locators()?;
     peer_book()?;
     handshakes()?;
+    sketch_reconciliation()?;
     Ok(vec![
         "component xcr-p2p loopback_private unspecified_refused link_local_refused public_accepted empty_krpc_refused krpc_round_trip truncated_krpc_refused peer_one garbage_refused"
             .to_owned(),
@@ -1497,6 +1498,58 @@ fn handshakes() -> Result<(), String> {
         full.len() == MAX_INBOUND_HANDSHAKES
             && !full.contains(&oldest, at)
             && full.contains(&extra, at),
+    )?;
+    Ok(())
+}
+
+fn sketch_reconciliation() -> Result<(), String> {
+    use crate::sketch_reconcile::{
+        build_sketch, derive_link_sketch_keys, diff_incoming_sketch, resolve_requested_short_ids,
+        siphash24,
+    };
+    use crate::{GOSSIP_SKETCH_KIND_CONTRACT_OPS, P2pMessage};
+
+    let vec_msg: Vec<u8> = (0u8..15).collect();
+    decision(
+        "xcr-p2p.sketch siphash24 differed from the reference vector",
+        siphash24(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908, &vec_msg) == 0xa129_ca61_49be_45e5,
+    )?;
+    let (a, b, c) = (addr_bytes(1), addr_bytes(2), addr_bytes(3));
+    let ab = derive_link_sketch_keys(&a, &b, EpochId(5), 9);
+    let ba = derive_link_sketch_keys(&b, &a, EpochId(5), 9);
+    let ac = derive_link_sketch_keys(&a, &c, EpochId(5), 9);
+    decision(
+        "xcr-p2p.sketch link keys were asymmetric or collided across distinct peers",
+        ab == ba && ab != ac,
+    )?;
+    let items = [Hash32([0x11; 32]), Hash32([0x22; 32])];
+    let P2pMessage::GossipSketch { short_ids, .. } = build_sketch(
+        &a,
+        &b,
+        GOSSIP_SKETCH_KIND_CONTRACT_OPS,
+        EpochId(5),
+        9,
+        &items,
+    ) else {
+        return Err("xcr-p2p.sketch build_sketch did not build a GossipSketch".to_owned());
+    };
+    let missing = diff_incoming_sketch(
+        &b,
+        &a,
+        GOSSIP_SKETCH_KIND_CONTRACT_OPS,
+        EpochId(5),
+        9,
+        &short_ids,
+        &items[..1],
+    );
+    let resolved = resolve_requested_short_ids(&a, &b, EpochId(5), 9, &missing, &items);
+    decision(
+        "xcr-p2p.sketch diff and resolve did not recover the exact missing item",
+        missing.len() == 1 && resolved == vec![items[1]],
+    )?;
+    decision(
+        "xcr-p2p.sketch accepted an unknown sketch kind",
+        diff_incoming_sketch(&b, &a, 99, EpochId(5), 9, &short_ids, &[]).is_empty(),
     )?;
     Ok(())
 }

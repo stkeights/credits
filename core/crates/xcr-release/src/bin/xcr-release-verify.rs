@@ -55,8 +55,8 @@
 //! The release authority compiled into this program is the official one
 //! (`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`). An install script passes the keys it pins itself with
 //! `--pubkey` and `--authority`; both must be given, or neither. `--mainnet` refuses unless that
-//! authority is a pinned `k`-of-`n` policy (`ReleaseAuthority::is_mainnet_ready`): Mainnet never
-//! takes a release under the placeholder or a single key.
+//! authority is a pinned launch key (`ReleaseAuthority::is_mainnet_ready`). One launch key is
+//! enough. The all-zero placeholder is not. A `k`-of-`n` policy accepts only that policy.
 //!
 //! On success it prints `key=value` lines and exits 0: `tag=`, `file=` and `sha256=` for an
 //! archive; `version=`, `build=`, `url=` and `sha256=` for a desktop build. A refused manifest or
@@ -316,7 +316,7 @@ fn run(args: &Args) -> Result<String, (u8, String)> {
         return Err((
             1,
             format!(
-                "refused: Mainnet takes a release only under a pinned k-of-n release authority (a key starting 05), and this one is {}",
+                "refused: Mainnet takes a release only under a pinned launch key, and this one is {}",
                 authority.authority_key_hex()
             ),
         ));

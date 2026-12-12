@@ -1192,7 +1192,7 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
     }
 
     // State RAM & Namespace Squatting metrics across 1,000 years:
-    // - Without state_hygiene: dormant 2.3 KB accounts + spam tokens/orders + `compute_balances` +
+    // - Without state_hygiene: dormant 2.3 KB accounts + spam tokens/orders + `miner_balances` +
     //   1-bit dust handles accumulate for 1,000 years; on Day 1, `1 XCR` per 3-char handle (`46,656`
     //   total 3-char `[a-z0-9]` handles) costs `46,656 XCR` = 32% of Day-1 issuance (`144,000 XCR`),
     //   allowing 100% namespace capture in Week 1!

@@ -30,7 +30,7 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
     lines.push(payment_verify_line());
     lines.push(peer_handlers_line());
     lines.push(peers_line(&dir)?);
-    lines.push(ponc_compute_line());
+    lines.push(ponc_miner_line());
     lines.push(pool_handlers_line());
     lines.push(pool_spends_line());
     lines.push(rate_limits_line());
@@ -303,11 +303,11 @@ fn peers_line(dir: &Path) -> Result<String, String> {
     Ok(format!("mesh.peers missing=0 parsed={} heard_empty={heard}", parsed.len()))
 }
 
-fn ponc_compute_line() -> String {
+fn ponc_miner_line() -> String {
     format!(
-        "mesh.ponc_compute one_core={} many_cores={}",
-        default_compute_threads(1),
-        default_compute_threads(64)
+        "mesh.ponc_miner one_core={} many_cores={}",
+        default_miner_threads(1),
+        default_miner_threads(64)
     )
 }
 

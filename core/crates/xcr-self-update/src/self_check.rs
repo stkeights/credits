@@ -36,7 +36,7 @@
 
 use super::*;
 
-/// Fast `< 50 ms` cryptographic, PoNC, and ZK self-test executed by `xcr-node --self-check` inside
+/// Fast `< 50 ms` cryptographic, PoNC, and ZK self-test executed by `xcr-headless-node --self-check` inside
 /// a staged binary *before* the live daemon ever swaps its own executable.
 pub fn execute_local_self_check() -> Result<String, String> {
     // 1. Post-quantum Hybrid Schnorr25519 + ML-DSA-65 sign + verify self-test:

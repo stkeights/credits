@@ -520,8 +520,8 @@ fn header_above(lines: &[&str], at: usize) -> String {
     lines[start..at].join("\n")
 }
 
-/// Finds the `xcr-immutable` (or legacy `xcr-protocol`) checkout pinned in `Cargo.lock` (under
-/// `$CARGO_HOME/git/checkouts`), or a sibling `../xcr-immutable` / `../xcr-protocol` directory.
+/// Finds the `xcr-protocol` (or legacy `xcr-immutable`) checkout pinned in `Cargo.lock` (under
+/// `$CARGO_HOME/git/checkouts`), or a sibling `../xcr-protocol` / `../xcr-immutable` directory.
 fn immutable_root(root: &Path) -> Option<PathBuf> {
     let lock_sha = fs::read_to_string(root.join("Cargo.lock"))
         .ok()
@@ -573,7 +573,7 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
             }
         }
     }
-    for dir_name in ["../xcr-protocol", "../xcr-immutable"] {
+    for dir_name in ["../immutable", "../xcr-protocol", "../xcr-immutable"] {
         let sibling = root.join(dir_name);
         if sibling.join("crates").is_dir() {
             return Some(sibling);

@@ -247,6 +247,37 @@ pub fn canonical_peer_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Whether a socket of this family may dial `peer`.
+///
+/// An IPv4 socket reaches only IPv4 peers (an IPv4-mapped address counts as its IPv4 form).
+/// An IPv6 socket reaches both. A multicast, broadcast, or unspecified address is never a peer:
+/// an unspecified address would reach this host. Port 0 is not a peer.
+/// [`crate::DatagramEndpoint::can_dial`] is this check for a bound socket.
+pub fn can_dial(socket_is_ipv6: bool, peer: SocketAddr) -> bool {
+    let canonical = canonical_peer_addr(peer);
+    let family_ok = socket_is_ipv6 || canonical.is_ipv4();
+    family_ok && peer.port() != 0 && is_unicast_peer(&canonical)
+}
+
+/// A unicast address with a real port. Mapped IPv6 addresses are judged as their IPv4 form.
+pub(crate) fn is_unicast_peer(peer: &SocketAddr) -> bool {
+    let peer = canonical_peer_addr(*peer);
+    if peer.port() == 0 {
+        return false;
+    }
+    match peer.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && o[0] != 0
+                && o[0] < 240
+        }
+        std::net::IpAddr::V6(v6) => !v6.is_multicast() && !v6.is_unspecified(),
+    }
+}
+
 /// `socket.send_to(buf, peer)`, with `peer` written for the socket's address family.
 pub(crate) fn send_to_peer(
     socket: &UdpSocket,
@@ -431,5 +462,62 @@ impl Reassembler {
     pub(super) fn clear(&mut self) {
         self.known_pending.clear();
         self.unknown_pending.clear();
+    }
+}
+
+#[cfg(test)]
+mod dial_tests {
+    use super::{can_dial, canonical_peer_addr};
+    use std::net::SocketAddr;
+
+    /// No socket: an IPv4-mapped peer has one IPv4 address, and unspecified or multicast
+    /// addresses are refused for both families.
+    #[test]
+    fn canonical_peer_addr_and_can_dial_refuse_unspecified_and_multicast() {
+        let v4: SocketAddr = "203.0.113.7:9400".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.7]:9400".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::7]:9400".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:9400".parse().unwrap();
+        assert_eq!(canonical_peer_addr(mapped), v4);
+        assert_eq!(canonical_peer_addr(v4), v4);
+        assert_eq!(canonical_peer_addr(v6), v6);
+        assert_eq!(canonical_peer_addr(loopback_v6), loopback_v6);
+
+        let unspecified_v6: SocketAddr = "[::]:9400".parse().unwrap();
+        let multicast_v6: SocketAddr = "[ff02::1]:9400".parse().unwrap();
+        let unspecified_v4: SocketAddr = "0.0.0.0:9400".parse().unwrap();
+        let multicast_v4: SocketAddr = "239.255.88.67:9400".parse().unwrap();
+        let broadcast_v4: SocketAddr = "255.255.255.255:9400".parse().unwrap();
+        let mapped_unspec: SocketAddr = "[::ffff:0.0.0.0]:9400".parse().unwrap();
+        let mapped_mcast: SocketAddr = "[::ffff:239.255.88.67]:9400".parse().unwrap();
+        assert_eq!(canonical_peer_addr(mapped_unspec), unspecified_v4);
+        assert_eq!(
+            canonical_peer_addr(mapped_mcast),
+            "239.255.88.67:9400".parse().unwrap()
+        );
+
+        assert!(can_dial(true, v4), "an IPv6 socket dials an IPv4 peer");
+        assert!(can_dial(true, mapped));
+        assert!(can_dial(true, v6));
+        assert!(can_dial(true, loopback_v6));
+        assert!(can_dial(false, v4));
+        assert!(can_dial(false, mapped));
+        assert!(!can_dial(false, v6));
+        assert!(!can_dial(false, loopback_v6));
+
+        for peer in [
+            unspecified_v6,
+            multicast_v6,
+            unspecified_v4,
+            multicast_v4,
+            broadcast_v4,
+            mapped_unspec,
+            mapped_mcast,
+            "127.0.0.1:0".parse().unwrap(),
+            "[::1]:0".parse().unwrap(),
+        ] {
+            assert!(!can_dial(true, peer), "IPv6 socket dialled {peer}");
+            assert!(!can_dial(false, peer), "IPv4 socket dialled {peer}");
+        }
     }
 }

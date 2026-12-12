@@ -41,6 +41,13 @@ use super::*;
 /// twice before reaching the healthy mesh loop (`mark_boot_healthy`), automatically restores
 /// `<exe>.prev` and re-execs so a faulty build self-heals without human SSH!
 pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
+    rollback_unhealthy_boot(data_dir, &env::current_exe()?)
+}
+
+/// The same boot watchdog as [`check_startup_boot_watchdog`], for an executable named by
+/// `cur_exe` rather than this process. Two failed startups (`attempts` already at least 2, or
+/// raised to 2 by earlier calls) restore `<cur_exe>.prev` over `cur_exe`.
+pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bool> {
     let guard_path = data_dir.join(BOOT_GUARD_FILE);
     ensure_not_symlink(&guard_path)?;
     let Ok(raw) = fs::read_to_string(&guard_path) else {
@@ -59,7 +66,7 @@ pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
             }
         }
     }
-    let cur_exe = canonical_node_exe(&env::current_exe()?);
+    let cur_exe = canonical_node_exe(cur_exe);
     let prev_exe = prev_exe_for(&cur_exe);
     if attempts >= 2 {
         ensure_not_symlink(&cur_exe)?;
@@ -252,7 +259,7 @@ pub fn verified_staged_binary(
     Ok(bytes)
 }
 
-/// Atomically swaps `staged_bin` over the current `xcr-node` / `xcr-console` executable (preserving `<exe>.prev`
+/// Atomically swaps `staged_bin` over the current `xcr-headless-node` executable (preserving `<exe>.prev`
 /// and arming `update_boot_guard.txt`) and, strictly on `TestnetBeta` when `practice_network_run`
 /// increments, backs up `<data_dir>` while preserving `node_identity.bin`, `node.wallet`,
 /// an earlier `miner.wallet`, `peers.txt`, and `releases/`.
@@ -305,15 +312,32 @@ pub fn stage_atomic_binary_swap(
         }
     }
 
-    // 2. Backup `<exe>` -> `<exe>.prev` and atomically place `staged_bin` at `<exe>`:
-    let cur_exe = canonical_node_exe(&env::current_exe()?);
+    // 2–3. Backup `<exe>` -> `<exe>.prev`, place the checked bytes, and arm the boot watchdog.
+    install_staged_executable(
+        &env::current_exe()?,
+        &bytes,
+        data_dir,
+        manifest.build_number,
+    )
+}
+
+/// Copies `cur_exe` to `<cur_exe>.prev`, replaces it with `staged_bytes`, and arms
+/// `update_boot_guard.txt` at `attempts=0` so [`rollback_unhealthy_boot`] can restore the
+/// previous bytes after two failed startups.
+pub fn install_staged_executable(
+    cur_exe: &Path,
+    staged_bytes: &[u8],
+    data_dir: &Path,
+    target_build: u64,
+) -> io::Result<PathBuf> {
+    let cur_exe = canonical_node_exe(cur_exe);
     let prev_exe = prev_exe_for(&cur_exe);
     let guard_path = data_dir.join(BOOT_GUARD_FILE);
     ensure_not_symlink(&cur_exe)?;
     ensure_not_symlink(&prev_exe)?;
     ensure_not_symlink(&guard_path)?;
 
-    let staged_tmp = create_unique_temp_sibling(&cur_exe, true, &bytes)?;
+    let staged_tmp = create_unique_temp_sibling(&cur_exe, true, staged_bytes)?;
     let _ = fs::remove_file(&prev_exe);
     if let Err(e) = fs::rename(&cur_exe, &prev_exe) {
         let _ = fs::remove_file(&staged_tmp);
@@ -326,8 +350,7 @@ pub fn stage_atomic_binary_swap(
     }
     sync_parent_dir_best_effort(&cur_exe);
 
-    // 3. Arm boot-health watchdog so startup failure auto-rolls back to canonical `<exe>.prev`:
-    let guard_txt = format!("target_build={}\nattempts=0\n", manifest.build_number);
+    let guard_txt = format!("target_build={target_build}\nattempts=0\n");
     write_regular_file_atomically(&guard_path, guard_txt.as_bytes())?;
     Ok(cur_exe)
 }

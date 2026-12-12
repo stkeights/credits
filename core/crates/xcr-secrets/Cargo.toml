@@ -1,4 +1,4 @@
-package]
+[package]
 name = "xcr-secrets"
 version.workspace = true
 edition.workspace = true
@@ -8,10 +8,10 @@ repository.workspace = true
 description = "Local secrets of a Credits (XCR) node or wallet: the master seed, its per-network seed and the node's admin token."
 
 [dependencies]
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
-xcr-csprng = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
+xcr-csprng = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
 
 # The workspace forbids `unsafe` code. Here it is denied instead, so that exactly one module
 # can allow it: `owner_only::windows_acl`, the few Windows calls that give a secret file an

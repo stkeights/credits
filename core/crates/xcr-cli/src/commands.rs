@@ -75,3 +75,49 @@ pub mod tokens;
 pub mod trading;
 pub mod vault;
 pub mod wallet;
+
+/// Early command dispatcher for subcommands that accept dedicated flags or positional arguments
+/// (`export-watch-key`, `import-watch-key`, `watch-balance`, `watch-tax-export`, `swap-maker`,
+/// `mandate-create`, `mandate-pull`, `mandate-undo`, `mandate-cancel`, `mandate-list`).
+pub(crate) fn main_command(args: &[String]) -> Option<i32> {
+    wallet::main_command(args)
+        .or_else(|| bolt11_swaps::main_command(args))
+        .or_else(|| subscriptions::main_command(args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn main_command_routes_watch_swap_maker_and_mandate_subcommands() {
+        // Unrelated commands return `None` so `main.rs` runs its standard `CliOpts` table.
+        for other in ["status", "pay", "liquidity-add", "liquidity-remove", "swap"] {
+            assert_eq!(main_command(&vec_args(&[other])), None);
+        }
+
+        // Stage C1 (`IFR-19` watch-only + `IFR-15` swap-maker) and Stage C2 (`IFR-18` mandates)
+        // are all intercepted by `commands::main_command` (returning `Some(exit_code)` on bad flag).
+        for routed in [
+            "export-watch-key",
+            "import-watch-key",
+            "watch-balance",
+            "watch-tax-export",
+            "swap-maker",
+            "mandate-create",
+            "mandate-pull",
+            "mandate-undo",
+            "mandate-cancel",
+            "mandate-list",
+        ] {
+            assert!(
+                main_command(&vec_args(&[routed, "--definitely-unknown-flag"])).is_some(),
+                "`{routed}` was not intercepted by commands::main_command"
+            );
+        }
+    }
+}

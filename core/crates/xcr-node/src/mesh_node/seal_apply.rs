@@ -51,10 +51,10 @@ pub(crate) fn supply_before_seal(ledger: &PersistentLedger) -> SupplyBeforeSeal 
     }
 }
 
-/// Share authors with prior settled PoNC rewards in `ledger.compute_balances`, used for
-/// 3-cohort Sybil warm-up gating (`SR-03`).
+/// Miners with prior settled PoNC rewards in `ledger.miner_balances`, used for 3-cohort
+/// Sybil warm-up gating (`SR-03`).
 pub(crate) fn proven_miners_of(ledger: &PersistentLedger) -> BTreeSet<Address> {
-    ledger.compute_balances.keys().copied().collect()
+    ledger.miner_balances.keys().copied().collect()
 }
 
 /// Checks every share of a seal for `sealing_epoch` (`xcr_epoch_kernel::seal::verify_seal_shares`).

@@ -47,10 +47,12 @@ pub mod delay_tolerant_bridge;
 pub mod discovery;
 pub mod handshake;
 pub mod kademlia_table;
+pub mod loopback_link;
 pub mod nat_detector;
 pub mod partition_mode;
 pub mod peer_locator;
 pub mod rpc;
+pub mod sketch_reconcile;
 pub mod transport;
 pub mod wallet_peers;
 
@@ -81,15 +83,22 @@ pub use handshake::{
 pub use kademlia_table::{
     KademliaRoutingTable, PeerDescriptor, is_public_ip, network_range, varied_sample, xor_distance,
 };
+pub use loopback_link::{LoopbackEndpoint, LoopbackMessage};
 pub use nat_detector::{NatDetector, NatTopology};
 pub use p2p::{
-    MAX_EPOCH_SEAL_SHARES, MAX_REQUESTED_POOL_SPENDS, MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS,
-    MAX_SEAL_SHARES_WIRE_BYTES, MAX_SYNC_PAGE_BYTES, MAX_SYNC_PAGE_ITEMS, P2pHandshakePacket,
-    P2pMessage, SealPoolListRef, SealPoolSpendList, SealReserves, SyncItem, hello_chain_id_hash,
-    paginate_sync_items, seal_shares_wire_bytes,
+    GOSSIP_SKETCH_KIND_CONTRACT_OPS, GOSSIP_SKETCH_KIND_SHARES, MAX_EPOCH_SEAL_SHARES,
+    MAX_GOSSIP_SKETCH_IDS, MAX_REQUESTED_POOL_SPENDS, MAX_SEAL_POOL_RELEASES,
+    MAX_SEAL_POOL_SPENDS, MAX_SEAL_SHARES_WIRE_BYTES, MAX_SYNC_PAGE_BYTES, MAX_SYNC_PAGE_ITEMS,
+    P2pHandshakePacket, P2pMessage, SealPoolListRef, SealPoolSpendList, SealReserves, SyncItem,
+    hello_chain_id_hash, paginate_sync_items, seal_shares_wire_bytes,
 };
 pub use partition_mode::{PartitionModeController, SettlementConnectivityMode};
 pub use peer_locator::{MultiTransportPeerRecord, TransportLocator};
+pub use sketch_reconcile::{
+    EAGER_GOSSIP_FANOUT, GOSSIP_SKETCH_INTERVAL, GossipSketchTracker, build_sketch,
+    compute_short_id, derive_link_sketch_keys, diff_incoming_sketch, resolve_requested_short_ids,
+    siphash24,
+};
 pub use rpc::{
     AssetWireRecord, CancellableSendWireRecord, DeedWireRecord, EndorsementWireRecord,
     GroupPledgeWireRecord, HtlcWireRecord, LiquidityPoolWireRecord, NodeRpcRequest,
@@ -127,7 +136,7 @@ pub use rpc_vault::{
     VaultInfoWire, VaultQueueWire,
 };
 pub use transport::{
-    DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, canonical_peer_addr, wire_peer_addr,
+    DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, can_dial, canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{PeerBook, PeerSource, find_nearby_nodes};
 
@@ -144,10 +153,11 @@ pub mod dht {
 #[allow(dead_code, deprecated, unused_imports)]
 #[deprecated(
     since = "0.5.8",
-    note = "split into `peer_locator`, `delay_tolerant_bridge`, and `partition_mode` (docs/NAMING_MIGRATION.md)"
+    note = "split into `peer_locator`, `delay_tolerant_bridge`, `loopback_link`, and `partition_mode` (docs/NAMING_MIGRATION.md)"
 )]
 pub mod multi_transport {
     pub use super::delay_tolerant_bridge::*;
+    pub use super::loopback_link::*;
     pub use super::partition_mode::*;
     pub use super::peer_locator::*;
 }

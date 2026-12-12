@@ -58,7 +58,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Serialises multi-process cluster tests within this binary so 4-vCPU CI runners only run
-/// 3–4 CPU-mining `xcr-node` / `xcr-console` processes at once rather than 15 competing processes.
+/// 3–4 CPU-mining `xcr-headless-node` processes at once rather than 15 competing processes.
 static CLUSTER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use xcr_cli::WalletFile;
@@ -704,19 +704,19 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
     let p4 =
         xcr_wal_store::PersistentLedger::open(base_dir.join("peer4").join("credit.wal")).unwrap();
     assert!(
-        !p4.compute_balances.is_empty(),
+        !p4.miner_balances.is_empty(),
         "late joiner has no miner reward tallies"
     );
     if p4.latest_epoch == p1.latest_epoch {
         assert_eq!(
-            p4.compute_balances, p1.compute_balances,
+            p4.miner_balances, p1.miner_balances,
             "late joiner missed the reward tallies from before it joined"
         );
     } else {
         // Peer 1 settled one more epoch after Peer 4 stopped: Peer 4 can only be behind.
-        for (addr, amount) in &p4.compute_balances {
+        for (addr, amount) in &p4.miner_balances {
             assert!(
-                p1.compute_balances.get(addr).is_some_and(|a| a >= amount),
+                p1.miner_balances.get(addr).is_some_and(|a| a >= amount),
                 "{addr} tally"
             );
         }

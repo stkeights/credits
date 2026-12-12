@@ -35,7 +35,7 @@
 //! Wallet library (`xcr-wallet`) speaking `NodeRpcRequest` over UDP: what the desktop and
 //! mobile apps, the gateway and `xcr-cli` all use to hold a wallet and talk to a node.
 //!
-//! Manages local sovereign seed files, syncs account nonces from a running `xcr-node / xcr-console daemon`,
+//! Manages local sovereign seed files, syncs account nonces from a running `xcr-headless-node daemon`,
 //! generates compact **672-byte 64-bit Logarithmic Bulletproofs (`BulletproofRange64`)**, and
 //! submits 1-RTT `FastTransfer` payments.
 
@@ -70,6 +70,7 @@ pub mod handles;
 pub mod held_payments;
 mod helpers;
 pub mod htlc;
+pub mod swap_schedule;
 pub mod inheritance;
 pub mod invoices;
 pub mod key_change;
@@ -105,6 +106,7 @@ pub mod vault;
 pub mod vouchers;
 pub mod wallet_file;
 pub mod wallet_safety;
+pub mod watch_only;
 
 // xcr-rename: keep-begin (deprecated module shims; docs/NAMING_MIGRATION.md)
 #[deprecated(since = "0.5.8", note = "renamed to `recipient_shield`")]
@@ -234,6 +236,7 @@ pub use handle_onboarding::*;
 pub use handles::*;
 pub use held_payments::*;
 pub use htlc::*;
+pub use swap_schedule::{CounterLock, SwapChain, refuse_unsafe_counter_lock};
 pub use inheritance::{
     PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC, cli_export_presigned_heartbeats,
     cli_submit_due_presigned_heartbeat, decode_presigned_heartbeat_schedule,
@@ -265,3 +268,4 @@ pub use trading::*;
 pub use transfers::*;
 pub use vouchers::*;
 pub use wallet_file::*;
+pub use watch_only::*;

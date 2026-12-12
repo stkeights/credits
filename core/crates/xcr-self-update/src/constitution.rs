@@ -73,7 +73,7 @@ fn pool_guard_refuses(pays_out: i64) -> bool {
 }
 
 /// This build's money-rule report for `challenge`: the rules layer's report, the ledger's pool
-/// check, then `end`. `xcr-node --constitution-report <challenge>` prints it.
+/// check, then `end`. `xcr-headless-node --constitution-report <challenge>` prints it.
 pub fn node_money_report(challenge: &Hash32) -> Vec<String> {
     let mut out = money_report(challenge);
     let verdict = |refused: bool| if refused { "refused" } else { "accepted" };

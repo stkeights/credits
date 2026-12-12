@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Network tests (`docs/TESTING.md` §3): a small private network of real node processes on
 //! one machine, driven through the same interfaces a wallet and a peer use.
 //!
@@ -52,6 +54,7 @@
 //! When a test fails, the network's folder (data folders and one log per node) is kept and its
 //! path printed; when it passes, the folder is removed.
 
+pub mod chaos_soak;
 pub mod network_impairment;
 
 pub use network_impairment::{LinkConditions, Relay, RelayCounts};
@@ -111,6 +114,9 @@ pub struct Config {
     /// Groups the network is split into from the moment it starts, as for
     /// [`Testnet::partition`]; empty for none. The split lasts until [`Testnet::heal`].
     pub split_at_start: Vec<Vec<usize>>,
+    /// Local-devnet only: nodes stay in genesis standby until `genesis_headers.bin` holds the
+    /// rehearsal Bitcoin header chain. Ignored by every other test.
+    pub rehearse_genesis_standby: bool,
 }
 
 impl Config {
@@ -123,6 +129,7 @@ impl Config {
             min_quorum_peers: 3.min(nodes),
             founders: 3.min(nodes),
             split_at_start: Vec::new(),
+            rehearse_genesis_standby: false,
         }
     }
 }
@@ -196,6 +203,15 @@ pub fn recipient(tag: &str) -> String {
         .to_uri()
 }
 
+static OVERRIDE_BINARY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Pins the `xcr-testnet-node` executable path for this process without mutating environment
+/// variables, so `xcr-testnet-node --chaos-launch-soak` can spawn child `peer` processes directly
+/// from its own `current_exe()` under `#![forbid(unsafe_code)]`.
+pub fn set_node_binary(path: PathBuf) {
+    let _ = OVERRIDE_BINARY.set(path);
+}
+
 /// The `xcr-testnet-node` binary of this build, built first if it is missing or out of date.
 ///
 /// `XCR_TESTNET_NODE_BIN` names a binary to use instead (for example `xcr-console`). Otherwise Cargo builds
@@ -206,6 +222,9 @@ pub fn recipient(tag: &str) -> String {
 pub fn node_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
+        if let Some(bin) = OVERRIDE_BINARY.get() {
+            return bin.clone();
+        }
         if let Some(bin) = env::var_os("XCR_TESTNET_NODE_BIN") {
             return PathBuf::from(bin);
         }
@@ -306,6 +325,11 @@ impl Testnet {
             net.relay.partition(&groups);
         }
         let founders = net.config.founders.clamp(1, net.config.nodes);
+        if net.config.rehearse_genesis_standby {
+            // Standby nodes do not seal Epoch 0 until the rehearsal header chain is installed.
+            net.add_nodes(0..net.config.nodes);
+            return net;
+        }
         net.add_nodes(0..founders);
         let first: Vec<usize> = (0..founders).collect();
         net.wait_for_epoch(&first, 1, START_TIMEOUT);
@@ -733,6 +757,9 @@ fn start_node(
         .arg("--epoch-ms")
         .arg(config.epoch_ms.to_string())
         .args(["--threads", "1", "--no-gpu", "--auto-update", "off"]);
+    if config.rehearse_genesis_standby {
+        cmd.arg("--rehearse-genesis-standby");
+    }
     for seed in seeds {
         cmd.arg("--seed").arg(seed.to_string());
     }

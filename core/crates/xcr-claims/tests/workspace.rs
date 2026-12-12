@@ -115,10 +115,17 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
             "missing workspace member in Cargo.lock"
         );
     } else {
-        assert_eq!(
-            local_names.len(),
-            members.len(),
-            "Cargo.lock local packages are exactly the workspace"
+        // Protocol crates are path dependencies in ../immutable, so they show up
+        // in this lockfile as local packages alongside the core workspace members.
+        for &pkg in &local_names {
+            assert!(
+                members.iter().any(|m| m == pkg) || IMMUTABLE_CRATES.contains(&pkg),
+                "unexpected local package in Cargo.lock: {pkg}"
+            );
+        }
+        assert!(
+            members.iter().all(|m| local_names.contains(&m.as_str())),
+            "missing workspace member in Cargo.lock"
         );
     }
     for dir in fs::read_dir(root().join("crates")).unwrap().flatten() {
@@ -400,11 +407,10 @@ fn naming_conventions_hold_across_the_workspace() {
         "xcr-tui-windows",
         "xcr-chain-review",
     ];
-    // Skip a legacy checkout name when the current sibling repo is also on disk.
     const RENAMED: [(&str, &str); 3] = [
-        ("xcr-protocol", "xcr-immutable"),
-        ("xcr-client-shared", "xcr-ui"),
-        ("xcr-operator-keys", "xcr-keys"),
+        ("xcr-immutable", "xcr-protocol"),
+        ("xcr-ui", "xcr-client-shared"),
+        ("xcr-keys", "xcr-operator-keys"),
     ];
     let parent = root().join("..");
     let mut siblings: Vec<PathBuf> = fs::read_dir(&parent)

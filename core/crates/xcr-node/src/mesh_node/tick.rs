@@ -42,7 +42,9 @@ impl NodeState {
     pub(super) fn step(&mut self) -> io::Result<Flow> {
         self.drain_verified_work()?;
 
-        self.flush_private_relay(Instant::now());
+        let now_step = Instant::now();
+        self.flush_private_relay(now_step);
+        self.flush_gossip_sketches(now_step);
 
         self.flush_log()?;
 
@@ -326,6 +328,7 @@ impl NodeState {
         if self.last_maintenance.elapsed() >= Duration::from_millis(75) {
             self.last_maintenance = Instant::now();
             self.flush_private_relay(self.last_maintenance);
+            self.flush_gossip_sketches(self.last_maintenance);
             if self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix {
                 self.consensus_clock.current_mtp_unix = self.seal.last_seal_time_unix;
                 self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
@@ -384,6 +387,14 @@ impl NodeState {
             self.swarm_updater
                 .ready_to_apply(self.active_epoch.0, &self.rules, &peer_hellos)
         {
+            // A second swap of the same build would copy the new image over `<exe>.prev`.
+            if crate::self_update::mainnet_build_already_staged(
+                self.cfg.network,
+                &self.cfg.data_dir,
+                manifest.build_number,
+            ) {
+                return Ok(None);
+            }
             eprintln!(
                 "[self-update] Applying verified release {} (build {}) via P2P swarm...",
                 manifest.version, manifest.build_number
@@ -414,6 +425,17 @@ impl NodeState {
                 &staged_path,
                 &manifest,
             )?;
+            // Signature checks stay inside `stage_atomic_binary_swap`. Mainnet then waits.
+            if !crate::self_update::exec_replaces_after_staged_release(self.cfg.network) {
+                eprintln!(
+                    "[self-update] Verified release {} (build {}) is staged at {}.",
+                    manifest.version,
+                    manifest.build_number,
+                    new_exe.display()
+                );
+                eprintln!("[self-update] The operator must restart the node to run it.");
+                return Ok(None);
+            }
             return Ok(Some(new_exe));
         }
         Ok(None)

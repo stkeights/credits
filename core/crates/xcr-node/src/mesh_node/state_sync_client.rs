@@ -88,7 +88,7 @@ pub(super) struct InFlightWanSync {
     /// Validator key bundles the chain's certificates need, by address.
     pub(super) validator_bundles: BTreeMap<Address, HybridKeyBundle>,
     pub(super) contract_records: Vec<Vec<u8>>,
-    pub(super) compute_balances: BTreeMap<Address, Amount>,
+    pub(super) miner_balances: BTreeMap<Address, Amount>,
     /// The chain of seals from Epoch 0 through the seal after the snapshot's.
     pub(super) links: Vec<SealLink>,
     pub(super) seal_body: Option<SyncedSealBody>,
@@ -310,7 +310,7 @@ impl InFlightWanSync {
                 }
                 SyncItem::ContractRecord(rec) => self.contract_records.push(rec),
                 SyncItem::MinerBalance { address, amount } => {
-                    self.compute_balances.insert(address, amount);
+                    self.miner_balances.insert(address, amount);
                 }
                 SyncItem::SealBody {
                     epoch,

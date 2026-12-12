@@ -1,4 +1,4 @@
 # Pinned xcr-immutable Git revision for reproducible builds and CI (ARCH-01 / ARCH-02).
 # Must be a lowercase 40-hex commit SHA for every release tag (v*); HEAD is allowed only during
 # local uncommitted development and is refused on release tags.
-e520826ace68feb940d6950a3278f50ae3c5c500
+36e1edbcefbd0ee11c6de288c91f2c35c888fa98

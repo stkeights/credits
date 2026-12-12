@@ -60,7 +60,7 @@ pub(super) struct ActiveSwarmDownload {
 
 /// Why an updater opened with [`NodeSwarmUpdater::open_refusing`] turned a release down.
 pub(super) const REFUSING_RELEASES: &str = "refused release document: this Mainnet build has no \
-     pinned k-of-n release authority, so it installs no update (docs/KEY_CEREMONY.md)";
+     pinned release authority, so it installs no update (docs/KEY_CEREMONY.md)";
 
 /// Node-side P2P release gossip, `32 KiB` Merkle-swarm downloader/seeder, and canary wave scheduler.
 pub struct NodeSwarmUpdater {

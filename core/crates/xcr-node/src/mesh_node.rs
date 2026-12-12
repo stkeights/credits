@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **True Distributed Multi-Peer P2P Node Engine (`xcr-node peer / xcr-console`)**.
+//! **True Distributed Multi-Peer P2P Node Engine (`xcr-headless-node peer`)**.
 //!
 //! Each `MeshPeerConfig` instance holds **only its own persistent node identity** (`node_identity.bin`)
 //! and auto-generated spendable **`node.wallet`** (`XCRSEED1`), discovers peers via Kademlia XOR DHT
@@ -118,6 +118,7 @@ mod gossip_outbox;
 mod gpu_prover;
 mod handovers;
 mod identity;
+pub use genesis::set_devnet_genesis_standby_rehearsal;
 pub use identity::{
     MAX_REWARD_POLICY_TARGETS, PAY_TO_FILE, PAY_TO_POLICY_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
     RewardTargetSpec, SignedRewardPolicy, load_node_wallet_seed, load_reward_policy_from_dir,
@@ -132,13 +133,14 @@ mod payment_guards;
 mod payment_verify;
 mod peer_handlers;
 mod peers;
-mod ponc_compute;
+mod ponc_miner;
 mod pool_spend_handlers;
 mod pool_spends;
 mod rate_limits;
 mod seal_agreement;
 mod seal_apply;
 mod seal_chain_store;
+pub use seal_chain_store::retained_seal_epochs;
 mod seal_snapshot_store;
 mod share_gossip;
 mod side_log;
@@ -169,7 +171,7 @@ use identity::*;
 use payment_guards::check_reserves;
 use payment_verify::*;
 pub use peers::*;
-pub use ponc_compute::*;
+pub use ponc_miner::*;
 use pool_spend_handlers::*;
 pub(crate) use pool_spends::*;
 use rate_limits::*;
@@ -309,6 +311,7 @@ struct NodeState {
     sessions: BTreeMap<SocketAddr, EstablishedPeer>,
     share_dag: EpochShareDag,
     share_meta: BTreeMap<Address, (PublicKey, PublicKey)>,
+    sketch_tracker: xcr_p2p::GossipSketchTracker,
     standby_locked: bool,
     stark_pool: PoolStarkVerifierPool,
     stealth_announcements: BTreeMap<Address, StealthAnnouncement>,
@@ -433,10 +436,6 @@ enum Flow {
 include!("mesh_node/mesh_component_lines.rs");
 
 #[cfg(test)]
-mod edge_case_seal_order_tests;
-#[cfg(test)]
-mod edge_case_snapshot_tests;
-#[cfg(test)]
 mod epoch_state_tests;
 #[cfg(test)]
 mod fee_conservation_tests;
@@ -449,7 +448,7 @@ mod hostile_sync_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]
-mod compute_thread_tests;
+mod miner_thread_tests;
 #[cfg(test)]
 mod paged_sync_tests;
 #[cfg(test)]

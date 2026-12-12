@@ -1,4 +1,4 @@
-package]
+[package]
 name = "xcr-release"
 version.workspace = true
 edition.workspace = true
@@ -8,9 +8,9 @@ repository.workspace = true
 description = "Release manifests for Credits (XCR) nodes and apps: who may sign a release, and how a download is checked."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
-xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e520826ace68feb940d6950a3278f50ae3c5c500" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "36e1edbcefbd0ee11c6de288c91f2c35c888fa98" }
 
 [lints]
 workspace = true

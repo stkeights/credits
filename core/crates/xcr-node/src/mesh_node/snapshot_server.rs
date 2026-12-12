@@ -218,7 +218,7 @@ pub(super) fn digest_seal_snapshot(
     for rec in ledger.contract_snapshot_records(anchor) {
         digest.add(&SyncItem::ContractRecord(rec.to_tagged_bytes()));
     }
-    for (&address, &amount) in &ledger.compute_balances {
+    for (&address, &amount) in &ledger.miner_balances {
         digest.add(&SyncItem::MinerBalance { address, amount });
     }
     for &tx_id in &ledger.finalized_txs {
@@ -372,7 +372,7 @@ pub(super) fn build_seal_snapshot(
     for rec in ledger.contract_snapshot_records(anchor) {
         mid.push(SyncItem::ContractRecord(rec.to_tagged_bytes()));
     }
-    for (&address, &amount) in &ledger.compute_balances {
+    for (&address, &amount) in &ledger.miner_balances {
         mid.push(SyncItem::MinerBalance { address, amount });
     }
 

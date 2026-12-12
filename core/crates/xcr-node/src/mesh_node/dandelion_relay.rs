@@ -225,13 +225,17 @@ impl NodeState {
                 if let Some(evicted_pair) = evicted
                     && !self.is_relay_item_confirmed(&evicted_pair.0)
                 {
-                    broadcast_reliable(
-                        &mut self.endpoint,
-                        &mut self.sessions,
-                        &mut self.gossip_outbox,
-                        None,
-                        &evicted_pair.1,
-                    );
+                    if matches!(evicted_pair.1, P2pMessage::ContractOp { .. }) {
+                        self.broadcast_contract_op_gossip(None, &evicted_pair.1);
+                    } else {
+                        broadcast_reliable(
+                            &mut self.endpoint,
+                            &mut self.sessions,
+                            &mut self.gossip_outbox,
+                            None,
+                            &evicted_pair.1,
+                        );
+                    }
                 }
                 let payload = Arc::new(msg.encode());
                 let gossip_id = self.gossip_outbox.track(peer, Arc::clone(&payload), now);
@@ -242,13 +246,17 @@ impl NodeState {
                 let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &wrapped);
             }
             RelayRoute::ImmediateBroadcast => {
-                broadcast_reliable(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    &mut self.gossip_outbox,
-                    None,
-                    &msg,
-                );
+                if matches!(msg, P2pMessage::ContractOp { .. }) {
+                    self.broadcast_contract_op_gossip(None, &msg);
+                } else {
+                    broadcast_reliable(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        &mut self.gossip_outbox,
+                        None,
+                        &msg,
+                    );
+                }
             }
         }
     }
@@ -268,13 +276,17 @@ impl NodeState {
         }
         for (id, msg) in self.private_relay.drain_due_broadcasts(now) {
             if !self.is_relay_item_confirmed(&id) {
-                broadcast_reliable(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    &mut self.gossip_outbox,
-                    None,
-                    &msg,
-                );
+                if matches!(msg, P2pMessage::ContractOp { .. }) {
+                    self.broadcast_contract_op_gossip(None, &msg);
+                } else {
+                    broadcast_reliable(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        &mut self.gossip_outbox,
+                        None,
+                        &msg,
+                    );
+                }
             }
         }
     }
