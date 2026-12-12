@@ -17,7 +17,7 @@ Companion standalone repositories extracted from the former monolith:
 - [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) — Keyless read-only public network explorer and `--snapshot` emitter (`xcr-explorer`, zero `xcr-wallet` dependency).
 - [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) — Immutable, ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) and in-process EVM test suite.
 
-The gateway has zero `crates.io` dependencies; its only external dependencies are the pinned protocol crates of [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core).
+The gateway has zero `crates.io` dependencies; its only external dependencies are the pinned protocol crates of [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core).
 
 ## Build
 
@@ -118,7 +118,7 @@ cargo test --workspace
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) | Deterministic consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates |
+| [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) | Deterministic consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates |
 | [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node (`xcr-node`), CLI (`xcr-cli`), wallet SDK (`xcr-sdk`), and release verifier |
 | [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) (this repository) | Headless HTTP/1.1 & JSON-RPC 2.0 workspace (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) |
 | [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) | Loopback browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` popup, and standalone practice-chain sandbox |

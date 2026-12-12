@@ -9,9 +9,9 @@ description = "HTTP 402 Payment Required challenges, MCP JSON-RPC 2.0 AI-agent s
 
 [dependencies]
 xcr-http-kit = { path = "../xcr-http-kit" }
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-immutable.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "753b2a2e0b0cc5b192d7933de270ef455a45ad45" }
 xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
 xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }
 xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "451169eb69f13c89762d06f3bbc1b731ef24106c" }

@@ -23,7 +23,7 @@ Everything in this repository is free and open-source software, licensed under t
 This repository builds `xcr-gateway` and its workspace crates (`xcr-http-kit`,
 `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) with zero external
 crates.io dependencies (`Cargo.lock` contains only the gateway crates and the pinned workspace
-crates of [`xcr-org/xcr-immutable`](https://github.com/xcr-org/xcr-immutable) and
+crates of [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and
 [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)). The loopback browser wallet lives in
 [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet), the keyless network
 explorer in [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer), and the Solidity
