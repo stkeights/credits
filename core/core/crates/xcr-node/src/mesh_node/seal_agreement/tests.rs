@@ -798,7 +798,7 @@ fn round_timeouts_follow_the_epoch_length() {
         400
     );
     let wide = seal_timeouts(Duration::from_millis(2_000), 20);
-    let extra = 16 * SEAL_TIMEOUT_PER_MEMBER_MS;
+    let extra = SEAL_TIMEOUT_MEMBER_CAP_MS;
     assert_eq!(
         (wide.propose_ms, wide.prevote_ms, wide.round_delta_ms),
         (400 + extra, 150 + extra, (150 + extra) / 2)

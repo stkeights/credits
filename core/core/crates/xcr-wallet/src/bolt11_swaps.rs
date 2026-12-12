@@ -118,16 +118,26 @@ pub fn cli_lock_xcr_to_bolt11(
 ) -> io::Result<(Bolt11Invoice, NodeRpcResponse)> {
     let parsed = cli_decode_bolt11(bolt11_str)?;
     let ln_deadline = parsed.timestamp_unix.saturating_add(parsed.expiry_secs);
-    if ln_deadline <= now_unix.saturating_add(60) {
+    let gap = crate::swap_schedule::SwapChain::Lightning.min_timeout_gap_secs();
+    if ln_deadline <= now_unix.saturating_add(gap) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Lightning invoice expires in <= 60s; refusing unsafe HTLC timelock",
+            "Lightning invoice expires inside the chain's safe inclusion gap; refusing the counter-lock",
         ));
     }
     let safe_xcr_window = (ln_deadline - now_unix)
-        .saturating_sub(60)
+        .saturating_sub(gap)
         .min(max_timelock_secs);
-    let xcr_expiry = now_unix.saturating_add(safe_xcr_window.max(30));
+    let xcr_expiry = now_unix.saturating_add(safe_xcr_window);
+    crate::refuse_unsafe_counter_lock(
+        crate::SwapChain::Lightning,
+        crate::CounterLock {
+            our_expiry_unix: xcr_expiry,
+            their_expiry_unix: ln_deadline,
+            their_confirmations: 0,
+        },
+    )
+    .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
     let resp = cli_htlc_lock(
         wallet_path,
         recipient_str,
