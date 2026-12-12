@@ -192,6 +192,8 @@ dependencies = [
  "xcr-primitives",
  "xcr-release",
  "xcr-secrets",
+ "xcr-stark",
+ "xcr-stark-circuits",
  "xcr-state",
 ]
 
