@@ -12,13 +12,11 @@ mod ssh_ed25519;
 
 use std::env;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::process;
 
 use xcr_release::ReleaseAuthority;
 
 use crate::derive::{derive_authentication, derive_classical, derive_enroll};
-use crate::files::write_wallet;
 
 /// The launch key already pinned. A keyholder's command refuses this value.
 const LAUNCH_KEY: &str = "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9";
@@ -33,7 +31,6 @@ enum Command {
 struct Opts {
     command: Command,
     password_stdin: bool,
-    wallet: Option<PathBuf>,
 }
 
 pub fn cli_main() {
@@ -57,9 +54,11 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         Command::LaunchKey => {
             let seed = derive_classical(phrase.as_str())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let classical = ReleaseAuthority::single_signer(seed.as_bytes());
-            print!("{}", launch_key_text(&classical.classical_pubkey_hex()));
-            write_optional_wallet(opts.wallet.as_ref(), seed.as_bytes())?;
+            let launch = ReleaseAuthority::single_signer(seed.as_bytes());
+            print!(
+                "{}",
+                launch_key_record(&launch.classical_pubkey_hex(), &launch.authority_key_hex())
+            );
         }
         Command::EnrollKey => {
             let seed = derive_enroll(phrase.as_str())
@@ -76,23 +75,19 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             if authentication == public_key {
                 return Err("the authentication key matches the public key. Stop.".into());
             }
-            print!("{}", launch_key_text(&authentication));
-            write_optional_wallet(opts.wallet.as_ref(), seed.as_bytes())?;
+            print!("{}", authentication_key_text(&authentication));
         }
     }
     Ok(())
 }
 
-fn write_optional_wallet(path: Option<&PathBuf>, seed: &[u8; 32]) -> io::Result<()> {
-    if let Some(path) = path {
-        write_wallet(path, seed)?;
-        println!("Wrote {}", path.display());
-    }
-    Ok(())
+/// The launch key from one phrase: the Curve25519 half and the quantum-safe half.
+fn launch_key_record(classical_hex: &str, quantum_hex: &str) -> String {
+    format!("Launch key : {classical_hex} {quantum_hex}\n")
 }
 
-/// The only text `launch-key` and `authentication-key` print: one authentication key.
-fn launch_key_text(pubkey_hex: &str) -> String {
+/// A keyholder's authentication key. This is not the launch key.
+fn authentication_key_text(pubkey_hex: &str) -> String {
     format!("Authentication key : {pubkey_hex}\n")
 }
 
@@ -114,12 +109,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
         return Err(format!("unknown command {name}\n{}", usage()));
     }
     let mut password_stdin = false;
-    let mut wallet = None;
     let mut public_key = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--password-stdin" => password_stdin = true,
-            "--wallet" => wallet = Some(need(&mut args, "--wallet")?),
             "--public-key" => {
                 let value = args
                     .next()
@@ -138,7 +131,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             Command::LaunchKey
         }
         "enroll-key" => {
-            if public_key.is_some() || wallet.is_some() {
+            if public_key.is_some() {
                 return Err(format!("enroll-key prints a public key\n{}", usage()));
             }
             Command::EnrollKey
@@ -157,7 +150,6 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
     Ok(Opts {
         command,
         password_stdin,
-        wallet,
     })
 }
 
@@ -188,28 +180,21 @@ fn decode_public_key(hex: &str) -> io::Result<[u8; 33]> {
     Ok(out)
 }
 
-fn need(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<PathBuf, String> {
-    args.next()
-        .filter(|s| !s.starts_with("--"))
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("{flag} needs a path\n{}", usage()))
-}
-
 fn usage() -> String {
     "\
 Usage:
-  xcr-operator-keys launch-key [--password-stdin] [--wallet FILE]
+  xcr-operator-keys launch-key [--password-stdin]
   xcr-operator-keys enroll-key [--password-stdin]
-  xcr-operator-keys authentication-key --public-key HEX [--password-stdin] [--wallet FILE]
+  xcr-operator-keys authentication-key --public-key HEX [--password-stdin]
 
-launch-key prints the launch key: Authentication key, 64 hex characters.
+launch-key prints the launch key from the phrase: one line with the 64-hex half and the
+66-hex quantum-safe half. Both come from that phrase. Nothing is written to a file.
 enroll-key prints the public key you give someone while they make their key.
 That public key is 66 hex characters and starts with 04.
 authentication-key makes their authentication key from their phrase and that public key.
 It prints Authentication key, 66 hex characters, starting with 04.
 The phrase is typed at the terminal (twice), or read from one line with --password-stdin.
-It is never a command-line argument.
---wallet writes that key's seed file. A path that already exists is left as it is."
+It is never a command-line argument."
         .to_owned()
 }
 
@@ -219,17 +204,17 @@ mod tests {
 
     #[test]
     fn launch_key_accepts_its_flags_and_refuses_other_keys() {
-        let opts = parse([
-            "launch-key".to_owned(),
-            "--wallet".to_owned(),
-            "E:/classical.wallet".to_owned(),
-            "--password-stdin".to_owned(),
-        ])
-        .unwrap();
+        let opts = parse(["launch-key".to_owned(), "--password-stdin".to_owned()]).unwrap();
         assert!(matches!(opts.command, Command::LaunchKey));
         assert!(opts.password_stdin);
-        assert_eq!(opts.wallet.unwrap(), PathBuf::from("E:/classical.wallet"));
-        assert!(parse(["launch-key".to_owned(), "--wallet".to_owned()]).is_err());
+        assert!(
+            parse([
+                "launch-key".to_owned(),
+                "--wallet".to_owned(),
+                "E:/classical.wallet".to_owned(),
+            ])
+            .is_err()
+        );
         assert!(
             parse([
                 "launch-key".to_owned(),
@@ -259,22 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_text_is_one_classical_pubkey() {
-        let hex = "ab".repeat(32);
-        let text = launch_key_text(&hex);
-        assert_eq!(text, format!("Authentication key : {hex}\n"));
-        assert_eq!(text.matches(&hex).count(), 1);
-        assert!(!text.contains("release"));
-        assert!(!text.contains("Quantum"));
-        assert!(!text.contains("member"));
-        assert!(!text.contains("node"));
+    fn the_launch_text_is_one_record_from_the_phrase() {
+        let classical = "ab".repeat(32);
+        let quantum = format!("04{}", "cd".repeat(32));
+        let text = launch_key_record(&classical, &quantum);
+        assert_eq!(text, format!("Launch key : {classical} {quantum}\n"));
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains("wallet"));
     }
 
     #[test]
     fn enroll_key_prints_a_public_key_and_writes_no_wallet() {
         let opts = parse(["enroll-key".to_owned(), "--password-stdin".to_owned()]).unwrap();
         assert!(matches!(opts.command, Command::EnrollKey));
-        assert!(opts.wallet.is_none());
         assert!(
             parse([
                 "enroll-key".to_owned(),
@@ -295,10 +277,19 @@ mod tests {
             "authentication-key".to_owned(),
             "--public-key".to_owned(),
             public_key.clone(),
-            "--wallet".to_owned(),
-            "E:/holder.wallet".to_owned(),
+            "--password-stdin".to_owned(),
         ])
         .unwrap();
+        assert!(
+            parse([
+                "authentication-key".to_owned(),
+                "--public-key".to_owned(),
+                public_key.clone(),
+                "--wallet".to_owned(),
+                "E:/holder.wallet".to_owned(),
+            ])
+            .is_err()
+        );
         match opts.command {
             Command::AuthenticationKey { public_key: got } => assert_eq!(got, public_key),
             _ => panic!("authentication-key"),

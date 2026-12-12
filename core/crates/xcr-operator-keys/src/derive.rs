@@ -4,7 +4,7 @@
 //! hash, are the Argon2id password (RFC 9106's second recommendation: 64 MiB, 3 passes).
 //! Hashing does not add secrecy: a guessable phrase is still guessable, because a guess is
 //! hashed the same way.
-//! `launch-key` derives only the pinned authentication key from that root.
+//! `launch-key` derives both public halves of the launch key from that root.
 //! `enroll-key` derives the public key Sam gives someone while they make their own key.
 //! `authentication-key` derives that person's key from their phrase and that public key.
 //! The other domains (release member, SSH, node identity, node wallet, account) stay here

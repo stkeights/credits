@@ -5,16 +5,25 @@ version = 4
 [[package]]
 name = "xcr-codec"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
 
 [[package]]
 name = "xcr-consensus"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
 dependencies = [
- "xcr-crypto",
+ "xcr-crypto 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
  "xcr-ponc",
- "xcr-primitives",
+ "xcr-primitives 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
+]
+
+[[package]]
+name = "xcr-crypto"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+dependencies = [
+ "xcr-csprng 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
+ "xcr-primitives 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
 ]
 
 [[package]]
@@ -22,9 +31,14 @@ name = "xcr-crypto"
 version = "0.5.7"
 source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
 dependencies = [
- "xcr-csprng",
- "xcr-primitives",
+ "xcr-csprng 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git)",
+ "xcr-primitives 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git)",
 ]
+
+[[package]]
+name = "xcr-csprng"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
 
 [[package]]
 name = "xcr-csprng"
@@ -40,7 +54,7 @@ source = "git+https://github.com/xcr-org/xcr-core.git#fbd452be87c4f98e7886e746c0
 name = "xcr-operator-keys"
 version = "0.1.0"
 dependencies = [
- "xcr-crypto",
+ "xcr-crypto 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git)",
  "xcr-release",
  "xcr-secrets",
 ]
@@ -48,11 +62,16 @@ dependencies = [
 [[package]]
 name = "xcr-ponc"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
 dependencies = [
- "xcr-crypto",
- "xcr-primitives",
+ "xcr-crypto 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
+ "xcr-primitives 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
 ]
+
+[[package]]
+name = "xcr-primitives"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
 
 [[package]]
 name = "xcr-primitives"
@@ -65,8 +84,8 @@ version = "0.5.7"
 source = "git+https://github.com/xcr-org/xcr-core.git#fbd452be87c4f98e7886e746c04302e0df2ce122"
 dependencies = [
  "xcr-codec",
- "xcr-crypto",
- "xcr-primitives",
+ "xcr-crypto 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
+ "xcr-primitives 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
 ]
 
 [[package]]
@@ -75,7 +94,7 @@ version = "0.5.7"
 source = "git+https://github.com/xcr-org/xcr-core.git#fbd452be87c4f98e7886e746c04302e0df2ce122"
 dependencies = [
  "xcr-consensus",
- "xcr-crypto",
- "xcr-csprng",
+ "xcr-crypto 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
+ "xcr-csprng 0.5.7 (git+https://github.com/xcr-org/xcr-protocol.git?rev=36e1edbcefbd0ee11c6de288c91f2c35c888fa98)",
  "xcr-durable-fs",
 ]
