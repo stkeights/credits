@@ -35,13 +35,21 @@
 //! iOS: UIKit app via winit, sandboxed storage, safe-area insets, the pasteboard and the
 //! Keychain.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Arc;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_foundation::{MainThreadMarker, NSArray, NSDate, NSDictionary, NSNumber, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSDate, NSDictionary, NSFileManager, NSFileProtectionComplete,
+    NSFileProtectionKey, NSNotification, NSNotificationCenter, NSNumber, NSString, NSURL,
+    NSURLIsExcludedFromBackupKey,
+};
 use objc2_ui_kit::{
     UIPasteboard, UIPasteboardOptionExpirationDate, UIPasteboardOptionLocalOnly, UIScreen,
+    UIScreenCapturedDidChangeNotification,
 };
 use winit::event_loop::EventLoop;
 use winit::window::Window;
@@ -59,16 +67,51 @@ const PLAIN_TEXT_UTI: &str = "public.utf8-plain-text";
 
 struct Ios;
 
+/// Marks `dir` as excluded from iCloud / iTunes backups (`NSURLIsExcludedFromBackupKey = true`)
+/// and hardware-encrypted while the iPhone is locked (`NSFileProtectionComplete`), so `wallet.dat`
+/// and swap secrets never leave the device in backups or remain readable while locked.
+fn protect_data_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let ns_path = NSString::from_str(&dir.to_string_lossy());
+    let yes: Retained<AnyObject> = Retained::into_super(Retained::into_super(
+        Retained::into_super(NSNumber::numberWithBool(true)),
+    ));
+    // SAFETY: `NSURL`, `NSFileManager`, and the Foundation resource/protection keys are
+    // thread-safe standard APIs; `yes` is an `NSNumber` boolean as required by
+    // `NSURLIsExcludedFromBackupKey`, and `NSFileProtectionComplete` is a constant `NSString`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let url = NSURL::fileURLWithPath_isDirectory(&ns_path, true);
+        if let Err(err) =
+            url.setResourceValue_forKey_error(Some(&*yes), NSURLIsExcludedFromBackupKey)
+        {
+            log::warn!("iOS: couldn't exclude data dir from backup: {err:?}");
+        }
+        let complete: Retained<AnyObject> = Retained::into_super(Retained::into_super(
+            NSString::from_str(&NSFileProtectionComplete.to_string()),
+        ));
+        let attrs =
+            NSDictionary::<NSString, AnyObject>::from_vec(&[NSFileProtectionKey], vec![complete]);
+        if let Err(err) =
+            NSFileManager::defaultManager().setAttributes_ofItemAtPath_error(&attrs, &ns_path)
+        {
+            log::warn!("iOS: couldn't set NSFileProtectionComplete on data dir: {err:?}");
+        }
+    }
+}
+
 impl Platform for Ios {
     fn data_dir(&self) -> PathBuf {
         // `HOME` is the app's sandbox container. Application Support is private to the app
         // and isn't shown in the Files app.
-        std::env::var_os("HOME")
+        let dir = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Library")
             .join("Application Support")
-            .join("Credits")
+            .join("Credits");
+        protect_data_dir(&dir);
+        dir
     }
 
     fn safe_area(&self, window: &Window) -> Insets {
@@ -135,6 +178,27 @@ impl Platform for Ios {
 
     fn screen_captured(&self) -> bool {
         is_screen_captured()
+    }
+
+    fn watch_screen_capture(&self, changed: Arc<dyn Fn() + Send + Sync>) {
+        let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            changed();
+        });
+        // SAFETY: `NSNotificationCenter.defaultCenter` is thread-safe and
+        // `UIScreenCapturedDidChangeNotification` is a static UIKit notification name.
+        // The returned observer token is kept alive for the process lifetime so recording
+        // or AirPlay mirroring immediately triggers the capture cover even while idle.
+        #[allow(unsafe_code)]
+        unsafe {
+            let center = NSNotificationCenter::defaultCenter();
+            let observer = center.addObserverForName_object_queue_usingBlock(
+                Some(UIScreenCapturedDidChangeNotification),
+                None,
+                None,
+                &block,
+            );
+            std::mem::forget(observer);
+        }
     }
 }
 

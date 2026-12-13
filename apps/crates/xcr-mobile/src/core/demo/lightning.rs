@@ -72,16 +72,16 @@ pub fn demo_lightning(me: Address) -> (LightningView, Vec<HtlcView>) {
     let maker = Address::from_bytes([0x4c; 32]);
     let payer = Address::from_bytes([0x4d; 32]);
     let xcr = |whole: u64| Amount::from_credits(whole).expect("an amount");
-    let (waiting, _, waiting_hash) = invoice(0x81, 42_000, "Coffee and cake, table 4", 300, 3_600);
+    let (waiting, _, waiting_hash) = invoice(0x81, 42_000, "Coffee and cake, table 4", 300, 14_400);
     let (paid, paid_pre, paid_hash) = invoice(0x82, 15_500, "Bookshop order 2291", 7_200, 3_600);
-    let (theirs, _, theirs_hash) = invoice(0x83, 120_000, "Train ticket", 600, 7_200);
+    let (theirs, _, theirs_hash) = invoice(0x83, 120_000, "Train ticket", 600, 14_400);
     let items = vec![
         LnItem {
             role: Role::Payer,
             escrow_id: Hash32([0x91; 32]),
             other: maker,
             xcr: xcr(28),
-            expiry_unix: now + 3_600 - 300 - 60,
+            expiry_unix: now + 14_400 - 300 - 3_600,
             kept_unix: now - 240,
             invoice: waiting,
         },
@@ -90,7 +90,7 @@ pub fn demo_lightning(me: Address) -> (LightningView, Vec<HtlcView>) {
             escrow_id: Hash32([0x93; 32]),
             other: payer,
             xcr: xcr(80),
-            expiry_unix: now + 7_200 - 600 - 60,
+            expiry_unix: now + 14_400 - 600 - 3_600,
             kept_unix: now - 120,
             invoice: theirs,
         },

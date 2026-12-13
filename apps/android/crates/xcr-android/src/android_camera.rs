@@ -42,9 +42,10 @@
 //! Compile-checked only: this hasn't run on a device yet.
 
 use std::ffi::{CStr, c_int, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,7 +87,12 @@ impl AndroidCamera {
 impl Camera for AndroidCamera {
     fn start(&self, events: CameraEvents) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
-        if let Some(old) = self.stop.lock().unwrap().replace(tx) {
+        if let Some(old) = self
+            .stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(tx)
+        {
             let _ = old.send(());
         }
         let app = self.app.clone();
@@ -102,7 +108,12 @@ impl Camera for AndroidCamera {
     }
 
     fn stop(&self) {
-        if let Some(tx) = self.stop.lock().unwrap().take() {
+        if let Some(tx) = self
+            .stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             let _ = tx.send(());
         }
     }
@@ -227,26 +238,43 @@ fn ok(status: ffi::camera_status_t, what: &str) -> Result<(), String> {
 
 #[allow(unsafe_code)]
 unsafe extern "C" fn on_disconnected(ctx: *mut c_void, _device: *mut ffi::ACameraDevice) {
-    // SAFETY: `ctx` is the `Box<CameraEvents>` held by the live `Session`.
-    let events = unsafe { &*ctx.cast::<CameraEvents>() };
-    (events.error)("Another app is using the camera.".into());
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` is the `Box<CameraEvents>` held by the live `Session` (or leaked on timeout).
+        let events = unsafe { &*ctx.cast::<CameraEvents>() };
+        (events.error)("Another app is using the camera.".into());
+    }));
 }
 
 #[allow(unsafe_code)]
 unsafe extern "C" fn on_error(ctx: *mut c_void, _device: *mut ffi::ACameraDevice, _code: c_int) {
-    // SAFETY: as above.
-    let events = unsafe { &*ctx.cast::<CameraEvents>() };
-    (events.error)("The camera stopped working. Try again.".into());
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: as above.
+        let events = unsafe { &*ctx.cast::<CameraEvents>() };
+        (events.error)("The camera stopped working. Try again.".into());
+    }));
 }
 
 #[allow(unsafe_code)]
-unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _s: *mut ffi::ACameraCaptureSession) {}
+unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _s: *mut ffi::ACameraCaptureSession) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {}));
+}
 
 #[allow(unsafe_code)]
 unsafe extern "C" fn on_session_closed(ctx: *mut c_void, _s: *mut ffi::ACameraCaptureSession) {
-    // SAFETY: `ctx` is the `Box<SyncSender>` held by the `Session` waiting for this call.
-    let tx = unsafe { &*ctx.cast::<mpsc::SyncSender<()>>() };
-    let _ = tx.try_send(());
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` is the `Box<SyncSender>` held by the `Session` waiting for this call.
+        let tx = unsafe { &*ctx.cast::<mpsc::SyncSender<()>>() };
+        let _ = tx.try_send(());
+    }));
 }
 
 #[allow(unsafe_code)]
@@ -515,7 +543,13 @@ impl Drop for Session {
                 self.manager = ptr::null_mut();
             }
         }
-        drop(self._reader.take());
+        if graceful {
+            drop(self._reader.take());
+        } else {
+            // If `ACameraCaptureSession_close` timed out on a wedged HAL/Binder thread, leak
+            // the `AImageReader` alongside the callback boxes so late frame callbacks cannot UAF.
+            std::mem::forget(self._reader.take());
+        }
         crate::security_helpers::retire_callback_boxes(
             graceful,
             self._context.take(),

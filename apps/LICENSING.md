@@ -24,9 +24,9 @@ Unlike the zero-dependency rules and node repositories (`xcr-protocol` and `xcr-
 [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol),
 [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), and
 [`xcr-org/xcr-client-shared`](https://github.com/xcr-org/xcr-client-shared). Complete third-party notices and licence
-texts for the shared engine and both platform targets`aarch64-linux-android`, `armv7-linux-androideabi`, and
+texts for the shared engine and both platform targets (`aarch64-linux-android`, `armv7-linux-androideabi`, and
 `x86_64-linux-android`) are bundled in
-[`crates/xcr-mobile/assets/licences.txt (and platform copies under android/ and ios/)`](crates/xcr-mobile/assets/licences.txt (and platform copies under android/ and ios/)) (shown in the
+[`crates/xcr-mobile/assets/licences.txt`](crates/xcr-mobile/assets/licences.txt) (and platform copies under `android/` and `ios/`) (shown in the
 app under **You › Settings › Open-source licences**) and verified on every `cargo test`
 (`crates/xcr-mobile/tests/licence_notices.rs`) and by `cargo deny` (`deny.toml`).
 

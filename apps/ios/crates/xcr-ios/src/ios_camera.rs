@@ -42,14 +42,15 @@
 //! Compile-checked only: this hasn't run on a device yet.
 
 use std::ffi::{c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
 use objc2::{ClassType, DeclaredClass, declare_class, msg_send, msg_send_id, mutability};
 use objc2_foundation::NSString;
@@ -109,16 +110,22 @@ impl IosCamera {
 impl Camera for IosCamera {
     fn start(&self, events: CameraEvents) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
-        if let Some(old) = self.stop.lock().unwrap().replace(tx) {
+        if let Some(old) = self
+            .stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(tx)
+        {
             let _ = old.send(());
         }
         thread::Builder::new()
             .name("xcr-camera".into())
             .spawn(move || {
-                // SAFETY: AVFoundation objects are created, used and released on this thread;
-                // the delegate only reads the frames it is handed.
+                // SAFETY: AVFoundation objects are created, used and released on this thread
+                // inside an autorelease pool so Foundation temporaries do not leak on a raw
+                // Rust worker thread; the delegate only reads the frames it is handed.
                 #[allow(unsafe_code)]
-                let res = unsafe { run(&events, &rx) };
+                let res = autoreleasepool(|_| unsafe { run(&events, &rx) });
                 if let Err(msg) = res {
                     (events.error)(msg);
                 }
@@ -128,7 +135,12 @@ impl Camera for IosCamera {
     }
 
     fn stop(&self) {
-        if let Some(tx) = self.stop.lock().unwrap().take() {
+        if let Some(tx) = self
+            .stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             let _ = tx.send(());
         }
     }
@@ -157,13 +169,17 @@ declare_class!(
     unsafe impl FrameDelegate {
         #[method(captureOutput:didOutputSampleBuffer:fromConnection:)]
         fn did_output(&self, _output: *mut AnyObject, buffer: *mut c_void, _conn: *mut AnyObject) {
-            // SAFETY: AVFoundation passes a valid sample buffer for the duration of this call;
-            // the pixel buffer is locked while its plane is copied.
-            #[allow(unsafe_code)]
-            let frame = unsafe { y_plane(buffer) };
-            if let Some(f) = frame {
-                (self.ivars().sink)(f);
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    // SAFETY: AVFoundation passes a valid sample buffer for the duration of this
+                    // call; the pixel buffer is locked while its plane is copied.
+                    #[allow(unsafe_code)]
+                    let frame = unsafe { y_plane(buffer) };
+                    if let Some(f) = frame {
+                        (self.ivars().sink)(f);
+                    }
+                });
+            }));
         }
     }
 );
@@ -271,7 +287,11 @@ unsafe fn camera_permission(media: &NSString, stop: &mpsc::Receiver<()>) -> Resu
     let (tx, rx) = mpsc::channel::<bool>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let block = RcBlock::new(move |granted: Bool| {
-        if let Some(tx) = tx.lock().unwrap().take() {
+        if let Some(tx) = tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             let _ = tx.send(granted.as_bool());
         }
     });

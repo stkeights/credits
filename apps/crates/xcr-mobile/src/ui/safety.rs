@@ -211,10 +211,20 @@ impl Default for State {
 }
 
 impl State {
-    /// Drops passcodes and codes typed here, when the wallet locks.
+    /// Drops every passcode, PIN, decoy recovery phrase, Shamir share, and SOS/estate secret
+    /// held in memory when leaving the screen, locking, or under screen capture.
     pub fn scrub_secrets(&mut self) {
+        super::backup::scrub_string(&mut self.passcode);
+        super::backup::scrub_string(&mut self.pin);
+        super::backup::scrub_string(&mut self.pin_again);
+        super::backup::scrub_string(&mut self.decoy_words);
+        super::backup::scrub_string(&mut self.off_passcode);
+        super::backup::scrub_string(&mut self.shamir_combine_input);
+        super::backup::scrub_string(&mut self.estate.input);
+        self.shamir_qr_index = None;
+        self.shamir_words_index = None;
+        self.shamir_show_recovered_words = false;
         self.sos.scrub();
-        self.estate.input.clear();
     }
 
     pub fn deliver_paste(&mut self, field: PasteField, text: &str) {

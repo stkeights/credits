@@ -50,7 +50,6 @@ use crate::core::MIN_PASSCODE_LEN;
 use crate::core::net::Network;
 use crate::core::secure::{BIOMETRIC_SEED, Protection, SecureError, device_key, wallet_passphrase};
 use crate::core::state::WalletMove;
-use crate::core::storage::write_atomic;
 
 impl Worker {
     /// Opens the wallet file with the passcode (see [`Worker::open_with_role`]).
@@ -127,13 +126,18 @@ impl Worker {
     pub(super) fn lock(&self) {
         *self.seed.lock().unwrap() = None;
         *PENDING_MOVE.lock().unwrap() = None;
+        super::swaps::clear_expected_swap_claims();
         self.forget_decoy_home_node();
         self.end_session();
         mutate(&self.state, |st| {
             st.locked = true;
             st.busy = None;
             st.wallet_move = WalletMove::Idle;
+            st.swaps = Default::default();
+            st.fiat = Default::default();
+            st.legacy = Default::default();
             st.shamir = Default::default();
+            st.presigned_later = Default::default();
             // A new cash link's PIN and a cheque being shown go with the session.
             st.cash_links.latest = None;
             st.metered.shown = None;
@@ -165,6 +169,7 @@ impl Worker {
         self.begin_session(role);
         mutate(&self.state, |st| apply_identity(st, &s));
         self.load_notebook(s.as_bytes(), role);
+        self.load_swaps_and_fiat();
         self.load_home_node();
         self.load_lightning(s.as_bytes());
         self.publish_stealth_address(*s.as_bytes());
@@ -220,7 +225,7 @@ impl Worker {
             Ok(b) => b,
             Err(e) => return self.fail(format!("Couldn't encrypt wallet: {e}")),
         };
-        if let Err(e) = write_atomic(&self.paths.wallet(), &file) {
+        if let Err(e) = xcr_sdk::owner_only::write_owner_only_file(&self.paths.wallet(), &file) {
             return self.fail(format!("Couldn't save wallet: {e}"));
         }
         // Silent SOS's kit files, for every network, from the moment the wallet file exists.

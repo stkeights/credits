@@ -54,7 +54,7 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// another node for now.
 const HOME_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Network {
     Testnet,
     Mainnet,
@@ -172,7 +172,15 @@ impl Nodes {
         if let Some(home) = self.home_up(network) {
             return home;
         }
-        let fallback = || network.seeds()[0];
+        let fallback = || {
+            network.seeds().first().copied().unwrap_or_else(|| {
+                let port = match network {
+                    Network::Testnet => 9501,
+                    Network::Mainnet => 9500,
+                };
+                SocketAddr::from(([127, 0, 0, 1], port))
+            })
+        };
         self.book(network)
             .lock()
             .unwrap()

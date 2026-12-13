@@ -48,7 +48,6 @@ use xcr_sdk::ZeroizingSeed;
 
 use crate::core::controller::{Worker, mutate, read};
 use crate::core::secure::{DEVICE_KEY, device_key, wallet_passphrase};
-use crate::core::storage::write_atomic;
 
 const ALREADY_SET: &str = "A duress PIN is already set. Turn it off first to change it.";
 
@@ -162,7 +161,7 @@ impl Worker {
         let Ok(file) = file else { return };
         // Check the new file opens before replacing the old one.
         if open_paired_wallet(&file, &pass).is_ok_and(|o| o.seed.as_bytes() == seed)
-            && write_atomic(&self.paths.wallet(), &file).is_ok()
+            && xcr_sdk::owner_only::write_owner_only_file(&self.paths.wallet(), &file).is_ok()
         {
             mutate(&self.state, |st| st.device_bound = true);
             self.save_settings();

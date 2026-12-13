@@ -76,7 +76,6 @@ pub const LEGACY_INACTIVITY_DAYS_RANGE: (u64, u64) = (30, 1_825);
 pub const LEGACY_GRACE_DAYS_RANGE: (u64, u64) = (30, 90);
 
 /// What the Safeguards screen asks for.
-#[derive(Debug)]
 pub enum SafetyCommand {
     Notebook(SafetyAction),
     SetDuressPin {
@@ -143,6 +142,64 @@ pub enum SafetyCommand {
     Estate(estate::EstateCommand),
     /// Silent SOS.
     Sos(sos::SosCommand),
+}
+
+impl std::fmt::Debug for SafetyCommand {
+    /// Passcodes, duress PINs, decoy phrases, and Shamir shares never reach logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Notebook(_) => f.write_str("Notebook(..)"),
+            Self::SetDuressPin { .. } => f.write_str("SetDuressPin { .. }"),
+            Self::RemoveDuressPin { .. } => f.write_str("RemoveDuressPin { .. }"),
+            Self::RefreshVaultAndLegacy => f.write_str("RefreshVaultAndLegacy"),
+            Self::VaultDeposit {
+                amount,
+                timelock_ms,
+            } => f
+                .debug_struct("VaultDeposit")
+                .field("amount", amount)
+                .field("timelock_ms", timelock_ms)
+                .finish(),
+            Self::VaultQueueWithdrawal { amount, .. } => f
+                .debug_struct("VaultQueueWithdrawal")
+                .field("amount", amount)
+                .finish(),
+            Self::VaultEmergencyCancel { withdrawal_id } => f
+                .debug_struct("VaultEmergencyCancel")
+                .field("withdrawal_id", withdrawal_id)
+                .finish(),
+            Self::SaveLegacyPolicy {
+                inactivity_days,
+                grace_days,
+                ..
+            } => f
+                .debug_struct("SaveLegacyPolicy")
+                .field("inactivity_days", inactivity_days)
+                .field("grace_days", grace_days)
+                .finish(),
+            Self::ClearLegacyPolicy => f.write_str("ClearLegacyPolicy"),
+            Self::ProofOfLife => f.write_str("ProofOfLife"),
+            Self::CancelLegacyClaim => f.write_str("CancelLegacyClaim"),
+            Self::ExportExecutorCard => f.write_str("ExportExecutorCard"),
+            Self::DismissExecutorCard => f.write_str("DismissExecutorCard"),
+            Self::CheckFinalizedLegacyGifts => f.write_str("CheckFinalizedLegacyGifts"),
+            Self::SplitShamirShares {
+                threshold,
+                total_shares,
+            } => f
+                .debug_struct("SplitShamirShares")
+                .field("threshold", threshold)
+                .field("total_shares", total_shares)
+                .finish(),
+            Self::CombineShamirShares { .. } => {
+                f.write_str("CombineShamirShares { raw_shares: <redacted> }")
+            }
+            Self::ClearShamir => f.write_str("ClearShamir"),
+            Self::Shield(c) => f.debug_tuple("Shield").field(c).finish(),
+            Self::Estate(c) => f.debug_tuple("Estate").field(c).finish(),
+            Self::Sos(c) => f.debug_tuple("Sos").field(c).finish(),
+        }
+    }
 }
 
 impl SafetyCommand {

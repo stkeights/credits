@@ -137,7 +137,7 @@ impl State {
     pub fn open_code(&mut self, code: &str) {
         self.side = Side::Help;
         self.code = code.trim().to_owned();
-        self.proof.clear();
+        super::backup::scrub_string(&mut self.proof);
         self.open = None;
     }
 
@@ -151,9 +151,9 @@ impl State {
         }
     }
 
-    /// Forgets a typed payment proof when the wallet locks.
+    /// Forgets a typed payment proof when the wallet locks or leaves the screen.
     pub(super) fn scrub_secrets(&mut self) {
-        self.proof.clear();
+        super::backup::scrub_string(&mut self.proof);
     }
 }
 

@@ -151,6 +151,8 @@ pub struct MobileApp {
     haptic: Option<Haptic>,
     /// The screen is being recorded or mirrored: draw the capture cover, nothing else.
     screen_captured: bool,
+    /// Previous frame's active pushed route, so leaving a secret screen scrubs its inputs.
+    last_route: Option<Route>,
 }
 
 impl MobileApp {
@@ -192,6 +194,7 @@ impl MobileApp {
             toast_seen: None,
             haptic: None,
             screen_captured: false,
+            last_route: None,
         }
     }
 }

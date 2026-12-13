@@ -83,7 +83,6 @@ impl fmt::Debug for PinChoice {
 }
 
 /// What the Cash links screen asks for. Amounts are parsed by the UI.
-#[derive(Debug)]
 pub enum CashLinkCommand {
     Refresh,
     /// Makes and funds a link worth `amount` to whoever claims it.
@@ -104,6 +103,26 @@ pub enum CashLinkCommand {
     DismissClaimed,
     /// Takes back one of this wallet's links that expired unclaimed.
     TakeBack(Hash32),
+}
+
+impl fmt::Debug for CashLinkCommand {
+    /// Cash link URLs (bearer secrets) and PINs are redacted so they never reach logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refresh => f.write_str("Refresh"),
+            Self::Create { amount, pin, days } => f
+                .debug_struct("Create")
+                .field("amount", amount)
+                .field("pin", pin)
+                .field("days", days)
+                .finish(),
+            Self::DismissNew => f.write_str("DismissNew"),
+            Self::Look(_) => f.write_str("Look(<redacted>)"),
+            Self::Claim { .. } => f.write_str("Claim { link: <redacted>, pin: <redacted> }"),
+            Self::DismissClaimed => f.write_str("DismissClaimed"),
+            Self::TakeBack(id) => f.debug_tuple("TakeBack").field(id).finish(),
+        }
+    }
 }
 
 impl CashLinkCommand {

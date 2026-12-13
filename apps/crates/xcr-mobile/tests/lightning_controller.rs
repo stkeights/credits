@@ -133,7 +133,7 @@ fn a_lock_is_refused_before_anything_is_signed_when_it_cant_work() {
     );
     wait(&ctrl, "expired", |s| toast_has(s, "has run out"));
     // Its own address, and more than the wallet holds.
-    let (now_inv, _, _) = fresh(1_000, "Lunch", 0, 3_600);
+    let (now_inv, _, _) = fresh(1_000, "Lunch", 0, 7_200);
     lightning(
         &ctrl,
         LightningCommand::Lock {

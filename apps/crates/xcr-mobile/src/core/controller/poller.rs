@@ -342,16 +342,28 @@ impl Poller {
     /// Swap and fiat boards, and claims any incoming swap one of our secrets unlocks.
     fn poll_swaps(&self, p: &mut RpcPool, addr: Address) {
         let board = SwapBoard::fetch(addr, &mut |req| p.call(req));
+        let is_unlocked = self.seed.lock().unwrap().is_some();
         if let Some(htlcs) = &board.htlcs {
-            let secrets = read(&self.state).swaps.local_secrets.clone();
-            for (h, preimage) in claimable_htlcs(htlcs, &addr, &secrets) {
-                if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
-                    claim_htlc(h.escrow_id, preimage, p.endpoint())
-                {
-                    mutate(&self.state, |st| {
-                        let shown = st.show(h.amount);
-                        toast(st, format!("Swap complete: received {shown}"), true);
-                    });
+            let snap = read(&self.state);
+            let unlocked_for_addr =
+                is_unlocked && !snap.locked && snap.initialized && snap.address == addr;
+            if unlocked_for_addr {
+                let secrets = snap.swaps.local_secrets.clone();
+                let active_net = snap.network;
+                for (h, preimage) in claimable_htlcs(htlcs, &addr, &secrets) {
+                    let expected_min =
+                        super::swaps::expected_min_swap_bits(addr, active_net, h.hashlock);
+                    if !super::swaps::should_auto_claim_htlc(true, &addr, &h, expected_min) {
+                        continue;
+                    }
+                    if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
+                        claim_htlc(h.escrow_id, preimage, p.endpoint())
+                    {
+                        mutate(&self.state, |st| {
+                            let shown = st.show(h.amount);
+                            toast(st, format!("Swap complete: received {shown}"), true);
+                        });
+                    }
                 }
             }
         }

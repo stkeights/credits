@@ -181,11 +181,11 @@ pub(super) fn review(
         maker,
         xcr,
     });
+    let exact_xcr = xcr.format_display();
     let mut r = Review::new("You're locking XCR for an invoice", "Lock", cmd)
-        .hero(format!("−{}", snap.show(xcr)))
+        .hero(format!("−{exact_xcr}"))
         .summary(format!(
-            "You lock {} for a Lightning invoice of {}. The person with Lightning gets it only by paying that invoice.",
-            snap.show(xcr),
+            "You lock {exact_xcr} for a Lightning invoice of {}. The person with Lightning gets it only by paying that invoice.",
             inv.sats_words()
         ))
         .detail(format!(
@@ -204,8 +204,8 @@ pub(super) fn review(
         }
     }
     r.line("Time limit", ln::date_words(expiry))
-        .line("Network fee", snap.show(fee()))
-        .total("Total", snap.show(xcr.saturating_add(fee())))
+        .line("Network fee", fee().format_display())
+        .total("Total", xcr.saturating_add(fee()).format_display())
         .warn(PUBLIC_WORDS)
 }
 

@@ -665,6 +665,16 @@ impl<P: Platform> ApplicationHandler<Wake> for Runner<P> {
                 }
                 live.window.request_redraw();
             }
+            WindowEvent::Focused(false) => {
+                // Raise the plain privacy cover as soon as the window loses focus (e.g., iOS
+                // app switcher / Control Center / notification pull-down before `Suspended`),
+                // and do not schedule an immediate wallet redraw on top of it.
+                self.present_privacy_cover();
+                return;
+            }
+            WindowEvent::Focused(true) => {
+                live.window.request_redraw();
+            }
             WindowEvent::RedrawRequested => {
                 self.next_repaint = None;
                 self.redraw();

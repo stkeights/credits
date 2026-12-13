@@ -74,7 +74,7 @@ fn demo() -> Snapshot {
 
 #[test]
 fn a_scanned_invoice_opens_the_form_with_its_text_made_safe() {
-    let (text, _, _) = invoice(0x51, 42_000, "Cake\u{202e}EVIL\n\nshop", 60, 3_600);
+    let (text, _, _) = invoice(0x51, 42_000, "Cake\u{202e}EVIL\n\nshop", 60, 7_200);
     // As the scanner hands it over: through Other assets' reader, then here.
     let h = harness(demo(), |a| {
         a.open(Route::OtherAssets);
@@ -92,7 +92,7 @@ fn a_scanned_invoice_opens_the_form_with_its_text_made_safe() {
 
 #[test]
 fn the_button_says_whats_missing_then_the_review_says_what_happens() {
-    let (text, _, _) = invoice(0x52, 42_000, "Coffee", 60, 3_600);
+    let (text, _, _) = invoice(0x52, 42_000, "Coffee", 60, 7_200);
     let maker = "4c".repeat(32);
     let mut h = harness(demo(), |a| {
         a.open_lightning_invoice(&text);
@@ -124,7 +124,7 @@ fn a_rate_far_from_the_reference_price_is_warned_about() {
     let mut snap = demo();
     // 800 sats per XCR, fresh.
     snap.market.feeds = vec![("BTC/XCR".into(), 8, 5, crate::core::now_secs())];
-    let (text, _, _) = invoice(0x53, 42_000, "Coffee", 60, 3_600);
+    let (text, _, _) = invoice(0x53, 42_000, "Coffee", 60, 7_200);
     let h = harness(snap, |a| {
         a.open_lightning_invoice(&text);
         a.lightning.maker = "4c".repeat(32);
@@ -139,7 +139,7 @@ fn a_rate_far_from_the_reference_price_is_warned_about() {
 fn an_invoice_that_runs_out_too_soon_or_for_another_network_is_refused() {
     let (soon, _, _) = invoice(0x54, 1_000, "Soon", 3_000, 3_600);
     let h = harness(demo(), |a| a.open_lightning_invoice(&soon));
-    assert!(has(&h, "less than 16 minutes"));
+    assert!(has(&h, "less than 75 minutes"));
     assert!(!has(&h, "Their Credits address"));
     let (_, _, real) =
         xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 1_000, "x", 3_600, 1, [1; 32])

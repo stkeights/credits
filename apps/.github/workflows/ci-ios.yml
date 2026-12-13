@@ -31,6 +31,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 0 || 1 }}
+          persist-credentials: false
       - name: No commit is authored by an AI agent identity
         if: matrix.os == 'ubuntu-latest'
         working-directory: .

@@ -34,6 +34,8 @@
 
 //! [`Command`]: everything the UI can ask the wallet to do.
 
+use std::fmt;
+
 use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::Recipient;
 
@@ -50,7 +52,6 @@ use crate::core::state::Appearance;
 
 /// Everything the UI can ask the wallet to do. Amounts are parsed and range-checked by the UI;
 /// the controller re-checks balances before signing.
-#[derive(Debug)]
 pub enum Command {
     CreateWallet {
         passcode: String,
@@ -244,4 +245,278 @@ pub enum Command {
     TradeKeys(trade_keys::TradeKeyCommand),
     /// The tax report: working it out, the currency and method, and prices typed in.
     Tax(super::tax::TaxCommand),
+}
+
+impl fmt::Debug for Command {
+    /// Passcodes, recovery phrases, and nested secret commands are redacted so they never reach logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CreateWallet { recovery_words, .. } => f
+                .debug_struct("CreateWallet")
+                .field("passcode", &"<redacted>")
+                .field("has_recovery_words", &recovery_words.is_some())
+                .finish(),
+            Self::Unlock { .. } => f.write_str("Unlock { passcode: <redacted> }"),
+            Self::UnlockWithBiometric => f.write_str("UnlockWithBiometric"),
+            Self::EnableBiometric { .. } => {
+                f.write_str("EnableBiometric { passcode: <redacted> }")
+            }
+            Self::DisableBiometric => f.write_str("DisableBiometric"),
+            Self::Lock => f.write_str("Lock"),
+            Self::ConfirmBackup => f.write_str("ConfirmBackup"),
+            Self::PrepareWalletMove { .. } => {
+                f.write_str("PrepareWalletMove { passcode: <redacted> }")
+            }
+            Self::ConfirmWalletMove => f.write_str("ConfirmWalletMove"),
+            Self::DismissWalletMove => f.write_str("DismissWalletMove"),
+            Self::Ownership(_) => f.write_str("Ownership(..)"),
+            Self::SetAppearance(a) => f.debug_tuple("SetAppearance").field(a).finish(),
+            Self::SetHideFigures(v) => f.debug_tuple("SetHideFigures").field(v).finish(),
+            Self::SetNetwork(n) => f.debug_tuple("SetNetwork").field(n).finish(),
+            Self::Refresh => f.write_str("Refresh"),
+            Self::AddNode { address } => f.debug_struct("AddNode").field("address", address).finish(),
+            Self::HomeNode(c) => f.debug_tuple("HomeNode").field(c).finish(),
+            Self::Lightning(c) => f.debug_tuple("Lightning").field(c).finish(),
+            Self::DismissToast => f.write_str("DismissToast"),
+            Self::Notify { ok, .. } => f.debug_struct("Notify").field("ok", ok).finish(),
+            Self::Send { to, amount, .. } => f
+                .debug_struct("Send")
+                .field("to", to)
+                .field("amount", amount)
+                .finish(),
+            Self::SendAsset {
+                asset_id,
+                ticker,
+                units,
+                fee_in_asset,
+                ..
+            } => f
+                .debug_struct("SendAsset")
+                .field("asset_id", asset_id)
+                .field("ticker", ticker)
+                .field("units", units)
+                .field("fee_in_asset", fee_in_asset)
+                .finish(),
+            Self::PayConverting {
+                in_ticker,
+                max_in_units,
+                min_out,
+                ..
+            } => f
+                .debug_struct("PayConverting")
+                .field("in_ticker", in_ticker)
+                .field("max_in_units", max_in_units)
+                .field("min_out", min_out)
+                .finish(),
+            Self::RunBundle {
+                steps,
+                max_xcr_debit,
+            } => f
+                .debug_struct("RunBundle")
+                .field("steps", &steps.len())
+                .field("max_xcr_debit", max_xcr_debit)
+                .finish(),
+            Self::Swap {
+                ticker,
+                buy_asset,
+                amount_in,
+                min_out,
+                ..
+            } => f
+                .debug_struct("Swap")
+                .field("ticker", ticker)
+                .field("buy_asset", buy_asset)
+                .field("amount_in", amount_in)
+                .field("min_out", min_out)
+                .finish(),
+            Self::PlaceOrder {
+                ticker,
+                sell_asset,
+                units,
+                price_bits,
+                immediate_or_cancel,
+                ..
+            } => f
+                .debug_struct("PlaceOrder")
+                .field("ticker", ticker)
+                .field("sell_asset", sell_asset)
+                .field("units", units)
+                .field("price_bits", price_bits)
+                .field("immediate_or_cancel", immediate_or_cancel)
+                .finish(),
+            Self::CancelOrder { order_id } => {
+                f.debug_struct("CancelOrder").field("order_id", order_id).finish()
+            }
+            Self::AddLiquidity {
+                ticker, xcr, units, ..
+            } => f
+                .debug_struct("AddLiquidity")
+                .field("ticker", ticker)
+                .field("xcr", xcr)
+                .field("units", units)
+                .finish(),
+            Self::RemoveLiquidity {
+                ticker, lp_shares, ..
+            } => f
+                .debug_struct("RemoveLiquidity")
+                .field("ticker", ticker)
+                .field("lp_shares", lp_shares)
+                .finish(),
+            Self::VaultDeposit(a) => f.debug_tuple("VaultDeposit").field(a).finish(),
+            Self::VaultWithdraw(a) => f.debug_tuple("VaultWithdraw").field(a).finish(),
+            Self::VaultUndo(id) => f.debug_tuple("VaultUndo").field(id).finish(),
+            Self::ClaimHandle(h) => f.debug_tuple("ClaimHandle").field(h).finish(),
+            Self::GetPracticeCoins => f.write_str("GetPracticeCoins"),
+            Self::PostSwapOffer {
+                counter_asset,
+                xcr,
+                timelock_secs,
+                ..
+            } => f
+                .debug_struct("PostSwapOffer")
+                .field("counter_asset", counter_asset)
+                .field("xcr", xcr)
+                .field("timelock_secs", timelock_secs)
+                .finish(),
+            Self::LockHtlc {
+                xcr,
+                hashlock,
+                timelock_secs,
+                ..
+            } => f
+                .debug_struct("LockHtlc")
+                .field("xcr", xcr)
+                .field("hashlock", hashlock)
+                .field("timelock_secs", timelock_secs)
+                .finish(),
+            Self::RefundHtlc(id) => f.debug_tuple("RefundHtlc").field(id).finish(),
+            Self::PostFiatOffer { rail, xcr, .. } => f
+                .debug_struct("PostFiatOffer")
+                .field("rail", rail)
+                .field("xcr", xcr)
+                .finish(),
+            Self::LockFiatEscrow {
+                trade, bond_pct, ..
+            } => f
+                .debug_struct("LockFiatTrade")
+                .field("trade", trade)
+                .field("bond_pct", bond_pct)
+                .finish(),
+            Self::ImportFiatTicket(_) => f.write_str("ImportFiatTicket(<redacted>)"),
+            Self::FiatPaid(id) => f.debug_tuple("FiatPaid").field(id).finish(),
+            Self::FiatRelease { vault_id, .. } => f
+                .debug_struct("FiatRelease")
+                .field("vault_id", vault_id)
+                .field("buyer_cosig_hex", &"<redacted>")
+                .finish(),
+            Self::Payments(_) => f.write_str("Payments(..)"),
+            Self::Merchant(_) => f.write_str("Merchant(..)"),
+            Self::Tills(c) => f.debug_tuple("Tills").field(c).finish(),
+            Self::Warranty(c) => f.debug_tuple("Warranty").field(c).finish(),
+            Self::Together(c) => f.debug_tuple("Together").field(c).finish(),
+            Self::GroupTabs(c) => f.debug_tuple("GroupTabs").field(c).finish(),
+            Self::Milestones(c) => f.debug_tuple("Milestones").field(c).finish(),
+            Self::Family(_) => f.write_str("Family(..)"),
+            Self::Guardian(_) => f.write_str("Guardian(..)"),
+            Self::Offline(_) => f.write_str("Offline(..)"),
+            Self::Outbox(c) => f.debug_tuple("Outbox").field(c).finish(),
+            Self::Safety(c) => f.debug_tuple("Safety").field(c).finish(),
+            Self::Cancellable(c) => f.debug_tuple("Cancellable").field(c).finish(),
+            Self::CashLinks(c) => f.debug_tuple("CashLinks").field(c).finish(),
+            Self::Metered(c) => f.debug_tuple("Metered").field(c).finish(),
+            Self::PresignedLater(c) => f.debug_tuple("PresignedLater").field(c).finish(),
+            Self::TradeKeys(c) => f.debug_tuple("TradeKeys").field(c).finish(),
+            Self::Tax(c) => f.debug_tuple("Tax").field(c).finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_debug_redacts_secrets() {
+        let secret_pass = "super-secret-passcode-9981";
+        let secret_words = "alpha bravo charlie delta echo foxtrot";
+        let secret_pin = "847291";
+        let secret_link = "xcr://claim#deadbeef0123456789";
+        let secret_share = "xcrshare1_secretpayloaddata";
+        let preimage = [0xab; 32];
+
+        let samples = [
+            format!(
+                "{:?}",
+                Command::CreateWallet {
+                    passcode: secret_pass.into(),
+                    recovery_words: Some(secret_words.into()),
+                }
+            ),
+            format!(
+                "{:?}",
+                Command::Unlock {
+                    passcode: secret_pass.into(),
+                }
+            ),
+            format!(
+                "{:?}",
+                Command::EnableBiometric {
+                    passcode: secret_pass.into(),
+                }
+            ),
+            format!(
+                "{:?}",
+                Command::PrepareWalletMove {
+                    passcode: secret_pass.into(),
+                }
+            ),
+            format!(
+                "{:?}",
+                Command::Safety(safety::SafetyCommand::SetDuressPin {
+                    passcode: secret_pass.into(),
+                    pin: secret_pin.into(),
+                    decoy_words: secret_words.into(),
+                })
+            ),
+            format!(
+                "{:?}",
+                Command::Safety(safety::SafetyCommand::RemoveDuressPin {
+                    passcode: secret_pass.into(),
+                })
+            ),
+            format!(
+                "{:?}",
+                Command::Safety(safety::SafetyCommand::CombineShamirShares {
+                    raw_shares: secret_share.into(),
+                })
+            ),
+            format!(
+                "{:?}",
+                Command::CashLinks(cash_links::CashLinkCommand::Look(secret_link.into()))
+            ),
+            format!(
+                "{:?}",
+                Command::CashLinks(cash_links::CashLinkCommand::Claim {
+                    link: secret_link.into(),
+                    pin: secret_pin.into(),
+                })
+            ),
+            format!(
+                "{:?}",
+                Command::Lightning(LightningCommand::Claim {
+                    escrow_id: Hash32([1; 32]),
+                    preimage,
+                })
+            ),
+        ];
+
+        for out in samples {
+            assert!(!out.contains(secret_pass), "leaked passcode in {out}");
+            assert!(!out.contains(secret_words), "leaked words in {out}");
+            assert!(!out.contains(secret_pin), "leaked pin in {out}");
+            assert!(!out.contains(secret_link), "leaked link in {out}");
+            assert!(!out.contains(secret_share), "leaked share in {out}");
+            assert!(!out.contains("171, 171"), "leaked preimage in {out}");
+        }
+    }
 }

@@ -52,8 +52,6 @@ use xcr_sdk::{
     UnlockedSeed, encode_mnemonic_24, is_encrypted_wallet_bytes, newer_wallet_format,
     open_wallet_bytes,
 };
-use xcr_wallet::atomic_swaps::load_swap_secrets;
-use xcr_wallet::fiat_escrow::load_fiat_escrows;
 
 use super::AUTO_LOCK_AFTER_SECS;
 use super::net::{Network, Nodes};
@@ -132,6 +130,7 @@ mod wallet_move;
 
 pub use command::Command;
 pub use external::external_network;
+pub use swaps::{MAX_CROSS_CHAIN_TIMELOCK_SECS, safe_taker_timelock_secs};
 use poller::Poller;
 use shared::{Books, apply_identity, fee, mutate, network_error, now_secs, read, receipt, toast};
 
@@ -181,8 +180,8 @@ impl Controller {
             biometric_unlock: settings.biometric_unlock && biometric.is_some(),
             ..Snapshot::default()
         };
-        init.swaps.local_secrets = load_swap_secrets(&paths.data());
-        init.fiat.escrows = load_fiat_escrows(&paths.data());
+        // Never load swap secrets or fiat escrows before unlock: secrets stay off-heap while
+        // locked and are scoped to `(account_address, network)` once unlocked.
         if let Ok(raw) = fs::read(paths.wallet()) {
             init.initialized = true;
             // Mobile always encrypts. A plain wallet copied over from the desktop still opens.
@@ -201,6 +200,7 @@ impl Controller {
             // The vault's ledger is sealed for the wallet: it opens with the wallet.
             load_vault_for_network(&paths, init.network, s.as_bytes(), &mut init.vault);
             init.balance = init.total_in_vault();
+            swaps::load_scoped_swaps_and_fiat(&paths, &mut init);
             *seed.lock().unwrap() = Some(s);
         }
 

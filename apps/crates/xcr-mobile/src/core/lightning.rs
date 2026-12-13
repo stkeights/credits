@@ -81,11 +81,21 @@ pub const MIN_LOCK_SECS: u64 = xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS;
 /// The longest: an invoice that lasts a week would otherwise hold the XCR for a week when
 /// nobody pays it.
 pub const MAX_LOCK_SECS: u64 = 86_400;
-/// The person with Lightning is refused with less than this left: paying, waiting for the
-/// proof and claiming can take that long on a slow connection.
-pub const MAKER_MIN_SECS: u64 = 10 * 60;
-/// And warned with less than this.
-pub const MAKER_WARN_SECS: u64 = 30 * 60;
+/// Worst-case Lightning HTLC CLTV expiry delta we require the maker's XCR lock to survive
+/// before claiming, matching `INVOICE_MARGIN_SECS` (`SwapChain::Lightning::min_timeout_gap_secs`).
+pub const MAKER_CLTV_DELTA_SECS: u64 = INVOICE_MARGIN_SECS;
+/// The person with Lightning is refused with less than this left on the XCR lock: the lock
+/// must survive both a worst-case Lightning CLTV hold (`MAKER_CLTV_DELTA_SECS`) and the
+/// minimum Credits claim window (`MIN_LOCK_SECS`) = 75 minutes.
+pub const MAKER_MIN_SECS: u64 = MAKER_CLTV_DELTA_SECS + MIN_LOCK_SECS;
+/// And warned with less than this (2 hours).
+pub const MAKER_WARN_SECS: u64 = 2 * MAKER_CLTV_DELTA_SECS;
+/// Minimum invoice lifetime in minutes accepted by [`lock_expiry`] (`(INVOICE_MARGIN_SECS + MIN_LOCK_SECS) / 60`).
+pub const MIN_INVOICE_LIFETIME_MINS: u64 = (INVOICE_MARGIN_SECS + MIN_LOCK_SECS) / 60;
+const _: () = assert!(
+    MIN_INVOICE_LIFETIME_MINS == 75
+        && (INVOICE_MARGIN_SECS + MIN_LOCK_SECS).is_multiple_of(60)
+);
 /// The longest invoice description shown.
 pub const DESCRIPTION_CHARS: usize = 120;
 /// A rate further than this from the network's reference price is called far off.
@@ -149,7 +159,7 @@ impl InvoiceError {
             }
             Self::Expired => "This invoice has run out. Ask the shop for a new one.",
             Self::TooSoon => {
-                "This invoice runs out in less than 16 minutes, too soon for someone to pay it safely. Ask the shop for a new one."
+                "This invoice runs out in less than 75 minutes, too soon for someone to pay it safely. Ask the shop for a new one."
             }
         }
     }
@@ -190,9 +200,9 @@ pub fn decode_invoice(text: &str, network: Network) -> Result<Invoice, InvoiceEr
     })
 }
 
-/// When the XCR time limit ends for a lock made at `now`: a minute before the invoice runs
-/// out and at most a day away, as core's `cli_lock_xcr_to_bolt11` sets it. Refused when
-/// that leaves less than [`MIN_LOCK_SECS`].
+/// When the XCR time limit ends for a lock made at `now`: `INVOICE_MARGIN_SECS` (one hour)
+/// before the invoice runs out and at most a day away, as core's `cli_lock_xcr_to_bolt11` sets
+/// it. Refused when that leaves less than [`MIN_LOCK_SECS`].
 pub fn lock_expiry(inv: &Invoice, now: u64) -> Result<u64, InvoiceError> {
     if inv.expires_unix <= now {
         return Err(InvoiceError::Expired);

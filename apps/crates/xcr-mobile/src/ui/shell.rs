@@ -94,6 +94,7 @@ impl MobileApp {
             self.scan.close();
             self.stack.clear();
             self.tab = Tab::Home;
+            self.last_route = None;
             self.settings.scrub_secrets();
             self.backup.scrub_secrets();
             self.plate.scrub_secrets();
@@ -102,15 +103,30 @@ impl MobileApp {
             self.safety.scrub_secrets();
             self.lightning.scrub_secrets();
         }
+        // Scrub secret screens immediately upon navigating away from them.
+        let cur_route = self.route();
+        if self.last_route != cur_route {
+            match self.last_route {
+                Some(Route::Backup) => self.backup.scrub_secrets(),
+                Some(Route::Plate) => self.plate.scrub_secrets(),
+                Some(Route::Security) => self.settings.scrub_secrets(),
+                Some(Route::Safeguards) => self.safety.scrub_secrets(),
+                Some(Route::OtherAssets) => self.external.scrub_secrets(),
+                Some(Route::Payments) => self.payments.scrub_secrets(),
+                Some(Route::Lightning) => self.lightning.scrub_secrets(),
+                _ => {}
+            }
+            self.last_route = cur_route;
+        }
         // The plate is shown only while its screen is open.
-        if self.route() != Some(Route::Plate) && self.plate.holds_secrets() {
+        if cur_route != Some(Route::Plate) && self.plate.holds_secrets() {
             self.plate.scrub_secrets();
         }
         self.external.forward_notice(&self.ctrl);
         // A payment link from a tag, the camera app or another app, once the wallet is unlocked.
         self.show_held_link(&snap);
         // Estate cards are kept only while their screen shows them.
-        let estate_shown = self.route() == Some(Route::Safeguards)
+        let estate_shown = cur_route == Some(Route::Safeguards)
             && self.safety.section == safety::Section::Estate;
         safety::forget_estate_unless_shown(&snap, estate_shown, &self.ctrl, &mut self.safety);
 
@@ -121,6 +137,10 @@ impl MobileApp {
             self.backup.scrub_secrets();
             self.plate.scrub_secrets();
             self.settings.scrub_secrets();
+            self.safety.scrub_secrets();
+            self.payments.scrub_secrets();
+            self.external.scrub_secrets();
+            self.lightning.scrub_secrets();
             capture_cover(ctx, &pal);
             return;
         }

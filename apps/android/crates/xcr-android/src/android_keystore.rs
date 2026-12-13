@@ -73,9 +73,13 @@
 //! calls back into Rust; `biometric()` returns `None` until then. The system confirm-credential
 //! screen above offers the phone's biometric itself where Android supports it (Android 10+).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static SEALED_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JObject, JValue};
@@ -192,14 +196,14 @@ impl Keystore {
     }
 
     /// `KeyguardManager.isDeviceSecure()`: the phone has a PIN, pattern or password.
-    fn device_secure(&self) -> bool {
+    /// Propagates JNI errors so callers fail closed instead of silently downgrading key security.
+    fn device_secure(&self) -> KsResult<bool> {
         self.with_env(|env, activity| {
             let Some(km) = keyguard(env, activity)? else {
                 return Ok(false);
             };
             Ok(env.call_method(&km, "isDeviceSecure", "()Z", &[])?.z()?)
         })
-        .unwrap_or(false)
     }
 
     /// Runs a Keystore operation that may need the owner. If the Keystore says they haven't
@@ -306,10 +310,25 @@ impl Keystore {
         }
         let sealed = [iv, ciphertext].concat();
         fs::create_dir_all(&self.dir).map_err(|e| SecureError::Failed(e.to_string()))?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, &sealed)
-            .and_then(|()| fs::rename(&tmp, path))
-            .map_err(|e| SecureError::Failed(e.to_string()))
+        let seq = SEALED_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret");
+        let tmp = self
+            .dir
+            .join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        let res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(&sealed)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res.map_err(|e| SecureError::Failed(e.to_string()))
     }
 
     /// Wraps `secret` under the authentication-bound key and writes it, replacing any copy
@@ -657,10 +676,37 @@ fn cipher<'a>(env: &mut JNIEnv<'a>) -> jni::errors::Result<JObject<'a>> {
     .l()
 }
 
-fn wipe_jbyte_array(env: &mut JNIEnv<'_>, arr: &JByteArray<'_>, len: usize) {
-    if len > 0 {
-        let zeros = vec![0i8; len];
-        let _ = env.set_byte_array_region(arr, 0, &zeros);
+/// Overwrites a JNI `byte[]` with zeros on drop (including early `?` returns and panics).
+struct JByteArrayWiper<'local> {
+    env: JNIEnv<'local>,
+    arr: JByteArray<'local>,
+    len: usize,
+}
+
+impl<'local> JByteArrayWiper<'local> {
+    fn new(env: &JNIEnv<'local>, arr: JByteArray<'local>, len: usize) -> Self {
+        // SAFETY: `Drop` only calls `set_byte_array_region` on `self.arr` within the same
+        // JNI local reference frame and creates no new local references.
+        #[allow(unsafe_code)]
+        let cloned = unsafe { env.unsafe_clone() };
+        Self {
+            env: cloned,
+            arr,
+            len,
+        }
+    }
+
+    fn as_obj(&self) -> &JByteArray<'local> {
+        &self.arr
+    }
+}
+
+impl Drop for JByteArrayWiper<'_> {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            let zeros = vec![0i8; self.len];
+            let _ = self.env.set_byte_array_region(&self.arr, 0, &zeros);
+        }
     }
 }
 
@@ -686,10 +732,13 @@ fn seal(
     let aad_bytes = crate::security_helpers::keystore_aad(name);
     let aad = env.byte_array_from_slice(&aad_bytes)?;
     env.call_method(&c, "updateAAD", "([B)V", &[JValue::Object(&aad)])?;
-    let input = env.byte_array_from_slice(plain)?;
-    let ct_res = env.call_method(&c, "doFinal", "([B)[B", &[JValue::Object(&input)]);
-    wipe_jbyte_array(env, &input, plain.len());
-    let ct = JByteArray::from(ct_res?.l()?);
+    let input_raw = env.byte_array_from_slice(plain)?;
+    let input = JByteArrayWiper::new(env, input_raw, plain.len());
+    let ct = JByteArray::from(
+        env.call_method(&c, "doFinal", "([B)[B", &[JValue::Object(input.as_obj())])?
+            .l()?,
+    );
+    drop(input);
     Ok((env.convert_byte_array(&iv)?, env.convert_byte_array(&ct)?))
 }
 
@@ -723,12 +772,14 @@ fn open(
     let aad = env.byte_array_from_slice(&aad_bytes)?;
     env.call_method(&c, "updateAAD", "([B)V", &[JValue::Object(&aad)])?;
     let input = env.byte_array_from_slice(ciphertext)?;
-    let plain = JByteArray::from(
+    let plain_raw = JByteArray::from(
         env.call_method(&c, "doFinal", "([B)[B", &[JValue::Object(&input)])?
             .l()?,
     );
-    let out = env.convert_byte_array(&plain)?;
-    wipe_jbyte_array(env, &plain, out.len());
+    let plain_len = env.get_array_length(&plain_raw).unwrap_or(0).max(0) as usize;
+    let plain = JByteArrayWiper::new(env, plain_raw, plain_len);
+    let out = env.convert_byte_array(plain.as_obj())?;
+    drop(plain);
     Ok(out)
 }
 
@@ -744,7 +795,9 @@ impl SecureStore for Keystore {
                 "Biometric unlock isn't available on Android yet.".into(),
             ));
         }
-        if self.device_secure() {
+        // Fail closed on JNI errors checking `isDeviceSecure()`: never silently downgrade
+        // to `Wrap::Legacy` when Keyguard status could not be queried.
+        if self.device_secure().map_err(secure_error)? {
             // Fail closed on any hardware user-auth Keystore error: never silently downgrade
             // to `Wrap::Legacy` or delete an existing `.v2.bin` secret.
             return match self.put_user_auth(name, secret, "") {
@@ -783,7 +836,7 @@ impl SecureStore for Keystore {
             .map_err(secure_error)?;
         // Written before the authentication-bound key existed, or without a screen lock: wrap
         // it again under that key now that the owner is here, if the phone can make one.
-        if self.device_secure() {
+        if matches!(self.device_secure(), Ok(true)) {
             match self.put_user_auth(name, &plain, reason) {
                 Ok(true) => self.retire_legacy_key_if_unused(),
                 Ok(false) => {}

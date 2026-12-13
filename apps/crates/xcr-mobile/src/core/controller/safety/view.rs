@@ -75,14 +75,9 @@ pub(crate) fn reset_network_scoped_state(
     st.legacy = LegacyView::default();
     st.shamir = ShamirView::default();
     st.market = Default::default();
-    st.swaps = xcr_wallet::atomic_swaps::AtomicSwapSnapshot {
-        local_secrets: xcr_wallet::atomic_swaps::load_swap_secrets(&paths.data()),
-        ..Default::default()
-    };
-    st.fiat = xcr_wallet::fiat_escrow::P2pFiatSnapshot {
-        escrows: xcr_wallet::fiat_escrow::load_fiat_escrows(&paths.data()),
-        ..Default::default()
-    };
+    st.swaps = Default::default();
+    st.fiat = Default::default();
+    crate::core::controller::swaps::clear_expected_swap_claims();
     st.online = false;
     st.endpoint.clear();
     st.epoch = 0;
@@ -108,6 +103,7 @@ pub(crate) fn reset_network_scoped_state(
     if let Some(s) = unlocked {
         apply_identity(st, s);
         reload_notebook(paths, st, s.as_bytes());
+        crate::core::controller::swaps::load_scoped_swaps_and_fiat(paths, st);
     } else {
         st.address = Address::default();
         st.short_address.clear();
@@ -136,11 +132,10 @@ pub(crate) fn load_view(paths: &Paths, st: &mut Snapshot, seed: &[u8; 32], role:
     if st.last_sync.is_none() {
         st.balance = st.total_in_vault();
     }
-    st.safety = SafetyView {
-        notebook: WalletNotebook::load(&notebook_path(&paths.data(), st.address), seed),
-        duress_on: role == SlotRole::Guarded,
-        ..SafetyView::default()
-    };
+    let mut safety = SafetyView::default();
+    safety.notebook = WalletNotebook::load(&notebook_path(&paths.data(), st.address), seed);
+    safety.duress_on = role == SlotRole::Guarded;
+    st.safety = safety;
 }
 
 /// After switching network: the notebook of the wallet's address there (keys and addresses are
@@ -192,11 +187,9 @@ pub(crate) fn restore_real_view(paths: &Paths, st: &mut Snapshot) {
     st.hide_figures = s.hide_figures;
     st.network = s.network;
     st.handle = load_network_handle(paths, s.network, &s);
-    // The real wallet is locked now: its sealed vault ledger is read when it next opens
-    // (`load_view`).
+    // The real wallet is locked now: its sealed vault ledger, swap secrets, and fiat escrows
+    // are read only when it next opens (`load_view` / `load_swaps_and_fiat`).
     st.balance = st.total_in_vault();
-    st.swaps.local_secrets = xcr_wallet::atomic_swaps::load_swap_secrets(&paths.data());
-    st.fiat.escrows = xcr_wallet::fiat_escrow::load_fiat_escrows(&paths.data());
 }
 
 /// After the history noticed a balance change, or a private payment came in.

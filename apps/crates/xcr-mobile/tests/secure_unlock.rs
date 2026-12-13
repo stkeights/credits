@@ -162,7 +162,7 @@ fn an_older_passcode_only_wallet_is_bound_on_unlock() {
     std::fs::create_dir_all(&dir).unwrap();
     let seed = [0x42u8; 32];
     let file = xcr_sdk::seal_legacy_xcrenc03(&seed, PASSCODE, [1; 16], 1).unwrap();
-    std::fs::write(dir.join("wallet.dat"), file).unwrap();
+    xcr_sdk::owner_only::write_owner_only_file(&dir.join("wallet.dat"), &file).unwrap();
 
     let store = Arc::new(MemoryStore::new(None));
     let ctrl = start(&dir, &store);
@@ -196,7 +196,7 @@ fn a_wallet_from_a_newer_version_is_left_as_it_is() {
         .unwrap()
         .to_vec();
     file[..8].copy_from_slice(b"XCRENC07");
-    std::fs::write(dir.join("wallet.dat"), &file).unwrap();
+    xcr_sdk::owner_only::write_owner_only_file(&dir.join("wallet.dat"), &file).unwrap();
 
     let store = Arc::new(MemoryStore::new(None));
     let ctrl = start(&dir, &store);

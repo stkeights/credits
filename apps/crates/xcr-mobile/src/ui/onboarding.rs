@@ -72,10 +72,10 @@ pub struct State {
 
 impl State {
     fn clear_secrets(&mut self) {
-        self.passcode.clear();
-        self.confirm.clear();
-        self.words.clear();
-        self.unlock.clear();
+        super::backup::scrub_string(&mut self.passcode);
+        super::backup::scrub_string(&mut self.confirm);
+        super::backup::scrub_string(&mut self.words);
+        super::backup::scrub_string(&mut self.unlock);
         self.recover.scrub();
         self.recover.came_from = None;
     }

@@ -55,7 +55,6 @@ use crate::core::lightning::{
 };
 
 /// What the Lightning screens ask for.
-#[derive(Debug)]
 pub enum LightningCommand {
     /// Locks `xcr` for `invoice`, payable to `maker` with the invoice's payment proof.
     Lock {
@@ -74,6 +73,27 @@ pub enum LightningCommand {
     TakeBack(Hash32),
     /// Takes a finished lock, or one the network never saw, off this phone's list.
     Forget(Hash32),
+}
+
+impl std::fmt::Debug for LightningCommand {
+    /// Preimages are bearer secrets and never reach logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lock { maker, xcr, .. } => f
+                .debug_struct("Lock")
+                .field("maker", maker)
+                .field("xcr", xcr)
+                .finish(),
+            Self::Check { .. } => f.write_str("Check { .. }"),
+            Self::Claim { escrow_id, .. } => f
+                .debug_struct("Claim")
+                .field("lock_id", escrow_id)
+                .field("preimage", &"<redacted>")
+                .finish(),
+            Self::TakeBack(id) => f.debug_tuple("TakeBack").field(id).finish(),
+            Self::Forget(id) => f.debug_tuple("Forget").field(id).finish(),
+        }
+    }
 }
 
 impl LightningCommand {

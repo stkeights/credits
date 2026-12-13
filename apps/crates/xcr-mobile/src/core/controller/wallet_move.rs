@@ -43,15 +43,21 @@ use xcr_wallet::{SafeSendError, cli_move_to_new_wallet_with_seeds};
 
 use super::Worker;
 use super::shared::{mutate, network_error, read};
-use crate::core::secure::{BIOMETRIC_SEED, DEVICE_KEY, device_key, wallet_passphrase};
+use crate::core::secure::{BIOMETRIC_SEED, device_key, wallet_passphrase};
 use crate::core::state::WalletMove;
-use crate::core::storage::write_atomic;
 
 /// The replacement wallet file while a move to a new wallet is in progress.
 const PENDING_MOVE_FILE: &str = "wallet-move-pending.dat";
 
-/// The replacement wallet's seed while a move is in progress.
-pub(super) static PENDING_MOVE: Mutex<Option<ZeroizingSeed>> = Mutex::new(None);
+/// The replacement wallet's seed and whether it was sealed with this device's Keystore/Keychain
+/// key while a move is in progress.
+pub(super) struct PendingMove {
+    seed: ZeroizingSeed,
+    device_bound: bool,
+}
+
+/// The replacement wallet's seed and binding metadata while a move is in progress.
+pub(super) static PENDING_MOVE: Mutex<Option<PendingMove>> = Mutex::new(None);
 
 impl Worker {
     /// The replacement wallet, saved before any money moves to it.
@@ -62,6 +68,9 @@ impl Worker {
     /// Makes (or reloads) the wallet that replaces one an earlier build made guessable, and
     /// shows its words. Nothing moves until [`Self::confirm_wallet_move`].
     pub(super) fn prepare_wallet_move(&self, passcode: &str) {
+        if self.decoy_open() {
+            return self.fail("Couldn't prepare a wallet move for this session.");
+        }
         let Some(old) = self.master_seed() else {
             return;
         };
@@ -78,6 +87,7 @@ impl Worker {
             Ok(k) => k,
             Err(e) => return self.fail(format!("Couldn't use this phone's secure storage: {e}")),
         };
+        let device_bound = key.is_some();
         let pass = wallet_passphrase(passcode, key.as_deref());
         // A wallet prepared earlier is reused: its words were shown, and money may already be on
         // its way to it.
@@ -94,7 +104,9 @@ impl Worker {
                 Ok(b) => b,
                 Err(e) => return self.fail(format!("Couldn't encrypt the new wallet: {e}")),
             };
-            if let Err(e) = write_atomic(&self.pending_move_path(), &file) {
+            if let Err(e) =
+                xcr_sdk::owner_only::write_owner_only_file(&self.pending_move_path(), &file)
+            {
                 return self.fail(format!("Couldn't save the new wallet: {e}"));
             }
             s
@@ -104,7 +116,10 @@ impl Worker {
         let new_short = xcr_sdk::account_keypair(&xcr_sdk::network_seed(&new_seed, network))
             .address()
             .short_hex();
-        *PENDING_MOVE.lock().unwrap() = Some(ZeroizingSeed::new(new_seed));
+        *PENDING_MOVE.lock().unwrap() = Some(PendingMove {
+            seed: ZeroizingSeed::new(new_seed),
+            device_bound,
+        });
         mutate(&self.state, |st| {
             st.wallet_move = WalletMove::Ready { words, new_short };
         });
@@ -113,10 +128,19 @@ impl Worker {
     /// Moves the money to the prepared wallet and switches to it. The old wallet file is kept
     /// beside it, so anything that later arrives at the old address can still be recovered.
     pub(super) fn confirm_wallet_move(&self) {
+        if self.decoy_open() {
+            *PENDING_MOVE.lock().unwrap() = None;
+            mutate(&self.state, |st| st.wallet_move = WalletMove::Idle);
+            return self.fail("Couldn't switch wallets in this session.");
+        }
         let Some(old) = self.seed() else { return };
         let st = read(&self.state);
-        let pending = PENDING_MOVE.lock().unwrap().as_ref().map(|z| *z.as_bytes());
-        let (Some(new_seed), WalletMove::Ready { words, new_short }) =
+        let pending = PENDING_MOVE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| (*p.seed.as_bytes(), p.device_bound));
+        let (Some((new_seed, bound)), WalletMove::Ready { words, new_short }) =
             (pending, st.wallet_move.clone())
         else {
             mutate(&self.state, |st| st.wallet_move = WalletMove::Idle);
@@ -182,9 +206,6 @@ impl Worker {
         if let Some(store) = self.store() {
             store.remove(BIOMETRIC_SEED);
         }
-        let bound = self
-            .store()
-            .is_some_and(|s| matches!(s.get(DEVICE_KEY, ""), Ok(Some(_))));
         mutate(&self.state, |st| {
             st.biometric_unlock = false;
             st.device_bound = bound;

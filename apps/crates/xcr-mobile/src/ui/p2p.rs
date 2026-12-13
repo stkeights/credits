@@ -265,6 +265,10 @@ fn coin_offers(ui: &mut Ui, pal: &Palette, snap: &Snapshot) -> Option<Review> {
             } else {
                 off.counter_amount.as_str()
             };
+            let counter_lock = crate::core::controller::safe_taker_timelock_secs(
+                &off.counter_asset,
+                off.timelock_secs,
+            );
             let resp = widgets::list_row(
                 ui,
                 pal,
@@ -275,15 +279,17 @@ fn coin_offers(ui: &mut Ui, pal: &Palette, snap: &Snapshot) -> Option<Review> {
                     snap.show(off.xcr_amount),
                     rail_name(&off.counter_asset)
                 ),
-                "Take",
+                if counter_lock.is_ok() { "Take" } else { "Unsafe" },
                 None,
             );
-            if resp.clicked() {
-                let lock_secs = off.timelock_secs.max(1_800);
+            if resp.clicked()
+                && let Ok(lock_secs) = counter_lock
+            {
+                let exact_xcr = off.xcr_amount.format_display();
                 review = Some(
                     Review::new(
                         "You're taking a swap",
-                        format!("Lock {}", snap.show(off.xcr_amount)),
+                        format!("Lock {exact_xcr}"),
                         Command::LockHtlc {
                             recipient: Hash32(off.maker_address.0).to_hex(),
                             xcr: off.xcr_amount,
@@ -292,9 +298,8 @@ fn coin_offers(ui: &mut Ui, pal: &Palette, snap: &Snapshot) -> Option<Review> {
                         },
                     )
                     .hero(format!(
-                        "{} → {counter} {}",
-                        snap.show(off.xcr_amount),
-                        off.counter_asset
+                        "{exact_xcr} → {} {}",
+                        off.counter_amount, off.counter_asset
                     ))
                     .address("Your XCR goes to", Hash32(off.maker_address.0).to_hex())
                     .line("Secret hash", short_hex(&off.hashlock))
@@ -303,10 +308,10 @@ fn coin_offers(ui: &mut Ui, pal: &Palette, snap: &Snapshot) -> Option<Review> {
                         format!("Refund after {} min", lock_secs / 60),
                     )
                     .warn(format!(
-                        "First check the maker has locked {counter} {} to this secret hash on \
+                        "First check the maker has locked {} {} to this secret hash on \
                          that chain. Once they claim your XCR, the secret appears in My swaps \
                          and you use it to claim theirs.",
-                        off.counter_asset
+                        off.counter_amount, off.counter_asset
                     )),
                 );
             }
