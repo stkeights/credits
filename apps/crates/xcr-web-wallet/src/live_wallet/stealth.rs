@@ -63,7 +63,7 @@ impl LiveWalletGateway {
         }
         self.last_stealth_sweep = Some(Instant::now());
 
-        let master_seed = *seed_guard.as_bytes();
+        let mut master_seed = *seed_guard.as_bytes();
         let chain = seed_guard.chain_domain();
         let account_kp = xcr_sdk::account_keypair(&master_seed);
         let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
@@ -83,6 +83,7 @@ impl LiveWalletGateway {
                     .map(|(a, amt, eph, vt, ct)| (a, amt, eph, vt, Vec::new(), ct))
                     .collect(),
                 _ => {
+                    xcr_crypto::zeroize_bytes(&mut master_seed);
                     self.last_sweep_failed = true;
                     self.last_stealth_sweep = Some(Instant::now());
                     return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#
@@ -179,6 +180,7 @@ impl LiveWalletGateway {
                 self.scanned_non_mine.insert(one_time_address);
             }
         }
+        xcr_crypto::zeroize_bytes(&mut master_seed);
         format!(
             r#"{{"scanned":{},"claimed":{},"amount":"{}","memos":[{}]}}"#,
             scanned,

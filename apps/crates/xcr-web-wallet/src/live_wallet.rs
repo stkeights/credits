@@ -56,7 +56,10 @@ use xcr_sdk::{
     PaymentRequestUri, QrCode, UnlockedSeed, format_pay_button_json, format_well_known_pay_json,
 };
 
-use self::request::{body_string_param, body_u8_param, parse_amount_or_chips, request_host};
+use self::request::{
+    body_string_param, body_u8_param, parse_amount_or_chips, parse_explicit_amount_or_chips,
+    request_host, zeroize_string,
+};
 use crate::http_guard::Endpoint;
 use crate::jsonrpc::handle_jsonrpc_post;
 use crate::server::{GatewayListeners, Incoming, Intake};
@@ -124,8 +127,15 @@ struct LiveWalletGateway {
     micropass: micropass::MicropassSession,
 }
 
+impl Drop for LiveWalletGateway {
+    fn drop(&mut self) {
+        let secret = std::mem::take(&mut self.webhook_secret);
+        zeroize_string(secret);
+    }
+}
+
 /// What a live gateway can be started with beyond its wallet, node and network.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LiveGatewayOptions {
     /// The wallet file's passphrase, if it is encrypted.
     pub initial_password: Option<String>,
@@ -141,6 +151,29 @@ pub struct LiveGatewayOptions {
     /// The token that admits the operator to the wallet listener (`crate::operator`). `None`
     /// issues a new one, written to [`crate::operator::token_path_for_wallet`].
     pub operator_token: Option<crate::operator::OperatorToken>,
+}
+
+impl std::fmt::Debug for LiveGatewayOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveGatewayOptions")
+            .field(
+                "initial_password",
+                &self.initial_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &if self.webhook_secret.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("stream_resources", &self.stream_resources)
+            .field("http402_prices", &self.http402_prices)
+            .field("operator_token", &self.operator_token)
+            .finish()
+    }
 }
 
 /// Serves the Browser Wallet & Merchant POS Terminal connected to a live UDP `xcr-node` on
@@ -235,7 +268,7 @@ pub fn serve_live_wallet_gateway_with_options(
     options: LiveGatewayOptions,
 ) -> io::Result<()> {
     let LiveGatewayOptions {
-        initial_password,
+        mut initial_password,
         webhook_url,
         webhook_secret,
         stream_resources,
@@ -268,6 +301,9 @@ pub fn serve_live_wallet_gateway_with_options(
         network_label,
         network,
     )?;
+    if let Some(pw) = initial_password.take() {
+        zeroize_string(pw);
+    }
     gw.webhook = match webhook_url {
         Some(url) => Some(crate::webhook::outbox::WebhookOutbox::start(
             &url,
@@ -296,6 +332,7 @@ pub fn serve_live_wallet_gateway_with_options(
             network,
             "relay-queue",
         )),
+        network,
     )));
     crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
@@ -320,6 +357,7 @@ pub fn serve_live_wallet_gateway_with_options(
     loop {
         let Incoming {
             request: req_text,
+            body: raw_body_bytes,
             peer: peer_addr,
             surface,
             mut conn,
@@ -593,15 +631,21 @@ pub fn serve_live_wallet_gateway_with_options(
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let amt = parse_amount_or_chips(query, 100);
                 let iv = query_param(query, "interval")
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(2_592_000);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_sub_add(&lbl, &to, amt, iv)),
-                )
+                match parse_amount_or_chips(query, 100) {
+                    Some(amt) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_sub_add(&lbl, &to, amt, iv)),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                    ),
+                }
             }
             ("POST", "/api/subs/cancel") => {
                 let id = query_param(query, "id")
@@ -619,34 +663,68 @@ pub fn serve_live_wallet_gateway_with_options(
                 Cow::Owned(gw.handle_sub_run()),
             ),
             ("POST", "/api/shamir/split") => {
-                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let k = query_param(query, "k")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .or_else(|| body_u8_param(raw_body, "k"))
-                    .unwrap_or(2);
-                let n = query_param(query, "n")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .or_else(|| body_u8_param(raw_body, "n"))
-                    .unwrap_or(3);
-                let password = body_string_param(raw_body, "password").unwrap_or_default();
-                let from_wallet_page = http_guard::has_session_token(&req_text, &gw.csrf_token);
-                let (st, json) = gw.handle_shamir_split(from_wallet_page, k, n, &password);
-                (st, "application/json", Cow::Owned(json))
+                if query_param(query, "password").is_some() {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"passphrase must be supplied in POST body, not URL query string"}"#,
+                        ),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let k = query_param(query, "k")
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .or_else(|| body_u8_param(raw_body, "k"))
+                        .unwrap_or(2);
+                    let n = query_param(query, "n")
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .or_else(|| body_u8_param(raw_body, "n"))
+                        .unwrap_or(3);
+                    let password = body_string_param(raw_body, "password").unwrap_or_default();
+                    let from_wallet_page = http_guard::has_session_token(&req_text, &gw.csrf_token);
+                    let (st, json) = gw.handle_shamir_split(from_wallet_page, k, n, &password);
+                    zeroize_string(password);
+                    (st, "application/json", Cow::Owned(json))
+                }
             }
             ("POST", "/api/shamir/combine") => {
+                if query_param(query, "shares").is_some() || query_param(query, "password").is_some()
+                {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"Shamir shares and passphrase must be supplied in POST body, not URL query string"}"#,
+                        ),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let s = body_string_param(raw_body, "shares").unwrap_or_default();
+                    let pw = body_string_param(raw_body, "password");
+                    let (st, json) = gw.handle_shamir_combine(&s, pw.as_deref());
+                    zeroize_string(s);
+                    if let Some(p) = pw {
+                        zeroize_string(p);
+                    }
+                    (st, "application/json", Cow::Owned(json))
+                }
+            }
+            ("POST", "/api/cold/review") => {
                 let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let s = query_param(query, "shares")
-                    .map(percent_decode)
-                    .or_else(|| body_string_param(raw_body, "shares"))
+                let u = body_string_param(raw_body, "unsigned")
+                    .or_else(|| query_param(query, "unsigned").map(percent_decode))
                     .unwrap_or_default();
-                let pw = body_string_param(raw_body, "password")
-                    .or_else(|| query_param(query, "password").map(percent_decode));
-                let (st, json) = gw.handle_shamir_combine(&s, pw.as_deref());
-                (st, "application/json", Cow::Owned(json))
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_cold_review(&u)),
+                )
             }
             ("POST", "/api/cold/sign") => {
-                let u = query_param(query, "unsigned")
-                    .map(percent_decode)
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let u = body_string_param(raw_body, "unsigned")
+                    .or_else(|| query_param(query, "unsigned").map(percent_decode))
                     .unwrap_or_default();
                 (
                     "200 OK",
@@ -655,21 +733,37 @@ pub fn serve_live_wallet_gateway_with_options(
                 )
             }
             ("POST", "/api/pay-multi") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
                 let b = query_param(query, "batch")
                     .map(percent_decode)
                     .unwrap_or_default();
                 (
                     "200 OK",
                     "application/json",
-                    Cow::Owned(gw.handle_pay_multi(&b)),
+                    Cow::Owned(gw.handle_pay_multi(&b, raw_body)),
+                )
+            }
+            ("POST", "/api/multisig/review") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let p = body_string_param(raw_body, "policy")
+                    .or_else(|| query_param(query, "policy").map(percent_decode))
+                    .unwrap_or_default();
+                let u = body_string_param(raw_body, "unsigned")
+                    .or_else(|| query_param(query, "unsigned").map(percent_decode))
+                    .unwrap_or_default();
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_multisig_review(&p, &u)),
                 )
             }
             ("POST", "/api/multisig/sign") => {
-                let p = query_param(query, "policy")
-                    .map(percent_decode)
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let p = body_string_param(raw_body, "policy")
+                    .or_else(|| query_param(query, "policy").map(percent_decode))
                     .unwrap_or_default();
-                let u = query_param(query, "unsigned")
-                    .map(percent_decode)
+                let u = body_string_param(raw_body, "unsigned")
+                    .or_else(|| query_param(query, "unsigned").map(percent_decode))
                     .unwrap_or_default();
                 (
                     "200 OK",
@@ -681,40 +775,58 @@ pub fn serve_live_wallet_gateway_with_options(
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let amt = parse_amount_or_chips(query, 100);
                 let asset = query_param(query, "asset")
                     .map(percent_decode)
                     .unwrap_or_else(|| "BTC-LN".to_owned());
                 let ca = query_param(query, "counter")
                     .map(percent_decode)
                     .unwrap_or_else(|| "0.001".to_owned());
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_htlc_lock_and_offer(&to, amt, &asset, &ca)),
-                )
+                match parse_amount_or_chips(query, 100) {
+                    Some(amt) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_htlc_lock_and_offer(&to, amt, &asset, &ca)),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                    ),
+                }
             }
             ("POST", "/api/paychan/open") => {
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let dep = parse_amount_or_chips(query, 500);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_paychan_open(&to, dep)),
-                )
+                match parse_amount_or_chips(query, 500) {
+                    Some(dep) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_paychan_open(&to, dep)),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                    ),
+                }
             }
             ("POST", "/api/paychan/tick") => {
                 let cid = query_param(query, "cid")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let cum = parse_amount_or_chips(query, 50);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_paychan_tick(&cid, cum)),
-                )
+                match parse_amount_or_chips(query, 50) {
+                    Some(cum) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_paychan_tick(&cid, cum)),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                    ),
+                }
             }
             ("POST", "/api/paychan/close") => {
                 let v = query_param(query, "voucher")
@@ -730,23 +842,35 @@ pub fn serve_live_wallet_gateway_with_options(
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let amt = parse_amount_or_chips(query, 1000);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_cheque_issue(&to, amt)),
-                )
+                match parse_amount_or_chips(query, 1000) {
+                    Some(amt) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_cheque_issue(&to, amt)),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                    ),
+                }
             }
             ("POST", "/api/check/cash") => {
                 let u = query_param(query, "uri")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let amt = parse_amount_or_chips(query, 500);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_cheque_cash_or_cancel(&u, amt, false)),
-                )
+                match parse_amount_or_chips(query, 500) {
+                    Some(amt) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_cheque_cash_or_cancel(&u, amt, false)),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                    ),
+                }
             }
             ("POST", "/api/check/cancel") => {
                 let u = query_param(query, "uri")
@@ -758,14 +882,18 @@ pub fn serve_live_wallet_gateway_with_options(
                     Cow::Owned(gw.handle_cheque_cash_or_cancel(&u, Amount::ZERO, true)),
                 )
             }
-            ("POST", "/api/limited-key/issue") => {
-                let amt = parse_amount_or_chips(query, 500);
-                (
+            ("POST", "/api/limited-key/issue") => match parse_amount_or_chips(query, 500) {
+                Some(amt) => (
                     "200 OK",
                     "application/json",
                     Cow::Owned(gw.handle_session_issue(amt)),
-                )
-            }
+                ),
+                None => (
+                    "400 Bad Request",
+                    "application/json",
+                    Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                ),
+            },
             ("POST", "/api/cover-fee") => {
                 if let Some(raw_host) = http_guard::header(&req_text, "host")
                     && crate::merchant::validated_callback_authority(raw_host).is_none()
@@ -834,6 +962,16 @@ pub fn serve_live_wallet_gateway_with_options(
                         "application/json",
                         Cow::Borrowed(WALLET_LOCKED_JSON),
                     ),
+                    Some(d) if d.trim().starts_with("xcr://claim#") => {
+                        zeroize_string(d);
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            Cow::Borrowed(
+                                r#"{"error":"bearer voucher URIs must use POST /api/qr.svg with a JSON body, never URL query strings"}"#,
+                            ),
+                        )
+                    }
                     Some(data) => match QrCode::encode_str(&data) {
                         Ok(qr) => (
                             "200 OK",
@@ -846,6 +984,36 @@ pub fn serve_live_wallet_gateway_with_options(
                             Cow::Owned(format!(r#"{{"error":"{}"}}"#, json_escape(&e.to_string()))),
                         ),
                     },
+                }
+            }
+            ("POST", "/api/qr.svg") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let data = body_string_param(raw_body, "data").or_else(|| gw.receive_code());
+                match data {
+                    None => (
+                        "503 Service Unavailable",
+                        "application/json",
+                        Cow::Borrowed(WALLET_LOCKED_JSON),
+                    ),
+                    Some(data) => {
+                        let out = match QrCode::encode_str(&data) {
+                            Ok(qr) => (
+                                "200 OK",
+                                "image/svg+xml; charset=utf-8",
+                                Cow::Owned(qr.to_svg(4)),
+                            ),
+                            Err(e) => (
+                                "400 Bad Request",
+                                "application/json",
+                                Cow::Owned(format!(
+                                    r#"{{"error":"{}"}}"#,
+                                    json_escape(&e.to_string())
+                                )),
+                            ),
+                        };
+                        zeroize_string(data);
+                        out
+                    }
                 }
             }
             ("GET", "/api/invoice-uri") => {
@@ -983,7 +1151,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 )
             }
             ("POST", "/api/wallet/lock") => {
-                gw.unlocked_seed = None; // Zeroizes master seed in RAM via Drop!
+                gw.lock(&mut receipt_desk);
                 (
                     "200 OK",
                     "application/json",
@@ -991,17 +1159,28 @@ pub fn serve_live_wallet_gateway_with_options(
                 )
             }
             ("POST", "/api/wallet/unlock") => {
-                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let pw = query_param(query, "password")
-                    .map(percent_decode)
-                    .or_else(|| body_string_param(raw_body, "password"))
-                    .unwrap_or_default();
-                let cur_pw = query_param(query, "current_password")
-                    .map(percent_decode)
-                    .or_else(|| body_string_param(raw_body, "current_password"));
-                let (st, json) =
-                    gw.handle_unlock_or_encrypt(peer_addr.ip(), &pw, cur_pw.as_deref());
-                (st, "application/json", Cow::Owned(json))
+                if query_param(query, "password").is_some()
+                    || query_param(query, "current_password").is_some()
+                {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"passphrase must be supplied in POST body, not URL query string"}"#,
+                        ),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let pw = body_string_param(raw_body, "password").unwrap_or_default();
+                    let cur_pw = body_string_param(raw_body, "current_password");
+                    let (st, json) =
+                        gw.handle_unlock_or_encrypt(peer_addr.ip(), &pw, cur_pw.as_deref());
+                    zeroize_string(pw);
+                    if let Some(cp) = cur_pw {
+                        zeroize_string(cp);
+                    }
+                    (st, "application/json", Cow::Owned(json))
+                }
             }
             ("GET", "/api/light-verify") => (
                 "200 OK",
@@ -1009,14 +1188,25 @@ pub fn serve_live_wallet_gateway_with_options(
                 Cow::Owned(gw.handle_light_verify()),
             ),
             ("POST", "/api/backup") | ("POST", "/api/export-mnemonic") => {
-                let raw_body = req_text
-                    .split_once("\r\n\r\n")
-                    .map(|(_, b)| b.trim())
-                    .unwrap_or("");
-                let password = body_string_param(raw_body, "password").unwrap_or_default();
-                let from_wallet_page = http_guard::has_session_token(&req_text, &gw.csrf_token);
-                let (status, json) = gw.handle_backup(from_wallet_page, &password);
-                (status, "application/json", Cow::Owned(json))
+                if query_param(query, "password").is_some() {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"passphrase must be supplied in POST body, not URL query string"}"#,
+                        ),
+                    )
+                } else {
+                    let raw_body = req_text
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b.trim())
+                        .unwrap_or("");
+                    let password = body_string_param(raw_body, "password").unwrap_or_default();
+                    let from_wallet_page = http_guard::has_session_token(&req_text, &gw.csrf_token);
+                    let (status, json) = gw.handle_backup(from_wallet_page, &password);
+                    zeroize_string(password);
+                    (status, "application/json", Cow::Owned(json))
+                }
             }
             ("GET", "/api/backup") => (
                 "405 Method Not Allowed",
@@ -1024,50 +1214,85 @@ pub fn serve_live_wallet_gateway_with_options(
                 Cow::Borrowed(crate::BACKUP_NEEDS_POST),
             ),
             ("POST", "/api/recover") => {
-                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let words = query_param(query, "words")
-                    .map(percent_decode)
-                    .or_else(|| body_string_param(raw_body, "words"))
-                    .unwrap_or_default();
-                let pw = body_string_param(raw_body, "password")
-                    .or_else(|| query_param(query, "password").map(percent_decode));
-                let (st, json) = gw.handle_recover(&words, pw.as_deref());
-                (st, "application/json", Cow::Owned(json))
+                if query_param(query, "words").is_some() || query_param(query, "password").is_some()
+                {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"recovered":false,"error":"recovery words and passphrase must be supplied in POST body, not URL query string"}"#,
+                        ),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let words = body_string_param(raw_body, "words").unwrap_or_default();
+                    let pw = body_string_param(raw_body, "password");
+                    let (st, json) = gw.handle_recover(&words, pw.as_deref());
+                    zeroize_string(words);
+                    if let Some(p) = pw {
+                        zeroize_string(p);
+                    }
+                    (st, "application/json", Cow::Owned(json))
+                }
             }
             ("POST", "/api/pay") => {
-                let amount = parse_amount_or_chips(query, 100);
                 let invoice = query_param(query, "invoice")
                     .map(percent_decode)
                     .unwrap_or_else(|| "POS-0001".to_owned());
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_default();
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_pay(amount, &invoice, &to)),
-                )
+                match parse_explicit_amount_or_chips(query) {
+                    Ok(explicit_amt) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_pay(explicit_amt, &invoice, &to)),
+                    ),
+                    Err(why) => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Owned(format!(
+                            r#"{{"accepted":false,"error":"{}"}}"#,
+                            json_escape(why)
+                        )),
+                    ),
+                }
             }
             ("POST", "/api/voucher/create") => {
-                let amount = parse_amount_or_chips(query, 100);
                 let memo = query_param(query, "memo")
                     .map(percent_decode)
                     .unwrap_or_default();
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_voucher_create(amount, &memo)),
-                )
+                match parse_amount_or_chips(query, 100) {
+                    Some(amount) => (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(gw.handle_voucher_create(amount, &memo)),
+                    ),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"accepted":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
+                    ),
+                }
             }
             ("POST", "/api/voucher/claim") => {
-                let uri = query_param(query, "uri")
-                    .map(percent_decode)
-                    .unwrap_or_default();
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_voucher_claim(&uri)),
-                )
+                if query_param(query, "uri").is_some() {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"accepted":false,"error":"voucher URI must be supplied in POST body, not URL query string"}"#,
+                        ),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let uri = body_string_param(raw_body, "uri").unwrap_or_default();
+                    let resp = gw.handle_voucher_claim(&uri);
+                    zeroize_string(uri);
+                    ("200 OK", "application/json", Cow::Owned(resp))
+                }
             }
             ("POST", "/api/scan-stealth") => (
                 "200 OK",
@@ -1081,32 +1306,20 @@ pub fn serve_live_wallet_gateway_with_options(
                     r#"{"info":"live P2P network mines continuous 60s epochs automatically"}"#,
                 ),
             ),
-            ("POST", "/api/vault/queue") => {
-                let credits = query_param(query, "credits")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(50);
-                let res = match Amount::from_credits(credits).and_then(|amt| {
-                    gw.vault
-                        .queue_withdrawal(Address::from_bytes([0xee; 32]), amt, 1_000)
-                        .ok()
-                }) {
-                    Some(wid) => Cow::Owned(format!(r#"{{"queued":true,"id":{wid}}}"#)),
-                    None => Cow::Borrowed(r#"{"queued":false}"#),
-                };
-                ("200 OK", "application/json", res)
-            }
-            ("POST", "/api/vault/cancel") => {
-                let id = query_param(query, "id")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(1);
-                let res = match gw.vault.emergency_cancel(id) {
-                    Ok(restored) => {
-                        Cow::Owned(format!(r#"{{"cancelled":true,"restored":"{}"}}"#, restored))
-                    }
-                    Err(_) => Cow::Borrowed(r#"{"cancelled":false}"#),
-                };
-                ("200 OK", "application/json", res)
-            }
+            ("POST", "/api/vault/queue") => (
+                "200 OK",
+                "application/json",
+                Cow::Borrowed(
+                    r#"{"queued":false,"error":"Savings Vault is only available in standalone practice mode; live on-chain vault RPC is not yet enabled"}"#,
+                ),
+            ),
+            ("POST", "/api/vault/cancel") => (
+                "200 OK",
+                "application/json",
+                Cow::Borrowed(
+                    r#"{"cancelled":false,"error":"Savings Vault is only available in standalone practice mode; live on-chain vault RPC is not yet enabled"}"#,
+                ),
+            ),
             // The owner's view of the AI agent: its policy, budget and the payments waiting
             // for approval. Never reachable with the agent token (`crate::operator`).
             ("GET", "/api/agent") => {
@@ -1146,28 +1359,54 @@ pub fn serve_live_wallet_gateway_with_options(
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let id = query_param(query, "id").unwrap_or("");
-                let approve = query_param(query, "decision") == Some("approve");
-                let done = gw.agent_account.answer_approval(id, approve, now);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(format!(r#"{{"answered":{done}}}"#)),
-                )
+                match query_param(query, "decision") {
+                    Some("approve") => {
+                        let done = gw.agent_account.answer_approval(id, true, now);
+                        (
+                            "200 OK",
+                            "application/json",
+                            Cow::Owned(format!(r#"{{"answered":{done}}}"#)),
+                        )
+                    }
+                    Some("decline") => {
+                        let done = gw.agent_account.answer_approval(id, false, now);
+                        (
+                            "200 OK",
+                            "application/json",
+                            Cow::Owned(format!(r#"{{"answered":{done}}}"#)),
+                        )
+                    }
+                    _ => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"answered":false,"error":"decision must be 'approve' or 'decline'"}"#,
+                        ),
+                    ),
+                }
             }
             ("POST", "/mcp") => {
-                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let streams = gw.stream_hub();
-                let resp = crate::agent_pay::handle_mcp_jsonrpc_opt_gate(
-                    raw_body,
-                    &mut gw.agent_account,
-                    gw.http402_gate.as_mut(),
-                    streams.as_deref(),
-                );
-                (
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    Cow::Owned(resp),
-                )
+                if gw.unlocked_seed.is_none() {
+                    (
+                        "503 Service Unavailable",
+                        "application/json",
+                        Cow::Borrowed(WALLET_LOCKED_JSON),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let streams = gw.stream_hub();
+                    let resp = crate::agent_pay::handle_mcp_jsonrpc_opt_gate(
+                        raw_body,
+                        &mut gw.agent_account,
+                        gw.http402_gate.as_mut(),
+                        streams.as_deref(),
+                    );
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        Cow::Owned(resp),
+                    )
+                }
             }
             ("GET", "/api/402/challenge") => {
                 let Some(gate) = gw.http402_gate.as_mut() else {
@@ -1197,7 +1436,7 @@ pub fn serve_live_wallet_gateway_with_options(
                         || query_param(query, "chips").is_some();
                     let default_chips = 10u64;
                     let price = if has_caller_price {
-                        parse_amount_or_chips(query, 0)
+                        parse_amount_or_chips(query, 0).unwrap_or(Amount::ZERO)
                     } else {
                         configured.unwrap_or_else(|| {
                             Amount::from_chips(default_chips).unwrap_or(Amount::ZERO)
@@ -1256,7 +1495,15 @@ pub fn serve_live_wallet_gateway_with_options(
                     let resource = query_param(query, "resource")
                         .map(percent_decode)
                         .unwrap_or_else(|| "/api/v1/resource".to_owned());
-                    let min_price = parse_amount_or_chips(query, 1);
+                    let Some(min_price) = parse_amount_or_chips(query, 1) else {
+                        conn.respond(
+                            "400 Bad Request",
+                            "application/json",
+                            &extra_hdrs,
+                            br#"{"authorized":false,"error":"invalid or overflowing amount / chips"}"#,
+                        );
+                        continue;
+                    };
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -1350,11 +1597,7 @@ pub fn serve_live_wallet_gateway_with_options(
                             let method = method.to_owned();
                             let content_type =
                                 http_guard::header(&req_text, "content-type").map(str::to_owned);
-                            let body = req_text
-                                .split_once("\r\n\r\n")
-                                .map_or("", |(_, b)| b)
-                                .as_bytes()
-                                .to_vec();
+                            let body = raw_body_bytes;
                             let headers = extra_hdrs.into_owned();
                             conn.take_over(move |stream| {
                                 crate::agent_stream::serve_stream(
@@ -1554,7 +1797,7 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let sealed = xcr_sdk::encrypt_wallet_seed(&[0x5B; 32], "merchant-pw-123", [4u8; 16], 1)
             .expect("seal wallet");
-        std::fs::write(&wallet, sealed).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &sealed).unwrap();
 
         let (public, owner, token) = start_test_gw(
             &wallet,
@@ -1609,7 +1852,7 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let mut plain = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain.extend_from_slice(&[0x5C; 32]);
-        std::fs::write(&wallet, plain).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &plain).unwrap();
 
         let (public, owner, token) = start_test_gw(
             &wallet,
@@ -1642,12 +1885,12 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let mut plain = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain.extend_from_slice(&[0x5D; 32]);
-        std::fs::write(&wallet, plain).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &plain).unwrap();
 
         let unit_wallet = dir.join("unit.wallet");
         let mut plain_unit = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain_unit.extend_from_slice(&[0x5D; 32]);
-        std::fs::write(&unit_wallet, plain_unit).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&unit_wallet, &plain_unit).unwrap();
 
         // Unit-verify 8,300 HTTP 402 challenges never touch gw.invoices (cap = 8,192).
         let mut gw = LiveWalletGateway::open(
@@ -1713,7 +1956,7 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let mut plain = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain.extend_from_slice(&[0x5E; 32]);
-        std::fs::write(&wallet, plain).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &plain).unwrap();
 
         let (public, owner, token) = start_test_gw(
             &wallet,
@@ -1808,6 +2051,115 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rpc_with_csrf, 200);
+
+        stop_test_gw(owner, &token, dir);
+    }
+
+    #[test]
+    fn wallet_lock_scrubs_keys_and_secret_query_params_are_rejected() {
+        let dir = temp_dir("c1_c2_lock_and_secrets");
+        let wallet = dir.join("owner.wallet");
+        let sealed = xcr_sdk::encrypt_wallet_seed(&[0x6B; 32], "owner-pass-77", [8u8; 16], 1)
+            .expect("seal wallet");
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &sealed).unwrap();
+
+        let (public, owner, token) = start_test_gw(
+            &wallet,
+            LiveGatewayOptions {
+                initial_password: Some("owner-pass-77".into()),
+                webhook_secret: TEST_SECRET.into(),
+                ..LiveGatewayOptions::default()
+            },
+        );
+
+        // Unlocked: /api/402/challenge returns 402 and /mcp initialize returns 200.
+        let (c_pre, _) =
+            crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
+        assert_eq!(c_pre, 402);
+        let (mcp_pre, mcp_pre_body) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/mcp",
+            "Content-Type: application/json\r\n",
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        )
+        .unwrap();
+        assert_eq!(mcp_pre, 200, "{mcp_pre_body}");
+
+        // C-2: GET /api/qr.svg rejects raw bearer voucher secrets in query strings, while
+        // POST /api/qr.svg with JSON body renders SVG cleanly.
+        let (qr_bad, _) = crate::operator::operator_request(
+            owner,
+            &token,
+            "GET",
+            "/api/qr.svg?data=xcr%3A%2F%2Fclaim%23deadbeef",
+            "",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(qr_bad, 400);
+        let (qr_post, qr_svg) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/api/qr.svg",
+            "Content-Type: application/json\r\n",
+            br#"{"data":"xcr://claim#deadbeef"}"#,
+        )
+        .unwrap();
+        assert_eq!(qr_post, 200);
+        assert!(qr_svg.contains("<svg"), "{qr_svg}");
+
+        // Secret query parameters must be rejected with 400 Bad Request.
+        for bad_target in [
+            "/api/wallet/unlock?password=owner-pass-77",
+            "/api/recover?words=abandon",
+            "/api/shamir/combine?shares=xcrshare1_00",
+            "/api/voucher/claim?uri=xcr%3A%2F%2Fclaim%2300",
+        ] {
+            let (code, body) =
+                crate::operator::operator_request(owner, &token, "POST", bad_target, "", b"")
+                    .unwrap();
+            assert_eq!(code, 400, "{bad_target}: {body}");
+        }
+
+        // C-1: Lock wallet -> /mcp and /api/402/challenge and /.well-known/xcr-pay.json fail closed with 503.
+        let (lk, _) =
+            crate::operator::operator_request(owner, &token, "POST", "/api/wallet/lock", "", b"")
+                .unwrap();
+        assert_eq!(lk, 200);
+        let (c_locked, _) =
+            crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
+        assert_eq!(c_locked, 503);
+        let (wk_locked, _) =
+            crate::http_request(public, "GET", "/.well-known/xcr-pay.json").unwrap();
+        assert_eq!(wk_locked, 503);
+        let (mcp_locked, _) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/mcp",
+            "Content-Type: application/json\r\n",
+            br#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#,
+        )
+        .unwrap();
+        assert_eq!(mcp_locked, 503);
+
+        // Unlock via POST JSON body restores service cleanly.
+        let (unlk, unlk_body) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/api/wallet/unlock",
+            "Content-Type: application/json\r\n",
+            br#"{"password":"owner-pass-77"}"#,
+        )
+        .unwrap();
+        assert_eq!(unlk, 200, "{unlk_body}");
+        let (c_post, _) =
+            crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
+        assert_eq!(c_post, 402);
 
         stop_test_gw(owner, &token, dir);
     }

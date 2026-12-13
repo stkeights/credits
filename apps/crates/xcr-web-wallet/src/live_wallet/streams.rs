@@ -86,14 +86,15 @@ impl LiveWalletGateway {
     /// vouchers and channels left by an earlier run are settled and closed without waiting for
     /// a buyer.
     pub(super) fn record_stream_income(&mut self) {
-        let Some(seed) = self.unlocked_seed.as_ref().map(|s| *s.as_bytes()) else {
+        let Some(mut seed) = self.unlocked_seed.as_ref().map(|s| *s.as_bytes()) else {
             return;
         };
         let Some(hub) = self.stream_hub() else {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return;
         };
         let mut income = Vec::new();
-        hub.drain_income(|paid| {
+        let _ = hub.drain_income(|paid| {
             let from = format!("channel {}", &paid.channel_id.to_hex()[..12]);
             let memo = format!("stream {}", paid.resource);
             income.push((paid.amount, from, memo));
@@ -102,6 +103,7 @@ impl LiveWalletGateway {
             self.record_income(&seed, "received", amount, from.clone(), &memo);
             self.notify_webhook(amount, from, memo, false);
         }
+        xcr_crypto::zeroize_bytes(&mut seed);
     }
 
     /// `GET /api/402/stream/challenge?resource=NAME`.

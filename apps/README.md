@@ -17,7 +17,7 @@ Loopback-only, zero-CDN HTML/CSS/JS **Browser Wallet UI**, `<xcr-micropass>` vis
 
 ## Build
 
-Requires Rust 1.88 or later:
+Requires Rust 1.100.0 or later (see `rust-toolchain.toml`):
 
 ```bash
 cargo build --release -p xcr-web-wallet

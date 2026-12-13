@@ -34,35 +34,83 @@
 
     const CSRF = "__XCR_CSRF_TOKEN__";
     let posWatchTimer = null;
+    let toastTimer = null;
+    let qrScanTimer = null;
+    let qrScanStream = null;
+    let agentPollTimer = null;
+    let stealthPollTimer = null;
     let walletEncryptedAndUnlocked = false;
+    let loadedReceipts = [];
 
-    function apiPost(url, jsonBody) {
+    async function parseJsonResponse(resp) {
+      const text = await resp.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch (_) {
+        data = { ok: false, accepted: false, error: `HTTP ${resp.status}: ${text.slice(0, 120) || resp.statusText}` };
+      }
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        Object.defineProperty(data, '_ok', { value: resp.ok, enumerable: false });
+        Object.defineProperty(data, '_status', { value: resp.status, enumerable: false });
+        if (!resp.ok && !data.error) {
+          data.error = `HTTP ${resp.status} ${resp.statusText || ''}`.trim();
+        }
+      }
+      return data;
+    }
+
+    async function apiGet(url, extraHeaders) {
+      try {
+        const resp = await fetch(url, extraHeaders ? { headers: extraHeaders } : undefined);
+        return await parseJsonResponse(resp);
+      } catch (e) {
+        return { ok: false, accepted: false, error: String(e), _ok: false, _status: 0 };
+      }
+    }
+
+    async function apiPost(url, jsonBody) {
       const headers = { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF };
       const init = { method: 'POST', headers };
       if (jsonBody !== undefined) {
         headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(jsonBody);
       }
-      return fetch(url, init).then(x => x.json());
+      try {
+        const resp = await fetch(url, init);
+        return await parseJsonResponse(resp);
+      } catch (e) {
+        return { ok: false, accepted: false, error: String(e), _ok: false, _status: 0 };
+      }
     }
 
-    function rpcPost(payload) {
-      return fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF },
-        body: JSON.stringify(payload)
-      }).then(x => x.json());
+    async function rpcPost(payload) {
+      try {
+        const resp = await fetch('/rpc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF },
+          body: JSON.stringify(payload)
+        });
+        return await parseJsonResponse(resp);
+      } catch (e) {
+        return { error: String(e), _ok: false, _status: 0 };
+      }
     }
 
     function showToast(msg) {
       const t = document.getElementById('toast');
       t.textContent = msg;
       t.style.display = 'block';
-      setTimeout(() => { t.style.display = 'none'; }, 5500);
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        t.style.display = 'none';
+        toastTimer = null;
+      }, 5500);
     }
 
     async function refresh() {
-      const r = await fetch('/api/state').then(x => x.json());
+      const r = await apiGet('/api/state');
+      if (!r || !r._ok) return;
       document.getElementById('epochPill').textContent = `Epoch ${r.epoch} (${r.phase})`;
       document.getElementById('supplyPill').textContent = `Supply: ${r.circulating_supply}`;
       document.getElementById('burnPill').textContent = `Burned: ${r.total_burned}`;
@@ -75,6 +123,22 @@
         walletEncryptedAndUnlocked = !!r.encrypted_on_disk;
         lp.textContent = r.encrypted_on_disk ? '🔓 Encrypted & Unlocked' : '🔓 Unlocked';
         lp.style.color = 'var(--green)';
+      }
+      const curRow = document.getElementById('walletCurPassRow');
+      if (curRow) curRow.style.display = walletEncryptedAndUnlocked ? 'flex' : 'none';
+      const faucetBtn = document.getElementById('faucetBtn');
+      if (faucetBtn) faucetBtn.style.display = (r.network === 'mainnet') ? 'none' : '';
+      const vaultAmtEl = document.getElementById('vaultAmt');
+      const vaultBtnEl = document.getElementById('vaultQueueBtn');
+      const vaultNoteEl = document.getElementById('vaultNote');
+      if (r.live_mode) {
+        if (vaultAmtEl) vaultAmtEl.disabled = true;
+        if (vaultBtnEl) vaultBtnEl.disabled = true;
+        if (vaultNoteEl) vaultNoteEl.textContent = 'PQ Vault (standalone practice mode only)';
+      } else {
+        if (vaultAmtEl) vaultAmtEl.disabled = false;
+        if (vaultBtnEl) vaultBtnEl.disabled = false;
+        if (vaultNoteEl) vaultNoteEl.textContent = 'PQ Vault (24h Lock)';
       }
       document.getElementById('pocketBal').textContent = r.pocket_balance;
       if (r.pocket_address) document.getElementById('pocketAddr').textContent = r.pocket_address;
@@ -93,7 +157,7 @@
         box.appendChild(div);
       });
 
-      const hist = await fetch('/api/history').then(x => x.json()).catch(() => ({ entries: [] }));
+      const hist = await apiGet('/api/history');
       const hbox = document.getElementById('historyFeed');
       if (hist.entries && hist.entries.length > 0) {
         hbox.innerHTML = hist.entries.slice().reverse().map(e => `
@@ -103,9 +167,11 @@
             <div class="mono" style="color:var(--muted)">${esc(e.reference)}</div>
           </div>
         `).join('');
+      } else {
+        hbox.innerHTML = `<span style="color:var(--muted);font-size:12px;">${r.locked ? 'Unlock wallet to view activity.' : 'No activity recorded yet.'}</span>`;
       }
 
-      const cRes = await fetch('/api/contacts').then(x => x.json()).catch(() => ({ contacts: [] }));
+      const cRes = await apiGet('/api/contacts');
       const cBox = document.getElementById('contactPills');
       cBox.innerHTML = '';
       (cRes.contacts || []).forEach(c => {
@@ -116,7 +182,7 @@
         cBox.appendChild(span);
       });
 
-      const sRes = await fetch('/api/subs').then(x => x.json()).catch(() => ({ mandates: [] }));
+      const sRes = await apiGet('/api/subs');
       const sBox = document.getElementById('subsList');
       sBox.innerHTML = (sRes.mandates || []).map(m => `
         <div class="receipt">
@@ -150,46 +216,99 @@
 
     function applyScannedUri() { parseXcrUriIntoFields(document.getElementById('scanInput').value); }
 
+    function stopCameraScan() {
+      if (qrScanTimer) {
+        clearInterval(qrScanTimer);
+        qrScanTimer = null;
+      }
+      if (qrScanStream) {
+        qrScanStream.getTracks().forEach(t => t.stop());
+        qrScanStream = null;
+      }
+      const video = document.getElementById('qrVideo');
+      if (video) {
+        video.srcObject = null;
+        video.style.display = 'none';
+      }
+      const stopBtn = document.getElementById('stopCamBtn');
+      if (stopBtn) stopBtn.style.display = 'none';
+    }
+
     async function startCameraScan() {
+      stopCameraScan();
       const video = document.getElementById('qrVideo');
       if (!('BarcodeDetector' in window) || !navigator.mediaDevices) {
-        alert('Paste any `xcr:` URI into the input box on browsers without BarcodeDetector.');
+        showToast('Paste any xcr: URI into the input box on browsers without BarcodeDetector.');
         return;
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      video.srcObject = stream;
-      video.style.display = 'block';
-      await video.play();
-      const detector = new BarcodeDetector({ formats: ['qr_code'] });
-      const timer = setInterval(async () => {
-        const codes = await detector.detect(video).catch(() => []);
-        if (codes.length > 0) {
-          clearInterval(timer);
-          stream.getTracks().forEach(t => t.stop());
-          video.style.display = 'none';
-          document.getElementById('scanInput').value = codes[0].rawValue;
-          parseXcrUriIntoFields(codes[0].rawValue);
-        }
-      }, 250);
+      try {
+        qrScanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        video.srcObject = qrScanStream;
+        video.style.display = 'block';
+        const stopBtn = document.getElementById('stopCamBtn');
+        if (stopBtn) stopBtn.style.display = 'inline-block';
+        await video.play();
+        const detector = new BarcodeDetector({ formats: ['qr_code'] });
+        qrScanTimer = setInterval(async () => {
+          const codes = await detector.detect(video).catch(() => []);
+          if (codes.length > 0) {
+            stopCameraScan();
+            document.getElementById('scanInput').value = codes[0].rawValue;
+            parseXcrUriIntoFields(codes[0].rawValue);
+          }
+        }, 250);
+      } catch (e) {
+        stopCameraScan();
+        showToast(`Camera unavailable: ${e && e.message ? e.message : e}`);
+      }
     }
 
     async function encryptOrUnlock() {
-      const pw = document.getElementById('walletPass').value;
+      const pwEl = document.getElementById('walletPass');
+      const curEl = document.getElementById('walletCurPass');
+      const pw = pwEl.value;
       const body = { password: pw };
       if (walletEncryptedAndUnlocked) {
-        const cur = prompt('Enter your current wallet passphrase to rotate the passphrase:');
-        if (!cur) return;
+        const cur = curEl ? curEl.value : '';
+        if (!cur) {
+          const out = document.getElementById('lightOut');
+          out.style.color = 'var(--gold)';
+          out.textContent = 'Enter your current passphrase in the masked field below to rotate passphrases.';
+          if (curEl) curEl.focus();
+          return;
+        }
         body.current_password = cur;
       }
       const r = await apiPost('/api/wallet/unlock', body);
-      document.getElementById('walletPass').value = '';
-      document.getElementById('lightOut').textContent = r.message || (r.ok ? '✓ Keystore ready' : r.error);
+      pwEl.value = '';
+      if (curEl) curEl.value = '';
+      const out = document.getElementById('lightOut');
+      out.style.color = r.ok ? 'var(--green)' : 'var(--danger)';
+      out.textContent = r.message || (r.ok ? '✓ Keystore ready' : r.error);
       await refresh();
     }
 
     async function lockWallet() {
+      if (posWatchTimer) {
+        clearInterval(posWatchTimer);
+        posWatchTimer = null;
+      }
+      stopCameraScan();
       await apiPost('/api/wallet/lock');
-      document.getElementById('lightOut').textContent = '🔒 Master seed scrubbed from RAM';
+      loadedReceipts = [];
+      ['walletPass', 'walletCurPass', 'backupBox', 'shamirBox', 'vouchUriBox', 'claimVouchInput'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+      const vImg = document.getElementById('vouchQrImg');
+      if (vImg) vImg.removeAttribute('src');
+      const vOut = document.getElementById('vouchOut');
+      if (vOut) vOut.style.display = 'none';
+      const rList = document.getElementById('receiptList');
+      if (rList) rList.textContent = '';
+      const out = document.getElementById('lightOut');
+      out.style.color = 'var(--gold)';
+      out.textContent = '🔒 Master seed scrubbed from RAM';
       await refresh();
     }
 
@@ -197,7 +316,9 @@
       const alias = encodeURIComponent(document.getElementById('newAlias').value);
       const uri = encodeURIComponent(document.getElementById('payTo').value);
       const r = await apiPost(`/api/contacts/add?alias=${alias}&uri=${uri}`);
-      document.getElementById('lightOut').textContent = r.saved ? `✓ Saved contact @${r.alias}` : `Error: ${r.error}`;
+      const out = document.getElementById('lightOut');
+      out.style.color = r.saved ? 'var(--green)' : 'var(--danger)';
+      out.textContent = r.saved ? `✓ Saved contact @${r.alias}` : `Error: ${r.error}`;
       document.getElementById('newAlias').value = '';
       await refresh();
     }
@@ -209,11 +330,15 @@
       const res = await apiPost(`/api/pay?amount=${amt}&invoice=${inv}&to=${to}`);
       const box = document.getElementById('posResult');
       if (res.accepted) {
+        const warnHtml = res.announce_ok === false
+          ? `<div style="color:var(--gold);font-weight:700;">⚠ Stealth announcement warning: ${esc(res.announce_warning || 'announcement failed — recipient may not auto-detect output')}</div>`
+          : '';
         box.innerHTML = `
-          <div style="color:var(--green);font-weight:700;">✓ 1-RTT FINALIZED (${esc(res.latency_ms)} ms | ${esc(res.bulletproof_bytes)}B Bulletproof)</div>
+          <div style="color:var(--green);font-weight:700;">✓ 1-RTT FINALIZED (${esc(res.latency_ms ?? res.estimated_latency_ms ?? 0)} ms | ${esc(res.bulletproof_bytes)}B Bulletproof)</div>
           <div class="mono">Tx: ${esc(String(res.tx_id).slice(0, 24))}...</div>
           <div>Fee: <b>${esc(res.fee_worker)}</b> worker + <b>${esc(res.fee_endurance)}</b> endurance + <b>${esc(res.fee_burned)}</b> burned</div>
           <div>Encrypted Memo: <b>${esc(res.decrypted_invoice)}</b></div>
+          ${warnHtml}
         `;
       } else {
         box.innerHTML = `<div style="color:var(--danger);font-weight:700;">Rejected: ${esc(res.error)}</div>`;
@@ -229,7 +354,11 @@
       crypto.getRandomValues(randBytes);
       const inv = 'POS-' + Array.from(randBytes, b => b.toString(16).padStart(2, '0')).join('');
       const wantReceipt = document.getElementById('regReceipt').checked ? '&receipt=1' : '';
-      const r = await fetch(`/api/invoice-uri?amount=${amt}&invoice=${inv}&memo=${memo}${wantReceipt}`).then(x => x.json());
+      const r = await apiGet(`/api/invoice-uri?amount=${amt}&invoice=${encodeURIComponent(inv)}&memo=${memo}${wantReceipt}`);
+      if (!r._ok || !r.uri) {
+        document.getElementById('regStatus').innerHTML = `<div style="color:var(--danger);font-weight:700;">Error: ${esc(r.error || 'Could not open checkout invoice')}</div>`;
+        return;
+      }
       document.getElementById('regQrImg').src = `/api/qr.svg?data=${encodeURIComponent(r.uri)}`;
       document.getElementById('regUriText').textContent = r.uri.slice(0, 52) + '…';
       document.getElementById('regQrWrap').style.display = 'block';
@@ -237,7 +366,7 @@
       if (posWatchTimer) clearInterval(posWatchTimer);
       posWatchTimer = setInterval(async () => {
         await apiPost('/api/scan-stealth');
-        const st = await fetch(`/api/checkout-status?inv=${encodeURIComponent(inv)}&min_xcr=${amt}`).then(x => x.json());
+        const st = await apiGet(`/api/checkout-status?inv=${encodeURIComponent(inv)}&min_xcr=${amt}`);
         if (st.paid) {
           clearInterval(posWatchTimer);
           posWatchTimer = null;
@@ -254,7 +383,7 @@
 
     async function watchReceipt(inv) {
       for (let i = 0; i < 10; i++) {
-        const st = await fetch(`/api/checkout-status?inv=${encodeURIComponent(inv)}`).then(x => x.json());
+        const st = await apiGet(`/api/checkout-status?inv=${encodeURIComponent(inv)}`);
         if (st.receipt) {
           // Travel-rule details are in the receipt book (/api/receipts), not in the public poll.
           const extra = st.refundable ? ' · refundable privately' : '';
@@ -266,32 +395,85 @@
     }
 
     async function loadReceipts() {
-      const r = await fetch('/api/receipts', { headers: { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF } }).then(x => x.json());
+      const r = await apiGet('/api/receipts', { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF });
       const box = document.getElementById('receiptList');
-      if (!r.receipts || r.receipts.length === 0) {
-        box.innerHTML = `<span style="color:var(--muted)">${r.locked ? 'Unlock the wallet to see receipts.' : 'No receipts yet.'}</span>`;
+      box.textContent = '';
+      if (!r._ok || !r.receipts || r.receipts.length === 0) {
+        loadedReceipts = [];
+        const span = document.createElement('span');
+        span.style.color = 'var(--muted)';
+        span.textContent = r.locked ? 'Unlock the wallet to see receipts.' : (r.error || 'No receipts yet.');
+        box.appendChild(span);
         return;
       }
-      window.__receipts = r.receipts;
-      box.innerHTML = r.receipts.map((x, i) => `
-        <div class="receipt" style="display:grid;gap:4px;">
-          <div><b>${esc(x.amount)}</b> ${esc(x.invoice || '')} <span style="color:var(--muted)">${esc(x.received)} · from ${esc(x.payer)}${x.confirmed ? ' · confirmed on chain' : ' · match it to your deposit'}</span></div>
-          ${x.travel_rule ? `<div class="mono" style="font-size:12px;">Travel rule: ${esc(x.travel_rule)} <button class="sec" onclick="copyIvms(${i})">Copy IVMS101</button></div>` : ''}
-          ${x.refundable ? `<button onclick="refundReceipt(${i})">Refund privately</button>` : ''}
-          ${x.refundable ? '' : `<span style="color:var(--muted)">${x.refunded_any ? 'Refunded ' + esc(x.refunded) : 'No return address'}</span>`}
-        </div>`).join('');
+      loadedReceipts = r.receipts;
+      loadedReceipts.forEach(x => {
+        const card = document.createElement('div');
+        card.className = 'receipt';
+        card.style.display = 'grid';
+        card.style.gap = '4px';
+
+        const top = document.createElement('div');
+        const b = document.createElement('b');
+        b.textContent = x.amount;
+        top.appendChild(b);
+        top.appendChild(document.createTextNode(' ' + (x.invoice || '') + ' '));
+        const meta = document.createElement('span');
+        meta.style.color = 'var(--muted)';
+        meta.textContent = `${x.received} · from ${x.payer}${x.confirmed ? ' · confirmed on chain' : ' · match it to your deposit'}`;
+        top.appendChild(meta);
+        card.appendChild(top);
+
+        if (x.travel_rule) {
+          const tr = document.createElement('div');
+          tr.className = 'mono';
+          tr.style.fontSize = '12px';
+          tr.textContent = `Travel rule: ${x.travel_rule} `;
+          const copyBtn = document.createElement('button');
+          copyBtn.className = 'sec';
+          copyBtn.textContent = 'Copy IVMS101';
+          copyBtn.onclick = () => copyIvms(x);
+          tr.appendChild(copyBtn);
+          card.appendChild(tr);
+        }
+
+        if (x.refundable) {
+          const rRow = document.createElement('div');
+          rRow.style.display = 'flex';
+          rRow.style.gap = '6px';
+          const amtInput = document.createElement('input');
+          amtInput.type = 'text';
+          amtInput.placeholder = `Refund XCR (paid ${x.amount})`;
+          amtInput.autocomplete = 'off';
+          amtInput.spellcheck = false;
+          amtInput.style.flex = '1';
+          const refBtn = document.createElement('button');
+          refBtn.textContent = 'Refund privately';
+          refBtn.onclick = () => refundReceipt(x, amtInput.value.trim());
+          rRow.appendChild(amtInput);
+          rRow.appendChild(refBtn);
+          card.appendChild(rRow);
+        } else {
+          const noRef = document.createElement('span');
+          noRef.style.color = 'var(--muted)';
+          noRef.textContent = x.refunded_any ? ('Refunded ' + x.refunded) : 'No return address';
+          card.appendChild(noRef);
+        }
+        box.appendChild(card);
+      });
     }
 
-    function copyIvms(i) {
-      const json = JSON.stringify(window.__receipts[i].ivms101, null, 2);
+    function copyIvms(rec) {
+      const json = JSON.stringify(rec.ivms101, null, 2);
       navigator.clipboard.writeText(json).then(() => showToast('IVMS101 JSON copied'));
     }
 
-    async function refundReceipt(i) {
-      const x = window.__receipts[i];
-      const amt = prompt(`Refund how much XCR? (paid ${x.amount})`);
-      if (!amt) return;
-      const res = await apiPost(`/api/refund?id=${x.id}&amount=${encodeURIComponent(amt)}`);
+    async function refundReceipt(rec, amt) {
+      if (!amt) {
+        showToast('Enter a refund amount in XCR first.');
+        return;
+      }
+      const res = await apiPost(`/api/refund?id=${encodeURIComponent(rec.id)}&amount=${encodeURIComponent(amt)}`);
       showToast(res.accepted ? res.message : `Refund failed: ${res.error}`);
       await loadReceipts();
       await refresh();
@@ -299,8 +481,8 @@
 
     async function makeDepositLink() {
       const vasp = encodeURIComponent(document.getElementById('depositVasp').value);
-      const r = await fetch(`/api/invoice-uri?pocket=1&receipt=1&tr=1&amount=0&vasp=${vasp}`).then(x => x.json());
-      document.getElementById('depositLinkBox').value = r.uri;
+      const r = await apiGet(`/api/invoice-uri?pocket=1&receipt=1&tr=1&amount=0&vasp=${vasp}`);
+      document.getElementById('depositLinkBox').value = r.uri || (r.error || 'Error');
     }
 
     async function publishReserves() {
@@ -308,7 +490,17 @@
       const pad = encodeURIComponent(document.getElementById('resPad').value || '0');
       const body = document.getElementById('resCsv').value;
       document.getElementById('resStatus').textContent = 'Building proofs…';
-      const res = await fetch(`/api/reserves/publish?label=${label}&pad=${pad}`, { method: 'POST', headers: { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF }, body }).then(x => x.json());
+      let res;
+      try {
+        const resp = await fetch(`/api/reserves/publish?label=${label}&pad=${pad}`, {
+          method: 'POST',
+          headers: { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF },
+          body
+        });
+        res = await parseJsonResponse(resp);
+      } catch (e) {
+        res = { accepted: false, error: String(e) };
+      }
       if (res.accepted) {
         document.getElementById('resStatus').textContent = `✓ Published: ${res.assets} held covers ${res.customers} customers (${res.leaves} entries). Anyone can check /api/reserves.`;
         document.getElementById('resEntries').value = 'customer,entry\n' + res.entries.map(e => `${e.customer},${e.entry}`).join('\n');
@@ -321,25 +513,50 @@
       const amt = encodeURIComponent(document.getElementById('vouchAmount').value);
       const memo = encodeURIComponent(document.getElementById('vouchMemo').value);
       const res = await apiPost(`/api/voucher/create?amount=${amt}&memo=${memo}`);
+      const statusEl = document.getElementById('vouchStatus');
       if (res.accepted) {
-        document.getElementById('vouchQrImg').src = `/api/qr.svg?data=${encodeURIComponent(res.uri)}`;
+        try {
+          const qrResp = await fetch('/api/qr.svg', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-XCR-CSRF': CSRF,
+              'X-XCR-Token': CSRF
+            },
+            body: JSON.stringify({ data: res.uri })
+          });
+          if (qrResp.ok) {
+            const svg = await qrResp.text();
+            document.getElementById('vouchQrImg').src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+          }
+        } catch (_) {}
         document.getElementById('vouchUriBox').value = res.uri;
         document.getElementById('vouchOut').style.display = 'block';
-        document.getElementById('vouchStatus').textContent = `✓ Locked voucher (${res.latency_ms} ms — saved in History)`;
+        const warn = res.announce_ok === false
+          ? ` ⚠ ${res.announce_warning || 'stealth announce warning'}`
+          : '';
+        statusEl.style.color = res.announce_ok === false ? 'var(--gold)' : 'var(--green)';
+        statusEl.textContent = `✓ Locked voucher (${res.latency_ms} ms — copy link/QR now; secret is not stored in History)${warn}`;
         await refresh();
       } else {
-        document.getElementById('vouchStatus').textContent = `Error: ${res.error}`;
+        statusEl.style.color = 'var(--danger)';
+        statusEl.textContent = `Error: ${res.error}`;
       }
     }
 
     async function redeemVoucher() {
-      const uri = encodeURIComponent(document.getElementById('claimVouchInput').value);
-      const res = await apiPost(`/api/voucher/claim?uri=${uri}`);
+      const inputEl = document.getElementById('claimVouchInput');
+      const uri = inputEl.value.trim();
+      const res = await apiPost('/api/voucher/claim', { uri });
+      const statusEl = document.getElementById('vouchStatus');
       if (res.accepted) {
-        document.getElementById('vouchStatus').textContent = `✓ Redeemed +${res.amount} into Pocket!`;
+        inputEl.value = '';
+        statusEl.style.color = 'var(--green)';
+        statusEl.textContent = `✓ Redeemed +${res.amount} into Pocket!`;
         await refresh();
       } else {
-        document.getElementById('vouchStatus').textContent = `Claim failed: ${res.error}`;
+        statusEl.style.color = 'var(--danger)';
+        statusEl.textContent = `Claim failed: ${res.error}`;
       }
     }
 
@@ -361,6 +578,7 @@
       const words = document.getElementById('backupBox').value;
       const password = document.getElementById('walletPass').value;
       const res = await apiPost('/api/recover', { words, password });
+      document.getElementById('walletPass').value = '';
       document.getElementById('backupStatus').textContent = res.recovered
         ? `✓ Restored Pocket ${res.pocket_address}`
         : `Error: ${res.error}`;
@@ -368,45 +586,114 @@
     }
 
     async function verifyLight() {
-      const res = await fetch('/api/light-verify').then(x => x.json());
-      document.getElementById('lightOut').textContent =
-        `✓ Merkle verified (${res.proof_bytes}B, root ${res.root.slice(0, 14)}...)`;
+      const res = await apiGet('/api/light-verify');
+      const out = document.getElementById('lightOut');
+      if (res._ok && res.verified === true) {
+        out.style.color = 'var(--green)';
+        out.textContent = `✓ Merkle verified (${res.proof_bytes}B, root ${String(res.root || '').slice(0, 14)}...)`;
+      } else {
+        out.style.color = 'var(--danger)';
+        out.textContent = `✗ Merkle verification FAILED (${res.error || res.root || 'proof unverified'})`;
+      }
     }
 
     async function scanStealth() {
       const res = await apiPost('/api/scan-stealth');
+      const out = document.getElementById('lightOut');
+      if (!res._ok) {
+        out.style.color = 'var(--danger)';
+        out.textContent = `Error: ${res.error}`;
+        return;
+      }
+      out.style.color = 'var(--green)';
       const m = (res.memos && res.memos.length) ? ` [${res.memos.join(', ')}]` : '';
-      document.getElementById('lightOut').textContent =
-        `✓ Scanned ${res.scanned} -> Claimed ${res.claimed} (${res.amount})${m}`;
+      out.textContent = `✓ Scanned ${res.scanned} -> Claimed ${res.claimed} (${res.amount})${m}`;
       await refresh();
     }
 
-    async function claimFaucet() { await apiPost('/api/faucet'); await refresh(); }
-    async function queueVault() { await apiPost(`/api/vault/queue?credits=${document.getElementById('vaultAmt').value}`); await refresh(); }
-    async function cancelVault(id) { await apiPost(`/api/vault/cancel?id=${id}`); await refresh(); }
+    async function claimFaucet() {
+      const r = await apiPost('/api/faucet');
+      if (r.error) showToast(r.error);
+      else if (r.info) showToast(r.info);
+      await refresh();
+    }
+    async function queueVault() {
+      const v = encodeURIComponent(document.getElementById('vaultAmt').value);
+      const r = await apiPost(`/api/vault/queue?credits=${v}`);
+      if (!r.queued && r.error) showToast(r.error);
+      await refresh();
+    }
+    async function cancelVault(id) {
+      const r = await apiPost(`/api/vault/cancel?id=${encodeURIComponent(id)}`);
+      if (!r.cancelled && r.error) showToast(r.error);
+      await refresh();
+    }
 
     async function addSub() {
       const l = encodeURIComponent(document.getElementById('subLabel').value);
       const t = encodeURIComponent(document.getElementById('subTo').value);
       const a = encodeURIComponent(document.getElementById('subAmt').value);
-      await apiPost(`/api/subs/add?label=${l}&to=${t}&amount=${a}&interval=2592000`);
+      const r = await apiPost(`/api/subs/add?label=${l}&to=${t}&amount=${a}&interval=2592000`);
+      if (!r.ok && r.error) showToast(r.error);
       await refresh();
     }
-    async function cancelSub(id) { await apiPost(`/api/subs/cancel?id=${id}`); await refresh(); }
+    async function cancelSub(id) { await apiPost(`/api/subs/cancel?id=${encodeURIComponent(id)}`); await refresh(); }
     async function runSubs() {
       const r = await apiPost('/api/subs/run');
       showToast(`✓ Executed ${r.paid || 0} due subscription(s)`);
       await refresh();
     }
+    function parseBatchLegsForJson(raw) {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('[')) {
+        return JSON.parse(trimmed);
+      }
+      const legs = [];
+      for (const entry of trimmed.split(/[\n,]+/).map(s => s.trim()).filter(Boolean)) {
+        const colons = [];
+        for (let i = 0; i < entry.length; i++) if (entry[i] === ':') colons.push(i);
+        if (colons.length >= 2) {
+          const c1 = colons[colons.length - 2];
+          const c2 = colons[colons.length - 1];
+          const maybeAmt = entry.slice(c1 + 1, c2).trim();
+          if (/^\d+(\.\d+)?$/.test(maybeAmt)) {
+            legs.push({
+              to: entry.slice(0, c1).trim(),
+              amount: maybeAmt,
+              memo: entry.slice(c2 + 1).trim() || 'Batch'
+            });
+            continue;
+          }
+        }
+        if (colons.length >= 1) {
+          const last = colons[colons.length - 1];
+          legs.push({
+            to: entry.slice(0, last).trim(),
+            amount: entry.slice(last + 1).trim(),
+            memo: 'Batch'
+          });
+        } else {
+          legs.push({ to: entry, amount: '', memo: 'Batch' });
+        }
+      }
+      return legs;
+    }
     async function sendBatch() {
-      const b = encodeURIComponent(document.getElementById('batchBox').value);
-      const r = await apiPost(`/api/pay-multi?batch=${b}`);
+      let legs;
+      try {
+        legs = parseBatchLegsForJson(document.getElementById('batchBox').value);
+      } catch (e) {
+        document.getElementById('batchOut').textContent = `Error: invalid batch JSON (${e.message})`;
+        return;
+      }
+      const r = await apiPost('/api/pay-multi', legs);
       document.getElementById('batchOut').textContent = r.ok ? `✓ Settled ${r.settled} batch payments!` : `Error: ${r.error}`;
       await refresh();
     }
     async function splitShamir() {
       const password = document.getElementById('walletPass').value;
       const r = await apiPost('/api/shamir/split', { k: 2, n: 3, password });
+      document.getElementById('walletPass').value = '';
       if (r.ok) {
         document.getElementById('shamirBox').value = r.shares.join('\n');
       } else {
@@ -417,23 +704,59 @@
       const shares = document.getElementById('shamirBox').value;
       const password = document.getElementById('walletPass').value;
       const r = await apiPost('/api/shamir/combine', { shares, password });
+      document.getElementById('walletPass').value = '';
       showToast(r.ok ? `✓ Reconstructed Pocket ${r.pocket_address}` : `Error: ${r.error}`);
       await refresh();
     }
     async function coldSignUi() {
-      const u = encodeURIComponent(document.getElementById('coldIn').value);
-      const r = await apiPost(`/api/cold/sign?unsigned=${u}`);
+      const unsigned = document.getElementById('coldIn').value.trim();
+      const rev = await apiPost('/api/cold/review', { unsigned });
+      if (!rev.ok) {
+        document.getElementById('coldIn').value = rev.error || 'Failed to decode request';
+        return;
+      }
+      const warnLine = rev.warning ? `\n\nWARNING: ${rev.warning}` : '';
+      const approved = confirm(`Review cold request BEFORE signing:\n\n${(rev.review || []).join('\n')}${warnLine}\n\nSign this request with your wallet key?`);
+      if (!approved) {
+        showToast('Signing cancelled.');
+        return;
+      }
+      const r = await apiPost('/api/cold/sign', { unsigned });
       document.getElementById('coldIn').value = r.ok ? r.signed_uri : (r.error || 'Failed');
-      if (r.ok) alert(r.review.join('\n'));
+      if (r.ok) showToast('✓ Cold request signed');
     }
     async function signMultisig() {
-      const p = encodeURIComponent(document.getElementById('msigPolicy').value);
-      const u = encodeURIComponent(document.getElementById('msigUnsigned').value);
-      const r = await apiPost(`/api/multisig/sign?policy=${p}&unsigned=${u}`);
+      const policy = document.getElementById('msigPolicy').value.trim();
+      const unsigned = document.getElementById('msigUnsigned').value.trim();
+      const rev = await apiPost('/api/multisig/review', { policy, unsigned });
+      if (!rev.ok) {
+        document.getElementById('msigBox').value = rev.error || 'Failed to decode multisig request';
+        return;
+      }
+      const warnLine = rev.warning ? `\n\nWARNING: ${rev.warning}` : '';
+      const approved = confirm(`Review ${rev.threshold}-of-${rev.members} multisig request BEFORE signing:\n\n${(rev.review || []).join('\n')}${warnLine}\n\nSign this member share?`);
+      if (!approved) {
+        showToast('Multisig signing cancelled.');
+        return;
+      }
+      const r = await apiPost('/api/multisig/sign', { policy, unsigned });
       document.getElementById('msigBox').value = r.ok ? r.share_uri : (r.error || 'Failed');
-      if (r.ok) alert(r.review.join('\n'));
+      if (r.ok) showToast('✓ Multisig member share signed');
     }
     let activeChanId = '';
+    let activeChanDepositBits = 0;
+    let activeChanCumulativeBits = 0;
+    function parseXcrToBits(raw) {
+      const s = String(raw || '').trim();
+      if (!/^\d+(\.\d{1,6})?$/.test(s)) return 0;
+      const [whole, frac = ''] = s.split('.');
+      return Number(whole) * 1_000_000 + Number(frac.padEnd(6, '0'));
+    }
+    function formatBitsToXcr(bits) {
+      const whole = Math.floor(bits / 1_000_000);
+      const frac = String(bits % 1_000_000).padStart(6, '0');
+      return `${whole}.${frac}`;
+    }
     async function lockHtlcSwap() {
       const toEl = document.getElementById('htlcTo');
       const rawTo = (toEl && toEl.value.trim()) || document.getElementById('payTo').value.trim();
@@ -447,25 +770,67 @@
     async function openChan() {
       const toEl = document.getElementById('htlcTo');
       const rawTo = (toEl && toEl.value.trim()) || document.getElementById('payTo').value.trim();
-      const r = await apiPost(`/api/paychan/open?to=${encodeURIComponent(rawTo)}&amount=5.00`);
-      if (r.ok) { activeChanId = r.channel_id; document.getElementById('chanBox').value = r.channel_id; }
+      const depStr = (document.getElementById('chanDep').value || '5.00').trim();
+      const depBits = parseXcrToBits(depStr);
+      if (depBits <= 0) {
+        showToast('Enter a valid PayChan deposit amount in XCR.');
+        return;
+      }
+      const r = await apiPost(`/api/paychan/open?to=${encodeURIComponent(rawTo)}&amount=${encodeURIComponent(depStr)}`);
+      if (r.ok) {
+        activeChanId = r.channel_id;
+        activeChanDepositBits = depBits;
+        activeChanCumulativeBits = 0;
+        document.getElementById('chanBox').value = r.channel_id;
+        document.getElementById('chanStatus').textContent = `Channel open: 0.000000 / ${formatBitsToXcr(depBits)} XCR signed`;
+      } else {
+        document.getElementById('chanStatus').textContent = `Error: ${r.error || 'Failed to open channel'}`;
+      }
       await refresh();
     }
     async function tickChan() {
       const cid = activeChanId || document.getElementById('chanBox').value.trim();
-      const r = await apiPost(`/api/paychan/tick?cid=${encodeURIComponent(cid)}&amount=1.25`);
-      if (r.ok) document.getElementById('chanBox').value = r.voucher;
+      const stepStr = (document.getElementById('chanStep').value || '1.25').trim();
+      const stepBits = parseXcrToBits(stepStr);
+      if (!cid || stepBits <= 0) {
+        showToast('Open a channel (or enter a 64-hex channel ID) and positive tick step.');
+        return;
+      }
+      const nextBits = activeChanCumulativeBits + stepBits;
+      if (activeChanDepositBits > 0 && nextBits > activeChanDepositBits) {
+        showToast(`Cumulative ${formatBitsToXcr(nextBits)} XCR exceeds channel deposit ${formatBitsToXcr(activeChanDepositBits)} XCR.`);
+        return;
+      }
+      const nextXcr = formatBitsToXcr(nextBits);
+      const r = await apiPost(`/api/paychan/tick?cid=${encodeURIComponent(cid)}&amount=${encodeURIComponent(nextXcr)}`);
+      if (r.ok) {
+        activeChanId = cid;
+        activeChanCumulativeBits = nextBits;
+        document.getElementById('chanBox').value = r.voucher;
+        const cap = activeChanDepositBits > 0 ? ` / ${formatBitsToXcr(activeChanDepositBits)}` : '';
+        document.getElementById('chanStatus').textContent = `Signed cumulative voucher: ${nextXcr}${cap} XCR`;
+      } else {
+        document.getElementById('chanStatus').textContent = `Error: ${r.error || 'Tick failed'}`;
+      }
     }
     async function closeChan() {
       const v = encodeURIComponent(document.getElementById('chanBox').value.trim());
       const r = await apiPost(`/api/paychan/close?voucher=${v}`);
-      showToast(r.message || 'Closed');
+      if (r.ok) {
+        activeChanId = '';
+        activeChanDepositBits = 0;
+        activeChanCumulativeBits = 0;
+        document.getElementById('chanStatus').textContent = 'Channel settled.';
+      }
+      showToast(r.message || r.error || 'Closed');
       await refresh();
     }
     async function issueCheck() {
+      const toEl = document.getElementById('chkTo');
+      const rawTo = (toEl && toEl.value.trim()) || document.getElementById('payTo').value.trim();
       const m = encodeURIComponent(document.getElementById('chkMax').value);
-      const r = await apiPost(`/api/check/issue?amount=${m}`);
-      if (r.ok) document.getElementById('chkBox').value = r.uri;
+      const r = await apiPost(`/api/check/issue?to=${encodeURIComponent(rawTo)}&amount=${m}`);
+      document.getElementById('chkBox').value = r.ok ? r.uri : `Error: ${r.error || 'Failed to issue check'}`;
     }
     async function cashCheck() {
       const u = encodeURIComponent(document.getElementById('chkBox').value.trim());
@@ -486,7 +851,7 @@
     }
     async function issueToken() {
       const t = 'VIP' + Math.floor(100 + Math.random() * 900);
-      const r = await apiPost(`/api/token/issue?ticker=${t}&supply=1000`);
+      const r = await apiPost(`/api/token/issue?ticker=${encodeURIComponent(t)}&supply=1000`);
       document.getElementById('keysTokensBox').value = r.ok ? `${t} AssetID=${r.asset_id}` : (r.error || 'Failed');
       await refresh();
     }
@@ -520,12 +885,12 @@
       document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
     async function previewPayButton() {
-      const r = await fetch('/api/pay-button?amount=5.00&label=Coffee').then(x => x.json());
+      const r = await apiGet('/api/pay-button?amount=5.00&label=Coffee');
       document.getElementById('poolsBox').value = JSON.stringify(r);
     }
 
     async function loadMicropassSites() {
-      const r = await fetch('/api/micropass/sites').then(x => x.json()).catch(() => ({ sites: [] }));
+      const r = await apiGet('/api/micropass/sites');
       const box = document.getElementById('mpSites');
       box.textContent = '';
       if (r.locked) { box.textContent = 'Unlock the wallet to see site budgets.'; return; }
@@ -558,8 +923,8 @@
     let agentPaused = false;
     let agentFormFilled = false;
     async function loadAgent() {
-      const r = await fetch('/api/agent').then(x => x.json()).catch(() => null);
-      if (!r) return;
+      const r = await apiGet('/api/agent');
+      if (!r || !r._ok) return;
       agentPaused = !!r.paused;
       if (!agentFormFilled) {
         // The form starts from the current limits, so saving one change keeps the others.
@@ -614,21 +979,29 @@
       await loadAgent();
     }
     async function answerAgent(id, decision) {
-      await apiPost(`/api/agent/approve?id=${encodeURIComponent(id)}&decision=${decision}`);
+      await apiPost(`/api/agent/approve?id=${encodeURIComponent(id)}&decision=${encodeURIComponent(decision)}`);
       await loadAgent();
     }
     loadAgent();
-    setInterval(loadAgent, 5000);
+    agentPollTimer = setInterval(loadAgent, 5000);
 
     // Background Zero-Click Stealth Auto-Sweep every 4 seconds:
-    setInterval(async () => {
+    stealthPollTimer = setInterval(async () => {
       if (posWatchTimer) return;
-      const sc = await apiPost('/api/scan-stealth').catch(() => ({ claimed: 0 }));
+      const sc = await apiPost('/api/scan-stealth');
       if (sc.claimed > 0) {
         const note = (sc.memos && sc.memos.length) ? ` — "${sc.memos.join(', ')}"` : '';
         showToast(`✓ Auto-Received +${sc.amount}${note}`);
         await refresh();
       }
     }, 4000);
+
+    window.addEventListener('beforeunload', () => {
+      if (posWatchTimer) clearInterval(posWatchTimer);
+      if (agentPollTimer) clearInterval(agentPollTimer);
+      if (stealthPollTimer) clearInterval(stealthPollTimer);
+      if (toastTimer) clearTimeout(toastTimer);
+      stopCameraScan();
+    });
 
     refresh();

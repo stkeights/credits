@@ -23,10 +23,12 @@ impl LiveWalletGateway {
             return r#"{"ok":false,"error":"Unknown or unresolvable payee handle/address"}"#
                 .to_owned();
         };
-        let os_ent = xcr_crypto::os_random_32();
-        let ent = domain_hash("XCR.GW.CHK.V1", &[&os_ent]).0;
+        let mut os_ent = xcr_crypto::os_random_32();
+        let mut ent = domain_hash("XCR.GW.CHK.V1", &[&os_ent]).0;
+        xcr_crypto::zeroize_bytes(&mut os_ent);
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&ent[..16]);
+        xcr_crypto::zeroize_bytes(&mut ent);
         let exp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())

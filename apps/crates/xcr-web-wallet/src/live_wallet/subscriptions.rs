@@ -105,7 +105,7 @@ impl LiveWalletGateway {
     }
 
     pub(super) fn handle_sub_run(&mut self) -> String {
-        let Some(seed_bytes) = self.unlocked_seed.as_ref().map(|s| *s.as_bytes()) else {
+        let Some(mut seed_bytes) = self.unlocked_seed.as_ref().map(|s| *s.as_bytes()) else {
             return r#"{"paid":0}"#.to_owned();
         };
         let now_unix = SystemTime::now()
@@ -117,7 +117,7 @@ impl LiveWalletGateway {
         let mut paid_count = 0usize;
         for m in book.due_mandates(now_unix) {
             let memo = format!("SUB#{}: {}", m.id, m.label);
-            let res = self.handle_pay(m.amount, &memo, &m.recipient);
+            let res = self.handle_pay(Some(m.amount), &memo, &m.recipient);
             if res.contains(r#""accepted":true"#) {
                 book.mark_cycle_paid(m.id, now_unix);
                 paid_count += 1;
@@ -126,6 +126,7 @@ impl LiveWalletGateway {
         if paid_count > 0 {
             let _ = book.save(&sub_path, &seed_bytes);
         }
+        xcr_crypto::zeroize_bytes(&mut seed_bytes);
         format!(r#"{{"paid":{paid_count}}}"#)
     }
 }

@@ -104,7 +104,12 @@ impl LiveWalletGateway {
                 .map_err(|e| ("409 Conflict", error_json(e)))?;
             return Ok((intent.invoice, Amount::from_bits(intent.amount_bits)));
         }
-        let amount = super::request::parse_amount_or_chips(query, 100);
+        let Some(amount) = super::request::parse_amount_or_chips(query, 100) else {
+            return Err((
+                "400 Bad Request",
+                error_json("invalid or overflowing amount / chips"),
+            ));
+        };
         if named.is_empty() {
             return Ok((named, amount));
         }
@@ -251,21 +256,25 @@ impl LiveWalletGateway {
             return fail("The shop's wallet is locked. Ask the shop to unlock it.");
         };
         let chain = seed.chain_domain();
-        let seed = *seed.as_bytes();
+        let mut seed = *seed.as_bytes();
         let Some(req) = xcr_sdk::merchant_checkout::FeeCoverRequest::from_code(&chain, code) else {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return fail("That isn't a covered-fee request.");
         };
         let Some(account_addr) = self.account_addr else {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return fail("wallet is locked");
         };
         if req.recipient != account_addr {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return fail("This shop only covers fees for payments to itself.");
         }
         if req.amount.bits() < COVER_FEE_MIN_PAYMENT_BITS {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return fail("This shop covers fees for payments of 0.01 XCR or more.");
         }
         let now = now_unix();
-        match xcr_wallet::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr) {
+        let out = match xcr_wallet::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr) {
             Ok(msg) => {
                 let memo = if req.invoice.is_empty() {
                     String::from("fee covered")
@@ -288,7 +297,9 @@ impl LiveWalletGateway {
                 )
             }
             Err(e) => fail(&e),
-        }
+        };
+        xcr_crypto::zeroize_bytes(&mut seed);
+        out
     }
 }
 

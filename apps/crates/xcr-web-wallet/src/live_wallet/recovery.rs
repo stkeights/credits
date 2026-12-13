@@ -126,7 +126,7 @@ impl LiveWalletGateway {
         phrase: &str,
         password: Option<&str>,
     ) -> (&'static str, String) {
-        let seed = match decode_mnemonic_24(phrase) {
+        let mut seed = match decode_mnemonic_24(phrase) {
             Ok(s) => s,
             Err(e) => {
                 return (
@@ -140,11 +140,16 @@ impl LiveWalletGateway {
         };
         let encrypted_on_disk = match self.persist_seed_preserving_encryption(&seed, password) {
             Ok(enc) => enc,
-            Err(resp) => return resp,
+            Err(resp) => {
+                xcr_crypto::zeroize_bytes(&mut seed);
+                return resp;
+            }
         };
+        let zseed = ZeroizingSeed::new(seed);
+        xcr_crypto::zeroize_bytes(&mut seed);
         match Self::from_unlocked(
             self.wallet_path.clone(),
-            ZeroizingSeed::new(seed),
+            zseed,
             encrypted_on_disk,
             self.node_addr,
             self.network_label.clone(),
@@ -206,10 +211,9 @@ impl LiveWalletGateway {
         };
         let words = |seed: &[u8; 32]| {
             let m = encode_mnemonic_24(seed);
-            (
-                "200 OK",
-                format!(r#"{{"words":"{m}","mnemonic":"{m}","ok":true}}"#),
-            )
+            let out = format!(r#"{{"words":"{m}","mnemonic":"{m}","ok":true}}"#);
+            super::request::zeroize_string(m);
+            ("200 OK", out)
         };
         if !from_wallet_page {
             return refuse(
@@ -317,9 +321,10 @@ impl LiveWalletGateway {
             ZeroizingSeed::new(*seed.master())
         };
 
-        let os_ent = xcr_crypto::os_random_32();
-        let ent = domain_hash("XCR.GW.SHAMIR.V1", &[&os_ent]).0;
-        match split_secret_shamir(verified_seed.as_bytes(), k, n, &ent) {
+        let mut os_ent = xcr_crypto::os_random_32();
+        let mut ent = domain_hash("XCR.GW.SHAMIR.V1", &[&os_ent]).0;
+        xcr_crypto::zeroize_bytes(&mut os_ent);
+        let res = match split_secret_shamir(verified_seed.as_bytes(), k, n, &ent) {
             Ok(shares) => {
                 let items: Vec<String> = shares
                     .iter()
@@ -337,7 +342,9 @@ impl LiveWalletGateway {
                     json_escape(&e.to_string())
                 ),
             ),
-        }
+        };
+        xcr_crypto::zeroize_bytes(&mut ent);
+        res
     }
 
     pub(super) fn handle_shamir_combine(

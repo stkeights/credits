@@ -92,6 +92,57 @@ impl LiveWalletGateway {
         LocalHandleBook::load(&self.sidecar_path("aliases"))
     }
 
+    /// Decodes and reviews a cold request WITHOUT signing it, so the owner can inspect the
+    /// verified recipient, amount, fee, nonce, and any warnings before confirming a signature.
+    pub(super) fn handle_cold_review(&self, request_text: &str) -> String {
+        let Some(ref seed) = self.unlocked_seed else {
+            return error_json("unlock wallet first");
+        };
+        let request = match read_request(request_text) {
+            Ok(r) => r,
+            Err(e) => return error_json(&e),
+        };
+        if let Some(transfer) = request.transfer()
+            && self.account_addr.is_some_and(|a| transfer.from != a)
+        {
+            return error_json("this transfer is from another account, not this wallet");
+        }
+        let contacts = self.contacts();
+        match request.review(seed.as_bytes(), Some(&contacts)) {
+            Ok(review) => format!(r#"{{"ok":true,{}}}"#, review_json(&review)),
+            Err(e) => error_json(e.message()),
+        }
+    }
+
+    /// Decodes and reviews a multisig cold transfer request WITHOUT signing it.
+    pub(super) fn handle_multisig_review(&self, policy_uri: &str, request_text: &str) -> String {
+        let Some(ref seed) = self.unlocked_seed else {
+            return error_json("Unlock wallet first");
+        };
+        let Some(policy) = policy_from_uri(policy_uri) else {
+            return error_json("invalid xcrmsig1_ policy");
+        };
+        let request = match read_request(request_text) {
+            Ok(r) => r,
+            Err(e) => return error_json(&e),
+        };
+        if request.transfer().is_none() {
+            return error_json(
+                "a claim request is signed by the wallet that received the payments, not by a multisig member",
+            );
+        }
+        let contacts = self.contacts();
+        match request.review(seed.as_bytes(), Some(&contacts)) {
+            Ok(review) => format!(
+                r#"{{"ok":true,{},"threshold":{},"members":{}}}"#,
+                review_json(&review),
+                policy.threshold(),
+                policy.members().len()
+            ),
+            Err(e) => error_json(e.message()),
+        }
+    }
+
     /// Signs a cold request with this wallet's keys for the gateway's network and returns the
     /// reply (`xcrsigned2_` or `xcrclaimsig1_`), its QR parts, and the review.
     pub(super) fn handle_cold_sign(&self, request_text: &str) -> String {
@@ -226,6 +277,15 @@ mod tests {
 
         let partial = gw.handle_cold_sign(&req.to_qr_parts()[0]);
         assert!(partial.contains("incomplete"), "{partial}");
+
+        // Review-only endpoint decodes the request without producing a signature.
+        let rev = gw.handle_cold_review(&req.to_uri());
+        assert!(rev.contains(r#""ok":true"#), "{rev}");
+        assert!(rev.contains(r#""recipient_checked":true"#), "{rev}");
+        assert!(!rev.contains("signed_uri"), "{rev}");
+        let rev_other = gw.handle_cold_review(&request(Address::from_bytes([9; 32])).to_uri());
+        assert!(rev_other.contains(r#""ok":false"#), "{rev_other}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -385,9 +385,11 @@ impl LiveWalletGateway {
             return r#"{"ok":false,"error":"Unknown or unresolvable recipient handle/address"}"#
                 .to_owned();
         };
-        let os_ent = xcr_crypto::os_random_32();
-        let ent = domain_hash("XCR.GW.HTLC.V1", &[&os_ent]).0;
-        let (preimage, hashlock) = generate_htlc_secret(&ent);
+        let mut os_ent = xcr_crypto::os_random_32();
+        let mut ent = domain_hash("XCR.GW.HTLC.V1", &[&os_ent]).0;
+        zeroize_bytes(&mut os_ent);
+        let (mut preimage, hashlock) = generate_htlc_secret(&ent);
+        zeroize_bytes(&mut ent);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -426,6 +428,7 @@ impl LiveWalletGateway {
             append_persisted_htlc_record(&self.sidecar_path("htlc-swaps"), seed.as_bytes(), &rec)
         {
             zeroize_bytes(&mut rec.preimage);
+            zeroize_bytes(&mut preimage);
             return format!(
                 r#"{{"ok":false,"error":"failed to persist HTLC recovery secret before locking: {}"}}"#,
                 json_escape(&e.to_string())
@@ -433,7 +436,7 @@ impl LiveWalletGateway {
         }
         zeroize_bytes(&mut rec.preimage);
 
-        match rpc_call(
+        let out = match rpc_call(
             self.node_addr,
             &NodeRpcRequest::LockHtlc {
                 escrow_id,
@@ -483,7 +486,9 @@ impl LiveWalletGateway {
                 format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
             }
             _ => r#"{"ok":false,"error":"HTLC RPC failed"}"#.to_owned(),
-        }
+        };
+        zeroize_bytes(&mut preimage);
+        out
     }
 
     pub(super) fn handle_paychan_open(&self, payee_str: &str, deposit: Amount) -> String {

@@ -57,9 +57,31 @@ use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::ui::WALLET_AND_POS_HTML;
 use crate::{generate_csrf_token, json_escape};
 use xcr_http_kit::UnlockRateLimiter;
-use xcr_merchant_pos::{CheckoutIndex, Invoices};
+use xcr_merchant_pos::{CheckoutIndex, Invoices, ReceiptDesk};
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 impl LiveWalletGateway {
+    /// Scrubs all in-RAM signing keys, derived gates, stream hubs, pending micropass prompts,
+    /// and cached receive material, and notifies the receipt worker so locked state fails closed.
+    pub(super) fn lock(&mut self, receipt_desk: &mut ReceiptDesk) {
+        self.unlocked_seed = None;
+        self.agent_account.clear_seed();
+        self.http402_gate = None;
+        self.stream_hub = None;
+        self.micropass.clear_pending();
+        self.account_addr = None;
+        self.stealth_meta = None;
+        self.published_short_code = None;
+        self.last_publish_attempt = None;
+        receipt_desk.set_seed(None);
+    }
+
     pub(super) fn open(
         wallet_path: &Path,
         initial_password: Option<&str>,
@@ -85,41 +107,47 @@ impl LiveWalletGateway {
                     csrf_token,
                     rendered_wallet_html,
                 ),
-                Err(_) if encrypted_on_disk && password.is_none() => Ok(Self {
-                    wallet_path: wallet_path.to_path_buf(),
-                    unlocked_seed: None,
-                    encrypted_on_disk: true,
-                    account_addr: None,
-                    stealth_meta: None,
-                    published_short_code: None,
-                    last_publish_attempt: None,
-                    node_addr,
-                    network_label,
-                    network,
-                    vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
-                    csrf_token,
-                    rendered_wallet_html,
-                    scanned_non_mine: HashSet::new(),
-                    last_stealth_sweep: None,
-                    last_sweep_failed: false,
-                    webhook: None,
-                    webhook_secret: String::new(),
-                    unlock_limiter: UnlockRateLimiter::default(),
-                    invoices: Invoices::default(),
-                    index: CheckoutIndex::default(),
-                    sweep_wanted: false,
-                    http402_prices: Vec::new(),
-                    http402_gate: None,
-                    agent_account: crate::agent_pay::ScopedAgentAccount::new(
-                        None,
-                        crate::agent_pay::ScopedAgentPolicy::default(),
-                        network,
+                Err(_) if encrypted_on_disk && password.is_none() => {
+                    let invoices = Invoices::open(
+                        xcr_wallet::sidecar_path_for_network(wallet_path, network, "invoices"),
+                        now_unix_secs(),
+                    );
+                    Ok(Self {
+                        wallet_path: wallet_path.to_path_buf(),
+                        unlocked_seed: None,
+                        encrypted_on_disk: true,
+                        account_addr: None,
+                        stealth_meta: None,
+                        published_short_code: None,
+                        last_publish_attempt: None,
                         node_addr,
-                    ),
-                    stream_resources: Vec::new(),
-                    stream_hub: None,
-                    micropass: super::micropass::MicropassSession::new(),
-                }),
+                        network_label,
+                        network,
+                        vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
+                        csrf_token,
+                        rendered_wallet_html,
+                        scanned_non_mine: HashSet::new(),
+                        last_stealth_sweep: None,
+                        last_sweep_failed: false,
+                        webhook: None,
+                        webhook_secret: String::new(),
+                        unlock_limiter: UnlockRateLimiter::default(),
+                        invoices,
+                        index: CheckoutIndex::default(),
+                        sweep_wanted: false,
+                        http402_prices: Vec::new(),
+                        http402_gate: None,
+                        agent_account: crate::agent_pay::ScopedAgentAccount::new(
+                            None,
+                            crate::agent_pay::ScopedAgentPolicy::default(),
+                            network,
+                            node_addr,
+                        ),
+                        stream_resources: Vec::new(),
+                        stream_hub: None,
+                        micropass: super::micropass::MicropassSession::new(),
+                    })
+                }
                 Err(e) => Err(e),
             }
         } else {
@@ -128,17 +156,20 @@ impl LiveWalletGateway {
             {
                 fs::create_dir_all(parent)?;
             }
-            let seed = xcr_sdk::new_master_seed();
+            let mut seed = xcr_sdk::new_master_seed();
             let encrypted_on_disk = if let Some(pw) = initial_password.filter(|p| !p.is_empty()) {
-                write_wallet_file(wallet_path, &seal_wallet(&seed, pw)?)?;
+                let sealed = seal_wallet(&seed, pw)?;
+                write_wallet_file(wallet_path, &sealed)?;
                 true
             } else {
                 write_plain_seed_file(wallet_path, &seed)?;
                 false
             };
+            let zseed = ZeroizingSeed::new(seed);
+            xcr_crypto::zeroize_bytes(&mut seed);
             Self::from_unlocked(
                 wallet_path.to_path_buf(),
-                ZeroizingSeed::new(seed),
+                zseed,
                 encrypted_on_disk,
                 node_addr,
                 network_label,
@@ -180,15 +211,17 @@ impl LiveWalletGateway {
         let account_kp = xcr_sdk::account_keypair(sb);
         let account_addr = account_kp.address();
 
-        if let Ok(NodeRpcResponse::AccountInfo { found: false, .. }) = rpc_call(
-            node_addr,
-            &NodeRpcRequest::GetAccount {
-                address: account_addr,
-            },
-            LIVE_RPC_TIMEOUT,
-        ) {
-            // Signed by the Account's own key for this network, with the protocol's default
-            // daily limit, as `xcr-cli init` registers a new wallet.
+        if network != NetworkProfile::Mainnet
+            && let Ok(NodeRpcResponse::AccountInfo { found: false, .. }) = rpc_call(
+                node_addr,
+                &NodeRpcRequest::GetAccount {
+                    address: account_addr,
+                },
+                LIVE_RPC_TIMEOUT,
+            )
+        {
+            // Practice-network auto-faucet: signed by the Account's own key for this network,
+            // never attempted on Mainnet.
             let grant_from_miner = Amount::from_credits(20).unwrap();
             let daily_limit = DEFAULT_ACCOUNT_DAILY_LIMIT;
             let (address, public_key, signature) = xcr_sdk::sign_account_registration(
@@ -226,7 +259,7 @@ impl LiveWalletGateway {
             &crate::merchant::receipts_path(&wallet_path),
             sb,
         );
-        let derived_agent_seed = domain_hash("XCR.GW.SCOPED_AGENT_SEED.V1", &[sb]).0;
+        let mut derived_agent_seed = domain_hash("XCR.GW.SCOPED_AGENT_SEED.V1", &[sb]).0;
         // The owner's policy for the agent and what it spent today outlive a restart.
         let agent_account = crate::agent_pay::ScopedAgentAccount::new(
             Some(ZeroizingSeed::new(derived_agent_seed)),
@@ -239,6 +272,11 @@ impl LiveWalletGateway {
             network,
             "agent-policy",
         ));
+        xcr_crypto::zeroize_bytes(&mut derived_agent_seed);
+        let invoices = Invoices::open(
+            xcr_wallet::sidecar_path_for_network(&wallet_path, network, "invoices"),
+            now_unix_secs(),
+        );
 
         Ok(Self {
             wallet_path,
@@ -260,7 +298,7 @@ impl LiveWalletGateway {
             webhook: None,
             webhook_secret: String::new(),
             unlock_limiter: UnlockRateLimiter::default(),
-            invoices: Invoices::default(),
+            invoices,
             index,
             sweep_wanted: false,
             http402_prices: Vec::new(),

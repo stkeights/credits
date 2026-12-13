@@ -95,7 +95,9 @@ impl GatewayRuntime {
                 3,
                 &vm_cfg,
             );
-            dag0.submit_share(sh).expect("valid gateway genesis share");
+            dag0.submit_share(sh).map_err(|e| {
+                io::Error::other(format!("genesis PoNC share rejected: {e:?}"))
+            })?;
         }
         let r0 = lifecycle.advance_epoch(&dag0, Amount::ZERO, 5_000, &dir);
 
@@ -112,14 +114,14 @@ impl GatewayRuntime {
         let mut wallet = CreditWallet::from_master_seed(
             [0x51; 32],
             earned_account,
-            Amount::from_credits(50).unwrap(),
-            Amount::from_credits(500).unwrap(),
+            Amount::from_credits(50).unwrap_or(Amount::ZERO),
+            Amount::from_credits(500).unwrap_or(Amount::ZERO),
             86_400_000,
         );
         let merchant = CreditWallet::from_master_seed_with_pq_root(
             [0x62; 32],
             Amount::ZERO,
-            Amount::from_credits(100).unwrap(),
+            Amount::from_credits(100).unwrap_or(Amount::ZERO),
             Amount::ZERO,
             86_400_000,
             Hash32::ZERO,
@@ -176,7 +178,7 @@ impl GatewayRuntime {
             ));
         }
         format!(
-            r#"{{"locked":false,"encrypted_on_disk":false,"epoch":{},"phase":"{}","circulating_supply":"{}","total_burned":"{}","state_root":"{}","pocket_address":"{}","stealth_uri":"{}","pocket_balance":"{}","pocket_daily_spent":"{}","pocket_daily_limit":"{}","pocket_nonce":{},"vault_balance":"{}","vault_pending":[{}]}}"#,
+            r#"{{"locked":false,"encrypted_on_disk":false,"live_mode":false,"network":"standalone","epoch":{},"phase":"{}","circulating_supply":"{}","total_burned":"{}","state_root":"{}","pocket_address":"{}","stealth_uri":"{}","pocket_balance":"{}","pocket_daily_spent":"{}","pocket_daily_limit":"{}","pocket_nonce":{},"vault_balance":"{}","vault_pending":[{}]}}"#,
             self.lifecycle.current_epoch.0,
             phase_label,
             self.ledger.circulating_supply.format_symbolic(),
@@ -236,7 +238,8 @@ impl GatewayRuntime {
             None
         };
 
-        // Sync WOTS+ leaf index with current account nonce:
+        // Snapshot pre-transfer account state before `build_fast_payment` advances the local nonce.
+        let pre_account = self.wallet.account.clone();
         let prepared = self.wallet.build_fast_payment(
             &self.chain,
             &self.merchant.stealth_meta_address(),
@@ -245,23 +248,25 @@ impl GatewayRuntime {
             memo,
         );
 
-        let committee = self
-            .lifecycle
-            .active_committee
-            .clone()
-            .expect("active committee exists");
+        let Some(committee) = self.lifecycle.active_committee.clone() else {
+            self.wallet.account = pre_account;
+            return Ok(r#"{"accepted":false,"error":"no active validator committee"}"#.to_owned());
+        };
         let mut engine = FastPathEngine::new(committee, self.chain);
-        engine.register_account(
-            self.wallet.account_public_key(),
-            self.wallet.account.clone(),
-        );
+        engine.register_account(self.wallet.account_public_key(), pre_account.clone());
 
         match engine.execute_1rtt_transfer(&prepared.transaction, &mut self.validators, 1) {
             Ok(cert) => {
-                let updated = engine
+                let Some(updated) = engine
                     .account_state(&self.wallet.account_address())
-                    .unwrap()
-                    .clone();
+                    .cloned()
+                else {
+                    self.wallet.account = pre_account;
+                    return Ok(
+                        r#"{"accepted":false,"error":"account missing after transfer execution"}"#
+                            .to_owned(),
+                    );
+                };
                 self.wallet.account = updated.clone();
 
                 self.ledger.append(WalRecord::RecordFastFinality {
@@ -280,8 +285,9 @@ impl GatewayRuntime {
                 })?;
 
                 Ok(format!(
-                    r#"{{"accepted":true,"tx_id":"{}","estimated_latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","decrypted_invoice":"{}","state_root":"{}"}}"#,
+                    r#"{{"accepted":true,"tx_id":"{}","latency_ms":{},"estimated_latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","decrypted_invoice":"{}","state_root":"{}","announce_ok":true}}"#,
                     prepared.transaction.id,
+                    cert.estimated_latency_ms,
                     cert.estimated_latency_ms,
                     bp_wire.len(),
                     cert.fee_split.worker_reward,
@@ -291,10 +297,13 @@ impl GatewayRuntime {
                     self.ledger.state_merkle_root()
                 ))
             }
-            Err(err) => Ok(format!(
-                r#"{{"accepted":false,"error":"{}"}}"#,
-                json_escape(&format!("{err:?}"))
-            )),
+            Err(err) => {
+                self.wallet.account = pre_account;
+                Ok(format!(
+                    r#"{{"accepted":false,"error":"{}"}}"#,
+                    json_escape(&format!("{err:?}"))
+                ))
+            }
         }
     }
 
@@ -314,7 +323,8 @@ impl GatewayRuntime {
                 3,
                 &vm_cfg,
             );
-            dag.submit_share(sh).expect("valid mined share");
+            dag.submit_share(sh)
+                .map_err(|e| io::Error::other(format!("mined share rejected: {e:?}")))?;
         }
         let dir: Vec<(Address, xcr_crypto::PublicKey, u16)> = self
             .validators
@@ -326,7 +336,12 @@ impl GatewayRuntime {
             .lifecycle
             .advance_epoch(&dag, Amount::ZERO, 5_000, &dir);
 
-        let user_cut = rep.settlement.payouts[0].1;
+        let user_cut = rep
+            .settlement
+            .payouts
+            .first()
+            .map(|p| p.1)
+            .unwrap_or(Amount::ZERO);
         let _ = self.wallet.account.credit(user_cut);
         let payouts = rep
             .settlement
@@ -355,7 +370,9 @@ impl GatewayRuntime {
     }
 
     pub(super) fn handle_faucet(&mut self) -> io::Result<String> {
-        let drip = Amount::from_credits(10).unwrap();
+        let Some(drip) = Amount::from_credits(10) else {
+            return Ok(r#"{"faucet":false,"error":"invalid faucet drip amount"}"#.to_owned());
+        };
         let _ = self.wallet.account.credit(drip);
         self.ledger.append(WalRecord::RecordEpochSettlement {
             epoch: self.lifecycle.current_epoch,
@@ -385,7 +402,12 @@ impl GatewayRuntime {
             .collect();
         let tree = AuthenticatedStateTree::build(leaves);
         let root = tree.root();
-        let (leaf, branch) = tree.prove(&self.wallet.account_address()).unwrap();
+        let Some((leaf, branch)) = tree.prove(&self.wallet.account_address()) else {
+            return format!(
+                r#"{{"verified":false,"proof_bytes":0,"root":"{}"}}"#,
+                root
+            );
+        };
         let ok = branch.verify(&leaf, &root);
         let bytes = branch.to_bytes().len();
         format!(

@@ -980,24 +980,33 @@ fn shamir_split_export_mnemonic_and_recover_protect_encrypted_wallets_and_rate_l
         &fs::read(&wallet_file).unwrap()
     ));
 
-    // 3. Lock and verify per-IP unlock failure rate-limiting triggers 429 Too Many Requests:
+    // 3. Lock and verify query-string passwords are rejected (400) and per-IP unlock failure
+    // rate-limiting triggers 429 Too Many Requests when posting passphrases in the JSON body:
     let _ = send(addr, "POST", "/api/wallet/lock", &auth_json_hdr, "");
+    let query_pw_rejected = send(
+        addr,
+        "POST",
+        "/api/wallet/unlock?password=wrong",
+        &auth_json_hdr,
+        "",
+    );
+    assert_eq!(query_pw_rejected.code, 400, "{}", query_pw_rejected.body);
     for _ in 0..5 {
         let bad = send(
             addr,
             "POST",
-            "/api/wallet/unlock?password=wrong",
+            "/api/wallet/unlock",
             &auth_json_hdr,
-            "",
+            r#"{"password":"wrong"}"#,
         );
         assert_eq!(bad.code, 403);
     }
     let throttled = send(
         addr,
         "POST",
-        "/api/wallet/unlock?password=new-pass-88",
+        "/api/wallet/unlock",
         &auth_json_hdr,
-        "",
+        r#"{"password":"new-pass-88"}"#,
     );
     assert_eq!(throttled.code, 429, "{}", throttled.body);
 
@@ -1011,7 +1020,7 @@ fn mainnet_gateway_refuses_unmarked_clock_derived_seed() {
     let mut plain = Vec::from(&xcr_sdk::PLAIN_WALLET_MAGIC[..]);
     plain.extend_from_slice(&[0x42; 32]); // unmarked pre-Nov-29 style seed
     assert!(!xcr_sdk::is_current_seed(&[0x42; 32]));
-    fs::write(&bad_wallet, plain).unwrap();
+    xcr_sdk::owner_only::write_owner_only_file(&bad_wallet, &plain).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let res = serve_live_wallet_gateway(

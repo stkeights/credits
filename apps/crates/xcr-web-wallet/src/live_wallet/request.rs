@@ -39,10 +39,15 @@ use xcr_sdk::parse_decimal_xcr;
 
 use crate::{percent_decode, query_param};
 
+pub(super) fn zeroize_string(s: String) {
+    let mut bytes = s.into_bytes();
+    xcr_crypto::zeroize_bytes(&mut bytes);
+}
+
 pub(super) fn body_string_param(body: &str, key: &str) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.starts_with('{') {
-        xcr_sdk::http_client::json_string_field(trimmed, key)
+        xcr_http_kit::extract_json_str(trimmed, key)
     } else {
         query_param(trimmed, key).map(percent_decode)
     }
@@ -51,14 +56,8 @@ pub(super) fn body_string_param(body: &str, key: &str) -> Option<String> {
 pub(super) fn body_u8_param(body: &str, key: &str) -> Option<u8> {
     let trimmed = body.trim();
     if trimmed.starts_with('{') {
-        let needle = format!("\"{key}\"");
-        let idx = trimmed.find(&needle)?;
-        let rest = trimmed[idx + needle.len()..]
-            .trim_start()
-            .strip_prefix(':')?
-            .trim_start();
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse::<u8>().ok()
+        let n = xcr_http_kit::extract_json_u64(trimmed, key)?;
+        u8::try_from(n).ok()
     } else {
         query_param(trimmed, key).and_then(|v| v.parse::<u8>().ok())
     }
@@ -78,15 +77,50 @@ pub(super) fn request_host(raw_http: &str) -> Option<String> {
     })
 }
 
-pub(super) fn parse_amount_or_chips(query: &str, default_chips: u64) -> Amount {
+/// Parses `?amount=<decimal XCR>` or `?chips=<u64>`.
+///
+/// Returns `Ok(None)` if neither parameter is present, `Ok(Some(amt))` when valid, and `Err(...)`
+/// when a parameter is present but malformed or overflows `Amount` (never falling back to zero).
+pub(super) fn parse_explicit_amount_or_chips(query: &str) -> Result<Option<Amount>, &'static str> {
     if let Some(amt_str) = query_param(query, "amount") {
         let dec = percent_decode(amt_str);
-        if let Some(parsed) = parse_decimal_xcr(&dec) {
-            return parsed;
-        }
+        return parse_decimal_xcr(&dec)
+            .map(Some)
+            .ok_or("invalid or overflowing XCR amount");
     }
-    let chips = query_param(query, "chips")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default_chips);
-    Amount::from_chips(chips).unwrap_or(Amount::ZERO)
+    if let Some(chips_str) = query_param(query, "chips") {
+        let chips = chips_str
+            .parse::<u64>()
+            .map_err(|_| "invalid or overflowing chips amount")?;
+        return Amount::from_chips(chips)
+            .map(Some)
+            .ok_or("chips amount overflows maximum XCR supply");
+    }
+    Ok(None)
+}
+
+pub(super) fn parse_amount_or_chips(query: &str, default_chips: u64) -> Option<Amount> {
+    match parse_explicit_amount_or_chips(query) {
+        Ok(Some(amt)) => Some(amt),
+        Ok(None) => Amount::from_chips(default_chips),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_amount_or_chips_rejects_overflow_and_invalid_values() {
+        assert_eq!(parse_amount_or_chips("", 100), Amount::from_chips(100));
+        assert_eq!(
+            parse_amount_or_chips("amount=2.50", 100),
+            Amount::from_chips(250)
+        );
+        assert_eq!(parse_amount_or_chips("chips=18446744073709551615", 100), None);
+        assert_eq!(parse_amount_or_chips("chips=99999999999999999999999", 100), None);
+        assert_eq!(parse_amount_or_chips("amount=notanumber", 100), None);
+        assert_eq!(parse_explicit_amount_or_chips(""), Ok(None));
+    }
 }

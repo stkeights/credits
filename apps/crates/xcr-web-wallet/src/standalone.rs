@@ -99,6 +99,7 @@ pub fn serve_gateway_with_token(
     loop {
         let Incoming {
             request: req_text,
+            body: _,
             peer: peer_addr,
             surface,
             mut conn,
@@ -174,6 +175,37 @@ pub fn serve_gateway_with_token(
                 let data = query_param(query, "data")
                     .map(percent_decode)
                     .unwrap_or_else(|| rt.wallet.stealth_meta_address().to_uri());
+                if data.trim().starts_with("xcr://claim#") {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"error":"bearer voucher URIs must use POST /api/qr.svg with a JSON body, never URL query strings"}"#,
+                        ),
+                    )
+                } else {
+                    match QrCode::encode_str(&data) {
+                        Ok(qr) => (
+                            "200 OK",
+                            "image/svg+xml; charset=utf-8",
+                            Cow::Owned(qr.to_svg(4)),
+                        ),
+                        Err(e) => (
+                            "400 Bad Request",
+                            "application/json",
+                            Cow::Owned(format!(r#"{{"error":"{}"}}"#, json_escape(&e.to_string()))),
+                        ),
+                    }
+                }
+            }
+            ("POST", "/api/qr.svg") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let data = if raw_body.trim().starts_with('{') {
+                    xcr_http_kit::extract_json_str(raw_body.trim(), "data")
+                } else {
+                    query_param(raw_body.trim(), "data").map(percent_decode)
+                }
+                .unwrap_or_else(|| rt.wallet.stealth_meta_address().to_uri());
                 match QrCode::encode_str(&data) {
                     Ok(qr) => (
                         "200 OK",
@@ -188,39 +220,56 @@ pub fn serve_gateway_with_token(
                 }
             }
             ("GET", "/api/invoice-uri") => {
-                let chips = query_param(query, "chips")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(100);
-                let inv = query_param(query, "invoice")
-                    .map(percent_decode)
-                    .unwrap_or_default();
-                let memo = query_param(query, "memo")
-                    .map(percent_decode)
-                    .unwrap_or_default();
-                let req = PaymentRequestUri::new(rt.merchant.stealth_meta_address().to_uri())
-                    .with_amount(Amount::from_chips(chips).unwrap_or(Amount::ZERO))
-                    .with_invoice(inv.clone())
-                    .with_memo(memo);
+                let parsed_amt = if let Some(amt_s) = query_param(query, "amount") {
+                    parse_decimal_xcr(&percent_decode(amt_s))
+                } else if let Some(chips_s) = query_param(query, "chips") {
+                    chips_s.parse::<u64>().ok().and_then(Amount::from_chips)
+                } else {
+                    Amount::from_chips(100)
+                };
+                match parsed_amt {
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(r#"{"error":"invalid or overflowing amount / chips"}"#),
+                    ),
+                    Some(amount) => {
+                        let inv = query_param(query, "invoice")
+                            .map(percent_decode)
+                            .unwrap_or_default();
+                        let memo = query_param(query, "memo")
+                            .map(percent_decode)
+                            .unwrap_or_default();
+                        let req = PaymentRequestUri::new(rt.merchant.stealth_meta_address().to_uri())
+                            .with_amount(amount)
+                            .with_invoice(inv.clone())
+                            .with_memo(memo);
+                        (
+                            "200 OK",
+                            "application/json",
+                            Cow::Owned(format!(
+                                r#"{{"uri":"{}","invoice":"{}"}}"#,
+                                json_escape(&req.to_uri()),
+                                json_escape(&inv)
+                            )),
+                        )
+                    }
+                }
+            }
+            // The demo wallet has no password; the session token shows the wallet page asked.
+            ("POST", "/api/backup" | "/api/export-mnemonic")
+                if http_guard::has_session_token(&req_text, &csrf_token) =>
+            {
+                let words = encode_mnemonic_24(&[0x51; 32]);
                 (
                     "200 OK",
                     "application/json",
                     Cow::Owned(format!(
-                        r#"{{"uri":"{}","invoice":"{}"}}"#,
-                        json_escape(&req.to_uri()),
-                        json_escape(&inv)
+                        r#"{{"words":"{words}","mnemonic":"{words}","ok":true}}"#,
                     )),
                 )
             }
-            // The demo wallet has no password; the session token shows the wallet page asked.
-            ("POST", "/api/backup") if http_guard::has_session_token(&req_text, &csrf_token) => (
-                "200 OK",
-                "application/json",
-                Cow::Owned(format!(
-                    r#"{{"words":"{}"}}"#,
-                    encode_mnemonic_24(&[0x51; 32])
-                )),
-            ),
-            ("POST", "/api/backup") => (
+            ("POST", "/api/backup" | "/api/export-mnemonic") => (
                 "403 Forbidden",
                 "application/json",
                 Cow::Borrowed(r#"{"error":"Only the wallet page can show the recovery words."}"#),
@@ -247,35 +296,60 @@ pub fn serve_gateway_with_token(
                 Cow::Owned(rt.handle_light_verify()),
             ),
             ("POST", "/api/pay") => {
-                let chips = if let Some(amt_s) = query_param(query, "amount")
-                    && let Some(parsed) = parse_decimal_xcr(&percent_decode(amt_s))
-                {
-                    (parsed.bits() / 10_000).max(1)
+                let chips_res = if let Some(amt_s) = query_param(query, "amount") {
+                    parse_decimal_xcr(&percent_decode(amt_s))
+                        .map(|parsed| (parsed.bits() / 10_000).max(1))
+                } else if let Some(chips_s) = query_param(query, "chips") {
+                    chips_s.parse::<u64>().ok()
                 } else {
-                    query_param(query, "chips")
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(100)
+                    Some(100)
                 };
-                let invoice = query_param(query, "invoice")
-                    .map(percent_decode)
-                    .unwrap_or_else(|| "POS-0001".to_owned());
-                let regulated = query_param(query, "regulated") != Some("0");
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(rt.handle_pay(chips, &invoice, regulated)?),
-                )
+                match chips_res {
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"accepted":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
+                    ),
+                    Some(chips) => {
+                        let invoice = query_param(query, "invoice")
+                            .map(percent_decode)
+                            .unwrap_or_else(|| "POS-0001".to_owned());
+                        let regulated = query_param(query, "regulated") != Some("0");
+                        match rt.handle_pay(chips, &invoice, regulated) {
+                            Ok(json) => ("200 OK", "application/json", Cow::Owned(json)),
+                            Err(e) => (
+                                "500 Internal Server Error",
+                                "application/json",
+                                Cow::Owned(format!(
+                                    r#"{{"accepted":false,"error":"{}"}}"#,
+                                    json_escape(&e.to_string())
+                                )),
+                            ),
+                        }
+                    }
+                }
             }
-            ("POST", "/api/mine-epoch") => (
-                "200 OK",
-                "application/json",
-                Cow::Owned(rt.handle_mine_epoch()?),
-            ),
-            ("POST", "/api/faucet") => (
-                "200 OK",
-                "application/json",
-                Cow::Owned(rt.handle_faucet()?),
-            ),
+            ("POST", "/api/mine-epoch") => match rt.handle_mine_epoch() {
+                Ok(json) => ("200 OK", "application/json", Cow::Owned(json)),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    Cow::Owned(format!(r#"{{"error":"{}"}}"#, json_escape(&e.to_string()))),
+                ),
+            },
+            ("POST", "/api/faucet") => match rt.handle_faucet() {
+                Ok(json) => ("200 OK", "application/json", Cow::Owned(json)),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    Cow::Owned(format!(
+                        r#"{{"faucet":false,"error":"{}"}}"#,
+                        json_escape(&e.to_string())
+                    )),
+                ),
+            },
             ("POST", "/api/scan-stealth") => (
                 "200 OK",
                 "application/json",
@@ -398,10 +472,24 @@ mod tests {
         let (code_pay, pay_json) = op("POST", "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1");
         assert_eq!(code_pay, 200);
         assert!(pay_json.contains(r#""accepted":true"#), "{pay_json}");
+        assert!(pay_json.contains(r#""latency_ms":"#), "{pay_json}");
         assert!(pay_json.contains(r#""bulletproof_bytes":672"#));
         assert!(pay_json.contains(r#""fee_endurance":"0.000075 XCR""#));
         assert!(pay_json.contains(r#""fee_burned":"0.000075 XCR""#));
         assert!(pay_json.contains(r#""decrypted_invoice":"CAFE-ZRH-99""#));
+
+        // Standalone /api/export-mnemonic matches /api/backup when called with session CSRF token:
+        let (exp_code, exp_body) = crate::operator::operator_request(
+            addr,
+            &token,
+            "POST",
+            "/api/export-mnemonic",
+            &format!("X-XCR-CSRF: {csrf}\r\n"),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(exp_code, 200, "{exp_body}");
+        assert!(exp_body.contains(r#""words":"#), "{exp_body}");
 
         let (_, vq_json) = op("POST", "/api/vault/queue?credits=200");
         assert!(vq_json.contains(r#""queued":true"#));

@@ -14,9 +14,29 @@ use xcr_web_wallet::operator::{
 };
 use xcr_web_wallet::{GatewayListeners, serve_gateway_with_token};
 
+fn is_safe_browser_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 2_048
+        && !target.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b'|' | b'&' | b';' | b'<' | b'>' | b'^' | b'%' | b'!' | b'$' | b'`' | b'"' | b'\''
+                )
+        })
+}
+
 fn try_open_browser(url: &str) {
+    if !is_safe_browser_target(url) {
+        eprintln!("refusing to open browser target containing unsafe characters");
+        return;
+    }
     if cfg!(target_os = "windows") {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        // Avoid cmd.exe shell parsing completely; invoke URL/file handler directly.
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
     } else if cfg!(target_os = "macos") {
         let _ = Command::new("open").arg(url).spawn();
     } else {
@@ -41,6 +61,8 @@ fn read_secret_file(flag: &str, path: &str) -> String {
         process::exit(2);
     });
     let secret = strip_line_break(&text).to_owned();
+    let mut raw = text.into_bytes();
+    xcr_crypto::zeroize_bytes(&mut raw);
     if secret.is_empty() {
         eprintln!("{flag} {path}: the file is empty");
         process::exit(2);
@@ -55,6 +77,8 @@ fn read_secret_line_from_stdin() -> String {
         process::exit(2);
     }
     let secret = strip_line_break(&line).to_owned();
+    let mut raw = line.into_bytes();
+    xcr_crypto::zeroize_bytes(&mut raw);
     if secret.is_empty() {
         eprintln!("--password-stdin: standard input is empty");
         process::exit(2);
@@ -203,6 +227,7 @@ fn main() {
                 i += 1;
             }
             "--devnet" => {
+                wallet_mode = true;
                 network = xcr_consensus::NetworkProfile::LocalDevnet;
                 network_label = String::from("Local devnet");
                 i += 1;
@@ -418,5 +443,23 @@ mod tests {
         assert_eq!(strip_line_break("s3cret\n"), "s3cret");
         assert_eq!(strip_line_break("two words "), "two words ");
         assert_eq!(strip_line_break("a\n\n"), "a\n");
+    }
+
+    #[test]
+    fn browser_launcher_rejects_shell_metacharacters() {
+        assert!(is_safe_browser_target("http://127.0.0.1:8080/login"));
+        assert!(is_safe_browser_target(r"C:\Users\alice\.xcr\wallet.token.html"));
+        for bad in [
+            "",
+            "http://127.0.0.1:8080/login&calc.exe",
+            "http://127.0.0.1:8080/login|whoami",
+            r"C:\tmp\a&calc.html",
+            "http://127.0.0.1:8080/\r\nSet-Cookie: a=1",
+            "http://127.0.0.1:8080/$(id)",
+            "http://127.0.0.1:8080/`id`",
+            "http://127.0.0.1:8080/%TEMP%",
+        ] {
+            assert!(!is_safe_browser_target(bad), "should reject {bad:?}");
+        }
     }
 }

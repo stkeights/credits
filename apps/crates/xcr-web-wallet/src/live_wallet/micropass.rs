@@ -74,6 +74,10 @@ impl MicropassSession {
             pending: VecDeque::new(),
         }
     }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
 }
 
 fn now_unix() -> u64 {
@@ -111,9 +115,10 @@ impl LiveWalletGateway {
         if let Err(why) = self.micropass_check(&req, now) {
             return refused(&why);
         }
-        let Some((_, book, notebook)) = self.micropass_files() else {
+        let Some((mut seed, book, notebook)) = self.micropass_files() else {
             return refused("Unlock your wallet first, then try again.");
         };
+        xcr_crypto::zeroize_bytes(&mut seed);
         if book.is_used(&req.recipient, &req.challenge_id) {
             return refused("This payment request was already paid.");
         }
@@ -217,13 +222,15 @@ impl LiveWalletGateway {
     /// Pays `req` once. The challenge is written down as paid *before* the payment is sent, so
     /// nothing that happens afterwards (a lost answer, a retry, a replay) can pay it twice.
     fn micropass_pay(&mut self, req: &MicropassRequest, auto: bool, now: u64) -> String {
-        let Some((seed, mut book, mut notebook)) = self.micropass_files() else {
+        let Some((mut seed, mut book, mut notebook)) = self.micropass_files() else {
             return refused("Unlock your wallet first, then try again.");
         };
         if let Err(why) = book.mark_used(&req.recipient, &req.challenge_id, req.expires_unix, now) {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return refused(why);
         }
         if book.save(&self.sidecar_path("micropass"), &seed).is_err() {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return refused("The wallet couldn't record this payment, so it didn't pay.");
         }
         // So is the spend, in the site's envelope if it has one: the month's budget is counted
@@ -244,12 +251,14 @@ impl LiveWalletGateway {
             .save(&self.sidecar_path("notebook"), &seed)
             .is_err()
         {
+            xcr_crypto::zeroize_bytes(&mut seed);
             return refused("The wallet couldn't record this payment, so it didn't pay.");
         }
-        let receipt = self.handle_pay(req.amount, &req.challenge_id, &req.recipient);
+        let receipt = self.handle_pay(Some(req.amount), &req.challenge_id, &req.recipient);
         if !receipt.contains(r#""accepted":true"#) {
             notebook.spends.pop();
             let _ = notebook.save(&self.sidecar_path("notebook"), &seed);
+            xcr_crypto::zeroize_bytes(&mut seed);
             let why = json_string_field(&receipt, "error")
                 .unwrap_or_else(|| "the network refused the payment".to_owned());
             return format!(
@@ -257,6 +266,7 @@ impl LiveWalletGateway {
                 json_escape(&why)
             );
         }
+        xcr_crypto::zeroize_bytes(&mut seed);
         // The proof names the site's challenge and a random id of this payment: nothing of the
         // wallet's, and nothing that is the same from one payment to the next.
         let cred = Http402Credential {
@@ -289,7 +299,7 @@ impl LiveWalletGateway {
             parse_decimal_xcr(s.trim()).ok_or_else(|| format!("Enter {what} as an amount of XCR."))
         };
         let monthly = amount(monthly, "the monthly budget")?;
-        let Some((seed, mut book, mut notebook)) = self.micropass_files() else {
+        let Some((mut seed, mut book, mut notebook)) = self.micropass_files() else {
             return Err("Unlock your wallet first.".into());
         };
         let envelope = envelope_name(&origin);
@@ -297,20 +307,35 @@ impl LiveWalletGateway {
             book.remove_site(&origin);
             notebook.remove_envelope(&envelope);
         } else {
-            let ceiling = amount(ceiling, "the most to pay at once")?;
+            let ceiling = match amount(ceiling, "the most to pay at once") {
+                Ok(c) => c,
+                Err(e) => {
+                    xcr_crypto::zeroize_bytes(&mut seed);
+                    return Err(e);
+                }
+            };
             if ceiling.is_zero() || ceiling > monthly {
+                xcr_crypto::zeroize_bytes(&mut seed);
                 return Err(
                     "The most to pay at once must be above zero and no more than the monthly budget."
                         .into(),
                 );
             }
-            notebook.add_envelope(&envelope, Some(monthly))?;
-            book.set_site(&origin, ceiling)?;
+            if let Err(e) = notebook.add_envelope(&envelope, Some(monthly)) {
+                xcr_crypto::zeroize_bytes(&mut seed);
+                return Err(e);
+            }
+            if let Err(e) = book.set_site(&origin, ceiling) {
+                xcr_crypto::zeroize_bytes(&mut seed);
+                return Err(e);
+            }
         }
-        notebook
+        let res = notebook
             .save(&self.sidecar_path("notebook"), &seed)
             .and_then(|()| book.save(&self.sidecar_path("micropass"), &seed))
-            .map_err(|e| format!("Couldn't save the budget: {e}"))
+            .map_err(|e| format!("Couldn't save the budget: {e}"));
+        xcr_crypto::zeroize_bytes(&mut seed);
+        res
     }
 
     /// `POST /api/micropass/site?origin=…&monthly=…&ceiling=…` from the wallet page.
@@ -328,9 +353,10 @@ impl LiveWalletGateway {
 
     /// `GET /api/micropass/sites`: each site's budget and what it has had this month.
     pub(super) fn micropass_sites_json(&self) -> String {
-        let Some((_, book, notebook)) = self.micropass_files() else {
+        let Some((mut seed, book, notebook)) = self.micropass_files() else {
             return r#"{"locked":true,"sites":[]}"#.to_owned();
         };
+        xcr_crypto::zeroize_bytes(&mut seed);
         let now = now_unix();
         let items: Vec<String> = book
             .sites

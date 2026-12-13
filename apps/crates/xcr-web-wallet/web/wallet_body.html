@@ -40,17 +40,20 @@
         <div class="row"><span style="color:var(--muted)">Daily Tap Cap</span><span class="mono" id="dailyCap">--</span></div>
         <div class="row"><span style="color:var(--muted)">Account Nonce</span><span class="mono" id="pocketNonce">0</span></div>
         <label>Shareable Private Stealth URI
-          <input type="text" id="stealthUri" readonly value="--" onclick="this.select()" class="mono" />
+          <input type="text" id="stealthUri" readonly value="--" onclick="this.select()" class="mono" autocomplete="off" spellcheck="false" />
         </label>
         <div style="display:flex;gap:6px;">
-          <input type="password" id="walletPass" placeholder="Passphrase (memory-hard at-rest encryption)" />
+          <input type="password" id="walletPass" placeholder="Passphrase (memory-hard at-rest encryption)" autocomplete="off" spellcheck="false" />
           <button class="sec" onclick="encryptOrUnlock()">Encrypt / Unlock</button>
           <button class="sec" onclick="lockWallet()">Lock</button>
+        </div>
+        <div id="walletCurPassRow" style="display:none;gap:6px;">
+          <input type="password" id="walletCurPass" placeholder="Current passphrase (required to rotate passphrase)" autocomplete="off" spellcheck="false" />
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button class="sec" style="flex:1" onclick="verifyLight()">Light-Verify (&lt;256B)</button>
           <button class="sec" style="flex:1" onclick="scanStealth()">Sweep Now</button>
-          <button class="sec" style="flex:1" onclick="claimFaucet()">Faucet</button>
+          <button class="sec" id="faucetBtn" style="flex:1" onclick="claimFaucet()">Faucet</button>
         </div>
         <div class="mono" id="lightOut" style="color:var(--green);"></div>
       </div>
@@ -59,9 +62,10 @@
       <div class="card">
         <h2>2. Send Decimal `XCR` · Contacts · Scan QR</h2>
         <div style="display:flex;gap:6px;">
-          <input type="text" id="scanInput" placeholder="Paste xcr:... URI or scan via camera" class="mono" />
+          <input type="text" id="scanInput" placeholder="Paste xcr:... URI or scan via camera" class="mono" autocomplete="off" spellcheck="false" />
           <button class="sec" onclick="applyScannedUri()">Parse</button>
-          <button class="sec" onclick="startCameraScan()">Camera</button>
+          <button class="sec" id="startCamBtn" onclick="startCameraScan()">Camera</button>
+          <button class="warn" id="stopCamBtn" style="display:none;" onclick="stopCameraScan()">Stop Camera</button>
         </div>
         <video id="qrVideo" style="display:none;width:100%;border-radius:8px;" playsinline muted></video>
         <div id="contactPills" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
@@ -80,7 +84,7 @@
         </label>
         <button onclick="tapPay()">Tap to Pay (672B Bulletproof + Hybrid Schnorr / ML-DSA-65)</button>
         <div id="posResult" class="receipt">
-          <span style="color:var(--muted)">Ready for 1-RTT payment (0.000010 XCR minimum fee).</span>
+          <span style="color:var(--muted)">Ready for 1-RTT payment (0.000500 XCR / 500 bits standard private fee; 10 bits protocol minimum).</span>
         </div>
       </div>
 
@@ -128,10 +132,10 @@
         <button class="sec" onclick="mintVoucher()">Mint Shareable `xcr://claim#` QR Voucher</button>
         <div id="vouchOut" style="display:none;text-align:center;">
           <div class="qr-box"><img id="vouchQrImg" alt="Bearer Voucher QR" /></div>
-          <input type="text" id="vouchUriBox" readonly onclick="this.select()" class="mono" style="margin-top:6px;" />
+          <input type="text" id="vouchUriBox" readonly onclick="this.select()" class="mono" style="margin-top:6px;" autocomplete="off" spellcheck="false" />
         </div>
         <div style="display:flex;gap:6px;">
-          <input type="text" id="claimVouchInput" placeholder="Paste xcr://claim#<64-hex> to redeem" class="mono" />
+          <input type="text" id="claimVouchInput" placeholder="Paste xcr://claim#<64-hex> to redeem" class="mono" autocomplete="off" spellcheck="false" />
           <button onclick="redeemVoucher()">Redeem</button>
         </div>
         <div class="mono" id="vouchStatus" style="color:var(--green);"></div>
@@ -144,14 +148,14 @@
           <button class="sec" style="flex:1" onclick="revealBackup()">Reveal 24 Words</button>
           <button class="sec" style="flex:1" onclick="restoreBackup()">Restore 24 Words</button>
         </div>
-        <textarea id="backupBox" rows="2" class="mono" placeholder="24 lowercase recovery words..."></textarea>
+        <textarea id="backupBox" rows="2" class="mono" placeholder="24 lowercase recovery words..." autocomplete="off" spellcheck="false"></textarea>
         <div class="mono" id="backupStatus" style="color:var(--gold);"></div>
         <div class="row" style="border-top:1px solid var(--border);padding-top:8px;">
-          <span>PQ Vault (24h Lock)</span><strong class="mono" id="vaultBal">--</strong>
+          <span id="vaultNote">PQ Vault (24h Lock)</span><strong class="mono" id="vaultBal">--</strong>
         </div>
         <div style="display:flex;gap:6px;">
           <input type="number" id="vaultAmt" value="100" min="1" />
-          <button class="sec" onclick="queueVault()">Queue Withdrawal</button>
+          <button class="sec" id="vaultQueueBtn" onclick="queueVault()">Queue Withdrawal</button>
         </div>
         <div id="vaultPending" style="display:grid;gap:6px;"></div>
       </div>
@@ -188,10 +192,10 @@
           <button class="sec" style="flex:1" onclick="splitShamir()">Split 2-of-3 Shares</button>
           <button class="sec" style="flex:1" onclick="combineShamir()">Combine 2 Shares</button>
         </div>
-        <textarea id="shamirBox" rows="2" class="mono" placeholder="xcrshare1_... Guardian Shares"></textarea>
+        <textarea id="shamirBox" rows="2" class="mono" placeholder="xcrshare1_... Guardian Shares" autocomplete="off" spellcheck="false"></textarea>
         <div style="display:flex;gap:6px;">
-          <input type="text" id="coldIn" placeholder="Paste xcrunsigned2_... (or its QR parts) to offline-sign" class="mono" />
-          <button class="sec" onclick="coldSignUi()">Cold-Sign</button>
+          <input type="text" id="coldIn" placeholder="Paste xcrunsigned2_... (or its QR parts) to offline-sign" class="mono" autocomplete="off" spellcheck="false" />
+          <button class="sec" onclick="coldSignUi()">Review &amp; Cold-Sign</button>
         </div>
         <label>Signed Merchant Website Embed (`0%` Card Fees)
           <input type="text" readonly onclick="this.select()" class="mono" value='&lt;script src="/embed/xcr-checkout.js"&gt;&lt;/script&gt;&lt;div class="xcr-pay-button" data-invoice="ORDER-1042" data-amount-bits="4950000" data-expires="1767225600" data-sig="…64-hex…" data-memo="Order"&gt;&lt;/div&gt;' />
@@ -201,39 +205,43 @@
       <!-- 10. K-of-N hybrid multisig (each member signs separately; quantum-safe) -->
       <div class="card">
         <h2>10. Multisig Co-Signing (k-of-n Hybrid Signatures)</h2>
-        <input type="text" id="msigPolicy" placeholder="Paste the account's xcrmsig1_... policy" class="mono" />
-        <input type="text" id="msigUnsigned" placeholder="Paste xcrunsigned2_... (or its QR parts) from the multisig account" class="mono" />
-        <button class="sec" onclick="signMultisig()">Sign as This Member</button>
-        <textarea id="msigBox" rows="2" class="mono" placeholder="xcrshare1_... member signature: send it to whoever combines the shares"></textarea>
+        <input type="text" id="msigPolicy" placeholder="Paste the account's xcrmsig1_... policy" class="mono" autocomplete="off" spellcheck="false" />
+        <input type="text" id="msigUnsigned" placeholder="Paste xcrunsigned2_... (or its QR parts) from the multisig account" class="mono" autocomplete="off" spellcheck="false" />
+        <button class="sec" onclick="signMultisig()">Review &amp; Sign as This Member</button>
+        <textarea id="msigBox" rows="2" class="mono" placeholder="xcrshare1_... member signature: send it to whoever combines the shares" autocomplete="off" spellcheck="false"></textarea>
       </div>
 
       <!-- 11. HTLC Atomic Swaps & Streaming PayChan -->
       <div class="card">
         <h2>11. HTLC Atomic Swaps &amp; PayChan Streaming</h2>
-        <input type="text" id="htlcTo" placeholder="Counterparty pocket/handle (@bob.xcr or 64-hex)" class="mono" />
+        <input type="text" id="htlcTo" placeholder="Counterparty pocket/handle (@bob.xcr or 64-hex)" class="mono" autocomplete="off" spellcheck="false" />
         <div style="display:flex;gap:6px;">
           <input type="text" id="htlcAmt" value="5.00" placeholder="XCR" style="max-width:85px;" />
           <input type="text" id="htlcAsset" value="BTC-LN" style="max-width:85px;" />
           <button onclick="lockHtlcSwap()" style="flex:1">Lock HTLC + Swap Offer</button>
         </div>
         <div style="display:flex;gap:6px;">
-          <button class="sec" style="flex:1" onclick="openChan()">Open 5 XCR PayChan</button>
+          <input type="text" id="chanDep" value="5.00" placeholder="Deposit XCR" style="max-width:85px;" />
+          <input type="text" id="chanStep" value="1.25" placeholder="Tick XCR" style="max-width:85px;" />
+          <button class="sec" style="flex:1" onclick="openChan()">Open PayChan</button>
           <button class="sec" style="flex:1" onclick="tickChan()">Stream Tick</button>
           <button style="flex:1" onclick="closeChan()">Settle</button>
         </div>
-        <textarea id="chanBox" rows="2" class="mono" placeholder="Channel ID / xcrchan1_... off-chain streaming voucher"></textarea>
+        <div class="mono" id="chanStatus" style="font-size:11px;color:var(--muted);"></div>
+        <textarea id="chanBox" rows="2" class="mono" placeholder="Channel ID / xcrchan1_... off-chain streaming voucher" autocomplete="off" spellcheck="false"></textarea>
       </div>
 
       <!-- 12. Pre-Authorized Up-To-Max Digital Checks -->
       <div class="card">
         <h2>12. Pre-Authorized Up-To-Max Digital Checks</h2>
+        <input type="text" id="chkTo" placeholder="Payee pocket/handle (@bob.xcr or 64-hex)" class="mono" autocomplete="off" spellcheck="false" />
         <div style="display:flex;gap:6px;">
           <input type="text" id="chkMax" value="25.00" placeholder="Max XCR" style="max-width:90px;" />
           <button class="sec" style="flex:1" onclick="issueCheck()">Issue Check</button>
           <button style="flex:1" onclick="cashCheck()">Cash</button>
           <button class="warn" onclick="cancelCheck()">Void</button>
         </div>
-        <textarea id="chkBox" rows="2" class="mono" placeholder="xcrcheck1_... (funds stay in Pocket until cashed)"></textarea>
+        <textarea id="chkBox" rows="2" class="mono" placeholder="xcrcheck1_... (funds stay in Pocket until cashed)" autocomplete="off" spellcheck="false"></textarea>
       </div>
 
       <!-- 13. CredScript vaults · Limited keys · Tokens -->
@@ -243,7 +251,7 @@
           <button class="sec" style="flex:1" onclick="issueLimitedKey()">Issue 5 XCR Limited Key</button>
           <button style="flex:1" onclick="issueToken()">Issue token</button>
         </div>
-        <textarea id="keysTokensBox" rows="2" class="mono" placeholder="xcrlimitkey1_... Limited Key or Native Bearer Asset ID"></textarea>
+        <textarea id="keysTokensBox" rows="2" class="mono" placeholder="xcrlimitkey1_... Limited Key or Native Bearer Asset ID" autocomplete="off" spellcheck="false"></textarea>
       </div>
 
       <!-- 14. Group pledges · Supply check · JSON-RPC 2.0 -->
@@ -308,10 +316,10 @@
           <input type="text" id="resLabel" placeholder="Report name (your shop or exchange)" style="flex:2" />
           <input type="number" id="resPad" placeholder="Pad to N entries" min="0" style="flex:1" />
         </div>
-        <textarea id="resCsv" rows="3" class="mono" placeholder="alice@example,12.50&#10;bob@example,3"></textarea>
+        <textarea id="resCsv" rows="3" class="mono" placeholder="alice@example,12.50&#10;bob@example,3" autocomplete="off" spellcheck="false"></textarea>
         <button onclick="publishReserves()">Build &amp; publish report</button>
         <div class="mono" id="resStatus" style="color:var(--green);"></div>
-        <textarea id="resEntries" rows="3" class="mono" readonly placeholder="customer,entry (send each line only to that customer)"></textarea>
+        <textarea id="resEntries" rows="3" class="mono" readonly placeholder="customer,entry (send each line only to that customer)" autocomplete="off" spellcheck="false"></textarea>
       </div>
 
       <!-- 20. Web micropass: per-site budgets -->
